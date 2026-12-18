@@ -1191,6 +1191,7 @@ pub(crate) fn settings_surround_downmix_row(
     let state_label = gtk::Label::new(Some(if active { "Stereo" } else { "Auto" }));
     state_label.add_css_class("okp-settings-state-pill");
     state_label.set_valign(gtk::Align::Center);
+    state_label.set_visible(false);
     row.append(&state_label);
 
     let toggle = settings_switch_button(active, "Downmix surround to stereo");
@@ -2072,6 +2073,7 @@ pub(crate) fn settings_replay_cache_section(
         },
     );
     toggle_state_label.set_valign(gtk::Align::Center);
+    toggle_state_label.set_visible(false);
     toggle_row.append(&toggle_state_label);
 
     let toggle = settings_switch_button(enabled, "Replay cache");
@@ -2310,6 +2312,14 @@ pub(crate) fn settings_youtube_access_section(
     browser_dropdown.add_css_class("okp-settings-dropdown");
     browser_dropdown
         .update_property(&[gtk::accessible::Property::Label("YouTube cookies browser")]);
+    let default_helium_idx = SUPPORTED_COOKIE_BROWSERS
+        .iter()
+        .position(|(id, _)| id.eq_ignore_ascii_case("helium"))
+        .filter(|_| {
+            crate::youtube_signin::find_chromium_binary()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .is_some_and(|n| n.contains("helium"))
+        });
     let initial_browser_idx = initial_browser
         .as_deref()
         .and_then(|configured| {
@@ -2318,6 +2328,7 @@ pub(crate) fn settings_youtube_access_section(
                 id.eq_ignore_ascii_case(configured) || id.eq_ignore_ascii_case(prefix)
             })
         })
+        .or(default_helium_idx)
         .unwrap_or(0);
     browser_dropdown.set_selected(initial_browser_idx as u32);
     {
@@ -2533,6 +2544,7 @@ pub(crate) fn settings_youtube_access_section(
             if let Some(path) = cookies_path {
                 let _ = fs::remove_file(path);
             }
+            crate::youtube_signin::clear_dedicated_profile();
             so_file_label.set_text(&youtube_cookies_file_display(None));
             so_clear_file.set_sensitive(false);
             button.set_sensitive(false);
@@ -2838,7 +2850,7 @@ pub(crate) fn settings_value_row_with_label(label: &str, value: &str) -> (gtk::B
 
     let value = gtk::Label::new(Some(value));
     value.add_css_class("okp-info-value");
-    value.set_xalign(0.0);
+    value.set_xalign(1.0);
     value.set_hexpand(true);
     value.set_width_chars(1);
     value.set_max_width_chars(44);

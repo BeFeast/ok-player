@@ -162,4 +162,8 @@ fn malformed_tags_and_linked_pictures_never_become_cover_data() {
     }
     fs::write(&file, apic(b"image/png")).unwrap();
     assert_eq!(lookup(&file).artwork().unwrap(), decode(&picture).unwrap());
+    assert_eq!(
+        embedded_picture_bytes(&file).as_deref(),
+        Some(picture.as_slice())
+    );
 }

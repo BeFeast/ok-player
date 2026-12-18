@@ -368,11 +368,27 @@ pub(crate) fn plan_video_iii_layout(
             (play_x, play_x + play_w)
         };
 
-        // Row 2 Right (right-to-left): Up Next, Chapters, Divider, Volume
+        // Row 2 Right (right-to-left): Fullscreen, Up Next, Chapters, Volume
         let mut right_cursor = content_right;
         let right_min = center_right + 8;
         let vol_w = nat_w(VideoIIIKind::Core(OscControlId::Volume));
         let vol_reserve = if vol_w > 0 { vol_w + 6 } else { 0 };
+
+        let fs_w = nat_w(VideoIIIKind::Core(OscControlId::Fullscreen));
+        if fs_w > 0 && right_cursor - fs_w >= right_min {
+            right_cursor -= fs_w;
+            set_rect(
+                &mut placements,
+                VideoIIIKind::Core(OscControlId::Fullscreen),
+                VideoIIIRect {
+                    x: right_cursor,
+                    y: row2_y,
+                    width: fs_w,
+                    height: row2_h,
+                },
+            );
+            right_cursor -= 4;
+        }
 
         let up_next_w = nat_w(VideoIIIKind::UpNext);
         if up_next_w > 0 && right_cursor - up_next_w >= right_min + vol_reserve {
@@ -387,7 +403,7 @@ pub(crate) fn plan_video_iii_layout(
                     height: row2_h,
                 },
             );
-            right_cursor -= 1;
+            right_cursor -= 4;
         }
 
         let chap_w = nat_w(VideoIIIKind::Core(OscControlId::Chapters));
@@ -404,23 +420,6 @@ pub(crate) fn plan_video_iii_layout(
                 },
             );
             right_cursor -= 6;
-        }
-
-        let div_w = nat_w(VideoIIIKind::PanelDivider).max(1);
-        if right_cursor < content_right && right_cursor - div_w >= right_min + vol_reserve {
-            right_cursor -= 4;
-            right_cursor -= div_w;
-            set_rect(
-                &mut placements,
-                VideoIIIKind::PanelDivider,
-                VideoIIIRect {
-                    x: right_cursor,
-                    y: row2_y + 10,
-                    width: div_w,
-                    height: (row2_h - 20).max(16),
-                },
-            );
-            right_cursor -= 10;
         }
 
         let vol_avail = (right_cursor - right_min).max(0);
@@ -449,18 +448,15 @@ pub(crate) fn plan_video_iii_layout(
             OscControlId::Overflow,
             OscControlId::Subtitles,
             OscControlId::Audio,
-            OscControlId::Fullscreen,
             OscControlId::Speed,
             OscControlId::Screenshot,
         ];
-        // Display order (left-to-right toward Play) matches macOS 1392.24:
-        // Speed, Subtitles, Audio, Screenshot, Fullscreen, More
+        // Display order (left-to-right toward Play): Speed, Subtitles, Audio, Screenshot, More
         let secondary_order = [
             OscControlId::Speed,
             OscControlId::Subtitles,
             OscControlId::Audio,
             OscControlId::Screenshot,
-            OscControlId::Fullscreen,
             OscControlId::Overflow,
         ];
 

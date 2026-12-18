@@ -25,7 +25,7 @@ fn catalogue() -> Vec<Reply> {
             json!({"Id":item(1),"Name":"Studio","Type":"CollectionFolder","CollectionType":"music"}),
         ]),
         page(vec![
-            json!({"Id":item(2),"Name":"Dawn","Type":"MusicAlbum","ParentId":item(1)}),
+            json!({"Id":item(2),"Name":"Dawn","Type":"MusicAlbum","ParentId":item(1),"Genres":["Ambient","Electronic"],"Overview":"Recorded live at dusk."}),
             json!({"Id":item(6),"Name":"Dusk","Type":"MusicAlbum","ParentId":item(1)}),
         ]),
         page(vec![
@@ -49,7 +49,18 @@ fn album(address: &str) -> Jellyfin {
         &mut client,
         json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
     );
-    assert_eq!(browse(&mut client, 1)["entries"][0]["title"], "Dawn");
+    let albums = browse(&mut client, 1);
+    assert_eq!(albums["entries"][0]["title"], "Dawn");
+    assert_eq!(
+        albums["entries"][0]["genres"],
+        json!(["Ambient", "Electronic"])
+    );
+    assert_eq!(
+        albums["entries"][0]["overview"],
+        json!("Recorded live at dusk.")
+    );
+    assert!(albums["entries"][1].get("genres").is_none());
+    assert!(albums["entries"][1].get("overview").is_none());
     assert_eq!(browse(&mut client, 2)["entries"][0]["title"], "Overture");
     client
 }

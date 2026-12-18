@@ -1385,6 +1385,7 @@ pub(crate) fn settings_updates_section(
     let auto_state_label = gtk::Label::new(Some(if auto_check_enabled { "On" } else { "Off" }));
     auto_state_label.add_css_class("okp-settings-state-pill");
     auto_state_label.set_valign(gtk::Align::Center);
+    auto_state_label.set_visible(false);
     auto_row.append(&auto_state_label);
 
     let auto_switch = settings_switch_button(auto_check_enabled, "Automatic checks");
@@ -2691,20 +2692,42 @@ pub(crate) fn settings_appearance_section(
     }
     preview_card.append(&preview);
 
+    let initial_resolved = resolve_live_appearance(&state.borrow().settings);
     let current_palette = state.borrow().settings.appearance_palette();
-    let swatch_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let palette_selected =
+        |option: AppearancePalette, active: okp_core::settings::ResolvedPalette| -> bool {
+            use okp_core::settings::ResolvedPalette;
+            if current_palette == AppearancePalette::Auto {
+                matches!(
+                    (option, active),
+                    (AppearancePalette::Riviera, ResolvedPalette::Riviera)
+                        | (AppearancePalette::AzureLight, ResolvedPalette::AzureLight)
+                        | (AppearancePalette::Scope, ResolvedPalette::Scope)
+                        | (
+                            AppearancePalette::BeFeast,
+                            ResolvedPalette::BeFeastLight | ResolvedPalette::BeFeastDark
+                        )
+                )
+            } else {
+                current_palette == option
+            }
+        };
+    let swatch_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     swatch_row.set_halign(gtk::Align::Center);
 
     let palette_options = [
         (AppearancePalette::Riviera, "Riviera"),
         (AppearancePalette::AzureLight, "Azure Light"),
         (AppearancePalette::Scope, "Scope"),
-        (AppearancePalette::Auto, "Auto"),
         (AppearancePalette::BeFeast, "BeFeast"),
     ];
     let mut palette_buttons = Vec::with_capacity(palette_options.len());
     for (option, label) in palette_options {
-        let button = appearance_palette_swatch(option, label, current_palette == option);
+        let button = appearance_palette_swatch(
+            option,
+            label,
+            palette_selected(option, initial_resolved.active),
+        );
         swatch_row.append(&button);
         palette_buttons.push((option, button));
     }
@@ -2729,7 +2752,7 @@ pub(crate) fn settings_appearance_section(
     theme_label.add_css_class("okp-info-label");
     theme_label.set_xalign(0.0);
     theme_text.append(&theme_label);
-    let theme_detail = gtk::Label::new(Some("Auto follows the desktop color scheme."));
+    let theme_detail = gtk::Label::new(Some("System follows your desktop color scheme."));
     theme_detail.add_css_class("okp-update-status");
     theme_detail.set_xalign(0.0);
     theme_detail.set_width_chars(1);
@@ -2743,9 +2766,46 @@ pub(crate) fn settings_appearance_section(
     choices.add_css_class("okp-settings-segmented");
     let light = appearance_theme_button("Light", current == AppearanceTheme::Light);
     let dark = appearance_theme_button("Dark", current == AppearanceTheme::Dark);
-    let auto = appearance_theme_button("Auto", current == AppearanceTheme::Auto);
+    let auto = appearance_theme_button("System", current == AppearanceTheme::Auto);
     let theme_buttons = Rc::new(vec![light.clone(), dark.clone(), auto.clone()]);
 
+    let accent_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    accent_row.add_css_class("okp-settings-row");
+    let accent_key = gtk::Label::new(Some("Accent"));
+    accent_key.add_css_class("okp-info-label");
+    accent_key.set_xalign(0.0);
+    accent_key.set_hexpand(true);
+    let accent_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    accent_pair.set_valign(gtk::Align::Center);
+    let accent_dot = gtk::DrawingArea::new();
+    accent_dot.set_content_width(12);
+    accent_dot.set_content_height(12);
+    accent_dot.set_valign(gtk::Align::Center);
+    {
+        let dot_state = Rc::clone(&state);
+        accent_dot.set_draw_func(move |_, cr, w, h| {
+            let resolved = resolve_live_appearance(&dot_state.borrow().settings);
+            let (r, g, b) = crate::palette::palette_color(resolved.active, "accent").unit();
+            cr.arc(
+                f64::from(w) / 2.0,
+                f64::from(h) / 2.0,
+                f64::from(w.min(h)) / 2.0 - 0.5,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            cr.set_source_rgb(r, g, b);
+            let _ = cr.fill();
+        });
+    }
+    let accent_value = gtk::Label::new(Some(initial_resolved.active.accent_label()));
+    accent_value.add_css_class("okp-info-value");
+    accent_value.set_xalign(1.0);
+    accent_pair.append(&accent_dot);
+    accent_pair.append(&accent_value);
+    accent_row.append(&accent_key);
+    accent_row.append(&accent_pair);
+
+    let all_palette_pairs = Rc::new(palette_buttons.clone());
     for (theme_opt, btn) in [
         (AppearanceTheme::Light, &light),
         (AppearanceTheme::Dark, &dark),
@@ -2757,6 +2817,10 @@ pub(crate) fn settings_appearance_section(
         let btn_self = btn.clone();
         let all_btns = Rc::clone(&theme_buttons);
         let preview_draw = preview.clone();
+        let dot_draw = accent_dot.clone();
+        let accent_lbl = accent_value.clone();
+        let detail_lbl = palette_detail.clone();
+        let swatch_pairs = Rc::clone(&all_palette_pairs);
         btn.connect_clicked(move |_| {
             set_appearance_theme(
                 theme_opt,
@@ -2766,25 +2830,39 @@ pub(crate) fn settings_appearance_section(
                 &btn_self,
                 &all_btns,
             );
+            let resolved = resolve_live_appearance(&btn_state.borrow().settings);
+            let selected_pal = btn_state.borrow().settings.appearance_palette();
+            for (opt, peer) in swatch_pairs.iter() {
+                use okp_core::settings::ResolvedPalette;
+                let matches = if selected_pal == AppearancePalette::Auto {
+                    matches!(
+                        (*opt, resolved.active),
+                        (AppearancePalette::Riviera, ResolvedPalette::Riviera)
+                            | (AppearancePalette::AzureLight, ResolvedPalette::AzureLight)
+                            | (AppearancePalette::Scope, ResolvedPalette::Scope)
+                            | (
+                                AppearancePalette::BeFeast,
+                                ResolvedPalette::BeFeastLight | ResolvedPalette::BeFeastDark
+                            )
+                    )
+                } else {
+                    selected_pal == *opt
+                };
+                if matches {
+                    peer.add_css_class("is-selected");
+                } else {
+                    peer.remove_css_class("is-selected");
+                }
+            }
+            accent_lbl.set_text(resolved.active.accent_label());
+            detail_lbl.set_text(&appearance_palette_detail(&btn_state.borrow().settings));
+            dot_draw.queue_draw();
             preview_draw.queue_draw();
         });
         choices.append(btn);
     }
     theme_row.append(&choices);
     section.append(&theme_row);
-
-    let accent_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    accent_row.add_css_class("okp-settings-row");
-    let accent_key = gtk::Label::new(Some("Accent"));
-    accent_key.add_css_class("okp-info-label");
-    accent_key.set_xalign(0.0);
-    accent_key.set_hexpand(true);
-    let initial_resolved = resolve_live_appearance(&state.borrow().settings);
-    let accent_value = gtk::Label::new(Some(initial_resolved.active.accent_label()));
-    accent_value.add_css_class("okp-info-value");
-    accent_value.set_xalign(1.0);
-    accent_row.append(&accent_key);
-    accent_row.append(&accent_value);
 
     let all_palette_buttons = Rc::new(
         palette_buttons
@@ -2800,6 +2878,7 @@ pub(crate) fn settings_appearance_section(
         let btn_all = Rc::clone(&all_palette_buttons);
         let btn_detail = palette_detail.clone();
         let btn_accent = accent_value.clone();
+        let dot_draw = accent_dot.clone();
         let preview_draw = preview.clone();
         button.connect_clicked(move |_| {
             {
@@ -2821,17 +2900,12 @@ pub(crate) fn settings_appearance_section(
             let resolved = apply_appearance_everywhere(&btn_state, Some(&btn_window));
             btn_detail.set_text(&appearance_palette_detail(&btn_state.borrow().settings));
             btn_accent.set_text(resolved.active.accent_label());
+            dot_draw.queue_draw();
             preview_draw.queue_draw();
             btn_toast.show(&format!("{} palette selected", option.display_name()));
         });
     }
 
-    section.append(&settings_value_row("Player surface", "Dark video plane"));
-    section.append(&settings_value_row(
-        "Window chrome",
-        "Custom captionless controls",
-    ));
-    section.append(&settings_value_row("Fullscreen caption", "Hidden"));
     section.append(&accent_row);
     section
 }
@@ -3101,33 +3175,52 @@ fn draw_appearance_scene_preview(
         let _ = cr.stroke();
     }
 
-    // Mini floating Video OSC pill inside preview
+    // Mini floating Video OSC pill inside preview (light frosted glass on light palettes,
+    // dark frosted glass on dark palettes, tinted with the active palette accent).
     let osc_w = 164.0_f64.min(w * 0.44);
     let osc_h = 24.0;
     let osc_x = (w - osc_w) / 2.0;
     let osc_y = h - osc_h - 10.0;
-    rounded_rect_path(cr, osc_x, osc_y, osc_w, osc_h, 12.0);
-    cr.set_source_rgba(0.09, 0.10, 0.13, 0.78);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
+    let accent_rgb = crate::palette::palette_color(palette, "accent").unit();
+    rounded_rect_path(cr, osc_x, osc_y, osc_w, osc_h, 10.0);
+    if palette.is_dark() {
+        if palette == ResolvedPalette::Scope {
+            cr.set_source_rgba(0.086, 0.063, 0.118, 0.86);
+        } else {
+            cr.set_source_rgba(0.071, 0.086, 0.118, 0.86);
+        }
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+    } else {
+        cr.set_source_rgba(0.965, 0.980, 1.0, 0.90);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.075, 0.173, 0.298, 0.14);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+        cr.set_source_rgba(0.075, 0.173, 0.298, 0.88);
+    }
 
     // Pause glyph inside mini OSC
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
     cr.rectangle(osc_x + 11.0, osc_y + 7.5, 2.2, 9.0);
     cr.rectangle(osc_x + 15.0, osc_y + 7.5, 2.2, 9.0);
     let _ = cr.fill();
 
-    // Track & fill inside mini OSC
+    // Track & accent fill inside mini OSC
     let track_x = osc_x + 25.0;
     let track_w = (osc_w - 36.0).max(20.0);
     let track_y = osc_y + osc_h / 2.0 - 1.5;
     rounded_rect_path(cr, track_x, track_y, track_w, 3.0, 1.5);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
+    if palette.is_dark() {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
+    } else {
+        cr.set_source_rgba(0.075, 0.173, 0.298, 0.18);
+    }
     let _ = cr.fill();
     rounded_rect_path(cr, track_x, track_y, track_w * 0.42, 3.0, 1.5);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.94);
+    cr.set_source_rgba(accent_rgb.0, accent_rgb.1, accent_rgb.2, 0.96);
     let _ = cr.fill();
 
     let _ = cr.restore();

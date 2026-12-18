@@ -18,9 +18,10 @@ const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
 const COVER_WIDTH: i32 = 154;
 const COVER_HEIGHT: i32 = 231;
 const ALBUM_COVER_SIZE: i32 = 154;
-const EPISODE_COVER_WIDTH: i32 = 154;
-const EPISODE_COVER_HEIGHT: i32 = 87;
+const EPISODE_COVER_WIDTH: i32 = 208;
+const EPISODE_COVER_HEIGHT: i32 = 117;
 const HOME_MOVIE_LIMIT: usize = 10;
+const MUSIC_ALBUM_PAGE_LIMIT: usize = 200;
 
 fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
     let kind = entry["kind"]
@@ -33,7 +34,7 @@ fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
             ALBUM_COVER_SIZE,
             "okp-audio-x-generic-symbolic",
         )
-    } else if kind == "Episode" {
+    } else if matches!(kind, "Episode" | "Video" | "MusicVideo") {
         (
             EPISODE_COVER_WIDTH,
             EPISODE_COVER_HEIGHT,
@@ -58,7 +59,30 @@ pub(crate) struct HomeMovieItem {
     pub(crate) position: Option<f64>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RemoteMusicAlbum {
+    pub(crate) root_id: String,
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) artist: Option<String>,
+    pub(crate) year: Option<u32>,
+    pub(crate) genres: Vec<String>,
+    pub(crate) overview: Option<String>,
+    pub(crate) has_artwork: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RemoteMusicTrack {
+    pub(crate) id: String,
+    pub(crate) disc: u32,
+    pub(crate) number: Option<u32>,
+    pub(crate) title: String,
+    pub(crate) duration: Option<f64>,
+}
+
 pub(crate) type HomeMoviesHandler = Rc<dyn Fn(&[HomeMovieItem], &HashMap<String, gdk::Texture>)>;
+pub(crate) type MusicAlbumsHandler =
+    Rc<dyn Fn(&[RemoteMusicAlbum], &HashMap<String, gdk::Texture>)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LibrarySort {
@@ -258,6 +282,7 @@ struct Model {
     /// Overview shelves: Continue Watching, then Recently Added.
     overview: Vec<Value>,
     home_movies: Vec<HomeMovieItem>,
+    music_albums: Vec<RemoteMusicAlbum>,
     textures: HashMap<String, gdk::Texture>,
     requested_art: HashSet<String>,
     sort: LibrarySort,
@@ -294,6 +319,7 @@ pub(crate) struct LibrarySurface {
     pending_collection: RefCell<Option<String>>,
     on_played: RefCell<Option<PlayedHandler>>,
     on_home_movies: RefCell<Option<HomeMoviesHandler>>,
+    on_music_albums: RefCell<Option<MusicAlbumsHandler>>,
     status_toast: RefCell<Option<Rc<crate::StatusToast>>>,
     me: RefCell<Weak<LibrarySurface>>,
 }
@@ -520,6 +546,7 @@ impl LibrarySurface {
             pending_collection: RefCell::new(None),
             on_played: RefCell::new(None),
             on_home_movies: RefCell::new(None),
+            on_music_albums: RefCell::new(None),
             status_toast: RefCell::new(None),
             me: RefCell::new(Weak::new()),
         });
@@ -599,6 +626,199 @@ impl LibrarySurface {
     pub(crate) fn set_on_home_movies(&self, handler: HomeMoviesHandler) {
         *self.on_home_movies.borrow_mut() = Some(handler);
         self.notify_home_movies();
+    }
+
+    pub(crate) fn set_on_music_albums(&self, handler: MusicAlbumsHandler) {
+        *self.on_music_albums.borrow_mut() = Some(handler);
+        self.notify_music_albums();
+    }
+
+    fn notify_music_albums(&self) {
+        let handler = self.on_music_albums.borrow().clone();
+        if let Some(handler) = handler {
+            let model = self.model.borrow();
+            handler(&model.music_albums, &model.textures);
+        }
+    }
+
+    fn fetch_music_albums_for_shell(&self, epoch: u64) {
+        let music_roots: Vec<String> = self
+            .model
+            .borrow()
+            .roots
+            .iter()
+            .filter(|r| is_music_collection(r))
+            .filter_map(|r| r["id"].as_str().map(str::to_owned))
+            .collect();
+        let Some(root_id) = music_roots.into_iter().next() else {
+            return;
+        };
+        self.model.borrow_mut().music_albums.clear();
+        self.fetch_music_album_page(epoch, root_id, 0);
+    }
+
+    fn fetch_music_album_page(&self, epoch: u64, root_id: String, offset: u64) {
+        self.send(
+            json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,"music":true}),
+            move |me, reply| {
+                if me.epoch.get() != epoch {
+                    return;
+                }
+                let entries = reply["entries"].as_array().cloned().unwrap_or_default();
+                let mut art_ids = Vec::new();
+                let mut reached_limit = false;
+                {
+                    let mut model = me.model.borrow_mut();
+                    for entry in entries {
+                        if model.music_albums.len() >= MUSIC_ALBUM_PAGE_LIMIT {
+                            reached_limit = true;
+                            break;
+                        }
+                        if entry["kind"] != "MusicAlbum" {
+                            continue;
+                        }
+                        let Some(id) = entry["id"].as_str() else {
+                            continue;
+                        };
+                        if model.music_albums.iter().any(|a| a.id == id) {
+                            continue;
+                        }
+                        let artist = entry["artists"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .filter(|s| !s.is_empty());
+                        let genres = entry["genres"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>();
+                        let overview = entry["overview"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let has_artwork = entry["artwork"] == true;
+                        if has_artwork && !model.textures.contains_key(id) {
+                            art_ids.push(id.to_owned());
+                        }
+                        model.music_albums.push(RemoteMusicAlbum {
+                            root_id: root_id.clone(),
+                            id: id.to_owned(),
+                            title: entry_title(&entry).to_owned(),
+                            artist,
+                            year: entry_year(&entry).and_then(|y| u32::try_from(y).ok()),
+                            genres,
+                            overview,
+                            has_artwork,
+                        });
+                    }
+                }
+                me.notify_music_albums();
+                if !art_ids.is_empty() {
+                    me.fetch_artwork(art_ids);
+                }
+                if !reached_limit && let Some(next_offset) = reply["nextOffset"].as_u64() {
+                    me.fetch_music_album_page(epoch, root_id, next_offset);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn load_music_album_tracks(
+        &self,
+        root_id: String,
+        album_id: String,
+        done: impl FnOnce(Vec<RemoteMusicTrack>) + 'static,
+    ) {
+        self.send(
+            json!({"action":"children","root":root_id,"parent":album_id,"offset":0,"music":true}),
+            move |_me, reply| {
+                let tracks = reply["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|row| row["folder"] != true && row["kind"] == "Audio")
+                    .filter_map(|row| {
+                        let id = row["id"].as_str()?.to_owned();
+                        Some(RemoteMusicTrack {
+                            id,
+                            disc: row["disc"].as_u64().unwrap_or(1) as u32,
+                            number: row["number"].as_u64().and_then(|n| u32::try_from(n).ok()),
+                            title: entry_title(row).to_owned(),
+                            duration: row["duration"].as_f64(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                done(tracks);
+            },
+        );
+    }
+
+    pub(crate) fn play_remote_music_album(
+        &self,
+        root_id: String,
+        album_id: String,
+        tracks: Vec<RemoteMusicTrack>,
+        start_index: usize,
+        shuffle: bool,
+        enqueue_only: bool,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut ordered: Vec<String> = if shuffle {
+            let mut ids: Vec<String> = tracks.into_iter().map(|t| t.id).collect();
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(7);
+            for i in (1..ids.len()).rev() {
+                let j = (seed.wrapping_mul(31).wrapping_add(i * 17)) % (i + 1);
+                ids.swap(i, j);
+            }
+            ids
+        } else {
+            tracks.into_iter().skip(start_index).map(|t| t.id).collect()
+        };
+        if ordered.is_empty() {
+            return;
+        }
+        let first_id = ordered.remove(0);
+        let epoch = self.epoch.get();
+        if enqueue_only {
+            let mut all_ids = Vec::with_capacity(1 + ordered.len());
+            all_ids.push(first_id);
+            all_ids.extend(ordered);
+            self.enqueue_remaining_album_tracks(epoch, root_id, album_id, all_ids, 0);
+            self.show_toast("Added album to Up Next");
+            return;
+        }
+        let r_id = root_id.clone();
+        let a_id = album_id.clone();
+        self.send(
+            json!({"action":"playmusic","root":r_id,"parent":a_id,"id":first_id}),
+            move |me, reply| {
+                if let Some(error) = reply["error"].as_str() {
+                    me.set_notice(Some(error));
+                    me.show_toast(error);
+                    return;
+                }
+                if let Some(stream) = reply["stream"].as_str() {
+                    if me.start_at(MediaLane::Music, stream, 0.0) && !ordered.is_empty() {
+                        me.enqueue_remaining_album_tracks(epoch, root_id, album_id, ordered, 0);
+                    }
+                } else {
+                    me.show_toast("This song is no longer available.");
+                }
+            },
+        );
     }
 
     pub(crate) fn set_status_toast(&self, toast: Rc<crate::StatusToast>) {
@@ -963,6 +1183,7 @@ impl LibrarySurface {
             me.account_label.set_text(&format!("Jellyfin · {user}"));
             me.content.set_visible_child_name("browse");
             me.render_sidebar();
+            me.fetch_music_albums_for_shell(epoch);
             if let Some(pending) = me.pending_collection.borrow_mut().take() {
                 me.open_collection(&pending);
             } else {
@@ -1015,7 +1236,7 @@ impl LibrarySurface {
             .map(|f| f.root.clone())
             .unwrap_or_default();
         let mut selected_row: Option<gtk::ListBoxRow> = None;
-        let overview = sidebar_row("Overview", "okp-document-open-recent-symbolic", "");
+        let overview = sidebar_overview_row(active_root.is_empty());
         if active_root.is_empty() {
             selected_row = Some(overview.clone());
         }
@@ -1477,17 +1698,28 @@ impl LibrarySurface {
             && dur > 0.0
             && pos > 1.0
         {
-            let prog = gtk::ProgressBar::new();
-            prog.add_css_class("okp-recent-progress");
-            prog.set_size_request(cover_w - 12, -1);
-            prog.set_fraction((pos / dur).clamp(0.02, 0.99));
-            prog.set_valign(gtk::Align::End);
-            prog.set_halign(gtk::Align::Fill);
-            prog.set_margin_start(6);
-            prog.set_margin_end(6);
-            prog.set_margin_bottom(6);
-            cover_overlay.add_overlay(&prog);
-            cover_overlay.set_measure_overlay(&prog, false);
+            let frac = pos / dur;
+            if (0.01..0.96).contains(&frac) {
+                let vignette = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                vignette.add_css_class("okp-poster-bottom-vignette");
+                vignette.set_hexpand(true);
+                vignette.set_vexpand(true);
+                vignette.set_can_target(false);
+                cover_overlay.add_overlay(&vignette);
+                cover_overlay.set_measure_overlay(&vignette, false);
+
+                let prog = gtk::ProgressBar::new();
+                prog.add_css_class("okp-recent-progress");
+                prog.set_size_request(cover_w - 12, -1);
+                prog.set_fraction(frac.clamp(0.02, 0.96));
+                prog.set_valign(gtk::Align::End);
+                prog.set_halign(gtk::Align::Fill);
+                prog.set_margin_start(6);
+                prog.set_margin_end(6);
+                prog.set_margin_bottom(6);
+                cover_overlay.add_overlay(&prog);
+                cover_overlay.set_measure_overlay(&prog, false);
+            }
         }
         column.append(&cover_overlay);
         let title = gtk::Label::new(Some(entry_title(entry)));
@@ -1724,6 +1956,7 @@ impl LibrarySurface {
                         return;
                     };
                     let mut movie_hit = false;
+                    let mut music_hit = false;
                     for (id, image) in images {
                         let Some(encoded) = image.as_str() else {
                             continue;
@@ -1739,6 +1972,9 @@ impl LibrarySurface {
                             if model.home_movies.iter().any(|m| &m.id == id) {
                                 movie_hit = true;
                             }
+                            if model.music_albums.iter().any(|a| &a.id == id) {
+                                music_hit = true;
+                            }
                         }
                         if me.epoch.get() == epoch {
                             me.apply_texture(id, &texture);
@@ -1746,6 +1982,9 @@ impl LibrarySurface {
                     }
                     if movie_hit {
                         me.notify_home_movies();
+                    }
+                    if music_hit {
+                        me.notify_music_albums();
                     }
                 },
             );
@@ -1779,6 +2018,50 @@ fn find_picture(widget: &gtk::Widget, id: &str) -> Option<gtk::Picture> {
     None
 }
 
+fn sidebar_overview_row(_selected: bool) -> gtk::ListBoxRow {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let icon = gtk::DrawingArea::new();
+    icon.set_content_width(15);
+    icon.set_content_height(15);
+    icon.set_valign(gtk::Align::Center);
+    icon.set_can_target(false);
+    icon.set_draw_func(|area, cr, w, h| {
+        let color = area.color();
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        let s = f64::min(f64::from(w), f64::from(h));
+        let gap = s * 0.14;
+        let cell = (s - gap - 2.0) / 2.0;
+        let ox = (f64::from(w) - (2.0 * cell + gap)) / 2.0;
+        let oy = (f64::from(h) - (2.0 * cell + gap)) / 2.0;
+        cr.set_line_width(1.35);
+        for (rx, ry) in [
+            (ox, oy),
+            (ox + cell + gap, oy),
+            (ox, oy + cell + gap),
+            (ox + cell + gap, oy + cell + gap),
+        ] {
+            cr.rectangle(rx, ry, cell, cell);
+            let _ = cr.stroke();
+        }
+    });
+    line.append(&icon);
+    let label = gtk::Label::new(Some("Overview"));
+    label.set_xalign(0.0);
+    label.set_width_chars(1);
+    label.set_max_width_chars(18);
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    line.append(&label);
+    let row = gtk::ListBoxRow::new();
+    row.set_child(Some(&line));
+    row.set_widget_name("");
+    row
+}
+
 fn sidebar_row(title: &str, icon: &str, id: &str) -> gtk::ListBoxRow {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let image = gtk::Image::from_icon_name(icon);
@@ -1810,9 +2093,9 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-idle-canvas.is-dark .okp-library-notice { background: alpha(@okp_dark_accent, 0.18); color: @okp_dark_text; }
         .okp-library-signin { padding: 28px; }
         .okp-library-quick-code { font-size: 15px; font-weight: 700; margin-top: 8px; }
-        .okp-library-sidebar { padding: 14px 10px 12px 10px; }
-        .okp-idle-canvas.is-light .okp-library-sidebar { background: linear-gradient(150deg, @okp_light_sidebar_top 0%, @okp_light_sidebar_mid 64%, @okp_light_sidebar_bottom 100%); border-right: 1px solid @okp_light_sidebar_border; color: @okp_light_sidebar_ink; }
-        .okp-idle-canvas.is-dark .okp-library-sidebar { background: linear-gradient(150deg, @okp_dark_sidebar_top 0%, @okp_dark_sidebar_mid 64%, @okp_dark_sidebar_bottom 100%); border-right: 1px solid @okp_dark_sidebar_border; color: @okp_dark_sidebar_ink; }
+        .okp-library-sidebar { padding: 50px 10px 12px 10px; }
+        .okp-idle-canvas.is-light .okp-library-sidebar { background: @okp_light_sidebar_top; border-right: 1px solid @okp_light_sidebar_border; color: @okp_light_sidebar_ink; }
+        .okp-idle-canvas.is-dark .okp-library-sidebar { background: @okp_dark_sidebar_top; border-right: 1px solid @okp_dark_sidebar_border; color: @okp_dark_sidebar_ink; }
         .okp-library-account-label { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; padding: 0 8px 4px 8px; }
         .okp-idle-canvas.is-light .okp-library-account-label { color: @okp_light_sidebar_ink; }
         .okp-idle-canvas.is-dark .okp-library-account-label { color: @okp_dark_sidebar_ink; }
@@ -1828,16 +2111,18 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-idle-canvas.is-light .okp-library-roots > row:hover { background: alpha(@okp_light_text, 0.06); color: @okp_light_text; }
         .okp-idle-canvas.is-dark .okp-library-roots > row:hover { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_text; }
         .okp-idle-canvas.is-light .okp-library-roots > row:selected,
-        .okp-idle-canvas.is-light .okp-library-roots > row:selected:hover { background: @okp_light_sidebar_active_bg; color: @okp_light_text; font-weight: 600; box-shadow: 0 2px 8px alpha(@okp_light_text, 0.09); }
+        .okp-idle-canvas.is-light .okp-library-roots > row:selected:hover { background: @okp_light_sidebar_active_bg; color: @okp_light_link; font-weight: 650; box-shadow: none; }
         .okp-idle-canvas.is-dark .okp-library-roots > row:selected,
-        .okp-idle-canvas.is-dark .okp-library-roots > row:selected:hover { background: @okp_dark_sidebar_active_bg; color: @okp_dark_text; font-weight: 600; }
-        .okp-library-header { padding: 14px 24px 12px 24px; }
+        .okp-idle-canvas.is-dark .okp-library-roots > row:selected:hover { background: @okp_dark_sidebar_active_bg; color: @okp_dark_accent; font-weight: 650; }
+        .okp-library-header { padding: 52px 24px 12px 24px; }
         .okp-library-heading { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
         .okp-idle-canvas.is-light .okp-library-heading { color: @okp_light_text; }
         .okp-idle-canvas.is-dark .okp-library-heading { color: @okp_dark_text; }
-        .okp-library-search { min-height: 32px; margin: 0; padding: 0 10px; border-radius: 8px; font-size: 13px; }
-        .okp-idle-canvas.is-light .okp-library-search { background: @okp_light_surface_raised; border: 1px solid alpha(@okp_light_border_subtle, 0.90); color: @okp_light_text; }
+        .okp-library-search { min-height: 34px; margin: 0; padding: 0 10px; border-radius: 8px; font-size: 13px; }
+        .okp-idle-canvas.is-light .okp-library-search { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
         .okp-idle-canvas.is-dark .okp-library-search { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
+        .okp-idle-canvas.is-light .okp-library-search placeholder { color: alpha(@okp_light_text_muted, 0.92); }
+        .okp-idle-canvas.is-dark .okp-library-search placeholder { color: alpha(@okp_dark_text_muted, 0.90); }
         .okp-idle-canvas.is-light .okp-library-search:focus-within { border-color: @okp_light_focus; }
         .okp-idle-canvas.is-dark .okp-library-search:focus-within { border-color: @okp_dark_focus; }
         .okp-library-status { padding: 20px 24px; }
@@ -1848,7 +2133,7 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-library-cover-placeholder { border-radius: 0; border: none; }
         .okp-idle-canvas.is-light .okp-library-cover-placeholder { background: @okp_light_surface_raised; }
         .okp-idle-canvas.is-dark .okp-library-cover-placeholder { background: @okp_dark_surface_raised; }
-        dropdown.okp-library-sort > button { min-height: 30px; padding: 0 12px; border-radius: 999px; font-size: 12.5px; font-weight: 500; box-shadow: none; transition: background-color 140ms ease, border-color 140ms ease; }
+        dropdown.okp-library-sort > button { min-height: 34px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; box-shadow: none; transition: background-color 140ms ease, border-color 140ms ease; }
         .okp-idle-canvas.is-light dropdown.okp-library-sort > button { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
         .okp-idle-canvas.is-dark dropdown.okp-library-sort > button { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
         .okp-idle-canvas.is-light dropdown.okp-library-sort > button:hover { background: @okp_light_selected; }

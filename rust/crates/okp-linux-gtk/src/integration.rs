@@ -39,15 +39,16 @@ pub(crate) fn settings_integration_section(
 
     section.append(&status);
 
-    let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.add_css_class("okp-settings-action-row");
     actions.set_halign(gtk::Align::End);
 
-    let primary = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    primary.set_halign(gtk::Align::End);
-
+    let all_default = snapshot.default_key_mimes >= LINUX_KEY_MEDIA_MIME_TYPES.len();
     let make_default = gtk::Button::with_label("Make Default");
     make_default.add_css_class("okp-settings-button");
+    if !all_default {
+        make_default.add_css_class("okp-settings-primary-button");
+    }
     make_default.set_sensitive(snapshot.xdg_mime_available);
     make_default.set_tooltip_text(Some("Use Default Apps to choose another player later."));
     let make_default_status = status.clone();
@@ -74,9 +75,13 @@ pub(crate) fn settings_integration_section(
         let snapshot = LinuxIntegrationSnapshot::capture();
         desktop_row.show(&snapshot);
         make_default_scheme_row.show(snapshot.uri_scheme);
+        if snapshot.default_key_mimes >= LINUX_KEY_MEDIA_MIME_TYPES.len() {
+            button.remove_css_class("okp-settings-primary-button");
+        } else {
+            button.add_css_class("okp-settings-primary-button");
+        }
         button.set_sensitive(true);
     });
-    primary.append(&make_default);
 
     let default_apps = gtk::Button::with_label("Default Apps");
     default_apps.add_css_class("okp-settings-button");
@@ -92,11 +97,6 @@ pub(crate) fn settings_integration_section(
             default_apps_toast.show("Could not open Default Apps");
         }
     });
-    primary.append(&default_apps);
-    actions.append(&primary);
-
-    let secondary = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    secondary.set_halign(gtk::Align::End);
 
     let refresh = gtk::Button::with_label("Refresh Database");
     refresh.add_css_class("okp-settings-button");
@@ -113,7 +113,6 @@ pub(crate) fn settings_integration_section(
             refresh_toast.show("Desktop database refresh failed");
         }
     });
-    secondary.append(&refresh);
 
     let copy = gtk::Button::with_label("Copy Diagnostics");
     copy.add_css_class("okp-settings-button");
@@ -129,8 +128,10 @@ pub(crate) fn settings_integration_section(
             copy_toast.show("Diagnostics copied");
         }
     });
-    secondary.append(&copy);
-    actions.append(&secondary);
+    actions.append(&copy);
+    actions.append(&refresh);
+    actions.append(&default_apps);
+    actions.append(&make_default);
 
     section.append(&actions);
     section
@@ -639,6 +640,7 @@ fn uri_links_toggle_row(
     let state_label = gtk::Label::new(Some(if active { "On" } else { "Off" }));
     state_label.add_css_class("okp-settings-state-pill");
     state_label.set_valign(gtk::Align::Center);
+    state_label.set_visible(false);
     row.append(&state_label);
 
     let toggle = settings_switch_button(active, &title);

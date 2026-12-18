@@ -2119,15 +2119,17 @@ pub(crate) fn connect_state_poll(
             let meta_display = if let Some((number, ref chapter_title)) = active_chapter {
                 format!("Ch. {number} · {chapter_title}")
             } else if let Some(dims) = state_ref.current_video_dimensions {
-                if state_ref.current_url.is_some() {
-                    format!("Stream · {} × {}", dims.width, dims.height)
+                if dims.height >= 2000 || dims.width >= 3800 {
+                    "4K".to_owned()
+                } else if dims.height >= 1000 || dims.width >= 1900 {
+                    "1080p".to_owned()
+                } else if dims.height >= 700 || dims.width >= 1200 {
+                    "720p".to_owned()
                 } else {
-                    format!("Local · {} × {}", dims.width, dims.height)
+                    format!("{}p", dims.height)
                 }
             } else if state_ref.current_url.is_some() {
                 "Stream".to_owned()
-            } else if state_ref.current_file.is_some() {
-                "Local file".to_owned()
             } else {
                 String::new()
             };
@@ -2289,7 +2291,7 @@ pub(crate) fn connect_state_poll(
                 }));
             controls
                 .speed_button
-                .set_label(&format_speed(playback.speed.unwrap_or(1.0)));
+                .set_label(&format_osc_speed(playback.speed.unwrap_or(1.0)));
             update_fullscreen_button(&controls.fullscreen_button, window.is_fullscreen());
             controls.seek.set_sensitive(has_media && duration > 0.0);
 
@@ -2347,7 +2349,7 @@ pub(crate) fn connect_state_poll(
                 .play_button
                 .set_icon_name("okp-media-playback-start-symbolic");
             controls.play_button.set_tooltip_text(Some("Play (Space)"));
-            controls.speed_button.set_label("1.00×");
+            controls.speed_button.set_label("1×");
             update_fullscreen_button(&controls.fullscreen_button, window.is_fullscreen());
             controls.seek.set_sensitive(false);
             updating_seek.set(true);

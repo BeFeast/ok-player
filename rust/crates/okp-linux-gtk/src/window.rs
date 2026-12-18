@@ -1726,10 +1726,22 @@ impl PlayerWindowChrome {
     pub(crate) fn set_title(&self, title: &str) {
         self.title_label.set_text(title);
         let has_title = !title.is_empty();
-        // Title lives solely in the bottom OSC (Player III / modern player hygiene);
-        // keep the top strip minimal with browse pills on the left and window controls right.
         self.media_icon.set_visible(false);
-        self.title_label.set_visible(false);
+        self.title_label.set_visible(has_title);
+        let wide = self
+            .bar
+            .root()
+            .and_downcast::<gtk::Window>()
+            .map(|w| {
+                if w.width() > 0 {
+                    w.width()
+                } else {
+                    w.default_width()
+                }
+            })
+            .unwrap_or(0)
+            >= 1080;
+        self.title_label.set_visible(has_title && wide);
         self.browse_nav.set_visible(has_title);
     }
 
@@ -1793,6 +1805,9 @@ pub(crate) fn build_player_window_chrome(
     let title_content = gtk::Box::new(gtk::Orientation::Horizontal, 9);
     title_content.add_css_class("okp-top-chrome-motion");
     title_content.add_css_class("okp-window-title-content");
+    title_content.set_halign(gtk::Align::Center);
+    title_content.set_hexpand(true);
+    title_content.set_valign(gtk::Align::Center);
     // The browse pills sit outside the drag zone, directly in the bar, so a click on them is
     // never seen by the window-move gesture.
     let browse_nav = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -1821,13 +1836,29 @@ pub(crate) fn build_player_window_chrome(
     media_icon.set_visible(false);
     let title_label = gtk::Label::new(None);
     title_label.add_css_class("okp-window-media-title");
+    title_label.add_css_class("okp-video-title-capsule");
     title_label.set_ellipsize(pango::EllipsizeMode::End);
-    title_label.set_xalign(0.0);
+    title_label.set_max_width_chars(56);
+    title_label.set_xalign(0.5);
+    title_label.set_halign(gtk::Align::Center);
+    title_label.set_valign(gtk::Align::Center);
     title_label.set_visible(false);
     title_content.append(&media_icon);
     title_content.append(&title_label);
     drag_zone.append(&title_content);
     connect_player_window_drag(&drag_zone, window);
+    {
+        let title_watch = title_label.clone();
+        window.connect_notify_local(Some("default-width"), move |win, _| {
+            let has_text = !title_watch.text().is_empty();
+            let w = if win.width() > 0 {
+                win.width()
+            } else {
+                win.default_width()
+            };
+            title_watch.set_visible(has_text && w >= 1080);
+        });
+    }
     bar.append(&drag_zone);
 
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -3248,7 +3279,8 @@ pub(crate) fn build_empty_surface(
     let nav = idle_navigation_bar(window, Rc::clone(&state), Rc::clone(&status_toast));
     // Empty bar space moves the window past a small threshold; its buttons never do.
     connect_player_window_drag(&nav.bar, window);
-    content_column.append(&nav.bar);
+    nav.bar.set_halign(gtk::Align::Fill);
+    nav.bar.set_valign(gtk::Align::Start);
 
     let stack = gtk::Stack::new();
     stack.add_css_class("okp-idle-stack");
@@ -3279,7 +3311,16 @@ pub(crate) fn build_empty_surface(
     library.set_status_toast(Rc::clone(&status_toast));
     stack.add_named(&library.page, Some("library"));
     stack.set_visible_child_name("welcome");
-    content_column.append(&stack);
+
+    // Overlay nav.bar above the stack so Home's hero bleeds full-bleed to y = 0 behind
+    // the top-right utility controls while subpages carry their own top clearance.
+    let content_overlay = gtk::Overlay::new();
+    content_overlay.set_hexpand(true);
+    content_overlay.set_vexpand(true);
+    content_overlay.set_child(Some(&stack));
+    content_overlay.add_overlay(&nav.bar);
+    content_overlay.set_measure_overlay(&nav.bar, false);
+    content_column.append(&content_overlay);
     let music_bar = music.bar.clone();
     content_column.append(&music_bar);
 
@@ -3306,6 +3347,8 @@ pub(crate) fn build_empty_surface(
         top_back_button: nav.back_button.clone(),
         nav_browse_label: nav.browse_label.clone(),
         nav_center_pills: nav.center_pills.clone(),
+        top_search_button: nav.util_search_button.clone(),
+        top_settings_button: nav.settings_button.clone(),
         top_private_button: nav.util_private_button.clone(),
         sidebar_home_button: sidebar.home_button.clone(),
         sidebar_movies_button: sidebar.movies_button.clone(),
@@ -3386,23 +3429,13 @@ pub(crate) fn build_empty_surface(
                 }
             });
         }
-        for home_btn in [
-            &nav.home_button,
-            &sidebar.home_button,
-            &nav.menu_home,
-            &sidebar.menu_home,
-        ] {
+        for home_btn in [&nav.home_button, &sidebar.home_button, &nav.menu_home] {
             let home_surface = surface.clone();
             home_btn.connect_clicked(move |_| {
                 home_surface.show_welcome();
             });
         }
-        for movies_btn in [
-            &nav.movies_button,
-            &sidebar.movies_button,
-            &nav.menu_movies,
-            &sidebar.menu_movies,
-        ] {
+        for movies_btn in [&nav.movies_button, &sidebar.movies_button, &nav.menu_movies] {
             let movies_surface = surface.clone();
             movies_btn.connect_clicked(move |_| {
                 movies_surface.library.open_collection("movies");
@@ -3413,7 +3446,6 @@ pub(crate) fn build_empty_surface(
             &nav.history_button,
             &sidebar.history_button,
             &nav.menu_history,
-            &sidebar.menu_history,
             &nav.util_search_button,
         ] {
             let hist_surface = surface.clone();
@@ -3432,7 +3464,6 @@ pub(crate) fn build_empty_surface(
             &nav.music_button,
             &sidebar.music_button,
             &nav.menu_music,
-            &sidebar.menu_music,
             &nav.util_queue_button,
         ] {
             let music_surface = surface.clone();
@@ -3444,7 +3475,6 @@ pub(crate) fn build_empty_surface(
             &nav.library_button,
             &sidebar.library_button,
             &nav.menu_library,
-            &sidebar.menu_library,
             &nav.util_library_button,
         ] {
             let library_surface = surface.clone();
@@ -3473,6 +3503,13 @@ pub(crate) fn build_empty_surface(
             let movies_surface = surface.clone();
             library.set_on_home_movies(Rc::new(move |movies, textures| {
                 movies_surface.set_home_movies(movies.to_vec(), textures.clone());
+            }));
+        }
+        {
+            music.set_library(&library);
+            let music_ref = Rc::clone(&music);
+            library.set_on_music_albums(Rc::new(move |albums, textures| {
+                music_ref.set_remote_albums(albums.to_vec(), textures.clone());
             }));
         }
         // Direct Play hands the window to the stream: a film closes the browser, a song

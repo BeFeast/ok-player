@@ -1251,6 +1251,8 @@ struct EmptySurface {
     top_back_button: gtk::Button,
     nav_browse_label: gtk::Label,
     nav_center_pills: gtk::Box,
+    top_search_button: gtk::Button,
+    top_settings_button: gtk::Button,
     top_private_button: gtk::ToggleButton,
     sidebar_home_button: gtk::Button,
     sidebar_movies_button: gtk::Button,

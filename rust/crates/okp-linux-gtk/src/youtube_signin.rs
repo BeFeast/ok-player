@@ -172,6 +172,7 @@ fn run_sign_in_flow() -> SignInResult {
     if let Err(err) = fs::create_dir_all(&profile_dir) {
         return SignInResult::Failed(format!("Could not create sign-in profile directory: {err}"));
     }
+    prepare_profile_dir(&profile_dir);
     let cookies_path = managed_cookies_file_path();
     let port = match pick_free_loopback_port() {
         Ok(port) => port,
@@ -208,7 +209,7 @@ fn run_sign_in_flow() -> SignInResult {
                 .filter(|refetched| has_youtube_sign_in(refetched, unix_now()))
                 .unwrap_or(cookies);
             let write_result = write_cookies_file_atomic(&cookies_path, &final_cookies);
-            stop_child(&mut child);
+            graceful_close_browser(&ws_url, &mut child);
             return match write_result {
                 Ok(()) => SignInResult::SignedIn { cookies_path },
                 Err(err) => SignInResult::Failed(format!("Could not save cookies file: {err}")),
@@ -226,15 +227,51 @@ fn pick_free_loopback_port() -> std::io::Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+fn prepare_profile_dir(profile_dir: &Path) {
+    // Helium (and Chromium forks) can show a blank `--app` window on a fresh profile
+    // before the First Run sentinel exists; create it upfront and clear stale locks.
+    let sentinel = profile_dir.join("First Run");
+    if !sentinel.exists() {
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(sentinel);
+    }
+    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let path = profile_dir.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) fn clear_dedicated_profile() {
+    let dir = dedicated_profile_dir();
+    if dir.ends_with("ok-player/youtube-profile") && dir.exists() {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+fn build_sign_in_args(profile_dir: &Path, port: u16) -> Vec<String> {
+    vec![
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--remote-debugging-address=127.0.0.1".to_owned(),
+        format!("--remote-debugging-port={port}"),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-extensions".to_owned(),
+        "--disable-sync".to_owned(),
+        "--new-window".to_owned(),
+        "--window-size=560,760".to_owned(),
+        SIGN_IN_URL.to_owned(),
+    ]
+}
+
 fn spawn_sign_in_browser(binary: &Path, profile_dir: &Path, port: u16) -> std::io::Result<Child> {
     Command::new(binary)
-        .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg("--remote-debugging-address=127.0.0.1")
-        .arg(format!("--remote-debugging-port={port}"))
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--window-size=520,720")
-        .arg(format!("--app={SIGN_IN_URL}"))
+        .args(build_sign_in_args(profile_dir, port))
+        .env_remove("HELIUM_USER_FLAGS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -313,6 +350,23 @@ fn write_cookies_file_atomic(path: &Path, cookies: &[WebCookie]) -> std::io::Res
     Ok(())
 }
 
+fn graceful_close_browser(ws_url: &str, child: &mut Child) {
+    if let Ok((mut socket, _)) = tungstenite::connect(ws_url) {
+        let _ = socket.send(tungstenite::Message::Text(
+            r#"{"id":2,"method":"Browser.close"}"#.into(),
+        ));
+        let _ = socket.close(None);
+    }
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    stop_child(child);
+}
+
 fn stop_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -378,5 +432,19 @@ mod tests {
         assert!(parsed[1].http_only);
         assert_eq!(parsed[1].expires, None);
         assert!(has_youtube_sign_in(&parsed, 1_800_000_000));
+    }
+
+    #[test]
+    fn sign_in_args_use_clean_window_without_app_mode_or_extensions() {
+        let args = build_sign_in_args(Path::new("/tmp/yt-profile"), 41234);
+        assert!(args.iter().any(|a| a == "--new-window"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--disable-extensions"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--disable-sync"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--no-first-run"), "{args:?}");
+        assert!(
+            args.iter().all(|a| !a.starts_with("--app=")),
+            "must not use --app=: {args:?}"
+        );
+        assert_eq!(args.last().map(String::as_str), Some(SIGN_IN_URL));
     }
 }

@@ -125,6 +125,26 @@ fn entry(row: &Value, is_folder: bool) -> Option<Value> {
             .as_u64()
             .map(|n| n as f64 / 10_000_000.0)
             .into();
+        let genres = row["Genres"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(8)
+            .collect::<Vec<_>>();
+        if !genres.is_empty() {
+            node["genres"] = json!(genres);
+        }
+        if let Some(overview) = row["Overview"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let capped: String = overview.chars().take(2000).collect();
+            node["overview"] = json!(capped);
+        }
     }
     Some(node)
 }
@@ -200,7 +220,7 @@ impl Libraries {
             (
                 "fields",
                 if music {
-                    "Genres,Tags,CustomRating,ParentId"
+                    "Overview,Genres,Tags,CustomRating,ParentId"
                 } else {
                     "Overview,Genres,MediaSourceCount,Tags,CustomRating,ParentId,ProviderIds"
                 },

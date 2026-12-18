@@ -879,12 +879,12 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
         // crushing or mid-word truncation.
         let thumb_overlay = gtk::Overlay::new();
         thumb_overlay.add_css_class("okp-chapter-thumb");
-        thumb_overlay.set_size_request(100, 56);
+        thumb_overlay.set_size_request(92, 52);
         thumb_overlay.set_halign(gtk::Align::Start);
         thumb_overlay.set_valign(gtk::Align::Center);
         thumb_overlay.set_hexpand(false);
         thumb_overlay.set_overflow(gtk::Overflow::Hidden);
-        picture.set_size_request(100, 56);
+        picture.set_size_request(92, 52);
         picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::Cover);
         thumb_overlay.set_child(Some(&picture));

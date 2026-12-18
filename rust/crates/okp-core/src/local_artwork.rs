@@ -191,6 +191,22 @@ impl<'a> LocalPoster<'a> {
     }
 }
 
+/// Extract raw embedded cover art bytes from a local audio file (ID3v2 APIC,
+/// FLAC METADATA_BLOCK_PICTURE, or MP4/M4A covr) without invoking a decoder.
+pub fn embedded_picture_bytes(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_absolute()
+        || path.components().any(|part| part == Component::ParentDir)
+        || media_formats::is_hidden_file(path)
+        || !media_formats::is_audio(path)
+    {
+        return None;
+    }
+    let meta = path.symlink_metadata().ok()?;
+    let revision = Revision::from(meta)?;
+    let file = revision.open(path)?;
+    embedded::picture(file)
+}
+
 fn local_directory(parent: &Path) -> bool {
     #[cfg(target_os = "macos")]
     if !local_mount(parent) {

@@ -203,7 +203,7 @@ fn draw_timeline_rail(
     } else {
         TIMELINE_RAIL_HEIGHT
     };
-    let thumb_diameter = if snapshot.hovered { 13.0 } else { 10.0 };
+    let thumb_diameter = if snapshot.hovered { 13.0 } else { 12.0 };
     let rail_center_y = geometry.trough.center_y();
     let rail_y = rail_center_y - rail_height / 2.0;
     let trough = TimelineLayerGeometry {
@@ -224,7 +224,6 @@ fn draw_timeline_rail(
 
     let is_dark = palette::active_palette().is_dark();
     let (trough_r, trough_g, trough_b) = palette::active_surface_color("text").unit();
-    let (canvas_r, canvas_g, canvas_b) = palette::active_surface_color("canvas").unit();
     fill_timeline_layer(
         cr,
         trough,
@@ -309,25 +308,15 @@ fn draw_timeline_rail(
         }
         let fraction = ((mark.time - lower) / range).clamp(0.0, 1.0);
         let x = trough.x + trough.width * fraction;
-        let on_played = x <= geometry.thumb_center_x;
         let mark_amber = (mark_red, mark_green, mark_blue, 0.96);
-        let notch_color = if on_played {
-            if is_dark {
-                (canvas_r, canvas_g, canvas_b, 0.85)
-            } else {
-                (1.0, 1.0, 1.0, 0.86)
-            }
+        let notch_color = if is_dark {
+            (15.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.96)
         } else {
-            (
-                trough_r,
-                trough_g,
-                trough_b,
-                if is_dark { 0.48 } else { 0.34 },
-            )
+            (244.0 / 255.0, 248.0 / 255.0, 253.0 / 255.0, 0.98)
         };
         let (mark_width, mark_height, color, label) = match mark.kind {
-            TimelineMarkKind::Chapter => (2.0, rail_height + 3.0, notch_color, None),
-            TimelineMarkKind::Interval => (1.5, rail_height + 1.5, notch_color, None),
+            TimelineMarkKind::Chapter => (2.0, rail_height, notch_color, None),
+            TimelineMarkKind::Interval => (1.5, rail_height, notch_color, None),
             TimelineMarkKind::Bookmark => (3.0, 9.0, mark_amber, None),
             TimelineMarkKind::AbStart => (3.0, 9.0, mark_amber, Some("A")),
             TimelineMarkKind::AbEnd => (3.0, 9.0, mark_amber, Some("B")),
@@ -1330,9 +1319,9 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
             if state.is_muted() {
                 0.34
             } else if is_dark {
-                0.86
+                0.88
             } else {
-                0.78
+                0.80
             },
         );
         cr.move_to(3.0, y);
@@ -1342,8 +1331,12 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
     if state.is_boosted() && !state.is_muted() {
         let fill_end = volume_fill_end(width, state);
         if fill_end > unity_x + 0.5 {
-            let (red, green, blue) = palette::active_surface_color("warning").unit();
-            cr.set_source_rgb(red, green, blue);
+            // Vivid clean amber strictly on the >100% boost segment.
+            if is_dark {
+                cr.set_source_rgb(0.984, 0.749, 0.141); // #FBBF24
+            } else {
+                cr.set_source_rgb(0.851, 0.467, 0.024); // #D97706
+            }
             // Butt cap keeps the overboost stroke from bleeding left of unity behind the knob.
             cr.set_line_cap(cairo::LineCap::Butt);
             cr.move_to(unity_x, y);
@@ -1353,10 +1346,31 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
         }
     }
 
-    let marker_x = unity_x;
-    cr.set_source_rgba(ink_r, ink_g, ink_b, if is_dark { 0.45 } else { 0.34 });
-    cr.rectangle(marker_x - 0.5, 1.0, 1.0, f64::from(height - 2));
+    // Flush internal 2px cutout notch strictly inside the track height (zero protrusion).
+    let half_track = f64::from(VOLUME_TRACK_HEIGHT) / 2.0;
+    if is_dark {
+        cr.set_source_rgba(15.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.96);
+    } else {
+        cr.set_source_rgba(244.0 / 255.0, 248.0 / 255.0, 253.0 / 255.0, 0.98);
+    }
+    cr.rectangle(
+        unity_x - 1.0,
+        y - half_track,
+        2.0,
+        f64::from(VOLUME_TRACK_HEIGHT),
+    );
     let _ = cr.fill();
+}
+
+pub(crate) fn format_osc_speed(speed: f64) -> String {
+    let rounded = (speed * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 0.005 {
+        format!("{}×", rounded.round() as i64)
+    } else if ((rounded * 10.0) - (rounded * 10.0).round()).abs() < 0.005 {
+        format!("{rounded:.1}×")
+    } else {
+        format!("{rounded:.2}×")
+    }
 }
 
 /// The capsule track the pointer maps through and the fills are drawn on.
@@ -1505,7 +1519,7 @@ pub(crate) fn build_controls(
     audio_button.update_property(&[gtk::accessible::Property::Label("Audio tracks / output")]);
     audio_button.set_sensitive(false);
 
-    let speed_button = gtk::MenuButton::builder().label("1.00×").build();
+    let speed_button = gtk::MenuButton::builder().label("1×").build();
     speed_button.set_has_frame(false);
     speed_button.add_css_class("okp-control-button");
     speed_button.add_css_class("okp-speed-chip");
