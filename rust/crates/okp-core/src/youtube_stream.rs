@@ -12,7 +12,10 @@
 //! per-scope non-Private warm caching.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, Weak};
 use std::thread;
@@ -20,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+use crate::replay_handoff::{FileRevision, file_revision_from_metadata, open_regular_nofollow};
 use crate::youtube_open::host_matches_domain;
 
 /// Ignore the normal tail and the stale position a seek to the end
@@ -899,6 +903,69 @@ pub fn handoff_refusal(uris: &[String]) -> Option<u16> {
         .find_map(|uri| map.get(uri).map(|(status, _)| *status))
 }
 
+/// Snapshot of active stream count and foreground fetch demand for a set of
+/// `okpyt://` handoff URIs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamActivity {
+    pub active_streams: usize,
+    pub foreground_in_flight: bool,
+}
+
+/// Inspect active stream count and foreground fetch pressure for `uris` without
+/// blocking on network I/O.
+#[must_use]
+pub fn handoff_activity(uris: &[String]) -> StreamActivity {
+    if uris.is_empty() {
+        return StreamActivity::default();
+    }
+    let mut cores: Vec<Arc<StreamCore>> = Vec::new();
+    {
+        let pending = PENDING_HANDOFFS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for uri in uris {
+            if let Some(item) = pending.get(uri)
+                && !cores.iter().any(|c| Arc::ptr_eq(c, &item.core))
+            {
+                cores.push(Arc::clone(&item.core));
+            }
+        }
+    }
+    {
+        let active = ACTIVE_STREAMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for uri in uris {
+            if let Some(weak) = active.get(uri)
+                && let Some(core) = weak.upgrade()
+                && !cores.iter().any(|c| Arc::ptr_eq(c, &core))
+            {
+                cores.push(core);
+            }
+        }
+    }
+    let mut activity = StreamActivity::default();
+    for core in cores {
+        if core.is_cancelled() {
+            continue;
+        }
+        let state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            continue;
+        }
+        activity.active_streams += 1;
+        if !activity.foreground_in_flight
+            && state.in_flight.iter().any(|flight| {
+                !matches!(flight.flight, Flight::Readahead(_))
+                    && flight.flight.current(state.seek_gen)
+            })
+        {
+            activity.foreground_in_flight = true;
+        }
+    }
+    activity
+}
+
 /// Handle for cancelling a `YoutubeStream` without blocking on active I/O.
 #[derive(Clone)]
 pub struct CancelHandle {
@@ -1115,6 +1182,52 @@ impl StreamState {
     }
 }
 
+struct LocalStreamBacking {
+    file: File,
+    expected_len: u64,
+}
+
+fn read_backing_slice(file: &mut File, offset: u64, out: &mut [u8]) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        loop {
+            match file.read_at(out, offset) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset))?;
+        loop {
+            match file.read(out) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+}
+
+fn read_exact_backing_at(file: &mut File, mut offset: u64, mut out: &mut [u8]) -> io::Result<()> {
+    while !out.is_empty() {
+        let n = read_backing_slice(file, offset, out)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading local stream backing",
+            ));
+        }
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "backing offset overflow"))?;
+        out = &mut out[n..];
+    }
+    Ok(())
+}
+
 struct StreamCore {
     uri: String,
     spec: StreamSpec,
@@ -1123,6 +1236,9 @@ struct StreamCore {
     condvar: Arc<Condvar>,
     atomic_size: Arc<AtomicI64>,
     terminal_http_status: AtomicU16,
+    warm_fraction_snapshotted: AtomicBool,
+    has_local_backing: AtomicBool,
+    local_backing: Mutex<Option<LocalStreamBacking>>,
     state: Mutex<StreamState>,
 }
 
@@ -1131,7 +1247,11 @@ impl StreamCore {
     // lock used to publish the result, including HTTP errors and EOF.
     fn state_for(&self, flight: Flight) -> Option<std::sync::MutexGuard<'_, StreamState>> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        (!state.closed && !self.is_cancelled() && flight.current(state.seek_gen)).then_some(state)
+        (!state.closed
+            && !self.is_cancelled()
+            && !self.has_local_backing.load(Ordering::Acquire)
+            && flight.current(state.seek_gen))
+        .then_some(state)
     }
 
     fn evict_warm_snapshot(&self) {
@@ -1162,12 +1282,15 @@ impl StreamCore {
     }
 
     fn wait_cancellable(&self, dur: Duration) -> bool {
-        if self.is_cancelled() {
+        if self.is_cancelled() || self.has_local_backing.load(Ordering::Acquire) {
             return false;
         }
         let deadline = Instant::now() + dur;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while !self.is_cancelled() && !state.closed {
+        while !self.is_cancelled()
+            && !self.has_local_backing.load(Ordering::Acquire)
+            && !state.closed
+        {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return true;
@@ -1284,6 +1407,10 @@ impl StreamCore {
         let mut cache = WARM_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if self.terminal_http_status.load(Ordering::Acquire) == 0 {
             cache.insert(key, blocks, total_size);
+            if !finalize && playback_fraction.is_some() {
+                self.warm_fraction_snapshotted
+                    .store(true, Ordering::Release);
+            }
         }
     }
 }
@@ -1378,6 +1505,368 @@ static PENDING_HANDOFFS: LazyLock<Mutex<HashMap<String, PendingHandoff>>> =
     LazyLock::new(Mutex::default);
 static ACTIVE_STREAMS: LazyLock<Mutex<HashMap<String, Weak<StreamCore>>>> =
     LazyLock::new(Mutex::default);
+
+/// Snapshot warm-cache heads and playback-anchored resume windows for active
+/// `okpyt://` URIs and freeze idle readahead without cancelling or closing
+/// active readers.
+pub fn snapshot_warm_handoffs(uris: &[String], playback_fraction: Option<f64>) {
+    if uris.is_empty() {
+        return;
+    }
+    let mut cores: Vec<Arc<StreamCore>> = Vec::new();
+    {
+        let mut active = ACTIVE_STREAMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        active.retain(|_, weak| weak.strong_count() > 0);
+        for uri in uris {
+            if let Some(weak) = active.get(uri)
+                && let Some(core) = weak.upgrade()
+                && !cores.iter().any(|c| Arc::ptr_eq(c, &core))
+            {
+                cores.push(core);
+            }
+        }
+    }
+    for core in cores {
+        if core.is_cancelled() {
+            continue;
+        }
+        {
+            let mut state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.closed {
+                continue;
+            }
+            state.readahead_cursor = None;
+        }
+        core.condvar.notify_all();
+        core.save_warm_snapshot(None, playback_fraction, false);
+    }
+}
+
+/// Off-thread verified local backing descriptor ready for O(1) atomic commit
+/// via [`commit_verified_local_backings`].
+pub struct VerifiedLocalStreamBacking {
+    uri: String,
+    core: Arc<StreamCore>,
+    file: File,
+    expected_len: u64,
+    expected_revision: FileRevision,
+    verified_ranges: Vec<(u64, usize)>,
+}
+
+impl VerifiedLocalStreamBacking {
+    #[must_use]
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    #[must_use]
+    pub fn stream_url(&self) -> &str {
+        &self.core.spec.url
+    }
+
+    #[must_use]
+    pub fn expected_revision(&self) -> FileRevision {
+        self.expected_revision
+    }
+}
+
+impl fmt::Debug for VerifiedLocalStreamBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedLocalStreamBacking")
+            .field("uri", &self.uri)
+            .field("stream_url", &self.core.spec.url)
+            .field("expected_len", &self.expected_len)
+            .field("expected_revision", &self.expected_revision)
+            .field("verified_ranges_len", &self.verified_ranges.len())
+            .finish()
+    }
+}
+
+/// Outcome of [`commit_verified_local_backings`].
+#[derive(Debug)]
+pub enum CommitBackingsOutcome {
+    Committed,
+    NeedsReverify(Vec<VerifiedLocalStreamBacking>),
+    Ineligible,
+}
+
+fn verify_file_handle_revision(file: &File, expected_revision: &FileRevision) -> bool {
+    file.metadata().is_ok_and(|meta| {
+        meta.file_type().is_file() && file_revision_from_metadata(&meta) == *expected_revision
+    })
+}
+
+fn is_stream_eligible_for_local_backing(
+    core: &StreamCore,
+    state: &StreamState,
+    expected_len: u64,
+) -> bool {
+    expected_len > 0
+        && !core.is_cancelled()
+        && !core.has_local_backing.load(Ordering::Acquire)
+        && !state.closed
+        && state.terminal_error.is_none()
+        && state.total_size == Some(expected_len)
+        && !state.blocks.is_empty()
+        && state.blocks.iter().any(|b| b.base == 0)
+}
+
+fn verify_pending_blocks_against_file(
+    core: &StreamCore,
+    file: &mut File,
+    expected_revision: &FileRevision,
+    verified_ranges: &mut Vec<(u64, usize)>,
+    cancelled: &AtomicBool,
+    max_rounds: usize,
+) -> bool {
+    let expected_len = expected_revision.len;
+    let mut scratch = Vec::new();
+    for round in 0..max_rounds.max(1) {
+        if cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let pending_blocks: Vec<(u64, Vec<u8>)> = {
+            let state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !is_stream_eligible_for_local_backing(core, &state, expected_len) {
+                return false;
+            }
+            state
+                .blocks
+                .iter()
+                .filter(|b| !verified_ranges.contains(&(b.base, b.data.len())))
+                .map(|b| (b.base, b.data.clone()))
+                .collect()
+        };
+
+        if pending_blocks.is_empty() {
+            return verify_file_handle_revision(file, expected_revision);
+        }
+
+        for (base, expected_bytes) in pending_blocks {
+            if cancelled.load(Ordering::Acquire) {
+                return false;
+            }
+            if base.saturating_add(expected_bytes.len() as u64) > expected_len {
+                return false;
+            }
+            scratch.resize(expected_bytes.len(), 0);
+            if read_exact_backing_at(file, base, &mut scratch).is_err() {
+                return false;
+            }
+            if scratch.as_slice() != expected_bytes.as_slice() {
+                return false;
+            }
+            verified_ranges.push((base, expected_bytes.len()));
+        }
+
+        if !verify_file_handle_revision(file, expected_revision) {
+            return false;
+        }
+        if round + 1 == max_rounds {
+            return true;
+        }
+    }
+    false
+}
+
+/// Open and verify a local file off the session thread against all cached
+/// blocks of active stream `uri` without mutating stream state.
+///
+/// Intended to run on a background worker thread (`okp-handoff-prep`).
+pub fn verify_local_backing_for_uri(
+    uri: &str,
+    local_path: &Path,
+    expected_revision: &FileRevision,
+    stream_url: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Option<VerifiedLocalStreamBacking> {
+    if expected_revision.len == 0 || cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    let core = {
+        let mut active = ACTIVE_STREAMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        active.retain(|_, weak| weak.strong_count() > 0);
+        active.get(uri).and_then(Weak::upgrade)?
+    };
+    if core.is_cancelled() || core.has_local_backing.load(Ordering::Acquire) {
+        return None;
+    }
+    if let Some(expected_url) = stream_url
+        && core.spec.url != expected_url
+    {
+        return None;
+    }
+
+    let mut file = open_regular_nofollow(local_path).ok()?;
+    if !verify_file_handle_revision(&file, expected_revision) {
+        return None;
+    }
+
+    let mut verified_ranges = Vec::new();
+    if !verify_pending_blocks_against_file(
+        &core,
+        &mut file,
+        expected_revision,
+        &mut verified_ranges,
+        cancelled,
+        4,
+    ) {
+        return None;
+    }
+
+    Some(VerifiedLocalStreamBacking {
+        uri: uri.to_owned(),
+        core,
+        file,
+        expected_len: expected_revision.len,
+        expected_revision: *expected_revision,
+        verified_ranges,
+    })
+}
+
+/// Incrementally verify only newly arrived blocks on a background worker after
+/// [`commit_verified_local_backings`] returns [`CommitBackingsOutcome::NeedsReverify`].
+pub fn reverify_local_backings(
+    mut backings: Vec<VerifiedLocalStreamBacking>,
+    cancelled: &AtomicBool,
+) -> Option<Vec<VerifiedLocalStreamBacking>> {
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    for backing in &mut backings {
+        if !verify_pending_blocks_against_file(
+            &backing.core,
+            &mut backing.file,
+            &backing.expected_revision,
+            &mut backing.verified_ranges,
+            cancelled,
+            4,
+        ) {
+            return None;
+        }
+    }
+    Some(backings)
+}
+
+/// Atomically install local `pread` backings across 1 or more active streams in
+/// O(1) on the session thread (zero file read/seek I/O, zero sleeps).
+pub fn commit_verified_local_backings(
+    mut backings: Vec<VerifiedLocalStreamBacking>,
+) -> CommitBackingsOutcome {
+    if backings.is_empty() {
+        return CommitBackingsOutcome::Ineligible;
+    }
+    backings.sort_by(|a, b| a.uri.cmp(&b.uri));
+    if backings.windows(2).any(|w| w[0].uri == w[1].uri) {
+        return CommitBackingsOutcome::Ineligible;
+    }
+    for i in 0..backings.len() {
+        if backings[i + 1..]
+            .iter()
+            .any(|other| Arc::ptr_eq(&backings[i].core, &other.core))
+        {
+            return CommitBackingsOutcome::Ineligible;
+        }
+    }
+    for b in &backings {
+        if !verify_file_handle_revision(&b.file, &b.expected_revision) {
+            return CommitBackingsOutcome::Ineligible;
+        }
+    }
+
+    let cores: Vec<Arc<StreamCore>> = backings.iter().map(|b| Arc::clone(&b.core)).collect();
+    let mut backing_guards = Vec::with_capacity(cores.len());
+    let mut state_guards = Vec::with_capacity(cores.len());
+    for core in &cores {
+        backing_guards.push(
+            core.local_backing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        state_guards.push(core.state.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    let all_eligible = backings
+        .iter()
+        .zip(backing_guards.iter())
+        .zip(state_guards.iter())
+        .all(|((b, bg), st)| {
+            bg.is_none() && is_stream_eligible_for_local_backing(&b.core, st, b.expected_len)
+        });
+    if !all_eligible {
+        drop(state_guards);
+        drop(backing_guards);
+        return CommitBackingsOutcome::Ineligible;
+    }
+
+    let all_verified = backings.iter().zip(state_guards.iter()).all(|(b, st)| {
+        st.blocks
+            .iter()
+            .all(|blk| b.verified_ranges.contains(&(blk.base, blk.data.len())))
+    });
+    if !all_verified {
+        drop(state_guards);
+        drop(backing_guards);
+        return CommitBackingsOutcome::NeedsReverify(backings);
+    }
+
+    for ((b, bg), st) in backings
+        .into_iter()
+        .zip(backing_guards.iter_mut())
+        .zip(state_guards.iter_mut())
+    {
+        **bg = Some(LocalStreamBacking {
+            file: b.file,
+            expected_len: b.expected_len,
+        });
+        st.readahead_cursor = None;
+        st.fg_exhausted = None;
+        b.core.has_local_backing.store(true, Ordering::Release);
+    }
+    drop(state_guards);
+    drop(backing_guards);
+    for core in &cores {
+        core.condvar.notify_all();
+    }
+    CommitBackingsOutcome::Committed
+}
+
+/// Atomically attach verified local `pread` backing to a single active
+/// [`YoutubeStream`] once `local_path` passes `open_regular_nofollow`,
+/// [`FileRevision`] matching, full length matching, and byte-for-byte
+/// verification against every cached block (including block 0). Returns
+/// `false` without mutating the stream on any mismatch or ineligibility.
+pub fn try_attach_local_backing(
+    uri: &str,
+    local_path: &Path,
+    expected_revision: &FileRevision,
+    stream_url: Option<&str>,
+) -> bool {
+    let cancelled = AtomicBool::new(false);
+    let Some(initial) =
+        verify_local_backing_for_uri(uri, local_path, expected_revision, stream_url, &cancelled)
+    else {
+        return false;
+    };
+    let mut backings = vec![initial];
+    for _ in 0..8 {
+        match commit_verified_local_backings(backings) {
+            CommitBackingsOutcome::Committed => return true,
+            CommitBackingsOutcome::Ineligible => return false,
+            CommitBackingsOutcome::NeedsReverify(pending) => {
+                let Some(reverified) = reverify_local_backings(pending, &cancelled) else {
+                    return false;
+                };
+                backings = reverified;
+            }
+        }
+    }
+    false
+}
 
 /// Cancel and clear pending or active `okpyt://` handoffs immediately so a
 /// blocking or slow upstream never delays `Command::Close` or track switching.
@@ -1602,6 +2091,9 @@ pub fn register_handoff_with_probe(spec: StreamSpec, probed: Option<ProbedInitia
         condvar: Arc::new(Condvar::new()),
         atomic_size,
         terminal_http_status: AtomicU16::new(if target_allowed { 0 } else { 403 }),
+        warm_fraction_snapshotted: AtomicBool::new(false),
+        has_local_backing: AtomicBool::new(false),
+        local_backing: Mutex::new(None),
         state: Mutex::new(initial_state),
     });
     if !target_allowed {
@@ -1790,7 +2282,7 @@ fn open_range_request(
     let mut clamped_416 = false;
 
     loop {
-        if core.is_cancelled() {
+        if core.is_cancelled() || core.has_local_backing.load(Ordering::Acquire) {
             return Err(FetchFailure::Cancelled);
         }
         if !core.spec.is_allowed_target(&current_url) {
@@ -2068,13 +2560,20 @@ fn drain_response_into_cache(
     }
 
     while expected_end.is_none_or(|e| offset < e) {
+        if core.has_local_backing.load(Ordering::Acquire) {
+            return cancelled(offset);
+        }
         {
             let Some(mut state) = core.state_for(flight) else {
                 return cancelled(offset);
             };
             if let Some(cap) = unbounded_cap {
                 while offset > state.last_read_offset.saturating_add(cap) {
-                    if core.is_cancelled() || state.closed || !flight.current(state.seek_gen) {
+                    if core.is_cancelled()
+                        || state.closed
+                        || !flight.current(state.seek_gen)
+                        || core.has_local_backing.load(Ordering::Acquire)
+                    {
                         return cancelled(offset);
                     }
                     let (guard, _) = core
@@ -2230,7 +2729,7 @@ fn run_prewarm(
     let mut tail_candidate: Option<(u64, u64)> = None;
 
     loop {
-        if core.is_cancelled() {
+        if core.is_cancelled() || core.has_local_backing.load(Ordering::Acquire) {
             break;
         }
         {
@@ -2420,6 +2919,9 @@ fn record_terminal_http_for_flight(
     failed_offset: u64,
     status: u16,
 ) {
+    if core.has_local_backing.load(Ordering::Acquire) {
+        return;
+    }
     {
         let Some(mut state) = core.state_for(flight) else {
             return;
@@ -2440,7 +2942,7 @@ fn run_foreground_fetch(core: Arc<StreamCore>, fg_start: u64, requested_end: u64
     let mut last_io_err: Option<FetchFailure> = None;
 
     while cursor <= requested_end {
-        if core.is_cancelled() {
+        if core.is_cancelled() || core.has_local_backing.load(Ordering::Acquire) {
             break;
         }
         {
@@ -2642,6 +3144,7 @@ fn run_readahead(core: Arc<StreamCore>) {
                     || state.closed
                     || state.bounded_supported != Some(true)
                     || state.terminal_error.is_some()
+                    || core.has_local_backing.load(Ordering::Acquire)
                 {
                     return;
                 }
@@ -2794,7 +3297,9 @@ fn run_readahead(core: Arc<StreamCore>) {
                     None
                 }
                 Err((err @ FetchFailure::TerminalHttp(status), _)) => {
-                    let active = !state.closed && !core.is_cancelled();
+                    let active = !state.closed
+                        && !core.is_cancelled()
+                        && !core.has_local_backing.load(Ordering::Acquire);
                     if active {
                         state.record_terminal_error(target_start, err);
                         record_terminal_refusal(&core, status);
@@ -2930,6 +3435,11 @@ impl YoutubeStream {
         if state.closed {
             return false;
         }
+        if self.core.has_local_backing.load(Ordering::Acquire) {
+            self.offset = offset;
+            state.last_read_offset = offset;
+            return true;
+        }
         if state.range_supported == Some(false) && offset > 0 && offset != self.offset {
             return false;
         }
@@ -2975,6 +3485,54 @@ impl YoutubeStream {
         loop {
             if self.core.is_cancelled() {
                 return Err(FetchFailure::Cancelled.into_io_error());
+            }
+            if self.core.has_local_backing.load(Ordering::Acquire) {
+                let is_closed = self
+                    .core
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .closed;
+                if is_closed {
+                    return Err(FetchFailure::Cancelled.into_io_error());
+                }
+                let read_res = {
+                    let mut guard = self
+                        .core
+                        .local_backing
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard.as_mut().map(|backing| {
+                        if self.offset >= backing.expected_len {
+                            Ok(0)
+                        } else {
+                            let remaining = (backing.expected_len - self.offset) as usize;
+                            let want = out.len().min(remaining);
+                            read_backing_slice(&mut backing.file, self.offset, &mut out[..want])
+                                .and_then(|n| {
+                                    if n == 0 && self.offset < backing.expected_len {
+                                        Err(io::Error::new(
+                                            io::ErrorKind::UnexpectedEof,
+                                            "local backing file ended before expected length",
+                                        ))
+                                    } else {
+                                        Ok(n)
+                                    }
+                                })
+                        }
+                    })
+                };
+                if let Some(res) = read_res {
+                    let n = res?;
+                    self.offset += n as u64;
+                    let mut state = self
+                        .core
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.last_read_offset = self.offset;
+                    return Ok(n);
+                }
             }
             let mut state = self
                 .core
@@ -3116,7 +3674,8 @@ impl YoutubeStream {
     }
 
     fn ensure_readahead_locked(&self, state: &mut StreamState) {
-        if state.readahead_spawned
+        if self.core.has_local_backing.load(Ordering::Acquire)
+            || state.readahead_spawned
             || state.closed
             || state.bounded_supported != Some(true)
             || state.total_size.is_none()
@@ -3136,7 +3695,15 @@ impl YoutubeStream {
 
 impl Drop for YoutubeStream {
     fn drop(&mut self) {
-        self.core.save_warm_snapshot(Some(self.offset), None, true);
+        if !self.core.warm_fraction_snapshotted.load(Ordering::Acquire) {
+            self.core.save_warm_snapshot(Some(self.offset), None, true);
+        }
+        self.core.has_local_backing.store(false, Ordering::Release);
+        *self
+            .core
+            .local_backing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.core.cancelled.store(true, Ordering::Release);
         {
             let mut state = self
@@ -5077,5 +5644,534 @@ mod tests {
         drop(stream);
         stop.store(true, Ordering::Release);
         WARM_CACHE.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn snapshot_warm_handoffs_and_try_attach_local_backing_verify_and_serve_zero_network_reads() {
+        use crate::replay_handoff::read_file_revision;
+
+        let _guard = WARM_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+        WARM_CACHE.lock().unwrap().clear();
+
+        // 1. snapshot_warm_handoffs saves mid-stream resume bytes without cancelling or closing active stream.
+        let warm_payload = Arc::new(make_payload(6 * 1024 * 1024));
+        let (warm_url, _, warm_reqs, _, warm_stop) = spawn_range_server(
+            Arc::clone(&warm_payload),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let mut warm_spec1 = test_spec(warm_url.clone(), false, false);
+        warm_spec1.content_length = Some(warm_payload.len() as u64);
+        warm_spec1.cache_scope = Some("scope-snapshot-warm".into());
+        let warm_uri1 = register_handoff(warm_spec1);
+        let mut warm_stream1 = YoutubeStream::open(&warm_uri1).unwrap();
+        assert_eq!(read_all(&mut warm_stream1).unwrap(), *warm_payload);
+
+        snapshot_warm_handoffs(std::slice::from_ref(&warm_uri1), Some(0.55));
+        assert_eq!(
+            handoff_activity(std::slice::from_ref(&warm_uri1)).active_streams,
+            1
+        );
+        assert!(warm_stream1.seek_to(0));
+        let mut probe = [0u8; 4096];
+        assert_eq!(
+            read_exact_or_eof_stream(&mut warm_stream1, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(probe, warm_payload[..4096]);
+        drop(warm_stream1);
+
+        let reqs_before_reopen = warm_reqs.load(Ordering::Acquire);
+        let mut warm_spec2 = test_spec(warm_url, false, false);
+        warm_spec2.content_length = Some(warm_payload.len() as u64);
+        warm_spec2.cache_scope = Some("scope-snapshot-warm".into());
+        warm_spec2.resume_fraction = Some(0.55);
+        let warm_uri2 = register_handoff(warm_spec2);
+        let mut warm_stream2 = YoutubeStream::open(&warm_uri2).unwrap();
+        let mid_off = ((warm_payload.len() as f64) * 0.55) as u64;
+        assert!(warm_stream2.seek_to(mid_off));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut warm_stream2, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(
+            &probe[..],
+            &warm_payload[mid_off as usize..mid_off as usize + 4096]
+        );
+        assert_eq!(warm_reqs.load(Ordering::Acquire), reqs_before_reopen);
+        drop(warm_stream2);
+        cancel_handoffs(&[warm_uri1, warm_uri2]);
+        warm_stop.store(true, Ordering::Release);
+        WARM_CACHE.lock().unwrap().clear();
+
+        // 2. try_attach_local_backing rejects mismatches/symlinks and serves exact match with 0 HTTP requests.
+        let payload = Arc::new(make_payload(3 * 1024 * 1024));
+        let total = payload.len() as u64;
+        let status = Arc::new(AtomicUsize::new(0));
+        let (url, _, requests, _, stop) =
+            spawn_range_server(Arc::clone(&payload), true, Arc::clone(&status), None);
+        let mut spec = test_spec(url.clone(), false, true);
+        spec.content_length = Some(total);
+        let uri = register_handoff(spec);
+        let mut stream = YoutubeStream::open(&uri).unwrap();
+        let core = Arc::clone(&stream.core);
+        let _ = core
+            .condvar
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+                !s.in_flight.is_empty()
+            })
+            .unwrap();
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(probe, payload[..4096]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_path = dir.path().join("bad.mp4");
+        let mut bad_bytes = (*payload).clone();
+        bad_bytes[1024] ^= 0xAA;
+        std::fs::write(&bad_path, &bad_bytes).unwrap();
+        let bad_rev = read_file_revision(&bad_path).unwrap();
+        assert!(!try_attach_local_backing(
+            &uri,
+            &bad_path,
+            &bad_rev,
+            Some(&url)
+        ));
+
+        let good_path = dir.path().join("good.mp4");
+        std::fs::write(&good_path, &*payload).unwrap();
+        let good_rev = read_file_revision(&good_path).unwrap();
+        let mut wrong_rev = good_rev;
+        wrong_rev.len += 1;
+        assert!(!try_attach_local_backing(
+            &uri,
+            &good_path,
+            &wrong_rev,
+            Some(&url)
+        ));
+        assert!(!try_attach_local_backing(
+            &uri,
+            &good_path,
+            &good_rev,
+            Some("http://127.0.0.1:9/other.mp4")
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.mp4");
+            std::os::unix::fs::symlink(&good_path, &link_path).unwrap();
+            assert!(!try_attach_local_backing(
+                &uri,
+                &link_path,
+                &good_rev,
+                Some(&url)
+            ));
+        }
+
+        assert!(try_attach_local_backing(
+            &uri,
+            &good_path,
+            &good_rev,
+            Some(&url)
+        ));
+
+        // Force server to 500 and record request count: reads across seeks must use 0 HTTP requests.
+        let reqs_after_attach = requests.load(Ordering::Acquire);
+        status.store(500, Ordering::Release);
+
+        let mut chunk = vec![0u8; 64 * 1024];
+        let fwd_off = 2 * 1024 * 1024;
+        assert!(stream.seek_to(fwd_off));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut chunk).unwrap(),
+            chunk.len()
+        );
+        assert_eq!(
+            chunk,
+            payload[fwd_off as usize..fwd_off as usize + chunk.len()]
+        );
+
+        let back_off = 123_456;
+        assert!(stream.seek_to(back_off));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut chunk).unwrap(),
+            chunk.len()
+        );
+        assert_eq!(
+            chunk,
+            payload[back_off as usize..back_off as usize + chunk.len()]
+        );
+
+        let tail_off = total - 4096;
+        assert!(stream.seek_to(tail_off));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut chunk).unwrap(),
+            4096
+        );
+        assert_eq!(&chunk[..4096], &payload[tail_off as usize..]);
+        assert_eq!(stream.read_into(&mut probe).unwrap(), 0);
+        assert_eq!(requests.load(Ordering::Acquire), reqs_after_attach);
+
+        drop(stream);
+        cancel_handoffs(std::slice::from_ref(&uri));
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn verify_and_commit_dual_split_av_local_backings_serves_zero_network_reads_and_seeks() {
+        use crate::replay_handoff::read_file_revision;
+
+        let video_payload = Arc::new(make_payload(3 * 1024 * 1024));
+        let audio_payload = Arc::new(make_payload(1024 * 1024));
+        let v_status = Arc::new(AtomicUsize::new(0));
+        let a_status = Arc::new(AtomicUsize::new(0));
+        let (v_url, _, v_reqs, _, v_stop) = spawn_range_server(
+            Arc::clone(&video_payload),
+            true,
+            Arc::clone(&v_status),
+            None,
+        );
+        let (a_url, _, a_reqs, _, a_stop) = spawn_range_server(
+            Arc::clone(&audio_payload),
+            true,
+            Arc::clone(&a_status),
+            None,
+        );
+
+        let mut v_spec = test_spec(v_url.clone(), false, true);
+        v_spec.content_length = Some(video_payload.len() as u64);
+        let mut a_spec = test_spec(a_url.clone(), true, true);
+        a_spec.content_length = Some(audio_payload.len() as u64);
+
+        let v_uri = register_handoff(v_spec);
+        let a_uri = register_handoff(a_spec);
+        let mut v_stream = YoutubeStream::open(&v_uri).unwrap();
+        let mut a_stream = YoutubeStream::open(&a_uri).unwrap();
+
+        let mut probe = [0u8; 4096];
+        assert_eq!(
+            read_exact_or_eof_stream(&mut v_stream, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(probe, video_payload[..4096]);
+        assert_eq!(
+            read_exact_or_eof_stream(&mut a_stream, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(probe, audio_payload[..4096]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let v_path = dir.path().join("video.mp4");
+        let a_path = dir.path().join("audio.m4a");
+        std::fs::write(&v_path, &*video_payload).unwrap();
+        std::fs::write(&a_path, &*audio_payload).unwrap();
+        let v_rev = read_file_revision(&v_path).unwrap();
+        let a_rev = read_file_revision(&a_path).unwrap();
+
+        let cancelled = AtomicBool::new(false);
+        let v_verified =
+            verify_local_backing_for_uri(&v_uri, &v_path, &v_rev, Some(&v_url), &cancelled)
+                .expect("video backing verification should succeed");
+        let a_verified =
+            verify_local_backing_for_uri(&a_uri, &a_path, &a_rev, Some(&a_url), &cancelled)
+                .expect("audio backing verification should succeed");
+        assert_eq!(v_verified.uri(), v_uri);
+        assert_eq!(v_verified.stream_url(), v_url);
+        assert_eq!(v_verified.expected_revision(), v_rev);
+        assert_eq!(a_verified.uri(), a_uri);
+        assert!(!v_stream.core.has_local_backing.load(Ordering::Acquire));
+        assert!(!a_stream.core.has_local_backing.load(Ordering::Acquire));
+
+        let mut outcome = commit_verified_local_backings(vec![a_verified, v_verified]);
+        for _ in 0..8 {
+            let CommitBackingsOutcome::NeedsReverify(pending) = outcome else {
+                break;
+            };
+            let reverified = reverify_local_backings(pending, &cancelled).unwrap();
+            outcome = commit_verified_local_backings(reverified);
+        }
+        assert!(matches!(outcome, CommitBackingsOutcome::Committed));
+        assert!(v_stream.core.has_local_backing.load(Ordering::Acquire));
+        assert!(a_stream.core.has_local_backing.load(Ordering::Acquire));
+
+        let v_reqs_committed = v_reqs.load(Ordering::Acquire);
+        let a_reqs_committed = a_reqs.load(Ordering::Acquire);
+        v_status.store(500, Ordering::Release);
+        a_status.store(500, Ordering::Release);
+
+        let mut chunk = vec![0u8; 64 * 1024];
+        let v_fwd = 2 * 1024 * 1024;
+        assert!(v_stream.seek_to(v_fwd));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut v_stream, &mut chunk).unwrap(),
+            chunk.len()
+        );
+        assert_eq!(
+            chunk,
+            video_payload[v_fwd as usize..v_fwd as usize + chunk.len()]
+        );
+
+        let a_fwd = 512 * 1024;
+        assert!(a_stream.seek_to(a_fwd));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut a_stream, &mut chunk).unwrap(),
+            chunk.len()
+        );
+        assert_eq!(
+            chunk,
+            audio_payload[a_fwd as usize..a_fwd as usize + chunk.len()]
+        );
+
+        assert!(v_stream.seek_to(video_payload.len() as u64 - 4096));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut v_stream, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(probe, video_payload[video_payload.len() - 4096..]);
+        assert_eq!(v_stream.read_into(&mut probe).unwrap(), 0);
+
+        assert!(a_stream.seek_to(audio_payload.len() as u64 - 4096));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut a_stream, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(probe, audio_payload[audio_payload.len() - 4096..]);
+        assert_eq!(a_stream.read_into(&mut probe).unwrap(), 0);
+
+        assert_eq!(v_reqs.load(Ordering::Acquire), v_reqs_committed);
+        assert_eq!(a_reqs.load(Ordering::Acquire), a_reqs_committed);
+
+        drop(v_stream);
+        drop(a_stream);
+        cancel_handoffs(&[v_uri, a_uri]);
+        v_stop.store(true, Ordering::Release);
+        a_stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn commit_verified_local_backings_leaves_both_streams_untouched_on_partial_mismatch() {
+        use crate::replay_handoff::read_file_revision;
+
+        let video_payload = Arc::new(make_payload(2 * 1024 * 1024));
+        let audio_payload = Arc::new(make_payload(1024 * 1024));
+        let (v_url, _, _, _, v_stop) = spawn_range_server(
+            Arc::clone(&video_payload),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let (a_url, _, _, _, a_stop) = spawn_range_server(
+            Arc::clone(&audio_payload),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+
+        let mut v_spec = test_spec(v_url.clone(), false, true);
+        v_spec.content_length = Some(video_payload.len() as u64);
+        let mut a_spec = test_spec(a_url.clone(), true, true);
+        a_spec.content_length = Some(audio_payload.len() as u64);
+
+        let v_uri = register_handoff(v_spec);
+        let a_uri = register_handoff(a_spec);
+        let mut v_stream = YoutubeStream::open(&v_uri).unwrap();
+        let mut a_stream = YoutubeStream::open(&a_uri).unwrap();
+
+        let mut probe = [0u8; 4096];
+        assert_eq!(
+            read_exact_or_eof_stream(&mut v_stream, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(
+            read_exact_or_eof_stream(&mut a_stream, &mut probe).unwrap(),
+            4096
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let v_path = dir.path().join("video.mp4");
+        let a_bad_path = dir.path().join("audio-bad.m4a");
+        let a_good_path = dir.path().join("audio-good.m4a");
+        std::fs::write(&v_path, &*video_payload).unwrap();
+        let mut bad_audio = (*audio_payload).clone();
+        bad_audio[512] ^= 0x5A;
+        std::fs::write(&a_bad_path, &bad_audio).unwrap();
+        std::fs::write(&a_good_path, &*audio_payload).unwrap();
+
+        let v_rev = read_file_revision(&v_path).unwrap();
+        let a_bad_rev = read_file_revision(&a_bad_path).unwrap();
+        let a_good_rev = read_file_revision(&a_good_path).unwrap();
+        let cancelled = AtomicBool::new(false);
+
+        assert!(
+            verify_local_backing_for_uri(&v_uri, &v_path, &v_rev, Some(&v_url), &cancelled)
+                .is_some()
+        );
+        assert!(
+            verify_local_backing_for_uri(&a_uri, &a_bad_path, &a_bad_rev, Some(&a_url), &cancelled)
+                .is_none()
+        );
+        assert!(!v_stream.core.has_local_backing.load(Ordering::Acquire));
+        assert!(!a_stream.core.has_local_backing.load(Ordering::Acquire));
+
+        let v_verified =
+            verify_local_backing_for_uri(&v_uri, &v_path, &v_rev, Some(&v_url), &cancelled)
+                .unwrap();
+        let a_verified = verify_local_backing_for_uri(
+            &a_uri,
+            &a_good_path,
+            &a_good_rev,
+            Some(&a_url),
+            &cancelled,
+        )
+        .unwrap();
+
+        // Replace audio file on disk so fstat length mismatches expected_revision at commit time.
+        let mut truncated = (*audio_payload).clone();
+        truncated.truncate(audio_payload.len() - 16);
+        std::fs::write(&a_good_path, &truncated).unwrap();
+
+        let outcome = commit_verified_local_backings(vec![v_verified, a_verified]);
+        assert!(matches!(outcome, CommitBackingsOutcome::Ineligible));
+        assert!(!v_stream.core.has_local_backing.load(Ordering::Acquire));
+        assert!(!a_stream.core.has_local_backing.load(Ordering::Acquire));
+        assert!(v_stream.core.local_backing.lock().unwrap().is_none());
+        assert!(a_stream.core.local_backing.lock().unwrap().is_none());
+
+        drop(v_stream);
+        drop(a_stream);
+        cancel_handoffs(&[v_uri, a_uri]);
+        v_stop.store(true, Ordering::Release);
+        a_stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn commit_verified_local_backings_returns_needs_reverify_on_concurrent_block_and_commits_after_reverify()
+     {
+        use crate::replay_handoff::read_file_revision;
+
+        let video_payload = Arc::new(make_payload(2 * 1024 * 1024));
+        let audio_payload = Arc::new(make_payload(2 * 1024 * 1024));
+        let v_status = Arc::new(AtomicUsize::new(0));
+        let a_status = Arc::new(AtomicUsize::new(0));
+        let (v_url, _, v_reqs, _, v_stop) = spawn_range_server(
+            Arc::clone(&video_payload),
+            true,
+            Arc::clone(&v_status),
+            None,
+        );
+        let (a_url, _, a_reqs, _, a_stop) = spawn_range_server_with_hook(
+            Arc::clone(&audio_payload),
+            true,
+            Arc::clone(&a_status),
+            None,
+            |start| {
+                if start >= 512 * 1024 {
+                    Some("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                } else {
+                    None
+                }
+            },
+        );
+
+        let mut v_spec = test_spec(v_url.clone(), false, true);
+        v_spec.content_length = Some(video_payload.len() as u64);
+        let mut a_spec = test_spec(a_url.clone(), true, true);
+        a_spec.content_length = Some(audio_payload.len() as u64);
+
+        let v_uri = register_handoff(v_spec);
+        let a_uri = register_handoff(a_spec);
+        let mut v_stream = YoutubeStream::open(&v_uri).unwrap();
+        let mut a_stream = YoutubeStream::open(&a_uri).unwrap();
+
+        let mut probe = [0u8; 4096];
+        assert_eq!(
+            read_exact_or_eof_stream(&mut v_stream, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(
+            read_exact_or_eof_stream(&mut a_stream, &mut probe).unwrap(),
+            4096
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let v_path = dir.path().join("video.mp4");
+        let a_path = dir.path().join("audio.m4a");
+        std::fs::write(&v_path, &*video_payload).unwrap();
+        std::fs::write(&a_path, &*audio_payload).unwrap();
+        let v_rev = read_file_revision(&v_path).unwrap();
+        let a_rev = read_file_revision(&a_path).unwrap();
+        let cancelled = AtomicBool::new(false);
+
+        let v_verified =
+            verify_local_backing_for_uri(&v_uri, &v_path, &v_rev, Some(&v_url), &cancelled)
+                .unwrap();
+        let a_verified =
+            verify_local_backing_for_uri(&a_uri, &a_path, &a_rev, Some(&a_url), &cancelled)
+                .unwrap();
+
+        // Simulate a newly arriving unverified block in the audio stream before session commit.
+        let tail_off = audio_payload.len() as u64 - 4096;
+        {
+            let mut state = a_stream.core.state.lock().unwrap();
+            state.add_slice(
+                tail_off,
+                &audio_payload[tail_off as usize..],
+                false,
+                8 * 1024 * 1024,
+            );
+        }
+
+        let pending = match commit_verified_local_backings(vec![v_verified, a_verified]) {
+            CommitBackingsOutcome::NeedsReverify(pending) => pending,
+            other => panic!("expected NeedsReverify, got {other:?}"),
+        };
+        assert!(!v_stream.core.has_local_backing.load(Ordering::Acquire));
+        assert!(!a_stream.core.has_local_backing.load(Ordering::Acquire));
+        assert!(v_stream.core.local_backing.lock().unwrap().is_none());
+        assert!(a_stream.core.local_backing.lock().unwrap().is_none());
+
+        let reverified = reverify_local_backings(pending, &cancelled).unwrap();
+        let mut outcome = commit_verified_local_backings(reverified);
+        for _ in 0..4 {
+            match outcome {
+                CommitBackingsOutcome::NeedsReverify(more) => {
+                    let next = reverify_local_backings(more, &cancelled).unwrap();
+                    outcome = commit_verified_local_backings(next);
+                }
+                _ => break,
+            }
+        }
+        assert!(matches!(outcome, CommitBackingsOutcome::Committed));
+        assert!(v_stream.core.has_local_backing.load(Ordering::Acquire));
+        assert!(a_stream.core.has_local_backing.load(Ordering::Acquire));
+
+        let v_reqs_committed = v_reqs.load(Ordering::Acquire);
+        let a_reqs_committed = a_reqs.load(Ordering::Acquire);
+        v_status.store(500, Ordering::Release);
+        a_status.store(500, Ordering::Release);
+
+        assert!(a_stream.seek_to(tail_off));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut a_stream, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(probe, audio_payload[tail_off as usize..]);
+        assert!(v_stream.seek_to(1024 * 1024));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut v_stream, &mut probe).unwrap(),
+            4096
+        );
+        assert_eq!(probe, video_payload[1024 * 1024..1024 * 1024 + 4096]);
+        assert_eq!(v_reqs.load(Ordering::Acquire), v_reqs_committed);
+        assert_eq!(a_reqs.load(Ordering::Acquire), a_reqs_committed);
+
+        drop(v_stream);
+        drop(a_stream);
+        cancel_handoffs(&[v_uri, a_uri]);
+        v_stop.store(true, Ordering::Release);
+        a_stop.store(true, Ordering::Release);
     }
 }

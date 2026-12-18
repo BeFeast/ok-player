@@ -69,6 +69,7 @@ pub mod raw_mpv_config;
 pub mod recents_shelf;
 pub mod release_preparation;
 pub mod replay_cache;
+pub mod replay_handoff;
 pub mod resize_authority;
 pub mod resolved_stream_cache;
 pub mod save_export;

@@ -115,12 +115,29 @@ esac"#,
 fn replay_uses_only_the_current_public_videos_cached_description() {
     use okp_core::media_download::{DownloadJobId, DownloadedMedia};
     use okp_core::replay_cache::ReplayCache;
+    use okp_core::replay_handoff::{
+        CachedMediaMetadata, TrackDescriptor, compute_content_fingerprint,
+    };
 
     let tmp = TestDir::new();
     let first = "https://www.youtube.com/watch?v=fixture0001";
     let second = "https://www.youtube.com/watch?v=fixture0002";
     let cache = ReplayCache::open(tmp.path().join("replay-cache"), 1024 * 1024).unwrap();
-    for (job, url) in [(1, first), (2, second)] {
+    let mut wav = Vec::with_capacity(44 + 16000);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&16036u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&8000u32.to_le_bytes());
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.resize(44 + 16000, 0);
+    for (job, url, vid) in [(1, first, "fixture0001"), (2, second, "fixture0002")] {
         let selector = url_resolver::select_ytdl_format(url, []);
         let staging = cache
             .begin_download_for_format(url, DownloadJobId(job), Some(&selector))
@@ -128,10 +145,32 @@ fn replay_uses_only_the_current_public_videos_cached_description() {
         let path = staging
             .download_target()
             .staging_directory
-            .join("media.mp4");
-        fs::write(&path, b"video").unwrap();
+            .join("media.wav");
+        fs::write(&path, &wav).unwrap();
+        let fp = compute_content_fingerprint(&path).unwrap();
+        let meta = CachedMediaMetadata {
+            video_id: Some(vid.to_owned()),
+            duration_ms: Some(1000),
+            verified_duration_ms: Some(1000),
+            has_video: Some(false),
+            has_audio: Some(true),
+            container_verified: true,
+            audio_tracks: vec![TrackDescriptor {
+                id: 1,
+                lang: Some("eng".to_owned()),
+                ..Default::default()
+            }],
+            availability: Some("public".to_owned()),
+            ..CachedMediaMetadata::default()
+        };
         cache
-            .complete_download(staging, DownloadedMedia::new(path, 5).unwrap(), 1)
+            .complete_download_with_metadata(
+                staging,
+                DownloadedMedia::new(path, wav.len() as u64).unwrap(),
+                1,
+                Some(fp),
+                Some(meta),
+            )
             .unwrap();
     }
     drop(cache);
