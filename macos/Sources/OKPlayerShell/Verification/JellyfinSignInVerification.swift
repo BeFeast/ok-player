@@ -4,7 +4,11 @@ import AppKit
 extension VerifyRun {
     /// AppKit can enter a tracking loop while handling the link's mouseDown.
     /// Queue its matching release before the synchronous window dispatch.
-    static func clickJellyfinSignInLink(in window: NSWindow, at point: CGPoint) throws {
+    static func clickJellyfinSignInLink(
+        in window: NSWindow,
+        at point: CGPoint,
+        postRelease: @MainActor (NSEvent) -> Void = { NSApp.postEvent($0, atStart: true) }
+    ) throws {
         func event(_ type: NSEvent.EventType) throws -> NSEvent {
             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                                                  timestamp: ProcessInfo.processInfo.systemUptime,
@@ -15,7 +19,7 @@ extension VerifyRun {
             return event
         }
         let down = try event(.leftMouseDown)
-        NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+        postRelease(try event(.leftMouseUp))
         window.sendEvent(down)
     }
 
