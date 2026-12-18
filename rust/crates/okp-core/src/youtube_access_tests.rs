@@ -516,7 +516,7 @@ for arg in "$@"; do
 done
 if [ -n "$cookies" ]; then
   cp "$cookies" "$dir/seen-cookies.txt"
-  ls -l "$cookies" | cut -c1-10 > "$dir/seen-mode"
+  ls -ln "$cookies" | cut -c1-10 > "$dir/seen-mode"
   grep -v '__Secure-1PSIDTS' "$cookies" > "$cookies.next"
   printf '.youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSIDTS\trotated\n' >> "$cookies.next"
   cat "$cookies.next" > "$cookies"
@@ -566,6 +566,13 @@ if [ -f "$dir/default-refused-stream" ]; then
 fi
 wall
 "#;
+
+    /// Extractor budget for tests that never expect a timeout. It only stops
+    /// a genuinely hung run. A tight budget turned host stalls into failures:
+    /// on a loaded shared CI runner, both cookie tests saw their fake script
+    /// pass 10 s and failed together (#1362). Tests that exercise timeouts
+    /// pass their own short budget.
+    const HUNG_RUN_LIMIT: Duration = Duration::from_secs(120);
 
     struct Fake {
         root: tempfile::TempDir,
@@ -629,7 +636,7 @@ wall
             start: AccessStep,
             material: AccessMaterial,
         ) -> RecoveryOutcome {
-            self.resolve_with_timeout(url, start, material, Duration::from_secs(10))
+            self.resolve_with_timeout(url, start, material, HUNG_RUN_LIMIT)
         }
     }
 
@@ -821,7 +828,7 @@ wall
             &fake.executable,
             URL,
             "best",
-            Duration::from_secs(10),
+            HUNG_RUN_LIMIT,
             &control,
             AccessStep::Default,
             &AccessMaterial {
@@ -936,7 +943,7 @@ wall
             &fake.executable,
             url,
             url_resolver::DEFAULT_YTDL_FORMAT,
-            Duration::from_secs(10),
+            HUNG_RUN_LIMIT,
             &Arc::new(ResolveControl::new()),
             AccessStep::Default,
             material,
@@ -983,7 +990,7 @@ wall
                 &fake.executable,
                 URL,
                 url_resolver::DEFAULT_YTDL_FORMAT,
-                Duration::from_secs(10),
+                HUNG_RUN_LIMIT,
                 &Arc::new(ResolveControl::new()),
                 AccessStep::Default,
                 &material,
@@ -1578,7 +1585,7 @@ wall
             &exe,
             watch_url,
             "bestvideo+bestaudio",
-            Duration::from_secs(10),
+            HUNG_RUN_LIMIT,
             &Arc::new(ResolveControl::new()),
             AccessStep::AlternativeClients,
             &AccessMaterial {
@@ -1598,7 +1605,7 @@ wall
             &exe,
             watch_url,
             url_resolver::DEFAULT_YTDL_FORMAT,
-            Duration::from_secs(10),
+            HUNG_RUN_LIMIT,
             &Arc::new(ResolveControl::new()),
             AccessStep::AlternativeClients,
             &AccessMaterial {
@@ -1615,7 +1622,7 @@ wall
                 &exe,
                 watch_url,
                 url_resolver::DEFAULT_YTDL_FORMAT,
-                Duration::from_secs(10),
+                HUNG_RUN_LIMIT,
                 &Arc::new(ResolveControl::new()),
                 AccessStep::AlternativeClients,
                 &AccessMaterial {
