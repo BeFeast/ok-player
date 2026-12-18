@@ -1499,3 +1499,112 @@ fn opening_chosen_episodes_plays_only_those_and_stops_after_the_last() {
         "nothing after the last chosen file"
     );
 }
+
+/// Issue #1310: a saved copy `[A, B, A, C]` opened and played from its second
+/// `A` keeps that occurrence current through Play Next, Append and a move of
+/// `B` across the cursor, for local files and for URLs alike.
+fn repeated_track_keeps_its_occurrence(kind: SourceKind, a: &str, b: &str, c: &str) {
+    let entry = |location: &str| MediaSource {
+        kind,
+        location: location.to_owned(),
+        path_bytes: None,
+    };
+    let (x, y) = match kind {
+        SourceKind::Local => ("/new/x.mkv", "/new/y.mkv"),
+        SourceKind::Url => ("https://example.test/x.mp4", "https://example.test/y.mp4"),
+    };
+    let folders = FakeFolders::default().file(
+        "/lists/saved.m3u8",
+        &format!("#EXTM3U\n{a}\n{b}\n{a}\n{c}\n"),
+    );
+    let (session, engine, _) = session_with(folders);
+    assert_eq!(
+        act(
+            &session,
+            PlaylistAction::Open {
+                subtitles: Vec::new(),
+                sources: vec![source("/lists/saved.m3u8")],
+            }
+        ),
+        DispatchResult::Applied {}
+    );
+    settled_on(&session, &[a, b, a, c]);
+    playing(&session, &engine);
+
+    assert!(matches!(
+        act(&session, PlaylistAction::Jump { index: 2 }),
+        DispatchResult::Accepted { .. }
+    ));
+    playing(&session, &engine);
+    assert_eq!(playlist(&session).current_index, Some(2));
+
+    assert_eq!(
+        act(
+            &session,
+            PlaylistAction::Queue {
+                sources: vec![entry(x)],
+                mode: QueueMode::PlayNext,
+            }
+        ),
+        DispatchResult::Applied {}
+    );
+    let list = playlist(&session);
+    assert_eq!(locations(&list), [a, b, a, x, c], "{kind:?}: Play Next");
+    assert_eq!(list.current_index, Some(2), "{kind:?}: Play Next cursor");
+
+    assert_eq!(
+        act(
+            &session,
+            PlaylistAction::Queue {
+                sources: vec![entry(y)],
+                mode: QueueMode::Append,
+            }
+        ),
+        DispatchResult::Applied {}
+    );
+    let list = playlist(&session);
+    assert_eq!(locations(&list), [a, b, a, x, c, y], "{kind:?}: Append");
+    assert_eq!(list.current_index, Some(2), "{kind:?}: Append cursor");
+
+    assert_eq!(
+        act(&session, PlaylistAction::Move { from: 1, to: 3 }),
+        DispatchResult::Applied {}
+    );
+    let list = playlist(&session);
+    assert_eq!(locations(&list), [a, a, x, b, c, y], "{kind:?}: move");
+    assert_eq!(list.current_index, Some(1), "{kind:?}: move cursor");
+
+    // The same `A` is still playing: its end advances to what follows it.
+    end_of_file(&engine);
+    assert!(
+        wait_for(|| opened(&engine).last().map(String::as_str) == Some(x)),
+        "{kind:?}: the end of the second A plays X next: {:?}",
+        opened(&engine)
+    );
+    assert_eq!(playlist(&session).current_index, Some(2));
+}
+
+#[test]
+fn a_repeated_local_track_keeps_its_occurrence_through_queue_edits() {
+    repeated_track_keeps_its_occurrence(SourceKind::Local, "/m/a.mkv", "/m/b.mkv", "/m/c.mkv");
+}
+
+#[test]
+fn a_repeated_url_track_keeps_its_occurrence_through_queue_edits() {
+    repeated_track_keeps_its_occurrence(
+        SourceKind::Url,
+        "https://example.test/a.mp4",
+        "https://example.test/b.mp4",
+        "https://example.test/c.mp4",
+    );
+}
+
+#[test]
+fn a_repeated_direct_url_track_with_a_start_fragment_keeps_its_occurrence_through_queue_edits() {
+    repeated_track_keeps_its_occurrence(
+        SourceKind::Url,
+        "https://example.test/a.mp4#t=30",
+        "https://example.test/b.mp4",
+        "https://example.test/c.mp4",
+    );
+}
