@@ -157,6 +157,10 @@ fn is_music_collection(node: &Value) -> bool {
         .is_some_and(|c| c.eq_ignore_ascii_case("music"))
 }
 
+fn overview_request(action: &str) -> Value {
+    json!({"action": action, "browse": true})
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct SavedSession {
     server: String,
@@ -1005,7 +1009,7 @@ impl LibrarySurface {
         let epoch = self.epoch.get();
         let private = self.state.borrow().private_session;
         let resume = if private { "recent" } else { "resume" };
-        self.send(json!({"action":resume}), move |me, reply| {
+        self.send(overview_request(resume), move |me, reply| {
             if me.epoch.get() != epoch {
                 return;
             }
@@ -1013,7 +1017,7 @@ impl LibrarySurface {
             if resume == "recent" {
                 return;
             }
-            me.send(json!({"action":"recent"}), move |me, reply| {
+            me.send(overview_request("recent"), move |me, reply| {
                 if me.epoch.get() == epoch {
                     me.append_overview(&reply);
                     me.fetch_home_movies_fallback(epoch);
@@ -1774,5 +1778,15 @@ mod tests {
         // A song outside a music album has no Music grant to play from.
         assert_eq!(entry_action(&rows[3], false), EntryAction::None);
         assert!(is_music_collection(&json!({"collection":"Music"})));
+    }
+
+    #[test]
+    fn overview_requests_keep_browse_grants_across_shelves() {
+        let resume = overview_request("resume");
+        let recent = overview_request("recent");
+        assert_eq!(resume["action"], "resume");
+        assert_eq!(resume["browse"], true);
+        assert_eq!(recent["action"], "recent");
+        assert_eq!(recent["browse"], true);
     }
 }
