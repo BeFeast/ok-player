@@ -726,7 +726,9 @@ pub(crate) fn playlist_actions_popover(
 
     let popover = gtk::Popover::new();
     popover.add_css_class("okp-track-popover");
-    popover.add_css_class("is-cinema");
+    crate::controls::sync_popover_theme(&popover);
+    let theme_popover = popover.clone();
+    popover.connect_map(move |_| crate::controls::sync_popover_theme(&theme_popover));
     popover.set_has_arrow(false);
     popover.set_child(Some(&content));
     popover

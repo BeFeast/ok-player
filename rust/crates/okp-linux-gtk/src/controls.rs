@@ -12,7 +12,6 @@ pub(crate) const VOLUME_THUMB_SIZE: i32 = 14;
 pub(crate) const VOLUME_CAPSULE_OFFSET: i32 = 10;
 #[cfg(test)]
 pub(crate) const VOLUME_COLLAPSE_MS: u64 = 120;
-#[cfg(test)]
 pub(crate) const VOLUME_HOVER_GRACE_MS: u64 = 220;
 pub(crate) const AUDIO_TRACK_ICON_SIZE: i32 = 19;
 pub(crate) const TIMELINE_HEIGHT: i32 = 20;
@@ -134,6 +133,10 @@ impl TimelineRail {
         &self.area
     }
 
+    pub(crate) fn queue_draw(&self) {
+        self.area.queue_draw();
+    }
+
     pub(crate) fn set_buffered_fraction(&self, fraction: f64) {
         self.buffered_fraction.set(fraction.clamp(0.0, 1.0));
         self.area.queue_draw();
@@ -185,8 +188,18 @@ fn draw_timeline_rail(
     let geometry = timeline_geometry(width, height, played_fraction, snapshot.buffered_fraction);
     let rail_center_y = geometry.trough.center_y();
 
-    let (trough_r, trough_g, trough_b) = (1.0, 1.0, 1.0);
-    fill_timeline_layer(cr, geometry.trough, (trough_r, trough_g, trough_b, 0.22));
+    let is_dark = palette::active_palette().is_dark();
+    let (trough_r, trough_g, trough_b) = palette::active_surface_color("text").unit();
+    fill_timeline_layer(
+        cr,
+        geometry.trough,
+        (
+            trough_r,
+            trough_g,
+            trough_b,
+            if is_dark { 0.22 } else { 0.14 },
+        ),
+    );
     if snapshot.loading {
         let segment_fraction = 0.22;
         let travel = geometry.trough.width * (1.0 + segment_fraction);
@@ -200,17 +213,29 @@ fn draw_timeline_rail(
                 .max(0.0),
             height: geometry.trough.height,
         };
-        fill_timeline_layer(cr, segment, (trough_r, trough_g, trough_b, 0.62));
+        fill_timeline_layer(
+            cr,
+            segment,
+            (
+                trough_r,
+                trough_g,
+                trough_b,
+                if is_dark { 0.62 } else { 0.46 },
+            ),
+        );
     } else {
-        fill_timeline_layer(cr, geometry.buffered, (trough_r, trough_g, trough_b, 0.42));
+        fill_timeline_layer(
+            cr,
+            geometry.buffered,
+            (
+                trough_r,
+                trough_g,
+                trough_b,
+                if is_dark { 0.42 } else { 0.26 },
+            ),
+        );
     }
-    // The cinema OSC always sits over obsidian dark glass, so use the dark accent token
-    // when the shell is in light mode for crisp readability (especially Riviera Teal).
-    let accent = if palette::active_palette().is_dark() {
-        palette::active_surface_color("accent")
-    } else {
-        palette::color(palette::Scheme::Dark, "accent")
-    };
+    let accent = palette::active_surface_color("accent");
     let (red, green, blue) = accent.unit();
     fill_timeline_layer(cr, geometry.played, (red, green, blue, 1.0));
 
@@ -220,15 +245,31 @@ fn draw_timeline_rail(
         }
         let fraction = ((mark.time - lower) / range).clamp(0.0, 1.0);
         let x = geometry.trough.x + geometry.trough.width * fraction;
-        // Bookmarks and A-B points share the palette's dark `warning` role,
-        // the same amber the volume wick uses for boost; the OSC sits over
-        // video in both schemes, so it always reads the dark set.
-        let (mark_red, mark_green, mark_blue) =
-            palette::color(palette::Scheme::Dark, "warning").unit();
+        let (mark_red, mark_green, mark_blue) = palette::active_surface_color("warning").unit();
         let mark_amber = (mark_red, mark_green, mark_blue, 0.96);
         let (mark_width, mark_height, color, label) = match mark.kind {
-            TimelineMarkKind::Chapter => (2.0, 7.0, (1.0, 1.0, 1.0, 0.42), None),
-            TimelineMarkKind::Interval => (1.5, 5.0, (1.0, 1.0, 1.0, 0.25), None),
+            TimelineMarkKind::Chapter => (
+                2.0,
+                7.0,
+                (
+                    trough_r,
+                    trough_g,
+                    trough_b,
+                    if is_dark { 0.42 } else { 0.32 },
+                ),
+                None,
+            ),
+            TimelineMarkKind::Interval => (
+                1.5,
+                5.0,
+                (
+                    trough_r,
+                    trough_g,
+                    trough_b,
+                    if is_dark { 0.25 } else { 0.20 },
+                ),
+                None,
+            ),
             TimelineMarkKind::Bookmark => (3.0, 9.0, mark_amber, None),
             TimelineMarkKind::AbStart => (3.0, 9.0, mark_amber, Some("A")),
             TimelineMarkKind::AbEnd => (3.0, 9.0, mark_amber, Some("B")),
@@ -250,16 +291,16 @@ fn draw_timeline_rail(
         }
     }
 
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.42);
+    cr.set_source_rgba(0.0, 0.0, 0.0, if is_dark { 0.42 } else { 0.20 });
     cr.arc(
         geometry.thumb_center_x,
         rail_center_y + 1.0,
-        TIMELINE_THUMB_DIAMETER / 2.0 + 1.0,
+        TIMELINE_THUMB_DIAMETER / 2.0 + 0.5,
         0.0,
         std::f64::consts::TAU,
     );
     let _ = cr.fill();
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.98);
     cr.arc(
         geometry.thumb_center_x,
         rail_center_y,
@@ -268,6 +309,18 @@ fn draw_timeline_rail(
         std::f64::consts::TAU,
     );
     let _ = cr.fill();
+    if !is_dark {
+        cr.set_source_rgba(trough_r, trough_g, trough_b, 0.22);
+        cr.set_line_width(1.0);
+        cr.arc(
+            geometry.thumb_center_x,
+            rail_center_y,
+            TIMELINE_THUMB_DIAMETER / 2.0,
+            0.0,
+            std::f64::consts::TAU,
+        );
+        let _ = cr.stroke();
+    }
 }
 
 fn fill_timeline_layer(
@@ -342,6 +395,7 @@ pub(crate) struct VolumeControl {
     track: gtk::DrawingArea,
     readout: gtk::Button,
     readout_input: gtk::Entry,
+    readout_revealer: gtk::Revealer,
     capsule: gtk::Box,
     popover: gtk::Popover,
     model: Rc<Cell<volume::VolumeState>>,
@@ -349,6 +403,7 @@ pub(crate) struct VolumeControl {
     updating: Rc<Cell<bool>>,
     close_source: Rc<RefCell<Option<glib::SourceId>>>,
     preview_override: Rc<Cell<bool>>,
+    hovered: Rc<Cell<bool>>,
     exact_input_active: Rc<Cell<bool>>,
     exact_input_focused: Rc<Cell<bool>>,
     pointer_drag: Rc<Cell<bool>>,
@@ -417,7 +472,7 @@ impl VolumeControl {
         scale.add_css_class("okp-volume-slider");
         scale.set_draw_value(false);
         scale.set_increments(1.0, 10.0);
-        scale.set_round_digits(1);
+        scale.set_round_digits(0);
         scale.set_size_request(VOLUME_TRACK_WIDTH, VOLUME_THUMB_SIZE);
         scale.set_value(initial_level);
 
@@ -447,16 +502,28 @@ impl VolumeControl {
         let readout_stack = gtk::Overlay::new();
         readout_stack.add_css_class("okp-volume-readout-stack");
         readout_stack.set_valign(gtk::Align::Center);
+        readout_stack.set_margin_start(6);
         readout_stack.set_child(Some(&readout));
         readout_stack.add_overlay(&readout_input);
         readout_stack.set_measure_overlay(&readout_input, true);
 
-        let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let animations_enabled =
+            gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
+
+        let readout_revealer = gtk::Revealer::new();
+        readout_revealer.add_css_class("okp-volume-readout-revealer");
+        readout_revealer.set_transition_type(gtk::RevealerTransitionType::SlideRight);
+        readout_revealer.set_transition_duration(if animations_enabled { 140 } else { 0 });
+        readout_revealer.set_valign(gtk::Align::Center);
+        readout_revealer.set_reveal_child(false);
+        readout_revealer.set_child(Some(&readout_stack));
+
+        let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         capsule.add_css_class("okp-volume-capsule");
         capsule.add_css_class("is-inline");
         capsule.set_valign(gtk::Align::Center);
         capsule.append(&track_stack);
-        capsule.append(&readout_stack);
+        capsule.append(&readout_revealer);
         root.append(&capsule);
 
         let popover = gtk::Popover::new();
@@ -465,8 +532,6 @@ impl VolumeControl {
         popover.set_has_arrow(false);
         let _ = chrome;
 
-        let animations_enabled =
-            gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
         if !animations_enabled {
             capsule.add_css_class("reduce-motion");
         }
@@ -480,6 +545,7 @@ impl VolumeControl {
             track,
             readout,
             readout_input,
+            readout_revealer,
             capsule,
             popover,
             model,
@@ -487,6 +553,7 @@ impl VolumeControl {
             updating,
             close_source: Rc::new(RefCell::new(None)),
             preview_override: Rc::new(Cell::new(false)),
+            hovered: Rc::new(Cell::new(false)),
             exact_input_active: Rc::new(Cell::new(false)),
             exact_input_focused: Rc::new(Cell::new(false)),
             pointer_drag: Rc::new(Cell::new(false)),
@@ -498,6 +565,11 @@ impl VolumeControl {
 
     pub(crate) fn widget(&self) -> &gtk::Box {
         &self.root
+    }
+
+    pub(crate) fn queue_draw(&self) {
+        self.wick.queue_draw();
+        self.track.queue_draw();
     }
 
     pub(crate) fn sync_level(&self, level: f64) {
@@ -610,16 +682,28 @@ impl VolumeControl {
 
         let motion = gtk::EventControllerMotion::new();
         let enter = self.clone();
-        motion.connect_enter(move |_, _, _| enter.open());
+        motion.connect_enter(move |_, _, _| {
+            enter.hovered.set(true);
+            enter.open();
+        });
         let leave = self.clone();
-        motion.connect_leave(move |_| leave.schedule_close());
+        motion.connect_leave(move |_| {
+            leave.hovered.set(false);
+            leave.schedule_close();
+        });
         self.root.add_controller(motion);
 
         let capsule_motion = gtk::EventControllerMotion::new();
         let enter = self.clone();
-        capsule_motion.connect_enter(move |_, _, _| enter.open());
+        capsule_motion.connect_enter(move |_, _, _| {
+            enter.hovered.set(true);
+            enter.open();
+        });
         let moved = self.clone();
-        capsule_motion.connect_motion(move |_, _, _| moved.cancel_close());
+        capsule_motion.connect_motion(move |_, _, _| {
+            moved.hovered.set(true);
+            moved.cancel_close();
+        });
         let leave = self.clone();
         capsule_motion.connect_leave(move |_| leave.schedule_close());
         self.capsule.add_controller(capsule_motion);
@@ -692,17 +776,23 @@ impl VolumeControl {
         drag.connect_drag_begin(move |gesture, x, y| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
             begin.pointer_drag.set(true);
-            begin.cancel_close();
+            begin.open();
             if !begin.scale.has_focus() {
                 begin.scale.grab_focus();
             }
-            begin.apply_pointer(x, y);
+            let fine = gesture
+                .current_event_state()
+                .contains(gdk::ModifierType::SHIFT_MASK);
+            begin.apply_pointer(x, y, fine);
         });
 
         let update = self.clone();
         drag.connect_drag_update(move |gesture, dx, dy| {
             if let Some((x, y)) = gesture.start_point() {
-                update.apply_pointer(x + dx, y + dy);
+                let fine = gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK);
+                update.apply_pointer(x + dx, y + dy, fine);
             }
         });
 
@@ -712,30 +802,37 @@ impl VolumeControl {
             let inside = gesture.start_point().is_some_and(|(x, y)| {
                 let point = gtk::graphene::Point::new((x + dx) as f32, (y + dy) as f32);
                 end.scale
-                    .compute_point(&end.capsule, &point)
-                    .is_some_and(|p| end.capsule.contains(f64::from(p.x()), f64::from(p.y())))
+                    .compute_point(&end.root, &point)
+                    .is_some_and(|p| end.root.contains(f64::from(p.x()), f64::from(p.y())))
             });
             if !inside {
+                end.hovered.set(false);
                 end.schedule_close();
             }
         });
 
         let cancel = self.clone();
-        drag.connect_cancel(move |_, _| cancel.pointer_drag.set(false));
+        drag.connect_cancel(move |_, _| {
+            cancel.pointer_drag.set(false);
+            cancel.schedule_close();
+        });
         self.scale.add_controller(drag);
     }
 
     /// Apply the level under a pointer given in scale coordinates.
-    fn apply_pointer(&self, x: f64, y: f64) {
+    fn apply_pointer(&self, x: f64, y: f64, fine: bool) {
         let point = gtk::graphene::Point::new(x as f32, y as f32);
         let Some(point) = self.scale.compute_point(&self.track, &point) else {
             return;
         };
         let geometry = volume_track_geometry(f64::from(self.track.width()));
-        if let Some(level) = geometry.level_at(f64::from(point.x()))
-            && (level - self.model.get().level()).abs() > f64::EPSILON
-        {
-            self.set_level_from_ui(level);
+        if let Some(mut level) = geometry.level_at(f64::from(point.x())) {
+            if !fine {
+                level = level.round();
+            }
+            if (level - self.model.get().level()).abs() > f64::EPSILON {
+                self.set_level_from_ui(level);
+            }
         }
     }
 
@@ -874,7 +971,12 @@ impl VolumeControl {
 
     fn begin_exact_input(&self) {
         let level = self.model.get().level();
-        self.readout_input.set_text(&format!("{level:.1}"));
+        let text = if (level - level.round()).abs() < 0.05 {
+            format!("{}", level.round() as i64)
+        } else {
+            format!("{level:.1}")
+        };
+        self.readout_input.set_text(&text);
         self.exact_input_active.set(true);
         self.exact_input_focused.set(false);
         self.readout.set_visible(false);
@@ -916,6 +1018,7 @@ impl VolumeControl {
         self.readout_input.set_visible(false);
         self.readout.set_visible(true);
         self.exact_input_focused.set(false);
+        self.schedule_close();
         true
     }
 
@@ -932,7 +1035,12 @@ impl VolumeControl {
         } else {
             "okp-audio-volume-high-symbolic"
         }));
-        self.readout.set_label(&model.readout());
+        let display_readout = if model.is_muted() {
+            "Muted".to_owned()
+        } else {
+            format!("{}%", model.level().round() as i64)
+        };
+        self.readout.set_label(&display_readout);
         self.button.set_tooltip_text(Some(if model.is_muted() {
             "Unmute (M)"
         } else {
@@ -966,10 +1074,34 @@ impl VolumeControl {
         self.cancel_close();
         self.capsule.remove_css_class("is-closing");
         self.capsule.add_css_class("is-open");
+        self.readout_revealer.set_reveal_child(true);
     }
 
     fn schedule_close(&self) {
-        let _ = self.pointer_drag.get();
+        self.cancel_close();
+        if self.preview_override.get() {
+            return;
+        }
+        let control = self.clone();
+        let source =
+            glib::timeout_add_local_once(Duration::from_millis(VOLUME_HOVER_GRACE_MS), move || {
+                control.close_source.borrow_mut().take();
+                if control.preview_override.get()
+                    || control.hovered.get()
+                    || control.pointer_drag.get()
+                    || control.exact_input_active.get()
+                    || control.exact_input_focused.get()
+                    || control.button.has_focus()
+                    || control.scale.has_focus()
+                    || control.readout.has_focus()
+                {
+                    return;
+                }
+                control.capsule.remove_css_class("is-open");
+                control.capsule.add_css_class("is-closing");
+                control.readout_revealer.set_reveal_child(false);
+            });
+        *self.close_source.borrow_mut() = Some(source);
     }
 
     fn cancel_close(&self) {
@@ -1005,10 +1137,11 @@ fn set_state_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
 
 fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
     let y = f64::from(height) / 2.0;
-    let (ink_r, ink_g, ink_b) = (1.0, 1.0, 1.0);
+    let is_dark = palette::active_palette().is_dark();
+    let (ink_r, ink_g, ink_b) = palette::active_surface_color("text").unit();
     cr.set_line_width(f64::from(VOLUME_WICK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_source_rgba(ink_r, ink_g, ink_b, 0.22);
+    cr.set_source_rgba(ink_r, ink_g, ink_b, if is_dark { 0.22 } else { 0.16 });
     cr.move_to(1.5, y);
     cr.line_to(f64::from(width) - 1.5, y);
     let _ = cr.stroke();
@@ -1030,10 +1163,11 @@ fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume:
 fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
     let width = f64::from(width);
     let y = f64::from(height) / 2.0;
-    let (ink_r, ink_g, ink_b) = (1.0, 1.0, 1.0);
+    let is_dark = palette::active_palette().is_dark();
+    let (ink_r, ink_g, ink_b) = palette::active_surface_color("text").unit();
     cr.set_line_width(f64::from(VOLUME_TRACK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_source_rgba(ink_r, ink_g, ink_b, 0.22);
+    cr.set_source_rgba(ink_r, ink_g, ink_b, if is_dark { 0.22 } else { 0.16 });
     cr.move_to(3.0, y);
     cr.line_to(width - 3.0, y);
     let _ = cr.stroke();
@@ -1048,23 +1182,35 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
             ink_r,
             ink_g,
             ink_b,
-            if state.is_muted() { 0.34 } else { 0.86 },
+            if state.is_muted() {
+                0.34
+            } else if is_dark {
+                0.86
+            } else {
+                0.78
+            },
         );
         cr.move_to(3.0, y);
         cr.line_to(level_end, y);
         let _ = cr.stroke();
     }
     if state.is_boosted() && !state.is_muted() {
-        let (red, green, blue) = palette::active_surface_color("warning").unit();
-        cr.set_source_rgb(red, green, blue);
-        cr.move_to(unity_x, y);
-        cr.line_to(volume_fill_end(width, state), y);
-        let _ = cr.stroke();
+        let fill_end = volume_fill_end(width, state);
+        if fill_end > unity_x + 0.5 {
+            let (red, green, blue) = palette::active_surface_color("warning").unit();
+            cr.set_source_rgb(red, green, blue);
+            // Butt cap keeps the overboost stroke from bleeding left of unity behind the knob.
+            cr.set_line_cap(cairo::LineCap::Butt);
+            cr.move_to(unity_x, y);
+            cr.line_to(fill_end, y);
+            let _ = cr.stroke();
+            cr.set_line_cap(cairo::LineCap::Round);
+        }
     }
 
     let marker_x = unity_x;
-    cr.set_source_rgba(ink_r, ink_g, ink_b, 0.45);
-    cr.rectangle(marker_x - 1.0, 1.0, 2.0, f64::from(height - 2));
+    cr.set_source_rgba(ink_r, ink_g, ink_b, if is_dark { 0.45 } else { 0.34 });
+    cr.rectangle(marker_x - 0.5, 1.0, 1.0, f64::from(height - 2));
     let _ = cr.fill();
 }
 
@@ -1256,16 +1402,18 @@ pub(crate) fn build_controls(
     media_thumb_overlay.add_css_class("okp-osc-thumb");
     media_thumb_overlay.set_size_request(56, 32);
     media_thumb_overlay.set_valign(gtk::Align::Center);
-    media_thumb_overlay.set_halign(gtk::Align::Center);
+    media_thumb_overlay.set_halign(gtk::Align::Start);
+    media_thumb_overlay.set_hexpand(false);
     media_thumb_overlay.set_overflow(gtk::Overflow::Hidden);
+    media_thumb_overlay.set_visible(false);
 
     let media_thumb_placeholder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     media_thumb_placeholder.set_size_request(56, 32);
+    media_thumb_placeholder.set_hexpand(false);
     let media_thumb_icon = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
     media_thumb_icon.set_pixel_size(14);
     media_thumb_icon.set_halign(gtk::Align::Center);
     media_thumb_icon.set_valign(gtk::Align::Center);
-    media_thumb_icon.set_hexpand(true);
     media_thumb_placeholder.append(&media_thumb_icon);
     media_thumb_overlay.set_child(Some(&media_thumb_placeholder));
 
@@ -1797,6 +1945,7 @@ pub(crate) fn build_controls(
         chapters_button,
         up_next_button,
         media_info_box,
+        media_thumb_overlay,
         media_thumb_picture,
         media_thumb_path: RefCell::new(None),
         media_title_label,
@@ -1859,7 +2008,7 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     let bar = controls.osc_bar.clone();
     bar.set_collapsed_sink(Rc::clone(&controls.overflow_collapsed));
     bar.add_css_class("okp-controls");
-    bar.set_halign(gtk::Align::Fill);
+    bar.set_halign(gtk::Align::Center);
     bar.set_valign(gtk::Align::End);
     bar.set_margin_start(14);
     bar.set_margin_end(14);
@@ -1919,9 +2068,21 @@ pub(crate) fn connect_popover_chrome_pin(popover: &gtk::Popover, chrome: Rc<Chro
     });
 }
 
+pub(crate) fn sync_popover_theme(popover: &gtk::Popover) {
+    if palette::active_palette().is_dark() {
+        popover.add_css_class("is-dark");
+        popover.remove_css_class("is-light");
+    } else {
+        popover.add_css_class("is-light");
+        popover.remove_css_class("is-dark");
+    }
+}
+
 pub(crate) fn prepare_track_popover(popover: &gtk::Popover, kind: PlayerPopoverKind) {
     popover.add_css_class("okp-track-popover");
-    popover.add_css_class("is-cinema");
+    sync_popover_theme(popover);
+    let theme_popover = popover.clone();
+    popover.connect_map(move |_| sync_popover_theme(&theme_popover));
     popover.add_css_class(kind.css_class());
     popover.set_has_arrow(false);
     popover.set_position(gtk::PositionType::Top);

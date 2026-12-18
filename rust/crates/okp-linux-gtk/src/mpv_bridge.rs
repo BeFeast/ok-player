@@ -2153,11 +2153,13 @@ pub(crate) fn connect_state_poll(
                 if let Some(path) = poster.as_deref().map(Path::new).filter(|p| p.is_file()) {
                     controls.media_thumb_picture.set_filename(Some(path));
                     controls.media_thumb_picture.set_visible(true);
+                    controls.media_thumb_overlay.set_visible(true);
                 } else {
                     controls
                         .media_thumb_picture
                         .set_filename(Option::<&Path>::None);
                     controls.media_thumb_picture.set_visible(false);
+                    controls.media_thumb_overlay.set_visible(false);
                 }
             }
         }

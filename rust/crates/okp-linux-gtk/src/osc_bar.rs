@@ -24,6 +24,8 @@ use okp_core::osc_overflow::{self, OscControlId};
 pub(crate) const PAD_HORIZONTAL: i32 = 14;
 /// Vertical inset of the control content from the pill edge.
 pub(crate) const PAD_VERTICAL: i32 = 7;
+/// Maximum floating OSC width on wide/4K displays so controls stay sculpted and cohesive.
+pub(crate) const MAX_WIDE_WIDTH: i32 = 1160;
 /// Gap between adjacent visible controls.
 pub(crate) const SPACING: i32 = 8;
 
@@ -406,18 +408,19 @@ pub(crate) fn plan_video_iii_layout(
 
         let div_w = nat_w(VideoIIIKind::PanelDivider).max(1);
         if right_cursor < content_right && right_cursor - div_w >= right_min + vol_reserve {
+            right_cursor -= 4;
             right_cursor -= div_w;
             set_rect(
                 &mut placements,
                 VideoIIIKind::PanelDivider,
                 VideoIIIRect {
                     x: right_cursor,
-                    y: row2_y + 8,
+                    y: row2_y + 10,
                     width: div_w,
-                    height: (row2_h - 16).max(16),
+                    height: (row2_h - 20).max(16),
                 },
             );
-            right_cursor -= 6;
+            right_cursor -= 10;
         }
 
         let vol_avail = (right_cursor - right_min).max(0);
@@ -435,8 +438,10 @@ pub(crate) fn plan_video_iii_layout(
             );
         }
 
-        // Row 2 Left (left-to-right): MediaInfo + secondary controls (folding lowest priority first)
-        let left_limit = (center_left - 14).max(pad_h);
+        // Row 2 Left: MediaInfo flush-left, secondary controls right-aligned toward Play
+        // so there is never an awkward empty canyon left of the center transport.
+        let center_gap = if width >= 1060 { 20 } else { 14 };
+        let left_limit = (center_left - center_gap).max(pad_h);
         let left_avail = (left_limit - pad_h).max(0);
 
         // Keep More (`...`) always available when space allows, and fit secondary controls in priority order.
@@ -448,7 +453,7 @@ pub(crate) fn plan_video_iii_layout(
             OscControlId::Speed,
             OscControlId::Screenshot,
         ];
-        // Display order (left-to-right after MediaInfo) matches macOS 1392.24:
+        // Display order (left-to-right toward Play) matches macOS 1392.24:
         // Speed, Subtitles, Audio, Screenshot, Fullscreen, More
         let secondary_order = [
             OscControlId::Speed,
@@ -481,40 +486,40 @@ pub(crate) fn plan_video_iii_layout(
             }
         }
 
+        let secondary_start = (left_limit - secondary_total).max(pad_h);
         let info_budget =
-            (left_avail - secondary_total - if chosen_secondary.is_empty() { 0 } else { 10 })
+            (secondary_start - pad_h - if chosen_secondary.is_empty() { 0 } else { 16 })
                 .clamp(0, MEDIA_INFO_MAX_WIDTH);
-        let mut left_cursor = pad_h;
         if info_budget >= 64 {
             set_rect(
                 &mut placements,
                 VideoIIIKind::MediaInfo,
                 VideoIIIRect {
-                    x: left_cursor,
+                    x: pad_h,
                     y: row2_y,
                     width: info_budget,
                     height: row2_h,
                 },
             );
-            left_cursor += info_budget + 10;
         }
+        let mut sec_cursor = secondary_start;
         for id in secondary_order {
             if !chosen_secondary.contains(&id) {
                 continue;
             }
             let w = nat_w(VideoIIIKind::Core(id));
-            if left_cursor + w <= left_limit {
+            if sec_cursor + w <= left_limit {
                 set_rect(
                     &mut placements,
                     VideoIIIKind::Core(id),
                     VideoIIIRect {
-                        x: left_cursor,
+                        x: sec_cursor,
                         y: row2_y,
                         width: w,
                         height: row2_h,
                     },
                 );
-                left_cursor += w + 6;
+                sec_cursor += w + 6;
             }
         }
     }
@@ -578,7 +583,7 @@ mod imp {
 
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
             match orientation {
-                gtk::Orientation::Horizontal => (300, 860, -1, -1),
+                gtk::Orientation::Horizontal => (300, MAX_WIDE_WIDTH, -1, -1),
                 gtk::Orientation::Vertical => {
                     let narrow = for_size > 0 && for_size < NARROW_BREAKPOINT;
                     let total = if narrow {
@@ -858,5 +863,20 @@ mod tests {
         assert!(chapters.visible, "Chapters toggle should fit at {width}px");
         assert!(up_next.visible, "Up Next toggle should fit at {width}px");
         assert!(vol.visible, "Volume should fit at {width}px");
+    }
+
+    #[test]
+    fn max_wide_pill_right_aligns_secondary_cluster_toward_play_without_canyon() {
+        let width = MAX_WIDE_WIDTH;
+        let height = 86;
+        let layout = plan_video_iii_layout(width, height, &sample_slots(220, 48), false);
+        assert!(!layout.narrow);
+        let info = placement(&layout, VideoIIIKind::MediaInfo);
+        let speed = placement(&layout, VideoIIIKind::Core(OscControlId::Speed));
+        let overflow = placement(&layout, VideoIIIKind::Core(OscControlId::Overflow));
+        let play = placement(&layout, VideoIIIKind::Core(OscControlId::Play));
+        assert_eq!(info.rect.x, PAD_HORIZONTAL);
+        assert!(info.rect.x + info.rect.width + 16 <= speed.rect.x);
+        assert_eq!(overflow.rect.x + overflow.rect.width, play.rect.x - 20);
     }
 }

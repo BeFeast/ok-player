@@ -366,6 +366,8 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         let refresh_overlay = overlay.clone();
         let refresh_surface = empty_surface.clone();
         let refresh_window = window.clone();
+        let refresh_timeline = controls.timeline_rail.clone();
+        let refresh_volume = controls.volume.clone();
         state.borrow_mut().appearance_refresh = Some(Rc::new(move |resolved| {
             let is_dark = resolved.is_dark();
             refresh_surface.apply_theme_classes(is_dark);
@@ -380,6 +382,8 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                 refresh_window.add_css_class("is-light");
                 refresh_window.remove_css_class("is-dark");
             }
+            refresh_timeline.queue_draw();
+            refresh_volume.queue_draw();
             refresh_overlay.queue_draw();
         }));
     }
@@ -1702,8 +1706,10 @@ impl PlayerWindowChrome {
     pub(crate) fn set_title(&self, title: &str) {
         self.title_label.set_text(title);
         let has_title = !title.is_empty();
-        self.media_icon.set_visible(has_title);
-        self.title_label.set_visible(has_title);
+        // Title lives solely in the bottom OSC (Player III / modern player hygiene);
+        // keep the top strip minimal with browse pills on the left and window controls right.
+        self.media_icon.set_visible(false);
+        self.title_label.set_visible(false);
         self.browse_nav.set_visible(has_title);
     }
 
@@ -3546,9 +3552,7 @@ pub(crate) fn idle_theme_is_dark() -> bool {
     match env::var("OKP_IDLE_THEME").ok().as_deref() {
         Some("light") => false,
         Some("dark") => true,
-        _ => gtk::Settings::default()
-            .map(|settings| settings.property::<bool>("gtk-application-prefer-dark-theme"))
-            .unwrap_or(false),
+        _ => palette::active_palette().is_dark(),
     }
 }
 
