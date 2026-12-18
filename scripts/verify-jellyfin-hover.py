@@ -244,15 +244,18 @@ def run_fixture(video, launch, *, ffmpeg=None, output=None):
         thread.start()
         try:
             code = launch(server.server_port)
+        except subprocess.TimeoutExpired as error:
+            # TimeoutExpired includes the entire command line and private paths.
+            raise ValueError(f"Jellyfin tools app timed out after {error.timeout}s") from None
         finally:
             server.shutdown()
             thread.join()
-        print(f"Trickplay JPEG requests: {server.sheets}", flush=True)
-        print(f"External subtitle requests: {server.subtitle_requests}", flush=True)
-        if output is not None:
-            (output / "fixture-result.json").write_text(json.dumps({
-                "trickplay_requests": server.sheets, "subtitle_requests": server.subtitle_requests,
-            }) + "\n")
+            print(f"Trickplay JPEG requests: {server.sheets}", flush=True)
+            print(f"External subtitle requests: {server.subtitle_requests}", flush=True)
+            if output is not None:
+                (output / "fixture-result.json").write_text(json.dumps({
+                    "trickplay_requests": server.sheets, "subtitle_requests": server.subtitle_requests,
+                }) + "\n")
         return code or int(server.sheets != 1 or sorted(server.subtitle_requests) != [0, 1])
 
 

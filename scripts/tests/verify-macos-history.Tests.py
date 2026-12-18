@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Behavioral checks for the history verification runner and its Jellyfin fixture."""
-from http.client import HTTPResponse
+from http.client import HTTPConnection, HTTPResponse
 import importlib.util
 import json
 from pathlib import Path
 import runpy
 import socket
+import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "verify-macos-local.py"
 spec = importlib.util.spec_from_file_location("verify_macos_local", SCRIPT)
@@ -31,6 +34,32 @@ class HistoryEvidenceTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertEqual(json.loads(response.read())["MediaSources"][0]["Id"], fixture["EDITION"])
                 self.assertEqual(response.getheader("Connection"), "close")
+
+    def test_tools_timeout_fails_without_argv_and_preserves_trickplay_counts(self):
+        spec = importlib.util.spec_from_file_location("hover", SCRIPT.with_name("verify-jellyfin-hover.py"))
+        hover = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hover)
+        fixture = ({"RunTimeTicks": 300_000_000}, {}, b"sheet", b"")
+
+        def timeout(port):
+            path = f"/Videos/{hover.MOVIE}/Trickplay/160/0.jpg?mediaSourceId={hover.EDITION}"
+            connection = HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                connection.request("GET", path)
+                self.assertEqual(connection.getresponse().read(), b"sheet")
+            finally:
+                connection.close()
+            raise subprocess.TimeoutExpired(["private-app-path"], 150)
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            video = output / "Midnight.mp4"
+            with patch.object(hover, "make_fixture", return_value=fixture), \
+                    patch.object(hover, "chaptered_copy", return_value=video), \
+                    self.assertRaisesRegex(ValueError, "^Jellyfin tools app timed out after 150s$"):
+                hover.run_fixture(video, timeout, output=output)
+            self.assertEqual(json.loads((output / "fixture-result.json").read_text()),
+                             {"trickplay_requests": 1, "subtitle_requests": []})
 
     def test_private_results_must_hide_both_the_shelf_and_history(self):
         for scenario, name in [("welcome-private-and-drop", "private-drag-over"),

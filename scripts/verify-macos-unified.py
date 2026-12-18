@@ -7,13 +7,17 @@ import errno
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 PREVIEW = "uk.oklabs.ok-player.unified-preview"
@@ -106,6 +110,50 @@ def run_hosted(executable, scenario, movie, temporary, out, appearance, ffmpeg, 
     return hosted_result(name, out, appearance, code)
 
 
+def png_pixels(data):
+    """Read the encoded size, rejecting truncated or corrupt AppKit PNG chunks."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+        raise ValueError("Invalid PNG header")
+    offset = 8
+    has_pixels = False
+    while offset + 12 <= len(data):
+        size, tag = struct.unpack_from(">I4s", data, offset)
+        end = offset + 8 + size
+        if (end + 4 > len(data) or (tag == b"IHDR" and offset != 8)
+                or zlib.crc32(memoryview(data)[offset + 4:end]) != struct.unpack_from(">I", data, end)[0]):
+            raise ValueError("Invalid PNG chunk")
+        if tag == b"IDAT" and size:
+            has_pixels = True
+        if tag == b"IEND":
+            if size == 0 and end + 4 == len(data) and has_pixels:
+                return list(struct.unpack_from(">II", data, 16))
+            break
+        offset = end + 4
+    raise ValueError("Incomplete PNG")
+
+
+def hosted_capture(point, out):
+    """Match the file to the exact surface measured by AppKit for this checkpoint."""
+    name = point["name"]
+    if (not re.fullmatch(r"[a-z0-9-]+", name)
+            or point["capture"] not in ("app_content_2x", "app_composite_2x", "window_compositor_2x")
+            or point["render_scale"] != 2):
+        raise ValueError("Unexpected unified capture")
+    path = out / (name + ".png")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing regular PNG for {name}")
+    data = path.read_bytes()
+    pixels = png_pixels(data)
+    bounds = point["window_bounds_points"]
+    sizes = (bounds["width"], bounds["height"])
+    # Swift .rounded() rounds positive half-pixels up, unlike Python round().
+    if (not all(type(n) in (float, int) and 0 < n <= 2**31 for n in sizes)
+            or not all(pixels) or pixels != [math.floor(2 * n + 0.5) for n in sizes]
+            or pixels != point["png_pixels"] or hashlib.sha256(data).hexdigest() != point["png_sha256"]):
+        raise ValueError(f"PNG does not match the native 2x capture for {name}")
+    return {**point, "png": path.relative_to(out.parent).as_posix()}
+
+
 def hosted_result(name, out, appearance, code):
     """Require the actual window, native verdict and captures, both here and after artifact download."""
     result = json.loads((out / "app-result.json").read_text())
@@ -119,30 +167,34 @@ def hosted_result(name, out, appearance, code):
         raise ValueError("Native verifier did not validate this ZIP scenario")
     if name in JELLYFIN_MODES or name == "unified-jellyfin-tools":
         result["fixture_result_sha256"] = hashlib.sha256((out / "fixture-result.json").read_bytes()).hexdigest()
-    if result["appearance"] != appearance or result["window_backing_scale"] != 2:
-        raise ValueError("Expected the requested appearance in a native 2x window")
+    backing = result["window_backing_scale"]
+    if result["appearance"] != appearance or type(backing) not in (int, float) or backing not in (1, 2):
+        raise ValueError("Unexpected appearance or window backing scale")
     if not isinstance(result.get("checkpoints"), list) or not isinstance(result.get("interaction_checks", []), list):
         raise ValueError("Malformed native observations")
     if result["status"] == "passed":
         if result["assertion_failures"] != [] or not any(
-                check["name"] == HOSTED[name] for check in result["interaction_checks"]):
+                check["name"] == HOSTED[name] and (name != "unified-finder" or check.get("window_closed_at_eof") is True)
+                for check in result["interaction_checks"]):
             raise ValueError("Missing or failed native interaction")
 
     # Swift reports named utility captures and a timing-only Trickplay
     # observation. Only the former belong in the hosted PNG manifest.
     images = []
     measured_hover = False
+    seen = set()
     for point in result["checkpoints"]:
+        if point["name"] in seen:
+            raise ValueError("Duplicate unified checkpoint")
+        seen.add(point["name"])
         if point["name"] == "jellyfin-trickplay" and name == "unified-jellyfin-tools":
-            measured_hover = all(point[key] >= 0 for key in ("first_ms", "same_sheet_ms", "cached_ms"))
+            measured_hover = all(type(ms) in (int, float) and ms >= 0 and math.isfinite(ms)
+                                 for ms in (point["first_ms"], point["same_sheet_ms"], point["cached_ms"]))
             result.setdefault("interaction_checks", []).append(point)
             continue
-        path = out / (point["name"] + ".png")
-        if (path.parent != out or path.is_symlink() or not path.stat().st_size
-                or point["capture"] not in ("app_content_2x", "app_composite_2x", "window_compositor_2x")):
-            raise ValueError("Unexpected unified capture")
-        images.append({**point, "png": path.relative_to(out.parent).as_posix(),
-                       "png_sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+        images.append(hosted_capture(point, out))
+    if {path.stem for path in out.glob("*.png")} != {point["name"] for point in images}:
+        raise ValueError("Unreported unified capture")
     if result["status"] == "passed":
         if name != "unified-finder" and not images:
             raise ValueError("Missing native captures")

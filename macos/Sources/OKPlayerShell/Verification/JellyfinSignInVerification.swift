@@ -2,6 +2,23 @@ import AppKit
 
 @MainActor
 extension VerifyRun {
+    /// AppKit can enter a tracking loop while handling the link's mouseDown.
+    /// Queue its matching release before the synchronous window dispatch.
+    static func clickJellyfinSignInLink(in window: NSWindow, at point: CGPoint) throws {
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                 clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else {
+                throw VerifyError("Could not construct a Jellyfin sign-in click")
+            }
+            return event
+        }
+        let down = try event(.leftMouseDown)
+        NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+        window.sendEvent(down)
+    }
+
     /// Switch from the original one-field form while it is already in the
     /// player window. Never submit credentials or invoke an external service.
     func verifyJellyfinSignInTabOrder(
@@ -31,7 +48,7 @@ extension VerifyRun {
         // large Quick Connect button. The empty address keeps submission disabled.
         let server = fields()[0]
         let frame = server.convert(server.bounds, to: nil)
-        try clickCommandSurface(at: CGPoint(x: frame.midX, y: frame.midY - 77))
+        try Self.clickJellyfinSignInLink(in: window, at: CGPoint(x: frame.midX, y: frame.midY - 77))
         try await wait("Use username and password added two fields", timeout: 3) { fields().count == 3 }
         let row = fields()
         guard row[2] is NSSecureTextField, window.makeFirstResponder(row[0]) else {

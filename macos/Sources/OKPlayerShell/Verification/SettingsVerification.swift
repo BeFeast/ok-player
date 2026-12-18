@@ -197,12 +197,11 @@ extension VerifyRun {
 
     func captureUtilityImage(_ window: NSWindow, name: String) async throws -> String {
         guard let root = window.contentView else { throw VerifyError("Utility window has no content view") }
-        let png: Data?
-        let mode: String
-        if let screen = await captureCompositor(width: Int((window.frame.width * 2).rounded()),
-                                                height: Int((window.frame.height * 2).rounded()), window: window) {
-            png = NSBitmapImageRep(cgImage: screen).representation(using: .png, properties: [:])
-            mode = "window_compositor_2x"
+        let frame = window.frame
+        if let screen = await captureCompositor(width: Int((frame.width * 2).rounded()),
+                                                height: Int((frame.height * 2).rounded()), window: window) {
+            try writeVerificationCapture(NSBitmapImageRep(cgImage: screen), bounds: frame, name: name)
+            return "window_compositor_2x"
         } else {
             let bounds = root.bounds
             guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int((bounds.width * 2).rounded()),
@@ -213,13 +212,9 @@ extension VerifyRun {
             }
             bitmap.size = bounds.size
             root.effectiveAppearance.performAsCurrentDrawingAppearance { root.cacheDisplay(in: bounds, to: bitmap) }
-            png = bitmap.representation(using: .png, properties: [:])
-            mode = "app_content_2x"
+            try writeVerificationCapture(bitmap, bounds: bounds, name: name)
+            return "app_content_2x"
         }
-        guard SmokeSnapshots.write(png, in: options.output.path, as: name) else {
-            throw VerifyError("Could not write the utility window PNG")
-        }
-        return mode
     }
 
     private func settingsAppearance(_ window: NSWindow) -> NSAppearance.Name? {

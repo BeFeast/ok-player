@@ -12,11 +12,13 @@ import plistlib
 import shutil
 import runpy
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -160,6 +162,15 @@ class DiscoveryAndShardingTests(unittest.TestCase):
         # LPT packing on 84 tasks should keep every shard within 15s of the ideal average.
         self.assertLessEqual(max(totals) - min(totals), 15.0, totals)
         self.assertLess(max(totals), ideal + 15.0, totals)
+
+    def test_hosted_plan_separates_the_two_longest_verifications(self):
+        # In run 50222053731 the update scenario took 131s and a single
+        # Jellyfin tools attempt took 339s. Both ran on the same worker,
+        # where cancellation left 25 tasks unstarted.
+        tasks = shards_mod.discover_tasks(ROOT)
+        plan = shards_mod.plan_shards(tasks, shards_mod.DEFAULT_SHARD_COUNT)
+        placement = {task.task_id: i for i, bucket in enumerate(plan) for task in bucket}
+        self.assertNotEqual(placement["updates-status"], placement["unified-jellyfin-tools"])
 
     def test_validate_shard_plan_fails_if_a_scenario_is_dropped(self):
         tasks = shards_mod.discover_tasks(ROOT)
@@ -357,6 +368,16 @@ def exercise_loopback(name, video, port):
         }))
 
 
+def snapshot_png(width, height):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    rows = (b"\0" + b"\x11\x22\x33\xff" * width) * height
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
 def run_unified_case(fault=None):
     """Exercise the real ZIP verifier. Stand in only for platform commands and the AppKit process."""
     verifier = shards_mod.load_local_verifier(ROOT)
@@ -431,18 +452,53 @@ def run_unified_case(fault=None):
                 return subprocess.CompletedProcess(argv, 0)
             failed = issue == "assertion"
             captures = []
-            if name != "unified-finder":
-                (out / "example.png").write_bytes(b"snapshot")
-                captures.append({"name": "example", "capture": "app_content_2x"})
+            if name != "unified-finder" and issue != "absent":
+                png = snapshot_png(8, 6) if issue == "1x" else snapshot_png(16, 12)
+                if issue == "invalid":
+                    png = b"snapshot"
+                if issue == "truncated":
+                    png = png[:-1]
+                (out / "example.png").write_bytes(png)
+                captures.append({
+                    "name": "example", "capture": "app_content_2x", "render_scale": 1 if issue == "scale" else 2,
+                    "window_bounds_points": {"width": 8, "height": 6}, "png_pixels": [16, 12],
+                    "png_sha256": hashlib.sha256(png).hexdigest(),
+                })
+                if issue == "unmeasured":
+                    del captures[0]["window_bounds_points"]
+                if issue == "alias":
+                    captures.append(dict(captures[0]))
+                if issue == "replaced":
+                    captures[0]["png_sha256"] = hashlib.sha256(snapshot_png(8, 6)).hexdigest()
+                if issue == "wrong-pixels":
+                    captures[0]["png_pixels"] = [8, 6]
+                if issue == "wrong-bounds":
+                    captures[0]["window_bounds_points"]["width"] = 16
+                if issue == "bad-crc":
+                    png = png[:32] + bytes([png[32] ^ 1]) + png[33:]
+                    (out / "example.png").write_bytes(png)
+                    captures[0]["png_sha256"] = hashlib.sha256(png).hexdigest()
+                if issue == "orphan":
+                    (out / "unreported.png").write_bytes(png)
+                if issue == "panel":
+                    panel = snapshot_png(9, 5)
+                    (out / "panel.png").write_bytes(panel)
+                    captures.append({
+                        "name": "panel", "capture": "app_composite_2x", "render_scale": 2,
+                        "window_bounds_points": {"width": 4.25, "height": 2.5}, "png_pixels": [9, 5],
+                        "png_sha256": hashlib.sha256(panel).hexdigest(),
+                    })
             if name == "unified-jellyfin-tools":
                 captures.append({"name": "jellyfin-trickplay", "first_ms": 10, "same_sheet_ms": 5, "cached_ms": 0})
-            marker = UNIFIED_INTERACTIONS[name]
+            interaction = {"name": UNIFIED_INTERACTIONS[name]}
+            if name == "unified-finder" and issue != "not-closed":
+                interaction["window_closed_at_eof"] = True
             (out / "app-result.json").write_text(json.dumps({
                 "status": "failed" if failed else "passed", "source_sha": "b" * 40 if issue == "sha" else SHA,
                 "control": "none", "appearance": "light" if issue == "theme" else theme,
-                "window_backing_scale": 1 if issue == "scale" else 2,
+                "window_backing_scale": 3 if issue == "backing" else (1 if theme == "light" else 2),
                 "checkpoints": captures, "verified_zip_scenario": "other" if issue == "different" else name,
-                "interaction_checks": [] if issue == "incomplete" else [{"name": marker}],
+                "interaction_checks": [] if issue == "incomplete" else [interaction],
                 "assertion_failures": ["failure"] if failed else [],
             }))
             return subprocess.CompletedProcess(argv, int(failed))
@@ -506,6 +562,20 @@ class UnifiedRoutingTests(unittest.TestCase):
                         self.assertEqual(theme["interaction_checks"][-1]["name"], "jellyfin-trickplay")
                         self.assertEqual(len(theme["checkpoints"]), 1)
 
+    def test_measures_each_surface_independently_of_the_screen(self):
+        code, _, result = self.verify("unified-folders", "panel")
+        self.assertEqual(code, 0, result)
+        light, dark = result["appearances"]
+        self.assertEqual([light["window_backing_scale"], dark["window_backing_scale"]], [1, 2])
+        self.assertEqual(light["checkpoints"][0]["png_pixels"], [16, 12])
+        self.assertEqual(dark["checkpoints"][1]["png_pixels"], [9, 5])
+        self.assertEqual(dark["checkpoints"][1]["png"], "dark/panel.png")
+
+    def test_finder_requires_the_native_eof_interaction_without_a_capture(self):
+        code, _, result = self.verify("unified-finder", "not-closed")
+        self.assertEqual(code, 2)
+        self.assertEqual([run["status"] for run in result["appearances"]], ["passed", "error"])
+
     def test_passing_app_cannot_hide_a_failed_loopback_verdict(self):
         code, _, result = self.verify("jellyfin-history", "no-requests")
         self.assertEqual(code, 2)
@@ -535,7 +605,9 @@ class UnifiedRoutingTests(unittest.TestCase):
             self.assertEqual(json.loads((out / "result.json").read_text())["status"], "error")
 
     def test_rejects_bad_bundle_or_native_evidence(self):
-        for fault in ("bundle", "signature", "scale", "theme", "sha", "missing", "incomplete", "different"):
+        for fault in ("bundle", "signature", "scale", "theme", "sha", "missing", "incomplete", "different",
+                      "backing", "absent", "invalid", "truncated", "1x", "unmeasured", "alias", "replaced",
+                      "wrong-pixels", "wrong-bounds", "bad-crc", "orphan"):
             with self.subTest(fault=fault):
                 code, calls, result = self.verify("unified-shelf", fault)
                 self.assertEqual(code, 2)
@@ -584,8 +656,20 @@ class UnifiedRoutingTests(unittest.TestCase):
                     meta.write_text(json.dumps({**json.loads(original), "source_sha": "b" * 40}))
                     self.assertEqual(shards_mod.main([*args, str(self.root / "foreign-shard")]), 1)
                     meta.write_bytes(original)
+                    original_png = self.root / "outside.png"
+                    image = dark / "example.png"
+                    image.rename(original_png)
+                    image.symlink_to(original_png)
+                    self.assertEqual(shards_mod.main([*args, str(self.root / "linked-png")]), 1)
+                    image.unlink()
+                    original_png.rename(image)
                     report = json.loads((dark / "app-result.json").read_text())
-                    report["window_backing_scale"] = 1
+                    # Both JSON reports agree on the forged 2x claim and digest. Only the PNG disagrees.
+                    small = snapshot_png(8, 6)
+                    (dark / "example.png").write_bytes(small)
+                    for record in (report, verdict["appearances"][1]):
+                        record["checkpoints"][0]["png_sha256"] = hashlib.sha256(small).hexdigest()
+                    (dark.parent / "result.json").write_text(json.dumps(verdict))
                     (dark / "app-result.json").write_text(json.dumps(report))
                     self.assertEqual(shards_mod.main([*args, str(self.root / "wrong-scale")]), 1)
 
@@ -891,6 +975,37 @@ class ExecutionAndAggregationTests(unittest.TestCase):
         self.assertIn("Build job did not succeed (result=failure)", summary)
         self.assertNotIn("Missing shard manifest", summary)
         self.assertTrue((merged / "swift-test.log").is_file())
+
+    def test_cancelled_retry_keeps_first_diagnostics_outside_the_verdict(self):
+        output = self.root / "cancelled"
+        destinations = []
+
+        def run(verifier, task, sha, archive, target):
+            if destinations:
+                self.assertFalse(target.exists(), "a retry must start clean")
+                raise InterruptedError("job cancelled during retry")
+            destinations.append(target)
+            (target / "light").mkdir(parents=True)
+            (target / "light" / "app.log").write_text("last completed step")
+            (target / "light" / "fixture-result.json").write_text('{"trickplay_requests": 0}')
+            (target / "verify.log").write_text("first failure")
+            (target / "result.json").write_text('{"status": "error"}')
+            return 2, 3.0, "error"
+
+        with patch.object(shards_mod, "run_verifier_task", side_effect=run):
+            with self.assertRaises(InterruptedError):
+                shards_mod.main([
+                    "run-shard", "--root", str(self.repo), "--shard", "1", "--total", "1",
+                    "--source-sha", SHA, "--zip", str(self.archive), "--output", str(output),
+                    "--error-retries", "1",
+                ])
+        saved = output / "shard-meta" / "retries" / destinations[0].name / "1"
+        self.assertTrue((saved / "verify.log").is_file())
+        self.assertEqual((saved / "verify.log").read_text(), "first failure")
+        self.assertEqual((saved / "light" / "app.log").read_text(), "last completed step")
+        self.assertEqual(json.loads((saved / "light" / "fixture-result.json").read_text())["trickplay_requests"], 0)
+        self.assertEqual(json.loads((saved / "result.json").read_text())["status"], "error")
+        self.assertFalse((output / "shard-meta" / "shard-1.json").exists())
 
     def test_transient_harness_error_retries_once_but_assertion_failure_never_retries(self):
         state_file = self.root / "attempts.json"

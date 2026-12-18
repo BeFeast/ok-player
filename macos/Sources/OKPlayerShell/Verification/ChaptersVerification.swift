@@ -1,5 +1,26 @@
 import AppKit
 
+/// A privacy change closes a paused file. libmpv can keep that pause across
+/// stop/loadfile. Request Play once, then require a swap after the request.
+struct BookmarkReopenCheck {
+    enum Step: Equatable { case waiting, resume, ready }
+
+    let fixture: MediaSource
+    let afterPrivacyChange: Bool
+    var baseline: Int
+    var requestedPlay = false
+
+    mutating func step(_ snapshot: SessionSnapshot, swaps: Int, chapters: Int) -> Step {
+        guard snapshot.source == fixture else { return .waiting }
+        if snapshot.status == .paused, afterPrivacyChange, !requestedPlay {
+            requestedPlay = true
+            baseline = swaps
+            return .resume
+        }
+        return snapshot.status == .playing && swaps > baseline && chapters == 2 ? .ready : .waiting
+    }
+}
+
 @MainActor
 extension VerifyRun {
     private var sidePanel: UpNextPanel { app.upNext.panel }
@@ -298,13 +319,26 @@ extension VerifyRun {
         }
     }
 
-    private func reopenBookmarksFixture() async throws {
-        let before = swaps
+    private func reopenBookmarksFixture(afterPrivacyChange: Bool = false) async throws {
+        guard let client = app.client else { throw VerifyError("Missing bookmark session") }
+        let fixture = MediaSource(kind: .local, location: options.fixture.path)
+        var check = BookmarkReopenCheck(fixture: fixture, afterPrivacyChange: afterPrivacyChange, baseline: swaps)
         app.application(NSApp, open: [options.fixture])
-        try await wait("reopened bookmarks fixture with a fresh video frame") {
-            self.snapshot.source?.location == self.options.fixture.path &&
-                self.snapshot.status == .playing && self.swaps > before &&
-                self.chaptersPane.view.chapters.count == 2
+        do {
+            try await wait("reopened bookmarks fixture with a fresh video frame") {
+                switch check.step(self.snapshot, swaps: self.swaps, chapters: self.chaptersPane.view.chapters.count) {
+                case .waiting: return false
+                case .resume:
+                    client.dispatch(.setPaused(paused: false))
+                    return false
+                case .ready: return true
+                }
+            }
+        } catch {
+            throw VerifyError("\(error.localizedDescription). Fixture selected: \(snapshot.source == fixture), "
+                + "status: \(snapshot.status.rawValue), new swaps: \(swaps - check.baseline), "
+                + "chapters: \(chaptersPane.view.chapters.count), private: \(client.store.privateSession), "
+                + "requested play: \(check.requestedPlay).")
         }
 
         positionStandardWindow()
@@ -326,7 +360,7 @@ extension VerifyRun {
             self.app.client?.store.privateSession == enabled && self.snapshot.source == nil &&
                 self.app.history.showsWelcome && !self.app.upNext.isShown
         }
-        try await reopenBookmarksFixture()
+        try await reopenBookmarksFixture(afterPrivacyChange: true)
         try await wait("Chapters reflects the new privacy mode") {
             self.chaptersPane.view.privateSession == enabled && self.chaptersPane.privacyBanner.isHidden != enabled
         }

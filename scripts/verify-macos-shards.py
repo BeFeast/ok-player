@@ -15,11 +15,24 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 # 3 shards fit in a single parallel wave inside GitHub's 5 concurrent macOS runners on
 # public repos even while 1-2 other PRs or main builds run, avoiding wave-2 queueing and
-# GitHub's 15-minute macos-26 runner acquisition timeout. Each shard runs ~13 min (~26-27 min
-# total wall-clock vs ~53 min serial) with minimal runner-minute overhead.
+# GitHub's 15-minute macos-26 runner acquisition timeout. The 30-minute job limit
+# includes setup, retries and evidence upload.
 DEFAULT_SHARD_COUNT = 3
 DEFAULT_TASK_SECONDS = 25.0
 ESTIMATED_TASK_SECONDS = {
+    # Per-attempt planning allowances from run 50222053731, rounded up to 5s.
+    # These include failed attempts. Series did not start, so reserve a minute
+    # as for the other library scenarios. Replace with successful timings later.
+    "jellyfin-history": 60.0,
+    "unified-copies": 50.0,
+    "unified-finder": 35.0,
+    "unified-folders": 30.0,
+    "unified-history": 40.0,
+    "unified-jellyfin-tools": 340.0,
+    "unified-libraries": 60.0,
+    "unified-queue": 20.0,
+    "unified-series": 60.0,
+    "unified-shelf": 20.0,
     "background-launch": 85.0,
     "playback-cadence": 75.0,
     "media-information": 32.0,
@@ -35,7 +48,23 @@ MAX_SINGLE_REPEATS = 10
 # 45651512752 (0ee655d7, M28 replay cache), and 45689939187 (403d3bc5, M17 seek/A-B;
 # 96 tasks = 2531.8 s serial).
 MEASURED_TASK_SECONDS = {
-    "updates-status": 65.6,
+    # Median successful attempt times from runs 50196095892, 50213833862
+    # and 50222053731 where available. Exclude time spent on failed retries.
+    "karaoke-history": 58.0,
+    "karaoke-history-negative": 78.4,
+    "karaoke-live-progress": 67.9,
+    "karaoke-live-progress-negative": 89.0,
+    "karaoke-service-settings": 42.3,
+    "karaoke-service-settings-negative": 48.3,
+    "karaoke-stems": 82.8,
+    "karaoke-stems-negative": 71.8,
+    "karaoke-vocal-blend": 75.2,
+    "karaoke-vocal-blend-negative": 74.9,
+    "settings-audio": 9.9,
+    "settings-audio-negative": 17.3,
+    "settings-updates-route": 45.1,
+    "settings-updates-route-negative": 43.8,
+    "updates-status": 130.9,
     "osc-status-negative": 63.6,
     "osc-status": 63.5,
     "subtitle-lift": 57.2,
@@ -506,17 +535,27 @@ def cmd_run_shard(args):
                     f"on attempt {attempts}; retrying once",
                     flush=True,
                 )
-                prior_log = (task_output / "verify.log").read_text(encoding="utf-8") if (task_output / "verify.log").is_file() else ""
-                prior_result = (task_output / "result.json").read_text(encoding="utf-8") if (task_output / "result.json").is_file() else None
-                prior_attempts.append((attempts, prior_log, prior_result))
+                # A job timeout can cancel the next attempt. Save diagnostics
+                # under shard-meta first, outside the verifier's empty output.
+                saved = meta_root / "retries" / task.output_name / str(attempts)
+                saved.mkdir(parents=True)
+                for relative in ("verify.log", "result.json", "light/app.log", "dark/app.log",
+                                 "light/app-result.json", "dark/app-result.json",
+                                 "light/fixture-result.json", "dark/fixture-result.json"):
+                    path = task_output / relative
+                    if path.is_file() and not path.is_symlink() and not path.parent.is_symlink():
+                        (saved / relative).parent.mkdir(exist_ok=True)
+                        shutil.copyfile(path, saved / relative)
+                prior_attempts.append((attempts, saved))
                 shutil.rmtree(task_output)
                 continue
             break
 
-        for attempt_no, prior_log, prior_result in prior_attempts:
-            (task_output / f"verify-attempt-{attempt_no}.log").write_text(prior_log, encoding="utf-8")
-            if prior_result is not None:
-                (task_output / f"result-attempt-{attempt_no}.json").write_text(prior_result, encoding="utf-8")
+        for attempt_no, saved in prior_attempts:
+            for source, target in (("verify.log", f"verify-attempt-{attempt_no}.log"),
+                                   ("result.json", f"result-attempt-{attempt_no}.json")):
+                if (saved / source).is_file():
+                    shutil.copyfile(saved / source, task_output / target)
 
         ok = actual_exit == task.expected_exit
         if not ok:
@@ -761,6 +800,7 @@ def cmd_aggregate(args):
 
     if mode != "skip" and args.build_result == "success":
         merged_verify = merged / "verify"
+        local = load_local_verifier()
         seen_task_dirs = {}
         for shard_dir in shard_dirs:
             meta_dir = shard_dir / "shard-meta"
@@ -796,6 +836,11 @@ def cmd_aggregate(args):
                         )
                         continue
                     seen_task_dirs[name] = shard_dir.name
+                    # copy2 would follow links and turn them into apparently regular captures.
+                    if local.is_unified(name) and (shard_verify.is_symlink() or entry.is_symlink()
+                                                   or any(path.is_symlink() for path in entry.rglob("*"))):
+                        errors.append(f"Unexpected link in unified evidence for {name}")
+                        continue
                     copy_tree_no_overwrite(entry, merged_verify / name)
 
         if mode == "single":
@@ -830,7 +875,6 @@ def cmd_aggregate(args):
             if unexpected_in_manifests:
                 errors.append(f"Unexpected task(s) in shard manifests: {', '.join(unexpected_in_manifests)}")
 
-            local = load_local_verifier()
             archive_digest = None
             shard_sources = {manifest["shard"]: manifest.get("source_sha") for manifest in manifests}
             for task in expected_tasks:

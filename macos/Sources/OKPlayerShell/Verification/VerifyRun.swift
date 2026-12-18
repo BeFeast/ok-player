@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ScreenCaptureKit
 
 struct VerificationOptions {
@@ -392,6 +393,7 @@ final class VerifyRun {
     unowned let app: PlayerApp
     let options: VerificationOptions
     var observations: [[String: Any]] = []
+    private var hostedCaptures: [String: [String: Any]] = [:]
     var trackChecks: [String: Any] = [:]
     var copiedAboutDiagnostics: String?
     var failures: [String] = []
@@ -552,7 +554,12 @@ final class VerifyRun {
             result["status"] = (error as? VerifyError)?.blocked == true ? "blocked_environment" : "error"
             code = 2
         }
-        result["checkpoints"] = observations
+        result["checkpoints"] = observations.map { observation in
+            guard let name = observation["name"] as? String, let capture = hostedCaptures[name] else {
+                return observation
+            }
+            return observation.merging(capture) { _, measured in measured }
+        }
         result["assertion_failures"] = failures
         result["compositor"] = compositorStatus
         result["subtitle_menu"] = subtitleMenu
@@ -854,6 +861,27 @@ final class VerifyRun {
             }
             if ProcessInfo.processInfo.systemUptime >= deadline { return nil }
             try await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// Keep the geometry at capture time. A scenario can resize the player and open other windows.
+    func writeVerificationCapture(_ bitmap: NSBitmapImageRep, bounds: CGRect, name: String) throws {
+        guard let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw VerifyError("Could not encode \(name)")
+        }
+        if options.hostedUnified {
+            let pixels = [bitmap.pixelsWide, bitmap.pixelsHigh]
+            guard hostedCaptures[name] == nil, !bounds.isEmpty,
+                  pixels == [Int((bounds.width * 2).rounded()), Int((bounds.height * 2).rounded())] else {
+                throw VerifyError("Missing or duplicated 2x surface for \(name)")
+            }
+            hostedCaptures[name] = [
+                "render_scale": 2, "window_bounds_points": dimensions(bounds), "png_pixels": pixels,
+                "png_sha256": SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined(),
+            ]
+        }
+        guard SmokeSnapshots.write(png, in: options.output.path, as: name) else {
+            throw VerifyError("Could not write \(name)")
         }
     }
 

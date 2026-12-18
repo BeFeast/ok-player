@@ -56,22 +56,47 @@ extension VerifyRun {
 
     func verifyUnifiedFinder(_ window: NSWindow) async throws {
         guard options.permitsUnifiedChecks, let client = app.client else { throw VerifyError("A preview is required") }
-        try await wait("the launch-time open event started the isolated movie") {
-            self.app.navigation.externalLaunch && self.snapshot.source?.location == self.options.fixture.path &&
-                self.snapshot.status == .playing && (self.snapshot.duration ?? 0) > 60 && self.swaps > 2
+        // Cold launch delivers the file through the delegate before the session
+        // exists. Check the held event was drained as a single title, even if
+        // the directory contains no other movies.
+        guard app.receivedOpenEvent, app.openRouter.held.isEmpty,
+              case .opened(.playlist(action: .openTitle(let source, _)), _, _)? = app.openRouter.lastOutcome,
+              source.matchesFinderFixture(options.fixture) else {
+            throw VerifyError("Finder did not route the held movie as a single title")
         }
-        guard !client.store.playlist.scanning, client.store.playlist.items.count == 1 else {
-            throw VerifyError("The external movie implicitly queued its directory")
+        do {
+            try await wait("the launch-time open event started the isolated movie") {
+                self.app.navigation.externalLaunch && self.snapshot.source == source &&
+                    self.snapshot.status == .playing && (self.snapshot.duration ?? 0) > 60 && self.swaps > 2
+            }
+        } catch {
+            throw VerifyError("Finder playback: external=\(app.navigation.externalLaunch) " +
+                              "sameSource=\(snapshot.source == source) status=\(snapshot.status.rawValue) " +
+                              "duration=\(snapshot.duration ?? 0) swaps=\(swaps) errorCard=\(app.errorShown)")
+        }
+        guard !client.store.playlist.scanning, client.store.playlist.items.count == 1,
+              client.store.playlist.items.first?.source == source else {
+            throw VerifyError("The external movie was not the sole queue item")
         }
         try seekToLastSecond(client)
         try await wait("the external single-file window closed after its last frame") {
             self.app.closing && self.app.shuttingDown && !window.isVisible && self.app.client == nil
         }
-        interactionChecks.append(["name": "native-open-event", "window_closed_at_eof": true])
+        interactionChecks.append(["name": "native-open-event", "window_closed_at_eof": true,
+                                  "path_alias": source.location != options.fixture.path])
     }
 
     private func seekToLastSecond(_ client: SessionClient) throws {
         guard let duration = snapshot.duration else { throw VerifyError("No duration") }
         _ = client.dispatch(.seek(seconds: duration - 1.1, mode: .absolute, precision: .exact))
+    }
+}
+
+extension MediaSource {
+    /// The router standardizes local file URLs. The hosted fixture can use
+    /// a different system path alias for the very same temporary directory.
+    func matchesFinderFixture(_ fixture: URL) -> Bool {
+        guard kind == .local, fixture.isFileURL, (location as NSString).isAbsolutePath else { return false }
+        return URL(fileURLWithPath: location).resolvingSymlinksInPath().path == fixture.resolvingSymlinksInPath().path
     }
 }

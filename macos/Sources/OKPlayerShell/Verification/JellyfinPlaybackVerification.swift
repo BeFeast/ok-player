@@ -233,12 +233,15 @@ extension VerifyRun {
         guard let root = window.contentView, let video = app.video else { throw VerifyError("Missing movie view") }
         root.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
-        let screen = await captureCompositor(width: Int(root.bounds.width * 2), height: Int(root.bounds.height * 2))
+        let bounds = root.bounds
+        let screen = await captureCompositor(width: Int((bounds.width * 2).rounded()),
+                                             height: Int((bounds.height * 2).rounded()), window: window)
         let frame = try await captureVideoFrame(video, width: Int(video.bounds.width * 2), height: Int(video.bounds.height * 2))
-        guard let frame, let image = screen ?? windowComposite(root: root, video: video, frame: frame.image),
-              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
-              SmokeSnapshots.write(png, in: options.output.path, as: name)
-        else { throw VerifyError("Cannot capture the Direct Play surface") }
+        guard let frame, let image = screen ?? windowComposite(root: root, video: video, frame: frame.image) else {
+            throw VerifyError("Cannot capture the Direct Play surface")
+        }
+        try writeVerificationCapture(NSBitmapImageRep(cgImage: image), bounds: screen == nil ? root.bounds : bounds,
+                                     name: name)
         observations.append(["name": name, "capture": screen == nil ? "app_composite_2x" : "window_compositor_2x",
                              "welcome": app.history.showsWelcome, "status": snapshot.status.rawValue,
                              "chapter_thumbnails": app.upNext.panel.chaptersPane.chapterRows.filter(\.hasDecodedThumbnail).count])

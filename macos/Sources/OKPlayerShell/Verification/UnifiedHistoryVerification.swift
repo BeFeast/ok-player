@@ -1,5 +1,25 @@
 import AppKit
 
+/// The stem of movie.mov is a category keyword. The full filename is a
+/// text search and also matches the path of a short, uncategorized video.
+struct UnifiedHistoryFilter {
+    let fixture: MediaSource
+    var query: String { URL(fileURLWithPath: fixture.location).lastPathComponent }
+
+    func row(in page: HistoryPageModel) -> HistoryEntry? {
+        guard page.search == query, case .sections(let sections) = page.content else { return nil }
+        return sections.flatMap(\.entries).first { $0.source == fixture }
+    }
+
+    func resume(in page: HistoryPageModel) throws {
+        page.setSearch(query)
+        guard let entry = row(in: page), entry.isAvailable, entry.state == .progress else {
+            throw VerifyError("The filtered History has no resumable row for the fixture")
+        }
+        page.open(entry, .resume)
+    }
+}
+
 @MainActor
 extension VerifyRun {
     /// A real movie with an audio track and enough room after 120s to seek,
@@ -92,15 +112,17 @@ extension VerifyRun {
         }
         window.setContentSize(CGSize(width: 960, height: 610))
         app.history.showHistory()
-        let query = URL(fileURLWithPath: fixture.location).deletingPathExtension().lastPathComponent
-        app.history.page.setSearch(query)
-        app.history.page.open(entry, .resume)
+        let filter = UnifiedHistoryFilter(fixture: fixture)
+        try filter.resume(in: app.history.page)
         try await wait("History opens the movie full size") {
-            !self.app.history.showsWelcome && self.snapshot.status == .playing && video.hasVideo
+            guard let details = self.app.osc.seekDetails else { return false }
+            return !self.app.history.showsWelcome && self.snapshot.source == fixture &&
+                self.snapshot.status == .playing && video.hasVideo && details.sourceGeneration != generation
         }
         app.closeMedia()
         try await wait("closing restores the History query") {
-            self.app.history.showsInlineHistory && self.app.history.page.search == query
+            self.snapshot.source == nil && self.app.history.showsInlineHistory &&
+                filter.row(in: self.app.history.page) != nil
         }
         let history = options.profile.appendingPathComponent("data/history.json")
         let original = try Data(contentsOf: history)
@@ -123,18 +145,26 @@ extension VerifyRun {
         app.history.page.setPrivate(false)
         try await wait("normal session restores the shelf") { self.app.history.welcome.entries.first?.source == fixture }
         app.history.showHistory()
-        app.history.page.setSearch(query)
-        app.history.page.open(entry, .resume)
+        try filter.resume(in: app.history.page)
         try await wait("History plays before the last frame") {
-            self.snapshot.status == .playing && (self.snapshot.duration ?? 0) > 120 && (self.snapshot.timePos ?? 0) > 119
+            self.snapshot.source == fixture && self.snapshot.status == .playing &&
+                (self.snapshot.duration ?? 0) > 120 && (self.snapshot.timePos ?? 0) > 119
         }
         guard let duration = snapshot.duration else { throw VerifyError("No fixture duration") }
-        _ = client.dispatch(.seek(seconds: duration - 1.2, mode: .absolute, precision: .exact))
-        try await wait("natural EOF returns to the filtered History with a finished mark") {
-            guard self.snapshot.source == nil, self.app.history.showsInlineHistory,
-                  self.app.history.page.search == query,
-                  case .sections(let sections) = self.app.history.page.content else { return false }
-            return sections.flatMap(\.entries).contains { $0.source == fixture && $0.state == .finished }
+        guard case .accepted = client.dispatch(.seek(seconds: duration - 1.2, mode: .absolute, precision: .exact)) else {
+            throw VerifyError("Seek to the final seconds was refused")
+        }
+        do {
+            try await wait("natural EOF returns to the filtered History with a finished mark") {
+                self.snapshot.source == nil && self.app.history.showsInlineHistory &&
+                    filter.row(in: self.app.history.page)?.state == .finished
+            }
+        } catch {
+            let page = app.history.page
+            let state = filter.row(in: page)?.state.rawValue ?? "missing"
+            throw VerifyError("\(error.localizedDescription). Status: \(snapshot.status.rawValue), "
+                + "source closed: \(snapshot.source == nil), inline History: \(app.history.showsInlineHistory), "
+                + "filter restored: \(page.search == filter.query), row: \(state).")
         }
         try await wait("the finished History row displays its poster") {
             self.app.history.pageBounds["poster:" + entry.id] != nil
