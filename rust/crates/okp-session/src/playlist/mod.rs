@@ -207,8 +207,9 @@ enum Effect {
     /// A new local file: it plays while its folder is listed, followed only by
     /// what was `queued` while the open that found it was being read.
     Folder { queued: Vec<PlaylistItem> },
-    /// A new list, starting with its first item.
-    List(Vec<PlaylistItem>),
+    /// A new list, starting with its first item, and the display names its
+    /// URL entries came with.
+    List(Vec<PlaylistItem>, scan::Titles),
 }
 
 impl PlannedOpen {
@@ -325,17 +326,32 @@ pub enum M3uReadError {
 /// entries resolved against its folder. This reads the file on the caller's
 /// thread; [`SessionPlaylist::open`] reads it off the thread instead.
 pub fn read_m3u(path: &Path) -> Result<Vec<PlaylistItem>, M3uReadError> {
+    read_titled_m3u(path).map(|playlist| playlist.items)
+}
+
+/// A playlist file's entries and the names it gives its URL entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedPlaylist {
+    pub items: Vec<PlaylistItem>,
+    /// Display labels only, keyed by URL; never an address or stream locator.
+    pub titles: HashMap<String, String>,
+}
+
+/// [`read_m3u`] that also keeps each URL entry's `#EXTINF` name, so a saved
+/// copy opened again shows the names it was saved with
+/// ([`SessionPlaylist::open_saved`]).
+pub fn read_titled_m3u(path: &Path) -> Result<SavedPlaylist, M3uReadError> {
     if !scan::is_playlist_file(path) {
         return Err(M3uReadError::NotPlaylist);
     }
     let text = HostFilesystem
         .read_to_string(path)
         .map_err(|_| M3uReadError::ReadFailed)?;
-    let items = scan::m3u_items(&text, path);
+    let (items, titles) = scan::m3u_titled_items(&text, path);
     if items.is_empty() {
         Err(M3uReadError::Empty)
     } else {
-        Ok(items)
+        Ok(SavedPlaylist { items, titles })
     }
 }
 
@@ -450,8 +466,12 @@ impl SessionPlaylist {
 
     /// Save the current playlist in its displayed order to the chosen local destination.
     /// A native picker can pass a path without converting its filename to UTF-8.
+    /// URL entries keep the names Up Next shows for them, so the copy opens
+    /// again with the same labels.
     pub fn save_m3u(&self, destination: PathBuf) -> Result<SavedM3u, SaveM3uError> {
-        m3u::save_items(destination, self.list.items())
+        m3u::save_titled_items(destination, self.list.items(), |item| {
+            self.entry_title(item)
+        })
     }
 
     /// Whether a folder or an open's sources are being read.
@@ -774,8 +794,17 @@ impl SessionPlaylist {
                 automatic: false,
                 item: items[0].clone(),
                 resume_from: None,
-                effect: Effect::List(items),
+                effect: Effect::List(items, scan::Titles::new()),
             }),
+            Classified::Resolved(scan::Resolution::Saved(items, titles)) => {
+                Opening::Play(PlannedOpen {
+                    subtitles,
+                    automatic: false,
+                    item: items[0].clone(),
+                    resume_from: None,
+                    effect: Effect::List(items, titles),
+                })
+            }
             Classified::NeedsFilesystem => {
                 // The same sources opened again while they are still being read
                 // keep that read: a thread stuck in a read of a hung mount cannot
@@ -812,13 +841,28 @@ impl SessionPlaylist {
     /// shell has read, or a launch's list. Unlike [`Self::open`] nothing is
     /// expanded and repeats stay; entries that cannot play are dropped.
     pub fn open_list(&self, items: Vec<PlaylistItem>) -> Option<PlannedOpen> {
-        let items: Vec<PlaylistItem> = items.into_iter().filter(is_playable).collect();
+        self.open_saved(SavedPlaylist {
+            items,
+            titles: HashMap::new(),
+        })
+    }
+
+    /// [`Self::open_list`] for a playlist file read with its names
+    /// ([`read_titled_m3u`]): Up Next shows each URL entry by the name it was
+    /// saved with until the media's own title is known.
+    pub fn open_saved(&self, playlist: SavedPlaylist) -> Option<PlannedOpen> {
+        let items: Vec<PlaylistItem> = playlist.items.into_iter().filter(is_playable).collect();
+        let titles = playlist
+            .titles
+            .into_iter()
+            .filter_map(|(url, title)| Some((url, m3u::display_title(&title)?)))
+            .collect();
         Some(PlannedOpen {
             subtitles: Vec::new(),
             automatic: false,
             item: items.first()?.clone(),
             resume_from: None,
-            effect: Effect::List(items),
+            effect: Effect::List(items, titles),
         })
     }
 
@@ -930,7 +974,7 @@ impl SessionPlaylist {
             PlaylistItem::Local(path) if media_formats::is_media(path) => {
                 Effect::Folder { queued: Vec::new() }
             }
-            _ => Effect::List(vec![item.clone()]),
+            _ => Effect::List(vec![item.clone()], scan::Titles::new()),
         };
         self.opened(
             PlannedOpen {
@@ -1049,8 +1093,8 @@ impl SessionPlaylist {
                     self.start(Job::Folder(file));
                 }
             }
-            Effect::List(mut items) => {
-                self.url_titles.clear();
+            Effect::List(mut items, titles) => {
+                self.url_titles = titles;
                 self.supersede();
                 for item in &mut items {
                     canonicalize_playlist_page(item);
@@ -1058,6 +1102,7 @@ impl SessionPlaylist {
                 let mut current = open.item;
                 canonicalize_playlist_page(&mut current);
                 self.list.reset(items, &current);
+                self.prune_titles();
             }
         }
         self.touch();
@@ -1162,22 +1207,34 @@ impl SessionPlaylist {
                     queued: queued.collect(),
                 },
             }),
-            scan::Resolution::List(mut items) => {
-                for item in queued {
-                    if !items.contains(&item) {
-                        items.push(item);
-                    }
-                }
-                Background::Open(PlannedOpen {
-                    subtitles,
-                    automatic: false,
-                    item: items[0].clone(),
-                    resume_from: None,
-                    effect: Effect::List(items),
-                })
+            scan::Resolution::List(items) => {
+                Self::resolved_list(items, scan::Titles::new(), queued, subtitles)
+            }
+            scan::Resolution::Saved(items, titles) => {
+                Self::resolved_list(items, titles, queued, subtitles)
             }
             scan::Resolution::Nothing => Background::NothingPlayable { subtitles },
         }
+    }
+
+    fn resolved_list(
+        mut items: Vec<PlaylistItem>,
+        titles: scan::Titles,
+        queued: impl Iterator<Item = PlaylistItem>,
+        subtitles: Vec<PathBuf>,
+    ) -> Background {
+        for item in queued {
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        Background::Open(PlannedOpen {
+            subtitles,
+            automatic: false,
+            item: items[0].clone(),
+            resume_from: None,
+            effect: Effect::List(items, titles),
+        })
     }
 
     /// Add `items` around `current`, the media open now. Only media files and

@@ -1156,7 +1156,7 @@ pub(crate) fn load_m3u_playlist(
     path: &Path,
     status_toast: &StatusToast,
 ) -> bool {
-    let playlist = match okp_session::playlist::read_m3u(path) {
+    let playlist = match okp_session::playlist::read_titled_m3u(path) {
         Ok(playlist) => playlist,
         Err(M3uReadError::NotPlaylist) => {
             status_toast.show("Choose an M3U playlist");
@@ -1172,8 +1172,8 @@ pub(crate) fn load_m3u_playlist(
         }
     };
 
-    let count = playlist.len();
-    if play_list(state, playlist) {
+    let count = playlist.items.len();
+    if play_saved(state, playlist) {
         status_toast.show(&format!("Playlist opened: {count} item{}", plural_s(count)));
         return true;
     }
@@ -1183,7 +1183,16 @@ pub(crate) fn load_m3u_playlist(
 }
 
 pub(crate) fn load_m3u_playlist_silent(state: &Rc<RefCell<PlayerState>>, path: &Path) -> bool {
-    okp_session::playlist::read_m3u(path).is_ok_and(|playlist| play_list(state, playlist))
+    okp_session::playlist::read_titled_m3u(path).is_ok_and(|playlist| play_saved(state, playlist))
+}
+
+/// Play a saved copy as Up Next, keeping the names its URL entries were saved with.
+fn play_saved(
+    state: &Rc<RefCell<PlayerState>>,
+    playlist: okp_session::playlist::SavedPlaylist,
+) -> bool {
+    let open = state.borrow().playlist.open_saved(playlist);
+    open.is_some_and(|open| play_planned(state, open))
 }
 
 /// Play `items` as Up Next, in this order, from the first.

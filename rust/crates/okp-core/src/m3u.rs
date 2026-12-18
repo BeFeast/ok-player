@@ -19,6 +19,49 @@ pub fn parse(text: &str, base_dir: Option<&Path>) -> Vec<String> {
         .collect()
 }
 
+/// One M3U entry and the display title its `#EXTINF` line gave it, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct M3uEntry {
+    pub location: String,
+    pub title: Option<String>,
+}
+
+/// Like [`parse`], but keeps the `#EXTINF` title that directly precedes each
+/// entry. A title that reads like an address, a stream locator or a private
+/// endpoint is dropped: it is not a name a label may show.
+pub fn parse_titled(text: &str, base_dir: Option<&Path>) -> Vec<M3uEntry> {
+    let mut entries = Vec::new();
+    let mut title = None;
+    for raw in text.split('\n') {
+        let line = raw.trim();
+        if let Some(info) = line.strip_prefix("#EXTINF:") {
+            title = info
+                .split_once(',')
+                .and_then(|(_, name)| display_title(name));
+            continue;
+        }
+        if let Some(location) = parse_line(raw, base_dir) {
+            entries.push(M3uEntry {
+                location,
+                title: title.take(),
+            });
+        }
+    }
+    entries
+}
+
+/// A title fit for a playlist label and an `#EXTINF` line: one line of text
+/// that names the media rather than locating it.
+#[must_use]
+pub fn display_title(title: &str) -> Option<String> {
+    let title: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::youtube_access::is_saved_video_title(&title).then_some(title)
+}
+
 /// Ensure a chosen M3U save destination carries an extension (defaulting to `.m3u`).
 pub fn normalize_save_path(mut path: PathBuf) -> PathBuf {
     if path
@@ -64,6 +107,17 @@ impl std::error::Error for SaveM3uError {
 
 /// Atomically save ordered playlist items as an `#EXTM3U` document.
 pub fn save_items(path: PathBuf, items: &[PlaylistItem]) -> Result<SavedM3u, SaveM3uError> {
+    save_titled_items(path, items, |_| None)
+}
+
+/// Like [`save_items`], with an `#EXTINF` line before each URL entry that
+/// `title_of` names, so a reopened copy keeps showing that name. Titles that
+/// fail [`display_title`] are not written.
+pub fn save_titled_items(
+    path: PathBuf,
+    items: &[PlaylistItem],
+    title_of: impl Fn(&PlaylistItem) -> Option<String>,
+) -> Result<SavedM3u, SaveM3uError> {
     if items.is_empty() {
         return Err(SaveM3uError::Empty);
     }
@@ -71,8 +125,18 @@ pub fn save_items(path: PathBuf, items: &[PlaylistItem]) -> Result<SavedM3u, Sav
         return Err(SaveM3uError::InvalidPath);
     }
     let target = normalize_save_path(path);
-    let entries: Vec<String> = items.iter().map(PlaylistItem::m3u_entry).collect();
-    let text = write(entries.iter().map(String::as_str));
+    let mut text = String::from("#EXTM3U\n");
+    for item in items {
+        if matches!(item, PlaylistItem::Url(_))
+            && let Some(title) = title_of(item).as_deref().and_then(display_title)
+        {
+            text.push_str("#EXTINF:-1,");
+            text.push_str(&title);
+            text.push('\n');
+        }
+        text.push_str(&item.m3u_entry());
+        text.push('\n');
+    }
     let parent = target
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -86,7 +150,7 @@ pub fn save_items(path: PathBuf, items: &[PlaylistItem]) -> Result<SavedM3u, Sav
         .map_err(|error| SaveM3uError::Io(error.error))?;
     Ok(SavedM3u {
         path: target,
-        count: entries.len(),
+        count: items.len(),
     })
 }
 
@@ -201,5 +265,47 @@ mod tests {
             save_items(dir.path().join("no-such-dir/queue.m3u"), &item),
             Err(SaveM3uError::Io(_))
         ));
+    }
+
+    #[test]
+    fn parse_titled_keeps_names_and_drops_addresses_posing_as_names() {
+        let text = "#EXTM3U\n/m/a.mkv\n#EXTINF:212,Mountain Sunrise\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ\n\
+                    #EXTINF:-1,https://rr3---sn.googlevideo.com/videoplayback?sig=x\nhttps://youtu.be/aaaaaaaaaaa\n\
+                    #EXTINF:-1,http://127.0.0.1:9/feed\nhttps://youtu.be/bbbbbbbbbbb\n";
+        let titles: Vec<Option<String>> = parse_titled(text, None)
+            .into_iter()
+            .map(|entry| entry.title)
+            .collect();
+        assert_eq!(
+            titles,
+            [None, Some("Mountain Sunrise".to_owned()), None, None]
+        );
+    }
+
+    #[test]
+    fn save_titled_items_round_trips_url_names_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = PlaylistItem::Url("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned());
+        let stream = PlaylistItem::Url("https://youtu.be/aaaaaaaaaaa".to_owned());
+        let items = vec![
+            PlaylistItem::Local(dir.path().join("a.mkv")),
+            video.clone(),
+            stream,
+        ];
+        let saved = save_titled_items(dir.path().join("q.m3u"), &items, |item| {
+            Some(if *item == video {
+                "Line one\nline two".to_owned()
+            } else {
+                "https://rr3---sn.googlevideo.com/videoplayback".to_owned()
+            })
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(&saved.path).unwrap();
+        assert_eq!(text.matches("#EXTINF").count(), 1, "{text}");
+        let entries = parse_titled(&text, saved.path.parent());
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].title, None);
+        assert_eq!(entries[1].title.as_deref(), Some("Line one line two"));
+        assert_eq!(entries[2].title, None);
     }
 }
