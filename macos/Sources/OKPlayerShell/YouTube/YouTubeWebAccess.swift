@@ -23,6 +23,12 @@ protocol YouTubeWebAccessing: AnyObject {
     func presentSignIn(completion: @escaping (Bool) -> Void)
     /// Clear the sign-in store.
     func signOut(completion: @escaping () -> Void)
+    /// Pre-instantiate the isolated WebKit data store without reading cookies.
+    func prewarmStore()
+}
+
+extension YouTubeWebAccessing {
+    func prewarmStore() {}
 }
 
 /// The player's own web views for YouTube (#1117).
@@ -76,6 +82,10 @@ final class YouTubeWebAccess: NSObject, YouTubeWebAccessing {
     }
 
     private(set) lazy var signInStore = WKWebsiteDataStore(forIdentifier: storeIdentifier)
+
+    func prewarmStore() {
+        _ = signInStore
+    }
 
     func mintPoToken(videoId: String, completion: @escaping (MintedPoToken?) -> Void) {
         let minter = PoTokenMinter(videoId: videoId)

@@ -92,6 +92,7 @@ const STREAM_SLICE_BYTES: usize = 64 * 1024;
 const VIDEO_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const AUDIO_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const TAIL_PIN_BYTES: u64 = 256 * 1024;
+const TAIL_PREFETCH_BYTES: u64 = 128 * 1024;
 const READAHEAD_CHUNKS: usize = 2;
 const TERMINAL_REFUSALS_MAX_ENTRIES: usize = 64;
 
@@ -128,9 +129,12 @@ fn initial_request_end(is_audio: bool, content_length: Option<u64>) -> u64 {
         .map_or(chunk - 1, |t| t.saturating_sub(1).min(chunk - 1))
 }
 
-/// Validated open HTTP response (`bytes=0-N`) handed off once from the public
-/// VOD pre-open probe directly into `run_prewarm` without waiting to download
-/// the whole chunk before `loadfile` and without touching any global cache.
+/// Validated open HTTP response (`bytes=0-N`) handed off once from the pre-open
+/// VOD probe directly into `run_prewarm` without waiting to download the whole
+/// chunk before `loadfile` and without touching any global cache.
+///
+/// An isolated handoff (`isolated_agent = Some(...)`) owns its own per-stream
+/// [`ureq::Agent`] and can only be adopted by a Private/unscoped [`StreamSpec`].
 pub struct ProbedInitialRange {
     url: String,
     user_agent: Option<String>,
@@ -138,6 +142,7 @@ pub struct ProbedInitialRange {
     is_audio: bool,
     requested_end: u64,
     response: Box<OpenedResponse>,
+    isolated_agent: Option<ureq::Agent>,
     created: Instant,
 }
 
@@ -161,8 +166,17 @@ impl ProbedInitialRange {
         }
     }
 
+    /// True when this probe holds its own isolated HTTP agent rather than
+    /// the shared public connection pool.
+    #[must_use]
+    pub fn is_isolated(&self) -> bool {
+        self.isolated_agent.is_some()
+    }
+
     fn matches(&self, spec: &StreamSpec, expected_end: u64) -> bool {
+        let expect_isolated = spec.private || spec.cache_scope.is_none();
         self.created.elapsed() < PROBED_HANDOFF_MAX_AGE
+            && self.isolated_agent.is_some() == expect_isolated
             && self.is_audio == spec.is_audio
             && self.requested_end == expected_end
             && self.url == spec.url
@@ -189,6 +203,21 @@ impl ProbedVodTracks {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.video.is_none() && self.audio.is_none()
+    }
+
+    /// True when at least one track is captured and every present track holds
+    /// an isolated per-stream HTTP agent.
+    #[must_use]
+    pub fn is_isolated(&self) -> bool {
+        !self.is_empty()
+            && self
+                .video
+                .as_ref()
+                .is_none_or(ProbedInitialRange::is_isolated)
+            && self
+                .audio
+                .as_ref()
+                .is_none_or(ProbedInitialRange::is_isolated)
     }
 }
 
@@ -236,7 +265,89 @@ pub(crate) fn probe_public_vod_track_with_budget(
     allow_test_loopback: bool,
     budget: Duration,
 ) -> ProbeTrackOutcome {
-    let agent = shared_http_agent();
+    probe_vod_track_with_budget(
+        original_url,
+        user_agent,
+        referrer,
+        content_length,
+        is_audio,
+        cancel,
+        allow_test_loopback,
+        budget,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_isolated_vod_track_with_budget(
+    original_url: String,
+    user_agent: Option<String>,
+    referrer: Option<String>,
+    content_length: Option<u64>,
+    is_audio: bool,
+    cancel: &AtomicBool,
+    allow_test_loopback: bool,
+    budget: Duration,
+) -> ProbeTrackOutcome {
+    probe_vod_track_with_budget(
+        original_url,
+        user_agent,
+        referrer,
+        content_length,
+        is_audio,
+        cancel,
+        allow_test_loopback,
+        budget,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_isolated_vod_track_with_agent_and_budget(
+    original_url: String,
+    user_agent: Option<String>,
+    referrer: Option<String>,
+    content_length: Option<u64>,
+    is_audio: bool,
+    cancel: &AtomicBool,
+    allow_test_loopback: bool,
+    budget: Duration,
+    agent: ureq::Agent,
+) -> ProbeTrackOutcome {
+    probe_vod_track_with_budget(
+        original_url,
+        user_agent,
+        referrer,
+        content_length,
+        is_audio,
+        cancel,
+        allow_test_loopback,
+        budget,
+        true,
+        Some(agent),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_vod_track_with_budget(
+    original_url: String,
+    user_agent: Option<String>,
+    referrer: Option<String>,
+    content_length: Option<u64>,
+    is_audio: bool,
+    cancel: &AtomicBool,
+    allow_test_loopback: bool,
+    budget: Duration,
+    isolated: bool,
+    custom_agent: Option<ureq::Agent>,
+) -> ProbeTrackOutcome {
+    let agent = if isolated {
+        custom_agent.unwrap_or_else(private_stream_agent)
+    } else {
+        shared_http_agent()
+    };
     let initial_chunk = initial_chunk_len_for(is_audio);
     let requested_end = initial_request_end(is_audio, content_length);
     let deadline = Instant::now() + budget;
@@ -389,6 +500,7 @@ pub(crate) fn probe_public_vod_track_with_budget(
             is_audio,
             requested_end,
             response: Box::new(response),
+            isolated_agent: isolated.then_some(agent),
             created: Instant::now(),
         }));
     }
@@ -423,7 +535,7 @@ pub fn shared_http_agent() -> ureq::Agent {
 }
 
 /// Isolated per-stream HTTP agent with keep-alive inside one Private stream and no cross-session sharing.
-fn private_stream_agent() -> ureq::Agent {
+pub(crate) fn private_stream_agent() -> ureq::Agent {
     build_http_agent(4, 2)
 }
 
@@ -841,6 +953,7 @@ impl CacheBlock {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flight {
     Prewarm,
+    TailPrewarm,
     Foreground(u64),
     Readahead(u64),
 }
@@ -849,6 +962,7 @@ impl Flight {
     fn current(self, seek_gen: u64) -> bool {
         match self {
             Self::Prewarm => true,
+            Self::TailPrewarm => seek_gen == 0,
             Self::Foreground(generation) | Self::Readahead(generation) => generation == seek_gen,
         }
     }
@@ -882,6 +996,7 @@ struct StreamState {
     readahead_cursor: Option<u64>,
     readahead_spawned: bool,
     failed_readahead: Option<(u64, u64)>,
+    tail_prewarm_aborted: bool,
 }
 
 impl StreamState {
@@ -1356,12 +1471,11 @@ pub fn register_handoff_with_probe(spec: StreamSpec, probed: Option<ProbedInitia
 
     let target_allowed = spec.is_allowed_target(&spec.url);
     let probe_end = initial_request_end(spec.is_audio, spec.content_length);
-    let adopted_probe =
-        if warm_hit.is_none() && !spec.private && spec.cache_scope.is_some() && target_allowed {
-            probed.filter(|p| p.matches(&spec, probe_end))
-        } else {
-            None
-        };
+    let adopted_probe = if warm_hit.is_none() && target_allowed {
+        probed.filter(|p| p.matches(&spec, probe_end))
+    } else {
+        None
+    };
     let initial_size = warm_hit
         .as_ref()
         .and_then(|(_, sz)| *sz)
@@ -1371,17 +1485,29 @@ pub fn register_handoff_with_probe(spec: StreamSpec, probed: Option<ProbedInitia
                 .and_then(ProbedInitialRange::total_size)
         })
         .or(spec.content_length);
-    let mut initial_response = adopted_probe.map(|p| *p.response);
+    let (mut initial_response, agent) = match adopted_probe {
+        Some(probe) => {
+            let probe_response = *probe.response;
+            match probe.isolated_agent {
+                Some(iso) => (Some(probe_response), iso),
+                None if spec.private => (None, private_stream_agent()),
+                None => (Some(probe_response), shared_http_agent()),
+            }
+        }
+        None => {
+            let agent = if spec.private {
+                private_stream_agent()
+            } else {
+                shared_http_agent()
+            };
+            (None, agent)
+        }
+    };
     let atomic_size = Arc::new(AtomicI64::new(
         initial_size
             .and_then(|n| i64::try_from(n).ok())
             .unwrap_or(-1),
     ));
-    let agent = if spec.private {
-        private_stream_agent()
-    } else {
-        shared_http_agent()
-    };
     let resume_fraction = spec.resume_fraction;
     let prewarm_end = initial_request_end(spec.is_audio, initial_size);
     let should_prewarm = target_allowed && warm_hit.is_none();
@@ -1415,6 +1541,7 @@ pub fn register_handoff_with_probe(spec: StreamSpec, probed: Option<ProbedInitia
         readahead_cursor: None,
         readahead_spawned: false,
         failed_readahead: None,
+        tail_prewarm_aborted: false,
     };
     let mut spawn_warm_readahead = false;
     if let Some((blocks, _)) = warm_hit {
@@ -1785,8 +1912,10 @@ fn open_range_request(
                         .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
                     let range_supported = !accept_ranges_none;
                     if start != 0 {
-                        state.range_supported = Some(false);
-                        state.bounded_supported = Some(false);
+                        if !matches!(flight, Flight::TailPrewarm) {
+                            state.range_supported = Some(false);
+                            state.bounded_supported = Some(false);
+                        }
                         return Err(FetchFailure::Io("server ignored Range header".to_owned()));
                     }
                     let cl = resp
@@ -2016,6 +2145,80 @@ fn drain_response_into_cache(
     }
 }
 
+fn should_prefetch_tail(spec: &StreamSpec, total: u64, head_end: u64) -> bool {
+    let is_ebml_container = spec.ext_hint.as_deref().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("webm")
+            || ext.eq_ignore_ascii_case("mkv")
+            || ext.eq_ignore_ascii_case("matroska")
+    });
+    if !is_ebml_container {
+        return false;
+    }
+    let Some(tail_start) = total.checked_sub(TAIL_PREFETCH_BYTES) else {
+        return false;
+    };
+    tail_start > head_end
+}
+
+fn run_tail_prewarm(core: Arc<StreamCore>, tail_start: u64, tail_end: u64) {
+    let budget = core.spec.cache_budget();
+    let mut succeeded = false;
+    let should_run = !core.is_cancelled() && {
+        let state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
+        !state.closed
+            && state.seek_gen == 0
+            && state.terminal_error.is_none()
+            && !state.tail_prewarm_aborted
+    };
+    if should_run
+        && let Ok(OpenedResponse::Bounded {
+            actual_end, body, ..
+        }) = open_range_request(&core, tail_start, tail_end, false, Flight::TailPrewarm)
+    {
+        let still_gen0 = if let Some(mut state) = core.state_for(Flight::TailPrewarm) {
+            update_in_flight_frontier(
+                &mut state,
+                (tail_start, Flight::TailPrewarm),
+                tail_start,
+                Some(actual_end),
+            );
+            true
+        } else {
+            false
+        };
+        if still_gen0 {
+            let drain = drain_response_into_cache(
+                &core,
+                tail_start,
+                Some(actual_end + 1),
+                (tail_start, Flight::TailPrewarm),
+                body,
+                None,
+                false,
+                budget,
+            );
+            if drain.err.is_none() && drain.end_offset == actual_end + 1 {
+                let can_save = {
+                    let state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    !state.closed && state.seek_gen == 0 && state.terminal_error.is_none()
+                };
+                if can_save {
+                    core.save_warm_snapshot(None, None, false);
+                }
+                succeeded = true;
+            }
+        }
+    }
+    // Speculative tail failures (403/410/429/transient/short read) are strictly
+    // local and non-retryable: never poison terminal_error or TERMINAL_REFUSALS.
+    let mut state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if !succeeded {
+        state.tail_prewarm_aborted = true;
+    }
+    state.in_flight.retain(|f| f.flight != Flight::TailPrewarm);
+    core.condvar.notify_all();
+}
+
 fn run_prewarm(
     core: Arc<StreamCore>,
     requested_end: u64,
@@ -2024,6 +2227,7 @@ fn run_prewarm(
     let budget = core.spec.cache_budget();
     let mut cursor = 0u64;
     let mut attempts = 0usize;
+    let mut tail_candidate: Option<(u64, u64)> = None;
 
     loop {
         if core.is_cancelled() {
@@ -2080,14 +2284,24 @@ fn run_prewarm(
                 match drain.err {
                     None => {
                         core.save_warm_snapshot(None, None, false);
+                        if let Some(total_len) = total
+                            && should_prefetch_tail(&core.spec, total_len, cursor)
+                        {
+                            tail_candidate = Some((total_len - TAIL_PREFETCH_BYTES, total_len - 1));
+                        }
                         break;
                     }
                     Some(FetchFailure::TerminalHttp(status)) => {
+                        tail_candidate = None;
                         record_terminal_http_for_flight(&core, Flight::Prewarm, cursor, status);
                         break;
                     }
-                    Some(FetchFailure::Cancelled) => break,
+                    Some(FetchFailure::Cancelled) => {
+                        tail_candidate = None;
+                        break;
+                    }
                     Some(FetchFailure::Io(_)) => {
+                        tail_candidate = None;
                         attempts += 1;
                         if attempts > PREWARM_TRANSIENT_RETRIES {
                             break;
@@ -2157,10 +2371,47 @@ fn run_prewarm(
         }
     }
 
-    let mut state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
-    state.in_flight.retain(|f| f.flight != Flight::Prewarm);
-    state.prewarm_headers_done = true;
-    core.condvar.notify_all();
+    let spawn_tail = {
+        let mut state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.in_flight.retain(|f| f.flight != Flight::Prewarm);
+        state.prewarm_headers_done = true;
+        let selected = tail_candidate.filter(|&(tail_start, _)| {
+            !state.closed
+                && state.seek_gen == 0
+                && state.terminal_error.is_none()
+                && !state.tail_prewarm_aborted
+                && !core.is_cancelled()
+                && state.bounded_supported == Some(true)
+                && !state
+                    .in_flight
+                    .iter()
+                    .any(|f| f.flight == Flight::TailPrewarm)
+                && state.find_block_index(tail_start).is_none()
+        });
+        if let Some((tail_start, tail_end)) = selected {
+            state.in_flight.push(InFlightChunk {
+                start: tail_start,
+                requested_end: tail_end,
+                frontier: tail_start,
+                flight: Flight::TailPrewarm,
+            });
+        }
+        core.condvar.notify_all();
+        selected
+    };
+    if let Some((tail_start, tail_end)) = spawn_tail {
+        let tail_core = Arc::clone(&core);
+        if thread::Builder::new()
+            .name("okpyt-tail-prewarm".to_owned())
+            .spawn(move || run_tail_prewarm(tail_core, tail_start, tail_end))
+            .is_err()
+        {
+            let mut state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.tail_prewarm_aborted = true;
+            state.in_flight.retain(|f| f.flight != Flight::TailPrewarm);
+            core.condvar.notify_all();
+        }
+    }
 }
 
 fn record_terminal_http_for_flight(
@@ -4596,5 +4847,235 @@ mod tests {
         cancel_handoffs(std::slice::from_ref(&uri));
         assert_eq!(handoff_refusal(&[uri]), None);
         stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn isolated_probe_handoff_reuses_single_open_agent_without_warm_cache_or_shared_pool() {
+        let _guard = WARM_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+        WARM_CACHE.lock().unwrap().clear();
+        let payload = Arc::new(make_payload(640 * 1024));
+        let (url, accepts, requests, ranges, stop) = spawn_range_server(
+            Arc::clone(&payload),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let cancel = AtomicBool::new(false);
+        let probe_isolated = || {
+            let ProbeTrackOutcome::Served(Some(p)) = probe_isolated_vod_track_with_budget(
+                url.clone(),
+                Some("OKP-Test".into()),
+                None,
+                Some(payload.len() as u64),
+                false,
+                &cancel,
+                true,
+                PROBE_TOTAL_TIMEOUT,
+            ) else {
+                panic!("expected isolated probe");
+            };
+            assert!(p.is_isolated());
+            p
+        };
+
+        // 1. Adopted by Private/unscoped stream: zero duplicate byte-0 fetches and zero WARM_CACHE.
+        let mut priv_spec = test_spec(url.clone(), false, true);
+        priv_spec.content_length = Some(payload.len() as u64);
+        let mut priv_stream = YoutubeStream::open(&register_handoff_with_probe(
+            priv_spec,
+            Some(probe_isolated()),
+        ))
+        .expect("isolated private open");
+        let core = &priv_stream.core;
+        let (state, _) = core
+            .condvar
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+                !s.in_flight.is_empty()
+            })
+            .unwrap();
+        assert!(state.in_flight.is_empty());
+        drop(state);
+        assert_eq!(read_all(&mut priv_stream).unwrap(), *payload);
+        drop(priv_stream);
+        assert_eq!(WARM_CACHE.lock().unwrap().len(), 0);
+        let seen = ranges.lock().unwrap().clone();
+        assert_eq!(seen.iter().filter(|(s, _)| *s == 0).count(), 1, "{seen:?}");
+        assert_eq!(accepts.load(Ordering::Acquire), 1);
+
+        // 2. Rejected by public scoped stream so an isolated agent cannot mix into public pool.
+        let reqs_before = requests.load(Ordering::Acquire);
+        let iso_probe = probe_isolated();
+        let mut pub_spec = test_spec(url, false, false);
+        pub_spec.cache_scope = Some("scope-public".into());
+        pub_spec.content_length = Some(payload.len() as u64);
+        let mut pub_stream =
+            YoutubeStream::open(&register_handoff_with_probe(pub_spec, Some(iso_probe)))
+                .expect("public open");
+        assert_eq!(read_all(&mut pub_stream).unwrap(), *payload);
+        drop(pub_stream);
+        assert!(requests.load(Ordering::Acquire) >= reqs_before + 3);
+        stop.store(true, Ordering::Release);
+        WARM_CACHE.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn dual_track_tail_prewarm_http_refusal_never_terminates_stream_or_blocks_seeks() {
+        let _guard = WARM_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+        for status_code in [403u16, 410, 429] {
+            WARM_CACHE.lock().unwrap().clear();
+            let payload = Arc::new(make_payload(3 * 1024 * 1024));
+            let tail_start = payload.len() as u64 - TAIL_PREFETCH_BYTES;
+            let err_reply: &'static str = match status_code {
+                403 => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                410 => "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                429 => {
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                }
+                _ => unreachable!(),
+            };
+
+            let (v_url, _, _, v_ranges, v_stop) = spawn_range_server_with_hook(
+                Arc::clone(&payload),
+                true,
+                Arc::new(AtomicUsize::new(0)),
+                None,
+                move |start| (start >= tail_start).then_some(err_reply),
+            );
+            let (a_url, _, _, a_ranges, a_stop) = spawn_range_server_with_hook(
+                Arc::clone(&payload),
+                true,
+                Arc::new(AtomicUsize::new(0)),
+                None,
+                move |start| (start >= tail_start).then_some(err_reply),
+            );
+
+            let mut v_spec = test_spec(v_url, false, false);
+            v_spec.ext_hint = Some("webm".into());
+            v_spec.content_length = Some(payload.len() as u64);
+            let mut a_spec = test_spec(a_url, true, false);
+            a_spec.ext_hint = Some("webm".into());
+            a_spec.content_length = Some(payload.len() as u64);
+
+            let v_uri = register_handoff(v_spec);
+            let a_uri = register_handoff(a_spec);
+            let mut v_stream = YoutubeStream::open(&v_uri).expect("video open");
+            let mut a_stream = YoutubeStream::open(&a_uri).expect("audio open");
+
+            // Wait until both tracks have spawned and aborted tail prewarm cleanly.
+            for core in [&v_stream.core, &a_stream.core] {
+                let (state, _) = core
+                    .condvar
+                    .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(3), |s| {
+                        !s.tail_prewarm_aborted
+                    })
+                    .unwrap();
+                assert!(
+                    state.tail_prewarm_aborted,
+                    "expected tail_prewarm_aborted for status {status_code}"
+                );
+                assert!(state.terminal_error.is_none());
+            }
+            assert_eq!(handoff_refusal(&[v_uri, a_uri]), None);
+
+            // Continuous head playback + forward seek + backward seek must succeed.
+            let mut buf = [0u8; 4096];
+            for (stream, label) in [(&mut v_stream, "video"), (&mut a_stream, "audio")] {
+                assert_eq!(
+                    read_exact_or_eof_stream(stream, &mut buf).unwrap(),
+                    buf.len(),
+                    "{label} head read failed for status {status_code}"
+                );
+                assert_eq!(buf, payload[..buf.len()]);
+
+                let mid = 1_536 * 1024u64;
+                assert!(stream.seek_to(mid));
+                assert_eq!(
+                    read_exact_or_eof_stream(stream, &mut buf).unwrap(),
+                    buf.len(),
+                    "{label} forward seek failed for status {status_code}"
+                );
+                assert_eq!(buf, payload[mid as usize..][..buf.len()]);
+
+                let back = 512 * 1024u64;
+                assert!(stream.seek_to(back));
+                assert_eq!(
+                    read_exact_or_eof_stream(stream, &mut buf).unwrap(),
+                    buf.len(),
+                    "{label} backward seek failed for status {status_code}"
+                );
+                assert_eq!(buf, payload[back as usize..][..buf.len()]);
+            }
+
+            assert_eq!(
+                v_stream.core.terminal_http_status.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                a_stream.core.terminal_http_status.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                v_ranges
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(s, _)| *s >= tail_start)
+                    .count(),
+                1,
+                "video tail prewarm must not retry after status {status_code}"
+            );
+            assert_eq!(
+                a_ranges
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(s, _)| *s >= tail_start)
+                    .count(),
+                1,
+                "audio tail prewarm must not retry after status {status_code}"
+            );
+
+            drop(v_stream);
+            drop(a_stream);
+            v_stop.store(true, Ordering::Release);
+            a_stop.store(true, Ordering::Release);
+        }
+        WARM_CACHE.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn non_tail_http_refusal_still_records_handoff_refusal() {
+        let _guard = WARM_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+        WARM_CACHE.lock().unwrap().clear();
+        let payload = Arc::new(make_payload(2 * 1024 * 1024));
+        let refusal_offset = VIDEO_INITIAL_CHUNK;
+        let (url, _, _, _, stop) = spawn_range_server_with_hook(
+            Arc::clone(&payload),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            move |start| {
+                (start == refusal_offset).then_some(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            },
+        );
+        let mut spec = test_spec(url, false, false);
+        spec.ext_hint = Some("webm".into());
+        spec.content_length = Some(payload.len() as u64);
+        let uri = register_handoff(spec);
+        let mut stream = YoutubeStream::open(&uri).expect("open");
+        assert!(stream.seek_to(refusal_offset));
+        let mut buf = [0u8; 4096];
+        let err = stream.read_into(&mut buf).unwrap_err();
+        assert_eq!(err.raw_os_error(), None);
+        assert_eq!(handoff_refusal(&[uri]), Some(403));
+        assert_eq!(
+            stream.core.terminal_http_status.load(Ordering::Acquire),
+            403
+        );
+        drop(stream);
+        stop.store(true, Ordering::Release);
+        WARM_CACHE.lock().unwrap().clear();
     }
 }

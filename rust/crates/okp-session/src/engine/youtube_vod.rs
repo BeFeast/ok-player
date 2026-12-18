@@ -1464,3 +1464,116 @@ fn split_vod_probed_initial_range_plays_edl_without_re_requesting_offset_zero() 
         drop(done);
     });
 }
+
+#[test]
+fn isolated_signed_in_probe_handoff_avoids_duplicate_byte_zero_without_sharing_pool() {
+    use okp_core::url_resolver::ResolveControl;
+    use okp_core::youtube_access::{
+        StreamCheck, probe_loopback_isolated_vod_fixture, probe_loopback_vod_fixture,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let engine = test_engine(root.path());
+    let video = video();
+    let audio = audio();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let v_zero = AtomicUsize::new(0);
+    let a_zero = AtomicUsize::new(0);
+
+    let v_url = format!("http://{addr}/v.y4m");
+    let a_url = format!("http://{addr}/a.wav");
+    let page = split_vod_page(&v_url, &a_url, video.len(), audio.len(), "iso00000001");
+
+    thread::scope(|scope| {
+        let (done, quit) = mpsc::channel::<()>();
+        let v_zero_ref = &v_zero;
+        let a_zero_ref = &a_zero;
+        let video_ref = &video;
+        let audio_ref = &audio;
+        scope.spawn(move || {
+            while quit.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    scope.spawn(move || {
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
+                        let Some((path, start, req_end)) = read_range_offset(&conn) else {
+                            return;
+                        };
+                        let is_video = path.starts_with("/v.");
+                        if start == 0 {
+                            if is_video {
+                                v_zero_ref.fetch_add(1, Ordering::AcqRel);
+                            } else {
+                                a_zero_ref.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                        let body = if is_video { video_ref } else { audio_ref };
+                        let mime = if is_video {
+                            "video/x-raw-yuv"
+                        } else {
+                            "audio/wav"
+                        };
+                        if start >= body.len() {
+                            return;
+                        }
+                        let end = req_end
+                            .unwrap_or_else(|| body.len() - 1)
+                            .min(body.len() - 1);
+                        if end < start {
+                            return;
+                        }
+                        let slice = &body[start..=end];
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = conn.write_all(slice);
+                    });
+                } else {
+                    thread::sleep(Duration::from_millis(3));
+                }
+            }
+        });
+
+        let control = ResolveControl::new();
+        // 1. Isolated probe handoff avoids duplicate byte-0 fetch even when private=true.
+        let (check_iso, probed_iso) = probe_loopback_isolated_vod_fixture(&page, &control);
+        assert_eq!(check_iso, StreamCheck::Served);
+        let probed_iso = probed_iso.expect("isolated probe must capture handoffs");
+        assert!(probed_iso.is_isolated());
+        let (iso_entry, _) = engine
+            .forward_resolved_url_with_probe(&page, None, true, Some(probed_iso))
+            .unwrap();
+        let _ = await_motion(&engine, 0.0);
+        assert_eq!(
+            v_zero.load(Ordering::Acquire),
+            1,
+            "isolated signed-in video byte 0 must be fetched once across probe + EDL playback"
+        );
+        assert_eq!(
+            a_zero.load(Ordering::Acquire),
+            1,
+            "isolated signed-in audio byte 0 must be fetched once across probe + EDL playback"
+        );
+        wait_closed_unloaded(&engine, iso_entry, 1);
+
+        // 2. Shared-pool public probe passed with private=true is still rejected and re-fetches.
+        let (check_pub, probed_pub) = probe_loopback_vod_fixture(&page, &control);
+        assert_eq!(check_pub, StreamCheck::Served);
+        let (priv_entry, _) = engine
+            .forward_resolved_url_with_probe(&page, None, true, probed_pub)
+            .unwrap();
+        let _ = await_motion(&engine, 0.0);
+        assert!(
+            v_zero.load(Ordering::Acquire) >= 3 && a_zero.load(Ordering::Acquire) >= 3,
+            "shared public probe must still be rejected when private=true"
+        );
+        wait_closed_unloaded(&engine, priv_entry, 2);
+        drop(done);
+    });
+}

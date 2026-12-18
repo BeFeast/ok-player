@@ -376,16 +376,16 @@ impl Session {
             Some(config.cache_dir.clone()),
             mpv_options,
         );
-        lock(&session.shared.state)
-            .history
-            .load_snapshot_titles(&config.config_dir);
-        if config.app.platform == okp_core::app::Platform::MacOs {
-            // A passive relaunch should not contact YouTube just to resume
-            // a local file. Guest playback remains available on demand.
-            let prewarm = !okp_core::queue_resume::may_have_pending_queue(&config.config_dir);
-            lock(&session.shared.state)
-                .url_resolver
-                .configure_guest_start(prewarm);
+        let prewarm = !okp_core::queue_resume::may_have_pending_queue(&config.config_dir);
+        {
+            let mut state = lock(&session.shared.state);
+            state.history.load_snapshot_titles(&config.config_dir);
+            state.url_resolver.set_prewarm_managed_tools(prewarm);
+            if config.app.platform == okp_core::app::Platform::MacOs {
+                // A passive relaunch should not contact YouTube just to resume
+                // a local file. Guest playback remains available on demand.
+                state.url_resolver.configure_guest_start(prewarm);
+            }
         }
         session.commands = Mutex::new(commands);
         session.decoder_policy = decoder_policy;
@@ -2680,9 +2680,21 @@ fn event_loop(shared: &Arc<Shared>) {
 
 impl State {
     fn dispatch_player(&mut self, engine: &dyn Engine, command: &Command) -> DispatchResult {
+        self.dispatch_player_with_resume(engine, command, false)
+    }
+
+    fn dispatch_player_with_resume(
+        &mut self,
+        engine: &dyn Engine,
+        command: &Command,
+        replacing_resume: bool,
+    ) -> DispatchResult {
         if matches!(command, Command::Open { .. } | Command::Close {}) {
             self.user_open_serial = self.user_open_serial.wrapping_add(1);
-            if matches!(command, Command::Close {}) && !self.history.is_private() {
+            if matches!(command, Command::Close {})
+                && !self.history.is_private()
+                && !replacing_resume
+            {
                 self.relaunch.discard();
             } else {
                 self.relaunch.cancel();
@@ -3820,9 +3832,12 @@ impl State {
                 self.resolved_is_live = resolved.is_live;
                 let private_open =
                     self.history.is_private() || self.playlist.is_guest() || completion.signed_in;
-                let probed_tracks = (!private_open)
-                    .then(|| completion.probed_tracks.take())
-                    .flatten();
+                let isolated_signed_in =
+                    completion.signed_in && !self.history.is_private() && !self.playlist.is_guest();
+                let probed_tracks = completion
+                    .probed_tracks
+                    .take()
+                    .filter(|tracks| !private_open || (isolated_signed_in && tracks.is_isolated()));
                 let check_guest = !private_open
                     && !self.stream_recovery_used
                     && self.url_resolver.checking_guest_start();

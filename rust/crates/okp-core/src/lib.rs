@@ -116,6 +116,8 @@ pub mod watch_activity;
 pub mod window_fit;
 pub mod youtube_access;
 pub mod youtube_direct;
+pub mod youtube_direct_signed;
+pub mod youtube_ejs;
 pub mod youtube_open;
 pub mod youtube_storyboard;
 pub mod youtube_stream;

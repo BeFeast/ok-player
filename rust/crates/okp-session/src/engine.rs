@@ -600,11 +600,9 @@ fn resolved_engine_target(
         options.extend_from_slice(youtube_options);
         options.extend_from_slice(youtube_stream_options);
         let private = cache_scope.is_none();
-        let (probed_video, probed_audio) = if !private {
-            probed.map_or((None, None), |tracks| (tracks.video, tracks.audio))
-        } else {
-            (None, None)
-        };
+        let (probed_video, probed_audio) = probed
+            .filter(|tracks| !private || tracks.is_isolated())
+            .map_or((None, None), |tracks| (tracks.video, tracks.audio));
         let spec_cache_scope = cache_scope.map(str::to_owned);
         let resume_fraction = cache_scope
             .and(resume_from)
