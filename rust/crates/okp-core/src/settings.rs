@@ -216,6 +216,114 @@ pub struct AppearanceSettings {
     /// Windows `AccentSource` — `System` / `OkTeal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent_source: Option<String>,
+    /// Opt-in OK Player appearance palette — `BeFeast` (default), `Riviera`,
+    /// `AzureLight`, `Scope`, or `Auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette: Option<String>,
+    /// Last chosen light palette used when `palette` is `Auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_palette: Option<String>,
+    /// Last chosen dark palette used when `palette` is `Auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark_palette: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppearancePalette {
+    #[default]
+    BeFeast,
+    Riviera,
+    AzureLight,
+    Scope,
+    Auto,
+}
+
+impl AppearancePalette {
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("Riviera") => Self::Riviera,
+            Some(value)
+                if value.eq_ignore_ascii_case("AzureLight")
+                    || value.eq_ignore_ascii_case("Azure Light")
+                    || value.eq_ignore_ascii_case("azure_light")
+                    || value.eq_ignore_ascii_case("azure") =>
+            {
+                Self::AzureLight
+            }
+            Some(value) if value.eq_ignore_ascii_case("Scope") => Self::Scope,
+            Some(value) if value.eq_ignore_ascii_case("Auto") => Self::Auto,
+            _ => Self::BeFeast,
+        }
+    }
+
+    pub const fn as_setting(self) -> &'static str {
+        match self {
+            Self::BeFeast => "BeFeast",
+            Self::Riviera => "Riviera",
+            Self::AzureLight => "AzureLight",
+            Self::Scope => "Scope",
+            Self::Auto => "Auto",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::BeFeast => "BeFeast",
+            Self::Riviera => "Riviera",
+            Self::AzureLight => "Azure Light",
+            Self::Scope => "Scope",
+            Self::Auto => "Auto",
+        }
+    }
+}
+
+/// Concrete palette resolved for rendering.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResolvedPalette {
+    BeFeastLight,
+    #[default]
+    BeFeastDark,
+    Riviera,
+    AzureLight,
+    Scope,
+}
+
+impl ResolvedPalette {
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::BeFeastDark | Self::Scope)
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::BeFeastLight | Self::BeFeastDark => "BeFeast",
+            Self::Riviera => "Riviera",
+            Self::AzureLight => "Azure Light",
+            Self::Scope => "Scope",
+        }
+    }
+
+    pub const fn accent_label(self) -> &'static str {
+        match self {
+            Self::BeFeastLight | Self::BeFeastDark => "BeFeast blue",
+            Self::Riviera => "Riviera teal",
+            Self::AzureLight => "Azure blue",
+            Self::Scope => "Scope apricot",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolvedAppearance {
+    pub light_palette: ResolvedPalette,
+    pub dark_palette: ResolvedPalette,
+    pub active: ResolvedPalette,
+}
+
+impl ResolvedAppearance {
+    pub const fn is_dark(self) -> bool {
+        self.active.is_dark()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -247,7 +355,11 @@ impl AppearanceTheme {
 
 impl AppearanceSettings {
     fn is_empty(&self) -> bool {
-        self.theme.is_none() && self.accent_source.is_none()
+        self.theme.is_none()
+            && self.accent_source.is_none()
+            && self.palette.is_none()
+            && self.light_palette.is_none()
+            && self.dark_palette.is_none()
     }
 }
 
@@ -613,6 +725,9 @@ impl WindowsSettings {
             appearance: AppearanceSettings {
                 theme: self.theme,
                 accent_source: self.accent_source,
+                palette: None,
+                light_palette: None,
+                dark_palette: None,
             },
             updates: UpdateSettings {
                 auto_check: self.auto_check_updates.unwrap_or_else(default_auto_check),

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::gapless::{GaplessPlaybackCapability, effective_gapless_enabled};
 use crate::hwdec_policy::{self, HwdecPlan};
 use crate::settings::{
-    AppearanceTheme, HistoryRetention, ScreenshotFormat, Settings, SkippedUpdateVersions,
-    UpdateChannel, YoutubeCookiesSource,
+    AppearancePalette, AppearanceTheme, HistoryRetention, ResolvedAppearance, ResolvedPalette,
+    ScreenshotFormat, Settings, SkippedUpdateVersions, UpdateChannel, YoutubeCookiesSource,
 };
 use crate::subtitle_style::{self, SubtitleStyle};
 use crate::youtube_access::{ExternalCookies, is_safe_browser_spec};
@@ -302,6 +302,73 @@ impl SettingsStore {
         AppearanceTheme::from_setting(self.data.appearance.theme.as_deref())
     }
 
+    pub fn appearance_palette(&self) -> AppearancePalette {
+        AppearancePalette::from_setting(self.data.appearance.palette.as_deref())
+    }
+
+    pub fn appearance_light_palette(&self) -> ResolvedPalette {
+        match AppearancePalette::from_setting(self.data.appearance.light_palette.as_deref()) {
+            AppearancePalette::Riviera => ResolvedPalette::Riviera,
+            AppearancePalette::AzureLight => ResolvedPalette::AzureLight,
+            _ => ResolvedPalette::BeFeastLight,
+        }
+    }
+
+    pub fn appearance_dark_palette(&self) -> ResolvedPalette {
+        match AppearancePalette::from_setting(self.data.appearance.dark_palette.as_deref()) {
+            AppearancePalette::Scope => ResolvedPalette::Scope,
+            _ => ResolvedPalette::BeFeastDark,
+        }
+    }
+
+    pub fn resolve_appearance(&self, system_dark: bool) -> ResolvedAppearance {
+        let palette = self.appearance_palette();
+        let light_palette = self.appearance_light_palette();
+        let dark_palette = self.appearance_dark_palette();
+        match palette {
+            AppearancePalette::BeFeast => {
+                let dark = match self.appearance_theme() {
+                    AppearanceTheme::Light => false,
+                    AppearanceTheme::Dark => true,
+                    AppearanceTheme::Auto => system_dark,
+                };
+                ResolvedAppearance {
+                    light_palette: ResolvedPalette::BeFeastLight,
+                    dark_palette: ResolvedPalette::BeFeastDark,
+                    active: if dark {
+                        ResolvedPalette::BeFeastDark
+                    } else {
+                        ResolvedPalette::BeFeastLight
+                    },
+                }
+            }
+            AppearancePalette::Riviera => ResolvedAppearance {
+                light_palette: ResolvedPalette::Riviera,
+                dark_palette,
+                active: ResolvedPalette::Riviera,
+            },
+            AppearancePalette::AzureLight => ResolvedAppearance {
+                light_palette: ResolvedPalette::AzureLight,
+                dark_palette,
+                active: ResolvedPalette::AzureLight,
+            },
+            AppearancePalette::Scope => ResolvedAppearance {
+                light_palette,
+                dark_palette: ResolvedPalette::Scope,
+                active: ResolvedPalette::Scope,
+            },
+            AppearancePalette::Auto => ResolvedAppearance {
+                light_palette,
+                dark_palette,
+                active: if system_dark {
+                    dark_palette
+                } else {
+                    light_palette
+                },
+            },
+        }
+    }
+
     pub fn hardware_decode_enabled(&self) -> bool {
         normalized_hwdec(self.data.video.hwdec.as_deref()) == HWDEC_AUTO_SAFE
     }
@@ -562,6 +629,57 @@ impl SettingsStore {
         if self.appearance_theme() != theme {
             self.data.appearance.theme = Some(theme.as_setting().to_owned());
             self.dirty = true;
+        }
+    }
+
+    pub fn set_appearance_palette(&mut self, palette: AppearancePalette) {
+        let prev = self.appearance_palette();
+        if prev != palette || self.data.appearance.palette.is_none() {
+            self.data.appearance.palette = Some(palette.as_setting().to_owned());
+            self.dirty = true;
+        }
+        match palette {
+            AppearancePalette::BeFeast => {
+                if self.data.appearance.light_palette.as_deref() != Some("BeFeast") {
+                    self.data.appearance.light_palette = Some("BeFeast".to_owned());
+                    self.dirty = true;
+                }
+                if self.data.appearance.dark_palette.as_deref() != Some("BeFeast") {
+                    self.data.appearance.dark_palette = Some("BeFeast".to_owned());
+                    self.dirty = true;
+                }
+            }
+            AppearancePalette::Riviera => {
+                if self.data.appearance.light_palette.as_deref() != Some("Riviera") {
+                    self.data.appearance.light_palette = Some("Riviera".to_owned());
+                    self.dirty = true;
+                }
+                if self.data.appearance.dark_palette.is_none()
+                    || self.data.appearance.dark_palette.as_deref() == Some("BeFeast")
+                {
+                    self.data.appearance.dark_palette = Some("Scope".to_owned());
+                    self.dirty = true;
+                }
+            }
+            AppearancePalette::AzureLight => {
+                if self.data.appearance.light_palette.as_deref() != Some("AzureLight") {
+                    self.data.appearance.light_palette = Some("AzureLight".to_owned());
+                    self.dirty = true;
+                }
+                if self.data.appearance.dark_palette.is_none()
+                    || self.data.appearance.dark_palette.as_deref() == Some("BeFeast")
+                {
+                    self.data.appearance.dark_palette = Some("Scope".to_owned());
+                    self.dirty = true;
+                }
+            }
+            AppearancePalette::Scope => {
+                if self.data.appearance.dark_palette.as_deref() != Some("Scope") {
+                    self.data.appearance.dark_palette = Some("Scope".to_owned());
+                    self.dirty = true;
+                }
+            }
+            AppearancePalette::Auto => {}
         }
     }
 
@@ -2903,5 +3021,55 @@ mod tests {
         assert!(saved["lyrics"].get("karaoke_service_url").is_none());
         assert!(saved["lyrics"].get("karaoke_service_token").is_none());
         assert_eq!(saved["lyrics"]["lrclib_base_url"], "https://lrclib.net");
+    }
+
+    #[test]
+    fn appearance_palette_defaults_to_befeast_and_remembers_auto_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        // Fresh profile defaults strictly to BeFeast.
+        let mut store = SettingsStore::open_at(path.clone());
+        assert_eq!(store.appearance_palette(), AppearancePalette::BeFeast);
+        assert_eq!(
+            store.resolve_appearance(false).active,
+            ResolvedPalette::BeFeastLight
+        );
+        assert_eq!(
+            store.resolve_appearance(true).active,
+            ResolvedPalette::BeFeastDark
+        );
+
+        // Opt-in Riviera remembers Riviera for Light and pairs Scope for Dark in Auto.
+        store.set_appearance_palette(AppearancePalette::Riviera);
+        assert_eq!(
+            store.resolve_appearance(true).active,
+            ResolvedPalette::Riviera
+        );
+        store.set_appearance_palette(AppearancePalette::Auto);
+        assert_eq!(
+            store.resolve_appearance(false).active,
+            ResolvedPalette::Riviera
+        );
+        assert_eq!(
+            store.resolve_appearance(true).active,
+            ResolvedPalette::Scope
+        );
+
+        // Selecting Azure Light updates Auto's remembered Light palette while keeping Scope for Dark.
+        store.set_appearance_palette(AppearancePalette::AzureLight);
+        store.set_appearance_palette(AppearancePalette::Auto);
+        store.save().unwrap();
+
+        let reloaded = SettingsStore::open_at(path);
+        assert_eq!(reloaded.appearance_palette(), AppearancePalette::Auto);
+        assert_eq!(
+            reloaded.resolve_appearance(false).active,
+            ResolvedPalette::AzureLight
+        );
+        assert_eq!(
+            reloaded.resolve_appearance(true).active,
+            ResolvedPalette::Scope
+        );
     }
 }

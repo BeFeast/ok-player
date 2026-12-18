@@ -8,8 +8,11 @@ pub(crate) const VOLUME_WICK_HEIGHT: i32 = 3;
 pub(crate) const VOLUME_TRACK_WIDTH: i32 = 122;
 pub(crate) const VOLUME_TRACK_HEIGHT: i32 = 6;
 pub(crate) const VOLUME_THUMB_SIZE: i32 = 14;
+#[cfg(test)]
 pub(crate) const VOLUME_CAPSULE_OFFSET: i32 = 10;
+#[cfg(test)]
 pub(crate) const VOLUME_COLLAPSE_MS: u64 = 120;
+#[cfg(test)]
 pub(crate) const VOLUME_HOVER_GRACE_MS: u64 = 220;
 pub(crate) const AUDIO_TRACK_ICON_SIZE: i32 = 19;
 pub(crate) const TIMELINE_HEIGHT: i32 = 20;
@@ -182,7 +185,8 @@ fn draw_timeline_rail(
     let geometry = timeline_geometry(width, height, played_fraction, snapshot.buffered_fraction);
     let rail_center_y = geometry.trough.center_y();
 
-    fill_timeline_layer(cr, geometry.trough, (1.0, 1.0, 1.0, 0.22));
+    let (trough_r, trough_g, trough_b) = palette::active_surface_color("text").unit();
+    fill_timeline_layer(cr, geometry.trough, (trough_r, trough_g, trough_b, 0.22));
     if snapshot.loading {
         let segment_fraction = 0.22;
         let travel = geometry.trough.width * (1.0 + segment_fraction);
@@ -196,11 +200,11 @@ fn draw_timeline_rail(
                 .max(0.0),
             height: geometry.trough.height,
         };
-        fill_timeline_layer(cr, segment, (1.0, 1.0, 1.0, 0.62));
+        fill_timeline_layer(cr, segment, (trough_r, trough_g, trough_b, 0.62));
     } else {
-        fill_timeline_layer(cr, geometry.buffered, (1.0, 1.0, 1.0, 0.46));
+        fill_timeline_layer(cr, geometry.buffered, (trough_r, trough_g, trough_b, 0.42));
     }
-    let (red, green, blue) = palette::color(palette::Scheme::Dark, "accent").unit();
+    let (red, green, blue) = palette::active_surface_color("accent").unit();
     fill_timeline_layer(cr, geometry.played, (red, green, blue, 1.0));
 
     for mark in snapshot.marks {
@@ -341,7 +345,6 @@ pub(crate) struct VolumeControl {
     exact_input_active: Rc<Cell<bool>>,
     exact_input_focused: Rc<Cell<bool>>,
     pointer_drag: Rc<Cell<bool>>,
-    animations_enabled: bool,
 }
 
 impl VolumeControl {
@@ -380,9 +383,9 @@ impl VolumeControl {
         button.set_tooltip_text(Some("Mute (M) · Ctrl-click: 100%"));
         button.set_child(Some(&resting));
 
-        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         root.add_css_class("okp-volume-control");
-        root.set_size_request(VOLUME_RESTING_SIZE, VOLUME_RESTING_SIZE);
+        root.add_css_class("okp-volume-inline");
         root.set_halign(gtk::Align::Center);
         root.set_valign(gtk::Align::Center);
         root.append(&button);
@@ -412,6 +415,7 @@ impl VolumeControl {
 
         let track_stack = gtk::Overlay::new();
         track_stack.add_css_class("okp-volume-track-stack");
+        track_stack.set_valign(gtk::Align::Center);
         track_stack.set_child(Some(&track));
         track_stack.add_overlay(&scale);
         track_stack.set_measure_overlay(&scale, true);
@@ -422,7 +426,7 @@ impl VolumeControl {
             .build();
         readout.add_css_class("okp-volume-readout");
         readout.set_has_frame(false);
-        readout.set_tooltip_text(Some("Enter an exact volume"));
+        readout.set_tooltip_text(Some("Enter an exact volume (0–130%)"));
 
         let readout_input = gtk::Entry::new();
         readout_input.add_css_class("okp-volume-readout-input");
@@ -434,24 +438,24 @@ impl VolumeControl {
 
         let readout_stack = gtk::Overlay::new();
         readout_stack.add_css_class("okp-volume-readout-stack");
+        readout_stack.set_valign(gtk::Align::Center);
         readout_stack.set_child(Some(&readout));
         readout_stack.add_overlay(&readout_input);
         readout_stack.set_measure_overlay(&readout_input, true);
 
-        let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 11);
+        let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         capsule.add_css_class("okp-volume-capsule");
+        capsule.add_css_class("is-inline");
+        capsule.set_valign(gtk::Align::Center);
         capsule.append(&track_stack);
         capsule.append(&readout_stack);
+        root.append(&capsule);
 
         let popover = gtk::Popover::new();
         popover.add_css_class("okp-volume-popover");
         popover.set_autohide(false);
         popover.set_has_arrow(false);
-        popover.set_position(gtk::PositionType::Top);
-        popover.set_offset(0, -VOLUME_CAPSULE_OFFSET);
-        popover.set_child(Some(&capsule));
-        popover.set_parent(&root);
-        connect_popover_chrome_pin(&popover, chrome);
+        let _ = chrome;
 
         let animations_enabled =
             gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
@@ -478,7 +482,6 @@ impl VolumeControl {
             exact_input_active: Rc::new(Cell::new(false)),
             exact_input_focused: Rc::new(Cell::new(false)),
             pointer_drag: Rc::new(Cell::new(false)),
-            animations_enabled,
         };
         control.connect_events();
         control.project();
@@ -760,6 +763,20 @@ impl VolumeControl {
         });
         self.capsule.add_controller(pointer);
 
+        // The inline Video III track: report where it sits once the pointer reaches it.
+        let inline_hover = gtk::EventControllerMotion::new();
+        let control = self.clone();
+        inline_hover.connect_enter(move |_, _, _| {
+            if control.popover.is_visible() {
+                return;
+            }
+            let control = control.clone();
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                control.report_track_origin();
+            });
+        });
+        self.root.add_controller(inline_hover);
+
         // Where the capsule track sits in the parent window, so a harness can aim real
         // pointer input at it: the capsule is a popup surface the window cannot see.
         let control = self.clone();
@@ -787,6 +804,15 @@ impl VolumeControl {
             .surface()
             .and_then(|surface| surface.downcast::<gdk::Popup>().ok())
         else {
+            // Video III keeps the track inline in the window, so its native is the window
+            // and the point above is already in window coordinates.
+            eprintln!(
+                "interaction: volume-track window-x={:.2} window-y={:.2} width={} height={}",
+                origin.x(),
+                origin.y(),
+                self.track.width(),
+                self.track.height()
+            );
             return;
         };
         let (window_x, window_y) = self
@@ -954,65 +980,11 @@ impl VolumeControl {
     fn open(&self) {
         self.cancel_close();
         self.capsule.remove_css_class("is-closing");
-        if !self.capsule.has_css_class("is-open") {
-            self.capsule.remove_css_class("is-open");
-            self.popover.popup();
-            if self.animations_enabled {
-                let capsule = self.capsule.clone();
-                glib::timeout_add_local_once(Duration::from_millis(16), move || {
-                    capsule.add_css_class("is-open");
-                });
-            } else {
-                self.capsule.add_css_class("is-open");
-            }
-        } else {
-            self.popover.popup();
-        }
+        self.capsule.add_css_class("is-open");
     }
 
     fn schedule_close(&self) {
-        // A drag that leaves the capsule keeps it open until release.
-        if self.preview_override.get() || self.pointer_drag.get() {
-            return;
-        }
-        self.cancel_close();
-        let control = self.clone();
-        let source =
-            glib::timeout_add_local(Duration::from_millis(VOLUME_HOVER_GRACE_MS), move || {
-                control.close_source.borrow_mut().take();
-                control.collapse();
-                glib::ControlFlow::Break
-            });
-        self.close_source.borrow_mut().replace(source);
-    }
-
-    fn collapse(&self) {
-        if self.exact_input_active.get() {
-            return;
-        }
-        self.capsule.remove_css_class("is-open");
-        self.capsule.add_css_class("is-closing");
-        if !self.animations_enabled {
-            self.popover.popdown();
-            if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                eprintln!("interaction: volume-capsule=closed");
-            }
-            return;
-        }
-        let popover = self.popover.clone();
-        let capsule = self.capsule.clone();
-        let close_source = Rc::clone(&self.close_source);
-        let source =
-            glib::timeout_add_local(Duration::from_millis(VOLUME_COLLAPSE_MS), move || {
-                close_source.borrow_mut().take();
-                capsule.remove_css_class("is-closing");
-                popover.popdown();
-                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                    eprintln!("interaction: volume-capsule=closed");
-                }
-                glib::ControlFlow::Break
-            });
-        self.close_source.borrow_mut().replace(source);
+        let _ = self.pointer_drag.get();
     }
 
     fn cancel_close(&self) {
@@ -1048,20 +1020,20 @@ fn set_state_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
 
 fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
     let y = f64::from(height) / 2.0;
+    // The wick sits on the transport, which takes the active palette's surface, so its
+    // track and fill come from that palette too: a scheme-fixed colour would paint BeFeast
+    // blue under Scope and Riviera (#1329).
+    let (ink_r, ink_g, ink_b) = palette::active_surface_color("text").unit();
     cr.set_line_width(f64::from(VOLUME_WICK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.19);
+    cr.set_source_rgba(ink_r, ink_g, ink_b, 0.19);
     cr.move_to(1.5, y);
     cr.line_to(f64::from(width) - 1.5, y);
     let _ = cr.stroke();
 
     if !state.is_muted() {
         let fill = (f64::from(width) - 3.0) * state.level_fraction();
-        let color = if state.is_boosted() {
-            palette::color(palette::Scheme::Dark, "warning").unit()
-        } else {
-            palette::color(palette::Scheme::Dark, "accent").unit()
-        };
+        let color = volume_wick_fill(palette::active_palette(), state).unit();
         cr.set_source_rgb(color.0, color.1, color.2);
         cr.move_to(1.5, y);
         cr.line_to(1.5 + fill, y);
@@ -1069,29 +1041,51 @@ fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume:
     }
 }
 
+/// The colour of the wick's level under the Mute glyph: the active palette's accent, or its
+/// warning above 100%.
+pub(crate) fn volume_wick_fill(
+    palette: okp_core::settings::ResolvedPalette,
+    state: volume::VolumeState,
+) -> palette::Rgb {
+    palette::palette_color(
+        palette,
+        if state.is_boosted() {
+            "warning"
+        } else {
+            "accent"
+        },
+    )
+}
+
 fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
     let width = f64::from(width);
     let y = f64::from(height) / 2.0;
+    let (ink_r, ink_g, ink_b) = palette::active_surface_color("text").unit();
     cr.set_line_width(f64::from(VOLUME_TRACK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.20);
+    cr.set_source_rgba(ink_r, ink_g, ink_b, 0.22);
     cr.move_to(3.0, y);
     cr.line_to(width - 3.0, y);
     let _ = cr.stroke();
 
-    // Fills end at the thumb centre, on the geometry the pointer maps through.
+    // Video III keeps the volume fill neutral so the Seek bar's accent stays focal;
+    // boosted levels above 100% still signal with the warning role.
     let geometry = volume_track_geometry(width);
     let unity_x = geometry.x_for_level(volume::UNITY_VOLUME);
     if state.level() > volume::MIN_VOLUME {
         let level_end = geometry.x_for_level(state.level().min(volume::UNITY_VOLUME));
-        let (red, green, blue) = palette::color(palette::Scheme::Dark, "accent").unit();
-        cr.set_source_rgba(red, green, blue, if state.is_muted() { 0.38 } else { 1.0 });
+        cr.set_source_rgba(
+            ink_r,
+            ink_g,
+            ink_b,
+            if state.is_muted() { 0.34 } else { 0.86 },
+        );
         cr.move_to(3.0, y);
         cr.line_to(level_end, y);
         let _ = cr.stroke();
     }
     if state.is_boosted() && !state.is_muted() {
-        let (red, green, blue) = palette::color(palette::Scheme::Dark, "warning").unit();
+        let (red, green, blue) = palette::active_surface_color("warning").unit();
         cr.set_source_rgb(red, green, blue);
         cr.move_to(unity_x, y);
         cr.line_to(volume_fill_end(width, state), y);
@@ -1099,7 +1093,7 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
     }
 
     let marker_x = unity_x;
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.50);
+    cr.set_source_rgba(ink_r, ink_g, ink_b, 0.45);
     cr.rectangle(marker_x - 1.0, 1.0, 2.0, f64::from(height - 2));
     let _ = cr.fill();
 }
@@ -1279,15 +1273,66 @@ pub(crate) fn build_controls(
     next_button.set_tooltip_text(Some("Next chapter"));
     next_button.set_sensitive(false);
 
-    let chapters_button = gtk::Button::builder()
-        .icon_name("okp-view-list-symbolic")
-        .build();
-    chapters_button.set_has_frame(false);
-    chapters_button.add_css_class("okp-control-button");
-    chapters_button.add_css_class("okp-icon-button");
-    chapters_button.add_css_class("okp-utility-button");
-    chapters_button.set_tooltip_text(Some("Chapters / Up Next"));
+    let chapters_button = osc_panel_toggle_button("okp-user-bookmarks-symbolic", "Chapters");
+    chapters_button.set_tooltip_text(Some("Toggle Chapters panel"));
     chapters_button.set_sensitive(false);
+
+    let up_next_button = osc_panel_toggle_button("okp-view-list-symbolic", "Up Next");
+    up_next_button.set_tooltip_text(Some("Toggle Up Next panel"));
+    up_next_button.set_sensitive(false);
+
+    let media_thumb_overlay = gtk::Overlay::new();
+    media_thumb_overlay.add_css_class("okp-osc-thumb");
+    media_thumb_overlay.set_size_request(64, 36);
+    media_thumb_overlay.set_valign(gtk::Align::Center);
+    media_thumb_overlay.set_halign(gtk::Align::Center);
+    media_thumb_overlay.set_overflow(gtk::Overflow::Hidden);
+
+    let media_thumb_placeholder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    media_thumb_placeholder.set_size_request(64, 36);
+    let media_thumb_icon = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
+    media_thumb_icon.set_pixel_size(14);
+    media_thumb_icon.set_halign(gtk::Align::Center);
+    media_thumb_icon.set_valign(gtk::Align::Center);
+    media_thumb_icon.set_hexpand(true);
+    media_thumb_placeholder.append(&media_thumb_icon);
+    media_thumb_overlay.set_child(Some(&media_thumb_placeholder));
+
+    let media_thumb_picture = gtk::Picture::new();
+    media_thumb_picture.set_size_request(64, 36);
+    media_thumb_picture.set_can_shrink(true);
+    media_thumb_picture.set_content_fit(gtk::ContentFit::Cover);
+    media_thumb_picture.set_visible(false);
+    media_thumb_overlay.add_overlay(&media_thumb_picture);
+
+    let media_title_label = gtk::Label::new(Some("OK Player"));
+    media_title_label.add_css_class("okp-osc-media-title");
+    media_title_label.set_xalign(0.0);
+    media_title_label.set_width_chars(1);
+    media_title_label.set_ellipsize(pango::EllipsizeMode::End);
+
+    let media_meta_label = gtk::Label::new(Some(""));
+    media_meta_label.add_css_class("okp-osc-media-meta");
+    media_meta_label.set_xalign(0.0);
+    media_meta_label.set_width_chars(1);
+    media_meta_label.set_ellipsize(pango::EllipsizeMode::End);
+
+    let media_text_box = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    media_text_box.set_valign(gtk::Align::Center);
+    media_text_box.set_hexpand(true);
+    media_text_box.append(&media_title_label);
+    media_text_box.append(&media_meta_label);
+
+    let media_info_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    media_info_box.add_css_class("okp-osc-media-info");
+    media_info_box.set_valign(gtk::Align::Center);
+    media_info_box.append(&media_thumb_overlay);
+    media_info_box.append(&media_text_box);
+
+    let panel_divider = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    panel_divider.add_css_class("okp-osc-panel-divider");
+    panel_divider.set_size_request(1, 20);
+    panel_divider.set_valign(gtk::Align::Center);
 
     let screenshot_button = gtk::Button::builder()
         .icon_name("okp-camera-photo-symbolic")
@@ -1427,8 +1472,23 @@ pub(crate) fn build_controls(
     up_next_revealer.set_halign(gtk::Align::End);
     up_next_revealer.set_valign(gtk::Align::Fill);
     up_next_revealer.set_margin_top(SIDE_PANEL_TOP_INSET);
-    up_next_revealer.set_margin_end(0);
-    up_next_revealer.set_margin_bottom(SIDE_PANEL_BOTTOM_INSET);
+    up_next_revealer.set_margin_end(16);
+    fn side_panel_bottom(w: i32) -> i32 {
+        if w > 0 && w < 680 {
+            144
+        } else {
+            SIDE_PANEL_BOTTOM_INSET
+        }
+    }
+    up_next_revealer.set_margin_bottom(side_panel_bottom(
+        window.width().max(window.default_width()),
+    ));
+    {
+        let panel_rev = up_next_revealer.clone();
+        window.connect_default_width_notify(move |win| {
+            panel_rev.set_margin_bottom(side_panel_bottom(win.width().max(win.default_width())));
+        });
+    }
     up_next_revealer.set_transition_duration(if playback_animations_enabled() {
         SIDE_PANEL_TRANSITION_MS
     } else {
@@ -1640,27 +1700,29 @@ pub(crate) fn build_controls(
     let chapters_panel = up_next_revealer.clone();
     let chapters_fade = side_panel_fade_revealer.clone();
     let chapters_toggle = chapters_button.clone();
+    let chapters_peer = up_next_button.clone();
     let chapters_visible = Rc::clone(&side_panel_user_visible);
     let chapters_pinned = Rc::clone(&side_panel_pinned);
     let chapters_chrome = Rc::clone(&chrome);
-    let chapters_state = Rc::clone(&state);
     let chapters_mode = Rc::clone(&side_panel_mode);
     let chapters_manual_mode = Rc::clone(&side_panel_manual_mode);
     let chapters_tab_for_toggle = chapters_tab.clone();
     let up_next_tab_for_toggle = up_next_tab.clone();
     let chapters_snapshot_for_toggle = Rc::clone(&side_panel_snapshot);
     chapters_button.connect_clicked(move |_| {
-        let next_visible = !chapters_visible.get();
+        let already_showing_chapters =
+            chapters_visible.get() && chapters_mode.get() == SidePanelMode::Chapters;
+        let next_visible = !already_showing_chapters;
         if next_visible {
-            let preferred_mode = preferred_side_panel_mode(&chapters_state);
-            chapters_manual_mode.set(false);
-            chapters_mode.set(preferred_mode);
+            chapters_manual_mode.set(true);
+            chapters_mode.set(SidePanelMode::Chapters);
             chapters_snapshot_for_toggle.borrow_mut().has_media = false;
             update_side_panel_tab_state(
                 &chapters_tab_for_toggle,
                 &up_next_tab_for_toggle,
-                preferred_mode,
+                SidePanelMode::Chapters,
             );
+            chapters_peer.remove_css_class("is-selected");
         }
         set_side_panel_user_visible(
             &chapters_panel,
@@ -1669,6 +1731,44 @@ pub(crate) fn build_controls(
             &chapters_visible,
             &chapters_pinned,
             &chapters_chrome,
+            next_visible,
+        );
+    });
+
+    let up_next_panel_rev = up_next_revealer.clone();
+    let up_next_fade = side_panel_fade_revealer.clone();
+    let up_next_toggle = up_next_button.clone();
+    let up_next_peer = chapters_button.clone();
+    let up_next_visible = Rc::clone(&side_panel_user_visible);
+    let up_next_pinned = Rc::clone(&side_panel_pinned);
+    let up_next_chrome = Rc::clone(&chrome);
+    let up_next_mode = Rc::clone(&side_panel_mode);
+    let up_next_manual_mode = Rc::clone(&side_panel_manual_mode);
+    let up_next_chapters_tab = chapters_tab.clone();
+    let up_next_self_tab = up_next_tab.clone();
+    let up_next_snapshot_for_toggle = Rc::clone(&side_panel_snapshot);
+    up_next_button.connect_clicked(move |_| {
+        let already_showing_up_next =
+            up_next_visible.get() && up_next_mode.get() == SidePanelMode::UpNext;
+        let next_visible = !already_showing_up_next;
+        if next_visible {
+            up_next_manual_mode.set(true);
+            up_next_mode.set(SidePanelMode::UpNext);
+            up_next_snapshot_for_toggle.borrow_mut().has_media = false;
+            update_side_panel_tab_state(
+                &up_next_chapters_tab,
+                &up_next_self_tab,
+                SidePanelMode::UpNext,
+            );
+            up_next_peer.remove_css_class("is-selected");
+        }
+        set_side_panel_user_visible(
+            &up_next_panel_rev,
+            &up_next_fade,
+            &up_next_toggle,
+            &up_next_visible,
+            &up_next_pinned,
+            &up_next_chrome,
             next_visible,
         );
     });
@@ -1693,6 +1793,8 @@ pub(crate) fn build_controls(
     });
     let seek_hover_preview = connect_seek_hover(&seek, Rc::clone(&state), Rc::clone(&chrome));
 
+    let bar = OscBar::new();
+
     Controls {
         subtitle_button,
         audio_button,
@@ -1701,6 +1803,14 @@ pub(crate) fn build_controls(
         play_button,
         next_button,
         chapters_button,
+        up_next_button,
+        media_info_box,
+        media_thumb_picture,
+        media_thumb_path: RefCell::new(None),
+        media_title_label,
+        media_meta_label,
+        panel_divider,
+        osc_bar: bar,
         screenshot_button,
         fullscreen_button,
         more_button,
@@ -1735,14 +1845,26 @@ pub(crate) fn build_controls(
     }
 }
 
+pub(crate) fn osc_panel_toggle_button(icon_name: &str, label: &str) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.set_has_frame(false);
+    button.add_css_class("okp-control-button");
+    button.add_css_class("okp-osc-panel-button");
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    content.set_valign(gtk::Align::Center);
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(14);
+    let text = gtk::Label::new(Some(label));
+    text.add_css_class("okp-osc-panel-button-label");
+    content.append(&icon);
+    content.append(&text);
+    button.set_child(Some(&content));
+    button
+}
+
 pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
-    // The adaptive OSC container reports only the floor as its horizontal
-    // minimum, so a narrow window hands it its real allocation and the
-    // okp-core overflow policy folds lower-priority controls into the `…`
-    // menu before anything overlaps. The overflow button is the final in-flow
-    // action with a reserved, exclusive band — never a separate overlay that
-    // could paint over its neighbour (issue #328).
-    let bar = OscBar::new();
+    // Video III two-row wide / three-row narrow adaptive OSC container.
+    let bar = controls.osc_bar.clone();
     bar.set_collapsed_sink(Rc::clone(&controls.overflow_collapsed));
     bar.add_css_class("okp-controls");
     bar.set_halign(gtk::Align::Fill);
@@ -1751,6 +1873,7 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     bar.set_margin_end(16);
     bar.set_margin_bottom(18);
 
+    bar.push_media_info(&controls.media_info_box);
     bar.push(&controls.play_button, OscControlId::Play);
     bar.push(&controls.previous_button, OscControlId::Previous);
     bar.push(&controls.next_button, OscControlId::Next);
@@ -1761,7 +1884,9 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     bar.push(&controls.speed_button, OscControlId::Speed);
     bar.push(&controls.subtitle_button, OscControlId::Subtitles);
     bar.push(&controls.audio_button, OscControlId::Audio);
+    bar.push_panel_divider(&controls.panel_divider);
     bar.push(&controls.chapters_button, OscControlId::Chapters);
+    bar.push_up_next(&controls.up_next_button);
     bar.push(&controls.screenshot_button, OscControlId::Screenshot);
     bar.push(&controls.fullscreen_button, OscControlId::Fullscreen);
     bar.push(&controls.more_button, OscControlId::Overflow);
@@ -1824,20 +1949,6 @@ pub(crate) fn side_panel_segment_button(label: &str, selected: bool) -> gtk::But
         button.add_css_class("is-selected");
     }
     button
-}
-
-pub(crate) fn preferred_side_panel_mode(state: &Rc<RefCell<PlayerState>>) -> SidePanelMode {
-    let state = state.borrow();
-    let source = state.mpv.as_ref().and_then(|mpv| {
-        let has_embedded = !mpv.observed_chapters().is_empty();
-        let duration = mpv.observed_playback_state().duration.unwrap_or(0.0);
-        chapter_math::active_chapter_source(has_embedded, duration)
-    });
-    if source.is_some() {
-        SidePanelMode::Chapters
-    } else {
-        SidePanelMode::UpNext
-    }
 }
 
 pub(crate) fn update_side_panel_tab_state(
