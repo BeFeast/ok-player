@@ -569,7 +569,16 @@ impl Playlist {
         mode: QueueInsertMode,
     ) -> Option<usize> {
         let mut items = self.items.clone();
-        let is_current = |item: &PlaylistItem| item.is_current(current_file, current_url);
+        // The session reports a playing URL without its start time (`#t=`, `?t=`), while the
+        // queued entry keeps it; match the URL by identity so the cursor is not lost.
+        let is_current = |item: &PlaylistItem| match item {
+            PlaylistItem::Url(url) => current_url.is_some_and(|current| {
+                current == url
+                    || crate::url_start::url_identity(current)
+                        == crate::url_start::url_identity(url)
+            }),
+            PlaylistItem::Local(_) => item.is_current(current_file, current_url),
+        };
         // Keep the cursor on the occurrence it already points at: when the playlist repeats
         // the playing item, the first match is not necessarily the one playing.
         let mut cursor = self
@@ -1556,6 +1565,121 @@ mod tests {
             ]
         );
         assert_eq!(playlist.current_index(), Some(0));
+    }
+
+    /// #1310: a saved copy `[A, B, A, C]` playing its second `A` (index 2).
+    fn saved_copy_on_second_occurrence(a: &PlaylistItem) -> Playlist {
+        let (b, c) = match a {
+            PlaylistItem::Local(_) => (local("/m/b.mkv"), local("/m/c.mkv")),
+            PlaylistItem::Url(_) => (
+                url("https://example.test/b.mp4"),
+                url("https://example.test/c.mp4"),
+            ),
+        };
+        let mut playlist = Playlist::from_items(vec![a.clone(), b, a.clone(), c], Some(a), false);
+        assert!(playlist.set_current_index(2));
+        playlist
+    }
+
+    /// Play Next, Append, and a move of `B` across the cursor keep the playing
+    /// occurrence of `a`; `playing` is what the session reports as loaded.
+    fn assert_saved_copy_keeps_the_second_occurrence(
+        a: PlaylistItem,
+        playing: (Option<&Path>, Option<&str>),
+        x: PlaylistItem,
+        y: PlaylistItem,
+    ) {
+        let (file, stream) = playing;
+        let mut playlist = saved_copy_on_second_occurrence(&a);
+        let b = playlist.items()[1].clone();
+        let c = playlist.items()[3].clone();
+
+        assert_eq!(
+            playlist.queue_insert(file, stream, vec![x.clone()], QueueInsertMode::PlayNext),
+            Some(1)
+        );
+        assert_eq!(
+            playlist.items(),
+            [a.clone(), b.clone(), a.clone(), x.clone(), c.clone()]
+        );
+        assert_eq!(playlist.current_index(), Some(2), "Play Next keeps row 3");
+        assert_eq!(playlist.peek_next(), Some(&x));
+
+        assert_eq!(
+            playlist.queue_insert(file, stream, vec![y.clone()], QueueInsertMode::Append),
+            Some(1)
+        );
+        assert_eq!(
+            playlist.items(),
+            [
+                a.clone(),
+                b.clone(),
+                a.clone(),
+                x.clone(),
+                c.clone(),
+                y.clone()
+            ]
+        );
+        assert_eq!(playlist.current_index(), Some(2), "Append keeps row 3");
+
+        // `B` moves past the cursor: the index drops by one, the same `A` plays.
+        assert!(playlist.reorder(1, 3));
+        assert_eq!(
+            playlist.items(),
+            [
+                a.clone(),
+                a.clone(),
+                x.clone(),
+                b.clone(),
+                c.clone(),
+                y.clone()
+            ]
+        );
+        assert_eq!(playlist.current_index(), Some(1));
+        assert_eq!(playlist.peek_next(), Some(&x), "still the second A");
+
+        // And back before it: the index rises again.
+        assert!(playlist.reorder(3, 0));
+        assert_eq!(playlist.items(), [b, a.clone(), a, x.clone(), c, y]);
+        assert_eq!(playlist.current_index(), Some(2));
+        assert_eq!(playlist.peek_next(), Some(&x), "still the second A");
+    }
+
+    #[test]
+    fn saved_copy_keeps_a_repeated_local_occurrence_through_queue_edits() {
+        assert_saved_copy_keeps_the_second_occurrence(
+            local("/m/a.mkv"),
+            (Some(Path::new("/m/a.mkv")), None),
+            local("/new/x.mkv"),
+            local("/new/y.mkv"),
+        );
+    }
+
+    #[test]
+    fn saved_copy_keeps_a_repeated_url_occurrence_through_queue_edits() {
+        assert_saved_copy_keeps_the_second_occurrence(
+            url("https://example.test/a.mp4"),
+            (None, Some("https://example.test/a.mp4")),
+            url("https://example.test/x.mp4"),
+            url("https://example.test/y.mp4"),
+        );
+    }
+
+    /// The session reports a playing URL without its start time; the saved entry keeps it.
+    #[test]
+    fn saved_copy_keeps_a_repeated_url_occurrence_with_a_start_time_through_queue_edits() {
+        assert_saved_copy_keeps_the_second_occurrence(
+            url("https://example.test/a.mp4#t=30"),
+            (None, Some("https://example.test/a.mp4")),
+            url("https://example.test/x.mp4"),
+            url("https://example.test/y.mp4"),
+        );
+        assert_saved_copy_keeps_the_second_occurrence(
+            url("https://www.youtube.com/watch?v=aaaaaaaaaaa&t=30"),
+            (None, Some("https://www.youtube.com/watch?v=aaaaaaaaaaa")),
+            url("https://example.test/x.mp4"),
+            url("https://example.test/y.mp4"),
+        );
     }
 
     /// `[A, B, A, D]` with the cursor on the second `A`, as a click on that row leaves it.

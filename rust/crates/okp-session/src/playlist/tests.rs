@@ -842,3 +842,123 @@ fn saved_queue_skips_a_missing_edition_but_keeps_its_exact_retry_row() {
     );
     assert!(unavailable.poll(Some(&ticket(0))).is_empty());
 }
+
+const NAMED_VIDEO: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+const EXTRACTOR_TITLED: &str = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
+const PRIVATE_TITLED: &str = "https://youtu.be/bbbbbbbbbbb";
+const VIDEO_NAME: &str = "Mountain Sunrise Timelapse";
+
+/// A saved copy: a local track, then a named YouTube video, then two videos
+/// whose `#EXTINF` "names" are an extractor stream and a private address.
+fn write_saved_copy(path: &Path) {
+    std::fs::write(
+        path,
+        format!(
+            "#EXTM3U\n/media/intro.mkv\n#EXTINF:212,{VIDEO_NAME}\n{NAMED_VIDEO}\n\
+             #EXTINF:-1,https://rr3---sn-abc.googlevideo.com/videoplayback?sig=SECRET\n\
+             {EXTRACTOR_TITLED}\n#EXTINF:-1,http://127.0.0.1:8080/private/feed\n{PRIVATE_TITLED}\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn assert_labels_are_clean(view: &crate::queue::QueueView) {
+    for row in &view.rows {
+        for leak in ["googlevideo", "127.0.0.1", "SECRET", "private/feed", "://"] {
+            assert!(
+                !row.title.contains(leak),
+                "row {} label {:?} leaks {leak}",
+                row.index,
+                row.title
+            );
+        }
+    }
+}
+
+/// Open `path` the way an open from a file picker or drop does and carry out
+/// the read's result.
+fn open_saved_copy(playlist: &mut SessionPlaylist, path: &Path) {
+    assert_eq!(
+        playlist.open(&[PlaylistItem::Local(path.to_path_buf())], Vec::new()),
+        Opening::Reading
+    );
+    let steps = settle(playlist);
+    let [Background::Open(open)] = steps.as_slice() else {
+        panic!("expected one open, got {steps:?}")
+    };
+    playlist.opened_with(open.clone(), &accepted());
+}
+
+#[test]
+fn a_saved_copy_keeps_its_youtube_name_through_open_and_replace() {
+    let root = okp_test_fixtures::unique_temp_dir("okp-session-saved-copy-titles");
+    let path = root.path().join("saved.m3u");
+    write_saved_copy(&path);
+
+    let mut playlist = quiet();
+    open_saved_copy(&mut playlist, &path);
+    assert_eq!(
+        playlist.list.items(),
+        [
+            local("/media/intro.mkv"),
+            PlaylistItem::Url(NAMED_VIDEO.to_owned()),
+            PlaylistItem::Url(EXTRACTOR_TITLED.to_owned()),
+            PlaylistItem::Url(PRIVATE_TITLED.to_owned()),
+        ]
+    );
+    // The local track plays; Up Next shows the video by its saved name.
+    let view = playlist.queue_view(Some("intro"));
+    assert_eq!(view.rows[1].title, VIDEO_NAME);
+    assert_eq!(playlist.state().items[1].title, VIDEO_NAME);
+    assert_labels_are_clean(&view);
+
+    // Edit the queue (drop the last row, move the named video to the end)
+    // and save it over the copy it came from.
+    assert!(playlist.remove(3));
+    assert!(playlist.reorder(1, 2));
+    let saved = playlist.save_m3u(path.clone()).expect("replace the copy");
+    assert_eq!(saved.path, path);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(&format!("#EXTINF:-1,{VIDEO_NAME}\n{NAMED_VIDEO}\n")),
+        "{text}"
+    );
+    for leak in ["googlevideo", "127.0.0.1", "SECRET"] {
+        assert!(!text.contains(leak), "replacement keeps {leak}: {text}");
+    }
+
+    // The replacement opens again with the name still on the video.
+    let mut reopened = quiet();
+    open_saved_copy(&mut reopened, &path);
+    assert_eq!(
+        reopened.list.items(),
+        [
+            local("/media/intro.mkv"),
+            PlaylistItem::Url(EXTRACTOR_TITLED.to_owned()),
+            PlaylistItem::Url(NAMED_VIDEO.to_owned()),
+        ]
+    );
+    let view = reopened.queue_view(Some("intro"));
+    assert_eq!(view.rows[2].title, VIDEO_NAME);
+    assert_labels_are_clean(&view);
+}
+
+#[test]
+fn a_saved_copy_read_by_a_shell_keeps_its_youtube_name() {
+    let root = okp_test_fixtures::unique_temp_dir("okp-session-saved-copy-shell");
+    let path = root.path().join("saved.m3u8");
+    write_saved_copy(&path);
+
+    let saved = read_titled_m3u(&path).expect("read the saved copy");
+    assert_eq!(
+        saved.titles,
+        HashMap::from([(NAMED_VIDEO.to_owned(), VIDEO_NAME.to_owned())]),
+        "extractor and private addresses are not names"
+    );
+    let mut playlist = quiet();
+    let open = playlist.open_saved(saved).expect("something to play");
+    playlist.opened_with(open, &accepted());
+    let view = playlist.queue_view(None);
+    assert_eq!(view.rows[1].title, VIDEO_NAME);
+    assert_labels_are_clean(&view);
+}
