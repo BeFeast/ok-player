@@ -7027,6 +7027,13 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_text;
         }
 
+        window.okp-settings-window.is-dark entry.okp-settings-search:focus,
+        window.okp-settings-window.is-dark entry.okp-settings-search:focus-within {
+            outline: none;
+            border-color: alpha(@okp_dark_accent, 0.72);
+            box-shadow: 0 0 0 2px alpha(@okp_dark_accent, 0.20);
+        }
+
         /* Polish pass: clean fallback icons, single-edge audio cards, softer search focus,
            and matching dark glass capsule behind Video-mode window controls. */
         .is-light .okp-history-thumbnail-icon {

@@ -18,8 +18,8 @@ const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
 const COVER_WIDTH: i32 = 154;
 const COVER_HEIGHT: i32 = 231;
 const ALBUM_COVER_SIZE: i32 = 154;
-const EPISODE_COVER_WIDTH: i32 = 160;
-const EPISODE_COVER_HEIGHT: i32 = 90;
+const EPISODE_COVER_WIDTH: i32 = 154;
+const EPISODE_COVER_HEIGHT: i32 = 87;
 const HOME_MOVIE_LIMIT: usize = 10;
 
 fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
