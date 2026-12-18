@@ -901,10 +901,9 @@ pub(crate) fn ensure_media_desktop_entry(
         Some(path) if user_entry.as_deref() == Some(path) => {
             let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
             if !metadata.is_file()
-                || !fs::read_to_string(path)
-                    .map_err(|error| error.to_string())?
-                    .lines()
-                    .any(|line| line == GENERATED_DESKTOP_MARKER)
+                || !is_generated_desktop_entry(
+                    &fs::read_to_string(path).map_err(|error| error.to_string())?,
+                )
             {
                 return Ok(());
             }
@@ -916,19 +915,7 @@ pub(crate) fn ensure_media_desktop_entry(
 
     let entry = user_entry.ok_or_else(|| "No XDG user data directory found".to_owned())?;
     let launcher = resolve_launcher()?;
-    let argument = desktop_exec_argument(&launcher.path)?;
-    // xdg-mime checks the first word with command -v without removing quotes.
-    // GIO also checks it before expanding %% escapes. Keep the executable
-    // unquoted and pass the escaped absolute launcher path as one argument.
-    let command = if launcher.extract_and_run {
-        format!("env APPIMAGE_EXTRACT_AND_RUN=1 {argument}")
-    } else {
-        format!("env -- {argument}")
-    };
-    let contents = PACKAGED_DESKTOP_ENTRY
-        .replace("Exec=ok-player %U", &format!("Exec={command} %U"))
-        + GENERATED_DESKTOP_MARKER
-        + "\n";
+    let contents = generated_desktop_entry(&launcher)?;
 
     let write = || -> std::io::Result<()> {
         let dir = entry.parent().expect("desktop entry has a parent");
@@ -943,6 +930,42 @@ pub(crate) fn ensure_media_desktop_entry(
         Ok(())
     };
     write().map_err(|error| format!("Could not write the desktop entry: {error}"))
+}
+
+/// The packaged desktop entry with `Exec` pointing at `launcher`, marked as generated so a
+/// later run may update it.
+pub(crate) fn generated_desktop_entry(launcher: &MediaDesktopLauncher) -> Result<String, String> {
+    let argument = desktop_exec_argument(&launcher.path)?;
+    // xdg-mime checks the first word with command -v without removing quotes.
+    // GIO also checks it before expanding %% escapes. Keep the executable
+    // unquoted and pass the escaped absolute launcher path as one argument.
+    let command = if launcher.extract_and_run {
+        format!("env APPIMAGE_EXTRACT_AND_RUN=1 {argument}")
+    } else {
+        format!("env -- {argument}")
+    };
+    Ok(
+        PACKAGED_DESKTOP_ENTRY.replace("Exec=ok-player %U", &format!("Exec={command} %U"))
+            + GENERATED_DESKTOP_MARKER
+            + "\n",
+    )
+}
+
+/// Whether OK Player wrote this desktop entry itself (rather than a package or the user).
+pub(crate) fn is_generated_desktop_entry(contents: &str) -> bool {
+    contents
+        .lines()
+        .any(|line| line == GENERATED_DESKTOP_MARKER)
+}
+
+impl MediaDesktopLauncher {
+    /// The launcher of a managed AppImage install, which picks extract-and-run itself.
+    pub(crate) fn managed(path: PathBuf) -> Self {
+        Self {
+            path,
+            extract_and_run: false,
+        }
+    }
 }
 
 pub(crate) fn media_desktop_launcher(
@@ -1002,6 +1025,14 @@ fn make_default_for_user(
     let data_home = user_data_home();
     let installed_entry = linux_desktop_entry_path();
     ensure_media_desktop_entry(data_home.as_deref(), installed_entry.as_deref(), || {
+        // A managed install's `$APPIMAGE` is one versioned build; the entry has to survive
+        // updates, so it runs the install's launcher instead.
+        if let Some(launcher) = data_home
+            .as_deref()
+            .and_then(crate::appimage_install::managed_launcher)
+        {
+            return Ok(MediaDesktopLauncher::managed(launcher));
+        }
         media_desktop_launcher(
             env::var_os("APPIMAGE").map(PathBuf::from),
             env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some(),

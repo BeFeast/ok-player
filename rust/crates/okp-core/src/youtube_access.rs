@@ -38,14 +38,18 @@ use crate::youtube_open;
 /// The YouTube player clients tried after the default ones hit the bot wall:
 /// `tv` (which resolved a bot-walled video on the affected Mac, #1117), then
 /// those yt-dlp documents as working without a PO token or an account
-/// (`android_vr`, `web_embedded`, `ios_producer`). `default` is left out:
-/// [`AccessStep::Default`] and [`AccessStep::JsRuntime`] already ran yt-dlp's
-/// default clients, and repeating them adds seconds to every bot-walled open
-/// (#1250). `tv_simply`, `web_safari` and `mweb` are left out: there they
-/// failed with "The page needs to be reloaded" or "Requested format is not
-/// available". yt-dlp asks every client in one run and keeps the formats of
-/// those that answer, so one run covers the set.
-pub const ALTERNATIVE_PLAYER_CLIENTS: &str = "tv,android_vr,web_embedded,ios_producer";
+/// (`android_vr`, `web_embedded`, `ios_producer`, `tv_embedded`,
+/// `android_sdkless`). `tv_embedded` and `android_sdkless` recover adaptive
+/// streams when `tv` hits bot-check/DRM, `android_vr` skips HTTPS formats
+/// without a GVS PO token, and `web_embedded` hits SABR-only (#1331).
+/// `default` is left out: [`AccessStep::Default`] and [`AccessStep::JsRuntime`]
+/// already ran yt-dlp's default clients, and repeating them adds seconds to
+/// every bot-walled open (#1250). `tv_simply`, `web_safari` and `mweb` are
+/// left out: there they failed with "The page needs to be reloaded" or
+/// "Requested format is not available". yt-dlp asks every client in one run
+/// and keeps the formats of those that answer, so one run covers the set.
+pub const ALTERNATIVE_PLAYER_CLIENTS: &str =
+    "tv,android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless";
 
 /// The client a web-view PO token is minted for: yt-dlp's PO Token Guide
 /// recommends `mweb` with a GVS token.
@@ -302,6 +306,139 @@ impl PoTokenCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// The decoder may hand back a placeholder or a stream locator when it
+/// drops the media-title property. Neither identifies the public video.
+#[must_use]
+pub fn is_video_title(title: &str) -> bool {
+    let title = title.trim();
+    !title.is_empty()
+        && !title.eq_ignore_ascii_case("Untitled media")
+        && !title.eq_ignore_ascii_case("videoplayback")
+        && !title.starts_with("videoplayback?")
+        && !title.starts_with("watch?v=")
+        && !title.starts_with("YouTube · ")
+        && !title.contains("://")
+        && !contains_video_link(title)
+        && !contains_private_locator(title)
+}
+
+// A queue without metadata can supply only the last segment of the
+// original link, including a share query or a private fragment.
+fn contains_video_link(title: &str) -> bool {
+    if title.starts_with("//")
+        || title.split_once(['?', '#']).is_some_and(|(id, suffix)| {
+            is_video_id(id) && !suffix.is_empty() && !suffix.contains(char::is_whitespace)
+        })
+        || title
+            .split_once('?')
+            .and_then(|(_, query)| query.split_once('='))
+            .is_some_and(|(key, _)| !key.contains(char::is_whitespace))
+    {
+        return true;
+    }
+    let lower = title.to_ascii_lowercase();
+    ["youtu.be/", "youtube.com/", "youtube-nocookie.com/"]
+        .iter()
+        .any(|host| lower.contains(host))
+}
+
+/// Queue copies without metadata use a numbered label. It describes the
+/// row's position in that particular queue, not the original video.
+#[must_use]
+pub fn is_saved_video_title(title: &str) -> bool {
+    let label = title.trim();
+    is_video_title(label)
+        && !["Video ", "YouTube video "].into_iter().any(|prefix| {
+            label
+                .strip_prefix(prefix)
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+        })
+}
+
+/// Public page details for Media Information. The engine URL, extractor's
+/// webpage URL and the user's tracking/query parameters are never forwarded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YoutubeVideo {
+    pub page_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl YoutubeVideo {
+    /// Browser destinations need stricter checks than the resolver's host hint.
+    /// Accept only unambiguous single-video pages and retain just their ID.
+    #[must_use]
+    pub fn from_page(
+        original: &str,
+        resolved_id: Option<&str>,
+        description: Option<&str>,
+    ) -> Option<Self> {
+        crate::media_download::validate_public_http_url(original).ok()?;
+        if original.chars().any(char::is_control) || original.contains('\\') {
+            return None;
+        }
+        let (_, rest) = original.split_once("://")?;
+        let page = rest.split('#').next()?;
+        let (base, query) = page.split_once('?').unwrap_or((page, ""));
+        let (host, path) = base.split_once('/')?;
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if query.split('&').any(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(key, _)| key.contains('%'))
+        }) {
+            return None;
+        }
+        let mut ids = query.split('&').filter_map(|pair| pair.strip_prefix("v="));
+        let host = host.to_ascii_lowercase();
+        let id = match host.as_str() {
+            "youtu.be" | "www.youtu.be" => path,
+            "youtube-nocookie.com" | "www.youtube-nocookie.com" => path.strip_prefix("embed/")?,
+            "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => {
+                if path == "watch" {
+                    ids.next()?
+                } else {
+                    let ("shorts" | "embed" | "live" | "v", id) = path.split_once('/')? else {
+                        return None;
+                    };
+                    id
+                }
+            }
+            _ => return None,
+        };
+        if !is_video_id(id)
+            || ids.next().is_some()
+            || resolved_id.is_some_and(|reported| reported != id)
+        {
+            return None;
+        }
+        Some(Self {
+            page_url: format!("https://www.youtube.com/watch?v={id}"),
+            description: description
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| text.chars().take(5000).collect::<String>())
+                .filter(|text| !contains_private_locator(text)),
+        })
+    }
+}
+
+fn contains_private_locator(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "googlevideo.com/",
+        "://127.",
+        "://localhost",
+        "://[::1]",
+        "file://",
+        "token=",
+        "sig=",
+        "signature=",
+        "api_key=",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// The 11-character id of a YouTube video URL (`watch?v=`, `youtu.be/`,
@@ -646,16 +783,60 @@ pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
 /// network failure, a missing audio URL) hands the open to the extractor.
 #[must_use]
 pub fn check_guest_stream(stream: &ResolvedUrlStream) -> StreamCheck {
-    let statuses = probe_statuses(stream, Duration::from_secs(3));
-    if statuses.len() != 2 {
+    if stream.audio_url.is_none() {
         return StreamCheck::Refused(0);
     }
-    statuses
-        .into_iter()
-        .find(|status| !matches!(status, Some(200 | 206)))
-        .map_or(StreamCheck::Served, |status| {
-            StreamCheck::Refused(status.unwrap_or(0))
-        })
+    // A single failure hands playback to the racing extractor. Do not wait out
+    // the other track's HTTP deadline once the pair cannot play (#1316, #1331).
+    let responses = parallel_probes(stream, Duration::from_secs(3));
+    for _ in 0..2 {
+        match responses.recv() {
+            Ok(Some(200 | 206)) => {}
+            Ok(status) => return StreamCheck::Refused(status.unwrap_or(0)),
+            Err(_) => return StreamCheck::Refused(0),
+        }
+    }
+    StreamCheck::Served
+}
+
+fn parallel_probes(
+    stream: &ResolvedUrlStream,
+    timeout: Duration,
+) -> std::sync::mpsc::Receiver<Option<u16>> {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(timeout.min(Duration::from_secs(2))))
+            .max_redirects(5)
+            .http_status_as_error(false)
+            .build(),
+    );
+    let (send, responses) = std::sync::mpsc::channel();
+    for url in std::iter::once(&stream.media_url).chain(stream.audio_url.as_ref()) {
+        let send = send.clone();
+        let agent = agent.clone();
+        let url = url.clone();
+        let user_agent = stream.user_agent.clone();
+        let referrer = stream.referrer.clone();
+        let _ = std::thread::Builder::new()
+            .name("okp-stream-probe".to_owned())
+            .spawn(move || {
+                let mut request = agent.get(&url).header("Range", "bytes=0-1023");
+                if let Some(user_agent) = &user_agent {
+                    request = request.header("User-Agent", user_agent);
+                }
+                if let Some(referrer) = &referrer {
+                    request = request.header("Referer", referrer);
+                }
+                let status = request
+                    .call()
+                    .ok()
+                    .map(|response| response.status().as_u16());
+                let _ = send.send(status);
+            });
+    }
+    drop(send);
+    responses
 }
 
 fn probe_statuses(stream: &ResolvedUrlStream, timeout: Duration) -> Vec<Option<u16>> {

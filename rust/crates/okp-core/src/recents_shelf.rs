@@ -166,13 +166,17 @@ fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
     let state = history_format::derive_state(entry.position, entry.duration, entry.finished);
     // A path that is not UTF-8 is keyed exactly; rows show its display string.
     let shown = history_key_display(path);
-    let title = entry
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| path_title(&shown));
+    let title = entry.title.as_deref().unwrap_or_default().trim();
+    let title = if crate::youtube_open::is_youtube_url(path)
+        && !crate::youtube_access::is_video_title(title)
+    {
+        crate::youtube_access::youtube_video_id(path)
+            .map_or_else(|| "YouTube".to_owned(), |id| format!("YouTube · {id}"))
+    } else if title.is_empty() {
+        path_title(&shown)
+    } else {
+        title.to_owned()
+    };
     let folder = history_format::folder_label(&shown);
     HistoryItem {
         path: path.to_owned(),

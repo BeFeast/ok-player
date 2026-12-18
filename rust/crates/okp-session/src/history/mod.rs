@@ -41,6 +41,7 @@ pub use wire::{
 };
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -145,6 +146,11 @@ struct Current {
 /// title for a URL; a local file keeps whatever the history already holds.
 fn engine_title_update(source: &PlaylistItem, title: &str) -> HistoryTitleUpdate {
     match source {
+        PlaylistItem::Url(url)
+            if okp_core::youtube_access::is_video_title(title) && title != url =>
+        {
+            HistoryTitleUpdate::Set(title.trim().to_owned())
+        }
         PlaylistItem::Url(url) if !title.trim().is_empty() && title != url => {
             HistoryTitleUpdate::Set(title.to_owned())
         }
@@ -179,6 +185,7 @@ impl SessionHistory {
             save_failing = true;
             unsaved_since = Some(Instant::now());
         }
+        store.recover_youtube_titles(&BTreeMap::new());
         let writer = store.take_file().map(Writer::start);
         Self {
             store,
@@ -752,6 +759,19 @@ impl SessionHistory {
             .into_iter()
             .find(|item| item.path == url)
             .map(|item| item.title)
+    }
+
+    /// Look up the actual metadata, never the fallback produced for a card.
+    pub(crate) fn saved_youtube_title(&self, url: &str) -> Option<&str> {
+        if self.private_session {
+            return None;
+        }
+        self.store
+            .document()
+            .files
+            .get(url)
+            .and_then(|entry| entry.title.as_deref())
+            .filter(|title| okp_core::youtube_access::is_video_title(title))
     }
 
     /// Sorted `(time, custom_title)` bookmarks persisted for `source`.
