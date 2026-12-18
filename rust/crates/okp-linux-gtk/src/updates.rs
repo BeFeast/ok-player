@@ -2670,7 +2670,48 @@ pub(crate) fn settings_appearance_section(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
+    use okp_core::settings::AppearancePalette;
+
     let section = settings_section("Appearance");
+
+    let palette_row = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    palette_row.add_css_class("okp-settings-row");
+    let palette_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    palette_text.set_hexpand(true);
+    let palette_label = gtk::Label::new(Some("Palette"));
+    palette_label.add_css_class("okp-info-label");
+    palette_label.set_xalign(0.0);
+    palette_text.append(&palette_label);
+    let palette_detail =
+        gtk::Label::new(Some(&appearance_palette_detail(&state.borrow().settings)));
+    palette_detail.add_css_class("okp-update-status");
+    palette_detail.set_xalign(0.0);
+    palette_detail.set_wrap(true);
+    palette_detail.set_max_width_chars(56);
+    palette_text.append(&palette_detail);
+    palette_row.append(&palette_text);
+
+    let current_palette = state.borrow().settings.appearance_palette();
+    let palette_choices = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    palette_choices.add_css_class("okp-settings-segmented");
+    palette_choices.add_css_class("okp-palette-segmented");
+    palette_choices.set_halign(gtk::Align::Start);
+
+    let palette_options = [
+        (AppearancePalette::BeFeast, "BeFeast"),
+        (AppearancePalette::Riviera, "Riviera"),
+        (AppearancePalette::AzureLight, "Azure Light"),
+        (AppearancePalette::Scope, "Scope"),
+        (AppearancePalette::Auto, "Auto"),
+    ];
+    let mut palette_buttons = Vec::with_capacity(palette_options.len());
+    for (option, label) in palette_options {
+        let button = appearance_palette_button(label, current_palette == option);
+        palette_choices.append(&button);
+        palette_buttons.push((option, button));
+    }
+    palette_row.append(&palette_choices);
+    section.append(&palette_row);
 
     let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     theme_row.add_css_class("okp-settings-row");
@@ -2710,8 +2751,8 @@ pub(crate) fn settings_appearance_section(
     choices.append(&light);
 
     let auto_window = window.clone();
-    let auto_state = state;
-    let auto_toast = status_toast;
+    let auto_state = Rc::clone(&state);
+    let auto_toast = Rc::clone(&status_toast);
     let auto_button = auto.clone();
     let auto_light = light.clone();
     auto.connect_clicked(move |_| {
@@ -2728,14 +2769,97 @@ pub(crate) fn settings_appearance_section(
     theme_row.append(&choices);
     section.append(&theme_row);
 
+    let accent_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    accent_row.add_css_class("okp-settings-row");
+    let accent_key = gtk::Label::new(Some("Accent"));
+    accent_key.add_css_class("okp-info-label");
+    accent_key.set_xalign(0.0);
+    accent_key.set_hexpand(true);
+    let initial_resolved = resolve_live_appearance(&state.borrow().settings);
+    let accent_value = gtk::Label::new(Some(initial_resolved.active.accent_label()));
+    accent_value.add_css_class("okp-info-value");
+    accent_value.set_xalign(1.0);
+    accent_row.append(&accent_key);
+    accent_row.append(&accent_value);
+
+    let all_palette_buttons = Rc::new(
+        palette_buttons
+            .iter()
+            .map(|(_, b)| b.clone())
+            .collect::<Vec<_>>(),
+    );
+    for (option, button) in palette_buttons {
+        let btn_window = window.clone();
+        let btn_state = Rc::clone(&state);
+        let btn_toast = Rc::clone(&status_toast);
+        let btn_selected = button.clone();
+        let btn_all = Rc::clone(&all_palette_buttons);
+        let btn_detail = palette_detail.clone();
+        let btn_accent = accent_value.clone();
+        button.connect_clicked(move |_| {
+            {
+                let mut state = btn_state.borrow_mut();
+                state.settings.set_appearance_palette(option);
+                if let Err(error) = state.settings.save() {
+                    eprintln!("Failed to save appearance palette: {error}");
+                    btn_toast.show("Could not save appearance palette");
+                    return;
+                }
+            }
+            for peer in btn_all.iter() {
+                if peer == &btn_selected {
+                    peer.add_css_class("is-selected");
+                } else {
+                    peer.remove_css_class("is-selected");
+                }
+            }
+            let resolved = apply_appearance_everywhere(&btn_state, Some(&btn_window));
+            btn_detail.set_text(&appearance_palette_detail(&btn_state.borrow().settings));
+            btn_accent.set_text(resolved.active.accent_label());
+            btn_toast.show(&format!("{} palette selected", option.display_name()));
+        });
+    }
+
     section.append(&settings_value_row("Player surface", "Dark video plane"));
     section.append(&settings_value_row(
         "Window chrome",
         "Custom captionless controls",
     ));
     section.append(&settings_value_row("Fullscreen caption", "Hidden"));
-    section.append(&settings_value_row("Accent", "BeFeast blue"));
+    section.append(&accent_row);
     section
+}
+
+fn appearance_palette_detail(settings: &settings::SettingsStore) -> String {
+    use okp_core::settings::AppearancePalette;
+    match settings.appearance_palette() {
+        AppearancePalette::BeFeast => {
+            "BeFeast default palette. Follows App theme in light and dark modes.".to_owned()
+        }
+        AppearancePalette::Riviera => "Riviera light palette with coastal teal accents.".to_owned(),
+        AppearancePalette::AzureLight => {
+            "Azure Light palette with clear sky blue accents.".to_owned()
+        }
+        AppearancePalette::Scope => {
+            "Scope dark palette with warm plum surfaces and apricot accents.".to_owned()
+        }
+        AppearancePalette::Auto => format!(
+            "Auto follows your desktop with {} in light mode and {} in dark mode.",
+            settings.appearance_light_palette().display_name(),
+            settings.appearance_dark_palette().display_name()
+        ),
+    }
+}
+
+fn appearance_palette_button(label: &str, selected: bool) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.add_css_class("okp-settings-segment-button");
+    button.set_has_frame(false);
+    button.set_size_request(76, 30);
+    if selected {
+        button.add_css_class("is-selected");
+    }
+    button
 }
 
 fn appearance_theme_button(label: &str, selected: bool) -> gtk::Button {
@@ -2768,7 +2892,7 @@ fn set_appearance_theme(
     }
     selected.add_css_class("is-selected");
     other.remove_css_class("is-selected");
-    apply_settings_window_theme(window, theme);
+    apply_appearance_everywhere(state, Some(window));
     status_toast.show(match theme {
         AppearanceTheme::Light => "Light theme selected",
         AppearanceTheme::Auto | AppearanceTheme::Dark => "Automatic theme selected",

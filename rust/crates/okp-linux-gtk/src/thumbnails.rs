@@ -449,6 +449,12 @@ impl PosterShelf {
     /// online source. Audio/network paths and a local file whose durable sentinel says it has
     /// no usable frame keep the honest placeholder.
     fn resolve(&self, item: &HistoryItem, allow_generation: bool) -> Option<String> {
+        if let Some(existing) = item.poster_path.as_deref()
+            && is_nonempty_file(Path::new(existing))
+        {
+            return Some(existing.to_owned());
+        }
+
         // Deterministic render hook for the visual smokes: a poster placed by file stem in
         // OKP_POSTER_FIXTURE_DIR is used verbatim, so the render/projection path can be proven
         // without invoking a decoder. Never enqueues generation.
@@ -457,9 +463,11 @@ impl PosterShelf {
                 .file_stem()
                 .and_then(|stem| stem.to_str())
         {
-            let candidate = fixture.join(format!("{stem}.jpg"));
-            if is_nonempty_file(&candidate) {
-                return Some(candidate.to_string_lossy().into_owned());
+            for ext in ["jpg", "png", "webp"] {
+                let candidate = fixture.join(format!("{stem}.{ext}"));
+                if is_nonempty_file(&candidate) {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
             }
         }
 

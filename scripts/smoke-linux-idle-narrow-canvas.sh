@@ -30,30 +30,29 @@ ISOLATED_DBUS="$ROOT/scripts/run-linux-isolated-dbus-session.sh"
 # shelf's column count, so the check covers a reflow rather than one lucky width.
 NARROWER_STEP=80
 
-# Every part of the idle canvas that has to stay inside the window. The two footer buttons
-# are indexed in on-screen order: 0 opens History, 1 is the settings button the operator's
-# screenshot showed cut in half.
+# Every part of the idle canvas that has to stay inside the window. The footer buttons are
+# indexed in on-screen order; the last one is the settings button the operator's screenshot
+# showed cut in half.
 IDLE_PLANES=(
   welcome
-  idle-headline-0
-  idle-subtitle-0
   idle-shelf-0
-  idle-actions-0
   idle-footer-0
   idle-footer-button-0
   idle-footer-button-1
   recent-card-0
   recent-card-1
   recent-card-2
+  recent-card-3
   recents-more-0
 )
 
-# Card geometry the shelf lays out on, from history_view.rs. Used to work out how many
-# columns a given shelf width has room for, which is the difference between a shelf that
-# uses its width and one that abandons it.
-RECENT_CARD_WIDTH=194
-RECENT_GAP=14
-WELCOME_ITEM_LIMIT=3
+# Geometry of the Home card grid below the hero, from history_view.rs (HOME_CARD_WIDTH and
+# the grid's column spacing). Used to work out how many columns a given shelf width has room
+# for, which is the difference between a shelf that uses its width and one that abandons it.
+# The fixture puts four rows in the grid behind the hero row.
+RECENT_CARD_WIDTH=228
+RECENT_GAP=16
+WELCOME_ITEM_LIMIT=4
 
 # The narrowest window a portrait clip can legitimately produce on hardware this player
 # supports, and therefore the widest the idle canvas' own minimum is allowed to be. A
@@ -337,7 +336,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   # The shelf only exists once the welcome model has been built.
   shelf_ready=0
   for _ in $(seq 1 200); do
-    if [[ -n "$(field recent-card-2 w)" ]]; then
+    if [[ -n "$(field recent-card-3 w)" ]]; then
       shelf_ready=1
       break
     fi

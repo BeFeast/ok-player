@@ -454,6 +454,7 @@ struct PlayerState {
     /// through the in-canvas card's Copy details action instead of raw logs.
     last_load_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
     settings_page_switcher: Option<Rc<dyn Fn(SettingsPage)>>,
+    appearance_refresh: Option<Rc<dyn Fn(okp_core::settings::ResolvedAppearance)>>,
     /// Intended fullscreen state for the double-click contract. The window's own
     /// `is_fullscreen` lags the Wayland compositor, so every toggle path decides
     /// from this eagerly-flipped intent and reconciles it with the `fullscreened`
@@ -1013,6 +1014,14 @@ struct Controls {
     play_button: gtk::Button,
     next_button: gtk::Button,
     chapters_button: gtk::Button,
+    up_next_button: gtk::Button,
+    media_info_box: gtk::Box,
+    media_thumb_picture: gtk::Picture,
+    media_thumb_path: RefCell<Option<String>>,
+    media_title_label: gtk::Label,
+    media_meta_label: gtk::Label,
+    panel_divider: gtk::Box,
+    osc_bar: crate::osc_bar::OscBar,
     screenshot_button: gtk::Button,
     fullscreen_button: gtk::Button,
     more_button: gtk::MenuButton,
@@ -1072,6 +1081,8 @@ struct PlayerWindowChrome {
     persistent_widgets: Vec<gtk::Widget>,
     media_icon: gtk::DrawingArea,
     title_label: gtk::Label,
+    browse_home_button: gtk::Button,
+    browse_history_button: gtk::Button,
     always_on_top: Rc<Cell<bool>>,
 }
 
@@ -1215,6 +1226,12 @@ struct EmptySurface {
     footer_left_icon: gtk::Image,
     footer_left_label: gtk::Label,
     footer_status: gtk::Label,
+    nav_home_button: gtk::Button,
+    nav_history_button: gtk::Button,
+    nav_return_button: gtk::Button,
+    nav_return_label: gtk::Label,
+    browsing_overlay: Rc<Cell<bool>>,
+    has_active_media: Rc<Cell<bool>>,
     page: Rc<Cell<IdlePage>>,
     model: Rc<RefCell<Option<okp_core::recents_shelf::WelcomeShelf>>>,
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
@@ -1249,18 +1266,83 @@ impl EmptySurface {
     }
 
     fn set_has_media(&self, has_media: bool) {
+        self.has_active_media.set(has_media);
+        if !has_media {
+            self.browsing_overlay.set(false);
+        }
         if self.is_preview_substrate.get() {
             self.revealer.set_reveal_child(true);
             self.revealer.set_can_target(false);
+            self.nav_return_button.set_visible(false);
             return;
         }
-        self.revealer.set_reveal_child(!has_media);
-        self.revealer.set_can_target(!has_media);
-        if has_media {
-            self.revealer.add_css_class("has-media");
-        } else {
+        let browsing = has_media && self.browsing_overlay.get();
+        let show_surface = !has_media || browsing;
+        self.nav_return_button.set_visible(browsing);
+        self.revealer.set_reveal_child(show_surface);
+        self.revealer.set_can_target(show_surface);
+        if show_surface {
             self.revealer.remove_css_class("has-media");
+        } else {
+            self.revealer.add_css_class("has-media");
         }
+    }
+
+    fn is_browsing_overlay(&self) -> bool {
+        self.has_active_media.get() && self.browsing_overlay.get()
+    }
+
+    fn set_active_media_title(&self, title: &str) {
+        let label = if title.trim().is_empty() {
+            "Back to Video"
+        } else {
+            title.trim()
+        };
+        self.nav_return_label.set_text(label);
+    }
+
+    fn open_browse(
+        &self,
+        page: IdlePage,
+        parent: &gtk::ApplicationWindow,
+        state: Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+    ) {
+        self.browsing_overlay.set(true);
+        self.mark_stale();
+        self.refresh(parent, &state, Rc::clone(&status_toast));
+        match page {
+            IdlePage::Welcome => self.show_welcome(),
+            IdlePage::History => self.show_history(parent, state, status_toast),
+        }
+        self.nav_return_button
+            .set_visible(self.has_active_media.get());
+        self.revealer.remove_css_class("has-media");
+        self.revealer.set_reveal_child(true);
+        self.revealer.set_can_target(true);
+    }
+
+    fn close_browse(&self) {
+        if !self.browsing_overlay.replace(false) {
+            return;
+        }
+        self.nav_return_button.set_visible(false);
+        if self.has_active_media.get() {
+            self.revealer.set_reveal_child(false);
+            self.revealer.set_can_target(false);
+            self.revealer.add_css_class("has-media");
+        }
+    }
+
+    fn apply_theme_classes(&self, is_dark: bool) {
+        if is_dark {
+            self.canvas.add_css_class("is-dark");
+            self.canvas.remove_css_class("is-light");
+        } else {
+            self.canvas.add_css_class("is-light");
+            self.canvas.remove_css_class("is-dark");
+        }
+        self.canvas.queue_draw();
     }
 
     fn set_preview_substrate(&self, bright: bool) {
@@ -2269,7 +2351,7 @@ enum SidePanelMode {
 
 const SIDE_PANEL_WIDTH: i32 = 316;
 const SIDE_PANEL_TOP_INSET: i32 = 44;
-const SIDE_PANEL_BOTTOM_INSET: i32 = 80;
+const SIDE_PANEL_BOTTOM_INSET: i32 = 114;
 const SIDE_PANEL_TRANSITION_MS: u32 = 250;
 
 fn main() -> glib::ExitCode {

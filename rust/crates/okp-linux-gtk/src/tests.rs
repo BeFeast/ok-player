@@ -998,36 +998,92 @@ fn settings_stays_in_the_width_safe_bottom_more_menu() {
 
 #[test]
 fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
-    let osc = include_str!("osc_bar.rs");
-    let controls = include_str!("controls.rs");
-    let css = include_str!("css.rs");
+    use crate::osc_bar::{VideoIIIKind, plan_video_iii_layout};
+    use okp_core::osc_overflow::OscControlId;
 
-    // The bar reports the floor at the compact metrics as its horizontal
-    // minimum - the narrowest row it can actually honour - so a narrow window
-    // hands it the real allocation instead of forcing back a minimum it cannot
-    // lay out inside and clipping the trailing controls (#729).
-    assert!(osc.contains("osc_overflow::compact_floor_width(&slots)"));
-    assert!(osc.contains("osc_overflow::plan(&slots, width, SPACING"));
-    // Collapsed controls are unmapped: not painted, focusable, or hit-testable.
-    assert!(osc.contains("child.set_child_visible(false)"));
-    // The row mirrors for right-to-left locales, keeping the layout RTL-safe.
-    assert!(osc.contains("gtk::TextDirection::Rtl"));
-    // The overflow entry is the final in-flow action, not a floating overlay.
-    assert!(controls.contains("bar.push(&controls.more_button, OscControlId::Overflow);"));
-    assert!(controls.contains("bar.set_collapsed_sink("));
-    // The custom container owns the pill inset, so the `.okp-controls` CSS
-    // padding is zeroed to avoid double-insetting the controls.
-    let controls_block = css
-        .split_once(".okp-controls {")
-        .expect("controls pill block")
-        .1
-        .split_once('}')
-        .expect("controls pill block close")
-        .0;
-    assert!(controls_block.contains("padding: 0;"));
-    assert!(!controls_block.contains("padding: 7px 14px;"));
-    assert!(osc.contains("pub(crate) const PAD_HORIZONTAL: i32 = 14;"));
-    assert!(osc.contains("pub(crate) const PAD_VERTICAL: i32 = 7;"));
+    let slots = vec![
+        (VideoIIIKind::MediaInfo, 220, 32),
+        (VideoIIIKind::Core(OscControlId::Play), 40, 40),
+        (VideoIIIKind::Core(OscControlId::Previous), 32, 32),
+        (VideoIIIKind::Core(OscControlId::Next), 32, 32),
+        (VideoIIIKind::Core(OscControlId::Elapsed), 52, 20),
+        (VideoIIIKind::Core(OscControlId::Timeline), 48, 20),
+        (VideoIIIKind::Core(OscControlId::Duration), 52, 20),
+        (VideoIIIKind::Core(OscControlId::Volume), 196, 34),
+        (VideoIIIKind::Core(OscControlId::Speed), 48, 30),
+        (VideoIIIKind::Core(OscControlId::Subtitles), 32, 30),
+        (VideoIIIKind::Core(OscControlId::Audio), 32, 30),
+        (VideoIIIKind::PanelDivider, 1, 20),
+        (VideoIIIKind::Core(OscControlId::Chapters), 92, 30),
+        (VideoIIIKind::UpNext, 86, 30),
+        (VideoIIIKind::Core(OscControlId::Screenshot), 32, 30),
+        (VideoIIIKind::Core(OscControlId::Fullscreen), 32, 30),
+        (VideoIIIKind::Core(OscControlId::Overflow), 32, 30),
+    ];
+
+    for width in [390, 440, 620, 680, 900, 1280] {
+        let height = if width < 680 { 124 } else { 86 };
+        let layout = plan_video_iii_layout(width, height, &slots, false);
+        let visible: Vec<_> = layout.placements.iter().filter(|p| p.visible).collect();
+        for i in 0..visible.len() {
+            let a = visible[i].rect;
+            assert!(
+                a.x >= 0 && a.x + a.width <= width,
+                "slot {:?} escaped width {width}: {a:?}",
+                visible[i].kind
+            );
+            for b_item in visible.iter().skip(i + 1) {
+                let b = b_item.rect;
+                let overlap_x = a.x < b.x + b.width && b.x < a.x + a.width;
+                let overlap_y = a.y < b.y + b.height && b.y < a.y + a.height;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "overlap at width {width}: {:?} ({a:?}) vs {:?} ({b:?})",
+                    visible[i].kind,
+                    b_item.kind
+                );
+            }
+        }
+        if width < 680 {
+            assert!(
+                !layout.collapsed.is_empty(),
+                "narrow width {width} must fold secondary controls into overflow"
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_video_iii_bar_keeps_more_reachable_before_up_next() {
+    use crate::osc_bar::{VideoIIIKind, plan_video_iii_layout};
+    use okp_core::osc_overflow::OscControlId;
+
+    // A wide Up Next label in the pill a 381px portrait-fit window leaves (349px): the
+    // width of the smallest supported desktop's portrait fit, minus the pill's margins.
+    let slots = vec![
+        (VideoIIIKind::MediaInfo, 220, 32),
+        (VideoIIIKind::Core(OscControlId::Play), 40, 40),
+        (VideoIIIKind::Core(OscControlId::Elapsed), 52, 20),
+        (VideoIIIKind::Core(OscControlId::Timeline), 48, 20),
+        (VideoIIIKind::Core(OscControlId::Duration), 52, 20),
+        (VideoIIIKind::Core(OscControlId::Volume), 163, 34),
+        (VideoIIIKind::Core(OscControlId::Chapters), 103, 30),
+        (VideoIIIKind::UpNext, 140, 30),
+        (VideoIIIKind::Core(OscControlId::Overflow), 32, 30),
+    ];
+    for width in [349, 381, 390, 440] {
+        let layout = plan_video_iii_layout(width, 124, &slots, false);
+        let more = layout
+            .placements
+            .iter()
+            .find(|p| p.kind == VideoIIIKind::Core(OscControlId::Overflow))
+            .expect("More slot");
+        assert!(
+            more.visible && more.rect.x + more.rect.width <= width,
+            "More must stay on screen at {width}px: {:?}",
+            more.rect
+        );
+    }
 }
 
 #[test]
@@ -5008,7 +5064,7 @@ fn side_panel_preview_sample_covers_chapters_and_queue() {
 fn side_panel_redline_matches_the_shipped_player_contract() {
     assert_eq!(SIDE_PANEL_WIDTH, 316);
     assert_eq!(SIDE_PANEL_TOP_INSET, 44);
-    assert_eq!(SIDE_PANEL_BOTTOM_INSET, 80);
+    assert_eq!(SIDE_PANEL_BOTTOM_INSET, 114);
     assert_eq!(SIDE_PANEL_TRANSITION_MS, 250);
 }
 
@@ -9779,8 +9835,10 @@ fn a_long_title_or_path_cannot_widen_a_recents_card() {
     on_gtk_thread(|| {
         let state = Rc::new(RefCell::new(PlayerState::default()));
         let toast = Rc::new(StatusToast::new());
-        let modest = recent_card(
+        let modest = home_continuation_card(
             &recents_fixture_item("Short", "Videos"),
+            true,
+            || {},
             Rc::clone(&state),
             Rc::clone(&toast),
         );
@@ -9789,8 +9847,10 @@ fn a_long_title_or_path_cannot_widen_a_recents_card() {
             "an-absurdly-long-title-segment ".repeat(24)
         );
         let long_location = "Season 04 - Remastered Edition \u{203a} ".repeat(12);
-        let hostile = recent_card(
+        let hostile = home_continuation_card(
             &recents_fixture_item(&long_title, &long_location),
+            true,
+            || {},
             Rc::clone(&state),
             toast,
         );
@@ -9812,7 +9872,7 @@ fn a_long_title_or_path_cannot_widen_a_recents_card() {
             modest_min, modest_natural,
             "the card must ask for exactly its own width, not more"
         );
-        assert!(modest_min >= RECENT_CARD_WIDTH);
+        assert!(modest_min >= HOME_CARD_WIDTH);
 
         // The mechanism the card is bounded against, shown to be real: an ellipsized label
         // still reports its whole text as its natural width, so an unbounded one inside a
@@ -10121,8 +10181,8 @@ fn idle_canvas_copy_stops_setting_a_floor_under_the_window() {
         // One Continue-watching card is the widest thing on that surface that cannot be
         // reflowed, so no run of prose beside it may ask for more.
         assert!(
-            min < RECENT_CARD_WIDTH,
-            "idle copy asks for {min}px, more than the {RECENT_CARD_WIDTH}px card it sits above"
+            min < HOME_CARD_WIDTH,
+            "idle copy asks for {min}px, more than the {HOME_CARD_WIDTH}px card it sits above"
         );
     });
 }
@@ -10141,9 +10201,9 @@ fn the_idle_footer_gives_up_its_status_text_before_its_buttons() {
         // The settings button lives at the far right of this bar, so a footer whose minimum
         // follows its own prose is a settings button pushed past the window edge.
         assert!(
-            min < RECENT_CARD_WIDTH,
+            min < HOME_CARD_WIDTH,
             "the idle footer asks for {min}px before it will compress, more than the \
-             {RECENT_CARD_WIDTH}px card the canvas above it is sized by"
+             {HOME_CARD_WIDTH}px card the canvas above it is sized by"
         );
 
         // The status is the part that gives way; it is compressed, never removed.
@@ -11146,7 +11206,7 @@ fn a_recents_card_whose_file_is_gone_says_so_instead_of_doing_nothing() {
 
         let state = Rc::new(RefCell::new(PlayerState::default()));
         let toast = Rc::new(StatusToast::new());
-        let card = recent_card(&item, Rc::clone(&state), Rc::clone(&toast));
+        let card = home_continuation_card(&item, true, || {}, Rc::clone(&state), Rc::clone(&toast));
         // Listed while present, then deleted before the click (another app, a rename).
         fs::remove_file(&path).expect("remove the fixture file");
 
@@ -11309,6 +11369,36 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
         window.present();
         surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
         settle_main_loop(60);
+
+        // Covers, the wide default: the gone file keeps its card, says Missing and cannot open.
+        let cards = descendants_with_class(surface.history_host.upcast_ref(), "okp-home-card");
+        let covers: Vec<_> = cards
+            .iter()
+            .map(|card| {
+                (
+                    card.is_sensitive(),
+                    label_text_with_class(card, "okp-history-missing-label").is_some(),
+                )
+            })
+            .collect();
+        println!("HISTORY covers {covers:?}");
+        assert_eq!(
+            covers,
+            vec![(false, true), (true, false)],
+            "a deleted file stays on the covers grid, says Missing and cannot be opened"
+        );
+
+        // List: the same rows, with their removal actions.
+        let list_button = descendants_with_class(
+            surface.history_host.upcast_ref(),
+            "okp-settings-segment-button",
+        )
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.label().as_deref() == Some("List"))
+        .expect("History offers a List view");
+        list_button.emit_clicked();
+        settle_main_loop(30);
 
         let rows = descendants_with_class(surface.history_host.upcast_ref(), "okp-history-row");
         let described: Vec<_> = rows
