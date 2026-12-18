@@ -186,6 +186,17 @@ extension VerifyRun {
                                root: NSView, video: VideoView, controller: PlayerWindowController) async throws {
         let window = controller.window
         let title = controller.titleChrome
+        // Player III displays the media title in the OSC. Waiting for the hidden
+        // title-bar duplicate would outlast the OSC's auto-hide deadline.
+        let transportTitle = expected == .playing || expected == .chromeHidden
+            || expected == .landscape || expected == .portrait
+        let label = transportTitle ? app.osc.titleLabel : title.label
+        func titleVisible() -> Bool {
+            guard viewVisible(title), viewVisible(label), label.window === window else { return false }
+            if !transportTitle { return true }
+            return title.label.isHidden && app.osc.isRevealed && viewVisible(app.osc.panel)
+                && label.stringValue == title.title && app.osc.panel.bounds.contains(label.frame)
+        }
         // Wait for transitions (chrome fade, playhead advance, window fit/restore) to settle
         // without masking negative-control assertion failures.
         switch expected {
@@ -194,7 +205,7 @@ extension VerifyRun {
             _ = try await waitUntil(timeout: 3) {
                 root.layoutSubtreeIfNeeded()
                 let lights = controller.trafficLights
-                let chromeVisible = self.viewVisible(title) && self.viewVisible(title.label)
+                let chromeVisible = titleVisible()
                 let pinVisible = self.viewVisible(controller.pinButton) && controller.pinButton.isEnabled
                 if expectsChrome {
                     return chromeVisible && pinVisible && lights.count == 3 && lights.allSatisfy(self.viewVisible)
@@ -223,7 +234,7 @@ extension VerifyRun {
                     guard let area = controller.verificationWorkArea else { return false }
                     return controller.lastFit != nil && area.contains(window.frame)
                         && self.videoFitsAspect(video, controller: controller)
-                        && self.viewVisible(title) && self.viewVisible(title.label)
+                        && titleVisible()
                 }
             }
         case .idle:
@@ -231,7 +242,7 @@ extension VerifyRun {
                 root.layoutSubtreeIfNeeded()
                 return self.app.history.showsWelcome
                     && (self.initialFrame.map { self.sameFrame(window.frame, $0) } ?? true)
-                    && self.viewVisible(title) && self.viewVisible(title.label)
+                    && titleVisible()
             }
         default:
             try await Task.sleep(nanoseconds: 150_000_000)
@@ -241,14 +252,15 @@ extension VerifyRun {
         guard let screen = window.screen else {
             throw VerifyError("The player lost its display at \(name)", blocked: true)
         }
-        let titleRect = title.label.convert(title.label.bounds, to: root)
+        let titleRect = label.convert(label.bounds, to: root)
         let videoRect = video.convert(video.bounds, to: root)
         let hasVideo = snapshot.video != nil
-        let chromeVisible = viewVisible(title) && viewVisible(title.label)
+        let chromeVisible = titleVisible()
         var facts: [String: Any] = [
             "name": name, "fullscreen": window.isInFullscreen, "fullscreen_entries": fullscreenEntries,
             "window_frame_points": dimensions(window.frame), "video_plane_points": dimensions(videoRect),
-            "title_frame_points": dimensions(titleRect), "title": title.title, "title_visible": chromeVisible,
+            "title_frame_points": dimensions(titleRect), "title": label.stringValue, "title_visible": chromeVisible,
+            "title_surface": transportTitle ? "osc" : "titlebar",
             "pin_visible": viewVisible(controller.pinButton), "pinned": controller.isPinned,
             "window_level": window.level.rawValue, "playback": snapshot.status.rawValue,
             "time_seconds": snapshot.timePos ?? -1, "swap_count": swaps, "render_scale": 2,
@@ -258,7 +270,10 @@ extension VerifyRun {
             let lights = controller.trafficLights
             let lightRects = lights.map { $0.convert($0.bounds, to: root) }
             let lightsRight = lightRects.map(\.maxX).max() ?? 0
-            let offset = lightRects.map { abs($0.midY - titleRect.midY) }.max() ?? .infinity
+            let detail = app.osc.detailLabel
+            let detailRect = detail.convert(detail.bounds, to: root)
+            let offset = transportTitle ? abs(titleRect.minX - detailRect.minX)
+                : (lightRects.map { abs($0.midY - titleRect.midY) }.max() ?? .infinity)
             let pin = controller.pinButton.convert(controller.pinButton.bounds, to: root)
             let visiblePin = viewVisible(controller.pinButton) && controller.pinButton.isEnabled
             let mediaTitle = snapshot.title ?? options.fixture.lastPathComponent
@@ -273,8 +288,12 @@ extension VerifyRun {
                 failures.append("window_chrome:\(name)")
             }
             if expectsChrome {
+                let placed = transportTitle
+                    ? viewVisible(detail) && titleRect.minY >= detailRect.maxY
+                        && titleRect.midX < app.osc.playButton.convert(app.osc.playButton.bounds, to: root).midX
+                    : titleRect.minX > lightsRight && titleRect.maxX <= pin.minX
                 if !chromeVisible || !lights.allSatisfy(viewVisible) || !visiblePin ||
-                    titleRect.minX <= lightsRight || titleRect.maxX > pin.minX || offset > 1 {
+                    lightsRight >= pin.minX || !placed || offset > 1 {
                     failures.append("window_chrome:alignment:\(name)")
                 }
             } else if chromeVisible || visiblePin || lights.contains(where: viewVisible) ||
@@ -282,7 +301,8 @@ extension VerifyRun {
                 failures.append("window_chrome:auto_hide")
             }
             facts["native_lights"] = lightRects.map(dimensions)
-            facts["title_center_offset_points"] = offset.isFinite ? offset : nil
+            let offsetKey = transportTitle ? "title_leading_offset_points" : "title_center_offset_points"
+            facts[offsetKey] = offset.isFinite ? offset : nil
             facts["pin_frame_points"] = dimensions(pin)
             facts["osc_visible"] = oscVisible
         case .fullscreen, .restored:

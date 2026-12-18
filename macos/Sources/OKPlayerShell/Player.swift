@@ -69,7 +69,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let snapshotDirectory = CommandLine.arguments.first { $0.hasPrefix("--snapshot-dir=") }
         .map { String($0.dropFirst("--snapshot-dir=".count)) }
     var smokeRun: SmokeRun?
-    let verification = VerificationOptions(arguments: CommandLine.arguments)
+    let verification = VerificationOptions.launch
     /// Now Playing, remote commands, display sleep, recent documents, Dock menu.
     lazy var system: SystemIntegration = SystemIntegration(
         session: { [weak self] command in
@@ -174,7 +174,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menuBar.install()
         let behaviour = PlayerWindowController(contentRect: NSRect(x: 0, y: 0, width: 960, height: 580))
         windowBehaviour = behaviour; window = behaviour.window
-        if verification?.control == "title_misaligned" { behaviour.titleChrome.verificationOffset = 5 }
+        if verification?.control == "title_misaligned" {
+            behaviour.titleChrome.verificationOffset = 5
+            osc.verificationTitleOffset = 5
+        }
         behaviour.allowVideoFullscreen = verification?.control != "video_fullscreen_disabled"
         behaviour.applyInitialFit = verification?.control != "initial_fit_disabled"
         behaviour.applyFloatingLevel = verification?.control != "floating_level_disabled"
@@ -390,9 +393,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } catch {
             fail("\(error)"); return
         }
-        // Exercise the native launch path without registering the preview
-        // as a document handler or changing any Finder associations.
-        if SessionConfig.isPreview, let verification, verification.scenarioID == "unified-finder" {
+        // Exercise the native launch path without registering a document handler.
+        if let verification, verification.permitsUnifiedChecks, verification.scenarioID == "unified-finder" {
             application(NSApp, open: [verification.fixture])
         }
         self.client = client
@@ -630,7 +632,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         upNext.verifyAutoAdvanceDisabled = verification?.control == "auto_advance_toggle_disabled"
         upNext.verifyChapterArrowsDisabled = verification?.control == "chapter_arrows_disabled"
         upNext.verifyIntervalMarkersDisabled = verification?.control == "interval_markers_disabled"
-        upNext.verifyBookmarkPrivateGuardDisabled = verification?.control == "bookmark_private_guard_disabled"
         statusLayer.overlay.focusReturn = video
         video.videoLayer.onError = { [weak self] message, transient in self?.fail(message, clearsOnOpen: transient) }
         if let handle = client.handle { video.videoLayer.attach(session: handle) }
@@ -1639,8 +1640,8 @@ public enum PlayerLauncher {
         if let status = DocumentTypeCheck.runIfRequested(CommandLine.arguments) { exit(status) }
         // A malformed verification invocation must never start an ordinary session.
         if CommandLine.arguments.contains(where: { $0.hasPrefix("--verify-") }),
-           VerificationOptions(arguments: CommandLine.arguments) == nil {
-            fputs("Incomplete verification arguments.\n", stderr)
+           VerificationOptions.launch == nil {
+            fputs("Invalid or incomplete verification arguments.\n", stderr)
             exit(64)
         }
         if !SessionConfig.isPreview { enablePresentationLogIfRequested() }

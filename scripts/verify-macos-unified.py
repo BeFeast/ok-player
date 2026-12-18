@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the isolated macOS preview with fresh profiles and synthetic media."""
+"""Isolated synthetic scenarios for the separate preview and the hosted ZIP verifier."""
 
 import argparse
 import datetime
@@ -19,8 +19,138 @@ ROOT = Path(__file__).resolve().parents[1]
 PREVIEW = "uk.oklabs.ok-player.unified-preview"
 JELLYFIN_MODES = {"jellyfin-history": "history", "unified-copies": "copies", "unified-series": "series",
                   "unified-libraries": "libraries"}
-SCENARIOS = ("unified-history", "unified-shelf", "unified-folders", "unified-queue", "unified-finder",
-             *JELLYFIN_MODES, "unified-jellyfin-tools", "open-direct-url", "open-youtube")
+# The step in each of these specs dispatches a complete native verification.
+# Its interaction record identifies the case even when it takes no screenshot.
+HOSTED = {
+    "unified-history": "close-private-reopen-eof",
+    "unified-shelf": "shelf-groups",
+    "unified-folders": "folder-scope",
+    "unified-queue": "play-next",
+    "unified-finder": "native-open-event",
+    "jellyfin-history": "verified-jellyfin-viewing",
+    "unified-copies": "verified-local-copy",
+    "unified-series": "explicit-next-episode",
+    "unified-libraries": "library-access",
+    "unified-jellyfin-tools": "jellyfin-quick-connect",
+}
+
+
+def fixture_name(name):
+    return "Midnight.mp4" if name in JELLYFIN_MODES or name == "unified-jellyfin-tools" else "movie.mov"
+
+
+def generate_movie(command, ffmpeg, path):
+    # The legacy shelf records a 734s movie. Jellyfin needs distinct chapter
+    # frames and a short clip for the validated range copies and Trickplay.
+    short = path.name == "Midnight.mp4"
+    seconds = 30 if short else 734
+    video = "testsrc2=size=640x360:rate=24" if short else "testsrc=size=320x180:rate=12"
+    command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", video, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", str(seconds), "-c:v", "libx264", "-preset", "veryfast", "-threads", "2",
+            "-pix_fmt", "yuv420p", "-g", "12", "-c:a", "aac", "-movflags", "+faststart", path, timeout=120)
+    return seconds
+
+
+def run_hosted(executable, scenario, movie, temporary, out, appearance, ffmpeg, source_sha):
+    """Run only the already relocated, codesign-checked ZIP from verify-macos-local."""
+    name = scenario.stem
+    root = temporary.resolve(strict=True) / appearance
+    root.mkdir(mode=0o700)
+    profile, home, tools = root / "profile", root / "home", root / "tools"
+    media, evidence = root / "media", root / "evidence"
+    for directory in (profile, home, tools, media, evidence):
+        directory.mkdir(mode=0o700)
+    ffmpeg = ffmpeg.resolve(strict=True)
+    (tools / "ffmpeg").symlink_to(ffmpeg)
+    env = {"HOME": str(home), "CFFIXED_USER_HOME": str(home), "TMPDIR": str(root.parent.parent),
+           "PATH": str(tools) + os.pathsep + os.defpath,
+           "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "OKP_MANAGED_TOOLS": "off",
+           "OKP_PICTURES_DIR": str(profile / "pictures")}
+    if name == "unified-shelf":
+        seed_shelf(profile, movie)
+    spec_path = root / scenario.name
+    shutil.copyfile(scenario, spec_path)
+
+    def launch(video, port=None):
+        if port is not None:
+            env["OKP_VERIFY_JELLYFIN_PORT"] = str(port)
+        # Copies can be padded for validator-pinned reads. Give the app the
+        # same bytes the server reads and no unrelated files or sidecars.
+        isolated = media / video.name
+        shutil.copyfile(video, isolated)
+        argv = [str(executable), f"--verify-scenario={spec_path}", f"--verify-fixture={isolated}",
+                f"--verify-output={evidence}", f"--verify-profile={profile}",
+                f"--verify-appearance={appearance}", f"--verify-zip-source={source_sha}"]
+        try:
+            with (out / "app.log").open("x") as log:
+                return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                      env=env, timeout=150, check=False).returncode
+        finally:
+            for path in evidence.iterdir():
+                if (not path.is_symlink() and path.is_file()
+                        and (path.name == "app-result.json" or path.suffix == ".png")):
+                    shutil.move(path, out / path.name)
+
+    if name in JELLYFIN_MODES or name == "unified-jellyfin-tools":
+        spec = importlib.util.spec_from_file_location("history", ROOT / "scripts/verify-jellyfin-history.py")
+        history = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(history)
+        if name in JELLYFIN_MODES:
+            code = history.run_fixture(JELLYFIN_MODES[name], movie, out, appearance, profile, launch, ffmpeg=ffmpeg)
+        else:
+            code = history.hover.run_fixture(movie, lambda port: launch(movie, port), ffmpeg=ffmpeg, output=out)
+    else:
+        code = launch(movie)
+
+    return hosted_result(name, out, appearance, code)
+
+
+def hosted_result(name, out, appearance, code):
+    """Require the actual window, native verdict and captures, both here and after artifact download."""
+    result = json.loads((out / "app-result.json").read_text())
+    result["exit_code"] = code
+    if result.get("status") in ("blocked_environment", "error"):
+        result.setdefault("appearance", appearance)
+        return result
+    if (code, result.get("status")) not in ((0, "passed"), (1, "failed")):
+        raise ValueError("App verdict disagrees with the process or the loopback fixture")
+    if result["verified_zip_scenario"] != name:
+        raise ValueError("Native verifier did not validate this ZIP scenario")
+    if name in JELLYFIN_MODES or name == "unified-jellyfin-tools":
+        result["fixture_result_sha256"] = hashlib.sha256((out / "fixture-result.json").read_bytes()).hexdigest()
+    if result["appearance"] != appearance or result["window_backing_scale"] != 2:
+        raise ValueError("Expected the requested appearance in a native 2x window")
+    if not isinstance(result.get("checkpoints"), list) or not isinstance(result.get("interaction_checks", []), list):
+        raise ValueError("Malformed native observations")
+    if result["status"] == "passed":
+        if result["assertion_failures"] != [] or not any(
+                check["name"] == HOSTED[name] for check in result["interaction_checks"]):
+            raise ValueError("Missing or failed native interaction")
+
+    # Swift reports named utility captures and a timing-only Trickplay
+    # observation. Only the former belong in the hosted PNG manifest.
+    images = []
+    measured_hover = False
+    for point in result["checkpoints"]:
+        if point["name"] == "jellyfin-trickplay" and name == "unified-jellyfin-tools":
+            measured_hover = all(point[key] >= 0 for key in ("first_ms", "same_sheet_ms", "cached_ms"))
+            result.setdefault("interaction_checks", []).append(point)
+            continue
+        path = out / (point["name"] + ".png")
+        if (path.parent != out or path.is_symlink() or not path.stat().st_size
+                or point["capture"] not in ("app_content_2x", "app_composite_2x", "window_compositor_2x")):
+            raise ValueError("Unexpected unified capture")
+        images.append({**point, "png": path.relative_to(out.parent).as_posix(),
+                       "png_sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    if result["status"] == "passed":
+        if name != "unified-finder" and not images:
+            raise ValueError("Missing native captures")
+        if name == "unified-jellyfin-tools" and not measured_hover:
+            raise ValueError("Missing Trickplay measurements")
+    result["checkpoints"] = images
+    return result
+
 
 # These isolated subsets never paste into, clear or read the system clipboard.
 # The existing verifier asserts decoded frames and the original watch identity.
@@ -28,6 +158,9 @@ WEB_STEPS = {
     "open-direct-url": ("open_url_open_sheet", "open_url_submit_direct", "open_url_invalid_preserves"),
     "open-youtube": ("youtube_missing_tooling", "youtube_resolve_and_play", "youtube_private_and_stale"),
 }
+
+
+SCENARIOS = (*HOSTED, *WEB_STEPS)
 
 
 def preflight(bundle):
@@ -51,7 +184,7 @@ def seed_shelf(profile, movie):
     noon = datetime.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
     when = int((noon - datetime.timedelta(days=1)).timestamp())
     media = profile / "samples"
-    media.mkdir()
+    media.mkdir(mode=0o700)
     first = media / "Harbour (2024).mov"
     try:
         os.link(movie, first)
@@ -72,7 +205,7 @@ def seed_shelf(profile, movie):
         if index == 0:
             mark["preview_from"] = 68
         files[str(path)] = mark
-    (profile / "data").mkdir()
+    (profile / "data").mkdir(mode=0o700)
     (profile / "data/history.json").write_text(json.dumps({"version": 2, "files": files}))
 
 

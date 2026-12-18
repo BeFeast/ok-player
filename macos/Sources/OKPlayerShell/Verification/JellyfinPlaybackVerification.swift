@@ -53,7 +53,7 @@ extension VerifyRun {
         app.closeJellyfinLibrary()
         let movie: URL
         if options.scenarioID == "unified-jellyfin-tools" {
-            guard SessionConfig.isPreview, options.fixture.lastPathComponent == "Midnight.mp4" else {
+            guard options.permitsUnifiedChecks, options.fixture.lastPathComponent == "Midnight.mp4" else {
                 throw VerifyError("Expected the isolated synthetic movie")
             }
             // Keep the local open independent of any sidecars beside the input.
@@ -190,7 +190,7 @@ extension VerifyRun {
         if options.scenarioID == "unified-jellyfin-tools" {
             // This scenario takes one synthetic MP4. The subtitle import
             // fixture belongs to its disposable profile, never the source folder.
-            guard SessionConfig.isPreview else { throw VerifyError("Requires a preview profile") }
+            guard options.permitsUnifiedChecks else { throw VerifyError("Requires a preview profile") }
             file = options.profile.appendingPathComponent("Midnight.en.srt")
             let cue = "1\n00:00:06,000 --> 00:00:09,000\nThe umbrella is on the platform.\n\n"
             try Data(cue.utf8).write(to: file, options: .withoutOverwriting)

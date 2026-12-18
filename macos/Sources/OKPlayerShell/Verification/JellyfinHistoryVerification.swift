@@ -28,7 +28,7 @@ extension VerifyRun {
     /// Network writes are restricted to the disposable synthetic loopback
     /// instance launched by verify-jellyfin-history.py. Never import a login.
     func verifyJellyfinHistory(_ window: NSWindow) async throws {
-        guard SessionConfig.isPreview, options.scenarioID == "jellyfin-history",
+        guard options.permitsUnifiedChecks, options.scenarioID == "jellyfin-history",
               let raw = ProcessInfo.processInfo.environment["OKP_VERIFY_JELLYFIN_PORT"],
               let port = UInt16(raw), port > 0, let client = app.client,
               app.history.welcome.entries.isEmpty, !client.store.privateSession else {

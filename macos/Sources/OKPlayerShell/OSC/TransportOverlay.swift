@@ -87,6 +87,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     /// (Linux Ctrl-click, #282); off only for the hosted negative control.
     var acceptsUnityReset = true
     var collapsesSlots = true
+    /// Shift the actual playback title for the hosted alignment negative control.
+    var verificationTitleOffset: CGFloat = 0
 
     /// The last transport view the session gave.
     private(set) var transport: TransportView?
@@ -1024,7 +1026,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         artwork.frame = NSRect(x: leftInset, y: soundY - artHeight / 2, width: artHeight * 16 / 9, height: artHeight)
         let x = artwork.isHidden ? leftInset : artwork.frame.maxX + 10
         let textWidth = max(0, textEnd - x)
-        titleLabel.frame = NSRect(x: x, y: soundY, width: textWidth, height: 17)
+        titleLabel.frame = NSRect(x: x + verificationTitleOffset, y: soundY, width: textWidth, height: 17)
         detailLabel.frame = NSRect(x: x, y: soundY - (compact ? 16 : 19), width: textWidth, height: 15)
     }
 

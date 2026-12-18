@@ -12,7 +12,7 @@ extension VerifyRun {
         let inspections = (0..<12).map { "Clip \($0)" }
         // Home keeps the newest episode of the series and every short view.
         let homeTitles = movies + [episodes[0]] + inspections
-        guard SessionConfig.isPreview, !welcome.privateSession, welcome.entries.map(\.title) == homeTitles,
+        guard options.permitsUnifiedChecks, !welcome.privateSession, welcome.entries.map(\.title) == homeTitles,
               welcome.entries.allSatisfy({ $0.source.location.hasPrefix(samples) }),
               welcome.entries.prefix(movies.count).allSatisfy({ $0.category == .movie }),
               welcome.entries.suffix(inspections.count).allSatisfy({

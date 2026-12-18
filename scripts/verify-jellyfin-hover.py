@@ -32,15 +32,26 @@ ACTORS = [
 ]
 
 
-def make_fixture(path):
+def make_fixture(path, ffmpeg=None):
     if path.name != "Midnight.mp4" or not path.is_file():
-        raise SystemExit("Pass the synthetic Midnight.mp4 fixture")
-    duration = float(subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=nw=1:nk=1", str(path),
-    ]))
+        raise ValueError("Pass the synthetic Midnight.mp4 fixture")
+    if ffmpeg is None:
+        duration = float(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=nw=1:nk=1", str(path),
+        ]))
+        ffmpeg = "ffmpeg"
+    else:
+        # Hosted verification ships one pinned encoder and no companion ffprobe.
+        probe = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-i", path,
+                                "-t", "0", "-c", "copy", "-f", "null", "-"],
+                               capture_output=True, timeout=20, check=True)
+        stamp = re.search(rb"Duration: (\d+):(\d+):([\d.]+)", probe.stderr)
+        if not stamp:
+            raise ValueError("Missing synthetic movie duration")
+        duration = int(stamp[1]) * 3600 + int(stamp[2]) * 60 + float(stamp[3])
     if not 25 <= duration <= 600:
-        raise SystemExit("Expected a short synthetic video")
+        raise ValueError("Expected a short synthetic video")
     interval = max(1000, math.ceil(duration * 1000 / 64))
     grid = {
         "Width": 160, "Height": 90, "TileWidth": 8, "TileHeight": 8,
@@ -48,20 +59,20 @@ def make_fixture(path):
     }
     # Prepare the sheet before the app starts so measurements exclude encoding.
     sheet = subprocess.check_output([
-        "ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-an",
+        ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-an",
         "-vf", f"fps=1000/{interval}:start_time=0:round=up,"
         "scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:-1:-1,tile=8x8",
         "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "2", "-f", "image2pipe", "-",
-    ])
+    ], timeout=45)
     if not sheet.startswith(b"\xff\xd8"):
-        raise SystemExit("Could not generate Trickplay JPEG")
+        raise ValueError("Could not generate Trickplay JPEG")
     # A single synthetic avatar, exercising both image and initials paths.
     portrait = subprocess.check_output([
-        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
         "color=c=0x234661:s=96x96,drawbox=x=24:y=20:w=48:h=54:c=0x15192E:t=fill,"
         "drawbox=x=30:y=65:w=36:h=31:c=0xFFA245:t=fill,drawbox=x=34:y=33:w=28:h=29:c=0xE8BC96:t=fill",
         "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe", "-",
-    ])
+    ], timeout=45)
     movie = {
         "Id": MOVIE, "Name": "Midnight", "Type": "Movie", "MediaType": "Video",
         "RunTimeTicks": round(duration * 10_000_000), "MediaSourceCount": 1,
@@ -69,7 +80,7 @@ def make_fixture(path):
     return movie, grid, sheet, portrait
 
 
-def chaptered_copy(source, folder, duration):
+def chaptered_copy(source, folder, duration, ffmpeg="ffmpeg"):
     # Exercise the same libmpv chapter list the player gets from a real file.
     target = Path(folder) / "Midnight.mp4"
     marks = [(0, "Last train"), (6250, "The platform"), (16000, "The signal"), (24000, "Home")]
@@ -79,10 +90,10 @@ def chaptered_copy(source, folder, duration):
         for (start, name), end in zip(marks, ends)
     )
     subprocess.run([
-        "ffmpeg", "-v", "error", "-i", str(source), "-f", "ffmetadata", "-i", "pipe:0",
+        ffmpeg, "-v", "error", "-i", str(source), "-f", "ffmetadata", "-i", "pipe:0",
         "-map", "0:v", "-map", "0:a?", "-map_chapters", "1", "-c", "copy", "-movflags", "+faststart",
         str(target),
-    ], input=metadata.encode(), check=True)
+    ], input=metadata.encode(), check=True, timeout=45)
     return target
 
 
@@ -209,28 +220,44 @@ def main(args):
     if len(args) != 1 and (len(args) < 3 or args[1] != "--"):
         raise SystemExit(__doc__)
     video = Path(args[0]).absolute()
+
+    def launch(port):
+        env = dict(os.environ, OKP_VERIFY_JELLYFIN_PORT=str(port))
+        return subprocess.run(args[2:], env=env, check=False).returncode
+
+    return run_fixture(video, launch if len(args) > 1 else None)
+
+
+def run_fixture(video, launch, *, ffmpeg=None, output=None):
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
-        server.fixture = make_fixture(video)
-        server.video = chaptered_copy(video, folder, server.fixture[0]["RunTimeTicks"] / 10_000_000)
+        server.fixture = make_fixture(video, ffmpeg)
+        server.video = chaptered_copy(video, folder, server.fixture[0]["RunTimeTicks"] / 10_000_000,
+                                      ffmpeg or "ffmpeg")
         server.sheets = 0
         server.subtitle_requests = []
         port = str(server.server_port)
         print(f"OKP_VERIFY_JELLYFIN_PORT={port}", flush=True)
-        if len(args) == 1:
+        if launch is None:
             server.serve_forever()
             return 0
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            env = dict(os.environ, OKP_VERIFY_JELLYFIN_PORT=port)
-            result = subprocess.run(args[2:], env=env, check=False)
+            code = launch(server.server_port)
         finally:
             server.shutdown()
             thread.join()
         print(f"Trickplay JPEG requests: {server.sheets}", flush=True)
         print(f"External subtitle requests: {server.subtitle_requests}", flush=True)
-        return result.returncode or int(server.sheets != 1 or sorted(server.subtitle_requests) != [0, 1])
+        if output is not None:
+            (output / "fixture-result.json").write_text(json.dumps({
+                "trickplay_requests": server.sheets, "subtitle_requests": server.subtitle_requests,
+            }) + "\n")
+        return code or int(server.sheets != 1 or sorted(server.subtitle_requests) != [0, 1])
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ValueError as error:
+        raise SystemExit(str(error)) from error

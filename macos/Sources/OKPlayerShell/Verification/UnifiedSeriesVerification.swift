@@ -6,7 +6,7 @@ extension VerifyRun {
         let library = app.jellyfinLibrary
         let welcome = app.history.welcome
         let history = options.profile.appendingPathComponent("data/history.json")
-        guard SessionConfig.isPreview, options.scenarioID == "unified-series",
+        guard options.permitsUnifiedChecks, options.scenarioID == "unified-series",
               options.fixture.lastPathComponent == "Midnight.mp4",
               let raw = ProcessInfo.processInfo.environment["OKP_VERIFY_JELLYFIN_PORT"],
               let port = UInt16(raw), port > 0, let client = app.client, !client.store.privateSession,

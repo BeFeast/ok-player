@@ -265,6 +265,24 @@ final class HistoryModelTests: XCTestCase {
     }
 
     @MainActor
+    func testWelcomeReturnSamplesTheCanvasOutsideTheFullWidthMoviePoster() throws {
+        for scheme in [ColorScheme.light, .dark] {
+            let (_, controls) = try mountedShelf(width: 1024, height: 599, count: 2, studio: scheme)
+            let viewport = try XCTUnwrap(controls["drop-target"]?.frame)
+            let poster = try XCTUnwrap(controls["featured-preview"]?.frame)
+            let host = CGRect(x: 0, y: 0, width: 1024, height: 599)
+            let samples = try XCTUnwrap(VerifyRun.welcomeCanvasSamples(controls: controls, host: host, imageHeight: 1354))
+            XCTAssertEqual(samples.count, 10)
+            for (x, y) in samples {
+                let point = CGPoint(x: CGFloat(x) / 2, y: CGFloat(y) / 2 - 78)
+                XCTAssertTrue(viewport.contains(point))
+                XCTAssertGreaterThan(point.y, poster.maxY)
+                XCTAssertLessThan(min(point.x - viewport.minX, viewport.maxX - point.x), 16)
+            }
+        }
+    }
+
+    @MainActor
     func testAzureTitleStaysInsideTheWashWithoutChangingScopeOrPlayback() throws {
         for width: CGFloat in [440, 1200] {
             let (cards, controls) = try mountedShelf(width: width, height: 800, count: 3, studio: .light, azure: true)

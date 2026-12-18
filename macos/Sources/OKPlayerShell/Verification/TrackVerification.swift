@@ -261,8 +261,23 @@ extension VerifyRun {
     }
 
     private func clickOutsideTrackPanel() throws {
-        guard let video = app.video, let window = app.window else { throw VerifyError("Missing video window") }
-        let location = video.convert(NSPoint(x: 40, y: video.bounds.midY), to: nil)
+        guard let video = app.video, let window = app.window, let root = window.contentView else {
+            throw VerifyError("Missing video window")
+        }
+        // The panel can grow to either side of its trigger. Click the wider
+        // exposed strip of video and verify AppKit actually routes the hit there.
+        let panel = tracks.panel.convert(tracks.panel.bounds, to: video)
+        let bounds = video.bounds
+        let x = panel.minX - bounds.minX > bounds.maxX - panel.maxX
+            ? (bounds.minX + panel.minX) / 2 : (panel.maxX + bounds.maxX) / 2
+        let point = NSPoint(x: x, y: bounds.midY)
+        let location = video.convert(point, to: nil)
+        guard bounds.contains(point), !panel.contains(point),
+              root.hitTest(root.superview?.convert(location, from: nil) ?? location) === video else {
+            throw VerifyError("No exposed video target outside the track panel")
+        }
+        trackChecks["outside_panel_in_video"] = dimensions(panel)
+        trackChecks["outside_click_in_video"] = [point.x, point.y]
         for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
                                                 timestamp: ProcessInfo.processInfo.systemUptime,

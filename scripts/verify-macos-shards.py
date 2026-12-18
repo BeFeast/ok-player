@@ -830,6 +830,9 @@ def cmd_aggregate(args):
             if unexpected_in_manifests:
                 errors.append(f"Unexpected task(s) in shard manifests: {', '.join(unexpected_in_manifests)}")
 
+            local = load_local_verifier()
+            archive_digest = None
+            shard_sources = {manifest["shard"]: manifest.get("source_sha") for manifest in manifests}
             for task in expected_tasks:
                 task_dir = merged_verify / task.output_name
                 verdict_path = task_dir / "result.json"
@@ -838,6 +841,8 @@ def cmd_aggregate(args):
                     continue
                 try:
                     verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+                    if not isinstance(verdict, dict):
+                        raise ValueError("Expected a verification result object")
                 except (OSError, ValueError) as error:
                     errors.append(f"Unreadable verify/{task.output_name}/result.json: {error}")
                     continue
@@ -857,6 +862,27 @@ def cmd_aggregate(args):
                         f"Task {task.task_id} verdict status was {verdict.get('status')!r}, "
                         f"expected {expected_status!r}"
                     )
+                if local.is_unified(task.scenario) and verdict.get("status") == "passed":
+                    try:
+                        if archive_digest is None:
+                            archive_digest = local.digest(merged / local.ARCHIVE)
+                        shard, record = manifest_tasks[task.task_id]
+                        scenario = root / "macos/verification" / (task.scenario + ".json")
+                        if (record.get("verdict_status") != "passed" or shard_sources[shard] != args.source_sha
+                                or (merged / "source-sha.txt").read_text().strip() != args.source_sha
+                                or (merged / "SHA256SUMS.txt").read_text().split() != [archive_digest, local.ARCHIVE]
+                                or verdict["scenario_sha256"] != local.digest(scenario)
+                                or verdict["app_zip_sha256"] != archive_digest
+                                or verdict["bundle_source_sha"] != args.source_sha or verdict["control"] != "none"):
+                            raise ValueError("Wrong build receipt, archive or source")
+                        native = [local.unified_driver().hosted_result(task.scenario, task_dir / theme, theme, 0)
+                                  for theme in ("light", "dark")]
+                        if native != verdict["appearances"] or any(
+                                run["status"] != "passed" or run["control"] != "none"
+                                or run["source_sha"] != args.source_sha for run in native):
+                            raise ValueError("Incomplete or inconsistent native verdicts")
+                    except (OSError, ValueError, TypeError, KeyError) as error:
+                        errors.append(f"Task {task.task_id} has invalid unified evidence: {error}")
                 if task.task_id in manifest_tasks:
                     shard_no, record = manifest_tasks[task.task_id]
                     if not record.get("ok") or record.get("actual_exit") != task.expected_exit:

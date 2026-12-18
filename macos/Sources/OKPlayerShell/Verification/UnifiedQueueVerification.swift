@@ -5,7 +5,7 @@ extension VerifyRun {
     /// Enqueue through the real browser, advance after the last frame and
     /// return to the section that launched the original film.
     func verifyUnifiedQueue(_ window: NSWindow) async throws {
-        guard SessionConfig.isPreview, let client = app.client, !client.store.privateSession,
+        guard options.permitsUnifiedChecks, let client = app.client, !client.store.privateSession,
               app.history.showsWelcome, app.history.welcome.entries.isEmpty else {
             throw VerifyError("A fresh preview profile is required")
         }
@@ -55,7 +55,7 @@ extension VerifyRun {
     }
 
     func verifyUnifiedFinder(_ window: NSWindow) async throws {
-        guard SessionConfig.isPreview, let client = app.client else { throw VerifyError("A preview is required") }
+        guard options.permitsUnifiedChecks, let client = app.client else { throw VerifyError("A preview is required") }
         try await wait("the launch-time open event started the isolated movie") {
             self.app.navigation.externalLaunch && self.snapshot.source?.location == self.options.fixture.path &&
                 self.snapshot.status == .playing && (self.snapshot.duration ?? 0) > 60 && self.swaps > 2

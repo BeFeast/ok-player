@@ -8,7 +8,7 @@ extension VerifyRun {
         let files = FileManager.default
         let settings = options.profile.appendingPathComponent("config/library-folders.json")
         let history = options.profile.appendingPathComponent("data/history.json")
-        guard SessionConfig.isPreview, options.scenarioID == "unified-folders",
+        guard options.permitsUnifiedChecks, options.scenarioID == "unified-folders",
               let catalog = app.localCatalog, let client = app.client, !client.store.privateSession,
               app.history.showsWelcome, app.history.welcome.entries.isEmpty, snapshot.source == nil,
               app.jellyfinLibrary.user == nil, !files.fileExists(atPath: settings.path),

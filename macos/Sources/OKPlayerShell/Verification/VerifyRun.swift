@@ -8,6 +8,7 @@ struct VerificationOptions {
     let profile: URL
     let appearance: String
     let negativeControl: Bool
+    private(set) var hostedUnified = false
     let httpFixture: URL?
     let ytDlpExecutable: URL?
     let ffmpegExecutable: URL?
@@ -111,6 +112,10 @@ struct VerificationOptions {
         failFfmpegExecutable = value("--verify-fail-ffmpeg").map { URL(fileURLWithPath: $0) }
         phase = value("--verify-phase")
         negativeControl = arguments.contains("--verify-negative-control")
+        if let source = value("--verify-zip-source") {
+            guard arguments.count == 7, validateUnifiedZIP(source: source) else { return nil }
+            hostedUnified = true
+        }
     }
 
     func config(shellCommands: [String]) -> SessionConfig {
@@ -118,7 +123,7 @@ struct VerificationOptions {
         config.dataDir = profile.appendingPathComponent("data").path
         config.configDir = profile.appendingPathComponent("config").path
         config.cacheDir = profile.appendingPathComponent("cache").path
-        if ["local-media-tools", "jellyfin-history", "unified-copies", "unified-series", "unified-libraries", "unified-folders", "unified-queue", "unified-finder", "unified-jellyfin-tools", "unified-shelf"].contains(scenarioID) {
+        if hostedUnified || ["local-media-tools", "jellyfin-history", "unified-copies", "unified-series", "unified-libraries", "unified-folders", "unified-queue", "unified-finder", "unified-jellyfin-tools", "unified-shelf"].contains(scenarioID) {
             config.mpvOptions.append(MpvOption(name: "ao", value: "null"))
         }
         if scenarioID == "osc-status" {
@@ -425,6 +430,7 @@ final class VerifyRun {
             "control": options.control,
         ]
         result["phase"] = options.phase
+        if options.hostedUnified { result["verified_zip_scenario"] = options.scenarioID }
         var code: Int32 = 0
         do {
             let scenario = try options.readScenario()

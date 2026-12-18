@@ -405,26 +405,41 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
         raise SystemExit("Use a fresh evidence directory")
-    series = args.mode == "series"
-    libraries = args.mode == "libraries"
-    handler = {"series": Series, "libraries": Libraries}.get(args.mode, History)
-    with tempfile.TemporaryDirectory(prefix="okp-jellyfin-") as folder, \
-            ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with tempfile.TemporaryDirectory(prefix="okp-jellyfin-") as folder:
         profile = Path(folder).resolve() / "profile"
         profile.mkdir(mode=0o700)
         if any(profile.iterdir()) or profile.is_symlink() or not profile.is_absolute() or profile.stat().st_mode & 0o077:
             raise SystemExit("Verification profile must be new and isolated")
-        server.copies = args.mode == "copies"
+        scenario = "jellyfin-history.json" if args.mode == "history" else f"unified-{args.mode}.json"
+
+        def launch(movie, port):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("OKP_")}
+            env["OKP_VERIFY_JELLYFIN_PORT"] = str(port)
+            return subprocess.run([
+                str(binary), f"--verify-scenario={ROOT / 'macos/verification' / scenario}",
+                f"--verify-fixture={movie}", f"--verify-output={output}", f"--verify-profile={profile}",
+                f"--verify-appearance={args.appearance}",
+            ], env=env, timeout=130, check=False).returncode
+
+        return run_fixture(args.mode, video, output, args.appearance, profile, launch)
+
+
+def run_fixture(mode, video, output, appearance, profile, launch, *, ffmpeg=None):
+    """Exercise the same synthetic server and assertions with either preflighted launcher."""
+    series = mode == "series"
+    libraries = mode == "libraries"
+    handler = {"series": Series, "libraries": Libraries}.get(mode, History)
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        server.copies = mode == "copies"
         server.events = []
         server.account = None
-        scenario = "jellyfin-history.json" if args.mode == "history" else f"unified-{args.mode}.json"
         if libraries:
             if video.name != "Midnight.mp4" or not video.is_file():
-                raise SystemExit("Pass the synthetic Midnight.mp4 fixture")
+                raise ValueError("Pass the synthetic Midnight.mp4 fixture")
             # Isolate local playback from neighboring files, subtitles and artwork.
             video = Path(shutil.copyfile(video, profile.parent / video.name))
         else:
-            server.fixture = hover.make_fixture(video)
+            server.fixture = hover.make_fixture(video, ffmpeg)
             # Deliberately ignore enableUserData=false. The client must redact even
             # when a server includes UserData during a private session.
             server.fixture[0]["UserData"] = {
@@ -445,22 +460,18 @@ def main():
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            env = {k: v for k, v in os.environ.items() if not k.startswith("OKP_")}
-            env["OKP_VERIFY_JELLYFIN_PORT"] = str(server.server_port)
-            code = subprocess.run([
-                str(binary), f"--verify-scenario={ROOT / 'macos/verification' / scenario}",
-                f"--verify-fixture={video}", f"--verify-output={output}", f"--verify-profile={profile}",
-                f"--verify-appearance={args.appearance}",
-            ], env=env, timeout=130, check=False).returncode
+            code = launch(video, server.server_port)
         except subprocess.TimeoutExpired:
             # Retain the fixture counters even if the app never writes a report.
             code = 124
         finally:
             server.shutdown()
             thread.join()
-        evidence = {"preview": PREVIEW, "appearance": args.appearance, "isolated_profile": True,
+        evidence = {"appearance": appearance, "isolated_profile": True,
                     "writes": server.attempts, "position_ticks": server.reports,
                     "unexpected_posts": server.unexpected_posts, "user_data_checks": server.checks}
+        if ffmpeg is None:
+            evidence["preview"] = PREVIEW
         if libraries:
             evidence.update(library_events=server.events, ordered=Libraries.ordered(server.events),
                             http_errors=server.http_errors)
@@ -490,4 +501,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except ValueError as error:
+        raise SystemExit(str(error)) from error

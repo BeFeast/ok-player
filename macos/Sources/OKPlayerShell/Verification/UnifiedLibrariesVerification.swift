@@ -4,7 +4,7 @@ import AppKit
 extension VerifyRun {
     func verifyUnifiedLibraries(_ window: NSWindow) async throws {
         let library = app.jellyfinLibrary
-        guard SessionConfig.isPreview, options.scenarioID == "unified-libraries",
+        guard options.permitsUnifiedChecks, options.scenarioID == "unified-libraries",
               options.fixture.lastPathComponent == "Midnight.mp4",
               let raw = ProcessInfo.processInfo.environment["OKP_VERIFY_JELLYFIN_PORT"],
               let port = UInt16(raw), port > 0, let client = app.client, !client.store.privateSession,

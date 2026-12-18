@@ -194,7 +194,7 @@ extension VerifyRun {
     }
 
     func verifyUnifiedJellyfinTools(_ window: NSWindow) async throws {
-        guard SessionConfig.isPreview, options.scenarioID == "unified-jellyfin-tools",
+        guard options.permitsUnifiedChecks, options.scenarioID == "unified-jellyfin-tools",
               let raw = ProcessInfo.processInfo.environment["OKP_VERIFY_JELLYFIN_PORT"],
               let port = UInt16(raw), port > 0, app.history.welcome.entries.isEmpty else {
             throw VerifyError("The isolated preview and loopback server are required")

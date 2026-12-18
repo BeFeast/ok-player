@@ -4,7 +4,9 @@ import argparse
 from contextlib import contextmanager
 from email import policy
 from email.parser import BytesParser
+from functools import lru_cache
 import hashlib
+import importlib.util
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -228,6 +230,18 @@ def command(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=kwargs.pop("timeout", 30), **kwargs)
 
 
+@lru_cache(maxsize=1)
+def unified_driver():
+    spec = importlib.util.spec_from_file_location("unified", ROOT / "scripts/verify-macos-unified.py")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    return driver
+
+
+def is_unified(name):
+    return (name.startswith("unified-") or name == "jellyfin-history") and name in unified_driver().HOSTED
+
+
 def read_scenario(path):
     spec = json.loads(path.read_text())
     if path.stem == BACKGROUND_LAUNCH:
@@ -396,6 +410,10 @@ def read_scenario(path):
             if (not isinstance(labels, list) or not all(isinstance(label, str) for label in labels)
                     or step["selected_subtitle"] not in labels):
                 raise ValueError("Subtitle menu check needs labels and an expected selected item")
+    if is_unified(path.stem):
+        if spec["fixture"] != unified_driver().fixture_name(path.stem) or spec["steps"] != [{"action": "open"}]:
+            raise ValueError("Invalid unified scenario fixture or steps")
+        return spec
     if spec["fixture"] not in {*FIXTURE_SUBTITLES, "01-h264-1080p24-tone.mp4", "landscape-4k.mp4",
                                "04-mkv-2audio-2subs.mkv", "mini-landscape.mp4", "welcome-return.mp4",
                                "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
@@ -414,7 +432,14 @@ def fixture(ffmpeg, temporary, spec, receipt):
     video = temporary / spec["fixture"]
     version = command(ffmpeg, "-version", capture_output=True, text=True).stdout.splitlines()[0]
     receipt["fixture"] = {"ffmpeg_version": version, "ffmpeg_sha256": digest(Path(ffmpeg))}
-    if spec["id"] == BACKGROUND_LAUNCH:
+    if is_unified(spec["id"]):
+        # No adjacent media for Finder to enqueue and no user-provided sidecars.
+        media = temporary.resolve() / "media"
+        media.mkdir(mode=0o700)
+        video = media / video.name
+        seconds = unified_driver().generate_movie(command, ffmpeg, video)
+        receipt["fixture"].update(seconds=seconds, **{video.name: digest(video)})
+    elif spec["id"] == BACKGROUND_LAUNCH:
         short_clip = video.with_name("landscape-hevc.mov")
         command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=3", "-t", "4",
@@ -1450,7 +1475,7 @@ def prepare_app(args, temporary, receipt):
                      "CARGO_TARGET_DIR": str(temporary / "cargo")})
         args.zip = build / ARCHIVE
     relocated = temporary / "relocated"
-    relocated.mkdir()
+    relocated.mkdir(mode=0o700)
     if args.zip:
         receipt["app_zip_sha256"] = digest(args.zip)
         command("ditto", "-x", "-k", args.zip, relocated)
@@ -1468,6 +1493,11 @@ def prepare_app(args, temporary, receipt):
         raise ValueError("Unexpected bundle identifier")
     if plist.get("OKPPackageKind") != "ZIP preview":
         raise ValueError("The packaged app is missing the ZIP delivery marker")
+    if is_unified(args.scenario) and (
+            plist.get("OKPUpdateSigningMode") not in {"ad-hoc", "self-signed"}
+            or plist.get("CFBundleExecutable") != executable.name
+            or executable.resolve(strict=True) != temporary.resolve() / "relocated/OK Player.app/Contents/MacOS/ok-player"):
+        raise ValueError("Expected the executable inside the relocated OK Player ZIP")
     receipt["bundle_revision"] = plist["OKPSourceRevision"]
     receipt["bundle_source_sha"] = plist["OKPSourceSHA"]
     receipt["bundle_version"] = plist["CFBundleShortVersionString"]
@@ -3128,9 +3158,16 @@ def run_advanced_settings_appearance(executable, scenario, video, profile, outpu
     }
 
 
-def run_appearance(executable, scenario, video, temporary, output, appearance, negative_control, ffmpeg=None):
+def run_appearance(executable, scenario, video, temporary, output, appearance, negative_control, ffmpeg=None,
+                   source_sha=None):
     folder = output / appearance
     folder.mkdir()
+    if is_unified(scenario.stem):
+        try:
+            return unified_driver().run_hosted(executable, scenario, video, temporary, folder,
+                                               appearance, ffmpeg, source_sha)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            return {"appearance": appearance, "status": "error", "error": str(error)}
     profile = temporary / appearance
     for subdir in ("data", "config", "cache", "pictures"):
         (profile / subdir).mkdir(parents=True)
@@ -3275,10 +3312,17 @@ def main():
         if platform.system() != "Darwin" or platform.machine() != "arm64":
             receipt["status"] = "blocked_environment"
             raise ValueError("This AppKit verifier requires Apple Silicon macOS")
+        if is_unified(args.scenario) and (
+                not args.zip or not args.source_sha or len(args.source_sha) != 40
+                or any(char not in "0123456789abcdef" for char in args.source_sha)):
+            raise ValueError("Unified hosted verification requires --zip and the full --source-sha")
         if not args.ffmpeg:
             raise ValueError("Set OKP_VERIFY_FFMPEG to the pinned ffmpeg executable")
-        with tempfile.TemporaryDirectory(prefix="okp-verify-") as work:
-            temporary = Path(work)
+        parent = None
+        if is_unified(args.scenario):
+            parent = command("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR", capture_output=True, text=True).stdout.strip()
+        with tempfile.TemporaryDirectory(prefix="okp-verify-", dir=parent) as work:
+            temporary = Path(work).resolve() if parent else Path(work)
             executable = prepare_app(args, temporary, receipt)
             if spec["id"] == "about-identity" and not args.negative_control:
                 receipt["about_expected"] = about_expected(executable, receipt)
@@ -3299,7 +3343,7 @@ def main():
                         "/Support/lsregister", "-f", executable.parents[2])
             for appearance in spec["appearances"]:
                 result = run_appearance(executable, scenario, video, temporary, output, appearance,
-                                        args.negative_control, ffmpeg=args.ffmpeg)
+                                        args.negative_control, ffmpeg=args.ffmpeg, source_sha=args.source_sha)
                 if result["status"] in {"passed", "failed"}:
                     if result.get("source_sha") != receipt["bundle_source_sha"]:
                         result.update(status="error", error="Running bundle SHA differed from the relocated package")

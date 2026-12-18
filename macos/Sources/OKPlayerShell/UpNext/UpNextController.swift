@@ -40,7 +40,6 @@ final class UpNextController: NSObject {
     var verifyAutoAdvanceDisabled = false
     var verifyChapterArrowsDisabled = false
     var verifyIntervalMarkersDisabled = false
-    var verifyBookmarkPrivateGuardDisabled = false
     private(set) var lastChaptersActionResult: ChaptersActionResult?
     private weak var standardRoot: NSView?
     private weak var standardBar: NSView?
@@ -62,16 +61,6 @@ final class UpNextController: NSObject {
             if self.verifyMovesDisabled, case .playlist(action: .move) = command { return }
             if self.verifyClearDisabled, case .playlist(action: .clearQueue) = command { return }
             if self.verifyAutoAdvanceDisabled, case .playlist(action: .setAutoAdvance) = command { return }
-            if self.verifyBookmarkPrivateGuardDisabled,
-               case .chapters(action: .addBookmark) = command,
-               self.panel.chaptersView.privateSession {
-                // Negative control: temporarily bypass private session to prove the verifier catches leaky writes.
-                _ = self.dispatch?(.history(action: .setPrivate(enabled: false)))
-                self.send(command)
-                _ = self.dispatch?(.history(action: .setPrivate(enabled: true)))
-                self.refreshChapters()
-                return
-            }
             self.send(command)
         }
         panel.onAddFiles = { [weak self] in self?.presentAddFiles(mode: .append) }
