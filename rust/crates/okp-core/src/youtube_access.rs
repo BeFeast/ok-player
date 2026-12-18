@@ -754,9 +754,6 @@ pub struct RecoveryOutcome {
     pub rotated_cookies: Vec<WebCookie>,
 }
 
-/// True when the chain goes on after `error` at `step`. The first step goes on
-/// only past the bot wall; later steps go on past anything but a cancel, a
-/// timeout or a missing tool, since a client set may fail differently.
 /// Whether YouTube serves a resolved stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamCheck {
@@ -876,12 +873,14 @@ fn probe_statuses(stream: &ResolvedUrlStream, timeout: Duration) -> Vec<Option<u
     })
 }
 
+/// True when the chain goes on after `error` at `step`. A timeout is not
+/// terminal: another client set may answer faster, so the chain falls back
+/// instead of ending the open (#1345). Only a cancel or a missing tool stops
+/// it at once; other failures on the first step are reported as-is.
 fn continues_after(step: AccessStep, error: &UrlResolveError) -> bool {
     match error {
-        UrlResolveError::BotWall { .. } => true,
-        UrlResolveError::Cancelled | UrlResolveError::TimedOut | UrlResolveError::ToolMissing => {
-            false
-        }
+        UrlResolveError::BotWall { .. } | UrlResolveError::TimedOut => true,
+        UrlResolveError::Cancelled | UrlResolveError::ToolMissing => false,
         _ => step != AccessStep::Default,
     }
 }
@@ -901,13 +900,17 @@ pub fn resolve_with_recovery(
     material: &AccessMaterial,
     mut started: impl FnMut(AccessStep),
 ) -> RecoveryOutcome {
-    let plain = |extra: &[String]| {
+    // After a timeout the fallback steps get half the previous budget, so a
+    // chain of slow steps stays bounded instead of costing a full timeout
+    // per step (#1345).
+    let mut step_timeout = timeout;
+    let plain = |extra: &[String], timeout: Duration| {
         url_resolver::resolve_with_yt_dlp_args(executable, url, format, timeout, control, extra)
     };
     if !youtube_open::is_youtube_url(url) {
         started(AccessStep::Default);
         return RecoveryOutcome {
-            result: plain(&[]),
+            result: plain(&[], timeout),
             tried: vec![AccessStep::Default],
             rotated_cookies: Vec::new(),
         };
@@ -934,9 +937,9 @@ pub fn resolve_with_recovery(
             _ => Ok(stream),
         }
     };
-    let run = |extra: &[String]| {
+    let run = |extra: &[String], timeout: Duration| {
         let args: Vec<String> = material.js_runtime.iter().chain(extra).cloned().collect();
-        checked(plain(&args))
+        checked(plain(&args, timeout))
     };
     for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
         if jump_to_signed_in && step != AccessStep::SignedIn {
@@ -946,27 +949,27 @@ pub fn resolve_with_recovery(
         let result = match step {
             AccessStep::Default => {
                 started(step);
-                checked(plain(&[]))
+                checked(plain(&[], step_timeout))
             }
             AccessStep::JsRuntime => {
                 if material.js_runtime.is_empty() {
                     continue;
                 }
                 started(step);
-                run(&[])
+                run(&[], step_timeout)
             }
             AccessStep::AlternativeClients => {
                 started(step);
-                run(&alternative_clients_args())
+                run(&alternative_clients_args(), step_timeout)
             }
             AccessStep::PoToken => {
                 let Some(token) = material.po_token.as_ref() else {
                     continue;
                 };
                 started(step);
-                match run(&po_token_args(token, false)) {
+                match run(&po_token_args(token, false), step_timeout) {
                     Err(UrlResolveError::BotWall { .. }) if token.session_token.is_some() => {
-                        run(&po_token_args(token, true))
+                        run(&po_token_args(token, true), step_timeout)
                     }
                     other => other,
                 }
@@ -978,7 +981,7 @@ pub fn resolve_with_recovery(
                         Ok(file) => {
                             let mut args = vec!["--cookies".to_owned()];
                             args.push(file.path().to_string_lossy().into_owned());
-                            let result = run(&args);
+                            let result = run(&args, step_timeout);
                             if let Ok(after) = file.read_back() {
                                 rotated = rotated_cookies(cookies, &after);
                             }
@@ -1000,7 +1003,10 @@ pub fn resolve_with_recovery(
                                         .to_owned(),
                                 })
                             } else {
-                                run(&["--cookies-from-browser".to_owned(), spec.to_owned()])
+                                run(
+                                    &["--cookies-from-browser".to_owned(), spec.to_owned()],
+                                    step_timeout,
+                                )
                             }
                         }
                         ExternalCookies::File(path) => match fs::read_to_string(path) {
@@ -1021,7 +1027,7 @@ pub fn resolve_with_recovery(
                                                 "--cookies".to_owned(),
                                                 file.path().to_string_lossy().into_owned(),
                                             ];
-                                            let result = run(&args);
+                                            let result = run(&args, step_timeout);
                                             drop(file);
                                             result
                                         }
@@ -1070,6 +1076,9 @@ pub fn resolve_with_recovery(
                 last_error = Some(error);
             }
             Err(error) if continues_after(step, &error) => {
+                if matches!(error, UrlResolveError::TimedOut) {
+                    step_timeout = (step_timeout / 2).max(Duration::from_millis(1));
+                }
                 if let UrlResolveError::BotWall { detail, .. } = &error
                     && bot_wall.is_none()
                 {

@@ -121,6 +121,11 @@ struct Prefetch {
 }
 
 impl Prefetch {
+    /// True while the resolve is still running (no outcome taken yet).
+    fn in_flight(&self) -> bool {
+        self.finished.is_none()
+    }
+
     /// True once the resolve is over and gave a stream.
     fn resolved(&self) -> bool {
         self.finished
@@ -1085,11 +1090,13 @@ impl SessionUrlResolver {
             .prefetch
             .as_ref()
             .is_some_and(|prefetch| adoptable(prefetch, PREFETCH_MAX_AGE));
-        // The queue's prefetch is adopted only once it has resolved. One still
-        // running (often slowed by the playback it ran beside) or one that
-        // failed would make this open wait for it and then resolve anyway, so
-        // the open resolves now instead: speculation never makes Next or an
-        // end-of-file advance slower than a cold open.
+        // The queue's prefetch is adopted once it has resolved, and also
+        // while it is still resolving the very track being opened (#1345):
+        // discarding it on Next would throw away the time already spent and
+        // start a second, competing `yt-dlp` run for the same page. A
+        // finished-but-failed prefetch is not adopted; the open resolves
+        // cold instead (see `spawn_with`, which falls back on a failed
+        // adopted outcome).
         let queue_target = !dialog
             && self
                 .queue_prefetch
@@ -1097,7 +1104,8 @@ impl SessionUrlResolver {
                 .is_some_and(|prefetch| urls_match_for_prefetch(&prefetch.url, &original_url));
         let queued = queue_target
             && self.queue_prefetch.as_ref().is_some_and(|prefetch| {
-                prefetch.resolved() && adoptable(prefetch, QUEUE_PREFETCH_MAX_AGE)
+                (prefetch.resolved() || prefetch.in_flight())
+                    && adoptable(prefetch, QUEUE_PREFETCH_MAX_AGE)
             });
         // The dialog's prefetch belongs to that dialog's open: any other open
         // ends it. The queue's prefetch stays for the queue to retarget unless
@@ -2358,11 +2366,10 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         wait_for(|| calls().contains(queued).then_some(()));
     }
 
-    /// Linux Beta gate of aa48ea33: Next adopted a queue prefetch that was
-    /// still running beside playback; when it timed out, the open only then
-    /// started its own resolve, and the track took longer than a cold open.
+    /// #1345: Next adopts a queue prefetch that is still resolving its
+    /// track instead of discarding it and starting a competing cold run.
     #[test]
-    fn an_open_never_waits_for_an_unfinished_queue_prefetch() {
+    fn an_open_adopts_an_unfinished_queue_prefetch() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-queue-prefetch-unfinished");
         let executable = directory.path().join("yt-dlp");
         fs::write(
@@ -2385,16 +2392,21 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable.clone());
 
-        // The prefetch of the next track hangs; Next does not wait for it.
+        // The prefetch of the next track is still running; Next adopts it.
         resolver.prefetch_queue(Some(second));
         wait_for(|| calls().contains("fixture0002").then_some(()));
         assert!(!resolver.queue_prefetch_ready());
         resolver.start(executable.clone(), second.to_owned(), None, 8);
-        assert_eq!(resolver.queue_prefetch_url(), None, "the open ends it");
+        assert_eq!(resolver.queue_prefetch_url(), None, "the open adopts it");
+        fs::write(directory.path().join("proceed"), "").unwrap();
         let opened = wait_for(|| resolver.poll());
         assert_eq!(opened.request_id, 8);
         assert_eq!(opened.outcome.unwrap().title.as_deref(), Some("Full"));
-        assert_eq!(calls().lines().count(), 2, "the open resolved itself");
+        assert_eq!(
+            calls().lines().count(),
+            1,
+            "the open reused the in-flight prefetch instead of a second run"
+        );
 
         // A prefetch that has resolved is adopted without another run.
         resolver.prefetch_queue(Some(third));
@@ -2403,8 +2415,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         let adopted = wait_for(|| resolver.poll());
         assert_eq!(adopted.request_id, 9);
         assert_eq!(adopted.outcome.unwrap().title.as_deref(), Some("Full"));
-        assert_eq!(calls().lines().count(), 3, "the open adopted the prefetch");
-        fs::write(directory.path().join("proceed"), "").unwrap();
+        assert_eq!(calls().lines().count(), 2, "the open adopted the prefetch");
     }
 
     #[test]

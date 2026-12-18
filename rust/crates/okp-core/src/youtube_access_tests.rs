@@ -330,6 +330,12 @@ wall() {
   printf "ERROR: [youtube] yAOEZbQL2H0: Sign in to confirm you\342\200\231re not a bot. Use --cookies-from-browser or --cookies for the authentication.\n" >&2
   exit 1
 }
+if [ -f "$dir/timeout-first" ]; then
+  case "$*" in
+    *"player_client=tv,android_vr,"*) ;;
+    *) sleep 3 ;;
+  esac
+fi
 cookies=""
 prev=""
 for arg in "$@"; do
@@ -395,17 +401,18 @@ wall
             self.root.path().join("cookies")
         }
 
-        fn resolve(
+        fn resolve_with_timeout(
             &self,
             url: &str,
             start: AccessStep,
             material: AccessMaterial,
+            timeout: Duration,
         ) -> RecoveryOutcome {
             resolve_with_recovery(
                 &self.executable,
                 url,
                 "best",
-                Duration::from_secs(10),
+                timeout,
                 &Arc::new(ResolveControl::new()),
                 start,
                 &AccessMaterial {
@@ -414,6 +421,15 @@ wall
                 },
                 |_| {},
             )
+        }
+
+        fn resolve(
+            &self,
+            url: &str,
+            start: AccessStep,
+            material: AccessMaterial,
+        ) -> RecoveryOutcome {
+            self.resolve_with_timeout(url, start, material, Duration::from_secs(10))
         }
     }
 
@@ -445,6 +461,32 @@ wall
         assert!(calls[1].contains(&format!(
             "youtube:player_client={ALTERNATIVE_PLAYER_CLIENTS}"
         )));
+    }
+
+    #[test]
+    fn a_timed_out_default_step_falls_back_to_alternative_clients() {
+        let fake = Fake::new();
+        fake.enable("timeout-first");
+        fake.enable("alternative-works");
+        let outcome = fake.resolve_with_timeout(
+            URL,
+            AccessStep::Default,
+            AccessMaterial::default(),
+            Duration::from_millis(300),
+        );
+        assert_eq!(
+            outcome
+                .result
+                .expect("fallback after timeout plays it")
+                .title
+                .as_deref(),
+            Some("Recovered")
+        );
+        assert_eq!(
+            outcome.tried,
+            [AccessStep::Default, AccessStep::AlternativeClients]
+        );
+        assert_eq!(fake.calls().len(), 2);
     }
 
     #[test]
