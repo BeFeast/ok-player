@@ -230,11 +230,6 @@ pub(crate) fn active_palette() -> ResolvedPalette {
     decode_palette(ACTIVE_PALETTE.load(Ordering::Relaxed))
 }
 
-/// Colour for Cairo drawings matching the current active resolved palette (Light or Dark).
-pub(crate) fn active_surface_color(role: &str) -> Rgb {
-    palette_color(active_palette(), role)
-}
-
 /// Colour from the active dark palette for over-video cinema glass chrome.
 pub(crate) fn active_dark_surface_color(role: &str) -> Rgb {
     palette_color(

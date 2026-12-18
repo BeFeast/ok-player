@@ -8,7 +8,6 @@
 use super::*;
 use okp_core::jellyfin::Jellyfin;
 use okp_core::media_lanes::MediaLane;
-use okp_core::playlist::QueueInsertMode;
 use serde_json::{Value, json};
 use std::rc::Weak;
 
