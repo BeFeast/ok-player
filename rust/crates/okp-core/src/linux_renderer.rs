@@ -71,6 +71,23 @@ pub const fn allow_wayland_vaapi_interop(
     render_device_accessible && !software_gl_forced
 }
 
+/// Whether a Wayland video backend request should take the automatic path,
+/// including its no-DRI software surface and GtkGLArea fallback.
+///
+/// An explicit native request can only start when
+/// [`allow_wayland_vaapi_interop`] holds. Otherwise the plane refuses to start
+/// and the launch item is dropped without an error. On Mesa software EGL, the
+/// older plane aborted the process from the render thread's buffer swap (#1174).
+/// The check is deterministic before GTK builds the window, so such a request
+/// takes the automatic path instead.
+pub const fn wayland_backend_uses_automatic_path(
+    native_requested: bool,
+    automatic: bool,
+    native_interop_allowed: bool,
+) -> bool {
+    automatic || (native_requested && !native_interop_allowed)
+}
+
 /// Whether the native Wayland plane should hand video to mpv's `dmabuf-wayland`
 /// output rather than to the OpenGL render API.
 ///
@@ -236,6 +253,49 @@ mod tests {
         assert!(mode.requires_software_surface());
         assert_eq!(mode.mpv_hwdec_override(), Some("no"));
         assert!(mode.environment_overrides().is_empty());
+    }
+
+    #[test]
+    fn wayland_without_dri_never_starts_the_native_plane() {
+        // #1174: headless GNOME Wayland, no /dev/dri, LIBGL_ALWAYS_SOFTWARE.
+        for software_gl_forced in [false, true] {
+            let interop = allow_wayland_vaapi_interop(false, software_gl_forced);
+            for (native_requested, automatic) in [(true, true), (true, false)] {
+                let automatic_path =
+                    wayland_backend_uses_automatic_path(native_requested, automatic, interop);
+                assert!(automatic_path, "native={native_requested} auto={automatic}");
+                assert_eq!(
+                    select_linux_renderer(false, false, automatic_path),
+                    LinuxRendererMode::WaylandSoftwareNoDri
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_backend_requests_survive_when_they_can_start() {
+        // Hardware Wayland keeps an explicit native plane.
+        assert!(!wayland_backend_uses_automatic_path(
+            true,
+            false,
+            allow_wayland_vaapi_interop(true, false)
+        ));
+        // An explicit GtkGLArea request is honored with or without DRI.
+        for interop in [false, true] {
+            assert!(!wayland_backend_uses_automatic_path(false, false, interop));
+        }
+        // Forced software GL with a render node uses the automatic native
+        // attempt and falls back to GtkGLArea; no software surface is chosen.
+        let automatic_path = wayland_backend_uses_automatic_path(
+            true,
+            false,
+            allow_wayland_vaapi_interop(true, true),
+        );
+        assert!(automatic_path);
+        assert_eq!(
+            select_linux_renderer(false, true, automatic_path),
+            LinuxRendererMode::Automatic
+        );
     }
 
     #[test]
