@@ -8,6 +8,7 @@
 use super::*;
 use okp_core::jellyfin::Jellyfin;
 use okp_core::media_lanes::MediaLane;
+use okp_core::playlist::QueueInsertMode;
 use serde_json::{Value, json};
 use std::rc::Weak;
 
@@ -17,9 +18,21 @@ const ARTWORK_BATCH: usize = 6;
 const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
 const COVER_WIDTH: i32 = 150;
 const COVER_HEIGHT: i32 = 222;
+const HOME_MOVIE_LIMIT: usize = 10;
 
 /// What happened after a Library item started playing, so the surface can get out of the way.
 pub(crate) type PlayedHandler = Rc<dyn Fn(MediaLane)>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct HomeMovieItem {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) year: Option<u64>,
+    pub(crate) duration: Option<f64>,
+    pub(crate) position: Option<f64>,
+}
+
+pub(crate) type HomeMoviesHandler = Rc<dyn Fn(&[HomeMovieItem], &HashMap<String, gdk::Texture>)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LibrarySort {
@@ -214,6 +227,7 @@ struct Model {
     path: Vec<Folder>,
     /// Overview shelves: Continue Watching, then Recently Added.
     overview: Vec<Value>,
+    home_movies: Vec<HomeMovieItem>,
     textures: HashMap<String, gdk::Texture>,
     requested_art: HashSet<String>,
     sort: LibrarySort,
@@ -246,7 +260,10 @@ pub(crate) struct LibrarySurface {
     /// Bumps on every sign-in, sign-out and navigation; stale replies are dropped.
     epoch: Cell<u64>,
     restored: Cell<bool>,
+    silent_restoring: Cell<bool>,
+    pending_collection: RefCell<Option<String>>,
     on_played: RefCell<Option<PlayedHandler>>,
+    on_home_movies: RefCell<Option<HomeMoviesHandler>>,
     me: RefCell<Weak<LibrarySurface>>,
 }
 
@@ -377,11 +394,12 @@ impl LibrarySurface {
         let grid = gtk::FlowBox::new();
         grid.add_css_class("okp-music-grid-host");
         grid.set_selection_mode(gtk::SelectionMode::None);
-        grid.set_homogeneous(true);
+        grid.set_homogeneous(false);
         grid.set_valign(gtk::Align::Start);
+        grid.set_min_children_per_line(3);
+        grid.set_max_children_per_line(8);
         grid.set_column_spacing(16);
         grid.set_row_spacing(18);
-        grid.set_max_children_per_line(12);
         let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         grid_box.append(&grid);
         let more_button = gtk::Button::with_label("Load more");
@@ -437,7 +455,10 @@ impl LibrarySurface {
             model: RefCell::new(Model::default()),
             epoch: Cell::new(0),
             restored: Cell::new(false),
+            silent_restoring: Cell::new(false),
+            pending_collection: RefCell::new(None),
             on_played: RefCell::new(None),
+            on_home_movies: RefCell::new(None),
             me: RefCell::new(Weak::new()),
         });
         *surface.me.borrow_mut() = Rc::downgrade(&surface);
@@ -513,9 +534,148 @@ impl LibrarySurface {
         *self.on_played.borrow_mut() = Some(handler);
     }
 
+    pub(crate) fn set_on_home_movies(&self, handler: HomeMoviesHandler) {
+        *self.on_home_movies.borrow_mut() = Some(handler);
+        self.notify_home_movies();
+    }
+
+    pub(crate) fn connected_summary(&self) -> Option<(String, String)> {
+        let user = self.model.borrow().user.clone()?;
+        let server = load_saved_session()
+            .map(|s| s.server)
+            .unwrap_or_else(|| self.server_entry.text().trim().to_owned());
+        Some((user, server))
+    }
+
+    pub(crate) fn has_saved_session() -> bool {
+        load_saved_session().is_some()
+    }
+
+    pub(crate) fn saved_session_server() -> Option<String> {
+        load_saved_session().map(|saved| saved.server)
+    }
+
+    pub(crate) fn open_collection(&self, collection: &str) {
+        if self.model.borrow().user.is_none() {
+            *self.pending_collection.borrow_mut() = Some(collection.to_owned());
+            self.shown();
+            return;
+        }
+        let target = {
+            let model = self.model.borrow();
+            model
+                .roots
+                .iter()
+                .find(|root| {
+                    root["title"]
+                        .as_str()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(collection))
+                })
+                .or_else(|| {
+                    model.roots.iter().find(|root| {
+                        root["collection"]
+                            .as_str()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(collection))
+                    })
+                })
+                .cloned()
+        };
+        if let Some(root) = target
+            && let Some(id) = root["id"].as_str()
+        {
+            let folder = Folder {
+                root: id.to_owned(),
+                id: id.to_owned(),
+                title: root["title"].as_str().unwrap_or("Library").to_owned(),
+                music: is_music_collection(&root),
+                entries: Vec::new(),
+                next: Some(0),
+            };
+            self.epoch.set(self.epoch.get() + 1);
+            self.model.borrow_mut().path = vec![folder];
+            self.load_more();
+        } else {
+            self.show_overview();
+        }
+    }
+
+    pub(crate) fn play_home_movie(&self, id: String, resume_at: f64) {
+        self.play_video_with_resume(id, None, resume_at);
+    }
+
+    /// Quietly restore a saved sign-in on startup so Home's `Movies ›` shelf and Overview are
+    /// ready without forcing the user onto the Library tab first.
+    pub(crate) fn auto_restore_and_fetch_home_movies(&self) {
+        if self.state.borrow().private_session
+            || self.model.borrow().user.is_some()
+            || self.restored.get()
+            || self.silent_restoring.get()
+        {
+            return;
+        }
+        let Some(saved) = load_saved_session() else {
+            return;
+        };
+        self.restored.set(true);
+        self.silent_restoring.set(true);
+        self.server_entry.set_text(&saved.server);
+        let epoch = self.epoch.get();
+        self.send(
+            json!({"action":"restore","server":saved.server,"credential":saved.credential}),
+            move |me, reply| {
+                me.silent_restoring.set(false);
+                if me.epoch.get() != epoch {
+                    return;
+                }
+                if reply["expired"] == true {
+                    forget_saved_session();
+                    me.restored.set(false);
+                    if me.content.visible_child_name().as_deref() == Some("connecting") {
+                        me.content.set_visible_child_name("signin");
+                        me.set_notice(Some(
+                            "Your saved Jellyfin sign-in has expired. Sign in again.",
+                        ));
+                    }
+                    return;
+                }
+                match reply["user"].as_str() {
+                    Some(user) => {
+                        let interactive =
+                            me.content.visible_child_name().as_deref() == Some("connecting");
+                        me.apply_visibility_mode(user.to_owned(), false, !interactive);
+                    }
+                    None => {
+                        me.restored.set(false);
+                        if me.content.visible_child_name().as_deref() == Some("connecting") {
+                            me.content.set_visible_child_name("signin");
+                            me.set_notice(Some(&format!(
+                                "{} Your sign-in is still saved.",
+                                reply["error"]
+                                    .as_str()
+                                    .unwrap_or("Couldn’t reconnect to Jellyfin.")
+                            )));
+                        }
+                    }
+                }
+            },
+        );
+    }
+
     /// The Library page became visible: restore a saved sign-in once.
     pub(crate) fn shown(&self) {
-        if self.restored.replace(true) || self.model.borrow().user.is_some() {
+        if self.model.borrow().user.is_some() {
+            self.content.set_visible_child_name("browse");
+            if let Some(pending) = self.pending_collection.borrow_mut().take() {
+                self.open_collection(&pending);
+            }
+            return;
+        }
+        if self.silent_restoring.get() {
+            self.set_notice(None);
+            self.content.set_visible_child_name("connecting");
+            return;
+        }
+        if self.restored.replace(true) {
             return;
         }
         if self.state.borrow().private_session {
@@ -688,6 +848,10 @@ impl LibrarySurface {
 
     /// Apply the content policy, then load the libraries. Required after every sign-in.
     fn apply_visibility(&self, user: String, remember: bool) {
+        self.apply_visibility_mode(user, remember, false);
+    }
+
+    fn apply_visibility_mode(&self, user: String, remember: bool, quiet: bool) {
         let private = self.state.borrow().private_session;
         let mut request = json!({
             "action":"visibility","show_adult":false,"private_libraries":[],"libraries":true,
@@ -701,14 +865,17 @@ impl LibrarySurface {
                 return;
             }
             if reply["error"].is_string() || reply["expired"] == true {
-                if me.model.borrow().user.is_none() {
-                    me.content.set_visible_child_name("signin");
+                me.restored.set(false);
+                if !quiet {
+                    if me.model.borrow().user.is_none() {
+                        me.content.set_visible_child_name("signin");
+                    }
+                    me.set_notice(Some(
+                        reply["error"]
+                            .as_str()
+                            .unwrap_or("Couldn’t verify access to your library."),
+                    ));
                 }
-                me.set_notice(Some(
-                    reply["error"]
-                        .as_str()
-                        .unwrap_or("Couldn’t verify access to your library."),
-                ));
                 return;
             }
             let roots = reply["libraries"].as_array().cloned().unwrap_or_default();
@@ -723,7 +890,11 @@ impl LibrarySurface {
             me.account_label.set_text(&format!("Jellyfin · {user}"));
             me.content.set_visible_child_name("browse");
             me.render_sidebar();
-            me.show_overview();
+            if let Some(pending) = me.pending_collection.borrow_mut().take() {
+                me.open_collection(&pending);
+            } else {
+                me.show_overview();
+            }
             if remember && !private {
                 me.remember_sign_in();
             }
@@ -833,19 +1004,130 @@ impl LibrarySurface {
             me.send(json!({"action":"recent"}), move |me, reply| {
                 if me.epoch.get() == epoch {
                     me.append_overview(&reply);
+                    me.fetch_home_movies_fallback(epoch);
                 }
             });
         });
     }
 
+    fn fetch_home_movies_fallback(&self, epoch: u64) {
+        let (need_more, movies_root_id) = {
+            let model = self.model.borrow();
+            let id = model
+                .roots
+                .iter()
+                .find(|r| {
+                    r["title"]
+                        .as_str()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("Movies"))
+                })
+                .or_else(|| {
+                    model.roots.iter().find(|r| {
+                        r["collection"]
+                            .as_str()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("movies"))
+                    })
+                })
+                .and_then(|r| r["id"].as_str())
+                .map(str::to_owned);
+            (model.home_movies.len() < HOME_MOVIE_LIMIT, id)
+        };
+        let Some(root_id) = movies_root_id.filter(|_| need_more) else {
+            return;
+        };
+        self.send(
+            json!({"action":"children","root":root_id,"parent":root_id,"offset":0}),
+            move |me, reply| {
+                if me.epoch.get() != epoch {
+                    return;
+                }
+                let entries = reply["entries"].as_array().cloned().unwrap_or_default();
+                let mut movie_art_ids = Vec::new();
+                {
+                    let mut model = me.model.borrow_mut();
+                    for entry in entries {
+                        if model.home_movies.len() >= HOME_MOVIE_LIMIT {
+                            break;
+                        }
+                        if entry["folder"] == true {
+                            continue;
+                        }
+                        let video = entry["video"]
+                            .as_object()
+                            .map(|_| &entry["video"])
+                            .unwrap_or(&entry);
+                        let Some(id) = video["id"].as_str().or_else(|| entry["id"].as_str()) else {
+                            continue;
+                        };
+                        if model.home_movies.iter().any(|m| m.id == id) {
+                            continue;
+                        }
+                        let title = video["title"]
+                            .as_str()
+                            .or_else(|| entry["title"].as_str())
+                            .or_else(|| entry["name"].as_str())
+                            .unwrap_or("Movie")
+                            .to_owned();
+                        let has_art = entry["artwork"] == true || video["artwork"] == true;
+                        let movie = HomeMovieItem {
+                            id: id.to_owned(),
+                            title,
+                            year: video["year"].as_u64().or_else(|| entry["year"].as_u64()),
+                            duration: video["duration"]
+                                .as_f64()
+                                .or_else(|| entry["duration"].as_f64()),
+                            position: video["position"]
+                                .as_f64()
+                                .or_else(|| entry["position"].as_f64()),
+                        };
+                        if has_art && !model.textures.contains_key(&movie.id) {
+                            movie_art_ids.push(movie.id.clone());
+                        }
+                        model.home_movies.push(movie);
+                    }
+                }
+                if !movie_art_ids.is_empty() {
+                    me.fetch_artwork(movie_art_ids);
+                }
+                me.notify_home_movies();
+            },
+        );
+    }
+
     fn append_overview(&self, reply: &Value) {
-        if let Some(error) = reply["error"].as_str() {
+        if let Some(error) = reply["error"].as_str()
+            && self.content.visible_child_name().as_deref() == Some("browse")
+        {
             self.set_notice(Some(error));
         }
         let items = reply["items"].as_array().cloned().unwrap_or_default();
+        let mut movie_art_ids = Vec::new();
         {
             let mut model = self.model.borrow_mut();
             for item in items {
+                let kind = item["kind"].as_str().unwrap_or("");
+                if kind == "Movie"
+                    && model.home_movies.len() < HOME_MOVIE_LIMIT
+                    && let Some(id) = item["id"].as_str()
+                    && !model.home_movies.iter().any(|m| m.id == id)
+                {
+                    let title = item["title"]
+                        .as_str()
+                        .or_else(|| item["name"].as_str())
+                        .unwrap_or("Movie")
+                        .to_owned();
+                    let movie = HomeMovieItem {
+                        id: id.to_owned(),
+                        title,
+                        year: item["year"].as_u64(),
+                        duration: item["duration"].as_f64(),
+                        position: item["position"].as_f64(),
+                    };
+                    if item["artwork"] == true {
+                        movie_art_ids.push(movie.id.clone());
+                    }
+                    model.home_movies.push(movie);
+                }
                 if !model.overview.iter().any(|seen| seen["id"] == item["id"]) {
                     // Shelf rows are videos: present them like a folder entry with a video.
                     model.overview.push(json!({
@@ -860,6 +1142,18 @@ impl LibrarySurface {
             }
         }
         self.render_grid();
+        if !movie_art_ids.is_empty() {
+            self.fetch_artwork(movie_art_ids);
+        }
+        self.notify_home_movies();
+    }
+
+    fn notify_home_movies(&self) {
+        let handler = self.on_home_movies.borrow().clone();
+        if let Some(handler) = handler {
+            let model = self.model.borrow();
+            handler(&model.home_movies, &model.textures);
+        }
     }
 
     fn load_more(&self) {
@@ -1042,17 +1336,29 @@ impl LibrarySurface {
         }
         let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
         column.add_css_class("okp-music-card");
+        column.set_size_request(COVER_WIDTH, -1);
+        column.set_halign(gtk::Align::Start);
+        column.set_valign(gtk::Align::Start);
+        let cover_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        cover_frame.add_css_class("okp-music-card-cover");
+        cover_frame.add_css_class("okp-library-cover");
+        cover_frame.set_size_request(COVER_WIDTH, COVER_HEIGHT);
+        cover_frame.set_halign(gtk::Align::Start);
+        cover_frame.set_valign(gtk::Align::Start);
+        cover_frame.set_hexpand(false);
+        cover_frame.set_vexpand(false);
+        cover_frame.set_overflow(gtk::Overflow::Hidden);
         let cover = gtk::Picture::new();
-        cover.add_css_class("okp-music-card-cover");
-        cover.add_css_class("okp-library-cover");
-        cover.set_size_request(COVER_WIDTH, COVER_HEIGHT);
+        cover.set_hexpand(true);
+        cover.set_vexpand(true);
         cover.set_content_fit(gtk::ContentFit::Cover);
         cover.set_can_shrink(true);
         cover.set_widget_name(&id);
         if let Some(texture) = self.model.borrow().textures.get(&id) {
             cover.set_paintable(Some(texture));
         }
-        column.append(&cover);
+        cover_frame.append(&cover);
+        column.append(&cover_frame);
         let title = gtk::Label::new(Some(entry_title(entry)));
         title.add_css_class("okp-music-card-title");
         title.set_xalign(0.0);
@@ -1079,6 +1385,9 @@ impl LibrarySurface {
         column.append(&byline_label);
         let button = gtk::Button::new();
         button.add_css_class("okp-music-card-button");
+        button.set_halign(gtk::Align::Start);
+        button.set_valign(gtk::Align::Start);
+        button.set_hexpand(false);
         button.set_child(Some(&column));
         button.set_tooltip_text(Some(entry_title(entry)));
         if action == EntryAction::None {
@@ -1090,18 +1399,23 @@ impl LibrarySurface {
 
     fn connect_entry(&self, button: &gtk::Button, entry: Value, action: EntryAction) {
         let me = self.me.borrow().clone();
+        let resume_at = entry["video"]["position"]
+            .as_f64()
+            .or_else(|| entry["position"].as_f64())
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(0.0);
         button.connect_clicked(move |_| {
             let Some(me) = me.upgrade() else { return };
             match &action {
                 EntryAction::Open => me.open_folder(&entry),
-                EntryAction::Video(id) => me.play_video(id.clone(), None),
+                EntryAction::Video(id) => me.play_video_with_resume(id.clone(), None, resume_at),
                 EntryAction::Song => me.play_song(&entry),
                 EntryAction::None => {}
             }
         });
     }
 
-    fn play_video(&self, id: String, version: Option<String>) {
+    fn play_video_with_resume(&self, id: String, version: Option<String>, resume_at: f64) {
         let mut request = json!({"action":"play","id":id});
         if let Some(version) = &version {
             request["version"] = Value::String(version.clone());
@@ -1118,11 +1432,18 @@ impl LibrarySurface {
             if version.is_none()
                 && let Some(first) = reply["versions"][0]["id"].as_str()
             {
-                me.play_video(id.clone(), Some(first.to_owned()));
+                me.play_video_with_resume(id.clone(), Some(first.to_owned()), resume_at);
                 return;
             }
+            let pos = reply["position"]
+                .as_f64()
+                .or_else(|| reply["resumeAt"].as_f64())
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(resume_at);
             match reply["stream"].as_str() {
-                Some(stream) => me.start(MediaLane::Video, stream),
+                Some(stream) => {
+                    let _ = me.start_at(MediaLane::Video, stream, pos);
+                }
                 None => me.set_notice(Some("Could not open the original file from Jellyfin.")),
             }
         });
@@ -1139,31 +1460,87 @@ impl LibrarySurface {
             self.set_notice(Some("The album is still loading. Try again in a moment."));
             return;
         }
+        let song_ids: Vec<String> = album
+            .entries
+            .iter()
+            .filter(|row| row["folder"] != true)
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        let clicked_pos = song_ids.iter().position(|s| s == &id).unwrap_or(0);
+        let trailing_ids: Vec<String> = song_ids.into_iter().skip(clicked_pos + 1).collect();
+        let epoch = self.epoch.get();
+        let root_id = album.root.clone();
+        let album_id = album.id.clone();
+
         self.send(
-            json!({"action":"playmusic","root":album.root,"parent":album.id,"id":id}),
-            |me, reply| {
+            json!({"action":"playmusic","root":root_id.clone(),"parent":album_id.clone(),"id":id}),
+            move |me, reply| {
                 if let Some(error) = reply["error"].as_str() {
                     me.set_notice(Some(error));
                     return;
                 }
                 match reply["stream"].as_str() {
-                    Some(stream) => me.start(MediaLane::Music, stream),
+                    Some(stream) => {
+                        if me.start_at(MediaLane::Music, stream, 0.0) && !trailing_ids.is_empty() {
+                            me.enqueue_remaining_album_tracks(
+                                epoch,
+                                root_id,
+                                album_id,
+                                trailing_ids,
+                                0,
+                            );
+                        }
+                    }
                     None => me.set_notice(Some("This song is no longer available.")),
                 }
             },
         );
     }
 
-    fn start(&self, lane: MediaLane, stream: &str) {
+    fn enqueue_remaining_album_tracks(
+        &self,
+        epoch: u64,
+        root_id: String,
+        album_id: String,
+        trailing_ids: Vec<String>,
+        offset: usize,
+    ) {
+        let Some(song_id) = trailing_ids.get(offset).cloned() else {
+            return;
+        };
+        if self.epoch.get() != epoch || self.state.borrow().lanes.active() != MediaLane::Music {
+            return;
+        }
+        self.send(
+            json!({"action":"playmusic","root":root_id.clone(),"parent":album_id.clone(),"id":song_id}),
+            move |me, reply| {
+                if me.epoch.get() != epoch || me.state.borrow().lanes.active() != MediaLane::Music {
+                    return;
+                }
+                if let Some(stream) = reply["stream"].as_str() {
+                    crate::playlist_ops::queue_playlist_items(
+                        &me.state,
+                        vec![PlaylistItem::Url(stream.to_owned())],
+                        QueueInsertMode::Append,
+                    );
+                }
+                me.enqueue_remaining_album_tracks(epoch, root_id, album_id, trailing_ids, offset + 1);
+            },
+        );
+    }
+
+    fn start_at(&self, lane: MediaLane, stream: &str, position: f64) -> bool {
         self.set_notice(None);
         let items = vec![PlaylistItem::Url(stream.to_owned())];
-        if crate::music_lane::start_lane(&self.state, lane, items, 0, 0.0) {
+        if crate::music_lane::start_lane(&self.state, lane, items, 0, position) {
             let handler = self.on_played.borrow().clone();
             if let Some(handler) = handler {
                 handler(lane);
             }
+            true
         } else {
             self.set_notice(Some("OK Player could not start this Jellyfin stream."));
+            false
         }
     }
 
@@ -1185,6 +1562,7 @@ impl LibrarySurface {
                     let Some(images) = reply["images"].as_object() else {
                         return;
                     };
+                    let mut movie_hit = false;
                     for (id, image) in images {
                         let Some(encoded) = image.as_str() else {
                             continue;
@@ -1194,13 +1572,19 @@ impl LibrarySurface {
                         else {
                             continue;
                         };
-                        me.model
-                            .borrow_mut()
-                            .textures
-                            .insert(id.clone(), texture.clone());
+                        {
+                            let mut model = me.model.borrow_mut();
+                            model.textures.insert(id.clone(), texture.clone());
+                            if model.home_movies.iter().any(|m| &m.id == id) {
+                                movie_hit = true;
+                            }
+                        }
                         if me.epoch.get() == epoch {
                             me.apply_texture(id, &texture);
                         }
+                    }
+                    if movie_hit {
+                        me.notify_home_movies();
                     }
                 },
             );
@@ -1263,11 +1647,15 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-library-quick-code { font-size: 15px; font-weight: 700; margin-top: 8px; }
         .okp-library-sidebar { padding: 14px 8px 10px 12px; }
         .okp-library-roots, .okp-library-roots > row { background: transparent; }
-        .okp-library-roots > row { border-radius: 8px; padding: 6px 8px; }
-        .okp-idle-canvas.is-light .okp-library-roots > row:selected { background: alpha(@okp_light_accent, 0.18); }
-        .okp-idle-canvas.is-dark .okp-library-roots > row:selected { background: alpha(@okp_dark_accent, 0.26); }
-        .okp-idle-canvas.is-light .okp-library-cover { background: alpha(@okp_light_border, 0.35); }
-        .okp-idle-canvas.is-dark .okp-library-cover { background: alpha(@okp_dark_border, 0.45); }
+        .okp-library-roots > row { border-radius: 8px; padding: 6px 10px; font-weight: 500; transition: background 120ms ease; }
+        .okp-idle-canvas.is-light .okp-library-roots > row:hover { background: alpha(@okp_light_text, 0.05); }
+        .okp-idle-canvas.is-dark .okp-library-roots > row:hover { background: alpha(@okp_dark_text, 0.07); }
+        .okp-idle-canvas.is-light .okp-library-roots > row:selected { background: @okp_light_selected; color: @okp_light_link; font-weight: 600; }
+        .okp-idle-canvas.is-dark .okp-library-roots > row:selected { background: @okp_dark_selected; color: @okp_dark_accent; font-weight: 600; }
+        .okp-library-cover { border-radius: 10px; }
+        .okp-idle-canvas.is-light .okp-library-cover { background: alpha(@okp_light_border, 0.35); border: 1px solid @okp_light_border_subtle; }
+        .okp-idle-canvas.is-dark .okp-library-cover { background: alpha(@okp_dark_border, 0.45); border: 1px solid @okp_dark_border_subtle; }
+        .okp-library-connecting { padding: 32px; }
 ";
 
 #[cfg(test)]

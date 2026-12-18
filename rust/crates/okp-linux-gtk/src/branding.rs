@@ -1,9 +1,17 @@
 use super::*;
-use okp_core::branding::{
-    CANONICAL_FULL_MARK, FullMarkGeometry, MARK_O_CENTER, MARK_O_RADIUS, MARK_STEM_HEIGHT,
-    MARK_STEM_RADIUS, MARK_STEM_Y, MARK_TRIANGLE_APEX_Y, MARK_TRIANGLE_X, MARK_VIEWBOX_HEIGHT,
-    MARK_VIEWBOX_WIDTH, full_mark_for_icon_size,
-};
+use okp_core::branding::{CANONICAL_FULL_MARK, FullMarkGeometry, full_mark_for_icon_size};
+
+const MODERN_VIEWBOX_WIDTH: f64 = 124.0;
+const MODERN_VIEWBOX_HEIGHT: f64 = 96.0;
+const MODERN_FRAME_TICKS: [(f64, f64, f64, f64); 5] = [
+    (14.0, 43.5, 5.5, 9.0),
+    (22.0, 41.0, 5.5, 14.0),
+    (31.0, 38.0, 5.5, 20.0),
+    (40.5, 34.0, 5.5, 28.0),
+    (51.0, 30.0, 5.5, 36.0),
+];
+const MODERN_TILE_TICK_OPACITY: [f64; 5] = [0.10, 0.18, 0.30, 0.44, 0.62];
+const MODERN_MARK_TICK_OPACITY: [f64; 5] = [0.20, 0.30, 0.44, 0.60, 0.78];
 
 pub(crate) fn launcher_brand_tile(size: i32, css_class: &str) -> gtk::Box {
     let texture = launcher_brand_texture(size);
@@ -50,30 +58,66 @@ const fn launcher_texture_format() -> gdk::MemoryFormat {
 }
 
 fn draw_launcher_brand_tile(cr: &cairo::Context, width: i32, height: i32, icon_size: u32) {
+    let _ = full_mark_for_icon_size(icon_size);
     let width = f64::from(width);
     let height = f64::from(height);
-    let radius = f64::from(icon_size) * 11.0 / 48.0;
+    let unit = f64::min(width, height) / 128.0;
+    let radius = (f64::from(icon_size) * 33.0 / 128.0).max(2.0);
 
     let _ = cr.save();
     rounded_rect(cr, 0.0, 0.0, width, height, radius);
-    cr.clip();
-    let gradient = cairo::LinearGradient::new(width * 0.2113, 0.0, width * 0.7887, height);
-    gradient.add_color_stop_rgb(0.0, 21.0 / 255.0, 168.0 / 255.0, 157.0 / 255.0);
-    gradient.add_color_stop_rgb(1.0, 10.0 / 255.0, 101.0 / 255.0, 95.0 / 255.0);
-    let _ = cr.set_source(&gradient);
-    let _ = cr.paint();
-    let _ = cr.restore();
+    cr.set_source_rgb(242.0 / 255.0, 246.0 / 255.0, 252.0 / 255.0);
+    let _ = cr.fill();
 
-    let geometry = full_mark_for_icon_size(icon_size);
-    draw_full_mark(
+    let border_inset = (1.0 * unit).max(0.5);
+    rounded_rect(
         cr,
-        width as i32,
-        height as i32,
-        width * 2.0 / 3.0,
-        height * 17.0 / 48.0,
-        geometry,
-        (1.0, 1.0, 1.0, 1.0),
+        border_inset,
+        border_inset,
+        (width - 2.0 * border_inset).max(1.0),
+        (height - 2.0 * border_inset).max(1.0),
+        (radius - border_inset).max(1.0),
     );
+    cr.set_source_rgb(205.0 / 255.0, 217.0 / 255.0, 234.0 / 255.0);
+    cr.set_line_width((2.0 * unit).max(0.85));
+    let _ = cr.stroke();
+
+    cr.translate(8.0 * unit, 20.645161 * unit);
+    cr.scale(0.903226 * unit, 0.903226 * unit);
+
+    cr.set_line_cap(cairo::LineCap::Round);
+    for ((x, y, tick_width, tick_height), opacity) in
+        MODERN_FRAME_TICKS.into_iter().zip(MODERN_TILE_TICK_OPACITY)
+    {
+        cr.set_source_rgba(37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0, opacity);
+        cr.set_line_width(tick_width);
+        let center_x = x + tick_width / 2.0;
+        cr.move_to(center_x, y + tick_width / 2.0);
+        cr.line_to(center_x, y + tick_height - tick_width / 2.0);
+        let _ = cr.stroke();
+    }
+
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.move_to(64.0, 28.0);
+    cr.line_to(108.0, 54.0);
+    cr.line_to(64.0, 80.0);
+    cr.close_path();
+    cr.set_source_rgba(37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0, 0.09);
+    cr.set_line_width(12.0);
+    let _ = cr.stroke();
+
+    cr.move_to(64.0, 22.0);
+    cr.line_to(108.0, 48.0);
+    cr.line_to(64.0, 74.0);
+    cr.close_path();
+    let gradient = cairo::LinearGradient::new(64.0, 22.0, 108.0, 74.0);
+    gradient.add_color_stop_rgb(0.0, 37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0);
+    gradient.add_color_stop_rgb(1.0, 23.0 / 255.0, 61.0 / 255.0, 146.0 / 255.0);
+    let _ = cr.set_source(&gradient);
+    cr.set_line_width(6.0);
+    let _ = cr.fill_preserve();
+    let _ = cr.stroke();
+    let _ = cr.restore();
 }
 
 pub(crate) fn canonical_brand_mark(width: i32, height: i32, css_class: &str) -> gtk::DrawingArea {
@@ -109,48 +153,39 @@ fn draw_full_mark(
     area_height: i32,
     viewport_width: f64,
     viewport_height: f64,
-    geometry: FullMarkGeometry,
+    _geometry: FullMarkGeometry,
     color: (f64, f64, f64, f64),
 ) {
     let scale = f64::min(
-        viewport_width / MARK_VIEWBOX_WIDTH,
-        viewport_height / MARK_VIEWBOX_HEIGHT,
+        viewport_width / MODERN_VIEWBOX_WIDTH,
+        viewport_height / MODERN_VIEWBOX_HEIGHT,
     );
-    let rendered_width = MARK_VIEWBOX_WIDTH * scale;
-    let rendered_height = MARK_VIEWBOX_HEIGHT * scale;
+    let rendered_width = MODERN_VIEWBOX_WIDTH * scale;
+    let rendered_height = MODERN_VIEWBOX_HEIGHT * scale;
     let x = (f64::from(area_width) - rendered_width) / 2.0;
     let y = (f64::from(area_height) - rendered_height) / 2.0;
 
     let _ = cr.save();
     cr.translate(x, y);
     cr.scale(scale, scale);
-    cr.set_source_rgba(color.0, color.1, color.2, color.3);
+    cr.set_line_cap(cairo::LineCap::Round);
+    for ((tick_x, tick_y, tick_width, tick_height), opacity) in
+        MODERN_FRAME_TICKS.into_iter().zip(MODERN_MARK_TICK_OPACITY)
+    {
+        cr.set_source_rgba(color.0, color.1, color.2, opacity * color.3);
+        cr.set_line_width(tick_width);
+        let center_x = tick_x + tick_width / 2.0;
+        cr.move_to(center_x, tick_y + tick_width / 2.0);
+        cr.line_to(center_x, tick_y + tick_height - tick_width / 2.0);
+        let _ = cr.stroke();
+    }
 
-    cr.set_line_width(geometry.o_stroke);
-    cr.arc(
-        MARK_O_CENTER.0,
-        MARK_O_CENTER.1,
-        MARK_O_RADIUS,
-        0.0,
-        std::f64::consts::TAU,
-    );
-    let _ = cr.stroke();
-
-    rounded_rect(
-        cr,
-        geometry.stem_x,
-        MARK_STEM_Y,
-        geometry.stem_width,
-        MARK_STEM_HEIGHT,
-        MARK_STEM_RADIUS,
-    );
-    let _ = cr.fill();
-
-    cr.move_to(MARK_TRIANGLE_X, geometry.triangle_top);
-    cr.line_to(MARK_TRIANGLE_X, geometry.triangle_bottom);
-    cr.line_to(geometry.triangle_apex_x, MARK_TRIANGLE_APEX_Y);
+    cr.move_to(64.0, 22.0);
+    cr.line_to(108.0, 48.0);
+    cr.line_to(64.0, 74.0);
     cr.close_path();
-    cr.set_line_width(geometry.triangle_stroke);
+    cr.set_source_rgba(color.0, color.1, color.2, color.3);
+    cr.set_line_width(6.0);
     cr.set_line_join(cairo::LineJoin::Round);
     let _ = cr.fill_preserve();
     let _ = cr.stroke();
@@ -211,20 +246,37 @@ mod tests {
             .data()
             .expect("rendered launcher tile pixels should be readable");
         let mut white_pixels = 0;
+        let mut blue_mark_pixels = 0;
+        let mut teal_pixels = 0;
         for y in 0..48usize {
             let row = &data[y * stride..y * stride + 48 * 4];
-            white_pixels += row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|pixel| pixel[0] >= 230 && pixel[1] >= 230 && pixel[2] >= 230)
-                .count();
+            for pixel in row.as_chunks::<4>().0 {
+                let (b, g, r, a) = if cfg!(target_endian = "little") {
+                    (pixel[0], pixel[1], pixel[2], pixel[3])
+                } else {
+                    (pixel[3], pixel[2], pixel[1], pixel[0])
+                };
+                if r >= 230 && g >= 230 && b >= 230 {
+                    white_pixels += 1;
+                }
+                if a >= 200 && b > r.saturating_add(40) && b >= g {
+                    blue_mark_pixels += 1;
+                }
+                if g > r.saturating_add(80) && g > b {
+                    teal_pixels += 1;
+                }
+            }
         }
 
         assert!(
             white_pixels >= 150,
-            "launcher tile should contain a visible white mark, found {white_pixels} pixels"
+            "launcher tile should render its light squircle surface, found {white_pixels} pixels"
         );
+        assert!(
+            blue_mark_pixels >= 100,
+            "launcher tile should paint the blue play mark, found {blue_mark_pixels} pixels"
+        );
+        assert_eq!(teal_pixels, 0, "retired teal pixels must not appear");
     }
 
     #[test]

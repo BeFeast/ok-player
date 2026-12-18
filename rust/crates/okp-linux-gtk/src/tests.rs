@@ -11402,3 +11402,61 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
         drop(css);
     });
 }
+
+#[test]
+fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
+    on_gtk_thread(|| {
+        let window = gtk::ApplicationWindow::builder().build();
+        window.set_default_size(960, 540);
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let toast = Rc::new(StatusToast::new());
+        let nav = idle_navigation_bar(&window, state, toast);
+        nav.home_button.set_visible(true);
+        nav.center_pills.set_visible(true);
+        window.set_child(Some(&nav.bar));
+        window.present();
+        settle_main_loop(40);
+
+        let center_of = |w: &gtk::Widget| -> (f64, f64) {
+            let point = w
+                .compute_point(
+                    &nav.bar,
+                    &gtk::graphene::Point::new(w.width() as f32 / 2.0, w.height() as f32 / 2.0),
+                )
+                .expect("point inside nav bar");
+            (f64::from(point.x()), f64::from(point.y()))
+        };
+        let bar_widget: gtk::Widget = nav.bar.clone().upcast();
+        for w in [
+            nav.home_button.upcast_ref::<gtk::Widget>(),
+            nav.util_private_button.upcast_ref::<gtk::Widget>(),
+            nav.sidebar_toggle_button.upcast_ref::<gtk::Widget>(),
+        ] {
+            if w.is_visible() && w.width() > 0 && w.height() > 0 {
+                let (x, y) = center_of(w);
+                assert!(
+                    window_drag_point_is_interactive(&bar_widget, x, y),
+                    "interactive widget must not start window drag"
+                );
+            }
+        }
+        // Check a point inside empty spacer space (middle of bar height near left gap if unused).
+        let spacer_pick = nav.bar.pick(
+            f64::from(nav.bar.width()) * 0.62,
+            f64::from(nav.bar.height()) * 0.5,
+            gtk::PickFlags::DEFAULT,
+        );
+        if spacer_pick
+            .as_ref()
+            .is_some_and(|picked| picked == bar_widget.upcast_ref::<gtk::Widget>())
+        {
+            assert!(!window_drag_point_is_interactive(
+                &bar_widget,
+                f64::from(nav.bar.width()) * 0.62,
+                f64::from(nav.bar.height()) * 0.5,
+            ));
+        }
+
+        window.close();
+    });
+}

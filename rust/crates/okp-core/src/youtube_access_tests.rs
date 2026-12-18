@@ -585,6 +585,12 @@ wall
             fs::write(self.root.path().join(flag), "").expect("flag");
         }
 
+        fn write_script(&self, script: &str) {
+            fs::write(&self.executable, script).expect("write fake");
+            fs::set_permissions(&self.executable, fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+
         fn calls(&self) -> Vec<String> {
             fs::read_to_string(self.root.path().join("calls.log"))
                 .unwrap_or_default()
@@ -2552,7 +2558,8 @@ esac
         let fake = Fake::new();
         fake.write_script(
             r#"#!/bin/sh
-echo "$*" >> "$OKP_CALLS"
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/calls.log"
 case "$*" in
   *player_skip=configs*)
     echo "ERROR: [youtube] ysz5S6PUM-U: Requested format is not available." >&2
@@ -2631,5 +2638,9 @@ fn helium_cookie_spec_reads_its_chromium_user_data_dir() {
     );
     assert_eq!(expand_browser_spec("firefox", Some(config)), "firefox");
     assert_eq!(expand_browser_spec("helium", None), "helium");
-    assert!(SUPPORTED_COOKIE_BROWSERS.iter().any(|(id, _)| *id == "helium"));
+    assert!(
+        SUPPORTED_COOKIE_BROWSERS
+            .iter()
+            .any(|(id, _)| *id == "helium")
+    );
 }

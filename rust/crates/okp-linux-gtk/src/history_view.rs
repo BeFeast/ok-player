@@ -6,9 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const WELCOME_ITEM_LIMIT: usize = 7;
 const HISTORY_LOADING_MILLIS: u64 = 180;
-const HOME_HERO_HEIGHT: i32 = 300;
-const HOME_CARD_WIDTH: i32 = 228;
-const HOME_CARD_HEIGHT: i32 = 128;
+const HOME_HERO_HEIGHT: i32 = 272;
+const HOME_CARD_WIDTH: i32 = 216;
+const HOME_CARD_HEIGHT: i32 = 122;
+const HOME_MOVIE_WIDTH: i32 = 128;
+const HOME_MOVIE_HEIGHT: i32 = 192;
 
 const WELCOME_WRAPPER_WIDTH: i32 = 744;
 const WELCOME_HORIZONTAL_PADDING: i32 = 32;
@@ -152,11 +154,9 @@ impl EmptySurface {
             );
             *self.welcome_history_button.borrow_mut() = history_button;
             replace_box_child(&self.welcome_host, &page);
-            self.footer.set_visible(
-                !matches!(welcome_model, WelcomeShelf::Empty)
-                    && !matches!(self.page.get(), IdlePage::Music | IdlePage::NowPlaying),
-            );
+            self.render_home_movies();
         }
+        self.sync_shell_chrome();
         self.sync_footer(state.borrow().private_session);
 
         if self.page.get() == IdlePage::History
@@ -189,13 +189,11 @@ impl EmptySurface {
         if self.page.replace(IdlePage::History) == IdlePage::History {
             return;
         }
-        self.footer.set_visible(true);
         self.footer_left_icon
             .set_icon_name(Some("okp-go-previous-symbolic"));
         self.footer_left_label.set_text("Home");
-        self.nav_home_button.remove_css_class("is-selected");
-        self.nav_history_button.add_css_class("is-selected");
         self.leave_music_pages();
+        self.sync_shell_chrome();
         self.sync_footer(state.borrow().private_session);
         replace_box_child(&self.history_host, &history_loading_page());
         self.stack.set_visible_child_name("history");
@@ -223,16 +221,11 @@ impl EmptySurface {
             return;
         }
         self.stack.set_visible_child_name("welcome");
-        self.nav_home_button.add_css_class("is-selected");
-        self.nav_history_button.remove_css_class("is-selected");
         self.leave_music_pages();
         self.footer_left_icon
             .set_icon_name(Some("okp-document-open-recent-symbolic"));
         self.footer_left_label.set_text("History");
-        self.footer.set_visible(!matches!(
-            self.model.borrow().as_ref(),
-            Some(WelcomeShelf::Empty)
-        ));
+        self.sync_shell_chrome();
     }
 
     /// Music: the album grid and the selected album, with the Music bar.
@@ -249,35 +242,179 @@ impl EmptySurface {
         self.music.set_showing_now(true);
     }
 
+    pub(crate) fn set_music_queue_open(&self, open: bool) {
+        self.music.set_queue_open(open);
+    }
+
     fn enter_music_page(&self, child: &str, selected: &gtk::Button) {
         self.stack.set_visible_child_name(child);
-        self.nav_home_button.remove_css_class("is-selected");
-        self.nav_history_button.remove_css_class("is-selected");
-        self.nav_library_button.remove_css_class("is-selected");
         selected.add_css_class("is-selected");
-        self.footer.set_visible(false);
         self.music_bar.set_visible(true);
-        self.sync_narrow_nav();
+        self.sync_shell_chrome();
     }
 
     /// Library: Jellyfin sign-in, the libraries sidebar and the folder grid.
     pub(crate) fn show_library(&self) {
         self.page.set(IdlePage::Library);
         self.stack.set_visible_child_name("library");
-        self.nav_home_button.remove_css_class("is-selected");
-        self.nav_history_button.remove_css_class("is-selected");
         self.leave_music_pages();
         self.nav_library_button.add_css_class("is-selected");
-        self.footer.set_visible(false);
+        self.sidebar_library_button.add_css_class("is-selected");
+        self.sync_shell_chrome();
         self.library.shown();
     }
 
     fn leave_music_pages(&self) {
         self.nav_library_button.remove_css_class("is-selected");
+        self.sidebar_library_button.remove_css_class("is-selected");
         self.nav_music_button.remove_css_class("is-selected");
         self.music_bar.set_visible(false);
         self.music.set_showing_now(false);
+    }
+
+    pub(crate) fn sync_shell_chrome(&self) {
+        let page = self.page.get();
+        let width = self
+            .canvas
+            .root()
+            .and_downcast::<gtk::Window>()
+            .map(|window| window.width().max(window.default_width()))
+            .unwrap_or(1280);
+        let wide = width >= 900;
+        let is_empty = matches!(self.model.borrow().as_ref(), Some(WelcomeShelf::Empty));
+        let show_sidebar = !self.is_preview_substrate.get()
+            && page == IdlePage::Welcome
+            && wide
+            && self.sidebar_open.get()
+            && !is_empty;
+
+        self.sidebar_revealer.set_visible(show_sidebar);
+        self.sidebar_revealer.set_reveal_child(show_sidebar);
+        self.top_left_nav.set_visible(!show_sidebar);
+        self.top_back_button.set_visible(page != IdlePage::Welcome);
+
+        self.nav_browse_label.set_text(match page {
+            IdlePage::Welcome => "Browse",
+            IdlePage::History => "History",
+            IdlePage::Music => "Music",
+            IdlePage::NowPlaying => "Now Playing",
+            IdlePage::Library => "Jellyfin",
+        });
+
+        for (btn, active) in [
+            (&self.nav_home_button, page == IdlePage::Welcome),
+            (&self.nav_history_button, page == IdlePage::History),
+            (
+                &self.nav_music_button,
+                matches!(page, IdlePage::Music | IdlePage::NowPlaying),
+            ),
+            (&self.nav_library_button, page == IdlePage::Library),
+            (&self.sidebar_home_button, page == IdlePage::Welcome),
+            (&self.sidebar_history_button, page == IdlePage::History),
+            (
+                &self.sidebar_music_button,
+                matches!(page, IdlePage::Music | IdlePage::NowPlaying),
+            ),
+            (&self.sidebar_library_button, page == IdlePage::Library),
+        ] {
+            if active {
+                btn.add_css_class("is-selected");
+            } else {
+                btn.remove_css_class("is-selected");
+            }
+        }
+
+        let show_footer = !self.is_preview_substrate.get()
+            && !is_empty
+            && matches!(page, IdlePage::Welcome | IdlePage::History);
+        self.footer.set_visible(show_footer);
+        let on_home = page == IdlePage::Welcome;
+        self.footer_open_file.set_visible(on_home && width >= 560);
+        self.footer_open_url.set_visible(on_home && width >= 560);
+        self.footer_left.set_visible(page == IdlePage::History);
+        self.footer_drop_hint.set_visible(on_home && width >= 720);
+        self.footer_hint_sep.set_visible(on_home && width >= 720);
+
+        let connected = self.library.connected_summary().is_some();
+        self.sidebar_jellyfin_dot.set_visible(connected);
+        self.sidebar_movies_button
+            .set_visible(connected || crate::jellyfin_view::LibrarySurface::has_saved_session());
+        self.nav_movies_button
+            .set_visible(connected || crate::jellyfin_view::LibrarySurface::has_saved_session());
+
+        let show_center_pills = !show_sidebar
+            && page == IdlePage::Welcome
+            && !is_empty
+            && !self.nav_return_button.is_visible()
+            && width >= 660;
+        self.nav_center_pills.set_visible(show_center_pills);
         self.sync_narrow_nav();
+    }
+
+    pub(crate) fn scroll_welcome_to(&self, y: f64) {
+        if let Some(scroller) = self
+            .welcome_host
+            .first_child()
+            .and_downcast::<gtk::ScrolledWindow>()
+        {
+            let adj = scroller.vadjustment();
+            adj.set_value(y.clamp(adj.lower(), (adj.upper() - adj.page_size()).max(0.0)));
+        }
+    }
+
+    pub(crate) fn set_home_movies(
+        &self,
+        movies: Vec<crate::jellyfin_view::HomeMovieItem>,
+        textures: std::collections::HashMap<String, gdk::Texture>,
+    ) {
+        *self.home_movies.borrow_mut() = (movies, textures);
+        self.render_home_movies();
+        self.sync_shell_chrome();
+    }
+
+    fn render_home_movies(&self) {
+        let Some(host) = self.home_movies_host.borrow().clone() else {
+            return;
+        };
+        while let Some(child) = host.first_child() {
+            host.remove(&child);
+        }
+        let (movies, textures) = self.home_movies.borrow().clone();
+        if movies.is_empty() {
+            host.set_visible(false);
+            return;
+        }
+        host.set_visible(true);
+        let heading = gtk::Button::with_label("Movies ›");
+        heading.add_css_class("okp-home-history-heading");
+        heading.set_has_frame(false);
+        heading.set_halign(gtk::Align::Start);
+        {
+            let surf = self.clone();
+            heading.connect_clicked(move |_| {
+                surf.library.open_collection("movies");
+                surf.show_library();
+            });
+        }
+        host.append(&heading);
+
+        let rail = gtk::ScrolledWindow::new();
+        rail.add_css_class("okp-home-movies-scroller");
+        rail.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+        rail.set_hexpand(true);
+        rail.set_min_content_height(HOME_MOVIE_HEIGHT + 52);
+
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        row.add_css_class("okp-home-movies-rail");
+        for movie in &movies {
+            row.append(&home_movie_poster_card(
+                movie,
+                textures.get(&movie.id),
+                self.clone(),
+            ));
+        }
+        rail.set_child(Some(&row));
+        host.append(&rail);
     }
 
     /// Narrow windows keep the pills that fit beside the return pill and window buttons.
@@ -289,29 +426,12 @@ impl EmptySurface {
             .map(|window| window.width().max(window.default_width()))
             .unwrap_or(1280);
         let narrow = parent_width < 560;
-        let pill = self.nav_return_button.is_visible();
         let music_page = matches!(self.page.get(), IdlePage::Music | IdlePage::NowPlaying);
-        // Narrow windows fit three pills beside the window controls: Home, History and Open…
-        // until an album is around, then Home, History and Music (Home and Music beside the
-        // return pill).
         let music = music_page || self.music_present.get();
         self.nav_title.set_visible(!narrow);
         self.nav_music_button.set_visible(!narrow || music);
-        self.nav_open_button
-            .set_visible(!(narrow && (pill || music)));
-        self.nav_history_button
-            .set_visible(!(narrow && pill && music_page));
-        // Beside the return pill a narrow Music page keeps only its own pill.
-        self.nav_home_button
-            .set_visible(!(narrow && pill && music_page));
         self.nav_return_label
             .set_max_width_chars(if narrow { 12 } else { 22 });
-        self.nav_return_button
-            .set_margin_end(if narrow { 176 } else { 196 });
-        // The pill already clears the window controls: the pills beside it need no reserve.
-        if let Some(nav_group) = self.nav_music_button.parent() {
-            nav_group.set_margin_end(if narrow && pill { 8 } else { 148 });
-        }
     }
 
     /// The poll's view of the lanes: whether Music owns the window, and what the return pill
@@ -354,19 +474,24 @@ impl EmptySurface {
                 .set_tooltip_text(Some("Return to active video"));
         }
         self.music.update();
-        self.sync_narrow_nav();
+        self.sync_shell_chrome();
     }
 
     fn sync_footer(&self, private_session: bool) {
         self.footer_status.set_text(if private_session {
-            "Private mode"
+            "Private session"
         } else {
             "Recording history"
         });
         if private_session {
             self.footer_status.add_css_class("is-private");
+            self.top_private_button.add_css_class("is-active");
         } else {
             self.footer_status.remove_css_class("is-private");
+            self.top_private_button.remove_css_class("is-active");
+        }
+        if self.top_private_button.is_active() != private_session {
+            self.top_private_button.set_active(private_session);
         }
     }
 }
@@ -507,7 +632,7 @@ fn continue_watching_welcome(
     shelf.set_hexpand(true);
     shelf.set_halign(gtk::Align::Fill);
     let secondary_items = if items.len() > 1 { &items[1..] } else { items };
-    for item in secondary_items {
+    for item in secondary_items.iter().take(3) {
         let card = home_continuation_card(
             item,
             surface.clone(),
@@ -518,6 +643,14 @@ fn continue_watching_welcome(
     }
     history_section.append(&shelf);
     content.append(&history_section);
+
+    let movies_section = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    movies_section.add_css_class("okp-home-movies-section");
+    movies_section.set_hexpand(true);
+    movies_section.set_halign(gtk::Align::Fill);
+    movies_section.set_visible(false);
+    *surface.home_movies_host.borrow_mut() = Some(movies_section.clone());
+    content.append(&movies_section);
 
     let _ = (
         WELCOME_ACTION_COLUMN_WIDTH,
@@ -534,6 +667,113 @@ pub(crate) fn home_hero_action_label(state_kind: HistoryStateKind) -> &'static s
     }
 }
 
+fn home_hero_fallback_art(is_audio: bool, is_dark: bool) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.add_css_class("okp-home-hero-art");
+    area.set_hexpand(true);
+    area.set_vexpand(true);
+    area.set_can_target(false);
+    area.set_draw_func(move |_area, cr, width, height| {
+        let w = f64::from(width);
+        let h = f64::from(height);
+        if w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        let bg = cairo::LinearGradient::new(0.0, 0.0, w, h);
+        if is_dark {
+            bg.add_color_stop_rgb(0.0, 0.137, 0.082, 0.184);
+            bg.add_color_stop_rgb(0.55, 0.224, 0.137, 0.294);
+            bg.add_color_stop_rgb(1.0, 0.302, 0.165, 0.333);
+        } else {
+            bg.add_color_stop_rgb(0.0, 0.945, 0.969, 1.0);
+            bg.add_color_stop_rgb(0.45, 0.875, 0.933, 1.0);
+            bg.add_color_stop_rgb(1.0, 0.722, 0.855, 0.992);
+        }
+        let _ = cr.set_source(&bg);
+        let _ = cr.paint();
+
+        let cx = w * 0.74;
+        let cy = h * 0.44;
+        let radius = f64::max(w, h) * 0.36;
+        let halo = cairo::RadialGradient::new(cx, cy, radius * 0.05, cx, cy, radius);
+        if is_dark {
+            halo.add_color_stop_rgba(0.0, 1.0, 0.824, 0.698, 0.24);
+            halo.add_color_stop_rgba(0.5, 0.945, 0.788, 0.953, 0.10);
+            halo.add_color_stop_rgba(1.0, 0.224, 0.137, 0.294, 0.0);
+        } else {
+            halo.add_color_stop_rgba(0.0, 0.988, 0.992, 1.0, 0.85);
+            halo.add_color_stop_rgba(0.55, 0.486, 0.769, 1.0, 0.32);
+            halo.add_color_stop_rgba(1.0, 0.824, 0.914, 1.0, 0.0);
+        }
+        let _ = cr.set_source(&halo);
+        let _ = cr.paint();
+
+        let _ = cr.save();
+        let art_scale = f64::min(h / 180.0, 1.85);
+        let origin_x = w * 0.73;
+        let origin_y = h * 0.50;
+        cr.translate(origin_x, origin_y);
+        cr.scale(art_scale, art_scale);
+        let (r, g, b) = if is_dark {
+            (1.0, 0.824, 0.698)
+        } else {
+            (0.0, 0.416, 0.788)
+        };
+
+        if is_audio {
+            // Balanced studio spectrum motif on the right half for audio tracks without cover art.
+            let bars: [(f64, f64, f64); 11] = [
+                (-110.0, 22.0, 0.10),
+                (-92.0, 42.0, 0.14),
+                (-74.0, 68.0, 0.18),
+                (-56.0, 50.0, 0.22),
+                (-38.0, 86.0, 0.26),
+                (-20.0, 64.0, 0.24),
+                (-2.0, 96.0, 0.28),
+                (16.0, 58.0, 0.22),
+                (34.0, 74.0, 0.18),
+                (52.0, 44.0, 0.14),
+                (70.0, 26.0, 0.10),
+            ];
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_width(7.5);
+            for (bx, bh, alpha) in bars {
+                cr.set_source_rgba(r, g, b, alpha);
+                cr.move_to(bx, -bh / 2.0);
+                cr.line_to(bx, bh / 2.0);
+                let _ = cr.stroke();
+            }
+        } else {
+            let ticks: [(f64, f64, f64, f64, f64); 5] = [
+                (-82.0, -7.0, 7.0, 14.0, 0.10),
+                (-68.0, -13.0, 7.0, 26.0, 0.15),
+                (-54.0, -21.0, 7.0, 42.0, 0.22),
+                (-40.0, -30.0, 7.0, 60.0, 0.28),
+                (-26.0, -40.0, 7.0, 80.0, 0.36),
+            ];
+            cr.set_line_cap(cairo::LineCap::Round);
+            for (tx, ty, tw, th, alpha) in ticks {
+                cr.set_source_rgba(r, g, b, alpha);
+                cr.set_line_width(tw);
+                cr.move_to(tx, ty + tw / 2.0);
+                cr.line_to(tx, ty + th - tw / 2.0);
+                let _ = cr.stroke();
+            }
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.move_to(-4.0, -38.0);
+            cr.line_to(62.0, 0.0);
+            cr.line_to(-4.0, 38.0);
+            cr.close_path();
+            cr.set_source_rgba(r, g, b, 0.22);
+            cr.set_line_width(9.0);
+            let _ = cr.fill_preserve();
+            let _ = cr.stroke();
+        }
+        let _ = cr.restore();
+    });
+    area
+}
+
 fn home_hero_card(
     item: &HistoryItem,
     show_all_button: &gtk::Button,
@@ -548,6 +788,8 @@ fn home_hero_card(
     hero.set_size_request(-1, HOME_HERO_HEIGHT);
     hero.set_overflow(gtk::Overflow::Hidden);
 
+    let is_audio = okp_core::poster_frame::classify_source(&item.path)
+        == okp_core::poster_frame::PosterSource::Audio;
     let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
     backdrop.add_css_class("okp-home-hero-backdrop");
     backdrop.set_hexpand(true);
@@ -566,6 +808,8 @@ fn home_hero_card(
         picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::Cover);
         backdrop.append(&picture);
+    } else {
+        backdrop.append(&home_hero_fallback_art(is_audio, surface.is_dark.get()));
     }
     hero.set_child(Some(&backdrop));
 
@@ -583,8 +827,8 @@ fn home_hero_card(
     bottom_fade.set_can_target(false);
     hero.add_overlay(&bottom_fade);
 
-    show_all_button.set_margin_top(24);
-    show_all_button.set_margin_end(28);
+    show_all_button.set_margin_top(16);
+    show_all_button.set_margin_end(24);
     hero.add_overlay(show_all_button);
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -593,10 +837,10 @@ fn home_hero_card(
     body.set_valign(gtk::Align::Center);
     body.set_hexpand(false);
 
-    let eyebrow_text = if item.state_kind == HistoryStateKind::Progress {
-        "CONTINUE WATCHING"
-    } else {
-        "RECENTLY PLAYED"
+    let eyebrow_text = match (item.state_kind, is_audio) {
+        (HistoryStateKind::Progress, true) => "CONTINUE LISTENING",
+        (HistoryStateKind::Progress, false) => "CONTINUE WATCHING",
+        _ => "RECENTLY PLAYED",
     };
     let eyebrow = gtk::Label::new(Some(eyebrow_text));
     eyebrow.add_css_class("okp-home-hero-eyebrow");
@@ -607,7 +851,7 @@ fn home_hero_card(
     title.add_css_class("okp-home-hero-title");
     title.set_xalign(0.0);
     title.set_width_chars(1);
-    title.set_max_width_chars(28);
+    title.set_max_width_chars(24);
     title.set_ellipsize(pango::EllipsizeMode::End);
     body.append(&title);
 
@@ -628,7 +872,7 @@ fn home_hero_card(
     meta.set_ellipsize(pango::EllipsizeMode::Middle);
     body.append(&meta);
 
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     actions.add_css_class("okp-home-hero-actions");
     actions.set_valign(gtk::Align::Center);
 
@@ -639,7 +883,7 @@ fn home_hero_card(
     let source = item.source();
     let click_state = Rc::clone(&state);
     let click_toast = Rc::clone(&status_toast);
-    let click_surface = surface;
+    let click_surface = surface.clone();
     primary.connect_clicked(move |_| {
         if load_history_source(&click_state, source.clone()) {
             click_surface.close_browse();
@@ -649,13 +893,91 @@ fn home_hero_card(
     });
     actions.append(&primary);
 
-    let progress_box = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    let info_button = gtk::MenuButton::builder()
+        .icon_name("okp-dialog-information-symbolic")
+        .build();
+    info_button.add_css_class("okp-home-hero-circle-button");
+    info_button.set_has_frame(false);
+    info_button.set_valign(gtk::Align::Center);
+    info_button.set_tooltip_text(Some("Media details"));
+    let info_popover = gtk::Popover::new();
+    info_popover.set_has_arrow(true);
+    let info_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    info_box.add_css_class("okp-history-actions-popover");
+    let info_title = gtk::Label::new(Some(&item.title));
+    info_title.add_css_class("okp-recent-title");
+    info_title.set_xalign(0.0);
+    info_title.set_max_width_chars(38);
+    info_title.set_ellipsize(pango::EllipsizeMode::End);
+    let info_path = gtk::Label::new(Some(&okp_core::playlist::history_key_display(&item.path)));
+    info_path.add_css_class("okp-recent-location");
+    info_path.set_xalign(0.0);
+    info_path.set_max_width_chars(46);
+    info_path.set_ellipsize(pango::EllipsizeMode::Middle);
+    let info_time = gtk::Label::new(Some(&meta_text));
+    info_time.add_css_class("okp-recent-location");
+    info_time.set_xalign(0.0);
+    info_box.append(&info_title);
+    info_box.append(&info_path);
+    info_box.append(&info_time);
+    info_popover.set_child(Some(&info_box));
+    info_button.set_popover(Some(&info_popover));
+    actions.append(&info_button);
+
+    let more_button = gtk::MenuButton::builder()
+        .icon_name("okp-view-more-symbolic")
+        .build();
+    more_button.add_css_class("okp-home-hero-circle-button");
+    more_button.set_has_frame(false);
+    more_button.set_valign(gtk::Align::Center);
+    more_button.set_tooltip_text(Some("More actions"));
+    let more_popover = gtk::Popover::new();
+    more_popover.set_has_arrow(true);
+    let more_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    more_list.add_css_class("okp-history-actions-popover");
+    let hist_btn = history_action_button("okp-document-open-recent-symbolic", "Show in History");
+    {
+        let m_surf = surface.clone();
+        let m_parent = hero.root().and_downcast::<gtk::ApplicationWindow>();
+        let m_state = Rc::clone(&state);
+        let m_toast = Rc::clone(&status_toast);
+        let m_pop = more_popover.clone();
+        hist_btn.connect_clicked(move |_| {
+            m_pop.popdown();
+            if let Some(win) = m_parent.as_ref() {
+                m_surf.show_history(win, Rc::clone(&m_state), Rc::clone(&m_toast));
+            }
+        });
+    }
+    more_list.append(&hist_btn);
+    let rm_btn = history_action_button("okp-list-remove-symbolic", "Remove from history");
+    {
+        let m_surf = surface.clone();
+        let m_state = Rc::clone(&state);
+        let m_toast = Rc::clone(&status_toast);
+        let m_src = item.source();
+        let m_pop = more_popover.clone();
+        rm_btn.connect_clicked(move |_| {
+            m_pop.popdown();
+            remove_history_source(&m_surf, &m_state, &m_toast, &m_src);
+        });
+    }
+    more_list.append(&rm_btn);
+    more_popover.set_child(Some(&more_list));
+    more_button.set_popover(Some(&more_popover));
+    actions.append(&more_button);
+
+    body.append(&actions);
+
+    let progress_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    progress_box.add_css_class("okp-home-hero-progress-row");
     progress_box.set_valign(gtk::Align::Center);
     if item.progress > 0.0 {
         let progress = gtk::ProgressBar::new();
         progress.add_css_class("okp-home-hero-progress");
-        progress.set_size_request(148, -1);
+        progress.set_size_request(196, -1);
         progress.set_fraction(item.progress);
+        progress.set_valign(gtk::Align::Center);
         progress_box.append(&progress);
     }
     let state_text = if item.state_kind == HistoryStateKind::Finished {
@@ -667,11 +989,110 @@ fn home_hero_card(
     state_label.add_css_class("okp-home-hero-state");
     state_label.set_xalign(0.0);
     progress_box.append(&state_label);
-    actions.append(&progress_box);
+    body.append(&progress_box);
 
-    body.append(&actions);
     hero.add_overlay(&body);
     hero
+}
+
+fn home_movie_poster_card(
+    movie: &crate::jellyfin_view::HomeMovieItem,
+    texture: Option<&gdk::Texture>,
+    surface: EmptySurface,
+) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add_css_class("okp-recent-card");
+    button.add_css_class("okp-home-movie-card");
+    button.set_has_frame(false);
+    button.set_size_request(HOME_MOVIE_WIDTH, -1);
+    button.set_halign(gtk::Align::Start);
+    button.set_hexpand(false);
+    button.set_valign(gtk::Align::Start);
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    content.set_size_request(HOME_MOVIE_WIDTH, -1);
+    content.set_halign(gtk::Align::Start);
+
+    let frame = gtk::Overlay::new();
+    frame.add_css_class("okp-home-movie-poster");
+    frame.set_size_request(HOME_MOVIE_WIDTH, HOME_MOVIE_HEIGHT);
+    frame.set_halign(gtk::Align::Start);
+    frame.set_hexpand(false);
+    frame.set_overflow(gtk::Overflow::Hidden);
+
+    let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    placeholder.add_css_class("okp-history-thumbnail-placeholder");
+    placeholder.set_size_request(HOME_MOVIE_WIDTH, HOME_MOVIE_HEIGHT);
+    let ph_icon = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
+    ph_icon.add_css_class("okp-history-thumbnail-icon");
+    ph_icon.set_pixel_size(26);
+    ph_icon.set_halign(gtk::Align::Center);
+    ph_icon.set_valign(gtk::Align::Center);
+    ph_icon.set_vexpand(true);
+    placeholder.append(&ph_icon);
+    frame.set_child(Some(&placeholder));
+
+    if let Some(tex) = texture {
+        let pic = gtk::Picture::for_paintable(tex);
+        pic.add_css_class("okp-library-cover");
+        pic.set_size_request(HOME_MOVIE_WIDTH, HOME_MOVIE_HEIGHT);
+        pic.set_can_shrink(true);
+        pic.set_content_fit(gtk::ContentFit::Cover);
+        frame.add_overlay(&pic);
+        frame.set_measure_overlay(&pic, false);
+    }
+
+    if let (Some(pos), Some(dur)) = (movie.position, movie.duration)
+        && dur > 0.0
+        && pos > 1.0
+    {
+        let frac = (pos / dur).clamp(0.02, 0.99);
+        let prog = gtk::ProgressBar::new();
+        prog.add_css_class("okp-recent-progress");
+        prog.set_size_request(HOME_MOVIE_WIDTH - 12, -1);
+        prog.set_fraction(frac);
+        prog.set_valign(gtk::Align::End);
+        prog.set_halign(gtk::Align::Fill);
+        prog.set_margin_start(6);
+        prog.set_margin_end(6);
+        prog.set_margin_bottom(6);
+        frame.add_overlay(&prog);
+    }
+    content.append(&frame);
+
+    let title = gtk::Label::new(Some(&movie.title));
+    title.add_css_class("okp-recent-title");
+    title.set_xalign(0.0);
+    title.set_width_chars(1);
+    title.set_max_width_chars(1);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    content.append(&title);
+
+    let mut meta_parts = Vec::new();
+    if let Some(year) = movie.year {
+        meta_parts.push(year.to_string());
+    }
+    if let Some(dur) = movie.duration
+        && dur > 0.0
+    {
+        meta_parts.push(okp_core::recents_shelf::runtime_label(dur));
+    }
+    let meta = gtk::Label::new(Some(&meta_parts.join(" · ")));
+    meta.add_css_class("okp-recent-location");
+    meta.set_xalign(0.0);
+    meta.set_width_chars(1);
+    meta.set_max_width_chars(1);
+    meta.set_ellipsize(pango::EllipsizeMode::End);
+    content.append(&meta);
+
+    button.set_child(Some(&content));
+    button.set_tooltip_text(Some(&movie.title));
+    let id = movie.id.clone();
+    let pos = movie.position.unwrap_or(0.0);
+    button.connect_clicked(move |_| {
+        surface.library.play_home_movie(id.clone(), pos);
+    });
+    button
 }
 
 fn home_continuation_card(
@@ -700,7 +1121,13 @@ fn home_continuation_card(
     let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
     placeholder.add_css_class("okp-history-thumbnail-placeholder");
     placeholder.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
-    let icon = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
+    let is_audio = okp_core::poster_frame::classify_source(&item.path)
+        == okp_core::poster_frame::PosterSource::Audio;
+    let icon = gtk::Image::from_icon_name(if is_audio {
+        "okp-audio-x-generic-symbolic"
+    } else {
+        "okp-video-x-generic-symbolic"
+    });
     icon.add_css_class("okp-history-thumbnail-icon");
     icon.set_pixel_size(24);
     icon.set_halign(gtk::Align::Center);
@@ -723,6 +1150,21 @@ fn home_continuation_card(
         thumb_wrap.add_overlay(&picture);
     }
 
+    let badge_text = if item.state_kind == HistoryStateKind::Finished {
+        "✓ Finished"
+    } else {
+        item.state_label.as_str()
+    };
+    if !badge_text.is_empty() {
+        let badge = gtk::Label::new(Some(badge_text));
+        badge.add_css_class("okp-recent-time-left");
+        badge.set_halign(gtk::Align::End);
+        badge.set_valign(gtk::Align::End);
+        badge.set_margin_end(7);
+        badge.set_margin_bottom(if item.progress > 0.0 { 11 } else { 7 });
+        thumb_wrap.add_overlay(&badge);
+    }
+
     if item.progress > 0.0 {
         let progress = gtk::ProgressBar::new();
         progress.add_css_class("okp-recent-progress");
@@ -732,7 +1174,7 @@ fn home_continuation_card(
         progress.set_halign(gtk::Align::Fill);
         progress.set_margin_start(6);
         progress.set_margin_end(6);
-        progress.set_margin_bottom(6);
+        progress.set_margin_bottom(5);
         thumb_wrap.add_overlay(&progress);
     }
     content.append(&thumb_wrap);
@@ -983,120 +1425,504 @@ fn welcome_drop_target(
     button
 }
 
+pub(crate) struct StudioSidebarWidgets {
+    pub(crate) revealer: gtk::Revealer,
+    pub(crate) top_bar: gtk::Box,
+    pub(crate) toggle_button: gtk::Button,
+    pub(crate) home_button: gtk::Button,
+    pub(crate) movies_button: gtk::Button,
+    pub(crate) music_button: gtk::Button,
+    pub(crate) history_button: gtk::Button,
+    pub(crate) library_button: gtk::Button,
+    pub(crate) jellyfin_dot: gtk::Label,
+    pub(crate) menu_home: gtk::Button,
+    pub(crate) menu_movies: gtk::Button,
+    pub(crate) menu_music: gtk::Button,
+    pub(crate) menu_history: gtk::Button,
+    pub(crate) menu_library: gtk::Button,
+}
+
 pub(crate) struct IdleNavWidgets {
     pub(crate) bar: gtk::Box,
+    pub(crate) top_left_nav: gtk::Box,
+    pub(crate) sidebar_toggle_button: gtk::Button,
+    pub(crate) back_button: gtk::Button,
+    pub(crate) browse_label: gtk::Label,
+    pub(crate) center_pills: gtk::Box,
     pub(crate) home_button: gtk::Button,
+    pub(crate) movies_button: gtk::Button,
     pub(crate) history_button: gtk::Button,
     pub(crate) return_button: gtk::Button,
     pub(crate) return_label: gtk::Label,
     pub(crate) music_button: gtk::Button,
     pub(crate) library_button: gtk::Button,
-    pub(crate) open_button: gtk::MenuButton,
+    pub(crate) util_library_button: gtk::Button,
+    pub(crate) util_search_button: gtk::Button,
+    pub(crate) util_queue_button: gtk::Button,
+    pub(crate) util_private_button: gtk::ToggleButton,
     pub(crate) title: gtk::Label,
+    pub(crate) menu_home: gtk::Button,
+    pub(crate) menu_movies: gtk::Button,
+    pub(crate) menu_music: gtk::Button,
+    pub(crate) menu_history: gtk::Button,
+    pub(crate) menu_library: gtk::Button,
 }
 
 /// Width the idle top bar leaves free for the window controls drawn over its right edge.
 const WINDOW_CONTROLS_RESERVE: i32 = 4 * 46 + 8;
+
+#[derive(Clone, Copy)]
+enum ShellGlyphKind {
+    Sidebar,
+    Home,
+    Movies,
+    Eye,
+}
+
+fn shell_glyph(kind: ShellGlyphKind, size: i32) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(size);
+    area.set_content_height(size);
+    area.set_size_request(size, size);
+    area.set_can_target(false);
+    area.set_draw_func(move |area, cr, w, h| {
+        let color = area.color();
+        let s = f64::min(f64::from(w), f64::from(h)) / 16.0;
+        let _ = cr.save();
+        cr.translate(
+            (f64::from(w) - 16.0 * s) / 2.0,
+            (f64::from(h) - 16.0 * s) / 2.0,
+        );
+        cr.scale(s, s);
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        cr.set_line_width(1.45);
+        match kind {
+            ShellGlyphKind::Sidebar => {
+                // Rounded rectangle frame + sidebar split line + 2 short nav lines.
+                cr.move_to(3.0, 2.5);
+                cr.line_to(13.0, 2.5);
+                cr.arc(13.0, 4.5, 2.0, -std::f64::consts::FRAC_PI_2, 0.0);
+                cr.line_to(15.0, 11.5);
+                cr.arc(13.0, 11.5, 2.0, 0.0, std::f64::consts::FRAC_PI_2);
+                cr.line_to(3.0, 13.5);
+                cr.arc(
+                    3.0,
+                    11.5,
+                    2.0,
+                    std::f64::consts::FRAC_PI_2,
+                    std::f64::consts::PI,
+                );
+                cr.line_to(1.0, 4.5);
+                cr.arc(
+                    3.0,
+                    4.5,
+                    2.0,
+                    std::f64::consts::PI,
+                    std::f64::consts::PI * 1.5,
+                );
+                cr.close_path();
+                let _ = cr.stroke();
+                cr.move_to(6.0, 2.5);
+                cr.line_to(6.0, 13.5);
+                let _ = cr.stroke();
+                cr.move_to(2.8, 5.5);
+                cr.line_to(4.4, 5.5);
+                cr.move_to(2.8, 8.0);
+                cr.line_to(4.4, 8.0);
+                let _ = cr.stroke();
+            }
+            ShellGlyphKind::Home => {
+                cr.move_to(2.0, 7.6);
+                cr.line_to(8.0, 2.3);
+                cr.line_to(14.0, 7.6);
+                let _ = cr.stroke();
+                cr.move_to(3.6, 6.4);
+                cr.line_to(3.6, 13.5);
+                cr.line_to(12.4, 13.5);
+                cr.line_to(12.4, 6.4);
+                let _ = cr.stroke();
+            }
+            ShellGlyphKind::Movies => {
+                cr.rectangle(2.0, 3.0, 12.0, 10.0);
+                let _ = cr.stroke();
+                for x in [4.5, 11.5] {
+                    cr.move_to(x, 3.0);
+                    cr.line_to(x, 13.0);
+                }
+                for y in [6.3, 9.7] {
+                    cr.move_to(2.0, y);
+                    cr.line_to(4.5, y);
+                    cr.move_to(11.5, y);
+                    cr.line_to(14.0, y);
+                }
+                let _ = cr.stroke();
+            }
+            ShellGlyphKind::Eye => {
+                cr.move_to(1.5, 8.0);
+                cr.curve_to(4.2, 3.6, 11.8, 3.6, 14.5, 8.0);
+                cr.curve_to(11.8, 12.4, 4.2, 12.4, 1.5, 8.0);
+                cr.close_path();
+                let _ = cr.stroke();
+                cr.arc(8.0, 8.0, 2.1, 0.0, std::f64::consts::TAU);
+                let _ = cr.stroke();
+            }
+        }
+        let _ = cr.restore();
+    });
+    area
+}
+
+struct BrowseMenuButtons {
+    menu_home: gtk::Button,
+    menu_movies: gtk::Button,
+    menu_music: gtk::Button,
+    menu_history: gtk::Button,
+    menu_library: gtk::Button,
+}
+
+fn build_browse_menu_button(
+    parent: &gtk::ApplicationWindow,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> (gtk::MenuButton, gtk::Label, BrowseMenuButtons) {
+    let browse_button = gtk::MenuButton::new();
+    browse_button.add_css_class("okp-browse-menu-button");
+    browse_button.set_has_frame(false);
+    browse_button.set_valign(gtk::Align::Center);
+    let inner = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    let label = gtk::Label::new(Some("Browse"));
+    label.add_css_class("okp-browse-menu-label");
+    let chevron = gtk::Image::from_icon_name("okp-pan-down-symbolic");
+    chevron.set_pixel_size(12);
+    inner.append(&label);
+    inner.append(&chevron);
+    browse_button.set_child(Some(&inner));
+
+    let popover = gtk::Popover::new();
+    popover.set_has_arrow(true);
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    menu.add_css_class("okp-history-actions-popover");
+
+    let item = |icon_name: &str, text: &str| -> gtk::Button {
+        let btn = history_action_button(icon_name, text);
+        let pop = popover.clone();
+        btn.connect_clicked(move |_| pop.popdown());
+        menu.append(&btn);
+        btn
+    };
+    let menu_home = item("okp-go-previous-symbolic", "Home");
+    let menu_movies = item("okp-video-x-generic-symbolic", "Movies");
+    let menu_music = item("okp-audio-x-generic-symbolic", "Music");
+    let menu_history = item("okp-document-open-recent-symbolic", "History");
+    let menu_library = item("okp-network-server-symbolic", "Jellyfin Library");
+    menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+    let open_file = history_action_button("okp-document-open-symbolic", "Open File…");
+    {
+        let p = parent.clone();
+        let st = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        let pop = popover.clone();
+        open_file.connect_clicked(move |_| {
+            pop.popdown();
+            open_media_dialog(&p, Rc::clone(&st), Rc::clone(&toast));
+        });
+    }
+    menu.append(&open_file);
+
+    let open_url = history_action_button("okp-insert-link-symbolic", "Open URL / YouTube…");
+    {
+        let p = parent.clone();
+        let st = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        let pop = popover.clone();
+        open_url.connect_clicked(move |_| {
+            pop.popdown();
+            open_url_dialog(&p, Rc::clone(&st), Rc::clone(&toast));
+        });
+    }
+    menu.append(&open_url);
+
+    menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let settings_item = history_action_button("okp-emblem-system-symbolic", "Settings…");
+    {
+        let p = parent.clone();
+        let st = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        let pop = popover.clone();
+        settings_item.connect_clicked(move |_| {
+            pop.popdown();
+            open_settings_window(&p, Rc::clone(&st), Rc::clone(&toast));
+        });
+    }
+    menu.append(&settings_item);
+
+    popover.set_child(Some(&menu));
+    browse_button.set_popover(Some(&popover));
+    (
+        browse_button,
+        label,
+        BrowseMenuButtons {
+            menu_home,
+            menu_movies,
+            menu_music,
+            menu_history,
+            menu_library,
+        },
+    )
+}
+
+fn sidebar_nav_row(leading: &impl IsA<gtk::Widget>, title: &str) -> gtk::Button {
+    let btn = gtk::Button::new();
+    btn.add_css_class("okp-studio-sidebar-row");
+    btn.set_has_frame(false);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    leading.as_ref().set_valign(gtk::Align::Center);
+    row.append(leading);
+    let label = gtk::Label::new(Some(title));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    row.append(&label);
+    btn.set_child(Some(&row));
+    btn
+}
+
+pub(crate) fn build_studio_sidebar(
+    parent: &gtk::ApplicationWindow,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> StudioSidebarWidgets {
+    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sidebar.add_css_class("okp-studio-sidebar");
+    sidebar.set_width_request(214);
+    sidebar.set_vexpand(true);
+
+    let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    top_bar.add_css_class("okp-studio-sidebar-topbar");
+    top_bar.set_height_request(42);
+    let toggle_button = gtk::Button::new();
+    toggle_button.add_css_class("okp-top-nav-icon-button");
+    toggle_button.set_has_frame(false);
+    toggle_button.set_valign(gtk::Align::Center);
+    toggle_button.set_tooltip_text(Some("Hide sidebar"));
+    toggle_button.set_child(Some(&shell_glyph(ShellGlyphKind::Sidebar, 16)));
+    top_bar.append(&toggle_button);
+
+    let (browse_button, _browse_lbl, menu_btns) =
+        build_browse_menu_button(parent, Rc::clone(&state), Rc::clone(&status_toast));
+    top_bar.append(&browse_button);
+    sidebar.append(&top_bar);
+
+    let brand = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    brand.add_css_class("okp-studio-sidebar-brand");
+    brand.append(&launcher_brand_tile(36, "okp-sidebar-brand-tile"));
+    let brand_title = gtk::Label::new(Some("OK Player"));
+    brand_title.add_css_class("okp-studio-sidebar-brand-title");
+    brand_title.set_xalign(0.0);
+    brand.append(&brand_title);
+    sidebar.append(&brand);
+
+    let nav_list = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    nav_list.add_css_class("okp-studio-sidebar-list");
+
+    let home_icon = shell_glyph(ShellGlyphKind::Home, 16);
+    home_icon.add_css_class("okp-studio-sidebar-glyph");
+    let home_button = sidebar_nav_row(&home_icon, "Home");
+    home_button.add_css_class("is-selected");
+    nav_list.append(&home_button);
+
+    let movies_icon = shell_glyph(ShellGlyphKind::Movies, 16);
+    movies_icon.add_css_class("okp-studio-sidebar-glyph");
+    let movies_button = sidebar_nav_row(&movies_icon, "Movies");
+    nav_list.append(&movies_button);
+
+    let music_icon = gtk::Image::from_icon_name("okp-audio-x-generic-symbolic");
+    music_icon.set_pixel_size(16);
+    let music_button = sidebar_nav_row(&music_icon, "Music");
+    nav_list.append(&music_button);
+
+    let history_icon = gtk::Image::from_icon_name("okp-document-open-recent-symbolic");
+    history_icon.set_pixel_size(16);
+    let history_button = sidebar_nav_row(&history_icon, "History");
+    nav_list.append(&history_button);
+
+    let collections = gtk::Label::new(Some("Collections"));
+    collections.add_css_class("okp-studio-sidebar-section");
+    collections.set_xalign(0.0);
+    nav_list.append(&collections);
+
+    let lib_icon = gtk::Image::from_icon_name("okp-network-server-symbolic");
+    lib_icon.set_pixel_size(16);
+    let library_button = sidebar_nav_row(&lib_icon, "Jellyfin");
+    let jellyfin_dot = gtk::Label::new(Some("●"));
+    jellyfin_dot.add_css_class("okp-sidebar-live-dot");
+    jellyfin_dot.set_visible(false);
+    if let Some(row_box) = library_button.child().and_downcast::<gtk::Box>() {
+        row_box.append(&jellyfin_dot);
+    }
+    nav_list.append(&library_button);
+
+    let local_icon = gtk::Image::from_icon_name("okp-document-open-symbolic");
+    local_icon.set_pixel_size(16);
+    let local_button = sidebar_nav_row(&local_icon, "On This Device");
+    {
+        let p = parent.clone();
+        let st = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        local_button.connect_clicked(move |_| {
+            open_media_dialog(&p, Rc::clone(&st), Rc::clone(&toast));
+        });
+    }
+    nav_list.append(&local_button);
+
+    let url_icon = gtk::Image::from_icon_name("okp-insert-link-symbolic");
+    url_icon.set_pixel_size(16);
+    let url_button = sidebar_nav_row(&url_icon, "Open URL…");
+    {
+        let p = parent.clone();
+        let st = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        url_button.connect_clicked(move |_| {
+            open_url_dialog(&p, Rc::clone(&st), Rc::clone(&toast));
+        });
+    }
+    nav_list.append(&url_button);
+
+    let settings_icon = gtk::Image::from_icon_name("okp-emblem-system-symbolic");
+    settings_icon.set_pixel_size(16);
+    let settings_button = sidebar_nav_row(&settings_icon, "Settings");
+    {
+        let p = parent.clone();
+        let st = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        settings_button.connect_clicked(move |_| {
+            open_settings_window(&p, Rc::clone(&st), Rc::clone(&toast));
+        });
+    }
+    nav_list.append(&settings_button);
+
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_vexpand(true);
+    scroller.set_child(Some(&nav_list));
+    sidebar.append(&scroller);
+
+    let revealer = gtk::Revealer::new();
+    revealer.add_css_class("okp-studio-sidebar-revealer");
+    revealer.set_transition_type(gtk::RevealerTransitionType::SlideRight);
+    revealer.set_transition_duration(if playback_animations_enabled() {
+        180
+    } else {
+        0
+    });
+    revealer.set_reveal_child(true);
+    revealer.set_vexpand(true);
+    revealer.set_child(Some(&sidebar));
+
+    StudioSidebarWidgets {
+        revealer,
+        top_bar,
+        toggle_button,
+        home_button,
+        movies_button,
+        music_button,
+        history_button,
+        library_button,
+        jellyfin_dot,
+        menu_home: menu_btns.menu_home,
+        menu_movies: menu_btns.menu_movies,
+        menu_music: menu_btns.menu_music,
+        menu_history: menu_btns.menu_history,
+        menu_library: menu_btns.menu_library,
+    }
+}
 
 pub(crate) fn idle_navigation_bar(
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> IdleNavWidgets {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     bar.add_css_class("okp-idle-titlebar");
     bar.add_css_class("okp-top-nav-bar");
     bar.set_hexpand(true);
 
-    let brand = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    brand.set_valign(gtk::Align::Center);
-    let mark = canonical_brand_mark(20, 11, "okp-idle-titlebar-mark");
-    brand.append(&mark);
+    // Top-left cluster (only visible when StudioSidebar is collapsed or on subpages).
+    let top_left_nav = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    top_left_nav.set_valign(gtk::Align::Center);
+
+    let back_button = gtk::Button::from_icon_name("okp-go-previous-symbolic");
+    back_button.add_css_class("okp-top-nav-icon-button");
+    back_button.set_has_frame(false);
+    back_button.set_valign(gtk::Align::Center);
+    back_button.set_tooltip_text(Some("Back to Home"));
+    back_button.set_visible(false);
+    top_left_nav.append(&back_button);
+
+    let sidebar_toggle_button = gtk::Button::new();
+    sidebar_toggle_button.add_css_class("okp-top-nav-icon-button");
+    sidebar_toggle_button.set_has_frame(false);
+    sidebar_toggle_button.set_valign(gtk::Align::Center);
+    sidebar_toggle_button.set_tooltip_text(Some("Toggle sidebar"));
+    sidebar_toggle_button.set_child(Some(&shell_glyph(ShellGlyphKind::Sidebar, 16)));
+    top_left_nav.append(&sidebar_toggle_button);
+
+    let (browse_button, browse_label, menu_btns) =
+        build_browse_menu_button(parent, Rc::clone(&state), Rc::clone(&status_toast));
+    top_left_nav.append(&browse_button);
+    bar.append(&top_left_nav);
+
     let title = gtk::Label::new(Some("OK Player"));
     title.add_css_class("okp-idle-titlebar-text");
-    let narrow_nav = parent.width().max(parent.default_width()) < 560;
-    title.set_visible(!narrow_nav);
-    brand.append(&title);
-    bar.append(&brand);
+    title.set_visible(false);
 
-    let nav_group = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    nav_group.add_css_class("okp-top-nav-pills");
-    nav_group.set_halign(if narrow_nav {
-        gtk::Align::Start
-    } else {
-        gtk::Align::Center
-    });
-    nav_group.set_valign(gtk::Align::Center);
-    nav_group.set_hexpand(true);
-    {
-        let nav_title = title.clone();
-        let nav_box = nav_group.clone();
-        parent.connect_default_width_notify(move |win| {
-            let narrow = win.width().max(win.default_width()) < 560;
-            nav_title.set_visible(!narrow);
-            nav_box.set_halign(if narrow {
-                gtk::Align::Start
-            } else {
-                gtk::Align::Center
-            });
-        });
-    }
+    // Center host: houses either the centered Dark/compact pill bar OR parked-video return pill.
+    let center_host = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    center_host.set_hexpand(true);
+    center_host.set_halign(gtk::Align::Center);
+    center_host.set_valign(gtk::Align::Center);
+
+    let center_pills = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    center_pills.add_css_class("okp-top-nav-pills");
+    center_pills.set_valign(gtk::Align::Center);
+    center_pills.set_visible(false);
 
     let home_button = gtk::Button::with_label("Home");
     home_button.add_css_class("okp-top-nav-button");
     home_button.add_css_class("is-selected");
     home_button.set_has_frame(false);
-    nav_group.append(&home_button);
+    center_pills.append(&home_button);
 
-    let history_button = gtk::Button::with_label("History");
-    history_button.add_css_class("okp-top-nav-button");
-    history_button.set_has_frame(false);
-    nav_group.append(&history_button);
+    let movies_button = gtk::Button::with_label("Movies");
+    movies_button.add_css_class("okp-top-nav-button");
+    movies_button.set_has_frame(false);
+    center_pills.append(&movies_button);
 
     let music_button = gtk::Button::with_label("Music");
     music_button.add_css_class("okp-top-nav-button");
     music_button.set_has_frame(false);
-    nav_group.append(&music_button);
+    center_pills.append(&music_button);
 
-    let library_button = gtk::Button::with_label("Library");
+    let history_button = gtk::Button::with_label("History");
+    history_button.add_css_class("okp-top-nav-button");
+    history_button.set_has_frame(false);
+    center_pills.append(&history_button);
+
+    let library_button = gtk::Button::with_label("Jellyfin");
     library_button.add_css_class("okp-top-nav-button");
     library_button.set_has_frame(false);
-    nav_group.append(&library_button);
+    library_button.set_visible(false);
+    center_pills.append(&library_button);
 
-    let open_button = gtk::MenuButton::builder().label("Open…").build();
-    open_button.add_css_class("okp-top-nav-button");
-    open_button.set_has_frame(false);
-    let open_popover = gtk::Popover::new();
-    open_popover.set_has_arrow(false);
-    let open_menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    open_menu.add_css_class("okp-history-actions-popover");
-
-    let open_file_item = history_action_button("okp-document-open-symbolic", "Open File…");
-    let of_parent = parent.clone();
-    let of_state = Rc::clone(&state);
-    let of_toast = Rc::clone(&status_toast);
-    let of_popover = open_popover.clone();
-    open_file_item.connect_clicked(move |_| {
-        of_popover.popdown();
-        open_media_dialog(&of_parent, Rc::clone(&of_state), Rc::clone(&of_toast));
-    });
-    open_menu.append(&open_file_item);
-
-    let open_url_item = history_action_button("okp-insert-link-symbolic", "Open URL…");
-    let ou_parent = parent.clone();
-    let ou_state = Rc::clone(&state);
-    let ou_toast = Rc::clone(&status_toast);
-    let ou_popover = open_popover.clone();
-    open_url_item.connect_clicked(move |_| {
-        ou_popover.popdown();
-        open_url_dialog(&ou_parent, Rc::clone(&ou_state), Rc::clone(&ou_toast));
-    });
-    open_menu.append(&open_url_item);
-
-    open_popover.set_child(Some(&open_menu));
-    open_button.set_popover(Some(&open_popover));
-    nav_group.append(&open_button);
-    bar.append(&nav_group);
+    center_host.append(&center_pills);
 
     let return_button = gtk::Button::new();
     return_button.add_css_class("okp-return-video-pill");
@@ -1113,7 +1939,40 @@ pub(crate) fn idle_navigation_bar(
     return_content.append(&return_icon);
     return_content.append(&return_label);
     return_button.set_child(Some(&return_content));
-    bar.append(&return_button);
+    center_host.append(&return_button);
+    bar.append(&center_host);
+
+    // Right frosted utility capsule matching macOS Player III (`[Jellyfin | Search | Queue | Private]`).
+    let utility_capsule = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    utility_capsule.add_css_class("okp-top-utility-capsule");
+    utility_capsule.set_valign(gtk::Align::Center);
+
+    let util_library_button = gtk::Button::from_icon_name("okp-network-server-symbolic");
+    util_library_button.add_css_class("okp-top-capsule-button");
+    util_library_button.set_has_frame(false);
+    util_library_button.set_tooltip_text(Some("Jellyfin Library"));
+    utility_capsule.append(&util_library_button);
+
+    let util_search_button = gtk::Button::from_icon_name("okp-system-search-symbolic");
+    util_search_button.add_css_class("okp-top-capsule-button");
+    util_search_button.set_has_frame(false);
+    util_search_button.set_tooltip_text(Some("Search History"));
+    utility_capsule.append(&util_search_button);
+
+    let util_queue_button = gtk::Button::from_icon_name("okp-view-list-symbolic");
+    util_queue_button.add_css_class("okp-top-capsule-button");
+    util_queue_button.set_has_frame(false);
+    util_queue_button.set_tooltip_text(Some("Music & Up Next"));
+    utility_capsule.append(&util_queue_button);
+
+    let util_private_button = gtk::ToggleButton::new();
+    util_private_button.add_css_class("okp-top-capsule-button");
+    util_private_button.set_has_frame(false);
+    util_private_button.set_tooltip_text(Some("Private session"));
+    util_private_button.set_child(Some(&shell_glyph(ShellGlyphKind::Eye, 15)));
+    utility_capsule.append(&util_private_button);
+
+    bar.append(&utility_capsule);
 
     let settings_button = gtk::Button::from_icon_name("okp-emblem-system-symbolic");
     settings_button.add_css_class("okp-top-nav-icon-button");
@@ -1130,9 +1989,7 @@ pub(crate) fn idle_navigation_bar(
     }
     bar.append(&settings_button);
 
-    // The window controls (pin, minimize, maximize, close: four 46 px buttons) are drawn by
-    // the window chrome above this bar at its right edge. Reserve their width plus breathing
-    // room so nothing in this bar ever sits under them.
+    // The window controls (pin, minimize, maximize, close) sit at the right edge above the bar.
     let controls_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     controls_gap.add_css_class("okp-top-nav-controls-gap");
     controls_gap.set_size_request(WINDOW_CONTROLS_RESERVE, -1);
@@ -1141,14 +1998,28 @@ pub(crate) fn idle_navigation_bar(
 
     IdleNavWidgets {
         bar,
+        top_left_nav,
+        sidebar_toggle_button,
+        back_button,
+        browse_label,
+        center_pills,
         home_button,
+        movies_button,
         history_button,
         return_button,
         return_label,
         music_button,
         library_button,
-        open_button,
+        util_library_button,
+        util_search_button,
+        util_queue_button,
+        util_private_button,
         title,
+        menu_home: menu_btns.menu_home,
+        menu_movies: menu_btns.menu_movies,
+        menu_music: menu_btns.menu_music,
+        menu_history: menu_btns.menu_history,
+        menu_library: menu_btns.menu_library,
     }
 }
 
@@ -1164,89 +2035,121 @@ pub(crate) fn idle_titlebar() -> gtk::Box {
     titlebar
 }
 
+pub(crate) struct IdleFooterWidgets {
+    pub(crate) footer: gtk::Box,
+    pub(crate) left: gtk::Button,
+    pub(crate) left_icon: gtk::Image,
+    pub(crate) left_label: gtk::Label,
+    pub(crate) open_file: gtk::Button,
+    pub(crate) open_url: gtk::Button,
+    pub(crate) drop_hint: gtk::Label,
+    pub(crate) hint_sep: gtk::Separator,
+    pub(crate) status: gtk::Label,
+}
+
 pub(crate) fn idle_footer_widgets() -> (gtk::Box, gtk::Button, gtk::Image, gtk::Label, gtk::Label) {
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("okp-idle-footer");
     let left = gtk::Button::new();
     left.add_css_class("okp-idle-footer-button");
+    left.set_has_frame(false);
     let left_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let icon = gtk::Image::from_icon_name("okp-document-open-recent-symbolic");
+    let icon = gtk::Image::from_icon_name("okp-go-previous-symbolic");
     icon.set_pixel_size(13);
-    let label = gtk::Label::new(Some("History"));
-    // The label swaps to "Continue watching" on the History page, so bound it: a footer
-    // whose minimum width follows its own caption pushes the settings button on the far
-    // right past the window edge at narrow widths (#716).
+    let label = gtk::Label::new(Some("Home"));
     label.set_ellipsize(pango::EllipsizeMode::End);
     left_content.append(&icon);
     left_content.append(&label);
     left.set_child(Some(&left_content));
+    left.set_visible(false);
     footer.append(&left);
 
     let status = gtk::Label::new(Some("Recording history"));
     status.add_css_class("okp-idle-footer-status");
-    status.set_hexpand(true);
-    status.set_halign(gtk::Align::Center);
-    // Ambient status prose is the first thing that should give way when the bar runs out
-    // of room; the affordances on either side of it are not (#716).
     status.set_ellipsize(pango::EllipsizeMode::End);
     footer.append(&status);
     (footer, left, icon, label, status)
 }
 
-pub(crate) fn idle_footer_open_actions(
-    footer: &gtk::Box,
+pub(crate) fn idle_footer_shell_widgets(
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
-) {
+) -> IdleFooterWidgets {
+    let (footer, left, left_icon, left_label, status) = idle_footer_widgets();
+
+    left.set_valign(gtk::Align::Center);
+    status.set_valign(gtk::Align::Center);
+
     let open_file = icon_text_button("okp-document-open-symbolic", "Open File…");
     open_file.add_css_class("okp-footer-pill-button");
     open_file.set_has_frame(false);
-    let of_parent = parent.clone();
-    let of_state = Rc::clone(&state);
-    let of_toast = Rc::clone(&status_toast);
-    open_file.connect_clicked(move |_| {
-        open_media_dialog(&of_parent, Rc::clone(&of_state), Rc::clone(&of_toast));
-    });
+    open_file.set_valign(gtk::Align::Center);
+    {
+        let of_parent = parent.clone();
+        let of_state = Rc::clone(&state);
+        let of_toast = Rc::clone(&status_toast);
+        open_file.connect_clicked(move |_| {
+            open_media_dialog(&of_parent, Rc::clone(&of_state), Rc::clone(&of_toast));
+        });
+    }
+    footer.prepend(&open_file);
+
     let open_url = icon_text_button("okp-insert-link-symbolic", "Open URL…");
     open_url.add_css_class("okp-footer-pill-button");
     open_url.set_has_frame(false);
-    let ou_parent = parent.clone();
-    let ou_state = Rc::clone(&state);
-    let ou_toast = Rc::clone(&status_toast);
-    open_url.connect_clicked(move |_| {
-        open_url_dialog(&ou_parent, Rc::clone(&ou_state), Rc::clone(&ou_toast));
-    });
-    let inline_footer = parent.width().max(parent.default_width()) >= 560;
-    open_file.set_visible(inline_footer);
-    open_url.set_visible(inline_footer);
-    footer.prepend(&open_file);
-    footer.insert_child_after(&open_url, Some(&open_file));
+    open_url.set_valign(gtk::Align::Center);
     {
-        let f_btn = open_file.clone();
-        let u_btn = open_url.clone();
-        parent.connect_default_width_notify(move |win| {
-            let wide = win.width().max(win.default_width()) >= 560;
-            f_btn.set_visible(wide);
-            u_btn.set_visible(wide);
+        let ou_parent = parent.clone();
+        let ou_state = Rc::clone(&state);
+        let ou_toast = Rc::clone(&status_toast);
+        open_url.connect_clicked(move |_| {
+            open_url_dialog(&ou_parent, Rc::clone(&ou_state), Rc::clone(&ou_toast));
         });
     }
-}
+    footer.insert_child_after(&open_url, Some(&open_file));
 
-pub(crate) fn idle_footer_settings_button(
-    footer: &gtk::Box,
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-) {
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    footer.insert_child_after(&spacer, Some(&left));
+
+    let drop_hint = gtk::Label::new(Some("Drop a video here"));
+    drop_hint.add_css_class("okp-idle-footer-status");
+    drop_hint.set_valign(gtk::Align::Center);
+    drop_hint.set_ellipsize(pango::EllipsizeMode::End);
+    footer.insert_child_after(&drop_hint, Some(&spacer));
+
+    let hint_sep = gtk::Separator::new(gtk::Orientation::Vertical);
+    hint_sep.add_css_class("okp-footer-divider");
+    hint_sep.set_valign(gtk::Align::Center);
+    footer.insert_child_after(&hint_sep, Some(&drop_hint));
+
     let settings = gtk::Button::from_icon_name("okp-emblem-system-symbolic");
     settings.add_css_class("okp-idle-footer-button");
+    settings.set_has_frame(false);
+    settings.set_valign(gtk::Align::Center);
     settings.set_tooltip_text(Some("Settings"));
-    let parent = parent.clone();
+    let settings_parent = parent.clone();
     settings.connect_clicked(move |_| {
-        open_settings_window(&parent, Rc::clone(&state), Rc::clone(&status_toast));
+        open_settings_window(
+            &settings_parent,
+            Rc::clone(&state),
+            Rc::clone(&status_toast),
+        );
     });
     footer.append(&settings);
+
+    IdleFooterWidgets {
+        footer,
+        left,
+        left_icon,
+        left_label,
+        open_file,
+        open_url,
+        drop_hint,
+        hint_sep,
+        status,
+    }
 }
 
 fn history_surface_model(state: &Rc<RefCell<PlayerState>>) -> HistorySurfaceModel {
@@ -1402,6 +2305,28 @@ fn history_page(
     header.append(&private_box);
     content.append(&header);
 
+    let filter_kind = Rc::new(Cell::new(HistoryFilterKind::All));
+    let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    filter_row.add_css_class("okp-history-filter-row");
+    let mut filter_buttons = Vec::new();
+    for (kind, label_text) in [
+        (HistoryFilterKind::All, "All"),
+        (HistoryFilterKind::Videos, "Videos"),
+        (HistoryFilterKind::YouTube, "YouTube"),
+        (HistoryFilterKind::Audio, "Audio"),
+        (HistoryFilterKind::Finished, "Finished"),
+    ] {
+        let chip = gtk::Button::with_label(label_text);
+        chip.add_css_class("okp-history-filter-chip");
+        chip.set_has_frame(false);
+        if kind == HistoryFilterKind::All {
+            chip.add_css_class("is-selected");
+        }
+        filter_row.append(&chip);
+        filter_buttons.push((kind, chip));
+    }
+    content.append(&filter_row);
+
     let subtitle = gtk::Label::new(Some(&history_format::retention_summary(model.retention)));
     subtitle.add_css_class("okp-history-subtitle");
     subtitle.set_xalign(0.0);
@@ -1443,11 +2368,13 @@ fn history_page(
         let status_toast = Rc::clone(&status_toast);
         let retention = model.retention;
         let view_mode = Rc::clone(&view_mode);
+        let filter_kind = Rc::clone(&filter_kind);
         move |query: &str| {
             render_history_rows(
                 &rows_host,
                 &all_items,
                 query,
+                filter_kind.get(),
                 view_mode.get(),
                 surface.clone(),
                 Rc::clone(&state),
@@ -1457,6 +2384,28 @@ fn history_page(
             );
         }
     });
+
+    for (kind, chip) in &filter_buttons {
+        let selected_kind = *kind;
+        let fk = Rc::clone(&filter_kind);
+        let render = Rc::clone(&render_rows);
+        let s = search.clone();
+        let all_chips: Vec<_> = filter_buttons
+            .iter()
+            .map(|(k, b)| (*k, b.clone()))
+            .collect();
+        chip.connect_clicked(move |_| {
+            fk.set(selected_kind);
+            for (k, btn) in &all_chips {
+                if *k == selected_kind {
+                    btn.add_css_class("is-selected");
+                } else {
+                    btn.remove_css_class("is-selected");
+                }
+            }
+            render(s.text().as_str());
+        });
+    }
 
     {
         let render_covers = Rc::clone(&render_rows);
@@ -1507,11 +2456,21 @@ fn history_page_shell() -> (gtk::ScrolledWindow, gtk::Box) {
     (scroller, content)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryFilterKind {
+    All,
+    Videos,
+    YouTube,
+    Audio,
+    Finished,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_history_rows(
     host: &gtk::Box,
     items: &[HistoryPageRow],
     query: &str,
+    filter_kind: HistoryFilterKind,
     covers_grid: bool,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
@@ -1524,9 +2483,29 @@ fn render_history_rows(
     let filtered = items
         .iter()
         .filter(|row| {
-            query.is_empty()
+            let matches_query = query.is_empty()
                 || row.item.title.to_lowercase().contains(&query)
-                || row.item.location.to_lowercase().contains(&query)
+                || row.item.location.to_lowercase().contains(&query);
+            if !matches_query {
+                return false;
+            }
+            match filter_kind {
+                HistoryFilterKind::All => true,
+                HistoryFilterKind::Audio => {
+                    okp_core::poster_frame::classify_source(&row.item.path)
+                        == okp_core::poster_frame::PosterSource::Audio
+                }
+                HistoryFilterKind::YouTube => {
+                    row.item.path.contains("youtube.com")
+                        || row.item.path.contains("youtu.be")
+                        || row.item.location.eq_ignore_ascii_case("YouTube")
+                }
+                HistoryFilterKind::Videos => {
+                    okp_core::poster_frame::classify_source(&row.item.path)
+                        != okp_core::poster_frame::PosterSource::Audio
+                }
+                HistoryFilterKind::Finished => row.item.state_kind == HistoryStateKind::Finished,
+            }
         })
         .collect::<Vec<_>>();
     if filtered.is_empty() {
@@ -1568,7 +2547,7 @@ fn render_history_rows(
             }
         }
     };
-    if !query.is_empty() {
+    if !query.is_empty() || filter_kind != HistoryFilterKind::All {
         let caption = gtk::Label::new(Some(&format!(
             "{} result{}",
             filtered.len(),

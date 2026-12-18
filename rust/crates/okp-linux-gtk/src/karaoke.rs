@@ -443,11 +443,18 @@ pub(crate) fn settings_karaoke_service_section(
     token_status.set_wrap(true);
     section.append(&token_status);
 
+    let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    status_row.add_css_class("okp-settings-row");
     let status_label = gtk::Label::new(None);
     status_label.add_css_class("okp-update-status");
     status_label.set_xalign(0.0);
+    status_label.set_hexpand(true);
     status_label.set_wrap(true);
-    section.append(&status_label);
+    let status_pill = gtk::Label::new(None);
+    status_pill.set_valign(gtk::Align::Center);
+    status_row.append(&status_label);
+    status_row.append(&status_pill);
+    section.append(&status_row);
 
     let problem_label = gtk::Label::new(None);
     problem_label.add_css_class("okp-update-status");
@@ -481,6 +488,7 @@ pub(crate) fn settings_karaoke_service_section(
         let token_entry = token_entry.clone();
         let token_status = token_status.clone();
         let status_label = status_label.clone();
+        let status_pill = status_pill.clone();
         let problem_label = problem_label.clone();
         let remove_token_button = remove_token_button.clone();
         let test_button = test_button.clone();
@@ -519,6 +527,16 @@ pub(crate) fn settings_karaoke_service_section(
                 _ => view.message.clone(),
             };
             status_label.set_text(&status_text);
+            let (pill_text, pill_level) = match view.connection {
+                KaraokeConnectionState::Connected => ("Connected", IntegrationStatus::Good),
+                KaraokeConnectionState::Untested => ("Configured", IntegrationStatus::Good),
+                KaraokeConnectionState::Testing => ("Testing…", IntegrationStatus::Warning),
+                KaraokeConnectionState::NotSetUp => ("Off", IntegrationStatus::Warning),
+                KaraokeConnectionState::Unreachable
+                | KaraokeConnectionState::Unauthorized
+                | KaraokeConnectionState::Unexpected => ("Error", IntegrationStatus::Bad),
+            };
+            crate::integration::set_integration_state_pill(&status_pill, pill_text, pill_level);
             remove_token_button.set_sensitive(view.has_token);
             test_button.set_sensitive(view.can_test);
             save_button.set_sensitive(view.connection != KaraokeConnectionState::Testing);

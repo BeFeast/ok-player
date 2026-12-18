@@ -308,6 +308,7 @@ pub(crate) fn build_lyrics_surface(
     revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
     revealer.set_reveal_child(false);
     revealer.set_can_target(false);
+    revealer.set_sensitive(false);
     // The scrim background lives on the revealer, so a collapsed child alone is not
     // enough: the full-size overlay would still paint over video and the welcome canvas.
     revealer.set_visible(false);

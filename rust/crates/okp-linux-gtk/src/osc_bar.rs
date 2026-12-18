@@ -369,9 +369,11 @@ pub(crate) fn plan_video_iii_layout(
         // Row 2 Right (right-to-left): Up Next, Chapters, Divider, Volume
         let mut right_cursor = content_right;
         let right_min = center_right + 12;
+        let vol_w = nat_w(VideoIIIKind::Core(OscControlId::Volume));
+        let vol_reserve = if vol_w > 0 { vol_w + 10 } else { 0 };
 
         let up_next_w = nat_w(VideoIIIKind::UpNext);
-        if up_next_w > 0 && right_cursor - up_next_w >= right_min {
+        if up_next_w > 0 && right_cursor - up_next_w >= right_min + vol_reserve {
             right_cursor -= up_next_w;
             set_rect(
                 &mut placements,
@@ -387,7 +389,7 @@ pub(crate) fn plan_video_iii_layout(
         }
 
         let chap_w = nat_w(VideoIIIKind::Core(OscControlId::Chapters));
-        if chap_w > 0 && right_cursor - chap_w >= right_min {
+        if chap_w > 0 && right_cursor - chap_w >= right_min + vol_reserve {
             right_cursor -= chap_w;
             set_rect(
                 &mut placements,
@@ -403,7 +405,7 @@ pub(crate) fn plan_video_iii_layout(
         }
 
         let div_w = nat_w(VideoIIIKind::PanelDivider).max(1);
-        if right_cursor - div_w >= right_min + 40 {
+        if right_cursor < content_right && right_cursor - div_w >= right_min + vol_reserve {
             right_cursor -= div_w;
             set_rect(
                 &mut placements,
@@ -419,8 +421,7 @@ pub(crate) fn plan_video_iii_layout(
         }
 
         let vol_avail = (right_cursor - right_min).max(0);
-        let vol_w = nat_w(VideoIIIKind::Core(OscControlId::Volume)).min(vol_avail);
-        if vol_w > 0 {
+        if vol_w > 0 && vol_avail >= vol_w {
             right_cursor -= vol_w;
             set_rect(
                 &mut placements,

@@ -124,6 +124,7 @@ impl SettingsPageBuilder {
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),
                 ));
+                page.append(&settings_jellyfin_section());
                 page.append(&settings_replay_cache_section(
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),
@@ -369,9 +370,7 @@ pub(crate) fn resolve_live_appearance(
         _ => match env::var("OKP_IDLE_THEME").ok().as_deref() {
             Some("light") => false,
             Some("dark") => true,
-            _ => gtk::Settings::default()
-                .map(|settings| settings.is_gtk_application_prefer_dark_theme())
-                .unwrap_or(false),
+            _ => gtk_or_portal_dark_theme(),
         },
     };
     if let Some(override_palette) = env_palette_override() {
@@ -423,7 +422,19 @@ pub(crate) fn resolve_live_appearance(
             okp_core::settings::AppearancePalette::Auto => settings.resolve_appearance(system_dark),
         };
     }
-    let resolved = settings.resolve_appearance(system_dark);
+    let effective_dark = match settings_theme_override()
+        .or_else(|| match env::var("OKP_IDLE_THEME").ok().as_deref() {
+            Some("light") => Some(AppearanceTheme::Light),
+            Some("dark") => Some(AppearanceTheme::Dark),
+            _ => None,
+        })
+        .unwrap_or_else(|| settings.appearance_theme())
+    {
+        AppearanceTheme::Light => false,
+        AppearanceTheme::Dark => true,
+        AppearanceTheme::Auto => system_dark,
+    };
+    let resolved = settings.resolve_appearance(effective_dark);
     if settings.appearance_palette() == okp_core::settings::AppearancePalette::BeFeast
         && let Some(theme_override) = settings_theme_override()
     {
@@ -521,23 +532,154 @@ fn settings_theme_override() -> Option<AppearanceTheme> {
 }
 
 pub(crate) fn watch_system_settings_theme(window: &gtk::Window, state: Rc<RefCell<PlayerState>>) {
-    let Some(settings) = gtk::Settings::default() else {
-        return;
-    };
-    let weak_window = window.downgrade();
-    let color_state = Rc::clone(&state);
-    settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
-        if let Some(window) = weak_window.upgrade() {
-            apply_appearance_everywhere(&color_state, Some(&window));
-        }
-    });
+    if let Some(settings) = gtk::Settings::default() {
+        let weak_window = window.downgrade();
+        let color_state = Rc::clone(&state);
+        settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
+            if let Some(window) = weak_window.upgrade() {
+                apply_appearance_everywhere(&color_state, Some(&window));
+            }
+        });
 
-    let weak_window = window.downgrade();
-    settings.connect_gtk_theme_name_notify(move |_| {
-        if let Some(window) = weak_window.upgrade() {
-            apply_appearance_everywhere(&state, Some(&window));
+        let weak_window = window.downgrade();
+        let theme_state = Rc::clone(&state);
+        settings.connect_gtk_theme_name_notify(move |_| {
+            if let Some(window) = weak_window.upgrade() {
+                apply_appearance_everywhere(&theme_state, Some(&window));
+            }
+        });
+    }
+    ensure_portal_color_scheme_watcher(window, state);
+}
+
+static PORTAL_DARK_SCHEME: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-2);
+
+fn query_portal_color_scheme_once() -> Option<bool> {
+    let conn = zbus::blocking::Connection::session().ok()?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Settings"),
+            "ReadOne",
+            &("org.freedesktop.appearance", "color-scheme"),
+        )
+        .ok()?;
+    let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+    let code = u32::try_from(&val).ok()?;
+    match code {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+fn gtk_or_portal_dark_theme() -> bool {
+    if gtk::Settings::default()
+        .map(|settings| settings.is_gtk_application_prefer_dark_theme())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if env::var_os("OKP_GTK_THEME_PREVIEW").is_some() {
+        return false;
+    }
+    let cached = PORTAL_DARK_SCHEME.load(std::sync::atomic::Ordering::Acquire);
+    let known = if cached == -2 {
+        let probed = query_portal_color_scheme_once();
+        let encoded = match probed {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        };
+        let _ = PORTAL_DARK_SCHEME.compare_exchange(
+            -2,
+            encoded,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+        probed
+    } else {
+        match cached {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
         }
+    };
+    known.unwrap_or(false)
+}
+
+fn ensure_portal_color_scheme_watcher(window: &gtk::Window, state: Rc<RefCell<PlayerState>>) {
+    use std::sync::{Mutex, OnceLock};
+    type ThemeListener = Box<dyn Fn() + Send + 'static>;
+    static LISTENERS: OnceLock<Mutex<Vec<ThemeListener>>> = OnceLock::new();
+
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    {
+        let weak_window = window.downgrade();
+        let weak_state = state;
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let Some(win) = weak_window.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            while receiver.try_recv().is_ok() {
+                apply_appearance_everywhere(&weak_state, Some(&win));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    let listeners = LISTENERS.get_or_init(|| {
+        let list = Mutex::new(Vec::<ThemeListener>::new());
+        let _ = std::thread::Builder::new()
+            .name("okp-portal-theme".to_owned())
+            .spawn(move || {
+                let Ok(conn) = zbus::blocking::Connection::session() else {
+                    return;
+                };
+                let Ok(proxy) = zbus::blocking::Proxy::new(
+                    &conn,
+                    "org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.portal.Settings",
+                ) else {
+                    return;
+                };
+                let Ok(iter) = proxy.receive_signal("SettingChanged") else {
+                    return;
+                };
+                for msg in iter {
+                    let Ok((ns, key, val)) = msg
+                        .body()
+                        .deserialize::<(String, String, zbus::zvariant::OwnedValue)>()
+                    else {
+                        continue;
+                    };
+                    if ns == "org.freedesktop.appearance" && key == "color-scheme" {
+                        let code = u32::try_from(&val).unwrap_or(0);
+                        let encoded = match code {
+                            1 => 1,
+                            2 => 0,
+                            _ => -1,
+                        };
+                        PORTAL_DARK_SCHEME.store(encoded, std::sync::atomic::Ordering::Release);
+                        if let Some(list) = LISTENERS.get()
+                            && let Ok(guard) = list.lock()
+                        {
+                            for cb in guard.iter() {
+                                cb();
+                            }
+                        }
+                    }
+                }
+            });
+        list
     });
+    if let Ok(mut guard) = listeners.lock() {
+        guard.push(Box::new(move || {
+            let _ = sender.send(());
+        }));
+    }
 }
 
 pub(crate) fn normalized_settings_page(page: &str) -> Option<SettingsPage> {

@@ -997,9 +997,10 @@ fn set_state_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
 
 fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
     let y = f64::from(height) / 2.0;
+    let (ink_r, ink_g, ink_b) = palette::active_surface_color("text").unit();
     cr.set_line_width(f64::from(VOLUME_WICK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.19);
+    cr.set_source_rgba(ink_r, ink_g, ink_b, 0.22);
     cr.move_to(1.5, y);
     cr.line_to(f64::from(width) - 1.5, y);
     let _ = cr.stroke();
@@ -1007,9 +1008,9 @@ fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume:
     if !state.is_muted() {
         let fill = (f64::from(width) - 3.0) * state.level_fraction();
         let color = if state.is_boosted() {
-            palette::color(palette::Scheme::Dark, "warning").unit()
+            palette::active_surface_color("warning").unit()
         } else {
-            palette::color(palette::Scheme::Dark, "accent").unit()
+            palette::active_surface_color("accent").unit()
         };
         cr.set_source_rgb(color.0, color.1, color.2);
         cr.move_to(1.5, y);
@@ -1427,13 +1428,15 @@ pub(crate) fn build_controls(
     });
     side_panel_fade_revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
     side_panel_fade_revealer.set_reveal_child(false);
+    side_panel_fade_revealer.set_can_target(false);
+    side_panel_fade_revealer.set_sensitive(false);
     side_panel_fade_revealer.set_child(Some(&up_next_panel));
 
     let up_next_revealer = gtk::Revealer::new();
     up_next_revealer.set_halign(gtk::Align::End);
     up_next_revealer.set_valign(gtk::Align::Fill);
     up_next_revealer.set_margin_top(SIDE_PANEL_TOP_INSET);
-    up_next_revealer.set_margin_end(16);
+    up_next_revealer.set_margin_end(18);
     fn side_panel_bottom(w: i32) -> i32 {
         if w > 0 && w < 680 {
             144
@@ -1469,6 +1472,7 @@ pub(crate) fn build_controls(
     let close_panel = up_next_revealer.clone();
     let close_fade = side_panel_fade_revealer.clone();
     let close_toggle = chapters_button.clone();
+    let close_up_next_toggle = up_next_button.clone();
     let close_visible = Rc::clone(&side_panel_user_visible);
     let close_pinned = Rc::clone(&side_panel_pinned);
     let close_chrome = Rc::clone(&chrome);
@@ -1482,6 +1486,7 @@ pub(crate) fn build_controls(
             &close_chrome,
             false,
         );
+        close_up_next_toggle.remove_css_class("is-selected");
     });
 
     let up_next_state = Rc::clone(&state);
@@ -1830,9 +1835,9 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     bar.add_css_class("okp-controls");
     bar.set_halign(gtk::Align::Fill);
     bar.set_valign(gtk::Align::End);
-    bar.set_margin_start(16);
-    bar.set_margin_end(16);
-    bar.set_margin_bottom(18);
+    bar.set_margin_start(18);
+    bar.set_margin_end(18);
+    bar.set_margin_bottom(16);
 
     bar.push_media_info(&controls.media_info_box);
     bar.push(&controls.play_button, OscControlId::Play);
@@ -1959,6 +1964,8 @@ pub(crate) fn set_side_panel_user_visible(
     // controls above an unrelated History action in GTK's pointer target tree.
     revealer.set_sensitive(visible);
     revealer.set_can_target(visible);
+    fade_revealer.set_sensitive(visible);
+    fade_revealer.set_can_target(visible);
     fade_revealer.set_reveal_child(visible);
     revealer.set_reveal_child(visible);
 

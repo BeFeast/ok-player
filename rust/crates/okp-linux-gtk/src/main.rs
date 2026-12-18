@@ -1235,14 +1235,34 @@ struct UpdateStepFailure {
 struct EmptySurface {
     revealer: gtk::Revealer,
     canvas: gtk::Box,
+    sidebar_revealer: gtk::Revealer,
+    sidebar_open: Rc<Cell<bool>>,
+    is_dark: Rc<Cell<bool>>,
+    top_left_nav: gtk::Box,
+    top_back_button: gtk::Button,
+    nav_browse_label: gtk::Label,
+    nav_center_pills: gtk::Box,
+    top_private_button: gtk::ToggleButton,
+    sidebar_home_button: gtk::Button,
+    sidebar_movies_button: gtk::Button,
+    sidebar_music_button: gtk::Button,
+    sidebar_history_button: gtk::Button,
+    sidebar_library_button: gtk::Button,
+    sidebar_jellyfin_dot: gtk::Label,
     stack: gtk::Stack,
     welcome_host: gtk::Box,
     history_host: gtk::Box,
     footer: gtk::Box,
+    footer_left: gtk::Button,
     footer_left_icon: gtk::Image,
     footer_left_label: gtk::Label,
+    footer_drop_hint: gtk::Label,
+    footer_hint_sep: gtk::Separator,
     footer_status: gtk::Label,
+    footer_open_file: gtk::Button,
+    footer_open_url: gtk::Button,
     nav_home_button: gtk::Button,
+    nav_movies_button: gtk::Button,
     nav_history_button: gtk::Button,
     nav_return_button: gtk::Button,
     nav_return_label: gtk::Label,
@@ -1250,11 +1270,18 @@ struct EmptySurface {
     nav_library_button: gtk::Button,
     /// OK Player III Library: Jellyfin sign-in, libraries and Direct Play.
     library: Rc<jellyfin_view::LibrarySurface>,
-    nav_open_button: gtk::MenuButton,
     nav_title: gtk::Label,
     /// Music and Now Playing, with the Music bar shown under them.
     music: Rc<music_view::MusicSurface>,
     music_bar: gtk::Box,
+    /// Cached Jellyfin movies rail for Home (`Movies ›`).
+    home_movies: Rc<
+        RefCell<(
+            Vec<jellyfin_view::HomeMovieItem>,
+            std::collections::HashMap<String, gdk::Texture>,
+        )>,
+    >,
+    home_movies_host: Rc<RefCell<Option<gtk::Box>>>,
     /// The Music lane is loaded: the surface owns the window instead of the video.
     music_owns: Rc<Cell<bool>>,
     /// An album is loaded or parked: narrow navigation keeps the Music pill.
@@ -1380,6 +1407,9 @@ impl EmptySurface {
     }
 
     fn apply_theme_classes(&self, is_dark: bool) {
+        if self.is_dark.replace(is_dark) != is_dark {
+            self.sidebar_open.set(!is_dark);
+        }
         if is_dark {
             self.canvas.add_css_class("is-dark");
             self.canvas.remove_css_class("is-light");
@@ -1387,6 +1417,7 @@ impl EmptySurface {
             self.canvas.add_css_class("is-light");
             self.canvas.remove_css_class("is-dark");
         }
+        self.sync_shell_chrome();
         self.canvas.queue_draw();
     }
 
@@ -1394,6 +1425,7 @@ impl EmptySurface {
         self.is_preview_substrate.set(true);
         self.stack.set_visible(false);
         self.footer.set_visible(false);
+        self.sidebar_revealer.set_visible(false);
         self.revealer.add_css_class("is-preview-substrate");
         self.canvas.add_css_class("is-preview-substrate");
         if bright {
@@ -1413,6 +1445,7 @@ impl EmptySurface {
         self.canvas.remove_css_class("is-preview-bright");
         self.canvas.remove_css_class("is-preview-substrate");
         self.stack.set_visible(true);
+        self.sync_shell_chrome();
         self.footer.set_visible(true);
     }
 
@@ -1589,6 +1622,7 @@ impl MediaStateOverlay {
         });
         revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
         revealer.set_can_target(false);
+        revealer.set_sensitive(false);
         revealer.set_reveal_child(false);
         revealer.set_child(Some(&stack));
 
@@ -1626,9 +1660,10 @@ impl MediaStateOverlay {
 
         if let Some(state) = state {
             self.stack.set_visible_child_name(state);
-            self.revealer.set_reveal_child(true);
             let is_error = state == "error";
+            self.revealer.set_sensitive(is_error);
             self.revealer.set_can_target(is_error);
+            self.revealer.set_reveal_child(true);
             self.retry_button.set_sensitive(can_retry);
             self.youtube_settings_button
                 .set_visible(failure.is_some_and(|f| {
@@ -1647,6 +1682,7 @@ impl MediaStateOverlay {
             }
         } else {
             self.spinner.stop();
+            self.revealer.set_sensitive(false);
             self.revealer.set_can_target(false);
             self.revealer.set_reveal_child(false);
         }
@@ -1872,8 +1908,9 @@ impl ChromeVisibility {
     }
 
     fn set_revealer_state(revealer: &gtk::Revealer, revealed: bool) {
-        revealer.set_can_target(revealed);
-        revealer.set_reveal_child(revealed);
+        let reveal = revealed && revealer.is_sensitive();
+        revealer.set_can_target(reveal);
+        revealer.set_reveal_child(reveal);
     }
 
     fn schedule_hide(&self) {
@@ -2010,6 +2047,7 @@ impl StatusToast {
         revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
         revealer.set_reveal_child(false);
         revealer.set_can_target(false);
+        revealer.set_sensitive(false);
         revealer.set_child(Some(&content));
 
         let reveal_path = Rc::new(RefCell::new(None::<PathBuf>));
@@ -2129,6 +2167,7 @@ impl StatusToast {
     }
 
     fn reveal_for(&self, interactive: bool, dwell: Duration) {
+        self.revealer.set_sensitive(interactive);
         self.revealer.set_can_target(interactive);
         self.revealer.set_reveal_child(true);
 
@@ -2143,6 +2182,7 @@ impl StatusToast {
         let source_id = glib::timeout_add_local(dwell, move || {
             revealer.set_reveal_child(false);
             revealer.set_can_target(false);
+            revealer.set_sensitive(false);
             path_button.set_visible(false);
             reveal_path.borrow_mut().take();
             hide_source.borrow_mut().take();
@@ -2670,7 +2710,7 @@ impl LinuxUpdateSession {
 }
 
 #[derive(Clone, Copy)]
-enum IntegrationStatus {
+pub(crate) enum IntegrationStatus {
     Good,
     Warning,
     Bad,

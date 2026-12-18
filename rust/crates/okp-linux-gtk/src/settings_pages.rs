@@ -1972,6 +1972,48 @@ pub(crate) fn settings_private_session_row(
     row
 }
 
+pub(crate) fn settings_jellyfin_section() -> gtk::Box {
+    let section = settings_section("Jellyfin");
+    let detail = gtk::Label::new(Some(
+        "Connect your Jellyfin media server in the Library tab for Direct Play movies, series and music.",
+    ));
+    detail.add_css_class("okp-update-status");
+    detail.set_xalign(0.0);
+    detail.set_width_chars(1);
+    detail.set_max_width_chars(58);
+    detail.set_wrap(true);
+    section.append(&detail);
+
+    let saved_server = crate::jellyfin_view::LibrarySurface::saved_session_server();
+    let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    status_row.add_css_class("okp-settings-row");
+    let status_name = gtk::Label::new(Some("Session"));
+    status_name.add_css_class("okp-info-label");
+    status_name.set_xalign(0.0);
+    status_name.set_hexpand(true);
+    status_row.append(&status_name);
+
+    let pill = gtk::Label::new(None);
+    if saved_server.is_some() {
+        crate::integration::set_integration_state_pill(&pill, "Connected", IntegrationStatus::Good);
+    } else {
+        crate::integration::set_integration_state_pill(
+            &pill,
+            "Not signed in",
+            IntegrationStatus::Warning,
+        );
+    }
+    pill.set_valign(gtk::Align::Center);
+    status_row.append(&pill);
+    section.append(&status_row);
+
+    section.append(&settings_value_row(
+        "Server",
+        saved_server.as_deref().unwrap_or("Sign in from Library"),
+    ));
+    section
+}
+
 pub(crate) fn settings_replay_cache_section(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
@@ -2016,8 +2058,16 @@ pub(crate) fn settings_replay_cache_section(
     toggle_text.append(&toggle_detail);
     toggle_row.append(&toggle_text);
 
-    let toggle_state_label = gtk::Label::new(Some(if enabled { "On" } else { "Off" }));
-    toggle_state_label.add_css_class("okp-settings-state-pill");
+    let toggle_state_label = gtk::Label::new(None);
+    crate::integration::set_integration_state_pill(
+        &toggle_state_label,
+        if enabled { "On" } else { "Off" },
+        if enabled {
+            IntegrationStatus::Good
+        } else {
+            IntegrationStatus::Warning
+        },
+    );
     toggle_state_label.set_valign(gtk::Align::Center);
     toggle_row.append(&toggle_state_label);
 
@@ -2030,7 +2080,15 @@ pub(crate) fn settings_replay_cache_section(
 
         let enabled = toggle_state.borrow().settings.replay_cache_enabled();
         set_settings_switch_active(button, enabled);
-        toggle_state_label.set_text(if enabled { "On" } else { "Off" });
+        crate::integration::set_integration_state_pill(
+            &toggle_state_label,
+            if enabled { "On" } else { "Off" },
+            if enabled {
+                IntegrationStatus::Good
+            } else {
+                IntegrationStatus::Warning
+            },
+        );
     });
     toggle_row.append(&toggle);
     section.append(&toggle_row);
@@ -2131,6 +2189,49 @@ pub(crate) fn settings_youtube_access_section(
     detail.set_wrap(true);
     section.append(&detail);
 
+    let yt_status_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    yt_status_row.add_css_class("okp-settings-row");
+    let yt_status_name = gtk::Label::new(Some("Status"));
+    yt_status_name.add_css_class("okp-info-label");
+    yt_status_name.set_xalign(0.0);
+    yt_status_name.set_hexpand(true);
+    yt_status_row.append(&yt_status_name);
+    let yt_status_pill = gtk::Label::new(None);
+    yt_status_pill.set_valign(gtk::Align::Center);
+    let refresh_yt_status = {
+        let st = Rc::clone(&state);
+        let pill = yt_status_pill.clone();
+        Rc::new(move || {
+            let st = st.borrow();
+            let (text, level) = if st.private_session {
+                ("Private session".to_owned(), IntegrationStatus::Warning)
+            } else {
+                match st.settings.youtube_cookies_source() {
+                    YoutubeCookiesSource::File => match st.settings.youtube_cookies_file() {
+                        Some(path) if path.is_file() => {
+                            ("Cookies file · Ready".to_owned(), IntegrationStatus::Good)
+                        }
+                        _ => (
+                            "Cookies file missing".to_owned(),
+                            IntegrationStatus::Warning,
+                        ),
+                    },
+                    YoutubeCookiesSource::Browser => {
+                        let name = st.settings.youtube_cookies_browser().unwrap_or("Browser");
+                        (format!("Browser · {name}"), IntegrationStatus::Good)
+                    }
+                    YoutubeCookiesSource::Off => {
+                        ("Guest only".to_owned(), IntegrationStatus::Warning)
+                    }
+                }
+            };
+            crate::integration::set_integration_state_pill(&pill, &text, level);
+        })
+    };
+    refresh_yt_status();
+    yt_status_row.append(&yt_status_pill);
+    section.append(&yt_status_row);
+
     let (initial_source, initial_browser, initial_file, has_po_token) = {
         let state = state.borrow();
         (
@@ -2184,6 +2285,7 @@ pub(crate) fn settings_youtube_access_section(
     {
         let dropdown_state = Rc::clone(&state);
         let dropdown_toast = Rc::clone(&status_toast);
+        let dropdown_refresh = Rc::clone(&refresh_yt_status);
         browser_dropdown.connect_selected_notify(move |dropdown| {
             let Some((browser_id, _)) = SUPPORTED_COOKIE_BROWSERS
                 .get(dropdown.selected() as usize)
@@ -2191,12 +2293,15 @@ pub(crate) fn settings_youtube_access_section(
             else {
                 return;
             };
-            let mut state = dropdown_state.borrow_mut();
-            state
-                .settings
-                .set_youtube_cookies_browser(Some(browser_id.to_owned()));
-            sync_youtube_access_settings(&mut state);
-            save_settings_or_toast(&mut state, &dropdown_toast);
+            {
+                let mut state = dropdown_state.borrow_mut();
+                state
+                    .settings
+                    .set_youtube_cookies_browser(Some(browser_id.to_owned()));
+                sync_youtube_access_settings(&mut state);
+                save_settings_or_toast(&mut state, &dropdown_toast);
+            }
+            dropdown_refresh();
         });
     }
     browser_row.append(&browser_dropdown);
@@ -2232,6 +2337,7 @@ pub(crate) fn settings_youtube_access_section(
         let choose_toast = Rc::clone(&status_toast);
         let choose_label = file_value.clone();
         let choose_clear = clear_file_button.clone();
+        let choose_refresh = Rc::clone(&refresh_yt_status);
         choose_file_button.connect_clicked(move |_| {
             let dialog = gtk::FileDialog::builder()
                 .title("Select Netscape cookies.txt file")
@@ -2242,6 +2348,7 @@ pub(crate) fn settings_youtube_access_section(
             let toast = Rc::clone(&choose_toast);
             let label = choose_label.clone();
             let clear = choose_clear.clone();
+            let refresh = Rc::clone(&choose_refresh);
             dialog.open(
                 Some(&choose_window),
                 None::<&gtk::gio::Cancellable>,
@@ -2249,12 +2356,20 @@ pub(crate) fn settings_youtube_access_section(
                     if let Ok(file) = result
                         && let Some(path) = file.path()
                     {
-                        let mut state = state.borrow_mut();
-                        if state.settings.set_youtube_cookies_file(Some(path.clone())) {
-                            sync_youtube_access_settings(&mut state);
-                            save_settings_or_toast(&mut state, &toast);
+                        let updated = {
+                            let mut state = state.borrow_mut();
+                            if state.settings.set_youtube_cookies_file(Some(path.clone())) {
+                                sync_youtube_access_settings(&mut state);
+                                save_settings_or_toast(&mut state, &toast);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if updated {
                             label.set_text(&youtube_cookies_file_display(Some(&path)));
                             clear.set_sensitive(true);
+                            refresh();
                             toast.show("YouTube cookies file updated");
                         } else {
                             toast.show("Could not use selected cookies file");
@@ -2268,13 +2383,17 @@ pub(crate) fn settings_youtube_access_section(
         let clear_state = Rc::clone(&state);
         let clear_toast = Rc::clone(&status_toast);
         let clear_label = file_value.clone();
+        let clear_refresh = Rc::clone(&refresh_yt_status);
         clear_file_button.connect_clicked(move |button| {
-            let mut state = clear_state.borrow_mut();
-            state.settings.set_youtube_cookies_file(None);
-            sync_youtube_access_settings(&mut state);
-            save_settings_or_toast(&mut state, &clear_toast);
+            {
+                let mut state = clear_state.borrow_mut();
+                state.settings.set_youtube_cookies_file(None);
+                sync_youtube_access_settings(&mut state);
+                save_settings_or_toast(&mut state, &clear_toast);
+            }
             clear_label.set_text(&youtube_cookies_file_display(None));
             button.set_sensitive(false);
+            clear_refresh();
             clear_toast.show("YouTube cookies file cleared");
         });
     }
@@ -2292,6 +2411,7 @@ pub(crate) fn settings_youtube_access_section(
         let browser_row = browser_row.clone();
         let file_row = file_row.clone();
         let browser_dropdown = browser_dropdown.clone();
+        let btn_refresh = Rc::clone(&refresh_yt_status);
         button.connect_clicked(move |_| {
             {
                 let mut state = button_state.borrow_mut();
@@ -2312,6 +2432,7 @@ pub(crate) fn settings_youtube_access_section(
             mark_settings_track_selected(&buttons, &selected);
             browser_row.set_visible(source == YoutubeCookiesSource::Browser);
             file_row.set_visible(source == YoutubeCookiesSource::File);
+            btn_refresh();
         });
     }
 

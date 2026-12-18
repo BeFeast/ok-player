@@ -79,8 +79,11 @@ fn install_scene(surface: &EmptySurface, state: &Rc<RefCell<PlayerState>>, scene
         if let Some(album) = album {
             crate::music_lane::play_album_track(&state, &album, track, at);
         }
-        if scene == "now" {
+        if scene == "now" || scene == "now-queue" {
             surface.show_now_playing();
+            if scene == "now-queue" {
+                surface.set_music_queue_open(true);
+            }
         } else {
             surface.show_music();
         }

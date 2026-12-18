@@ -274,6 +274,112 @@ pub(crate) fn css_definitions_for(
             );
         }
     }
+    css.push_str(&shell_surface_css_for(light_palette, dark_palette));
+    css
+}
+
+fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedPalette) -> String {
+    let light = match light_palette {
+        ResolvedPalette::AzureLight => [
+            ("sidebar_top", "#EDF7FF"),
+            ("sidebar_mid", "#D2E9FF"),
+            ("sidebar_bottom", "#E5F2FF"),
+            ("sidebar_border", "#B5D2EF"),
+            ("sidebar_ink", "#27496D"),
+            ("sidebar_active_bg", "#FFFFFF"),
+            ("capsule_bg", "rgba(255, 255, 255, 0.90)"),
+            ("capsule_border", "rgba(181, 210, 239, 0.88)"),
+            ("hero_art_a", "#DCEEFF"),
+            ("hero_art_b", "#B8DAFC"),
+            ("hero_art_c", "#E8F3FF"),
+            ("osc_glass_bg", "rgba(246, 250, 255, 0.93)"),
+            ("osc_glass_border", "rgba(197, 220, 243, 0.94)"),
+            ("osc_pill_bg", "rgba(0, 106, 201, 0.11)"),
+            ("drawer_glass_bg", "rgba(244, 249, 255, 0.95)"),
+            ("footer_pill_bg", "#E4EEF9"),
+        ],
+        ResolvedPalette::Riviera => [
+            ("sidebar_top", "#F0F8F9"),
+            ("sidebar_mid", "#D9EAE9"),
+            ("sidebar_bottom", "#E5EEEF"),
+            ("sidebar_border", "#DCE6E7"),
+            ("sidebar_ink", "#173035"),
+            ("sidebar_active_bg", "rgba(255, 255, 255, 0.88)"),
+            ("capsule_bg", "rgba(255, 255, 255, 0.90)"),
+            ("capsule_border", "rgba(196, 212, 214, 0.85)"),
+            ("hero_art_a", "#DFEFE7"),
+            ("hero_art_b", "#C5DFDA"),
+            ("hero_art_c", "#EEF6F5"),
+            ("osc_glass_bg", "rgba(248, 252, 251, 0.93)"),
+            ("osc_glass_border", "rgba(208, 224, 222, 0.92)"),
+            ("osc_pill_bg", "rgba(0, 111, 115, 0.11)"),
+            ("drawer_glass_bg", "rgba(248, 252, 251, 0.95)"),
+            ("footer_pill_bg", "#E5EEED"),
+        ],
+        _ => [
+            ("sidebar_top", "#F6F8FB"),
+            ("sidebar_mid", "#EDF2F8"),
+            ("sidebar_bottom", "#F3F6FA"),
+            ("sidebar_border", "#DCE3EC"),
+            ("sidebar_ink", "#1E293B"),
+            ("sidebar_active_bg", "#FFFFFF"),
+            ("capsule_bg", "rgba(255, 255, 255, 0.90)"),
+            ("capsule_border", "rgba(210, 220, 232, 0.88)"),
+            ("hero_art_a", "#E3ECF8"),
+            ("hero_art_b", "#CFDDF1"),
+            ("hero_art_c", "#F1F5FB"),
+            ("osc_glass_bg", "rgba(250, 252, 255, 0.93)"),
+            ("osc_glass_border", "rgba(210, 220, 232, 0.92)"),
+            ("osc_pill_bg", "rgba(37, 99, 235, 0.10)"),
+            ("drawer_glass_bg", "rgba(250, 252, 255, 0.95)"),
+            ("footer_pill_bg", "#E9EEF5"),
+        ],
+    };
+    let dark = match dark_palette {
+        ResolvedPalette::Scope => [
+            ("sidebar_top", "#2B1B38"),
+            ("sidebar_mid", "#1F122A"),
+            ("sidebar_bottom", "#261834"),
+            ("sidebar_border", "#52415E"),
+            ("sidebar_ink", "#E6D9ED"),
+            ("sidebar_active_bg", "rgba(82, 65, 94, 0.78)"),
+            ("capsule_bg", "rgba(46, 35, 59, 0.82)"),
+            ("capsule_border", "rgba(255, 210, 178, 0.18)"),
+            ("hero_art_a", "#39234B"),
+            ("hero_art_b", "#4D2A55"),
+            ("hero_art_c", "#2B1939"),
+            ("osc_glass_bg", "rgba(35, 21, 47, 0.91)"),
+            ("osc_glass_border", "rgba(255, 210, 178, 0.18)"),
+            ("osc_pill_bg", "rgba(255, 210, 178, 0.16)"),
+            ("drawer_glass_bg", "rgba(38, 25, 52, 0.94)"),
+            ("footer_pill_bg", "#352746"),
+        ],
+        _ => [
+            ("sidebar_top", "#0C182E"),
+            ("sidebar_mid", "#081122"),
+            ("sidebar_bottom", "#0B162B"),
+            ("sidebar_border", "#243554"),
+            ("sidebar_ink", "#CBD5E1"),
+            ("sidebar_active_bg", "rgba(30, 50, 84, 0.80)"),
+            ("capsule_bg", "rgba(15, 27, 48, 0.84)"),
+            ("capsule_border", "rgba(148, 163, 184, 0.20)"),
+            ("hero_art_a", "#122546"),
+            ("hero_art_b", "#1B3662"),
+            ("hero_art_c", "#0B162C"),
+            ("osc_glass_bg", "rgba(11, 20, 38, 0.91)"),
+            ("osc_glass_border", "rgba(148, 163, 184, 0.20)"),
+            ("osc_pill_bg", "rgba(59, 130, 246, 0.18)"),
+            ("drawer_glass_bg", "rgba(14, 24, 44, 0.94)"),
+            ("footer_pill_bg", "#172744"),
+        ],
+    };
+
+    let mut css = String::new();
+    for (prefix, pairs) in [("okp_light", light), ("okp_dark", dark)] {
+        for (name, value) in pairs {
+            let _ = writeln!(css, "        @define-color {prefix}_{name} {value};");
+        }
+    }
     css
 }
 

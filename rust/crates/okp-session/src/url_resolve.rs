@@ -1739,11 +1739,18 @@ impl SessionUrlResolver {
             self.wait_for_access(self.generation, job, Awaiting::Account, false);
             return;
         }
+        let kept = if self.private || retry.as_ref().is_some_and(|hint| hint.fresh) {
+            None
+        } else {
+            self.streams.get(&original_url, &format, unix_now())
+        };
         // A signed-in cookies file the user configured is the session to use: open on it
         // straight away, like a connected account, instead of after guest and default
-        // attempts that a bot wall refuses anyway. Never in a private session.
+        // attempts that a bot wall refuses anyway. Never in a private session or when a
+        // fresh replay cache hit is already ready.
         if allow_account
             && retry.is_none()
+            && kept.is_none()
             && video_id.is_some()
             && okp_core::youtube_open::is_youtube_url(&original_url)
             && self.trusted_extractor(&executable)
@@ -1781,11 +1788,6 @@ impl SessionUrlResolver {
                 + usize::from((can_ask && !self.private) || has_external_cookies)
         } else {
             1
-        };
-        let kept = if self.private || retry.as_ref().is_some_and(|hint| hint.fresh) {
-            None
-        } else {
-            self.streams.get(&original_url, &format, unix_now())
         };
         let adoptable = |prefetch: &Prefetch, max_age: Duration| {
             !self.private

@@ -479,8 +479,12 @@ impl PosterShelf {
         let PlaylistItem::Local(media_path) = item.source() else {
             return None;
         };
-        if classify_source(&media_path.to_string_lossy()) != PosterSource::LocalVideo {
-            return None; // audio-only / network path: honest non-video fallback, no decode
+        let source = classify_source(&media_path.to_string_lossy());
+        if source == PosterSource::Audio {
+            return resolve_audio_poster(&self.dir, &media_path, allow_generation);
+        }
+        if source != PosterSource::LocalVideo {
+            return None; // network / unknown path: honest non-video fallback, no decode
         }
         let metadata = fs::metadata(&media_path).ok()?;
         if !metadata.is_file() {
@@ -1222,4 +1226,77 @@ mod tests {
             "the in-flight processor observes the cancellation signal"
         );
     }
+}
+
+fn resolve_audio_poster(dir: &Path, media_path: &Path, allow_generation: bool) -> Option<String> {
+    use okp_core::local_artwork::{LocalPoster, POSTER_HEIGHT, POSTER_WIDTH};
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static AUDIO_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    let path_str = media_path.to_str()?;
+    let local = LocalPoster::discover(path_str)?;
+    let key = local.key();
+    let output = dir.join(format!("{key}.png"));
+    if is_nonempty_file(&output) {
+        return Some(output.to_string_lossy().into_owned());
+    }
+    let sentinel = dir.join(format!("{key}.png.none"));
+    if sentinel.is_file() || !allow_generation {
+        return None;
+    }
+
+    let in_flight = AUDIO_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut guard = in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+    }
+
+    let media_string = path_str.to_owned();
+    let dir = dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("okp-audio-poster".to_owned())
+        .spawn(move || {
+            let outcome = LocalPoster::discover(&media_string).and_then(|discovered| {
+                use super::gdk::prelude::TextureExt;
+                let mut pixels = discovered.artwork()?;
+                let stride = POSTER_WIDTH * 4;
+                if pixels.len() < POSTER_HEIGHT * stride {
+                    return None;
+                }
+                for px in pixels[..POSTER_HEIGHT * stride].chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                let bytes =
+                    super::glib::Bytes::from_owned(pixels[..POSTER_HEIGHT * stride].to_vec());
+                let texture = super::gdk::MemoryTexture::new(
+                    POSTER_WIDTH as i32,
+                    POSTER_HEIGHT as i32,
+                    super::gdk::MemoryFormat::B8g8r8a8,
+                    &bytes,
+                    stride,
+                );
+                let _ = fs::create_dir_all(&dir);
+                let staging = dir.join(format!("{key}.png.tmp"));
+                texture.save_to_png(&staging).ok()?;
+                fs::rename(&staging, &output).ok()?;
+                Some(())
+            });
+            if outcome.is_none() {
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::write(&sentinel, b"");
+            }
+            if let Some(in_flight) = AUDIO_IN_FLIGHT.get()
+                && let Ok(mut guard) = in_flight.lock()
+            {
+                guard.remove(&key);
+            }
+            POSTERS_FINISHED.fetch_add(1, Ordering::Release);
+        });
+    None
 }

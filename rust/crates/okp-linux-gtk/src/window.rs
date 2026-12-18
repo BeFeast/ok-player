@@ -278,6 +278,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     sync_player_window_chrome_fullscreen(&window_chrome, &window);
     let empty_surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&status_toast));
     empty_surface.apply_theme_classes(initial_appearance.is_dark());
+    watch_system_settings_theme(window.upcast_ref(), Rc::clone(&state));
     crate::music_scene::install(&empty_surface, &state);
     {
         let browse_surface = empty_surface.clone();
@@ -799,6 +800,33 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             } else {
                 glib::ControlFlow::Continue
             }
+        });
+    }
+    if let Some(page) = env::var("OKP_OPEN_PAGE_ON_STARTUP").ok() {
+        let surface = empty_surface.clone();
+        let parent = window.clone();
+        let state = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        glib::timeout_add_local_once(Duration::from_millis(350), move || match page.as_str() {
+            "library" => surface.show_library(),
+            "movies" => {
+                surface.library.open_collection("movies");
+                surface.show_library();
+            }
+            "music" => surface.show_music(),
+            "now" => surface.show_now_playing(),
+            "now-queue" => {
+                surface.show_now_playing();
+                surface.set_music_queue_open(true);
+            }
+            "history" => surface.show_history(&parent, state, toast),
+            "home-movies" => {
+                let surf = surface.clone();
+                glib::timeout_add_local_once(Duration::from_millis(3200), move || {
+                    surf.scroll_welcome_to(900.0);
+                });
+            }
+            _ => {}
         });
     }
     if env::var_os("OKP_OPEN_HISTORY_ON_STARTUP").is_some() {
@@ -1702,7 +1730,6 @@ pub(crate) fn build_player_window_chrome(
     // The browse pills sit outside the drag zone, directly in the bar, so a click on them is
     // never seen by the window-move gesture.
     let browse_nav = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    browse_nav.add_css_class("okp-top-chrome-motion");
     browse_nav.add_css_class("okp-video-nav-group");
     browse_nav.set_valign(gtk::Align::Center);
     browse_nav.set_margin_start(14);
@@ -1797,9 +1824,9 @@ pub(crate) fn build_player_window_chrome(
         revealer,
         auto_hide_widgets: vec![
             scrim.upcast(),
-            browse_nav.clone().upcast(),
             title_content.upcast(),
             transient_controls.upcast(),
+            browse_nav.clone().upcast(),
         ],
         persistent_widgets: Vec::new(),
         media_icon,
@@ -2382,12 +2409,18 @@ pub(crate) fn window_drag_point_is_interactive(root: &gtk::Widget, x: f64, y: f6
         if widget.is::<gtk::Button>()
             || widget.is::<gtk::MenuButton>()
             || widget.is::<gtk::ToggleButton>()
+            || widget.is::<gtk::CheckButton>()
             || widget.is::<gtk::Entry>()
             || widget.is::<gtk::SearchEntry>()
+            || widget.is::<gtk::PasswordEntry>()
             || widget.is::<gtk::Text>()
             || widget.is::<gtk::DropDown>()
             || widget.is::<gtk::Switch>()
             || widget.is::<gtk::Scale>()
+            || widget.is::<gtk::Scrollbar>()
+            || widget.is::<gtk::ScrolledWindow>()
+            || widget.is::<gtk::Paned>()
+            || widget.is::<gtk::ListBoxRow>()
             || widget.is::<gtk::SpinButton>()
             || widget.is::<gtk::Popover>()
         {
@@ -3128,23 +3161,31 @@ pub(crate) fn build_empty_surface(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> EmptySurface {
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let initial_dark = idle_theme_is_dark();
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     root.add_css_class("okp-idle-canvas");
-    root.add_css_class(if idle_theme_is_dark() {
-        "is-dark"
-    } else {
-        "is-light"
-    });
+    root.add_css_class(if initial_dark { "is-dark" } else { "is-light" });
     if idle_theme_is_high_contrast() {
         root.add_css_class("is-high-contrast");
     }
+
+    let sidebar = build_studio_sidebar(window, Rc::clone(&state), Rc::clone(&status_toast));
+    connect_player_window_drag(&sidebar.top_bar, window);
+    root.append(&sidebar.revealer);
+
+    let content_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content_column.set_hexpand(true);
+    content_column.set_vexpand(true);
+
     let nav = idle_navigation_bar(window, Rc::clone(&state), Rc::clone(&status_toast));
     // Empty bar space moves the window past a small threshold; its buttons never do.
     connect_player_window_drag(&nav.bar, window);
-    root.append(&nav.bar);
+    content_column.append(&nav.bar);
 
     let stack = gtk::Stack::new();
     stack.add_css_class("okp-idle-stack");
+    stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
     stack.set_hexpand(true);
     stack.set_vexpand(true);
     let animations_enabled = playback_animations_enabled();
@@ -3169,26 +3210,18 @@ pub(crate) fn build_empty_surface(
     let library = crate::jellyfin_view::LibrarySurface::new(Rc::clone(&state));
     stack.add_named(&library.page, Some("library"));
     stack.set_visible_child_name("welcome");
-    root.append(&stack);
+    content_column.append(&stack);
     let music_bar = music.bar.clone();
-    root.append(&music_bar);
+    content_column.append(&music_bar);
 
-    let (footer, footer_left, footer_left_icon, footer_left_label, footer_status) =
-        idle_footer_widgets();
-    idle_footer_open_actions(&footer, window, Rc::clone(&state), Rc::clone(&status_toast));
-    idle_footer_settings_button(&footer, window, Rc::clone(&state), Rc::clone(&status_toast));
-    // The footer duplicated Open File…, Open URL…, Home and Settings that the top bar already
-    // carries. It is kept off the canvas; its widgets stay so page code can still update them.
-    footer.set_visible(false);
+    let fw = idle_footer_shell_widgets(window, Rc::clone(&state), Rc::clone(&status_toast));
+    content_column.append(&fw.footer);
+    root.append(&content_column);
 
     let revealer = gtk::Revealer::new();
     revealer.add_css_class("okp-empty-surface");
     revealer.set_halign(gtk::Align::Fill);
     revealer.set_valign(gtk::Align::Fill);
-    // The idle surface is present before the window maps. A crossfade started in that
-    // pre-map state can remain partially opaque on GTK's software renderer, dimming the
-    // entire welcome canvas. Media loads already replace it atomically, so no transition
-    // is preferable to an unreadable first frame.
     revealer.set_transition_duration(0);
     revealer.set_transition_type(gtk::RevealerTransitionType::None);
     revealer.set_reveal_child(true);
@@ -3197,24 +3230,45 @@ pub(crate) fn build_empty_surface(
     let surface = EmptySurface {
         revealer,
         canvas: root,
+        sidebar_revealer: sidebar.revealer.clone(),
+        sidebar_open: Rc::new(Cell::new(!initial_dark)),
+        is_dark: Rc::new(Cell::new(initial_dark)),
+        top_left_nav: nav.top_left_nav.clone(),
+        top_back_button: nav.back_button.clone(),
+        nav_browse_label: nav.browse_label.clone(),
+        nav_center_pills: nav.center_pills.clone(),
+        top_private_button: nav.util_private_button.clone(),
+        sidebar_home_button: sidebar.home_button.clone(),
+        sidebar_movies_button: sidebar.movies_button.clone(),
+        sidebar_music_button: sidebar.music_button.clone(),
+        sidebar_history_button: sidebar.history_button.clone(),
+        sidebar_library_button: sidebar.library_button.clone(),
+        sidebar_jellyfin_dot: sidebar.jellyfin_dot.clone(),
         stack,
         welcome_host,
         history_host,
-        footer,
-        footer_left_icon,
-        footer_left_label,
-        footer_status,
+        footer: fw.footer.clone(),
+        footer_left_icon: fw.left_icon.clone(),
+        footer_left_label: fw.left_label.clone(),
+        footer_left: fw.left.clone(),
+        footer_drop_hint: fw.drop_hint.clone(),
+        footer_hint_sep: fw.hint_sep.clone(),
+        footer_status: fw.status.clone(),
+        footer_open_file: fw.open_file.clone(),
+        footer_open_url: fw.open_url.clone(),
         nav_home_button: nav.home_button.clone(),
+        nav_movies_button: nav.movies_button.clone(),
         nav_history_button: nav.history_button.clone(),
         nav_return_button: nav.return_button.clone(),
         nav_return_label: nav.return_label.clone(),
         nav_music_button: nav.music_button.clone(),
         nav_library_button: nav.library_button.clone(),
         library: Rc::clone(&library),
-        nav_open_button: nav.open_button.clone(),
         nav_title: nav.title.clone(),
         music: Rc::clone(&music),
         music_bar,
+        home_movies: Rc::new(RefCell::new((Vec::new(), std::collections::HashMap::new()))),
+        home_movies_host: Rc::new(RefCell::new(None)),
         music_owns: Rc::new(Cell::new(false)),
         music_present: Rc::new(Cell::new(false)),
         return_swaps_lanes: Rc::new(Cell::new(false)),
@@ -3229,25 +3283,116 @@ pub(crate) fn build_empty_surface(
         inputs: Rc::new(Cell::new(None)),
     };
     {
-        let home_surface = surface.clone();
-        nav.home_button.connect_clicked(move |_| {
-            home_surface.show_welcome();
-        });
-        let hist_surface = surface.clone();
-        let hist_parent = window.clone();
-        let hist_state = Rc::clone(&state);
-        let hist_toast = Rc::clone(&status_toast);
-        nav.history_button.connect_clicked(move |_| {
-            hist_surface.show_history(&hist_parent, Rc::clone(&hist_state), Rc::clone(&hist_toast));
-        });
-        let music_surface = surface.clone();
-        nav.music_button.connect_clicked(move |_| {
-            music_surface.show_music();
-        });
-        let library_surface = surface.clone();
-        nav.library_button.connect_clicked(move |_| {
-            library_surface.show_library();
-        });
+        for toggle in [&sidebar.toggle_button, &nav.sidebar_toggle_button] {
+            let toggle_surface = surface.clone();
+            toggle.connect_clicked(move |_| {
+                toggle_surface
+                    .sidebar_open
+                    .set(!toggle_surface.sidebar_open.get());
+                toggle_surface.sync_shell_chrome();
+            });
+        }
+        {
+            let back_surface = surface.clone();
+            nav.back_button.connect_clicked(move |_| {
+                back_surface.show_welcome();
+            });
+        }
+        {
+            let resize_surface = surface.clone();
+            window.connect_default_width_notify(move |_| {
+                resize_surface.sync_shell_chrome();
+            });
+        }
+        for home_btn in [
+            &nav.home_button,
+            &sidebar.home_button,
+            &nav.menu_home,
+            &sidebar.menu_home,
+        ] {
+            let home_surface = surface.clone();
+            home_btn.connect_clicked(move |_| {
+                home_surface.show_welcome();
+            });
+        }
+        for movies_btn in [
+            &nav.movies_button,
+            &sidebar.movies_button,
+            &nav.menu_movies,
+            &sidebar.menu_movies,
+        ] {
+            let movies_surface = surface.clone();
+            movies_btn.connect_clicked(move |_| {
+                movies_surface.library.open_collection("movies");
+                movies_surface.show_library();
+            });
+        }
+        for hist_btn in [
+            &nav.history_button,
+            &sidebar.history_button,
+            &nav.menu_history,
+            &sidebar.menu_history,
+            &nav.util_search_button,
+        ] {
+            let hist_surface = surface.clone();
+            let hist_parent = window.clone();
+            let hist_state = Rc::clone(&state);
+            let hist_toast = Rc::clone(&status_toast);
+            hist_btn.connect_clicked(move |_| {
+                hist_surface.show_history(
+                    &hist_parent,
+                    Rc::clone(&hist_state),
+                    Rc::clone(&hist_toast),
+                );
+            });
+        }
+        for music_btn in [
+            &nav.music_button,
+            &sidebar.music_button,
+            &nav.menu_music,
+            &sidebar.menu_music,
+            &nav.util_queue_button,
+        ] {
+            let music_surface = surface.clone();
+            music_btn.connect_clicked(move |_| {
+                music_surface.show_music();
+            });
+        }
+        for lib_btn in [
+            &nav.library_button,
+            &sidebar.library_button,
+            &nav.menu_library,
+            &sidebar.menu_library,
+            &nav.util_library_button,
+        ] {
+            let library_surface = surface.clone();
+            lib_btn.connect_clicked(move |_| {
+                library_surface.show_library();
+            });
+        }
+        {
+            let priv_surface = surface.clone();
+            let priv_state = Rc::clone(&state);
+            let priv_parent = window.clone();
+            let priv_toast = Rc::clone(&status_toast);
+            nav.util_private_button.connect_toggled(move |btn| {
+                let desired = btn.is_active();
+                if priv_state.borrow().private_session != desired {
+                    set_private_session(&mut priv_state.borrow_mut(), desired);
+                    priv_surface.mark_stale();
+                    priv_surface.refresh(&priv_parent, &priv_state, Rc::clone(&priv_toast));
+                    if !desired {
+                        priv_surface.library.auto_restore_and_fetch_home_movies();
+                    }
+                }
+            });
+        }
+        {
+            let movies_surface = surface.clone();
+            library.set_on_home_movies(Rc::new(move |movies, textures| {
+                movies_surface.set_home_movies(movies.to_vec(), textures.clone());
+            }));
+        }
         // Direct Play hands the window to the stream: a film closes the browser, a song
         // shows Now Playing over the Music lane.
         let played_surface = surface.clone();
@@ -3308,16 +3453,17 @@ pub(crate) fn build_empty_surface(
     let toggle_parent = window.clone();
     let toggle_state = Rc::clone(&state);
     let toggle_toast = Rc::clone(&status_toast);
-    footer_left.connect_clicked(move |_| match toggle_surface.page.get() {
-        IdlePage::Welcome => toggle_surface.show_history(
-            &toggle_parent,
-            Rc::clone(&toggle_state),
-            Rc::clone(&toggle_toast),
-        ),
-        IdlePage::History | IdlePage::Music | IdlePage::NowPlaying | IdlePage::Library => {
-            toggle_surface.show_welcome()
-        }
-    });
+    fw.left
+        .connect_clicked(move |_| match toggle_surface.page.get() {
+            IdlePage::Welcome => toggle_surface.show_history(
+                &toggle_parent,
+                Rc::clone(&toggle_state),
+                Rc::clone(&toggle_toast),
+            ),
+            IdlePage::History | IdlePage::Music | IdlePage::NowPlaying | IdlePage::Library => {
+                toggle_surface.show_welcome()
+            }
+        });
     {
         let nav_surface = surface.clone();
         music.set_nav(Rc::new(move |target| match target {
@@ -3326,6 +3472,11 @@ pub(crate) fn build_empty_surface(
         }));
     }
     surface.refresh(window, &state, Rc::clone(&status_toast));
+    if !state.borrow().private_session
+        && env::var("OKP_WELCOME_STATE").ok().as_deref() != Some("empty")
+    {
+        library.auto_restore_and_fetch_home_movies();
+    }
     surface
 }
 
