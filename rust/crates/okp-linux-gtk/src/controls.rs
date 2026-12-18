@@ -463,6 +463,8 @@ pub(crate) struct VolumeControl {
     readout_input: gtk::Entry,
     readout_pill: gtk::Box,
     readout_host: Rc<RefCell<Option<gtk::Overlay>>>,
+    readout_bar: Rc<RefCell<Option<gtk::Widget>>>,
+    readout_tick_active: Rc<Cell<bool>>,
     capsule: gtk::Box,
     model: Rc<Cell<volume::VolumeState>>,
     state: Rc<RefCell<PlayerState>>,
@@ -610,6 +612,8 @@ impl VolumeControl {
             readout_input,
             readout_pill,
             readout_host: Rc::new(RefCell::new(None)),
+            readout_bar: Rc::new(RefCell::new(None)),
+            readout_tick_active: Rc::new(Cell::new(false)),
             capsule,
             model,
             state,
@@ -631,10 +635,15 @@ impl VolumeControl {
         &self.root
     }
 
-    pub(crate) fn attach_readout_overlay(&self, host: &gtk::Overlay) {
+    pub(crate) fn attach_readout_overlay(
+        &self,
+        host: &gtk::Overlay,
+        osc_bar: &impl IsA<gtk::Widget>,
+    ) {
         host.add_overlay(&self.readout_pill);
         host.set_measure_overlay(&self.readout_pill, false);
         *self.readout_host.borrow_mut() = Some(host.clone());
+        *self.readout_bar.borrow_mut() = Some(osc_bar.clone().upcast());
         let reposition = self.clone();
         self.track_stack.connect_map(move |_| {
             if reposition.readout_pill.is_visible() {
@@ -651,18 +660,19 @@ impl VolumeControl {
         let host_h = host.height();
         let track_w = self.track_stack.width();
         if host_w <= 0 || host_h <= 0 || track_w <= 0 {
-            let delayed = self.clone();
-            glib::timeout_add_local_once(Duration::from_millis(90), move || {
-                if delayed.readout_pill.is_visible() {
-                    delayed.position_readout_pill();
-                }
-            });
             return;
         }
         let anchor = gtk::graphene::Point::new(track_w as f32 / 2.0, 0.0);
         let Some(pos) = self.track_stack.compute_point(&host, &anchor) else {
             return;
         };
+        let top_y = self
+            .readout_bar
+            .borrow()
+            .as_ref()
+            .and_then(|bar| bar.compute_point(&host, &gtk::graphene::Point::new(0.0, 0.0)))
+            .map(|pt| f64::from(pt.y()))
+            .unwrap_or_else(|| f64::from(pos.y()));
         let (_, pill_w, _, _) = self.readout_pill.measure(gtk::Orientation::Horizontal, -1);
         let (_, pill_h, _, _) = self
             .readout_pill
@@ -671,10 +681,13 @@ impl VolumeControl {
         let pill_h = pill_h.max(24);
         let start =
             (f64::from(pos.x()).round() as i32 - pill_w / 2).clamp(8, (host_w - pill_w - 8).max(8));
-        let bottom = (host_h - f64::from(pos.y()).round() as i32 + 12)
-            .clamp(8, (host_h - pill_h - 4).max(8));
-        self.readout_pill.set_margin_start(start);
-        self.readout_pill.set_margin_bottom(bottom);
+        let bottom = (host_h - top_y.round() as i32 + 8).clamp(8, (host_h - pill_h - 4).max(8));
+        if self.readout_pill.margin_start() != start {
+            self.readout_pill.set_margin_start(start);
+        }
+        if self.readout_pill.margin_bottom() != bottom {
+            self.readout_pill.set_margin_bottom(bottom);
+        }
     }
 
     pub(crate) fn queue_draw(&self) {
@@ -1154,6 +1167,19 @@ impl VolumeControl {
         self.readout_pill.set_visible(true);
         self.readout_pill.add_css_class("is-open");
         self.position_readout_pill();
+        if let Some(host) = self.readout_host.borrow().clone()
+            && !self.readout_tick_active.replace(true)
+        {
+            let control = self.clone();
+            host.add_tick_callback(move |_, _| {
+                if !control.readout_pill.is_visible() {
+                    control.readout_tick_active.set(false);
+                    return glib::ControlFlow::Break;
+                }
+                control.position_readout_pill();
+                glib::ControlFlow::Continue
+            });
+        }
     }
 
     fn schedule_close(&self) {
@@ -2158,7 +2184,7 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     chrome.set_valign(gtk::Align::End);
     chrome.set_child(Some(&scrim));
     chrome.add_overlay(&bar);
-    controls.volume.attach_readout_overlay(&chrome);
+    controls.volume.attach_readout_overlay(&chrome, &bar);
     chrome.add_overlay(controls.seek_hover_preview.widget());
     chrome
 }
