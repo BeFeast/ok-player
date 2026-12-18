@@ -1477,12 +1477,13 @@ pub fn public_vod_standby_key(
 ) -> url_resolver::StandbyKey {
     let mut combined = youtube_managed_base_args(true, false, cache_dir, true);
     combined.extend(js_runtime.iter().cloned());
-    let clients = if recovery_first {
-        FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS
+    if recovery_first {
+        combined.extend(player_clients_args(
+            FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS,
+        ));
     } else {
-        PRIMARY_PLAYER_CLIENTS
-    };
-    combined.extend(vod_player_clients_args(clients));
+        combined.extend(vod_player_clients_args(PRIMARY_PLAYER_CLIENTS));
+    }
     let mut env = Vec::new();
     if let Some(dir) = js_cache_dir.filter(|dir| !dir.as_os_str().is_empty()) {
         env.push(("DENO_DIR".to_owned(), dir.as_os_str().to_owned()));
@@ -1762,15 +1763,12 @@ pub fn resolve_with_recovery(
                 started(step);
                 if paired {
                     recovery_set = material.recovery_first;
-                    run_with_standby(
-                        &vod_player_clients_args(if recovery_set {
-                            FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS
-                        } else {
-                            PRIMARY_PLAYER_CLIENTS
-                        }),
-                        step_timeout,
-                        true,
-                    )
+                    let default_args = if recovery_set {
+                        player_clients_args(FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS)
+                    } else {
+                        vod_player_clients_args(PRIMARY_PLAYER_CLIENTS)
+                    };
+                    run_with_standby(&default_args, step_timeout, true)
                 } else if js_on_default {
                     run(&[], step_timeout)
                 } else {

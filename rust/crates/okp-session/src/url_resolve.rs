@@ -753,30 +753,6 @@ impl SessionUrlResolver {
         })
     }
 
-    /// Signed-in cookies file configured outside a private session, with no connected account.
-    fn file_cookies_scope(&self) -> bool {
-        !self.private
-            && !self.account_connected
-            && matches!(self.external_cookies, Some(ExternalCookies::File(_)))
-    }
-
-    /// The YouTube/Google account cookies of the configured cookies file, when it holds a
-    /// live YouTube sign-in. Never read in a private session.
-    fn file_account_cookies(&self) -> Option<Vec<WebCookie>> {
-        if !self.file_cookies_scope() {
-            return None;
-        }
-        let Some(ExternalCookies::File(path)) = self.external_cookies.as_ref() else {
-            return None;
-        };
-        let raw = std::fs::read_to_string(path).ok()?;
-        let account: Vec<WebCookie> = youtube_access::parse_netscape_cookie_text(&raw)
-            .into_iter()
-            .filter(|cookie| youtube_access::is_account_cookie_domain(&cookie.domain))
-            .collect();
-        youtube_access::has_youtube_sign_in(&account, unix_now()).then_some(account)
-    }
-
     fn trusted_extractor(&self, executable: &Path) -> bool {
         // The first zip-directory upgrade can leave the prior single-file
         // release active. Match the same owned paths as discovery, never PATH.
@@ -1002,10 +978,10 @@ impl SessionUrlResolver {
     ) -> Option<Arc<okp_core::youtube_ejs::EjsBroker>> {
         if !self.managed_directory_extractor(executable)
             || self.private
-            || (self.external_cookies.is_some() && !(account_scope && self.file_cookies_scope()))
+            || self.external_cookies.is_some()
             || self.has_session_po_token()
             || self.installing_managed_tools()
-            || account_scope != (self.account_connected || self.file_cookies_scope())
+            || account_scope != self.account_connected
         {
             return None;
         }
@@ -1739,42 +1715,6 @@ impl SessionUrlResolver {
             self.wait_for_access(self.generation, job, Awaiting::Account, false);
             return;
         }
-        let kept = if self.private || retry.as_ref().is_some_and(|hint| hint.fresh) {
-            None
-        } else {
-            self.streams.get(&original_url, &format, unix_now())
-        };
-        // A signed-in cookies file the user configured is the session to use: open on it
-        // straight away, like a connected account, instead of after guest and default
-        // attempts that a bot wall refuses anyway. Never in a private session or when a
-        // fresh replay cache hit is already ready.
-        if allow_account
-            && retry.is_none()
-            && kept.is_none()
-            && video_id.is_some()
-            && okp_core::youtube_open::is_youtube_url(&original_url)
-            && self.trusted_extractor(&executable)
-            && let Some(account) = self.file_account_cookies()
-        {
-            self.cancel_prefetch();
-            self.cancel_queue_prefetch();
-            let job = Job {
-                executable,
-                original_url,
-                resume_from,
-                request_id,
-                format,
-                video_id,
-                max_attempts: 1,
-                tried: Vec::new(),
-                asked_po_token: true,
-                asked_cookies: true,
-                refusal_retry: false,
-                bot_wall_detail: None,
-            };
-            self.start_signed_in(job, &account);
-            return;
-        }
         self.poll_queue_prefetch();
         let po_token = video_id.as_deref().and_then(|id| self.po_token_for(id));
         let can_ask = video_id.is_some() && self.web_view;
@@ -1788,6 +1728,11 @@ impl SessionUrlResolver {
                 + usize::from((can_ask && !self.private) || has_external_cookies)
         } else {
             1
+        };
+        let kept = if self.private || retry.as_ref().is_some_and(|hint| hint.fresh) {
+            None
+        } else {
+            self.streams.get(&original_url, &format, unix_now())
         };
         let adoptable = |prefetch: &Prefetch, max_age: Duration| {
             !self.private
@@ -3339,9 +3284,9 @@ impl SessionUrlResolver {
             .cloned()
             .collect();
         self.account_job = Some(job.clone());
-        let direct_signed = if (self.account_connected && self.external_cookies.is_none()
-            || self.file_cookies_scope())
+        let direct_signed = if self.account_connected
             && !self.private
+            && self.external_cookies.is_none()
             && !self.has_session_po_token()
             && job.format == url_resolver::DEFAULT_YTDL_FORMAT
             && self.managed_directory_extractor(&job.executable)
@@ -3829,6 +3774,60 @@ printf '{"title":"Requested","duration":50,"url":"http://127.0.0.1:9/movie.mp4?e
         assert_eq!(
             fs::read_to_string(directory.path().join("calls")).unwrap(),
             "guest\nsigned\n"
+        );
+    }
+
+    #[test]
+    fn external_cookies_file_keeps_public_fallback_before_signed_in() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-ext-cookie-file");
+        let exe = directory.path().join("yt-dlp");
+        let cookie_file = directory.path().join("youtube-cookies.txt");
+        fs::write(
+            &cookie_file,
+            "# Netscape HTTP Cookie File\n\
+             .youtube.com\tTRUE\t/\tTRUE\t4102444800\tSAPISID\tfixture\n",
+        )
+        .unwrap();
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *--cookies*)
+    echo signed >> calls
+    echo "ERROR: [youtube] fixture0001: Sign in to confirm you're not a bot." >&2
+    exit 1
+    ;;
+  *web_embedded*)
+    echo alt >> calls
+    printf '{"title":"Alternative","duration":50,"url":"http://127.0.0.1:9/movie.mp4?expire=4102444800"}'
+    exit 0
+    ;;
+  *)
+    echo default >> calls
+    echo "ERROR: [youtube] fixture0001: Sign in to confirm you're not a bot." >&2
+    exit 1
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.configure_access(false, false);
+        resolver.config.managed_executable = Some(exe.to_path_buf());
+        resolver.set_cookie_dir(directory.path().join("cookies"));
+        resolver.set_external_cookies(Some(ExternalCookies::File(cookie_file)));
+        resolver.resolve_guest = Some(Arc::new(|_, _, _| None));
+
+        resolver.start(exe, ACCOUNT_PAGE.to_string(), None, 7);
+        let done = wait_for(|| resolver.poll());
+        assert!(done.outcome.is_ok(), "{:?}", done.outcome);
+        assert_eq!(done.outcome.unwrap().title.as_deref(), Some("Alternative"));
+        assert!(!done.signed_in);
+        assert_eq!(
+            fs::read_to_string(directory.path().join("calls")).unwrap(),
+            "default\nalt\n"
         );
     }
 

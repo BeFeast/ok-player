@@ -321,6 +321,12 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_on_accent;
         }
 
+        .okp-root.is-light button.okp-error-primary {
+            background: @okp_light_accent;
+            border-color: @okp_light_accent;
+            color: @okp_light_on_accent;
+        }
+
         button.okp-error-secondary {
             background: rgba(255, 255, 255, 0.08);
             border: 1px solid rgba(255, 255, 255, 0.12);

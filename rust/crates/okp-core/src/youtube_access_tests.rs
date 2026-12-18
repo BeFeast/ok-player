@@ -2600,6 +2600,101 @@ printf '{"id":"ysz5S6PUM-U","title":"Chilled Serenity #5","url":"https://example
         assert!(calls[1].contains("--cookies"), "{calls:?}");
         assert!(!calls[1].contains("player_skip=configs"), "{calls:?}");
     }
+
+    #[test]
+    fn recovery_first_fallback_clients_keep_embed_configs_without_player_skip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_yt = dir.path().join("yt-dlp");
+        fs::write(&fake_yt, "#!/bin/sh\n").expect("write yt-dlp");
+        let js_rt = vec![
+            "--js-runtimes".to_owned(),
+            format!("deno:{}", dir.path().join("deno").display()),
+        ];
+
+        let standby_recovery = public_vod_standby_key(
+            &fake_yt,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Some(&dir.path().join("cache")),
+            Some(&dir.path().join("deno-cache")),
+            &js_rt,
+            &[],
+            true,
+        );
+        assert!(
+            standby_recovery.args.iter().any(|arg| arg
+                == &format!("youtube:player_client={FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS}")),
+            "{:?}",
+            standby_recovery.args
+        );
+        assert!(
+            !standby_recovery
+                .args
+                .iter()
+                .any(|arg| arg.contains("player_skip=configs")),
+            "{:?}",
+            standby_recovery.args
+        );
+
+        let standby_primary = public_vod_standby_key(
+            &fake_yt,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Some(&dir.path().join("cache")),
+            Some(&dir.path().join("deno-cache")),
+            &js_rt,
+            &[],
+            false,
+        );
+        assert!(
+            standby_primary
+                .args
+                .iter()
+                .any(|arg| arg == "youtube:player_client=tv_samsung,tv;player_skip=configs"),
+            "{:?}",
+            standby_primary.args
+        );
+
+        let fake = Fake::new();
+        fake.write_script(
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/calls.log"
+case "$*" in
+  *player_skip=configs*)
+    printf "ERROR: [youtube] aqz-KE-bpKQ: Sign in to confirm you\342\200\231re not a bot.\n" >&2
+    exit 1
+    ;;
+  *web_embedded*)
+    printf '{"title":"Big Buck Bunny","duration":30,"url":"http://127.0.0.1:9/v.mp4","vcodec":"avc1","acodec":"mp4a","height":1080}\n'
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+        );
+        let mut opts = managed(&fake);
+        opts.recovery_first = true;
+        let outcome = resolve_with_recovery(
+            &fake.executable,
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::Default,
+            &opts,
+            |_| {},
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(outcome.tried, [AccessStep::Default]);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(&format!(
+                "youtube:player_client={FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS}"
+            )),
+            "{calls:?}"
+        );
+        assert!(!calls[0].contains("player_skip=configs"), "{calls:?}");
+    }
 }
 
 #[test]
