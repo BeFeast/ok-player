@@ -1223,7 +1223,9 @@ fn sidebar_row(title: &str, icon: &str, id: &str) -> gtk::ListBoxRow {
 }
 
 fn clear_box_children(list: &gtk::ListBox) {
-    list.remove_all();
+    while let Some(row) = list.first_child() {
+        list.remove(&row);
+    }
 }
 
 pub(crate) const LIBRARY_CSS: &str = "

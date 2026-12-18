@@ -1121,6 +1121,7 @@ pub(crate) fn idle_navigation_bar(
         return_button,
         return_label,
         music_button,
+        library_button,
         open_button,
         title,
     }
