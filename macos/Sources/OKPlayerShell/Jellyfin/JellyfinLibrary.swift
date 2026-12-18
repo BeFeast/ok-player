@@ -392,9 +392,11 @@ final class JellyfinLibrary {
     @ObservationIgnored private var account = 0
     @ObservationIgnored private var appliedPrivateLibraries = Set<String>()
     @ObservationIgnored private var imageOrder: [String] = []
+    @ObservationIgnored private var presentedPosters: [UUID: String] = [:]
     @ObservationIgnored private var imageVersions: [String: String] = [:]
     @ObservationIgnored private var waiting: [String] = []
     @ObservationIgnored private var loadingImages = false
+    @ObservationIgnored private var imageRetries: Set<String> = []
     @ObservationIgnored private var requested: Set<String> = []
     @ObservationIgnored private var wideRequests: Set<String> = []
     @ObservationIgnored private var previewing = false
@@ -999,7 +1001,9 @@ final class JellyfinLibrary {
     }
 
     func albumAppeared(_ album: JellyfinNode) {
-        guard album === musicAlbum || musicGrid?.holds(album) == true else { return }
+        guard !applyingVisibility, !previewing, user != nil,
+              album === musicAlbum || musicGrid?.holds(album) == true ||
+                (homeAvailable && musicSession.recentAlbums.contains(where: { $0.node === album })) else { return }
         queueImage(album.id, artwork: album.artwork == true, tag: album.artworkTag)
         drainImages()
     }
@@ -1543,6 +1547,30 @@ final class JellyfinLibrary {
         drainImages()
     }
 
+    func setPresentedPoster(_ id: String?, owner: UUID) {
+        presentedPosters[owner] = id
+        trimPosters()
+    }
+
+    private func touchPoster(_ id: String) {
+        imageOrder.removeAll { $0 == id }
+        imageOrder.append(id)
+    }
+
+    // Cache hits move to the end. Only inactive images can be evicted.
+    // If the visible set itself exceeds the budget, trim again on disappearance.
+    private func trimPosters() {
+        guard imageOrder.count > 96 else { return }
+        var inUse = Set(presentedPosters.values)
+        if let playing = musicSession.playing { inUse.insert(playing.node.id) }
+        while imageOrder.count > 96, let index = imageOrder.firstIndex(where: { !inUse.contains($0) }) {
+            let old = imageOrder.remove(at: index)
+            posters.removeValue(forKey: old)
+            requested.remove(old)
+            imageVersions.removeValue(forKey: old)
+        }
+    }
+
     private func queueImage(_ id: String, artwork: Bool, tag: String?) {
         if failedHomePosters.contains(id) { failedHomePosters.remove(id) }
         guard artwork else {
@@ -1551,15 +1579,36 @@ final class JellyfinLibrary {
             imageOrder.removeAll { $0 == id }
             waiting.removeAll { $0 == id }
             requested.remove(id)
+            imageRetries.remove(id)
             return
         }
         if let tag, imageVersions[id] != tag {
+            imageRetries.remove(id)
             imageVersions[id] = tag
             posters.removeValue(forKey: id)
             imageOrder.removeAll { $0 == id }
             if !waiting.contains(id) { requested.remove(id) }
         }
-        if posters[id] == nil && requested.insert(id).inserted { waiting.append(id) }
+        if posters[id] != nil {
+            touchPoster(id)
+        } else if requested.insert(id).inserted {
+            waiting.append(id)
+        }
+    }
+
+    // A partial batch can miss one cover. Give only a still-presented
+    // item one more attempt. Home movies already offer an explicit Retry.
+    private func retryVisibleImage(_ id: String, version: String?) {
+        guard presentedPosters.values.contains(id) || musicAlbum?.id == id else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, epoch = account] in
+            guard let self, epoch == account, !applyingVisibility, user != nil,
+                  imageVersions[id] == version, posters[id] == nil,
+                  presentedPosters.values.contains(id) || musicAlbum?.id == id,
+                  requested.insert(id).inserted else { return }
+            imageRetries.insert(id)
+            waiting.append(id)
+            drainImages()
+        }
     }
 
     private func drainImages() {
@@ -1573,20 +1622,19 @@ final class JellyfinLibrary {
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             loadingImages = false
             for (id, version) in zip(batch, versions) where requested.contains(id) && version == imageVersions[id] {
+                let retried = imageRetries.remove(id) != nil
                 guard let bytes = reply.images?[id], let image = NSImage(data: bytes) else {
                     requested.remove(id)
                     if recent.contains(where: { $0.kind == "Movie" && $0.id == id }) {
                         failedHomePosters.insert(id)
+                    } else if !retried {
+                        retryVisibleImage(id, version: version)
                     }
                     continue
                 }
-                if posters[id] == nil { imageOrder.append(id) }
+                touchPoster(id)
                 posters[id] = image
-                if imageOrder.count > 96 {
-                    let old = imageOrder.removeFirst()
-                    posters.removeValue(forKey: old)
-                    requested.remove(old)
-                }
+                trimPosters()
             }
             drainImages()
         }
@@ -1683,8 +1731,10 @@ final class JellyfinLibrary {
         failedHomePosters = []
         backdrops = [:]
         imageOrder = []
+        presentedPosters = [:]
         imageVersions = [:]
         waiting = []
+        imageRetries = []
         loadingImages = false
         requested = []
         wideRequests = []

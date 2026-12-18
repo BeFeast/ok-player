@@ -286,7 +286,10 @@ private struct DirectoryCard: View {
             }
         }
         .help(node.title)
-        .onAppear { library.directoryArtworkAppeared(node) }
+        .jellyfinPoster(library, id: node.video?.id ?? node.id, tag: node.video?.artworkTag ?? node.artworkTag,
+                        artwork: node.video?.artwork ?? (node.artwork == true)) {
+            library.directoryArtworkAppeared(node)
+        }
     }
 
     private var content: some View {

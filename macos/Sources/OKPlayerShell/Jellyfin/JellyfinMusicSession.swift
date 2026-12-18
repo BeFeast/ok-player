@@ -198,6 +198,7 @@ final class JellyfinMusicSession {
                 track = first
                 decoder.open(stream, index: index, count: page.entries.count, silent: silent, volume: level)
                 poll(library)
+                library.albumAppeared(page.node)
             }
         }
     }
