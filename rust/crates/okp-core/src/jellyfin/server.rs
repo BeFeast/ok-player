@@ -87,6 +87,9 @@ pub(super) enum MediaRoute {
     Sidecar(u32),
 }
 
+/// Longest wait for headers or for the next bytes of a long range body.
+const SEQUENTIAL_IDLE: Duration = Duration::from_secs(8);
+
 pub(super) enum RangeBudget {
     Standard,
     Sequential,
@@ -510,15 +513,19 @@ impl Server {
             request = request.header("If-Range", validator.clone());
         }
         if matches!(budget, RangeBudget::Sequential) {
-            // 16 MiB takes about 34 s at 4 Mbit/s. Limit socket inactivity
-            // separately from the lifetime of a steadily advancing response.
-            // ureq 3.3 checks the preceding stage too: SendRequest bounds
-            // time to headers, RecvResponse would also cap the whole body.
+            // 16 MiB takes about 45 s at 3 Mbit/s. A steadily advancing body
+            // has no total deadline; only time without progress ends it.
+            // ureq 3.3 restarts the RecvBody limit on every socket read, so
+            // it bounds idle time, not the transfer. It also checks the
+            // preceding stage: SendRequest bounds the time to headers, while
+            // RecvResponse would cap the whole body and stays unset. The
+            // connect and resolve limits of the agent still apply. The
+            // reader checks revocation before handing out every chunk.
             request = request
                 .config()
-                .timeout_send_request(Some(Duration::from_secs(8)))
-                .timeout_recv_body(Some(Duration::from_secs(8)))
-                .timeout_global(Some(Duration::from_secs(45)))
+                .timeout_send_request(Some(SEQUENTIAL_IDLE))
+                .timeout_recv_body(Some(SEQUENTIAL_IDLE))
+                .timeout_global(None)
                 .build();
         }
         let response = Self::checked(&path, request.call())?;

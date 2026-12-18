@@ -1,5 +1,6 @@
 use super::*;
 use crate::jellyfin::direct::BlockCache;
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn a_healthy_sequential_range_can_outlive_the_metadata_deadline() {
@@ -59,6 +60,137 @@ fn a_healthy_sequential_range_can_outlive_the_metadata_deadline() {
     assert_eq!(requests[5].validator, "\"one\"");
     assert!(reader.seek_to(1));
     assert_eq!(reader.read_chunk(1).unwrap(), [7]);
+}
+
+fn sequential_replies(
+    second: Vec<(u16, Vec<u8>, &'static str)>,
+) -> Vec<(u16, Vec<u8>, &'static str)> {
+    const MIB: usize = 1024 * 1024;
+    let mut replies = vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, playback_info("edition"), ""),
+        (
+            206,
+            vec![7],
+            "Content-Range: bytes 0-0/17825792\r\nETag: \"one\"\r\n",
+        ),
+        (
+            206,
+            vec![7; MIB],
+            "Content-Range: bytes 0-1048575/17825792\r\nETag: \"one\"\r\n",
+        ),
+    ];
+    replies.extend(second);
+    replies
+}
+
+#[test]
+fn a_slow_continuous_sequential_range_has_no_total_transfer_deadline() {
+    // About 2.9 Mbit/s: 16 MiB arrive steadily over roughly 47 s, longer
+    // than any fixed lifetime the response used to have. Every gap stays
+    // well below the idle limit, so the reader must not reopen the range.
+    const MIB: usize = 1024 * 1024;
+    let (address, calls) = serve_with_writer(
+        sequential_replies(vec![(
+            206,
+            vec![8; 16 * MIB],
+            "Content-Range: bytes 1048576-17825791/17825792\r\nETag: \"one\"\r\n",
+        )]),
+        |_| {},
+        |stream, bytes| {
+            if bytes.len() != 16 * MIB {
+                stream.write_all(bytes).unwrap();
+                return;
+            }
+            let start = Instant::now();
+            for (i, chunk) in bytes.chunks(MIB / 2).enumerate() {
+                let target = start + Duration::from_millis(1470 * (i as u64 + 1));
+                thread::sleep(target.saturating_duration_since(Instant::now()));
+                if stream.write_all(chunk).is_err() {
+                    return;
+                }
+            }
+        },
+    );
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"play","id":ID}));
+    let mut reader = DirectStream::open(reply["stream"].as_str().unwrap()).unwrap();
+    let started = Instant::now();
+    let mut pos = 0;
+    while pos < 17 * MIB {
+        let bytes = reader.read_chunk(MIB / 8).unwrap();
+        let value = if pos < MIB { 7 } else { 8 };
+        assert!(!bytes.is_empty() && bytes.iter().all(|byte| *byte == value));
+        pos += bytes.len();
+    }
+    assert!(started.elapsed() > Duration::from_secs(46));
+    assert!(reader.read_chunk(1).unwrap().is_empty());
+    let requests = calls.join().unwrap();
+    assert_eq!(requests.len(), 6, "a healthy range was reopened");
+    assert_eq!(requests[5].range, "bytes=1048576-17825791");
+}
+
+#[test]
+fn a_stalled_sequential_range_resumes_at_the_first_missing_byte() {
+    // The origin keeps the socket open but stops sending. The idle limit
+    // ends the wait and the reader asks for the rest under the same tag.
+    const MIB: usize = 1024 * 1024;
+    let stalled = Arc::new(Mutex::new(None::<Instant>));
+    let mark = stalled.clone();
+    let (address, calls) = serve_with_writer(
+        sequential_replies(vec![
+            (
+                206,
+                vec![8; 16 * MIB],
+                "Content-Range: bytes 1048576-17825791/17825792\r\nETag: \"one\"\r\n",
+            ),
+            (
+                206,
+                vec![9; 12 * MIB],
+                "Content-Range: bytes 5242880-17825791/17825792\r\nETag: \"one\"\r\n",
+            ),
+        ]),
+        |_| {},
+        move |stream, bytes| {
+            if bytes.len() != 16 * MIB {
+                stream.write_all(bytes).unwrap();
+                return;
+            }
+            stream.write_all(&bytes[..4 * MIB]).unwrap();
+            *mark.lock().unwrap() = Some(Instant::now());
+            // Hold the connection open without progress, past the idle limit.
+            thread::sleep(Duration::from_secs(11));
+        },
+    );
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"play","id":ID}));
+    let mut reader = DirectStream::open(reply["stream"].as_str().unwrap()).unwrap();
+    let mut pos = 0;
+    let mut resumed = None;
+    while pos < 17 * MIB {
+        let bytes = reader.read_chunk(MIB / 8).unwrap();
+        let value = match pos {
+            p if p < MIB => 7,
+            p if p < 5 * MIB => 8,
+            _ => 9,
+        };
+        if pos == 5 * MIB {
+            resumed = Some(Instant::now());
+        }
+        assert!(!bytes.is_empty() && bytes.iter().all(|byte| *byte == value));
+        pos += bytes.len();
+    }
+    let waited = resumed.unwrap() - stalled.lock().unwrap().unwrap();
+    assert!(
+        waited < Duration::from_secs(14),
+        "stall detected after {waited:?}"
+    );
+    let requests = calls.join().unwrap();
+    assert_eq!(requests.len(), 7);
+    assert_eq!(requests[5].range, "bytes=1048576-17825791");
+    assert_eq!(requests[6].range, "bytes=5242880-17825791");
+    assert_eq!(requests[6].validator, "\"one\"");
 }
 
 #[test]
