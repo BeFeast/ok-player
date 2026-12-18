@@ -185,7 +185,7 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
     state.current_video_dimensions = None;
-    advance_source_generation(&mut state);
+    advance_source_generation(&mut state, None);
     state.replay_on_reach.clear();
     state.thumbnail_request_key = None;
     state.chapters_snapshot.clear();
@@ -606,7 +606,7 @@ fn remember_opened_media_source(
     let retry_source = network_media::LoadFailureSource::local(path.clone());
     let nfo_path = path.clone();
     let mut state = state.borrow_mut();
-    advance_source_generation(&mut state);
+    advance_source_generation(&mut state, None);
     state
         .history
         .dispatched(PlaylistItem::Local(path.clone()), true, intent);
@@ -689,7 +689,7 @@ fn load_media_url_source(
     };
 
     if resolves {
-        remember_opened_url_source(state, url.clone(), start, split.start, intent);
+        remember_resolving_url_source(state, url.clone(), start, split.start, intent);
         let mut state = state.borrow_mut();
         if playlist_request_id.is_none()
             && let Some(mpv) = &state.mpv
@@ -1002,8 +1002,31 @@ fn remember_opened_url_source(
     url_start: Option<f64>,
     intent: okp_core::history::HistoryOpenIntent,
 ) {
+    remember_url_source(state, url, remembered_resume, url_start, intent, false);
+}
+
+/// [`remember_opened_url_source`] for a page the resolver starts on next: the Open URL
+/// dialog's prefetch of that page keeps running for the start to adopt (#1340).
+fn remember_resolving_url_source(
+    state: &Rc<RefCell<PlayerState>>,
+    url: String,
+    remembered_resume: Option<f64>,
+    url_start: Option<f64>,
+    intent: okp_core::history::HistoryOpenIntent,
+) {
+    remember_url_source(state, url, remembered_resume, url_start, intent, true);
+}
+
+fn remember_url_source(
+    state: &Rc<RefCell<PlayerState>>,
+    url: String,
+    remembered_resume: Option<f64>,
+    url_start: Option<f64>,
+    intent: okp_core::history::HistoryOpenIntent,
+    resolves: bool,
+) {
     let mut state = state.borrow_mut();
-    advance_source_generation(&mut state);
+    advance_source_generation(&mut state, resolves.then_some(url.as_str()));
     state
         .history
         .dispatched(PlaylistItem::Url(url.clone()), true, intent);
@@ -1408,8 +1431,13 @@ fn track_selection_id(selection: launch_args::TrackSelection) -> Option<i64> {
     }
 }
 
-fn advance_source_generation(state: &mut PlayerState) {
-    state.url_resolver.cancel();
+/// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch
+/// survives for that start to adopt (#1340); every other new source ends the prefetch.
+fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
+    match resolving {
+        Some(url) => state.url_resolver.cancel_for_open(url),
+        None => state.url_resolver.cancel(),
+    }
     state.resolved_engine_url = None;
     state.resolved_url_title = None;
     state.deferred_url_poster = false;
