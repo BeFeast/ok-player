@@ -405,7 +405,7 @@ pub(crate) fn settings_karaoke_service_section(
     let section = settings_section("Karaoke Service");
 
     let intro = gtk::Label::new(Some(
-        "Karaoke sends a local audio file to your own stem separation service and plays the instrumental back. Leave the URL blank to keep Karaoke off; a token is optional on a trusted network.",
+        "Karaoke sends a local audio file to your own stem separation service (such as Sonereli) and plays the instrumental back. Leave the URL blank to keep Karaoke off; a token is optional on a trusted network.",
     ));
     intro.add_css_class("okp-update-status");
     intro.set_xalign(0.0);

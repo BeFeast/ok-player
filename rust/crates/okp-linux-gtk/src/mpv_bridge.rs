@@ -2228,8 +2228,7 @@ pub(crate) fn connect_state_poll(
         // surface's own navigation.
         // (`set_title` above shows them again on every poll that the video owns.)
         if surface_owns_window {
-            window_chrome.browse_home_button.set_visible(false);
-            window_chrome.browse_history_button.set_visible(false);
+            window_chrome.browse_nav.set_visible(false);
             window_chrome.media_icon.set_visible(false);
             window_chrome.title_label.set_visible(false);
         }

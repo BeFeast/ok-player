@@ -292,19 +292,32 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                 Rc::clone(&browse_toast),
             );
         });
-        let hist_surface = empty_surface.clone();
-        let hist_window = window.clone();
-        let hist_state = Rc::clone(&state);
-        let hist_toast = Rc::clone(&status_toast);
-        window_chrome
-            .browse_history_button
-            .connect_clicked(move |_| {
-                hist_surface.open_browse(
-                    IdlePage::History,
-                    &hist_window,
-                    Rc::clone(&hist_state),
-                    Rc::clone(&hist_toast),
+        for (button, page) in [
+            (&window_chrome.browse_history_button, IdlePage::History),
+            (&window_chrome.browse_music_button, IdlePage::Music),
+            (&window_chrome.browse_library_button, IdlePage::Library),
+        ] {
+            let page_surface = empty_surface.clone();
+            let page_window = window.clone();
+            let page_state = Rc::clone(&state);
+            let page_toast = Rc::clone(&status_toast);
+            button.connect_clicked(move |_| {
+                page_surface.open_browse(
+                    page,
+                    &page_window,
+                    Rc::clone(&page_state),
+                    Rc::clone(&page_toast),
                 );
+            });
+        }
+        // While Home/History/Music/Library is shown its own top bar owns the strip: the
+        // window chrome keeps only the window controls (see `set_surface_owns_top`).
+        let owns_chrome = window_chrome.clone();
+        owns_chrome.set_surface_owns_top(empty_surface.widget().can_target());
+        empty_surface
+            .widget()
+            .connect_notify_local(Some("can-target"), move |revealer, _| {
+                owns_chrome.set_surface_owns_top(revealer.can_target());
             });
     }
     {
@@ -1622,8 +1635,27 @@ impl PlayerWindowChrome {
         let has_title = !title.is_empty();
         self.media_icon.set_visible(has_title);
         self.title_label.set_visible(has_title);
-        self.browse_home_button.set_visible(has_title);
-        self.browse_history_button.set_visible(has_title);
+        self.browse_nav.set_visible(has_title);
+    }
+
+    /// Hand the top strip to the Home/History/Music/Library surface while it is shown.
+    ///
+    /// The chrome sits above that surface in the window overlay. With its full-width drag zone
+    /// it covered the surface's own navigation, so every click there went to the window-move
+    /// gesture instead. While the surface owns the window the chrome shrinks to the window
+    /// controls at the right edge; the surface's bar provides the drag area.
+    pub(crate) fn set_surface_owns_top(&self, owns: bool) {
+        self.drag_zone.set_visible(!owns);
+        if owns {
+            self.browse_nav.set_visible(false);
+        }
+        let align = if owns {
+            gtk::Align::End
+        } else {
+            gtk::Align::Fill
+        };
+        self.bar.set_halign(align);
+        self.revealer.set_halign(align);
     }
 
     pub(crate) fn auto_hide_widgets(&self) -> &[gtk::Widget] {
@@ -1667,18 +1699,30 @@ pub(crate) fn build_player_window_chrome(
     let title_content = gtk::Box::new(gtk::Orientation::Horizontal, 9);
     title_content.add_css_class("okp-top-chrome-motion");
     title_content.add_css_class("okp-window-title-content");
-    let browse_home_button = gtk::Button::with_label("Home");
-    browse_home_button.add_css_class("okp-video-nav-pill");
-    browse_home_button.set_has_frame(false);
-    browse_home_button.set_valign(gtk::Align::Center);
-    browse_home_button.set_tooltip_text(Some("Browse Home while video stays active"));
-    browse_home_button.set_visible(false);
-    let browse_history_button = gtk::Button::with_label("History");
-    browse_history_button.add_css_class("okp-video-nav-pill");
-    browse_history_button.set_has_frame(false);
-    browse_history_button.set_valign(gtk::Align::Center);
-    browse_history_button.set_tooltip_text(Some("Browse History while video stays active"));
-    browse_history_button.set_visible(false);
+    // The browse pills sit outside the drag zone, directly in the bar, so a click on them is
+    // never seen by the window-move gesture.
+    let browse_nav = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    browse_nav.add_css_class("okp-top-chrome-motion");
+    browse_nav.add_css_class("okp-video-nav-group");
+    browse_nav.set_valign(gtk::Align::Center);
+    browse_nav.set_margin_start(14);
+    browse_nav.set_visible(false);
+    let video_nav_pill = |label: &str, tooltip: &str| {
+        let button = gtk::Button::with_label(label);
+        button.add_css_class("okp-video-nav-pill");
+        button.set_has_frame(false);
+        button.set_valign(gtk::Align::Center);
+        button.set_tooltip_text(Some(tooltip));
+        browse_nav.append(&button);
+        button
+    };
+    let browse_home_button = video_nav_pill("Home", "Browse Home while video stays active");
+    let browse_history_button =
+        video_nav_pill("History", "Browse History while video stays active");
+    let browse_music_button = video_nav_pill("Music", "Browse Music while video stays active");
+    let browse_library_button =
+        video_nav_pill("Library", "Browse the Library while video stays active");
+    bar.append(&browse_nav);
     let media_icon = canonical_brand_mark(20, 11, "okp-window-media-icon");
     media_icon.set_visible(false);
     let title_label = gtk::Label::new(None);
@@ -1686,8 +1730,6 @@ pub(crate) fn build_player_window_chrome(
     title_label.set_ellipsize(pango::EllipsizeMode::End);
     title_label.set_xalign(0.0);
     title_label.set_visible(false);
-    title_content.append(&browse_home_button);
-    title_content.append(&browse_history_button);
     title_content.append(&media_icon);
     title_content.append(&title_label);
     drag_zone.append(&title_content);
@@ -1755,14 +1797,20 @@ pub(crate) fn build_player_window_chrome(
         revealer,
         auto_hide_widgets: vec![
             scrim.upcast(),
+            browse_nav.clone().upcast(),
             title_content.upcast(),
             transient_controls.upcast(),
         ],
         persistent_widgets: Vec::new(),
         media_icon,
         title_label,
+        bar,
+        drag_zone,
+        browse_nav,
         browse_home_button,
         browse_history_button,
+        browse_music_button,
+        browse_library_button,
         always_on_top: pinned,
     }
 }
@@ -2322,42 +2370,111 @@ pub(crate) fn set_player_window_control_kind(button: &gtk::Button, kind: WindowC
     }
 }
 
+/// Whether a press at `(x, y)` in `root` lands on something the user clicks rather than drags:
+/// a button, menu button, entry, dropdown, switch or slider. A missing pick counts as
+/// interactive so a press that cannot be classified is never turned into a window move.
+pub(crate) fn window_drag_point_is_interactive(root: &gtk::Widget, x: f64, y: f64) -> bool {
+    let Some(target) = root.pick(x, y, gtk::PickFlags::DEFAULT) else {
+        return true;
+    };
+    let mut current = Some(target);
+    while let Some(widget) = current {
+        if widget.is::<gtk::Button>()
+            || widget.is::<gtk::MenuButton>()
+            || widget.is::<gtk::ToggleButton>()
+            || widget.is::<gtk::Entry>()
+            || widget.is::<gtk::SearchEntry>()
+            || widget.is::<gtk::Text>()
+            || widget.is::<gtk::DropDown>()
+            || widget.is::<gtk::Switch>()
+            || widget.is::<gtk::Scale>()
+            || widget.is::<gtk::SpinButton>()
+            || widget.is::<gtk::Popover>()
+        {
+            return true;
+        }
+        if widget == *root {
+            return false;
+        }
+        current = widget.parent();
+    }
+    false
+}
+
+/// Make the empty parts of a title bar move the window, the way a native titlebar does.
+///
+/// A bare press never moves the window: the move starts only once the pointer has travelled
+/// `video_click::WINDOW_MOVE_THRESHOLD` pixels from a press that did not land on a control.
+/// Starting `begin_move` on the press itself makes Wayland compositors (Hyprland) take the
+/// pointer grab at once, which jolts the window and swallows the click on any button under
+/// it. A double click on empty bar space toggles maximize, never over a control.
 pub(crate) fn connect_player_window_drag(
     widget: &impl IsA<gtk::Widget>,
     window: &gtk::ApplicationWindow,
 ) {
-    let gesture = gtk::GestureClick::new();
-    gesture.set_button(gdk::BUTTON_PRIMARY);
-    let drag_window = window.clone();
-    gesture.connect_pressed(move |gesture, n_press, x, y| {
-        if n_press == 2 {
-            if drag_window.is_maximized() {
-                drag_window.unmaximize();
-            } else {
-                drag_window.maximize();
+    let root: gtk::Widget = widget.as_ref().clone();
+
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(gdk::BUTTON_PRIMARY);
+    let over_interactive = Rc::new(Cell::new(true));
+    let moving = Rc::new(Cell::new(false));
+    {
+        let root = root.clone();
+        let over_interactive = Rc::clone(&over_interactive);
+        let moving = Rc::clone(&moving);
+        drag.connect_drag_begin(move |_, x, y| {
+            over_interactive.set(window_drag_point_is_interactive(&root, x, y));
+            moving.set(false);
+        });
+    }
+    {
+        let window = window.clone();
+        let over_interactive = Rc::clone(&over_interactive);
+        let moving = Rc::clone(&moving);
+        drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+            let context = video_click::WindowDragContext {
+                fullscreen: window.is_fullscreen(),
+                maximized: window.is_maximized(),
+                over_interactive: over_interactive.get(),
+                already_moving: moving.get(),
+            };
+            if video_click::window_drag_action(context, offset_x, offset_y)
+                != video_click::WindowDragAction::BeginMove
+            {
+                return;
             }
+            moving.set(true);
+            if !begin_native_window_move_from_drag(gesture, &window) {
+                moving.set(false);
+                over_interactive.set(true);
+            }
+        });
+    }
+    {
+        let moving = Rc::clone(&moving);
+        drag.connect_drag_end(move |_, _, _| moving.set(false));
+    }
+    {
+        let moving = Rc::clone(&moving);
+        drag.connect_cancel(move |_, _| moving.set(false));
+    }
+    root.add_controller(drag);
+
+    let double_click = gtk::GestureClick::new();
+    double_click.set_button(gdk::BUTTON_PRIMARY);
+    let maximize_window = window.clone();
+    let click_root = root.clone();
+    double_click.connect_pressed(move |_, n_press, x, y| {
+        if n_press != 2 || window_drag_point_is_interactive(&click_root, x, y) {
             return;
         }
-
-        let Some(device) = gesture.current_event_device() else {
-            return;
-        };
-        let Some(surface) = drag_window.surface() else {
-            return;
-        };
-        let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() else {
-            return;
-        };
-
-        toplevel.begin_move(
-            &device,
-            gesture.current_button() as i32,
-            x,
-            y,
-            gesture.current_event_time(),
-        );
+        if maximize_window.is_maximized() {
+            maximize_window.unmaximize();
+        } else {
+            maximize_window.maximize();
+        }
     });
-    widget.add_controller(gesture);
+    root.add_controller(double_click);
 }
 
 /// Hand a thresholded pointer drag to the window manager using GTK's own
@@ -3022,6 +3139,8 @@ pub(crate) fn build_empty_surface(
         root.add_css_class("is-high-contrast");
     }
     let nav = idle_navigation_bar(window, Rc::clone(&state), Rc::clone(&status_toast));
+    // Empty bar space moves the window past a small threshold; its buttons never do.
+    connect_player_window_drag(&nav.bar, window);
     root.append(&nav.bar);
 
     let stack = gtk::Stack::new();
@@ -3058,7 +3177,9 @@ pub(crate) fn build_empty_surface(
         idle_footer_widgets();
     idle_footer_open_actions(&footer, window, Rc::clone(&state), Rc::clone(&status_toast));
     idle_footer_settings_button(&footer, window, Rc::clone(&state), Rc::clone(&status_toast));
-    root.append(&footer);
+    // The footer duplicated Open File…, Open URL…, Home and Settings that the top bar already
+    // carries. It is kept off the canvas; its widgets stay so page code can still update them.
+    footer.set_visible(false);
 
     let revealer = gtk::Revealer::new();
     revealer.add_css_class("okp-empty-surface");

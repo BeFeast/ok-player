@@ -1092,8 +1092,13 @@ struct PlayerWindowChrome {
     persistent_widgets: Vec<gtk::Widget>,
     media_icon: gtk::DrawingArea,
     title_label: gtk::Label,
+    bar: gtk::Box,
+    drag_zone: gtk::Box,
+    browse_nav: gtk::Box,
     browse_home_button: gtk::Button,
     browse_history_button: gtk::Button,
+    browse_music_button: gtk::Button,
+    browse_library_button: gtk::Button,
     always_on_top: Rc<Cell<bool>>,
 }
 

@@ -272,6 +272,7 @@ impl LibrarySurface {
         // Sign-in.
         let sign_in = gtk::Box::new(gtk::Orientation::Vertical, 10);
         sign_in.add_css_class("okp-library-signin");
+        sign_in.add_css_class("okp-library-signin-card");
         sign_in.set_halign(gtk::Align::Center);
         sign_in.set_valign(gtk::Align::Center);
         sign_in.set_width_request(360);
@@ -396,6 +397,20 @@ impl LibrarySurface {
         main.append(&scroller);
         browser.set_end_child(Some(&main));
         content.add_named(&browser, Some("browse"));
+
+        // Reconnecting a saved sign-in: a spinner instead of an empty sign-in form.
+        let connecting = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        connecting.add_css_class("okp-library-connecting");
+        connecting.set_halign(gtk::Align::Center);
+        connecting.set_valign(gtk::Align::Center);
+        let connecting_spinner = gtk::Spinner::new();
+        connecting_spinner.set_size_request(28, 28);
+        connecting_spinner.set_spinning(true);
+        connecting.append(&connecting_spinner);
+        let connecting_label = gtk::Label::new(Some("Connecting to Jellyfin…"));
+        connecting_label.add_css_class("okp-music-empty-text");
+        connecting.append(&connecting_label);
+        content.add_named(&connecting, Some("connecting"));
         content.set_visible_child_name("signin");
 
         let surface = Rc::new(Self {
@@ -510,7 +525,8 @@ impl LibrarySurface {
             return;
         };
         self.server_entry.set_text(&saved.server);
-        self.set_notice(Some("Reconnecting to Jellyfin…"));
+        self.set_notice(None);
+        self.content.set_visible_child_name("connecting");
         let epoch = self.epoch.get();
         self.send(
             json!({"action":"restore","server":saved.server,"credential":saved.credential}),
@@ -520,6 +536,7 @@ impl LibrarySurface {
                 }
                 if reply["expired"] == true {
                     forget_saved_session();
+                    me.content.set_visible_child_name("signin");
                     me.set_notice(Some(
                         "Your saved Jellyfin sign-in has expired. Sign in again.",
                     ));
@@ -527,12 +544,17 @@ impl LibrarySurface {
                 }
                 match reply["user"].as_str() {
                     Some(user) => me.apply_visibility(user.to_owned(), false),
-                    None => me.set_notice(Some(&format!(
-                        "{} Your sign-in is still saved.",
-                        reply["error"]
-                            .as_str()
-                            .unwrap_or("Couldn’t reconnect to Jellyfin.")
-                    ))),
+                    None => {
+                        // A network failure keeps the saved sign-in: the next visit retries.
+                        me.restored.set(false);
+                        me.content.set_visible_child_name("signin");
+                        me.set_notice(Some(&format!(
+                            "{} Your sign-in is still saved.",
+                            reply["error"]
+                                .as_str()
+                                .unwrap_or("Couldn’t reconnect to Jellyfin.")
+                        )));
+                    }
                 }
             },
         );
@@ -679,6 +701,9 @@ impl LibrarySurface {
                 return;
             }
             if reply["error"].is_string() || reply["expired"] == true {
+                if me.model.borrow().user.is_none() {
+                    me.content.set_visible_child_name("signin");
+                }
                 me.set_notice(Some(
                     reply["error"]
                         .as_str()

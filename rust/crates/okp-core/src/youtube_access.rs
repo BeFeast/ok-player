@@ -164,7 +164,53 @@ pub const SUPPORTED_COOKIE_BROWSERS: &[(&str, &str)] = &[
     ("edge", "Microsoft Edge"),
     ("vivaldi", "Vivaldi"),
     ("opera", "Opera"),
+    ("helium", "Helium"),
 ];
+
+/// Chromium-based browsers `yt-dlp` does not know by name, as `(id, user data dir under
+/// $XDG_CONFIG_HOME or ~/.config)`. Their cookie store has the Chromium layout, so the spec
+/// is rewritten to `chromium:<user data dir>[/<profile>]`.
+const CHROMIUM_FORK_COOKIE_BROWSERS: &[(&str, &str)] = &[("helium", "net.imput.helium")];
+
+/// The `--cookies-from-browser` argument `yt-dlp` gets for a configured browser spec.
+///
+/// Browsers `yt-dlp` supports pass through unchanged. A Chromium fork it does not know
+/// (Helium, the default browser on Omarchy) becomes `chromium:<its user data dir>`, with
+/// an optional `:<profile>` suffix appended to that directory.
+#[must_use]
+pub fn expand_browser_spec(spec: &str, config_home: Option<&std::path::Path>) -> String {
+    let spec = spec.trim();
+    let (browser, profile) = match spec.split_once(':') {
+        Some((browser, profile)) => (browser, Some(profile)),
+        None => (spec, None),
+    };
+    let Some((_, dir_name)) = CHROMIUM_FORK_COOKIE_BROWSERS
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(browser))
+    else {
+        return spec.to_owned();
+    };
+    let Some(config_home) = config_home else {
+        return spec.to_owned();
+    };
+    let mut dir = config_home.join(dir_name);
+    if let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
+        dir = dir.join(profile);
+    }
+    format!("chromium:{}", dir.display())
+}
+
+fn user_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".config"))
+        })
+}
 
 /// Explicit opt-in cookie supply for shells without an embedded web view (#1264).
 /// Never active by default and never used during a private session.
@@ -1779,22 +1825,21 @@ pub fn resolve_with_recovery(
                         Ok(file) => {
                             let mut args = vec!["--cookies".to_owned()];
                             args.push(file.path().to_string_lossy().into_owned());
-                            let result = if material.js_on_default
-                                && is_managed_vod_target(url, format)
-                            {
-                                let mut fast_args = args.clone();
-                                fast_args.push("--extractor-args".to_owned());
-                                fast_args.push("youtube:player_skip=configs".to_owned());
-                                match run(&fast_args, step_timeout) {
-                                    Ok(stream) => Ok(stream),
-                                    Err(UrlResolveError::Cancelled) => {
-                                        Err(UrlResolveError::Cancelled)
+                            let result =
+                                if material.js_on_default && is_managed_vod_target(url, format) {
+                                    let mut fast_args = args.clone();
+                                    fast_args.push("--extractor-args".to_owned());
+                                    fast_args.push("youtube:player_skip=configs".to_owned());
+                                    match run(&fast_args, step_timeout) {
+                                        Ok(stream) => Ok(stream),
+                                        Err(UrlResolveError::Cancelled) => {
+                                            Err(UrlResolveError::Cancelled)
+                                        }
+                                        Err(_) => run(&args, step_timeout),
                                     }
-                                    Err(_) => run(&args, step_timeout),
-                                }
-                            } else {
-                                run(&args, step_timeout)
-                            };
+                                } else {
+                                    run(&args, step_timeout)
+                                };
                             if let Ok(after) = file.read_back() {
                                 rotated = rotated_cookies(cookies, &after);
                             }
@@ -1816,10 +1861,8 @@ pub fn resolve_with_recovery(
                                         .to_owned(),
                                 })
                             } else {
-                                run(
-                                    &["--cookies-from-browser".to_owned(), spec.to_owned()],
-                                    step_timeout,
-                                )
+                                let spec = expand_browser_spec(spec, user_config_home().as_deref());
+                                run(&["--cookies-from-browser".to_owned(), spec], step_timeout)
                             }
                         }
                         ExternalCookies::File(path) => match fs::read_to_string(path) {

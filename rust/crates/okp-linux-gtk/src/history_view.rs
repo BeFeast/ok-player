@@ -995,6 +995,9 @@ pub(crate) struct IdleNavWidgets {
     pub(crate) title: gtk::Label,
 }
 
+/// Width the idle top bar leaves free for the window controls drawn over its right edge.
+const WINDOW_CONTROLS_RESERVE: i32 = 4 * 46 + 8;
+
 pub(crate) fn idle_navigation_bar(
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
@@ -1025,7 +1028,6 @@ pub(crate) fn idle_navigation_bar(
     });
     nav_group.set_valign(gtk::Align::Center);
     nav_group.set_hexpand(true);
-    nav_group.set_margin_end(148);
     {
         let nav_title = title.clone();
         let nav_box = nav_group.clone();
@@ -1100,7 +1102,6 @@ pub(crate) fn idle_navigation_bar(
     return_button.add_css_class("okp-return-video-pill");
     return_button.set_has_frame(false);
     return_button.set_valign(gtk::Align::Center);
-    return_button.set_margin_end(196);
     return_button.set_visible(false);
     return_button.set_tooltip_text(Some("Return to active video"));
     let return_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1113,6 +1114,30 @@ pub(crate) fn idle_navigation_bar(
     return_content.append(&return_label);
     return_button.set_child(Some(&return_content));
     bar.append(&return_button);
+
+    let settings_button = gtk::Button::from_icon_name("okp-emblem-system-symbolic");
+    settings_button.add_css_class("okp-top-nav-icon-button");
+    settings_button.set_has_frame(false);
+    settings_button.set_valign(gtk::Align::Center);
+    settings_button.set_tooltip_text(Some("Settings"));
+    {
+        let parent = parent.clone();
+        let state = Rc::clone(&state);
+        let status_toast = Rc::clone(&status_toast);
+        settings_button.connect_clicked(move |_| {
+            open_settings_window(&parent, Rc::clone(&state), Rc::clone(&status_toast));
+        });
+    }
+    bar.append(&settings_button);
+
+    // The window controls (pin, minimize, maximize, close: four 46 px buttons) are drawn by
+    // the window chrome above this bar at its right edge. Reserve their width plus breathing
+    // room so nothing in this bar ever sits under them.
+    let controls_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    controls_gap.add_css_class("okp-top-nav-controls-gap");
+    controls_gap.set_size_request(WINDOW_CONTROLS_RESERVE, -1);
+    controls_gap.set_can_target(false);
+    bar.append(&controls_gap);
 
     IdleNavWidgets {
         bar,

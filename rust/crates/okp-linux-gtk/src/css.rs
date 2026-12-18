@@ -5123,6 +5123,130 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: rgba(255, 255, 255, 0.18);
         }
 
+        /* Player III top bar polish (Omarchy): one segmented capsule, quiet icon button,
+           room for the window controls. */
+        .okp-top-nav-bar {
+            min-height: 44px;
+            padding: 0 0 0 16px;
+        }
+
+        .okp-top-nav-pills {
+            padding: 3px;
+        }
+
+        button.okp-top-nav-button,
+        menubutton.okp-top-nav-button > button {
+            min-height: 26px;
+            min-width: 0;
+            padding: 0 14px;
+            margin: 0 1px;
+            transition: background 120ms ease, color 120ms ease;
+        }
+
+        .is-light button.okp-top-nav-button:hover,
+        .is-light menubutton.okp-top-nav-button > button:hover {
+            background: alpha(@okp_light_text, 0.06);
+            color: @okp_light_text;
+        }
+
+        .is-dark button.okp-top-nav-button:hover,
+        .is-dark menubutton.okp-top-nav-button > button:hover {
+            background: alpha(@okp_dark_text, 0.08);
+            color: @okp_dark_text;
+        }
+
+        .is-light button.okp-top-nav-button.is-selected:hover {
+            background: @okp_light_accent;
+            color: @okp_light_on_accent;
+        }
+
+        .is-dark button.okp-top-nav-button.is-selected:hover {
+            background: @okp_dark_accent;
+            color: @okp_dark_on_accent;
+        }
+
+        button.okp-top-nav-icon-button {
+            min-width: 30px;
+            min-height: 30px;
+            padding: 0;
+            margin: 0 4px 0 8px;
+            border: none;
+            border-radius: 999px;
+            background: transparent;
+            box-shadow: none;
+        }
+
+        .is-light button.okp-top-nav-icon-button { color: @okp_light_text_muted; }
+        .is-dark button.okp-top-nav-icon-button { color: @okp_dark_text_muted; }
+
+        .is-light button.okp-top-nav-icon-button:hover {
+            background: alpha(@okp_light_text, 0.07);
+            color: @okp_light_text;
+        }
+
+        .is-dark button.okp-top-nav-icon-button:hover {
+            background: alpha(@okp_dark_text, 0.09);
+            color: @okp_dark_text;
+        }
+
+        /* Video mode: the four browse pills form one capsule that stays legible over both
+           dark and bright frames, instead of four separate dark blobs. */
+        .okp-video-nav-group {
+            padding: 2px;
+            border-radius: 999px;
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            background: rgba(16, 18, 24, 0.62);
+        }
+
+        .okp-video-nav-group button.okp-video-nav-pill {
+            min-height: 24px;
+            min-width: 0;
+            padding: 0 11px;
+            border: none;
+            background: transparent;
+            color: rgba(255, 255, 255, 0.94);
+            text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+        }
+
+        .okp-video-nav-group button.okp-video-nav-pill:hover {
+            background: rgba(255, 255, 255, 0.16);
+        }
+
+        .okp-window-media-title {
+            text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+        }
+
+        /* The theme's progress node carries a negative margin; with a zero-width fill that
+           made GTK report a min width of -2 for the progress gizmo. */
+        progressbar.okp-recent-progress progress,
+        progressbar.okp-history-thumb-progress progress,
+        progressbar.okp-history-row-progress progress,
+        progressbar.okp-home-hero-progress progress,
+        progressbar.okp-karaoke-progress progress {
+            margin: 0;
+            min-width: 0;
+        }
+
+        /* Jellyfin sign-in as a centred card, like Player III on macOS. */
+        .okp-library-signin-card {
+            padding: 28px 28px 24px 28px;
+            border-radius: 16px;
+        }
+
+        .is-light .okp-library-signin-card {
+            background: @okp_light_surface_raised;
+            border: 1px solid @okp_light_border_subtle;
+        }
+
+        .is-dark .okp-library-signin-card {
+            background: @okp_dark_surface_raised;
+            border: 1px solid @okp_dark_border_subtle;
+        }
+
+        .okp-library-signin-card entry {
+            min-height: 34px;
+        }
+
         /* Light Home/History top chrome: no dark gradient scrim, crisp dark window control icons. */
         .okp-root.is-light:not(.has-video-scrim) .okp-window-title-scrim {
             background: transparent;

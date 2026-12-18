@@ -2586,7 +2586,10 @@ printf '{"id":"ysz5S6PUM-U","title":"Chilled Serenity #5","url":"https://example
         let calls = fake.calls();
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert!(calls[0].contains("--cookies"), "{calls:?}");
-        assert!(calls[0].contains("youtube:player_skip=configs"), "{calls:?}");
+        assert!(
+            calls[0].contains("youtube:player_skip=configs"),
+            "{calls:?}"
+        );
         assert!(calls[1].contains("--cookies"), "{calls:?}");
         assert!(!calls[1].contains("player_skip=configs"), "{calls:?}");
     }
@@ -2613,4 +2616,20 @@ fn an_engine_refusal_resolves_again_from_the_next_step_the_shell_needs_nothing_f
             AccessStep::AlternativeClients
         );
     }
+}
+
+#[test]
+fn helium_cookie_spec_reads_its_chromium_user_data_dir() {
+    let config = std::path::Path::new("/home/user/.config");
+    assert_eq!(
+        expand_browser_spec("helium", Some(config)),
+        "chromium:/home/user/.config/net.imput.helium"
+    );
+    assert_eq!(
+        expand_browser_spec("Helium:Profile 1", Some(config)),
+        "chromium:/home/user/.config/net.imput.helium/Profile 1"
+    );
+    assert_eq!(expand_browser_spec("firefox", Some(config)), "firefox");
+    assert_eq!(expand_browser_spec("helium", None), "helium");
+    assert!(SUPPORTED_COOKIE_BROWSERS.iter().any(|(id, _)| *id == "helium"));
 }
