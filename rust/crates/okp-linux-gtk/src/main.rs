@@ -86,6 +86,7 @@ use velopack::{
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 mod about;
+mod appimage_install;
 mod branding;
 mod chrome_icons;
 mod clip_export;
@@ -2276,6 +2277,15 @@ fn main() -> glib::ExitCode {
     // process was started from, the path can no longer be resolved from
     // `/proc/self/exe` (#707).
     record_startup_install();
+    // `--install-appimage`: install the running AppImage without opening a window (#1332).
+    if env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--install-appimage")])
+    {
+        return glib::ExitCode::from(
+            u8::try_from(appimage_install::install_from_command_line()).unwrap_or(1),
+        );
+    }
     await_replaced_instance_shutdown(APP_APPLICATION_ID);
     configure_linux_renderer_environment();
     // `VelopackApp::build` collects `std::env::args()`, which panics on an argument that is

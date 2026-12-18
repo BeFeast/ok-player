@@ -63,15 +63,26 @@ fn valid_stream_json() -> String {
 fn open_url_dialog_prefetch_is_adopted_without_a_second_yt_dlp_run() {
     let root = tempfile::tempdir().unwrap();
     let json = valid_stream_json();
-    let state = player_with_fake_yt_dlp(root.path(), &format!("printf '%s\\n' '{json}'"));
+    // Every run holds until the test lets it finish, so the open below always
+    // meets a prefetch whose `yt-dlp` is already running (#1340).
+    let state = player_with_fake_yt_dlp(
+        root.path(),
+        &format!("while [ ! -f proceed ]; do sleep 0.02; done\nprintf '%s\\n' '{json}'"),
+    );
 
     state.borrow_mut().url_resolver.prefetch(Some(WATCH));
     assert_eq!(
         state.borrow().url_resolver.dialog_prefetch_url(),
         Some(WATCH)
     );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while calls(root.path()).is_empty() {
+        assert!(Instant::now() < deadline, "prefetch never started yt-dlp");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     assert_eq!(route_open_url_text(&state, WATCH.to_owned()), None);
+    fs::write(root.path().join("proceed"), "").unwrap();
     settle(&state);
 
     let runs = calls(root.path());

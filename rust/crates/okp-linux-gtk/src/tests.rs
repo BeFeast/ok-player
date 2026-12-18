@@ -493,65 +493,24 @@ fn launcher_identity_resolves_without_replacing_the_about_illustration() {
 
 #[test]
 fn linux_identity_preserves_launcher_tile_and_separate_about_illustration() {
+    // Every packaged launcher icon is the one the AppImage installs for the user, a single
+    // flat SVG document (QtSvg draws a nested <svg> as nothing), in the blue identity.
     let packaging = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux");
-    let icon = fs::read_to_string(packaging.join("com.befeast.okplayer.svg"))
-        .expect("shared app icon should be readable");
-    assert!(icon.contains("<rect"));
-    assert!(icon.contains("#15a89d"));
-    assert!(icon.contains("cx=\"46\" cy=\"48\" r=\"33\""));
-    assert!(icon.contains("x=\"92\" y=\"12\" width=\"15\" height=\"72\" rx=\"4\""));
-    assert!(icon.contains("M111 14 L111 82 L161 48 Z"));
-    assert!(!icon.contains("<text"));
-
-    let fixed_icons = packaging.join("icons/hicolor");
-    for (size, expected_path, expected_transform, forbidden_shape) in [
-        (
-            64,
-            "M111 13 L111 83 L162 48 Z",
-            "translate(11 20.5454545) scale(0.2386363636)",
-            "M9 7 L9 17",
-        ),
-        (
-            48,
-            "M111 12 L111 84 L163 48 Z",
-            "translate(8.4166667 15.5) scale(0.1770833333)",
-            "M9 7 L9 17",
-        ),
-        (
-            32,
-            "M111 11 L111 85 L164 48 Z",
-            "translate(5.9166667 10.5) scale(0.1145833333)",
-            "M9 7 L9 17",
-        ),
-        (
-            24,
-            "M9 7 L9 17 L17 12 Z",
-            "translate(4.5 4.5) scale(0.625)",
-            "<circle",
-        ),
-        (
-            16,
-            "M9 7 L9 17 L16 12 Z",
-            "translate(3 3) scale(0.4166666667)",
-            "<circle",
-        ),
-    ] {
-        let icon = fs::read_to_string(
-            fixed_icons
-                .join(format!("{size}x{size}/apps"))
-                .join("com.befeast.okplayer.svg"),
-        )
-        .expect("fixed-size app icon should be readable");
-        assert!(icon.contains(expected_path), "wrong {size}px icon variant");
+    for icon in &crate::appimage_install::LAUNCHER_ICONS {
+        let packaged = if icon.relative.starts_with("scalable/") {
+            packaging.join("com.befeast.okplayer.svg")
+        } else {
+            packaging.join("icons/hicolor").join(icon.relative)
+        };
+        let bytes = fs::read(&packaged).expect("packaged launcher icon should be readable");
+        assert_eq!(bytes, icon.current, "{}", icon.relative);
         assert!(
-            icon.contains(expected_transform),
-            "wrong {size}px optical fit"
+            !icon
+                .legacy_sha256
+                .contains(&okp_core::sha256sums::sha256_hex(&bytes).as_str()),
+            "{} still ships the legacy icon",
+            icon.relative
         );
-        assert!(
-            !icon.contains(forbidden_shape),
-            "forbidden geometry in {size}px icon"
-        );
-        assert!(!icon.contains("<text"), "{size}px icon uses a font glyph");
     }
     assert_eq!(ABOUT_FRAME_TICKS.len(), 5);
     assert_eq!(ABOUT_FRAME_TICK_OPACITY, [0.10, 0.18, 0.30, 0.44, 0.62]);

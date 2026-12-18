@@ -1732,6 +1732,21 @@ impl SessionUrlResolver {
         self.cancel_active();
     }
 
+    /// [`Self::cancel`] before an open of `url` that goes on to
+    /// [`Self::start`]: the Open URL dialog's prefetch of that same page keeps
+    /// running, so the start adopts it instead of running `yt-dlp` again
+    /// (#1340). The start ends it when it cannot adopt it.
+    pub fn cancel_for_open(&mut self, url: &str) {
+        if !self
+            .prefetch
+            .as_ref()
+            .is_some_and(|prefetch| urls_match_for_prefetch(&prefetch.url, url))
+        {
+            self.cancel_prefetch();
+        }
+        self.cancel_active();
+    }
+
     fn cancel_active(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(active) = self.active.take() {
@@ -3525,6 +3540,15 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         // The shell's cancel before loading the next source keeps it too.
         resolver.prefetch(Some(dialog));
         resolver.cancel();
+        assert_eq!(resolver.dialog_prefetch_url(), None);
+        assert_eq!(resolver.queue_prefetch_url(), Some(queued));
+
+        // The cancel before opening the dialog's own page keeps its resolve for
+        // the start to adopt (#1340); one before any other open ends it.
+        resolver.prefetch(Some(dialog));
+        resolver.cancel_for_open(dialog);
+        assert_eq!(resolver.dialog_prefetch_url(), Some(dialog));
+        resolver.cancel_for_open(queued);
         assert_eq!(resolver.dialog_prefetch_url(), None);
         assert_eq!(resolver.queue_prefetch_url(), Some(queued));
 

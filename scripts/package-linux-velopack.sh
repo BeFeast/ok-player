@@ -24,6 +24,7 @@ PACK_DIR="$APP_DIR/usr/bin"
 APPRUN="$ROOT/rust/packaging/linux/AppRun"
 OUTPUT_DIR="$ROOT/artifacts/linux/velopack"
 ICON="$ROOT/rust/packaging/linux/com.befeast.okplayer.svg"
+DIRICON="$ROOT/rust/packaging/linux/com.befeast.okplayer.png"
 FIXED_ICONS="$ROOT/rust/packaging/linux/icons/hicolor"
 METAINFO="$ROOT/rust/packaging/linux/com.befeast.okplayer.metainfo.xml"
 
@@ -56,7 +57,8 @@ mkdir -p "$PACK_DIR" "$OUTPUT_DIR"
 # The AppDir top level, laid out exactly as Velopack 1.2.0 lays it out itself.
 install -Dm755 "$APPRUN" "$APP_DIR/AppRun"
 install -Dm644 "$ICON" "$APP_DIR/$PACK_ID.svg"
-install -Dm644 "$ICON" "$APP_DIR/.DirIcon"
+# The AppImage icon file managers and thumbnailers read: a PNG, per the AppDir spec.
+install -Dm644 "$DIRICON" "$APP_DIR/.DirIcon"
 install -Dm644 "$ICON" "$APP_DIR/usr/share/icons/hicolor/scalable/apps/$PACK_ID.svg"
 printf '%s\n' \
   '[Desktop Entry]' \
