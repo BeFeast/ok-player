@@ -212,6 +212,12 @@ struct State {
     /// Last A–B loop endpoints observed from the engine's async event pump.
     /// Updated optimistically on dispatch; only a change in the pump's report overrides it.
     observed_ab_loop: AbLoopPoints,
+    /// A–B endpoints this session has just written to the engine itself and
+    /// read back synchronously, while the async pump may still publish the
+    /// previous endpoints. Pump reports are ignored until one matches this
+    /// value, so a stale report cannot resurrect a loop the session cleared
+    /// (or erase one it set). Cleared on source change / unload.
+    pending_ab_loop: Option<AbLoopPoints>,
     /// Accumulated projection across rapid relative seeks / frame steps before the pump updates.
     pending_nav: Option<PendingNav>,
     /// Single-worker seek hover preview scheduler and bounded frame cache.
@@ -565,6 +571,7 @@ impl Session {
                 ab_loop: AbLoopPoints::default(),
                 chapter_detector: ChapterDetector::default(),
                 observed_ab_loop: AbLoopPoints::default(),
+                pending_ab_loop: None,
                 pending_nav: None,
                 preview_worker: SessionPreviewWorker::new(Arc::new(move || {
                     preview_signal.notify()
@@ -2517,9 +2524,19 @@ impl State {
         };
         if !is_loaded(self.machine.machine().status()) || self.end_failed {
             self.observed_ab_loop = AbLoopPoints::default();
+            self.pending_ab_loop = None;
             if self.ab_loop.is_active() {
                 self.ab_loop = AbLoopPoints::default();
                 seek_details_changed = true;
+            }
+        } else if let Some(pending) = self.pending_ab_loop {
+            // The pump has not caught up with this session's own synchronous
+            // write yet: its report still shows the previous endpoints. Only
+            // a matching report ends the wait; anything else is stale and
+            // must not overwrite the endpoints the session just set.
+            if observed_ab == pending {
+                self.pending_ab_loop = None;
+                self.observed_ab_loop = observed_ab;
             }
         } else if observed_ab != self.observed_ab_loop {
             self.observed_ab_loop = observed_ab;
@@ -2894,6 +2911,7 @@ impl State {
                     match engine.toggle_ab_loop() {
                         Ok(updated) => {
                             self.ab_loop = AbLoopPoints::new(updated.a, updated.b);
+                            self.pending_ab_loop = Some(self.ab_loop);
                             let notice = ab_loop::format_notice(self.ab_loop, was_active);
                             if let Some(ref text) = notice {
                                 self.queue.push(Event::Notice { text: text.clone() });
@@ -2922,6 +2940,7 @@ impl State {
                     let _ = engine.clear_ab_loop();
                 }
                 self.ab_loop = AbLoopPoints::default();
+                self.pending_ab_loop = Some(self.ab_loop);
                 let notice = ab_loop::format_notice(self.ab_loop, was_active);
                 if let Some(ref text) = notice {
                     self.queue.push(Event::Notice { text: text.clone() });
@@ -4121,6 +4140,7 @@ impl State {
             self.container_fps = None;
             self.ab_loop = AbLoopPoints::default();
             self.observed_ab_loop = AbLoopPoints::default();
+            self.pending_ab_loop = None;
             let local_path = match &*command {
                 Command::Open { source, .. } if source.kind == SourceKind::Local => {
                     Some(source.location.as_str())
@@ -5116,9 +5136,9 @@ mod tests {
         }
 
         fn clear_ab_loop(&self) -> Result<okp_mpv::AbLoopState, String> {
-            let mut obs = lock(&self.0.observation);
-            obs.ab_loop = okp_mpv::AbLoopState::default();
-            Ok(obs.ab_loop)
+            // Synchronous readback only: the pump's cached report keeps
+            // showing the previous endpoints until it publishes again.
+            Ok(okp_mpv::AbLoopState::default())
         }
 
         fn screenshot_raw(&self, include_subtitles: bool, request_id: u64) -> Result<(), String> {

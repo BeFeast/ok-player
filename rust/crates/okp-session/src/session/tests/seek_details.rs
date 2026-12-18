@@ -306,6 +306,65 @@ fn ab_loop_cycles_sets_markers_region_registry_checked_and_clears_on_source_chan
 }
 
 #[test]
+fn cleared_ab_loop_is_not_resurrected_by_a_stale_pump_report() {
+    let fake = Arc::new(FakeState::default());
+    let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
+    open_loaded(
+        &session,
+        &fake,
+        MediaSource {
+            kind: SourceKind::Local,
+            location: "/media/clip.mkv".to_owned(),
+            path_bytes: None,
+        },
+        4.0,
+        Some(20.0),
+        Some(24.0),
+        Vec::new(),
+    );
+    let points = || {
+        let QueryResult::SeekDetails { view } = session.query(&Query::SeekDetails {}) else {
+            panic!("expected SeekDetails");
+        };
+        (view.ab_loop.a, view.ab_loop.b)
+    };
+    // Set A (#1344).
+    let toggled = session.dispatch(&Command::SeekDetails {
+        action: SeekDetailsAction::ToggleAbLoop {},
+    });
+    let DispatchResult::SeekDetails {
+        result: SeekDetailsActionResult::AbLoopUpdated { ab_loop, .. },
+    } = toggled
+    else {
+        panic!("expected AbLoopUpdated, got {toggled:?}");
+    };
+    assert_eq!(ab_loop.a, Some(4.0));
+    // Clear the loop. The fake's pump cache still shows the A point (the
+    // synchronous clear does not update it), and republishing that stale
+    // report must not bring the loop back.
+    let _ = session.dispatch(&Command::SeekDetails {
+        action: SeekDetailsAction::ClearAbLoop {},
+    });
+    publish_and_settle(&fake, |obs| {
+        obs.ab_loop = okp_mpv::AbLoopState {
+            a: Some(4.0),
+            b: None,
+        }
+    });
+    assert_eq!(points(), (None, None));
+    // Once the pump catches up with the clear, later engine-side changes
+    // are adopted again.
+    publish_and_settle(&fake, |obs| obs.ab_loop = okp_mpv::AbLoopState::default());
+    publish_and_settle(&fake, |obs| {
+        obs.ab_loop = okp_mpv::AbLoopState {
+            a: Some(2.0),
+            b: Some(6.0),
+        }
+    });
+    assert_eq!(points(), (Some(2.0), Some(6.0)));
+}
+
+#[test]
 fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams() {
     let fake = Arc::new(FakeState::default());
     let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
