@@ -43,7 +43,7 @@ pub(crate) fn settings_integration_section(
     actions.add_css_class("okp-settings-action-row");
     actions.set_halign(gtk::Align::End);
 
-    let all_default = snapshot.default_key_mimes >= LINUX_KEY_MEDIA_MIME_TYPES.len();
+    let all_default = snapshot.default_key_mimes == Some(LINUX_KEY_MEDIA_MIME_TYPES.len());
     let make_default = gtk::Button::with_label("Make Default");
     make_default.add_css_class("okp-settings-button");
     if !all_default {
@@ -75,7 +75,7 @@ pub(crate) fn settings_integration_section(
         let snapshot = LinuxIntegrationSnapshot::capture();
         desktop_row.show(&snapshot);
         make_default_scheme_row.show(snapshot.uri_scheme);
-        if snapshot.default_key_mimes >= LINUX_KEY_MEDIA_MIME_TYPES.len() {
+        if snapshot.default_key_mimes == Some(LINUX_KEY_MEDIA_MIME_TYPES.len()) {
             button.remove_css_class("okp-settings-primary-button");
         } else {
             button.add_css_class("okp-settings-primary-button");
