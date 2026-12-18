@@ -5493,6 +5493,20 @@ impl State {
                     okp_core::open_trace::mark("youtube premature eof");
                     error = Some("The YouTube stream ended before the video finished.".into());
                 }
+                // Automatic advance reached a saved Jellyfin row that the server
+                // withdrew after Play. Keep the row for Retry and move on.
+                let skipped = error.is_some()
+                    && self
+                        .machine
+                        .machine()
+                        .snapshot()
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| self.playlist.skips_failed_load(source));
+                if skipped {
+                    okp_core::open_trace::mark("skip withdrawn saved jellyfin row");
+                    error = None;
+                }
                 if error.is_some()
                     && self.replay_engine_path.is_some()
                     && let Some(PlaylistItem::Url(url)) =
@@ -5509,7 +5523,9 @@ impl State {
                 self.pending_subtitles = None;
                 self.pending_guest_resume = None;
                 self.end_failed = error.is_some();
-                if reason == EndFileReason::Eof && error.is_none() && !self.history.awaiting_play()
+                if (reason == EndFileReason::Eof || skipped)
+                    && error.is_none()
+                    && !self.history.awaiting_play()
                 {
                     self.playlist.end_of_file();
                 }
@@ -5535,6 +5551,8 @@ impl State {
                 }
                 self.machine.apply_event(PlayerEvent::Ended(if interrupted {
                     CoreEndReason::Error
+                } else if skipped {
+                    CoreEndReason::Eof
                 } else {
                     core_end_reason(reason)
                 }));
