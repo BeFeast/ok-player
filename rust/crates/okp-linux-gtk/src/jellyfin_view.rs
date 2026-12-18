@@ -285,6 +285,8 @@ struct Model {
     music_albums: Vec<RemoteMusicAlbum>,
     textures: HashMap<String, gdk::Texture>,
     requested_art: HashSet<String>,
+    artwork_queue: std::collections::VecDeque<String>,
+    fetching_art: bool,
     sort: LibrarySort,
     filter: String,
     busy: bool,
@@ -293,7 +295,7 @@ struct Model {
 pub(crate) struct LibrarySurface {
     pub(crate) page: gtk::Box,
     state: Rc<RefCell<PlayerState>>,
-    client: Arc<Mutex<Jellyfin>>,
+    client: RefCell<Arc<Mutex<Jellyfin>>>,
     content: gtk::Stack,
     notice: gtk::Label,
     server_entry: gtk::Entry,
@@ -521,7 +523,7 @@ impl LibrarySurface {
         let surface = Rc::new(Self {
             page,
             state,
-            client: Arc::new(Mutex::new(Jellyfin::default())),
+            client: Default::default(),
             content,
             notice,
             server_entry,
@@ -641,8 +643,8 @@ impl LibrarySurface {
         }
     }
 
-    fn fetch_music_albums_for_shell(&self, epoch: u64) {
-        let music_roots: Vec<String> = self
+    fn fetch_music_albums_for_shell(&self) {
+        let roots: Vec<String> = self
             .model
             .borrow()
             .roots
@@ -650,85 +652,80 @@ impl LibrarySurface {
             .filter(|r| is_music_collection(r))
             .filter_map(|r| r["id"].as_str().map(str::to_owned))
             .collect();
-        let Some(root_id) = music_roots.into_iter().next() else {
-            return;
-        };
-        self.model.borrow_mut().music_albums.clear();
-        self.fetch_music_album_page(epoch, root_id, 0);
+        for root_id in roots {
+            self.fetch_music_album_page(root_id, 0);
+        }
     }
 
-    fn fetch_music_album_page(&self, epoch: u64, root_id: String, offset: u64) {
-        self.send(
-            json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,"music":true}),
-            move |me, reply| {
-                if me.epoch.get() != epoch {
-                    return;
-                }
-                let entries = reply["entries"].as_array().cloned().unwrap_or_default();
-                let mut art_ids = Vec::new();
-                let mut reached_limit = false;
-                {
-                    let mut model = me.model.borrow_mut();
-                    for entry in entries {
-                        if model.music_albums.len() >= MUSIC_ALBUM_PAGE_LIMIT {
-                            reached_limit = true;
-                            break;
-                        }
-                        if entry["kind"] != "MusicAlbum" {
-                            continue;
-                        }
-                        let Some(id) = entry["id"].as_str() else {
-                            continue;
-                        };
-                        if model.music_albums.iter().any(|a| a.id == id) {
-                            continue;
-                        }
-                        let artist = entry["artists"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            })
-                            .filter(|s| !s.is_empty());
-                        let genres = entry["genres"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect::<Vec<_>>();
-                        let overview = entry["overview"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        let has_artwork = entry["artwork"] == true;
-                        if has_artwork && !model.textures.contains_key(id) {
-                            art_ids.push(id.to_owned());
-                        }
-                        model.music_albums.push(RemoteMusicAlbum {
-                            root_id: root_id.clone(),
-                            id: id.to_owned(),
-                            title: entry_title(&entry).to_owned(),
-                            artist,
-                            year: entry_year(&entry).and_then(|y| u32::try_from(y).ok()),
-                            genres,
-                            overview,
-                            has_artwork,
-                        });
+    fn fetch_music_album_page(&self, root_id: String, offset: u64) {
+        let request = json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,"music":true});
+        self.send(request, move |me, reply| {
+            let entries = reply["entries"].as_array().cloned().unwrap_or_default();
+            let mut art_ids = Vec::new();
+            let mut reached_limit = false;
+            {
+                let mut model = me.model.borrow_mut();
+                for entry in entries {
+                    if model.music_albums.len() >= MUSIC_ALBUM_PAGE_LIMIT {
+                        reached_limit = true;
+                        break;
                     }
+                    if entry["kind"] != "MusicAlbum" {
+                        continue;
+                    }
+                    let Some(id) = entry["id"].as_str() else {
+                        continue;
+                    };
+                    if model.music_albums.iter().any(|a| a.id == id) {
+                        continue;
+                    }
+                    let artist = entry["artists"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .filter(|s| !s.is_empty());
+                    let genres = entry["genres"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    let overview = entry["overview"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let has_artwork = entry["artwork"] == true;
+                    if has_artwork && !model.textures.contains_key(id) {
+                        art_ids.push(id.to_owned());
+                    }
+                    model.music_albums.push(RemoteMusicAlbum {
+                        root_id: root_id.clone(),
+                        id: id.to_owned(),
+                        title: entry_title(&entry).to_owned(),
+                        artist,
+                        year: entry_year(&entry).and_then(|y| u32::try_from(y).ok()),
+                        genres,
+                        overview,
+                        has_artwork,
+                    });
                 }
-                me.notify_music_albums();
-                if !art_ids.is_empty() {
-                    me.fetch_artwork(art_ids);
-                }
-                if !reached_limit && let Some(next_offset) = reply["nextOffset"].as_u64() {
-                    me.fetch_music_album_page(epoch, root_id, next_offset);
-                }
-            },
-        );
+            }
+            me.notify_music_albums();
+            if !art_ids.is_empty() {
+                me.fetch_artwork(art_ids);
+            }
+            if !reached_limit
+                && let Some(next_offset) = reply["nextOffset"].as_u64().filter(|n| *n > offset)
+            {
+                me.fetch_music_album_page(root_id, next_offset);
+            }
+        });
     }
 
     pub(crate) fn load_music_album_tracks(
@@ -737,10 +734,26 @@ impl LibrarySurface {
         album_id: String,
         done: impl FnOnce(Vec<RemoteMusicTrack>) + 'static,
     ) {
-        self.send(
-            json!({"action":"children","root":root_id,"parent":album_id,"offset":0,"music":true}),
-            move |_me, reply| {
-                let tracks = reply["entries"]
+        self.track_page(root_id, album_id, 0, Vec::new(), done);
+    }
+
+    fn track_page(
+        &self,
+        root_id: String,
+        album_id: String,
+        offset: u64,
+        mut tracks: Vec<RemoteMusicTrack>,
+        done: impl FnOnce(Vec<RemoteMusicTrack>) + 'static,
+    ) {
+        let request = json!({"action":"children","root":root_id,"parent":album_id,"offset":offset,"music":true});
+        self.send(request, move |me, reply| {
+            if let Some(error) = reply["error"].as_str() {
+                me.show_toast(error);
+                done(Vec::new());
+                return;
+            }
+            tracks.extend(
+                reply["entries"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -754,11 +767,15 @@ impl LibrarySurface {
                             title: entry_title(row).to_owned(),
                             duration: row["duration"].as_f64(),
                         })
-                    })
-                    .collect::<Vec<_>>();
+                    }),
+            );
+            if let Some(next) = reply["nextOffset"].as_u64().filter(|n| *n > offset) {
+                me.track_page(root_id, album_id, next, tracks, done);
+            } else {
+                tracks.sort_by_key(|t| (t.disc, t.number.unwrap_or(u32::MAX)));
                 done(tracks);
-            },
-        );
+            }
+        });
     }
 
     pub(crate) fn play_remote_music_album(
@@ -770,55 +787,14 @@ impl LibrarySurface {
         shuffle: bool,
         enqueue_only: bool,
     ) {
-        if tracks.is_empty() {
+        if start_index >= tracks.len() {
             return;
         }
-        let mut ordered: Vec<String> = if shuffle {
-            let mut ids: Vec<String> = tracks.into_iter().map(|t| t.id).collect();
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize)
-                .unwrap_or(7);
-            for i in (1..ids.len()).rev() {
-                let j = (seed.wrapping_mul(31).wrapping_add(i * 17)) % (i + 1);
-                ids.swap(i, j);
-            }
-            ids
-        } else {
-            tracks.into_iter().skip(start_index).map(|t| t.id).collect()
-        };
-        if ordered.is_empty() {
-            return;
+        let mut ordered: Vec<_> = tracks.into_iter().map(|t| t.id).collect();
+        if shuffle {
+            crate::music_lane::shuffle_album(&mut ordered);
         }
-        let first_id = ordered.remove(0);
-        let epoch = self.epoch.get();
-        if enqueue_only {
-            let mut all_ids = Vec::with_capacity(1 + ordered.len());
-            all_ids.push(first_id);
-            all_ids.extend(ordered);
-            self.enqueue_remaining_album_tracks(epoch, root_id, album_id, all_ids, 0);
-            self.show_toast("Added album to Up Next");
-            return;
-        }
-        let r_id = root_id.clone();
-        let a_id = album_id.clone();
-        self.send(
-            json!({"action":"playmusic","root":r_id,"parent":a_id,"id":first_id}),
-            move |me, reply| {
-                if let Some(error) = reply["error"].as_str() {
-                    me.set_notice(Some(error));
-                    me.show_toast(error);
-                    return;
-                }
-                if let Some(stream) = reply["stream"].as_str() {
-                    if me.start_at(MediaLane::Music, stream, 0.0) && !ordered.is_empty() {
-                        me.enqueue_remaining_album_tracks(epoch, root_id, album_id, ordered, 0);
-                    }
-                } else {
-                    me.show_toast("This song is no longer available.");
-                }
-            },
-        );
+        self.queue_songs(root_id, album_id, ordered, start_index, enqueue_only);
     }
 
     pub(crate) fn set_status_toast(&self, toast: Rc<crate::StatusToast>) {
@@ -1020,7 +996,8 @@ impl LibrarySurface {
     /// Run one request on a worker; `done` sees the reply on the main thread.
     fn send(&self, request: Value, done: impl FnOnce(&Rc<Self>, Value) + 'static) {
         let Some(me) = self.me() else { return };
-        let client = Arc::clone(&self.client);
+        let session = self.client.borrow().clone();
+        let client = Arc::clone(&session);
         let bytes = request.to_string().into_bytes();
         glib::spawn_future_local(async move {
             let reply = gtk::gio::spawn_blocking(move || match client.lock() {
@@ -1029,6 +1006,16 @@ impl LibrarySurface {
             })
             .await
             .unwrap_or_else(|_| json!({"error":"Jellyfin is unavailable."}));
+            // Navigation changes the page epoch, but album and artwork requests
+            // belong to the whole account. A retired client cannot publish replies.
+            if !Arc::ptr_eq(&session, &me.client.borrow()) {
+                return;
+            }
+            if reply["expired"] == true && me.model.borrow().user.is_some() {
+                me.sign_out();
+                me.set_notice(Some("Your Jellyfin sign-in has expired. Sign in again."));
+                return;
+            }
             done(&me, reply);
         });
     }
@@ -1159,7 +1146,7 @@ impl LibrarySurface {
             }
             if reply["error"].is_string() || reply["expired"] == true {
                 me.restored.set(false);
-                if !quiet {
+                if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
                     if me.model.borrow().user.is_none() {
                         me.content.set_visible_child_name("signin");
                     }
@@ -1183,7 +1170,8 @@ impl LibrarySurface {
             me.account_label.set_text(&format!("Jellyfin · {user}"));
             me.content.set_visible_child_name("browse");
             me.render_sidebar();
-            me.fetch_music_albums_for_shell(epoch);
+            me.fetch_music_albums_for_shell();
+            me.fetch_home_movies_fallback();
             if let Some(pending) = me.pending_collection.borrow_mut().take() {
                 me.open_collection(&pending);
             } else {
@@ -1216,9 +1204,21 @@ impl LibrarySurface {
 
     fn sign_out(&self) {
         self.epoch.set(self.epoch.get() + 1);
+        crate::music_lane::retire_jellyfin(&self.state);
         forget_saved_session();
         *self.model.borrow_mut() = Model::default();
-        self.send(json!({"action":"logout"}), |_, _| {});
+        let retired = self.client.take();
+        gtk::gio::spawn_blocking(move || {
+            if let Ok(mut client) = retired.lock() {
+                client.request(br#"{"action":"logout"}"#);
+            }
+        });
+        self.pending_collection.borrow_mut().take();
+        self.restored.set(false);
+        self.silent_restoring.set(false);
+        self.account_label.set_text("");
+        self.notify_home_movies();
+        self.notify_music_albums();
         self.set_busy(false);
         self.content.set_visible_child_name("signin");
         self.set_notice(None);
@@ -1312,13 +1312,12 @@ impl LibrarySurface {
             me.send(overview_request("recent"), move |me, reply| {
                 if me.epoch.get() == epoch {
                     me.append_overview(&reply);
-                    me.fetch_home_movies_fallback(epoch);
                 }
             });
         });
     }
 
-    fn fetch_home_movies_fallback(&self, epoch: u64) {
+    fn fetch_home_movies_fallback(&self) {
         let (need_more, movies_root_id) = {
             let model = self.model.borrow();
             let id = model
@@ -1346,9 +1345,6 @@ impl LibrarySurface {
         self.send(
             json!({"action":"children","root":root_id,"parent":root_id,"offset":0}),
             move |me, reply| {
-                if me.epoch.get() != epoch {
-                    return;
-                }
                 let entries = reply["entries"].as_array().cloned().unwrap_or_default();
                 let mut movie_art_ids = Vec::new();
                 {
@@ -1505,12 +1501,20 @@ impl LibrarySurface {
                 return;
             }
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
-            {
+            let more_songs = {
                 let mut model = me.model.borrow_mut();
-                if let Some(folder) = model.path.last_mut() {
-                    folder.entries.extend(entries);
-                    folder.next = reply["nextOffset"].as_u64();
-                }
+                let child = model.path.len() > 1;
+                let Some(folder) = model.path.last_mut() else {
+                    return;
+                };
+                folder.entries.extend(entries);
+                let offset = folder.next.unwrap_or(0);
+                folder.next = reply["nextOffset"].as_u64().filter(|n| *n > offset);
+                child && folder.music && folder.next.is_some()
+            };
+            if more_songs {
+                me.load_more();
+                return;
             }
             me.status.set_visible(false);
             me.render_grid();
@@ -1635,6 +1639,7 @@ impl LibrarySurface {
             row.append(&number);
             let title = gtk::Label::new(Some(entry_title(entry)));
             title.add_css_class("okp-music-track-title");
+            title.set_tooltip_text(Some(entry_title(entry)));
             title.set_xalign(0.0);
             title.set_hexpand(true);
             title.set_ellipsize(pango::EllipsizeMode::End);
@@ -1676,15 +1681,23 @@ impl LibrarySurface {
         ph_icon.set_halign(gtk::Align::Center);
         ph_icon.set_valign(gtk::Align::Center);
         ph_icon.set_vexpand(true);
-        placeholder.append(&ph_icon);
+        if entry["kind"] == "Movie" || entry["video"]["kind"] == "Movie" {
+            let poster = crate::history_view::movie_placeholder(entry_title(entry));
+            poster.set_vexpand(true);
+            placeholder.append(&poster);
+        } else {
+            placeholder.append(&ph_icon);
+        }
         cover_overlay.set_child(Some(&placeholder));
         let cover = gtk::Picture::new();
         cover.set_size_request(cover_w, cover_h);
         cover.set_content_fit(gtk::ContentFit::Cover);
         cover.set_can_shrink(true);
-        cover.set_widget_name(&id);
-        if let Some(texture) = self.model.borrow().textures.get(&id) {
-            cover.set_paintable(Some(texture));
+        if entry["artwork"] == true || entry["video"]["artwork"] == true {
+            cover.set_widget_name(&id);
+            if let Some(texture) = self.model.borrow().textures.get(&id) {
+                cover.set_paintable(Some(texture));
+            }
         }
         cover_overlay.add_overlay(&cover);
         cover_overlay.set_measure_overlay(&cover, false);
@@ -1839,78 +1852,70 @@ impl LibrarySurface {
             .filter(|row| row["folder"] != true)
             .filter_map(|row| row["id"].as_str().map(str::to_owned))
             .collect();
-        let clicked_pos = song_ids.iter().position(|s| s == &id).unwrap_or(0);
-        let trailing_ids: Vec<String> = song_ids.into_iter().skip(clicked_pos + 1).collect();
-        let epoch = self.epoch.get();
-        let root_id = album.root.clone();
-        let album_id = album.id.clone();
+        if let Some(index) = song_ids.iter().position(|s| s == &id) {
+            self.queue_songs(album.root, album.id, song_ids, index, false);
+        }
+    }
 
+    fn queue_songs(
+        &self,
+        root: String,
+        parent: String,
+        ids: Vec<String>,
+        index: usize,
+        append: bool,
+    ) {
         self.send(
-            json!({"action":"playmusic","root":root_id.clone(),"parent":album_id.clone(),"id":id}),
+            json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
-                if let Some(error) = reply["error"].as_str() {
-                    me.set_notice(Some(error));
-                    me.show_toast(error);
+                let urls: Vec<_> = reply["streams"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if urls.is_empty() {
+                    me.show_toast(
+                        reply["error"]
+                            .as_str()
+                            .unwrap_or("This album is unavailable."),
+                    );
                     return;
                 }
-                match reply["stream"].as_str() {
-                    Some(stream) => {
-                        if me.start_at(MediaLane::Music, stream, 0.0) && !trailing_ids.is_empty() {
-                            me.enqueue_remaining_album_tracks(
-                                epoch,
-                                root_id,
-                                album_id,
-                                trailing_ids,
-                                0,
-                            );
-                        }
+                let items = urls
+                    .iter()
+                    .map(|url| PlaylistItem::Url((*url).to_owned()))
+                    .collect();
+                if append {
+                    me.append_album(items);
+                    return;
+                }
+                if crate::music_lane::start_lane(&me.state, MediaLane::Music, items, index, 0.0) {
+                    if let Some(handler) = me.on_played.borrow().clone() {
+                        handler(MediaLane::Music);
                     }
-                    None => {
-                        let message = "This song is no longer available.";
-                        me.set_notice(Some(message));
-                        me.show_toast(message);
+                } else {
+                    me.show_toast("Could not start this album.");
+                    return;
+                }
+                let mut state = me.state.borrow_mut();
+                for url in urls {
+                    if let Some(title) = okp_core::jellyfin::direct_play_title(url) {
+                        state.playlist.set_url_title(url.to_owned(), title);
                     }
                 }
             },
         );
     }
 
-    fn enqueue_remaining_album_tracks(
-        &self,
-        epoch: u64,
-        root_id: String,
-        album_id: String,
-        trailing_ids: Vec<String>,
-        offset: usize,
-    ) {
-        let Some(song_id) = trailing_ids.get(offset).cloned() else {
-            return;
+    pub(crate) fn append_album(&self, items: Vec<PlaylistItem>) {
+        let message = match crate::music_lane::append_album(&self.state, items) {
+            QueueOutcome::Queued(_) => "Added album to Up Next",
+            QueueOutcome::AlreadyQueued => "Already in Up Next",
+            QueueOutcome::NothingLoaded => "Play a song before adding an album to Up Next",
+            QueueOutcome::NothingQueueable => "Could not add this album.",
         };
-        if self.epoch.get() != epoch || self.state.borrow().lanes.active() != MediaLane::Music {
-            return;
-        }
-        self.send(
-            json!({"action":"playmusic","root":root_id.clone(),"parent":album_id.clone(),"id":song_id}),
-            move |me, reply| {
-                if me.epoch.get() != epoch || me.state.borrow().lanes.active() != MediaLane::Music {
-                    return;
-                }
-                if let Some(stream) = reply["stream"].as_str() {
-                    let title = okp_core::jellyfin::direct_play_title(stream);
-                    crate::playlist_ops::queue_direct_play_items(
-                        &me.state,
-                        vec![PlaylistItem::Url(stream.to_owned())],
-                    );
-                    if let Some(title) = title {
-                        me.state
-                            .borrow_mut()
-                            .playlist
-                            .set_url_title(stream.to_owned(), title);
-                    }
-                }
-                me.enqueue_remaining_album_tracks(epoch, root_id, album_id, trailing_ids, offset + 1);
-            },
-        );
+        self.show_toast(message);
     }
 
     fn start_at(&self, lane: MediaLane, stream: &str, position: f64) -> bool {
@@ -1947,11 +1952,26 @@ impl LibrarySurface {
             model.requested_art.extend(fresh.iter().cloned());
             fresh
         };
-        for batch in wanted.chunks(ARTWORK_BATCH) {
-            let epoch = self.epoch.get();
+        self.model.borrow_mut().artwork_queue.extend(wanted);
+        self.fetch_next_artwork();
+    }
+
+    fn fetch_next_artwork(&self) {
+        let batch = {
+            let mut model = self.model.borrow_mut();
+            if model.fetching_art || model.artwork_queue.is_empty() {
+                return;
+            }
+            model.fetching_art = true;
+            let count = ARTWORK_BATCH.min(model.artwork_queue.len());
+            model.artwork_queue.drain(..count).collect::<Vec<_>>()
+        };
+        {
             self.send(
                 json!({"action":"artworks","ids":batch}),
                 move |me, reply| {
+                    me.model.borrow_mut().fetching_art = false;
+                    me.fetch_next_artwork();
                     let Some(images) = reply["images"].as_object() else {
                         return;
                     };
@@ -1976,9 +1996,7 @@ impl LibrarySurface {
                                 music_hit = true;
                             }
                         }
-                        if me.epoch.get() == epoch {
-                            me.apply_texture(id, &texture);
-                        }
+                        me.apply_texture(id, &texture);
                     }
                     if movie_hit {
                         me.notify_home_movies();
@@ -2128,6 +2146,7 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-library-status { padding: 20px 24px; }
         .okp-library-grid { padding: 2px 18px 20px 18px; }
         .okp-library-cover { border-radius: 10px; }
+        .okp-movie-initials { color: rgba(255, 255, 255, 0.9); font-size: 30px; font-weight: 650; }
         .okp-idle-canvas.is-light .okp-library-cover { background: @okp_light_surface_raised; border: 1px solid alpha(@okp_light_text, 0.10); box-shadow: 0 3px 10px alpha(@okp_light_text, 0.10); }
         .okp-idle-canvas.is-dark .okp-library-cover { background: @okp_dark_surface_raised; border: 1px solid alpha(@okp_dark_text, 0.10); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36); }
         .okp-library-cover-placeholder { border-radius: 0; border: none; }

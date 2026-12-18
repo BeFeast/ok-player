@@ -83,6 +83,10 @@ impl<Q> MediaLanes<Q> {
         self.parked.as_ref()
     }
 
+    pub fn parked_mut(&mut self) -> Option<&mut ParkedLane<Q>> {
+        self.parked.as_mut()
+    }
+
     pub fn parked_lane(&self) -> Option<MediaLane> {
         self.parked.as_ref().map(|parked| parked.lane)
     }

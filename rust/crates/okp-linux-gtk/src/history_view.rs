@@ -368,24 +368,20 @@ impl EmptySurface {
         let show_sidebar = !self.is_preview_substrate.get()
             && page != IdlePage::Library
             && wide
-            && self.sidebar_open.get()
-            && !is_empty;
+            && self.sidebar_open.get();
 
         self.sidebar_revealer.set_visible(show_sidebar);
         self.sidebar_revealer.set_reveal_child(show_sidebar);
         self.top_left_nav.set_visible(!show_sidebar);
-        self.top_back_button.set_visible(page != IdlePage::Welcome);
+        self.sidebar_toggle_button
+            .set_visible(wide && page != IdlePage::Library);
+        self.top_back_button
+            .set_visible(page != IdlePage::Welcome && width < 820);
         self.top_settings_button.set_visible(!show_sidebar);
         self.top_search_button
             .set_visible(matches!(page, IdlePage::Welcome));
 
-        self.nav_browse_label.set_text(match page {
-            IdlePage::Welcome => "Browse",
-            IdlePage::History => "History",
-            IdlePage::Music => "Music",
-            IdlePage::NowPlaying => "Now Playing",
-            IdlePage::Library => "Jellyfin",
-        });
+        self.nav_browse_label.set_text("Browse");
 
         for (btn, active) in [
             (&self.nav_home_button, page == IdlePage::Welcome),
@@ -429,11 +425,7 @@ impl EmptySurface {
         self.nav_movies_button
             .set_visible(connected || crate::jellyfin_view::LibrarySurface::has_saved_session());
 
-        let show_center_pills = !show_sidebar
-            && page == IdlePage::Welcome
-            && !is_empty
-            && !self.nav_return_button.is_visible()
-            && width >= 820;
+        let show_center_pills = !show_sidebar && width >= 820;
         self.nav_center_pills.set_visible(show_center_pills);
         if page == IdlePage::Welcome && !is_empty {
             self.canvas.add_css_class("is-home-hero");
@@ -530,6 +522,8 @@ impl EmptySurface {
         let music = music_page || self.music_present.get();
         self.nav_title.set_visible(!narrow);
         self.nav_music_button.set_visible(!narrow || music);
+        self.nav_return_label
+            .set_visible(!(820..1100).contains(&parent_width));
         self.nav_return_label
             .set_max_width_chars(if narrow { 12 } else { 22 });
     }
@@ -989,10 +983,11 @@ fn home_hero_card(
 
     let title = gtk::Label::new(Some(&item.title));
     title.add_css_class("okp-home-hero-title");
+    title.set_tooltip_text(Some(&item.title));
     title.set_xalign(0.0);
     title.set_max_width_chars(if narrow_hero { 24 } else { 30 });
     title.set_wrap(true);
-    title.set_wrap_mode(pango::WrapMode::Word);
+    title.set_wrap_mode(pango::WrapMode::WordChar);
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
     body.append(&title);
@@ -1142,6 +1137,26 @@ fn home_hero_card(
     hero
 }
 
+/// A title-only poster for films with no permitted image. Use a Pango label
+/// so initials outside the Latin alphabet get the system's font fallback.
+pub(crate) fn movie_placeholder(title: &str) -> gtk::Overlay {
+    let (base, top, _) = crate::music_view::sleeve_palette(title, None);
+    let frame = gtk::Overlay::new();
+    let art = gtk::DrawingArea::new();
+    art.set_draw_func(move |_, cr, w, h| {
+        let gradient = gtk::cairo::LinearGradient::new(0., 0., f64::from(w), f64::from(h));
+        gradient.add_color_stop_rgb(0., top.0, top.1, top.2);
+        gradient.add_color_stop_rgb(1., base.0, base.1, base.2);
+        let _ = cr.set_source(&gradient);
+        let _ = cr.paint();
+    });
+    frame.set_child(Some(&art));
+    let initials = gtk::Label::new(Some(&crate::music_view::sleeve_monogram(title)));
+    initials.add_css_class("okp-movie-initials");
+    frame.add_overlay(&initials);
+    frame
+}
+
 fn home_movie_poster_card(
     movie: &crate::jellyfin_view::HomeMovieItem,
     texture: Option<&gdk::Texture>,
@@ -1167,17 +1182,7 @@ fn home_movie_poster_card(
     frame.set_hexpand(false);
     frame.set_overflow(gtk::Overflow::Hidden);
 
-    let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    placeholder.add_css_class("okp-history-thumbnail-placeholder");
-    placeholder.set_size_request(HOME_MOVIE_WIDTH, HOME_MOVIE_HEIGHT);
-    let ph_icon = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
-    ph_icon.add_css_class("okp-history-thumbnail-icon");
-    ph_icon.set_pixel_size(26);
-    ph_icon.set_halign(gtk::Align::Center);
-    ph_icon.set_valign(gtk::Align::Center);
-    ph_icon.set_vexpand(true);
-    placeholder.append(&ph_icon);
-    frame.set_child(Some(&placeholder));
+    frame.set_child(Some(&movie_placeholder(&movie.title)));
 
     if let Some(tex) = texture {
         let pic = gtk::Picture::for_paintable(tex);
@@ -1272,6 +1277,8 @@ fn home_continuation_card(
 
     let thumb_wrap = gtk::Overlay::new();
     thumb_wrap.add_css_class("okp-home-card-thumb");
+    thumb_wrap.set_vexpand(false);
+    thumb_wrap.set_valign(gtk::Align::Start);
     thumb_wrap.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
     thumb_wrap.set_overflow(gtk::Overflow::Hidden);
 
@@ -2055,7 +2062,7 @@ pub(crate) fn idle_navigation_bar(
     title.add_css_class("okp-idle-titlebar-text");
     title.set_visible(false);
 
-    // Center host: houses either the centered Dark/compact pill bar OR parked-video return pill.
+    // Keep destinations reachable while a video is parked.
     let center_host = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     center_host.set_hexpand(true);
     center_host.set_halign(gtk::Align::Center);
@@ -2088,9 +2095,9 @@ pub(crate) fn idle_navigation_bar(
     center_pills.append(&history_button);
 
     let library_button = gtk::Button::with_label("Jellyfin");
+    library_button.set_tooltip_text(Some("Jellyfin Library"));
     library_button.add_css_class("okp-top-nav-button");
     library_button.set_has_frame(false);
-    library_button.set_visible(false);
     center_pills.append(&library_button);
 
     center_host.append(&center_pills);
@@ -2717,6 +2724,8 @@ fn render_history_rows(
             let grid = gtk::Grid::new();
             grid.add_css_class("okp-recents-shelf");
             grid.add_css_class("okp-history-cover-grid");
+            grid.set_vexpand(false);
+            grid.set_valign(gtk::Align::Start);
             grid.set_column_spacing(16);
             grid.set_row_spacing(18);
             grid.set_column_homogeneous(false);

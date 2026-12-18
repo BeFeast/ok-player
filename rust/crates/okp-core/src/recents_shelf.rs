@@ -168,7 +168,21 @@ pub(crate) fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
     // A path that is not UTF-8 is keyed exactly; rows show its display string.
     let shown = history_key_display(path);
     let title = entry.title.as_deref().unwrap_or_default().trim();
-    let title = if crate::youtube_open::is_youtube_url(path)
+    let jellyfin = crate::jellyfin::is_direct_play(path)
+        || ((path.starts_with("https://") || path.starts_with("http://"))
+            && path.split('?').next().is_some_and(|p| {
+                p.to_ascii_lowercase().contains("/videos/") && p.ends_with("/stream")
+            }));
+    let title = if jellyfin
+        && (title.is_empty() || title.eq_ignore_ascii_case("stream") || title == path)
+    {
+        let minutes = (entry.duration / 60.0).round() as u64;
+        if minutes > 0 {
+            format!("Jellyfin video · {minutes}m")
+        } else {
+            "Jellyfin video".into()
+        }
+    } else if crate::youtube_open::is_youtube_url(path)
         && !crate::youtube_access::is_video_title(title)
     {
         // Do not expose tracking parameters or write a stand-in to history.
@@ -183,7 +197,9 @@ pub(crate) fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
     HistoryItem {
         path: path.to_owned(),
         title,
-        location: if folder.is_empty() {
+        location: if jellyfin {
+            "Jellyfin".into()
+        } else if folder.is_empty() {
             shown.into_owned()
         } else {
             folder
@@ -256,6 +272,20 @@ mod tests {
     /// The shipped card geometry: 194px card, 14px gap.
     const CARD: f64 = 194.0;
     const GAP: f64 = 14.0;
+
+    #[test]
+    fn history_names_an_untitled_jellyfin_stream_without_exposing_its_url() {
+        let mut row = entry(8.0, 1200.0, false, 1);
+        row.title = Some("stream".into());
+        let key = "https://example.org/Videos/1/stream?MediaSourceId=private";
+        assert_eq!(presentation_item(key, &row).title, "Jellyfin video · 20m");
+        row.title = Some("Night Ride".into());
+        assert_eq!(presentation_item(key, &row).title, "Night Ride");
+        assert_eq!(
+            presentation_item("stream.mp4", &entry(0.0, 0.0, false, 0)).title,
+            "stream"
+        );
+    }
 
     #[test]
     fn visible_count_fits_as_many_whole_cards_as_there_is_room_for() {

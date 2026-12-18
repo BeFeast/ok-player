@@ -25,11 +25,11 @@ const SIGN_IN_URL: &str =
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(600);
 const CANDIDATE_BINARIES: [&str; 5] = [
-    "helium-browser",
     "chromium",
+    "chromium-browser",
     "google-chrome",
     "brave",
-    "chromium-browser",
+    "helium-browser",
 ];
 
 #[derive(Debug)]
@@ -41,8 +41,12 @@ pub(crate) enum SignInResult {
 
 pub(crate) fn find_chromium_binary() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
+    chromium_on_path(&path_var)
+}
+
+fn chromium_on_path(path_var: &std::ffi::OsStr) -> Option<PathBuf> {
     for name in CANDIDATE_BINARIES {
-        for dir in std::env::split_paths(&path_var) {
+        for dir in std::env::split_paths(path_var) {
             let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate);
@@ -228,8 +232,7 @@ fn pick_free_loopback_port() -> std::io::Result<u16> {
 }
 
 fn prepare_profile_dir(profile_dir: &Path) {
-    // Helium (and Chromium forks) can show a blank `--app` window on a fresh profile
-    // before the First Run sentinel exists; create it upfront and clear stale locks.
+    // Chromium owns its Singleton files and detects stale locks on startup.
     let sentinel = profile_dir.join("First Run");
     if !sentinel.exists() {
         let _ = fs::OpenOptions::new()
@@ -237,12 +240,6 @@ fn prepare_profile_dir(profile_dir: &Path) {
             .write(true)
             .truncate(false)
             .open(sentinel);
-    }
-    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
-        let path = profile_dir.join(name);
-        if fs::symlink_metadata(&path).is_ok() {
-            let _ = fs::remove_file(path);
-        }
     }
 }
 
@@ -383,6 +380,28 @@ fn unix_now() -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chromium_precedes_helium_when_both_are_installed() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        let helium = first.path().join("helium-browser");
+        let chromium = second.path().join("chromium");
+        fs::write(&helium, []).unwrap();
+        assert_eq!(chromium_on_path(&path), Some(helium));
+        fs::write(&chromium, []).unwrap();
+        assert_eq!(chromium_on_path(&path), Some(chromium));
+    }
+
+    #[test]
+    fn preparing_a_profile_preserves_browser_owned_locks() {
+        let profile = tempfile::tempdir().unwrap();
+        let lock = profile.path().join("SingletonLock");
+        fs::write(&lock, b"held").unwrap();
+        prepare_profile_dir(profile.path());
+        assert_eq!(fs::read(lock).unwrap(), b"held");
+    }
 
     #[test]
     fn parse_cdp_cookies_keeps_account_cookies_and_preserves_expiry_and_flags() {

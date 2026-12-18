@@ -2237,13 +2237,20 @@ pub(crate) fn connect_state_poll(
             // An album's lyrics belong to Now Playing, not over the library.
             lyrics_surface.widget().set_visible(false);
         }
-        // The window controls stay; the film's title and browse pills give way to the
-        // surface's own navigation.
-        // (`set_title` above shows them again on every poll that the video owns.)
+        // The browsing surface provides its own navigation.
         if surface_owns_window {
             window_chrome.browse_nav.set_visible(false);
-            window_chrome.media_icon.set_visible(false);
-            window_chrome.title_label.set_visible(false);
+            if controls.side_panel_user_visible.get() {
+                set_side_panel_user_visible(
+                    &controls.up_next_revealer,
+                    &controls.side_panel_fade_revealer,
+                    &controls.chapters_button,
+                    &controls.side_panel_user_visible,
+                    &controls.side_panel_pinned,
+                    &chrome,
+                    false,
+                );
+            }
         }
         drain_thumbnail_events(&controls, &state);
         update_up_next_panel(&controls, &state, &chrome);

@@ -12,7 +12,7 @@ pub(crate) const VOLUME_THUMB_SIZE: i32 = 14;
 pub(crate) const VOLUME_CAPSULE_OFFSET: i32 = 10;
 #[cfg(test)]
 pub(crate) const VOLUME_COLLAPSE_MS: u64 = 120;
-pub(crate) const VOLUME_HOVER_GRACE_MS: u64 = 220;
+pub(crate) const VOLUME_HOVER_GRACE_MS: u64 = 420;
 pub(crate) const AUDIO_TRACK_ICON_SIZE: i32 = 19;
 pub(crate) const TIMELINE_HEIGHT: i32 = 20;
 /// Narrowest the seek bar is ever asked to be. It is the only control that
@@ -484,11 +484,7 @@ pub(crate) struct VolumeControl {
 }
 
 impl VolumeControl {
-    fn new(
-        state: Rc<RefCell<PlayerState>>,
-        updating: Rc<Cell<bool>>,
-        chrome: Rc<ChromeVisibility>,
-    ) -> Self {
+    pub(crate) fn new(state: Rc<RefCell<PlayerState>>, updating: Rc<Cell<bool>>) -> Self {
         let initial_level = state.borrow().settings.volume();
         state.borrow_mut().volume_state.set_level(initial_level);
         let model = Rc::new(Cell::new(volume::VolumeState::new(initial_level)));
@@ -599,8 +595,6 @@ impl VolumeControl {
         capsule.append(&track_stack);
         root.append(&capsule);
 
-        let _ = chrome;
-
         if !animations_enabled {
             capsule.add_css_class("reduce-motion");
         }
@@ -661,6 +655,9 @@ impl VolumeControl {
             Some(gdk::Rectangle::new(rect.0, rect.1, rect.2, rect.3))
         });
         let reposition = self.clone();
+        let pill = self.readout_pill.clone();
+        self.track_stack
+            .connect_unmap(move |_| pill.set_visible(false));
         self.track_stack.connect_map(move |_| {
             if reposition.readout_pill.is_visible() {
                 reposition.position_readout_pill();
@@ -1146,11 +1143,7 @@ impl VolumeControl {
         } else {
             "okp-audio-volume-high-symbolic"
         }));
-        let display_readout = if model.is_muted() {
-            "Muted".to_owned()
-        } else {
-            format!("{}%", model.level().round() as i64)
-        };
+        let display_readout = format!("{}%", model.level().round() as i64);
         self.readout.set_label(&display_readout);
         self.button.set_tooltip_text(Some(if model.is_muted() {
             "Unmute (M)"
@@ -1696,11 +1689,7 @@ pub(crate) fn build_controls(
     timeline.add_overlay(&seek);
     timeline.set_measure_overlay(&seek, true);
 
-    let volume = VolumeControl::new(
-        Rc::clone(&state),
-        Rc::clone(&updating_volume),
-        Rc::clone(&chrome),
-    );
+    let volume = VolumeControl::new(Rc::clone(&state), Rc::clone(&updating_volume));
 
     let chapters_tab = side_panel_segment_button("Chapters", true);
     let up_next_tab = side_panel_segment_button("Up Next", false);
@@ -1725,6 +1714,7 @@ pub(crate) fn build_controls(
 
     let chapters_scroller = gtk::ScrolledWindow::new();
     chapters_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    up_next_list.set_margin_bottom(24);
     chapters_scroller.set_child(Some(&up_next_list));
     chapters_scroller.set_vexpand(true);
 
@@ -2232,7 +2222,6 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     chrome.set_valign(gtk::Align::End);
     chrome.set_child(Some(&scrim));
     chrome.add_overlay(&bar);
-    controls.volume.attach_readout_overlay(&chrome, &bar);
     chrome.add_overlay(controls.seek_hover_preview.widget());
     chrome
 }

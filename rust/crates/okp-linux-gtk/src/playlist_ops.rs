@@ -1377,17 +1377,6 @@ pub(crate) fn queue_playlist_items(
     state.playlist.queue(items, mode, current.as_ref())
 }
 
-pub(crate) fn queue_direct_play_items(
-    state: &Rc<RefCell<PlayerState>>,
-    items: Vec<PlaylistItem>,
-) -> QueueOutcome {
-    let mut state = state.borrow_mut();
-    let current = current_history_source(&state);
-    state
-        .playlist
-        .queue_direct_play_items(items, current.as_ref())
-}
-
 pub(crate) fn queue_media_paths(
     state: &Rc<RefCell<PlayerState>>,
     paths: Vec<PathBuf>,

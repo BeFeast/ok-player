@@ -762,7 +762,7 @@ pub(crate) fn interval_row(marker: &IntervalMarkerRow) -> gtk::ListBoxRow {
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
     title.set_wrap(true);
-    title.set_wrap_mode(pango::WrapMode::Word);
+    title.set_wrap_mode(pango::WrapMode::WordChar);
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
 
@@ -801,7 +801,7 @@ pub(crate) fn detect_chapters_row(detection: &DetectionRow) -> gtk::ListBoxRow {
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
     title.set_wrap(true);
-    title.set_wrap_mode(pango::WrapMode::Word);
+    title.set_wrap_mode(pango::WrapMode::WordChar);
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
     label_box.append(&title);
@@ -811,7 +811,7 @@ pub(crate) fn detect_chapters_row(detection: &DetectionRow) -> gtk::ListBoxRow {
         subtitle.add_css_class("okp-detect-subtitle");
         subtitle.set_xalign(0.0);
         subtitle.set_wrap(true);
-        subtitle.set_wrap_mode(pango::WrapMode::Word);
+        subtitle.set_wrap_mode(pango::WrapMode::WordChar);
         subtitle.set_lines(2);
         subtitle.set_ellipsize(pango::EllipsizeMode::End);
         label_box.append(&subtitle);
@@ -908,8 +908,9 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
         title.set_xalign(0.0);
         title.set_hexpand(true);
         title.set_wrap(true);
-        title.set_wrap_mode(pango::WrapMode::Word);
-        title.set_lines(3);
+        title.set_wrap_mode(pango::WrapMode::WordChar);
+        title.set_tooltip_text(Some(&chapter.title));
+        title.set_lines(5);
         title.set_ellipsize(pango::EllipsizeMode::End);
         text_col.append(&title);
 
@@ -917,6 +918,7 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
             let now_label = gtk::Label::new(Some("Now playing"));
             now_label.add_css_class("okp-chapter-now-label");
             now_label.set_xalign(0.0);
+            now_label.set_halign(gtk::Align::Start);
             text_col.append(&now_label);
         }
         row_box.append(&text_col);
@@ -934,8 +936,9 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
         title.set_xalign(0.0);
         title.set_hexpand(true);
         title.set_wrap(true);
-        title.set_wrap_mode(pango::WrapMode::Word);
-        title.set_lines(3);
+        title.set_wrap_mode(pango::WrapMode::WordChar);
+        title.set_tooltip_text(Some(&chapter.title));
+        title.set_lines(5);
         title.set_ellipsize(pango::EllipsizeMode::End);
 
         let time = gtk::Label::new(Some(&chapter.time_label));

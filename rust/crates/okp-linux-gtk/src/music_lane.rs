@@ -11,6 +11,71 @@ use okp_core::music_library::MusicAlbum;
 
 pub(crate) type Lanes = okp_core::media_lanes::MediaLanes<SessionPlaylist>;
 
+/// A session can own both the playing source and a parked album. Retire its
+/// handles before a new account can see their titles or try to play them.
+pub(crate) fn retire_jellyfin(state: &Rc<RefCell<PlayerState>>) {
+    let remote = |item: &PlaylistItem| matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url));
+    let playing = state
+        .borrow()
+        .current_url
+        .as_deref()
+        .is_some_and(okp_core::jellyfin::is_direct_play);
+    if playing {
+        if let Some(mpv) = state.borrow().mpv.as_ref() {
+            let _ = mpv.stop();
+        }
+        crate::playlist_ops::retire_loaded_media(state);
+        state.borrow_mut().lanes.set_loaded(false);
+    }
+    let mut state = state.borrow_mut();
+    state.playlist.remove_unavailable_matching(remote);
+    if let Some(parked) = state.lanes.parked_mut()
+        && parked.queue.remove_unavailable_matching(remote)
+        && parked.queue.list().current().is_none()
+    {
+        if parked.queue.select_first_remaining() {
+            let first = parked.queue.list().current().expect("selected item");
+            parked.title = display_title(&first.display_name());
+            parked.position = 0.0;
+        } else {
+            state.lanes.drop_parked();
+        }
+    }
+}
+
+/// Append to Music even while the video lane is in front.
+pub(crate) fn append_album(
+    state: &Rc<RefCell<PlayerState>>,
+    items: Vec<PlaylistItem>,
+) -> QueueOutcome {
+    let mut state = state.borrow_mut();
+    let queue = if state.lanes.is_loaded() && state.lanes.active() == MediaLane::Music {
+        &mut state.playlist
+    } else if let Some(parked) = state
+        .lanes
+        .parked_mut()
+        .filter(|p| p.lane == MediaLane::Music)
+    {
+        &mut parked.queue
+    } else {
+        return QueueOutcome::NothingLoaded;
+    };
+    let current = queue.list().current().cloned();
+    if matches!(items.first(), Some(PlaylistItem::Local(_))) {
+        queue.queue(items, QueueInsertMode::Append, current.as_ref())
+    } else {
+        queue.queue_direct_play_items(items, current.as_ref())
+    }
+}
+
+pub(crate) fn shuffle_album<T>(items: &mut [T]) {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    okp_core::playlist::shuffle_items(items, &mut seed);
+}
+
 /// Play `album` from track `index`, `start` seconds in, as the Music lane.
 pub(crate) fn play_album_track(
     state: &Rc<RefCell<PlayerState>>,
@@ -310,6 +375,79 @@ mod tests {
         state.current_file = Some(current.clone());
         state.lanes.started(MediaLane::Music, None);
         (dir, state, items)
+    }
+
+    #[test]
+    fn local_album_appends_to_music_while_a_video_is_in_front() {
+        let (dir, mut state, items) = state_with_album(&["A.wav", "B.wav"]);
+        let film = PlaylistItem::Local(dir.path().join("Film.mp4"));
+        note_external_open(&mut state, &film);
+        let state = Rc::new(RefCell::new(state));
+        let extra = PlaylistItem::Local(dir.path().join("C.wav"));
+        assert!(matches!(
+            append_album(&state, vec![extra.clone()]),
+            QueueOutcome::Queued(1)
+        ));
+        let (songs, index) = music_queue(&state.borrow());
+        assert_eq!(index, Some(1));
+        assert_eq!(&songs[..2], &items);
+        assert_eq!(songs[2], extra);
+        assert_eq!(state.borrow().lanes.active(), MediaLane::Video);
+    }
+
+    #[test]
+    fn sign_out_keeps_local_tail_of_a_parked_remote_album() {
+        let (_dir, mut state, items) = state_with_album(&["A.wav", "B.wav"]);
+        let remote = PlaylistItem::Url("okpjellyfin://example/Music.audio".into());
+        let mut mixed = vec![remote.clone()];
+        mixed.extend(items.clone());
+        state.lanes.started(
+            MediaLane::Video,
+            Some(ParkedLane {
+                lane: MediaLane::Music,
+                queue: SessionPlaylist::from(Playlist::from_items(mixed, Some(&remote), false)),
+                position: 50.0,
+                paused: false,
+                title: "Remote".into(),
+            }),
+        );
+        let state = Rc::new(RefCell::new(state));
+        retire_jellyfin(&state);
+        let state = state.borrow();
+        let parked = state.lanes.parked().expect("local songs still parked");
+        assert_eq!(parked.queue.list().items(), items);
+        assert_eq!(parked.queue.list().current(), Some(&items[0]));
+        assert_eq!(parked.position, 0.0);
+        assert_eq!(parked.title, "A");
+    }
+
+    #[test]
+    fn sign_out_forgets_parked_streams_and_keeps_local_playback() {
+        let (_dir, mut state, items) = state_with_album(&["A.wav", "B.wav"]);
+        let remote = PlaylistItem::Url("okpjellyfin://example/Music.audio".into());
+        let parked = ParkedLane {
+            lane: MediaLane::Music,
+            queue: SessionPlaylist::from(Playlist::from_items(
+                vec![remote.clone()],
+                Some(&remote),
+                false,
+            )),
+            position: 0.0,
+            paused: true,
+            title: "Album".into(),
+        };
+        state.lanes.started(MediaLane::Video, Some(parked));
+        state
+            .playlist
+            .queue_direct_play_items(vec![remote], Some(&items[1]));
+        assert_eq!(state.playlist.list().len(), 3);
+        let state = Rc::new(RefCell::new(state));
+        retire_jellyfin(&state);
+        let state = state.borrow();
+        assert!(state.lanes.parked().is_none());
+        assert_eq!(state.playlist.list().items(), items);
+        assert_eq!(state.playlist.list().current(), Some(&items[1]));
+        assert!(state.lanes.is_loaded());
     }
 
     #[test]

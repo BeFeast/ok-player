@@ -65,7 +65,6 @@ rust/crates/okp-linux-gtk/src/tests.rs::initial_fit_waits_for_the_current_monito
 rust/crates/okp-linux-gtk/src/tests.rs::floating_volume_css_pins_capsule_geometry_motion_and_state_colors
 rust/crates/okp-linux-gtk/src/tests.rs::player_space_capture_precedes_button_activation_and_preserves_editors
 rust/crates/okp-linux-gtk/src/tests.rs::volume_and_audio_track_actions_use_distinct_icon_identities
-rust/crates/okp-linux-gtk/src/tests.rs::settings_stays_in_the_width_safe_bottom_more_menu
 rust/crates/okp-linux-gtk/src/tests.rs::media_presence_is_the_single_owner_of_standard_osc_mapping
 rust/crates/okp-linux-gtk/src/tests.rs::screenshot_surfaces_share_the_same_capture_implementation
 rust/crates/okp-linux-gtk/src/tests.rs::settings_updates_has_one_dedicated_content_owner

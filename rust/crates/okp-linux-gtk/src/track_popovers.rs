@@ -2375,6 +2375,7 @@ pub(crate) fn drain_mpv_events(
                 }
             }
             MpvEvent::FileLoaded { video_dimensions } => {
+                okp_core::open_trace::mark("mpv file-loaded");
                 crate::load_steps::log_load_step("file-loaded");
                 auto_fit_dimensions = auto_fit_dimensions.or(video_dimensions);
                 // The source is loaded; its first frame can arrive later at PlaybackRestart.
@@ -2433,9 +2434,11 @@ pub(crate) fn drain_mpv_events(
                 retry_refused_stream(state, path.as_deref(), &diagnostic_messages);
             }
             MpvEvent::PlaybackRestart { path } => {
+                okp_core::open_trace::mark("mpv playback-restart");
                 record_ready_url_poster(state, path.as_deref());
             }
             MpvEvent::VideoReconfig { video_dimensions } => {
+                okp_core::open_trace::mark("mpv video-reconfig");
                 auto_fit_dimensions = auto_fit_dimensions.or(video_dimensions);
                 // libmpv also reports a reconfig after it tears the video output down
                 // (close media, end of a video), and its render update callback stays

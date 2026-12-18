@@ -143,16 +143,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             transition: background-color 140ms ease, color 140ms ease;
         }
 
-        .okp-window-media-icon {
-            color: rgba(255, 255, 255, 0.90);
-        }
-
-        .okp-window-media-title {
-            color: rgba(255, 255, 255, 0.95);
-            font-size: 12.5px;
-            font-weight: 500;
-        }
-
         .okp-top-chrome-motion,
         .okp-video-nav-group {
             opacity: 1;
@@ -5813,7 +5803,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             );
         }
 
-        /* Video nav bar: architectural 10px glass matching title capsule & window controls. */
+        /* Match the navigation group to the window controls. */
         .okp-video-nav-group {
             padding: 2px;
             min-height: 32px;
@@ -5830,27 +5820,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid @okp_dark_cinema_glass_border;
             background: @okp_dark_cinema_capsule_bg;
             box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34);
-        }
-
-        .okp-video-title-capsule {
-            min-height: 32px;
-            padding: 0 14px;
-            margin: 0 12px;
-            border-radius: 10px;
-            font-size: 12.5px;
-            font-weight: 600;
-        }
-        .okp-root.is-light .okp-video-title-capsule {
-            background: @okp_light_capsule_bg;
-            border: 1px solid @okp_light_capsule_border;
-            box-shadow: 0 4px 16px rgba(16, 44, 76, 0.16);
-            color: @okp_light_text;
-        }
-        .okp-root.is-dark .okp-video-title-capsule {
-            background: @okp_dark_cinema_capsule_bg;
-            border: 1px solid @okp_dark_cinema_glass_border;
-            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34);
-            color: @okp_dark_text;
         }
 
         .okp-video-nav-group button.okp-video-nav-pill {
@@ -5884,17 +5853,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-dark .okp-video-nav-group button.okp-video-nav-pill:hover {
             background: rgba(255, 255, 255, 0.12);
             color: #ffffff;
-        }
-
-        .okp-root.is-light.has-video-scrim .okp-window-media-title {
-            color: @okp_light_text;
-            text-shadow: none;
-        }
-
-        .okp-root.is-dark.has-video-scrim .okp-window-media-title,
-        .okp-root.is-dark .okp-window-media-title {
-            color: @okp_dark_text;
-            text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
         }
 
         .okp-root.is-light.has-video-scrim .okp-player-window-controls button,
@@ -8091,11 +8049,18 @@ pub(crate) const OKP_STYLESHEET: &str = "
         /* v9 unification: architectural idle utility buttons, narrow-hero face protection,
            and Settings StudioSidebar / rounded controls / high-contrast typography & cards. */
         .okp-top-utility-capsule {
-            border-radius: 0;
-            padding: 0;
-            background: transparent;
-            border: none;
-            box-shadow: none;
+            border-radius: 10px;
+            padding: 2px;
+        }
+        .is-light .okp-top-utility-capsule {
+            background: alpha(@okp_light_canvas, 0.94);
+            border: 1px solid @okp_light_capsule_border;
+            box-shadow: 0 2px 8px rgba(16, 44, 76, 0.10);
+        }
+        .is-dark .okp-top-utility-capsule {
+            background: alpha(@okp_dark_canvas, 0.94);
+            border: 1px solid @okp_dark_cinema_glass_border;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.20);
         }
 
         .okp-top-utility-capsule button.okp-top-capsule-button,

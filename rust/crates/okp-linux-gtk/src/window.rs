@@ -465,6 +465,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     overlay.add_overlay(window_chrome.widget());
     overlay.add_overlay(chrome.widget());
     overlay.add_overlay(&controls.up_next_revealer);
+    controls
+        .volume
+        .attach_readout_overlay(&overlay, &controls.osc_bar);
     let resize_handles = build_player_resize_handles(&window, &aspect_resize_state);
     let compact_mode = CompactMode::build(
         &window,
@@ -1724,25 +1727,11 @@ impl PlayerWindowChrome {
     }
 
     pub(crate) fn set_title(&self, title: &str) {
-        self.title_label.set_text(title);
-        let has_title = !title.is_empty();
-        self.media_icon.set_visible(false);
-        self.title_label.set_visible(has_title);
-        let wide = self
-            .bar
-            .root()
-            .and_downcast::<gtk::Window>()
-            .map(|w| {
-                if w.width() > 0 {
-                    w.width()
-                } else {
-                    w.default_width()
-                }
-            })
-            .unwrap_or(0)
-            >= 1080;
-        self.title_label.set_visible(has_title && wide);
-        self.browse_nav.set_visible(has_title);
+        // The OSC already displays the title alongside the current chapter.
+        self.drag_zone
+            .set_tooltip_text((!title.is_empty()).then_some(title));
+        self.browse_nav
+            .set_visible(!title.is_empty() && self.drag_zone.is_visible());
     }
 
     /// Hand the top strip to the Home/History/Music/Library surface while it is shown.
@@ -1802,12 +1791,6 @@ pub(crate) fn build_player_window_chrome(
     drag_zone.set_hexpand(true);
     drag_zone.set_can_target(true);
 
-    let title_content = gtk::Box::new(gtk::Orientation::Horizontal, 9);
-    title_content.add_css_class("okp-top-chrome-motion");
-    title_content.add_css_class("okp-window-title-content");
-    title_content.set_halign(gtk::Align::Center);
-    title_content.set_hexpand(true);
-    title_content.set_valign(gtk::Align::Center);
     // The browse pills sit outside the drag zone, directly in the bar, so a click on them is
     // never seen by the window-move gesture.
     let browse_nav = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -1832,33 +1815,7 @@ pub(crate) fn build_player_window_chrome(
     let browse_library_button =
         video_nav_pill("Jellyfin", "Browse Jellyfin while video stays active");
     bar.append(&browse_nav);
-    let media_icon = canonical_brand_mark(20, 11, "okp-window-media-icon");
-    media_icon.set_visible(false);
-    let title_label = gtk::Label::new(None);
-    title_label.add_css_class("okp-window-media-title");
-    title_label.add_css_class("okp-video-title-capsule");
-    title_label.set_ellipsize(pango::EllipsizeMode::End);
-    title_label.set_max_width_chars(56);
-    title_label.set_xalign(0.5);
-    title_label.set_halign(gtk::Align::Center);
-    title_label.set_valign(gtk::Align::Center);
-    title_label.set_visible(false);
-    title_content.append(&media_icon);
-    title_content.append(&title_label);
-    drag_zone.append(&title_content);
     connect_player_window_drag(&drag_zone, window);
-    {
-        let title_watch = title_label.clone();
-        window.connect_notify_local(Some("default-width"), move |win, _| {
-            let has_text = !title_watch.text().is_empty();
-            let w = if win.width() > 0 {
-                win.width()
-            } else {
-                win.default_width()
-            };
-            title_watch.set_visible(has_text && w >= 1080);
-        });
-    }
     bar.append(&drag_zone);
 
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -1922,13 +1879,10 @@ pub(crate) fn build_player_window_chrome(
         revealer,
         auto_hide_widgets: vec![
             scrim.upcast(),
-            title_content.upcast(),
             transient_controls.upcast(),
             browse_nav.clone().upcast(),
         ],
         persistent_widgets: Vec::new(),
-        media_icon,
-        title_label,
         bar,
         drag_zone,
         browse_nav,
@@ -3326,7 +3280,12 @@ pub(crate) fn build_empty_surface(
 
     let fw = idle_footer_shell_widgets(window, Rc::clone(&state), Rc::clone(&status_toast));
     content_column.append(&fw.footer);
-    root.append(&content_column);
+    let column_overlay = gtk::Overlay::new();
+    column_overlay.set_child(Some(&content_column));
+    music
+        .volume
+        .attach_readout_overlay(&column_overlay, &music_bar);
+    root.append(&column_overlay);
 
     let revealer = gtk::Revealer::new();
     revealer.add_css_class("okp-empty-surface");
@@ -3344,6 +3303,7 @@ pub(crate) fn build_empty_surface(
         sidebar_open: Rc::new(Cell::new(true)),
         is_dark: Rc::new(Cell::new(initial_dark)),
         top_left_nav: nav.top_left_nav.clone(),
+        sidebar_toggle_button: nav.sidebar_toggle_button.clone(),
         top_back_button: nav.back_button.clone(),
         nav_browse_label: nav.browse_label.clone(),
         nav_center_pills: nav.center_pills.clone(),

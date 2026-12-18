@@ -374,7 +374,7 @@ impl Libraries {
                 if node["artwork"] == true {
                     catalogue_rows.push(node.clone());
                 }
-            } else if let Some(video) = discover::project(row, true) {
+            } else if let Some(video) = discover::project(row, true, visibility) {
                 let mut reply = json!({"items":[video]});
                 viewing.redact(&mut reply);
                 node["video"] = reply["items"][0].take();

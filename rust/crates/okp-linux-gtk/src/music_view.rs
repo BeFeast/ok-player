@@ -20,7 +20,7 @@ const GRID_PAD: i32 = 16;
 const GRID_GAP: i32 = 14;
 const HERO_COVER: i32 = 188;
 const NARROW_HERO_COVER: i32 = 116;
-const BAR_HEIGHT: i32 = 80;
+const BAR_HEIGHT: i32 = 85;
 const NAV_HEIGHT: i32 = 44;
 
 fn music_grid_pane_width(window_width: i32) -> i32 {
@@ -137,7 +137,7 @@ pub(crate) struct MusicSurface {
     bar_seek: gtk::Scale,
     updating_seek: Rc<Cell<bool>>,
     bar_info: gtk::Button,
-    bar_thumb_frame: gtk::Box,
+    bar_thumb_frame: gtk::Overlay,
     bar_thumb: gtk::Picture,
     bar_thumb_key: RefCell<Option<String>>,
     bar_title: gtk::Label,
@@ -146,13 +146,7 @@ pub(crate) struct MusicSurface {
     bar_play: gtk::Button,
     bar_prev: gtk::Button,
     bar_next: gtk::Button,
-    bar_volume_button: gtk::Button,
-    bar_volume_icon: gtk::Image,
-    bar_volume_scale: gtk::Scale,
-    bar_volume_label: gtk::Label,
-    volume_hovered: Rc<Cell<bool>>,
-    volume_dragging: Rc<Cell<bool>>,
-    updating_volume: Rc<Cell<bool>>,
+    pub(crate) volume: VolumeControl,
     queue_button: gtk::ToggleButton,
     bar_queue_label: gtk::Label,
     queue_drawer_revealer: gtk::Revealer,
@@ -165,6 +159,7 @@ pub(crate) struct MusicSurface {
     local_textures: RefCell<HashMap<String, gdk::Texture>>,
     remote_albums: RefCell<Vec<RemoteMusicAlbum>>,
     remote_textures: RefCell<HashMap<String, gdk::Texture>>,
+    remote_covers: RefCell<HashMap<String, gtk::Overlay>>,
     remote_tracks: RefCell<HashMap<String, Vec<RemoteMusicTrack>>>,
     remote_tracks_loading: RefCell<HashSet<String>>,
     tracks_rev: Cell<u64>,
@@ -179,7 +174,6 @@ pub(crate) struct MusicSurface {
     now_key: RefCell<Option<NowKey>>,
     queue_key: RefCell<Option<MusicQueueView>>,
     now_playing: RefCell<Option<MusicNow>>,
-    last_remote_meta: RefCell<Option<(String, String, Option<gdk::Texture>)>>,
     nav: RefCell<Option<MusicNavigator>>,
     weak_self: RefCell<std::rc::Weak<MusicSurface>>,
 }
@@ -210,7 +204,7 @@ fn label(text: &str, class: &str) -> gtk::Label {
     label
 }
 
-fn sleeve_palette(
+pub(crate) fn sleeve_palette(
     title: &str,
     artist: Option<&str>,
 ) -> ((f64, f64, f64), (f64, f64, f64), (f64, f64, f64)) {
@@ -232,7 +226,7 @@ fn sleeve_palette(
     PALETTES[idx]
 }
 
-fn sleeve_monogram(title: &str) -> String {
+pub(crate) fn sleeve_monogram(title: &str) -> String {
     let words: Vec<&str> = title
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -347,8 +341,8 @@ fn rounded_artwork(
     artist: Option<&str>,
     size: i32,
     class: &str,
-) -> gtk::Box {
-    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+) -> gtk::Overlay {
+    let frame = gtk::Overlay::new();
     frame.add_css_class(class);
     frame.set_overflow(gtk::Overflow::Hidden);
     frame.set_size_request(size, size);
@@ -357,16 +351,25 @@ fn rounded_artwork(
     frame.set_halign(gtk::Align::Start);
     frame.set_valign(gtk::Align::Start);
     if let Some(texture) = texture {
-        let picture = gtk::Picture::new();
-        picture.set_content_fit(gtk::ContentFit::Cover);
-        picture.set_size_request(size, size);
-        picture.set_paintable(Some(texture));
-        frame.append(&picture);
+        set_cover_texture(&frame, texture);
     } else {
         frame.add_css_class("is-sleeve");
-        frame.append(&editorial_sleeve(title, artist, size));
+        frame.add_overlay(&editorial_sleeve(title, artist, size));
     }
     frame
+}
+
+// An image's intrinsic resolution must never participate in layout, even
+// when it arrives after the user has started interacting with the grid.
+fn set_cover_texture(frame: &gtk::Overlay, texture: &gdk::Texture) {
+    if let Some(previous) = frame.first_child() {
+        frame.remove_overlay(&previous);
+    }
+    frame.remove_css_class("is-sleeve");
+    let picture = gtk::Picture::for_paintable(texture);
+    picture.set_content_fit(gtk::ContentFit::Cover);
+    picture.set_can_target(false);
+    frame.add_overlay(&picture);
 }
 
 fn load_local_album_texture(album: &MusicAlbum, size: i32) -> Option<gdk::Texture> {
@@ -425,7 +428,7 @@ fn ambient_backdrop_draw(
         pic.add_css_class("okp-music-hero-backdrop");
         pic.set_content_fit(gtk::ContentFit::Cover);
         pic.set_can_shrink(true);
-        bg.set_child(Some(&pic));
+        bg.add_overlay(&pic);
     } else {
         let (base, sec, ink) = sleeve_palette(title, artist);
         let wash = gtk::DrawingArea::new();
@@ -593,6 +596,7 @@ impl MusicSurface {
         now_body.set_hexpand(true);
         now_body.set_vexpand(true);
         let now_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        now_host.set_margin_top(NAV_HEIGHT);
         now_host.set_vexpand(true);
         now_host.set_hexpand(true);
         now_body.append(&now_host);
@@ -618,6 +622,7 @@ impl MusicSurface {
         bar.append(&seek_row);
 
         let controls_row = gtk::CenterBox::new();
+        controls_row.set_size_request(-1, 52);
         controls_row.add_css_class("okp-music-controls-row");
         let start_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         start_box.set_valign(gtk::Align::Center);
@@ -626,15 +631,14 @@ impl MusicSurface {
         bar_info.add_css_class("okp-music-now-button");
         bar_info.set_tooltip_text(Some("Now Playing"));
         let info_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let bar_thumb_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let bar_thumb_frame = gtk::Overlay::new();
         bar_thumb_frame.add_css_class("okp-music-bar-thumb");
         bar_thumb_frame.set_overflow(gtk::Overflow::Hidden);
         bar_thumb_frame.set_size_request(44, 44);
         bar_thumb_frame.set_valign(gtk::Align::Center);
         let bar_thumb = gtk::Picture::new();
         bar_thumb.set_content_fit(gtk::ContentFit::Cover);
-        bar_thumb.set_size_request(44, 44);
-        bar_thumb_frame.append(&bar_thumb);
+        bar_thumb_frame.add_overlay(&bar_thumb);
         info_box.append(&bar_thumb_frame);
         let info_text = gtk::Box::new(gtk::Orientation::Vertical, 1);
         info_text.set_valign(gtk::Align::Center);
@@ -681,30 +685,7 @@ impl MusicSurface {
 
         let end = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         end.set_valign(gtk::Align::Center);
-        let vol_cluster = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        vol_cluster.set_valign(gtk::Align::Center);
-        let bar_volume_icon = gtk::Image::from_icon_name("okp-audio-volume-high-symbolic");
-        bar_volume_icon.set_pixel_size(16);
-        bar_volume_icon.add_css_class("okp-music-volume-icon");
-        let bar_volume_button = gtk::Button::new();
-        bar_volume_button.set_has_frame(false);
-        bar_volume_button.add_css_class("okp-music-volume-button");
-        bar_volume_button.set_tooltip_text(Some("Mute / Unmute"));
-        bar_volume_button.set_child(Some(&bar_volume_icon));
-        let bar_volume_scale =
-            gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 130.0, 1.0);
-        bar_volume_scale.set_draw_value(false);
-        bar_volume_scale.set_size_request(112, -1);
-        bar_volume_scale.add_css_class("okp-music-volume");
-        // Volume percentage stays hidden at rest and reveals only on hover/drag.
-        let bar_volume_label = label("100%", "okp-music-volume-readout");
-        bar_volume_label.set_width_chars(4);
-        bar_volume_label.set_xalign(1.0);
-        bar_volume_label.set_visible(false);
-        vol_cluster.append(&bar_volume_button);
-        vol_cluster.append(&bar_volume_scale);
-        vol_cluster.append(&bar_volume_label);
-
+        let volume = VolumeControl::new(Rc::clone(&state), Rc::new(Cell::new(false)));
         let queue_button = gtk::ToggleButton::new();
         queue_button.add_css_class("okp-music-queue-button");
         queue_button.set_has_frame(false);
@@ -758,32 +739,10 @@ impl MusicSurface {
         queue_drawer_revealer.set_child(Some(&queue_drawer));
         music_page.append(&queue_drawer_revealer);
 
-        end.append(&vol_cluster);
+        end.append(volume.widget());
         end.append(&queue_button);
         controls_row.set_end_widget(Some(&end));
         bar.append(&controls_row);
-
-        let volume_hovered = Rc::new(Cell::new(false));
-        let volume_dragging = Rc::new(Cell::new(false));
-        {
-            let hover_flag = Rc::clone(&volume_hovered);
-            let drag_flag = Rc::clone(&volume_dragging);
-            let lbl = bar_volume_label.clone();
-            let motion = gtk::EventControllerMotion::new();
-            motion.connect_enter(move |_, _, _| {
-                hover_flag.set(true);
-                lbl.set_visible(true);
-            });
-            let hover_flag2 = Rc::clone(&volume_hovered);
-            let lbl2 = bar_volume_label.clone();
-            motion.connect_leave(move |_| {
-                hover_flag2.set(false);
-                if !drag_flag.get() {
-                    lbl2.set_visible(false);
-                }
-            });
-            vol_cluster.add_controller(motion);
-        }
 
         let surface = Rc::new(Self {
             window: window.clone(),
@@ -816,13 +775,7 @@ impl MusicSurface {
             bar_play,
             bar_prev,
             bar_next,
-            bar_volume_button,
-            bar_volume_icon,
-            bar_volume_scale,
-            bar_volume_label,
-            volume_hovered,
-            volume_dragging,
-            updating_volume: Rc::new(Cell::new(false)),
+            volume,
             queue_button,
             bar_queue_label,
             queue_drawer_revealer,
@@ -835,6 +788,7 @@ impl MusicSurface {
             local_textures: RefCell::new(HashMap::new()),
             remote_albums: RefCell::new(Vec::new()),
             remote_textures: RefCell::new(HashMap::new()),
+            remote_covers: RefCell::new(HashMap::new()),
             remote_tracks: RefCell::new(HashMap::new()),
             remote_tracks_loading: RefCell::new(HashSet::new()),
             tracks_rev: Cell::new(0),
@@ -849,7 +803,6 @@ impl MusicSurface {
             now_key: RefCell::new(None),
             queue_key: RefCell::new(None),
             now_playing: RefCell::new(None),
-            last_remote_meta: RefCell::new(None),
             nav: RefCell::new(None),
             weak_self: RefCell::new(std::rc::Weak::new()),
         });
@@ -877,24 +830,66 @@ impl MusicSurface {
     ) {
         let had_remote = !self.remote_albums.borrow().is_empty();
         let has_remote = !albums.is_empty();
-        let changed = *self.remote_albums.borrow() != albums
-            || self.remote_textures.borrow().len() != textures.len();
+        let changed = *self.remote_albums.borrow() != albums;
+        let previous = self.remote_textures.replace(textures);
+        if !changed {
+            let textures = self.remote_textures.borrow();
+            let cards = self.remote_covers.borrow();
+            for (id, texture) in textures
+                .iter()
+                .filter(|(id, tex)| previous.get(*id) != Some(*tex))
+            {
+                if let Some(frame) = cards.get(id) {
+                    set_cover_texture(frame, texture);
+                }
+                if self
+                    .detail_key
+                    .borrow()
+                    .as_ref()
+                    .and_then(|key| key.selected.as_ref())
+                    == Some(id)
+                {
+                    self.detail_key.borrow_mut().take();
+                }
+                if self
+                    .now_playing
+                    .borrow()
+                    .as_ref()
+                    .and_then(|now| {
+                        okp_core::jellyfin::queued_music_album(&now.path.to_string_lossy())
+                    })
+                    .as_ref()
+                    == Some(id)
+                {
+                    self.now_key.borrow_mut().take();
+                    self.bar_thumb_key.borrow_mut().take();
+                }
+            }
+            drop(cards);
+            drop(textures);
+            self.update();
+            return;
+        }
         *self.remote_albums.borrow_mut() = albums;
-        *self.remote_textures.borrow_mut() = textures;
         if has_remote && !had_remote && !self.source_user_picked.get() {
             self.source.set(MusicSource::Jellyfin);
             self.selected.borrow_mut().take();
             self.sync_source_buttons();
         }
+        if !has_remote && had_remote {
+            self.remote_tracks.borrow_mut().clear();
+            self.remote_tracks_loading.borrow_mut().clear();
+            self.bar_thumb_key.borrow_mut().take();
+            self.queue_key.borrow_mut().take();
+        }
         if !has_remote && self.source.get() == MusicSource::Jellyfin {
+            self.selected.borrow_mut().take();
             self.source.set(MusicSource::Local);
             self.sync_source_buttons();
         }
         self.source_switch.set_visible(has_remote);
-        if changed {
-            self.revision.set(self.revision.get() + 1);
-            self.update();
-        }
+        self.revision.set(self.revision.get() + 1);
+        self.update();
     }
 
     fn sync_source_buttons(&self) {
@@ -980,34 +975,6 @@ impl MusicSurface {
                     crate::playback::seek_absolute(&me.state, value);
                 }
                 glib::Propagation::Proceed
-            });
-        }
-        {
-            let me = Rc::clone(&me);
-            self.bar_volume_button.connect_clicked(move |_| {
-                crate::playback::toggle_volume_mute(&me.state);
-                me.refresh_after_action();
-            });
-        }
-        {
-            let me = Rc::clone(&me);
-            let drag = Rc::clone(&self.volume_dragging);
-            let hover = Rc::clone(&self.volume_hovered);
-            let lbl = self.bar_volume_label.clone();
-            self.bar_volume_scale.connect_value_changed(move |scale| {
-                if !me.updating_volume.get() {
-                    crate::playback::set_volume_from_ui(&me.state, scale.value());
-                    lbl.set_visible(true);
-                    let lbl_hide = lbl.clone();
-                    let drag_c = Rc::clone(&drag);
-                    let hover_c = Rc::clone(&hover);
-                    glib::timeout_add_local_once(Duration::from_millis(900), move || {
-                        if !drag_c.get() && !hover_c.get() {
-                            lbl_hide.set_visible(false);
-                        }
-                    });
-                    me.refresh_after_action();
-                }
             });
         }
         {
@@ -1150,7 +1117,14 @@ impl MusicSurface {
             .borrow()
             .as_ref()
             .map(|now| now.path.clone());
-        if let Some(path) = current
+        if let Some(id) = current
+            .as_ref()
+            .and_then(|path| okp_core::jellyfin::queued_music_album(&path.to_string_lossy()))
+        {
+            self.source.set(MusicSource::Jellyfin);
+            self.sync_source_buttons();
+            *self.selected.borrow_mut() = Some(id);
+        } else if let Some(path) = current
             && let Some((album, _)) = music_library::locate_track(&self.albums.borrow(), &path)
         {
             self.source.set(MusicSource::Local);
@@ -1254,7 +1228,7 @@ impl MusicSurface {
             ),
             None => {
                 let raw = now.path.to_string_lossy().into_owned();
-                if let Some((title, artist, tex)) = self.last_remote_meta.borrow().clone()
+                if let Some((title, artist, tex)) = self.remote_meta(&raw)
                     && raw.starts_with("okpjellyfin://")
                 {
                     let dp_title = okp_core::jellyfin::direct_play_title(&raw).unwrap_or(title);
@@ -1289,10 +1263,6 @@ impl MusicSurface {
             .set_max_width_chars(if narrow { 13 } else { 24 });
         self.bar_artist
             .set_max_width_chars(if narrow { 13 } else { 24 });
-        self.bar_volume_scale.set_visible(!narrow);
-        if narrow {
-            self.bar_volume_label.set_visible(false);
-        }
         self.bar_queue_label.set_visible(!narrow);
         if narrow {
             self.bar.add_css_class("is-narrow");
@@ -1330,32 +1300,27 @@ impl MusicSurface {
         self.bar_next.set_sensitive(true);
         self.bar_play.set_sensitive(true);
 
-        let (volume, muted) = {
+        let volume = {
             let state = self.state.borrow();
-            let vol = state
+            state
                 .mpv
                 .as_ref()
                 .and_then(|mpv| mpv.observed_playback_state().volume)
-                .unwrap_or_else(|| state.settings.volume());
-            (vol, state.volume_state.is_muted())
+                .unwrap_or_else(|| state.settings.volume())
         };
-        self.updating_volume.set(true);
-        self.bar_volume_scale.set_value(volume.clamp(0.0, 130.0));
-        self.updating_volume.set(false);
-        self.bar_volume_label.set_text(&if muted {
-            "Mute".to_owned()
-        } else {
-            format!("{}%", volume.round() as i64)
-        });
-        self.bar_volume_icon
-            .set_icon_name(Some(if muted || volume <= 0.0 {
-                "okp-audio-volume-muted-symbolic"
-            } else if volume < 50.0 {
-                "okp-audio-volume-low-symbolic"
-            } else {
-                "okp-audio-volume-high-symbolic"
-            }));
+        self.volume.sync_level(volume);
         self.update_queue();
+    }
+
+    fn remote_meta(&self, url: &str) -> Option<(String, String, Option<gdk::Texture>)> {
+        let id = okp_core::jellyfin::queued_music_album(url)?;
+        let albums = self.remote_albums.borrow();
+        let album = albums.iter().find(|a| a.id == id)?;
+        Some((
+            album.title.clone(),
+            album.artist.clone().unwrap_or_default(),
+            self.remote_textures.borrow().get(&id).cloned(),
+        ))
     }
 
     fn update_queue(&self) {
@@ -1407,11 +1372,8 @@ impl MusicSurface {
                 PlaylistItem::Local(path) => music_library::locate_track(&albums, path)
                     .map(|(album, i)| album.tracks[i].title.clone())
                     .unwrap_or_else(|| item.display_name()),
-                PlaylistItem::Url(_) => self
-                    .state
-                    .borrow()
-                    .playlist
-                    .entry_title(item)
+                PlaylistItem::Url(url) => okp_core::jellyfin::direct_play_title(url)
+                    .or_else(|| self.state.borrow().playlist.entry_title(item))
                     .unwrap_or_else(|| item.display_name()),
             };
             let row = gtk::Button::new();
@@ -1436,6 +1398,7 @@ impl MusicSurface {
                 content.append(&number);
             }
             let row_title = label(&title, "okp-music-track-title");
+            row.set_tooltip_text(Some(&title));
             row_title.set_hexpand(true);
             content.append(&row_title);
             row.set_child(Some(&content));
@@ -1530,7 +1493,7 @@ impl MusicSurface {
             .set_size_request(if narrow { -1 } else { grid_w }, -1);
         self.grid_pane.set_hexpand(narrow);
         let pad = if narrow { 20 } else { GRID_PAD };
-        let columns = 2;
+        let columns = if narrow { (pane_width / 198).max(1) } else { 2 };
         let card = ((pane_width - 2 * pad - GRID_GAP * (columns - 1) - 16) / columns).max(116);
         let has_remote = !self.remote_albums.borrow().is_empty();
 
@@ -1577,6 +1540,7 @@ impl MusicSurface {
     }
 
     fn build_grid(&self, key: &GridKey, current: Option<&Path>) {
+        self.remote_covers.borrow_mut().clear();
         clear_box(&self.grid_host);
         let query = key.query.trim().to_lowercase();
         let grid = gtk::Grid::new();
@@ -1609,7 +1573,12 @@ impl MusicSurface {
                         &byline,
                         textures.get(&album.id),
                         key.card,
-                        false,
+                        current
+                            .and_then(|p| {
+                                okp_core::jellyfin::queued_music_album(&p.to_string_lossy())
+                            })
+                            .as_deref()
+                            == Some(album.id.as_str()),
                         key.playing,
                         key.selected.as_deref(),
                         Some(SelectedAlbum::Remote(album.clone())),
@@ -1716,6 +1685,11 @@ impl MusicSurface {
             "okp-music-card-cover",
         );
         let select = gtk::Button::new();
+        if matches!(payload, Some(SelectedAlbum::Remote(_))) {
+            self.remote_covers
+                .borrow_mut()
+                .insert(id.to_owned(), cover.clone());
+        }
         select.set_has_frame(false);
         select.add_css_class("okp-music-card-button");
         select.set_child(Some(&cover));
@@ -1799,12 +1773,6 @@ impl MusicSurface {
         let Some(lib) = self.library.borrow().as_ref().and_then(|w| w.upgrade()) else {
             return;
         };
-        let tex = self.remote_textures.borrow().get(&album.id).cloned();
-        *self.last_remote_meta.borrow_mut() = Some((
-            album.title.clone(),
-            album.artist.clone().unwrap_or_default(),
-            tex,
-        ));
         if let Some(tracks) = self.remote_tracks.borrow().get(&album.id).cloned() {
             lib.play_remote_music_album(
                 album.root_id.clone(),
@@ -1912,11 +1880,13 @@ impl MusicSurface {
             }
         };
 
-        let hero_height = if narrow { 228 } else { 268 };
+        let compact = narrow || self.window_size().0 < 1120;
+        let hero_height = if compact { 182 } else { 244 };
         let hero = gtk::Overlay::new();
         hero.add_css_class("okp-music-hero");
         hero.set_overflow(gtk::Overflow::Hidden);
         hero.set_size_request(-1, hero_height);
+        hero.set_vexpand(false);
         let backdrop = ambient_backdrop_draw(
             texture.as_ref(),
             album.title(),
@@ -1949,7 +1919,7 @@ impl MusicSurface {
 
         let row = gtk::Box::new(gtk::Orientation::Horizontal, if narrow { 18 } else { 24 });
         row.add_css_class("okp-music-hero-row");
-        let cover_size = if narrow {
+        let cover_size = if compact {
             NARROW_HERO_COVER
         } else {
             HERO_COVER
@@ -1969,7 +1939,8 @@ impl MusicSurface {
         title.set_wrap(true);
         title.set_wrap_mode(pango::WrapMode::WordChar);
         title.set_lines(2);
-        if narrow {
+        title.set_tooltip_text(Some(album.title()));
+        if compact {
             title.add_css_class("is-narrow");
         }
         info.append(&title);
@@ -2000,21 +1971,25 @@ impl MusicSurface {
         if !genres.is_empty() {
             let chip_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             chip_row.add_css_class("okp-music-genre-row");
-            for g in genres.iter().take(4) {
+            for g in genres.iter().take(if compact { 2 } else { 4 }) {
                 let chip = gtk::Label::new(Some(g));
                 chip.add_css_class("okp-music-genre-chip");
+                chip.set_ellipsize(pango::EllipsizeMode::End);
+                chip.set_max_width_chars(16);
                 chip_row.append(&chip);
             }
             info.append(&chip_row);
         }
 
         if let Some(desc) = overview {
-            let desc_lbl = gtk::Label::new(Some(&desc));
+            let summary = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+            let desc_lbl = gtk::Label::new(Some(&summary));
             desc_lbl.add_css_class("okp-music-album-overview");
             desc_lbl.set_xalign(0.0);
             desc_lbl.set_wrap(true);
-            desc_lbl.set_wrap_mode(pango::WrapMode::Word);
-            desc_lbl.set_lines(3);
+            desc_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            desc_lbl.set_tooltip_text(Some(&desc));
+            desc_lbl.set_lines(if compact { 2 } else { 3 });
             desc_lbl.set_ellipsize(pango::EllipsizeMode::End);
             desc_lbl.set_max_width_chars(62);
             info.append(&desc_lbl);
@@ -2069,16 +2044,13 @@ impl MusicSurface {
             shuffle.connect_clicked(move |_| {
                 match &a2 {
                     SelectedAlbum::Local(local) => {
-                        let start = if local.tracks.len() > 1 {
-                            (std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.subsec_nanos() as usize)
-                                .unwrap_or(1))
-                                % local.tracks.len()
-                        } else {
-                            0
-                        };
-                        crate::music_lane::play_album_track(&me2.state, local, start, 0.0);
+                        let mut items: Vec<_> = local
+                            .tracks
+                            .iter()
+                            .map(|t| PlaylistItem::Local(t.path.clone()))
+                            .collect();
+                        crate::music_lane::shuffle_album(&mut items);
+                        crate::music_lane::start_lane(&me2.state, MediaLane::Music, items, 0, 0.0);
                     }
                     SelectedAlbum::Remote(remote) => {
                         me2.play_remote_album(remote, 0, true, false);
@@ -2096,7 +2068,9 @@ impl MusicSurface {
                             .iter()
                             .map(|t| PlaylistItem::Local(t.path.clone()))
                             .collect();
-                        crate::playlist_ops::queue_direct_play_items(&me3.state, items);
+                        if let Some(lib) = me3.library.borrow().as_ref().and_then(|w| w.upgrade()) {
+                            lib.append_album(items);
+                        }
                     }
                     SelectedAlbum::Remote(remote) => {
                         me3.play_remote_album(remote, 0, false, true);
@@ -2112,6 +2086,7 @@ impl MusicSurface {
         row.append(&info);
         content.append(&row);
         hero.add_overlay(&content);
+        hero.set_measure_overlay(&content, true);
         self.detail_host.append(&hero);
 
         let list_wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -2168,19 +2143,37 @@ impl MusicSurface {
                         list_wrap.append(&empty);
                     }
                     Some(tracks) => {
+                        let current_id = current.and_then(|p| {
+                            okp_core::jellyfin::queued_music_track(&p.to_string_lossy())
+                        });
+                        let multi_disc = tracks.iter().any(|t| t.disc != tracks[0].disc);
                         for (index, track) in tracks.iter().enumerate() {
+                            if multi_disc && (index == 0 || tracks[index - 1].disc != track.disc) {
+                                let heading = label(
+                                    &format!("Disc {}", track.disc),
+                                    "okp-music-album-summary",
+                                );
+                                heading.set_margin_start(12);
+                                heading.set_margin_top(8);
+                                list_wrap.append(&heading);
+                            }
+                            let is_current = current_id.as_deref() == Some(track.id.as_str());
                             let row = self.build_track_row(
                                 index,
                                 track.number,
                                 &track.title,
                                 track.duration,
-                                false,
+                                is_current,
                                 playing,
                             );
                             if let Some(me) = self.me() {
                                 let r = remote.clone();
                                 row.connect_clicked(move |_| {
-                                    me.play_remote_album(&r, index, false, false);
+                                    if is_current {
+                                        crate::music_lane::toggle_music(&me.state);
+                                    } else {
+                                        me.play_remote_album(&r, index, false, false);
+                                    }
                                     me.update();
                                 });
                             }
@@ -2269,6 +2262,7 @@ impl MusicSurface {
             content.append(&lead_stack);
         }
         let title = label(title_text, "okp-music-track-title");
+        row.set_tooltip_text(Some(title_text));
         title.set_hexpand(true);
         content.append(&title);
         let duration = gtk::Label::new(Some(
@@ -2338,7 +2332,7 @@ impl MusicSurface {
             ),
             None => {
                 let raw = now.path.to_string_lossy().into_owned();
-                if let Some((album_title, artist, tex)) = self.last_remote_meta.borrow().clone()
+                if let Some((album_title, artist, tex)) = self.remote_meta(&raw)
                     && raw.starts_with("okpjellyfin://")
                 {
                     let dp_title = okp_core::jellyfin::direct_play_title(&raw)
@@ -2386,7 +2380,11 @@ impl MusicSurface {
             link.add_css_class("okp-now-album-link");
             link.set_halign(gtk::Align::Center);
             let link_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            link_box.append(&gtk::Label::new(Some(&album_title)));
+            let album_label = gtk::Label::new(Some(&album_title));
+            album_label.set_max_width_chars(42);
+            album_label.set_ellipsize(pango::EllipsizeMode::End);
+            link.set_tooltip_text(Some(&album_title));
+            link_box.append(&album_label);
             let chevron = gtk::Image::from_icon_name("okp-go-next-symbolic");
             chevron.set_pixel_size(11);
             link_box.append(&chevron);

@@ -103,12 +103,21 @@ pub(crate) fn build_companion_window(
     let policy = companion_window_core::companion_window_policy(kind);
     let restored_size = state.borrow().companion_windows.slot(kind).restored_size;
     let work_area = companion_window_work_area(parent);
-    let size = companion_window_core::companion_window_size(kind, restored_size, work_area);
+    let mut size = companion_window_core::companion_window_size(kind, restored_size, work_area);
+    // Leave room for GTK dropdowns, rail and page margins on first presentation.
+    let min_width = if kind == CompanionWindowKind::Settings {
+        840
+    } else {
+        policy.minimum_size.width
+    }
+    .min(work_area.width);
+    size.width = size.width.max(min_width);
     let application = parent
         .application()
         .expect("player window has an application");
     let window = gtk::Window::builder()
         .application(&application)
+        .transient_for(parent)
         .title(title)
         .default_width(size.width)
         .default_height(size.height)
@@ -118,10 +127,7 @@ pub(crate) fn build_companion_window(
         .build();
     window_frame::custom_title(&window);
     window.add_css_class("okp-companion-window");
-    window.set_size_request(
-        policy.minimum_size.width.min(work_area.width),
-        policy.minimum_size.height.min(work_area.height),
-    );
+    window.set_size_request(min_width, policy.minimum_size.height.min(work_area.height));
 
     let placed = Rc::new(Cell::new(false));
     let place_once = Rc::clone(&placed);

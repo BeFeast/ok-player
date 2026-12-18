@@ -297,7 +297,7 @@ fn floating_volume_control_keeps_a_fixed_osc_footprint() {
     assert_eq!(VOLUME_TRACK_HEIGHT, 6);
     assert_eq!(VOLUME_THUMB_SIZE, 14);
     assert_eq!(VOLUME_CAPSULE_OFFSET, 10);
-    assert_eq!(VOLUME_HOVER_GRACE_MS, 220);
+    assert_eq!(VOLUME_HOVER_GRACE_MS, 420);
     assert_eq!(VOLUME_COLLAPSE_MS, 120);
 }
 
@@ -984,39 +984,20 @@ fn audio_track_glyph_paints_real_pixels_without_an_icon_theme() {
 
 #[test]
 fn settings_stays_in_the_width_safe_bottom_more_menu() {
-    let window = include_str!("window.rs");
-    let controls = include_str!("controls.rs");
-    let popovers = include_str!("track_popovers.rs");
-
-    assert!(!window.contains("gtk::Button::from_icon_name(\"emblem-system-symbolic\")"));
-    assert!(window.contains("persistent_widgets: Vec::new()"));
-    // The overflow entry is the final in-flow OSC action inside the adaptive
-    // OscBar, never a floating overlay that could paint over its neighbour.
-    assert!(controls.contains("let bar = OscBar::new();"));
-    assert!(controls.contains("bar.push(&controls.more_button, OscControlId::Overflow);"));
-    assert!(!controls.contains("more_slot"));
-    assert!(!controls.contains("chrome.add_overlay(&controls.more_button)"));
-    assert!(popovers.contains("Id::OpenSettings =>"));
-    assert!(controls.contains("PlayerCommandSurface::More"));
-    assert_eq!(
-        window
-            .matches("add_css_class(\"okp-top-chrome-motion\")")
-            .count(),
-        4
-    );
-    assert!(window.contains("transient_controls.append(&pin);"));
-    assert!(
-        window.contains(
-            "scrim.upcast(),\n            title_content.upcast(),\n            transient_controls.upcast(),"
-        )
-    );
-    assert!(!window.contains("chrome.add_linked_motion_widget(window_chrome.widget())"));
-
-    let chrome = include_str!("main.rs");
-    assert!(chrome.contains("widget.set_sensitive(revealed);"));
-
-    let css = include_str!("css.rs");
-    assert!(!css.contains("button.okp-player-settings-control.is-isolated"));
+    for has_media in [false, true] {
+        let context = PlayerCommandContext {
+            has_media,
+            ..Default::default()
+        };
+        let commands =
+            player_commands::resolve_player_commands(PlayerCommandSurface::More, context, |_| None);
+        let settings: Vec<_> = commands
+            .iter()
+            .filter(|command| command.id == PlayerCommandId::OpenSettings)
+            .collect();
+        assert_eq!(settings.len(), 1);
+        assert!(settings[0].enabled);
+    }
 }
 
 #[test]
@@ -1048,6 +1029,12 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
         let height = if width < 680 { 124 } else { 86 };
         let layout = plan_video_iii_layout(width, height, &slots, false);
         let visible: Vec<_> = layout.placements.iter().filter(|p| p.visible).collect();
+        assert!(
+            visible
+                .iter()
+                .any(|p| p.kind == VideoIIIKind::Core(OscControlId::Overflow)),
+            "More is unreachable at width {width}"
+        );
         for i in 0..visible.len() {
             let a = visible[i].rect;
             assert!(

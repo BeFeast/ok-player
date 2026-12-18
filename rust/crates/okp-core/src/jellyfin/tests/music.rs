@@ -161,6 +161,66 @@ fn music_reads_authenticated_originals_while_browsing_another_album() {
 }
 
 #[test]
+fn queued_album_resolves_only_the_chosen_track_and_expires_on_policy_change() {
+    let mut replies = catalogue();
+    replies.extend([info(vec![source()]), (206, vec![b'f'], PROBE), page(vec![])]);
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    let mut queue = play(1, 2, 3);
+    queue["action"] = json!("queuemusic");
+    queue["ids"] = json!([item(3), item(4), item(7)]);
+    queue.as_object_mut().unwrap().remove("id");
+    assert!(request(&mut client, queue.clone())["error"].is_string());
+    queue["ids"] = json!([item(3), item(4)]);
+    let reply = request(&mut client, queue);
+    let streams = reply["streams"].as_array().expect("album queue");
+    let first = streams[0].as_str().unwrap();
+    let next = streams[1].as_str().unwrap();
+    assert_eq!(direct_play_title(next).as_deref(), Some("Finale"));
+    assert_eq!(initial_tracks(first), [("vid", "no".to_owned())]);
+    assert!(DirectStream::open(next).is_some());
+    assert_eq!(direct_play_title(next).as_deref(), Some("Finale"));
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    assert!(DirectStream::open(first).is_none());
+    assert!(direct_play_title(next).is_none());
+    let calls = calls.join().unwrap();
+    assert_eq!(calls.len(), 7);
+    assert!(calls[4].line.contains(&item(4)));
+}
+
+#[test]
+fn logout_revokes_every_queued_song_and_its_metadata() {
+    let mut replies = catalogue();
+    replies.push((204, Vec::new(), ""));
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    let reply = request(
+        &mut client,
+        json!({"action":"queuemusic","root":item(1),"parent":item(2),"ids":[item(4),item(3)]}),
+    );
+    let streams = reply["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_eq!(
+        queued_music_track(streams[0].as_str().unwrap()),
+        Some(item(4))
+    );
+    assert_eq!(
+        queued_music_album(streams[1].as_str().unwrap()),
+        Some(item(2))
+    );
+    assert_eq!(request(&mut client, json!({"action":"logout"})), json!({}));
+    for url in streams.iter().map(|s| s.as_str().unwrap()) {
+        assert!(queued_music_track(url).is_none());
+        assert!(direct_play_title(url).is_none());
+        assert!(DirectStream::open(url).is_none());
+    }
+    assert!(calls.join().unwrap()[4].line.contains("/Sessions/Logout"));
+}
+
+#[test]
 fn dismissing_an_album_retires_only_its_pending_reader() {
     let mut replies = catalogue();
     for _ in 0..2 {

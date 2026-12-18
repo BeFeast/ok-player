@@ -21,6 +21,82 @@ fn ancestry(rows: Vec<Value>) -> (u16, Vec<u8>) {
 }
 
 #[test]
+fn explicit_poster_metadata_is_hidden_without_a_private_root() {
+    let mut rows = (1..=4).map(film).collect::<Vec<_>>();
+    rows[0]["OfficialRating"] = json!("NC-17");
+    rows[1]["Genres"] = json!(["Erotica"]);
+    rows[2]["CustomRating"] = json!("X");
+    rows[3]["Genres"] = json!(["Young Adult"]);
+    for row in &mut rows {
+        row["ImageTags"] = json!({"Primary":"private"});
+    }
+    let (address, calls) = serve(vec![body(LOGIN), page(vec![root(800)]), page(rows)]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","show_adult":false,"private_libraries":[]}),
+    );
+    let reply = request(&mut client, json!({"action":"recent","browse":true}));
+    assert_eq!(reply["items"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["items"][0]["title"], "Film 4");
+    let hidden = (1..=3).map(|n| film(n)["Id"].clone()).collect::<Vec<_>>();
+    assert_eq!(
+        request(&mut client, json!({"action":"artworks","ids":hidden})),
+        json!({"images":{}})
+    );
+    assert_eq!(calls.join().unwrap().len(), 3);
+}
+
+#[test]
+fn restricted_movie_posters_require_a_known_rating_without_hiding_titles() {
+    let mut rows = (1..=5).map(film).collect::<Vec<_>>();
+    for row in &mut rows {
+        row["ImageTags"] = json!({"Primary":"p", "Thumb":"t"});
+        row["BackdropImageTags"] = json!(["b"]);
+    }
+    rows[1]["OfficialRating"] = json!("R");
+    rows[2]["OfficialRating"] = json!("18+");
+    rows[3]["OfficialRating"] = json!("PG");
+    rows[3]["CustomRating"] = json!("TV-MA");
+    rows[4]["OfficialRating"] = json!("PG-13");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800)]),
+        page(rows.clone()),
+        page(rows),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    for show in [false, true] {
+        request(
+            &mut client,
+            json!({"action":"visibility","show_adult":show,"private_libraries":[]}),
+        );
+        let reply = request(&mut client, json!({"action":"recent","browse":true}));
+        let items = reply["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(item["artwork"], show || i == 4);
+            assert_eq!(item["backdrop"], show || i == 4);
+            for tag in ["artworkTag", "thumbTag", "backdropTag"] {
+                assert_eq!(item[tag].is_string(), show || i == 4);
+            }
+        }
+        if !show {
+            let id = &items[0]["id"];
+            for query in [
+                json!({"action":"artworks","ids":[id]}),
+                json!({"action":"backdrop","id":id}),
+            ] {
+                assert_eq!(request(&mut client, query), json!({"images":{}}));
+            }
+        }
+    }
+    assert_eq!(calls.join().unwrap().len(), 4);
+}
+
+#[test]
 fn private_roots_and_labels_do_not_reach_any_shelf_artwork_or_playback() {
     let libraries = page(vec![
         json!({"Id":format!("{:032x}",800),"Type":"CollectionFolder","Name":"Cinema","CollectionType":"movies"}),
