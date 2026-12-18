@@ -50,6 +50,10 @@ esac"#,
             [first, second, third, first]
         );
         assert_eq!(playlist.items[1].title, "Second");
+        assert_eq!(
+            playlist.original_url.as_deref(),
+            Some("https://www.youtube.com/playlist?list=PLfixture0001")
+        );
         assert_eq!(session.snapshot().source.unwrap().location, expected);
     };
     check_open(1, 0, first);
@@ -73,6 +77,19 @@ esac"#,
     });
     check_open(4, 2, third);
     assert_eq!(calls().matches("/playlist?").count(), 1);
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Remove { index: 0 },
+    });
+    let QueryResult::Playlist { playlist } = session.query(&Query::Playlist {}) else {
+        panic!("expected edited playlist");
+    };
+    assert_eq!(playlist.items.len(), 3);
+    assert!(playlist.original_url.is_some());
+    session.dispatch(&Command::Close {});
+    let QueryResult::Playlist { playlist } = session.query(&Query::Playlist {}) else {
+        panic!("expected closed playlist");
+    };
+    assert_eq!(playlist.original_url, None);
 }
 
 const PAGE: &str = "https://music.youtube.com/playlist?list=PLfixture0001&si=discard";
@@ -144,6 +161,21 @@ exec sleep 30"#,
 
 #[test]
 fn playlist_skips_stale_unavailable_entry_and_advances_at_eof() {
+    check_playlist_eof(PlaylistAction::Open {
+        sources: vec![MediaSource::from_item(&PlaylistItem::Url(PAGE.to_owned()))],
+        subtitles: Vec::new(),
+    });
+}
+
+#[test]
+fn open_title_skips_stale_unavailable_entry_and_advances_at_eof() {
+    check_playlist_eof(PlaylistAction::OpenTitle {
+        source: MediaSource::from_item(&PlaylistItem::Url(PAGE.to_owned())),
+        resume_from: None,
+    });
+}
+
+fn check_playlist_eof(action: PlaylistAction) {
     let tmp = TestDir::new();
     let fake = write_fake_yt_dlp(
         tmp.path(),
@@ -156,12 +188,7 @@ esac"#,
     );
     let (session, engine) = fake_session();
     configure_fake(&session, fake);
-    session.dispatch(&Command::Playlist {
-        action: PlaylistAction::Open {
-            sources: vec![MediaSource::from_item(&PlaylistItem::Url(PAGE.to_owned()))],
-            subtitles: Vec::new(),
-        },
-    });
+    session.dispatch(&Command::Playlist { action });
     assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
     let first = "https://www.youtube.com/watch?v=fixture0002";
     assert_eq!(lock(&engine.resolved_opens)[0].0.original_url, first);

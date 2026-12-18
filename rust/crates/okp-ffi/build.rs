@@ -28,5 +28,13 @@ fn main() {
     println!("cargo:rerun-if-changed=src/signed_updates.rs");
     println!("cargo:rerun-if-changed=src/c_text.rs");
     println!("cargo:rerun-if-changed=src/history_poster.rs");
+    println!("cargo:rerun-if-changed=src/jellyfin.rs");
+    println!("cargo:rerun-if-changed=src/library_navigation.rs");
+    println!("cargo:rerun-if-changed=src/playlist_library.rs");
+    println!("cargo:rerun-if-changed=src/music.rs");
+    println!("cargo:rerun-if-changed=src/local_catalog.rs");
+    println!("cargo:rerun-if-changed=src/scene_context.rs");
+    println!("cargo:rerun-if-changed=src/subtitle_services.rs");
+    println!("cargo:rerun-if-changed=src/visual_search.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
 }

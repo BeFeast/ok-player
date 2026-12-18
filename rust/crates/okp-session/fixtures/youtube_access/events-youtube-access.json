@@ -35,6 +35,15 @@
           }
         }
       }
+    },
+    {
+      "youtube_access": {
+        "event": {
+          "account_cookies": {
+            "generation": 31
+          }
+        }
+      }
     }
   ]
 }

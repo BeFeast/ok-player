@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 import XCTest
 @testable import OKPlayerShell
 
-/// A song's embedded cover reaches Now Playing through the loader the app installs,
+/// A song's embedded or adjacent cover reaches Now Playing through the loader the app installs,
 /// with the title and duration beside it; a song without one keeps the app icon.
 final class NowPlayingCoverArtTests: XCTestCase {
     private var directory: URL!
@@ -74,8 +74,9 @@ final class NowPlayingCoverArtTests: XCTestCase {
         final class Result { var loaded: Bool? }
         let result = Result()
         // The loader Player.swift installs for audio.
+        let loader = MusicArtworkLoader(posters: HistoryPosters(), audioExtensions: ["mp3"])
         system.artworkLoader = { request in
-            let image = await EmbeddedMusicArtwork.load(request.source)
+            let image = await loader.load(request.source, privateSession: request.privateSession)
             result.loaded = image != nil
             return image
         }
@@ -117,5 +118,39 @@ final class NowPlayingCoverArtTests: XCTestCase {
         XCTAssertTrue(info[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork === icon)
         XCTAssertEqual(info[MPMediaItemPropertyTitle] as? String, "Plain Song.mp3")
         XCTAssertEqual(info[MPMediaItemPropertyPlaybackDuration] as? Double, 1.04)
+    }
+
+    @MainActor
+    func testSongWithoutEmbeddedPictureUsesItsSidecarForNowPlaying() async throws {
+        let song = try mp3("Sidecar.mp3", cover: nil)
+        try redPNG().write(to: directory.appendingPathComponent("cover.png"))
+        let icon = icon()
+        let (center, found) = try await play(song, icon: icon)
+        XCTAssertTrue(found)
+        let art = try XCTUnwrap(center.last?.info?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)
+        XCTAssertFalse(art === icon)
+        let image = try XCTUnwrap(art.image(at: CGSize(width: 300, height: 300))?
+            .cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(pixel(image), [255, 0, 0, 255])
+    }
+
+    func testMusicSharesHistoryCoverButRespectsLocalSourceAndPrivacy() async throws {
+        let song = try mp3("Playlist.MP3", cover: nil)
+        try redPNG().write(to: directory.appendingPathComponent("cover.png"))
+        let source = MediaSource(kind: .local, location: song.path)
+        let posters = HistoryPosters()
+        let loader = MusicArtworkLoader(posters: posters, audioExtensions: ["mp3"])
+        let cover = await posters.image(path: song.path, duration: 0, privateSession: false)
+        let shared = await loader.load(source, privateSession: false)
+        XCTAssertNotNil(cover)
+        XCTAssertTrue(shared === cover)
+        let link = MediaSource(kind: .url, location: song.absoluteString)
+        let remote = await loader.load(link, privateSession: false)
+        XCTAssertNil(remote)
+        let hidden = await loader.load(source, privateSession: true)
+        XCTAssertNil(hidden)
+        posters.setPrivate(true)
+        let stale = await loader.load(source, privateSession: false)
+        XCTAssertNil(stale)
     }
 }

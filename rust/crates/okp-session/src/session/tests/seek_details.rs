@@ -306,6 +306,63 @@ fn ab_loop_cycles_sets_markers_region_registry_checked_and_clears_on_source_chan
 }
 
 #[test]
+fn unavailable_jellyfin_handoffs_clear_the_cache_and_never_reach_the_file_decoder() {
+    let fake = Arc::new(FakeState::default());
+    let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
+    let (tx, rx) = mpsc::channel();
+    session.set_preview_decoder(
+        move |path, _| {
+            tx.send(path.to_owned()).unwrap();
+            Some(vec![1; PREVIEW_FRAME_BYTES])
+        },
+        2,
+    );
+    let mut previous = None;
+    for url in [
+        "okpjellyfin://expired-one/movie.mp4",
+        "okpjellyfin://expired-two/movie.mp4",
+        "https://example.com/movie.mp4",
+    ] {
+        open_loaded(
+            &session,
+            &fake,
+            MediaSource::url(url),
+            0.0,
+            Some(60.0),
+            None,
+            Vec::new(),
+        );
+        let QueryResult::SeekPreview { preview } =
+            session.query(&Query::SeekPreview { fraction: 0.5 })
+        else {
+            panic!("expected stream preview");
+        };
+        assert!(preview.visible);
+        assert_eq!(preview.capability, PreviewCapability::TimeOnly);
+        assert_eq!(preview.thumbnail_key, None);
+        assert_ne!(previous, Some(preview.source_generation));
+        previous = Some(preview.source_generation);
+    }
+    let path = "/media/local.mkv";
+    open_loaded(
+        &session,
+        &fake,
+        MediaSource::local(Path::new(path)),
+        0.0,
+        Some(60.0),
+        None,
+        Vec::new(),
+    );
+    let QueryResult::SeekPreview { preview } = session.query(&Query::SeekPreview { fraction: 0.5 })
+    else {
+        panic!("expected file preview");
+    };
+    assert_ne!(previous, Some(preview.source_generation));
+    assert_eq!(preview.capability, PreviewCapability::LocalThumbnail);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), path);
+}
+
+#[test]
 fn cleared_ab_loop_is_not_resurrected_by_a_stale_pump_report() {
     let fake = Arc::new(FakeState::default());
     let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));

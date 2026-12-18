@@ -2,7 +2,8 @@
 //! The extractor remains the source of complete metadata and the fallback.
 
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -12,127 +13,203 @@ use crate::youtube_access::youtube_video_id;
 use crate::youtube_open::host_matches_domain;
 
 const ORIGIN: &str = "https://www.youtube.com";
-const PLAYER: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const PLAYER_PATH: &str = "/youtubei/v1/player?prettyPrint=false";
 const VISION_VERSION: &str = "1.02";
 const VISION_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const WEB_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const VISITOR_AGE: Duration = Duration::from_secs(30 * 60);
-/// Guest identities tried per open; YouTube refuses some of them at random.
-const MAX_IDENTITIES: usize = 3;
-/// After this the extractor, racing alongside, is the faster path anyway.
-const START_BUDGET: Duration = Duration::from_secs(2);
+/// Budget for the single guest request before leaving the open to the extractor.
+const START_BUDGET: Duration = Duration::from_millis(2_500);
 
-/// A session's ephemeral guest identity and HTTPS connection pool.
-pub struct GuestPlayer {
+#[derive(Default)]
+struct VisitorPool {
+    visitor: Option<(String, Instant)>,
+}
+
+struct GuestInner {
+    origin: String,
     agent: ureq::Agent,
-    visitor: Mutex<Option<(String, Instant)>>,
+    visitors: Mutex<VisitorPool>,
+}
+
+enum ProbeOutcome {
+    Stream(Box<ResolvedUrlStream>),
+    LoginRequired,
+    Terminal,
+    Transient,
+}
+
+/// A session's ephemeral guest identity pool and keep-alive HTTPS client.
+pub struct GuestPlayer {
+    inner: Arc<GuestInner>,
 }
 
 impl Default for GuestPlayer {
     fn default() -> Self {
-        Self {
-            agent: ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_millis(1_200)))
-                    .timeout_connect(Some(Duration::from_millis(800)))
-                    .max_redirects(0)
-                    .build(),
-            ),
-            visitor: Mutex::new(None),
-        }
+        Self::with_origin(ORIGIN.to_owned())
     }
 }
 
 impl GuestPlayer {
-    /// Return a direct audio/video pair, or leave the open to the extractor.
-    /// A guest identity YouTube refuses (`LOGIN_REQUIRED`) is replaced and the
-    /// request repeated while the start budget lasts.
-    pub fn resolve(&self, url: &str, control: &ResolveControl) -> Option<ResolvedUrlStream> {
-        let id = youtube_video_id(url)?;
-        let start = Instant::now();
-        for _ in 0..MAX_IDENTITIES {
-            if control.is_cancelled() || start.elapsed() > START_BUDGET {
-                return None;
-            }
-            let visitor = self.visitor(&id)?;
-            crate::open_trace::mark("guest identity ready");
-            if control.is_cancelled() {
-                return None;
-            }
-            let reply = self.player(&id, &visitor)?;
-            crate::open_trace::mark(&format!(
-                "guest player reply {}",
-                reply
-                    .pointer("/playabilityStatus/status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?")
-            ));
-            if control.is_cancelled() || start.elapsed() > START_BUDGET {
-                return None;
-            }
-            if reply.pointer("/playabilityStatus/status")?.as_str()? == "LOGIN_REQUIRED" {
-                let mut cached = self.visitor.lock().ok()?;
-                if cached.as_ref().is_some_and(|(value, _)| value == &visitor) {
-                    *cached = None;
-                }
-                continue;
-            }
-            return parse_player_reply(&reply, &id, url);
+    fn with_origin(origin: String) -> Self {
+        Self {
+            inner: Arc::new(GuestInner {
+                origin,
+                agent: ureq::Agent::new_with_config(
+                    ureq::Agent::config_builder()
+                        .timeout_global(Some(Duration::from_millis(1_200)))
+                        .timeout_connect(Some(Duration::from_millis(800)))
+                        .max_redirects(0)
+                        .max_idle_connections(8)
+                        .max_idle_connections_per_host(4)
+                        .max_idle_age(Duration::from_secs(60))
+                        .no_delay(true)
+                        .build(),
+                ),
+                visitors: Mutex::default(),
+            }),
         }
-        None
     }
 
-    /// Resolve a direct audio/video pair with a single fresh, uncached guest
-    /// identity for Private Sessions and refusal retries: never reads or writes
-    /// the session's cached visitor id, cookies, or disk state, and terminates
-    /// immediately on `LOGIN_REQUIRED` without rotating identity (#1331).
-    pub fn resolve_ephemeral(
+    /// Return a direct audio/video pair with at most one guest identity check,
+    /// or immediately leave the open to the standard extractor / sign-in path.
+    /// Never rotates identities or continues after `LOGIN_REQUIRED`.
+    pub fn resolve(&self, url: &str, control: &ResolveControl) -> Option<ResolvedUrlStream> {
+        let visionos_replied = AtomicBool::new(false);
+        self.resolve_recording_reply(url, control, &visionos_replied)
+    }
+
+    /// Like [`Self::resolve`], and sets `visionos_replied` to `true` only when
+    /// the direct `visionos` endpoint returned a definitive `LOGIN_REQUIRED` for
+    /// this request. A live or incomplete OK response still needs extraction.
+    pub fn resolve_recording_reply(
         &self,
         url: &str,
         control: &ResolveControl,
-    ) -> Option<ResolvedUrlStream> {
-        self.resolve_ephemeral_with(
-            url,
-            control,
-            |id| self.fresh_visitor(id),
-            |id, visitor| self.player(id, visitor),
-        )
-    }
-
-    fn resolve_ephemeral_with(
-        &self,
-        url: &str,
-        control: &ResolveControl,
-        mut fetch_visitor: impl FnMut(&str) -> Option<String>,
-        mut fetch_player: impl FnMut(&str, &str) -> Option<Value>,
+        visionos_replied: &AtomicBool,
     ) -> Option<ResolvedUrlStream> {
         let id = youtube_video_id(url)?;
         let start = Instant::now();
         if control.is_cancelled() || start.elapsed() > START_BUDGET {
             return None;
         }
-        let visitor = fetch_visitor(&id)?;
+        let visitor = self.inner.single_visitor(&id, control)?;
         crate::open_trace::mark("guest identity ready");
         if control.is_cancelled() || start.elapsed() > START_BUDGET {
             return None;
         }
-        let reply = fetch_player(&id, &visitor)?;
+        match self.inner.probe_player(&id, &visitor, url, control) {
+            ProbeOutcome::Stream(stream) => Some(*stream),
+            ProbeOutcome::LoginRequired => {
+                visionos_replied.store(true, Ordering::Release);
+                self.inner.clear_visitor(&visitor);
+                None
+            }
+            ProbeOutcome::Terminal | ProbeOutcome::Transient => None,
+        }
+    }
+
+    /// Give Private and refusal recovery one fresh visitor and connection
+    /// pool. A cancelled or refused request cannot modify the shared one.
+    pub fn resolve_ephemeral(
+        &self,
+        url: &str,
+        control: &ResolveControl,
+        visionos_replied: &AtomicBool,
+    ) -> Option<ResolvedUrlStream> {
+        Self::with_origin(self.inner.origin.clone()).resolve_recording_reply(
+            url,
+            control,
+            visionos_replied,
+        )
+    }
+
+    /// Pre-fetch one guest identity and keep-alive HTTPS session ahead of the
+    /// first open, so that open costs one player request instead of two.
+    pub fn warm(&self) {
+        let _ = self.inner.single_visitor("", &ResolveControl::new());
+    }
+}
+
+impl GuestInner {
+    fn clear_visitor(&self, visitor: &str) {
+        let mut pool = self.visitors.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool
+            .visitor
+            .as_ref()
+            .is_some_and(|(value, _)| value == visitor)
+        {
+            pool.visitor = None;
+        }
+    }
+
+    fn store_visitor(&self, visitor: &str, control: &ResolveControl) -> bool {
+        let mut pool = self.visitors.lock().unwrap_or_else(PoisonError::into_inner);
+        if control.is_cancelled() {
+            return false;
+        }
+        pool.visitor = Some((visitor.to_owned(), Instant::now()));
+        true
+    }
+
+    fn single_visitor(&self, id: &str, control: &ResolveControl) -> Option<String> {
+        {
+            let mut pool = self.visitors.lock().unwrap_or_else(PoisonError::into_inner);
+            if control.is_cancelled() {
+                return None;
+            }
+            if let Some((visitor, ts)) = &pool.visitor {
+                if ts.elapsed() < VISITOR_AGE {
+                    return Some(visitor.clone());
+                }
+                pool.visitor = None;
+            }
+        }
+        // A cancelled dialog may still have a bootstrap response in flight.
+        // Recheck before sending the video id or retaining a late identity.
+        let value = match self.service_worker_visitor() {
+            Some(value) => value,
+            None if !control.is_cancelled() => self.watch_page_visitor(id)?,
+            None => return None,
+        };
+        self.store_visitor(&value, control).then_some(value)
+    }
+
+    fn probe_player(
+        &self,
+        id: &str,
+        visitor: &str,
+        original_url: &str,
+        control: &ResolveControl,
+    ) -> ProbeOutcome {
+        if control.is_cancelled() {
+            return ProbeOutcome::Transient;
+        }
+        let Some(reply) = self.player(id, visitor) else {
+            return ProbeOutcome::Transient;
+        };
+        if control.is_cancelled() {
+            return ProbeOutcome::Transient;
+        }
         let status = reply
             .pointer("/playabilityStatus/status")
             .and_then(Value::as_str)
             .unwrap_or("?");
         crate::open_trace::mark(&format!("guest player reply {status}"));
-        if control.is_cancelled() || start.elapsed() > START_BUDGET || status == "LOGIN_REQUIRED" {
-            return None;
+        match status {
+            "OK" => {
+                if !self.store_visitor(visitor, control) {
+                    return ProbeOutcome::Transient;
+                }
+                match parse_player_reply(&reply, id, original_url) {
+                    Some(stream) => ProbeOutcome::Stream(Box::new(stream)),
+                    None => ProbeOutcome::Terminal,
+                }
+            }
+            "LOGIN_REQUIRED" => ProbeOutcome::LoginRequired,
+            _ => ProbeOutcome::Terminal,
         }
-        parse_player_reply(&reply, &id, url)
-    }
-
-    /// Fetch a guest identity ahead of the first open, so that open costs one
-    /// player request instead of two.
-    pub fn warm(&self) {
-        let _ = self.visitor("");
     }
 
     fn player(&self, id: &str, visitor: &str) -> Option<Value> {
@@ -149,8 +226,8 @@ impl GuestPlayer {
         });
         let response = self
             .agent
-            .post(PLAYER)
-            .header("Origin", ORIGIN)
+            .post(format!("{}{PLAYER_PATH}", self.origin))
+            .header("Origin", &self.origin)
             .header("User-Agent", VISION_AGENT)
             .header("Content-Type", "application/json")
             .header("X-YouTube-Client-Name", "101")
@@ -161,32 +238,12 @@ impl GuestPlayer {
         serde_json::from_slice(&read_body(response.into_body())?).ok()
     }
 
-    fn visitor(&self, id: &str) -> Option<String> {
-        if let Some((value, _)) = self
-            .visitor
-            .lock()
-            .ok()?
-            .as_ref()
-            .filter(|(_, time)| time.elapsed() < VISITOR_AGE)
-        {
-            return Some(value.clone());
-        }
-        let value = self.fresh_visitor(id)?;
-        *self.visitor.lock().ok()? = Some((value.clone(), Instant::now()));
-        Some(value)
-    }
-
-    fn fresh_visitor(&self, id: &str) -> Option<String> {
-        self.service_worker_visitor()
-            .or_else(|| self.watch_page_visitor(id))
-    }
-
     /// The small service-worker bootstrap (about 3 KB) carries a fresh guest
     /// identity; the watch page carries the same one in about 1.5 MB.
     fn service_worker_visitor(&self) -> Option<String> {
         let response = self
             .agent
-            .get(format!("{ORIGIN}/sw.js_data"))
+            .get(format!("{}/sw.js_data", self.origin))
             .header("User-Agent", WEB_AGENT)
             .call()
             .ok()?;
@@ -200,7 +257,8 @@ impl GuestPlayer {
         let response = self
             .agent
             .get(format!(
-                "{ORIGIN}/watch?v={id}&bpctr=9999999999&has_verified=1"
+                "{}/watch?v={id}&bpctr=9999999999&has_verified=1",
+                self.origin
             ))
             .header("User-Agent", WEB_AGENT)
             .header("Accept-Language", "en-us,en;q=0.5")
@@ -283,21 +341,23 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         }
         Some((format, mime, url))
     });
-    let (_, _, video) = candidates
+    let (video_fmt, _, video) = candidates
         .clone()
         .filter(|(format, mime, _)| {
             matches!(mime.split(';').next(), Some("video/mp4" | "video/webm"))
                 && matches!(format.get("height").and_then(Value::as_u64), Some(1..=1080))
         })
-        .max_by_key(|(format, _, _)| {
+        .max_by_key(|(format, mime, _)| {
             (
                 format["height"].as_u64(),
                 format["fps"].as_u64(),
-                matches!(format["itag"].as_u64(), Some(137 | 248 | 399)),
+                is_hdr_format(format),
+                matches!(format["itag"].as_u64(), Some(137 | 248 | 299 | 303 | 399)),
+                video_codec_tier(format, mime),
                 format["bitrate"].as_u64(),
             )
         })?;
-    let (_, _, audio) = candidates
+    let (audio_fmt, audio_mime, audio) = candidates
         .filter(|(_, mime, _)| matches!(mime.split(';').next(), Some("audio/mp4" | "audio/webm")))
         .max_by_key(|(format, _, _)| {
             (
@@ -325,6 +385,11 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             .get("title")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        youtube: crate::youtube_access::YoutubeVideo::from_page(
+            original,
+            Some(id),
+            details.get("shortDescription").and_then(Value::as_str),
+        ),
         duration: details
             .get("lengthSeconds")
             .and_then(Value::as_str)
@@ -333,8 +398,75 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         user_agent: Some(VISION_AGENT.to_owned()),
         referrer: None,
         chapters: Vec::new(),
+        storyboard: None,
         thumbnail_url,
+        media_content_length: parse_content_length(video_fmt),
+        audio_content_length: parse_content_length(audio_fmt),
+        media_ext: mime_container_ext(
+            video_fmt
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ),
+        audio_ext: mime_container_ext(audio_mime),
+        video_height: video_fmt
+            .get("height")
+            .and_then(Value::as_u64)
+            .filter(|height| *height > 0),
     })
+}
+
+fn parse_content_length(format: &Value) -> Option<u64> {
+    format
+        .get("contentLength")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .filter(|len| *len > 0)
+}
+
+fn mime_container_ext(mime: &str) -> Option<String> {
+    match mime.split(';').next()?.trim() {
+        "video/mp4" => Some("mp4".to_owned()),
+        "video/webm" => Some("webm".to_owned()),
+        "audio/mp4" => Some("m4a".to_owned()),
+        "audio/webm" => Some("webm".to_owned()),
+        _ => None,
+    }
+}
+
+fn is_hdr_format(format: &Value) -> bool {
+    format
+        .pointer("/colorInfo/transferCharacteristics")
+        .and_then(Value::as_str)
+        .is_some_and(|t| {
+            t.contains("SMPTE2084")
+                || t.contains("ARIB_STD_B67")
+                || t.contains("PQ")
+                || t.contains("HLG")
+        })
+}
+
+fn video_codec_tier(format: &Value, mime: &str) -> u8 {
+    let codecs = mime
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("codecs="))
+        .unwrap_or("")
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    if codecs.contains("avc1") {
+        return 3;
+    }
+    if codecs.contains("vp9") || codecs.contains("vp09") {
+        return 2;
+    }
+    if codecs.contains("av01") {
+        return 1;
+    }
+    match format["itag"].as_u64() {
+        Some(137 | 299 | 136 | 298 | 135 | 134 | 133 | 160) => 3,
+        Some(248 | 303 | 247 | 302 | 244 | 243 | 242 | 278 | 308 | 315) => 2,
+        Some(394..=401) => 1,
+        _ => 0,
+    }
 }
 
 fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
@@ -353,6 +485,8 @@ fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
 
     #[test]
     fn guest_identity_is_read_from_json_and_fits_an_http_header() {
@@ -375,6 +509,69 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_guest_identity_lookup_stops_fallback_and_discards_late_visitors() {
+        use std::io::{BufRead, BufReader, ErrorKind, Write};
+        use std::net::TcpListener;
+
+        let valid = r#"[["yt.sw.adr",null,[[["en","IL",null,"203.0.113.1",null,null,null,null,null,null,null,"","","vis_late"]]]]]"#;
+        assert_eq!(sw_visitor_data(valid).as_deref(), Some("vis_late"));
+        // Cancel before releasing an empty bootstrap, a valid bootstrap, or
+        // the watch page already requested after an empty bootstrap.
+        for (bootstrap, cancel_on_watch) in [("[]", false), (valid, false), ("[]", true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let guest =
+                GuestPlayer::with_origin(format!("http://{}", listener.local_addr().unwrap()));
+            let control = ResolveControl::new();
+            let mut requests = 0;
+            thread::scope(|scope| {
+                let lookup =
+                    scope.spawn(|| guest.resolve("https://youtu.be/fixture0001", &control));
+                while !lookup.is_finished() {
+                    let (socket, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(e) => panic!("loopback accept: {e}"),
+                    };
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(socket);
+                    let mut headers = String::new();
+                    while !headers.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+                    }
+                    requests += 1;
+                    let body = if requests == 1 {
+                        assert!(headers.starts_with("GET /sw.js_data "));
+                        bootstrap
+                    } else {
+                        assert!(headers.starts_with("GET /watch?v=fixture0001&"));
+                        r#"{"VISITOR_DATA":"vis_watch"}"#
+                    };
+                    if !cancel_on_watch || requests == 2 {
+                        control.cancel();
+                    }
+                    write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+                assert!(lookup.join().unwrap().is_none());
+            });
+            assert!(control.is_cancelled());
+            assert_eq!(requests, if cancel_on_watch { 2 } else { 1 });
+            assert!(guest.inner.visitors.lock().unwrap().visitor.is_none());
+        }
+    }
+
+    #[test]
     fn guest_reply_requires_a_matching_vod_with_plain_https_video_and_audio() {
         let id = "fixture0001";
         let url = "https://www.youtube.com/watch?v=fixture0001";
@@ -382,7 +579,8 @@ mod tests {
         let audio = "https://v2.googlevideo.com/videoplayback?itag=251";
         let mut response = json!({
             "playabilityStatus": { "status": "OK" },
-            "videoDetails": { "videoId": id, "title": "Fixture", "lengthSeconds": "60" },
+            "videoDetails": { "videoId": id, "title": "Fixture", "lengthSeconds": "60",
+                              "shortDescription": "Guest description" },
             "streamingData": { "adaptiveFormats": [
                 { "mimeType": "video/mp4", "url": video, "height": 1080, "itag": 399 },
                 { "mimeType": "video/mp4", "url": "https://v1.googlevideo.com/videoplayback?n=challenge", "height": 1080, "fps": 60 },
@@ -394,50 +592,285 @@ mod tests {
         assert_eq!(stream.media_url, video);
         assert_eq!(stream.audio_url.as_deref(), Some(audio));
         assert_eq!(stream.duration, Some(60.0));
+        assert_eq!(
+            stream.youtube.unwrap().description.as_deref(),
+            Some("Guest description")
+        );
         assert!(parse_player_reply(&response, "wrong", url).is_none());
         response["streamingData"]["adaptiveFormats"][3]["drmFamilies"] = json!(["DRM"]);
         assert!(parse_player_reply(&response, id, url).is_none());
     }
 
     #[test]
+    fn guest_prefers_hardware_h264_over_av1_at_same_resolution_and_fps() {
+        let id = "fixture0002";
+        let url = "https://www.youtube.com/watch?v=fixture0002";
+        let h264 = "https://v1.googlevideo.com/videoplayback?itag=299";
+        let vp9 = "https://v1.googlevideo.com/videoplayback?itag=303";
+        let av1 = "https://v1.googlevideo.com/videoplayback?itag=399";
+        let audio = "https://v2.googlevideo.com/videoplayback?itag=251";
+        let response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": id, "title": "1080p60", "lengthSeconds": "634" },
+            "streamingData": { "adaptiveFormats": [
+                { "mimeType": "video/mp4; codecs=\"av01.0.09M.08\"", "url": av1, "height": 1080, "fps": 60, "itag": 399, "bitrate": 3356214, "contentLength": "135906768" },
+                { "mimeType": "video/webm; codecs=\"vp9\"", "url": vp9, "height": 1080, "fps": 60, "itag": 303, "bitrate": 5117752, "contentLength": "260930709" },
+                { "mimeType": "video/mp4; codecs=\"avc1.64002A\"", "url": h264, "height": 1080, "fps": 60, "itag": 299, "bitrate": 6731967, "contentLength": "282209171" },
+                { "mimeType": "audio/webm; codecs=\"opus\"", "url": audio, "itag": 251, "bitrate": 144327, "contentLength": "10267329" }
+            ] }
+        });
+        let stream = parse_player_reply(&response, id, url).unwrap();
+        assert_eq!(stream.media_url, h264);
+        assert_eq!(stream.media_content_length, Some(282_209_171));
+        assert_eq!(stream.audio_content_length, Some(10_267_329));
+        assert_eq!(stream.media_ext.as_deref(), Some("mp4"));
+        assert_eq!(stream.audio_ext.as_deref(), Some("webm"));
+
+        // Never downgrade 1080p60 AV1 to 720p60 H.264!
+        let h264_720 = "https://v1.googlevideo.com/videoplayback?itag=298";
+        let no_downgrade = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": id, "title": "1080p60", "lengthSeconds": "634" },
+            "streamingData": { "adaptiveFormats": [
+                { "mimeType": "video/mp4; codecs=\"av01.0.09M.08\"", "url": av1, "height": 1080, "fps": 60, "itag": 399, "bitrate": 3356214 },
+                { "mimeType": "video/mp4; codecs=\"avc1.4D4020\"", "url": h264_720, "height": 720, "fps": 60, "itag": 298, "bitrate": 3489032 },
+                { "mimeType": "audio/webm; codecs=\"opus\"", "url": audio, "itag": 251, "bitrate": 144327 }
+            ] }
+        });
+        let stream2 = parse_player_reply(&no_downgrade, id, url).unwrap();
+        assert_eq!(stream2.media_url, av1);
+    }
+
+    #[test]
+    fn guest_login_required_terminates_immediately_without_identity_rotation() {
+        check_guest_refusal(false);
+    }
+
+    #[test]
     fn ephemeral_resolve_stops_on_login_required_without_rotating_or_touching_cache() {
-        let guest = GuestPlayer::default();
-        *guest.visitor.lock().unwrap() = Some(("CACHED_VISITOR".to_owned(), Instant::now()));
+        check_guest_refusal(true);
+    }
+
+    fn check_guest_refusal(ephemeral: bool) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sw_calls = Arc::new(AtomicUsize::new(0));
+        let player_calls = Arc::new(AtomicUsize::new(0));
+
+        let stop_srv = Arc::clone(&stop);
+        let sw_srv = Arc::clone(&sw_calls);
+        let player_srv = Arc::clone(&player_calls);
+
+        thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let sw_c = Arc::clone(&sw_srv);
+                let player_c = Arc::clone(&player_srv);
+                thread::spawn(move || {
+                    // Accepted sockets can inherit O_NONBLOCK on macOS. A request
+                    // may arrive after accept, so wait for it with a finite limit.
+                    conn.set_nonblocking(false).unwrap();
+                    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':')
+                            && k.eq_ignore_ascii_case("Content-Length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                    }
+                    let resp_body = if req_line.starts_with("GET /sw.js_data") {
+                        let n = sw_c.fetch_add(1, Ordering::AcqRel);
+                        format!(
+                            ")]}}'\n[[\"yt.sw.adr\",null,[[[\"en\",\"IL\",null,\"203.0.113.1\",null,null,null,null,null,null,null,\"\",\"\",\"vis_{n}\"]]]]]"
+                        )
+                    } else if req_line.starts_with("POST /youtubei/v1/player") {
+                        player_c.fetch_add(1, Ordering::AcqRel);
+                        r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED"}}"#.to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let guest = GuestPlayer::with_origin(format!("http://{addr}"));
+        guest.warm();
+        assert_eq!(sw_calls.load(Ordering::Acquire), 1);
+
         let control = ResolveControl::new();
-        let url = "https://www.youtube.com/watch?v=fixture0001";
-        let mut visitor_calls = 0usize;
-        let mut player_calls = 0usize;
-        let result = guest.resolve_ephemeral_with(
-            url,
-            &control,
-            |_| {
-                visitor_calls += 1;
-                Some("FRESH_VISITOR".to_owned())
-            },
-            |_, visitor| {
-                player_calls += 1;
-                assert_eq!(visitor, "FRESH_VISITOR");
-                Some(json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED" } }))
-            },
+        let url = "https://www.youtube.com/watch?v=fixture0003";
+        let visionos_replied = AtomicBool::new(false);
+        let result = if ephemeral {
+            guest.resolve_ephemeral(url, &control, &visionos_replied)
+        } else {
+            guest.resolve_recording_reply(url, &control, &visionos_replied)
+        };
+        assert!(
+            result.is_none(),
+            "LOGIN_REQUIRED must exit guest path without retrying"
         );
-        assert!(result.is_none());
-        assert_eq!(
-            visitor_calls, 1,
-            "must not rotate visitor after LOGIN_REQUIRED"
+        assert!(
+            visionos_replied.load(Ordering::Acquire),
+            "completed LOGIN_REQUIRED reply must record executed visionos check"
         );
         assert_eq!(
-            player_calls, 1,
-            "must terminate immediately on LOGIN_REQUIRED"
+            player_calls.load(Ordering::Acquire),
+            1,
+            "must never retry player with another identity after LOGIN_REQUIRED"
         );
         assert_eq!(
+            sw_calls.load(Ordering::Acquire),
+            if ephemeral { 2 } else { 1 },
+            "must never fetch a replacement guest identity after LOGIN_REQUIRED"
+        );
+        if ephemeral {
+            let pool = guest.inner.visitors.lock().unwrap();
+            assert_eq!(pool.visitor.as_ref().unwrap().0, "vis_0");
+        }
+
+        let cancelled = ResolveControl::new();
+        cancelled.cancel();
+        let cancelled_replied = AtomicBool::new(false);
+        assert!(
             guest
-                .visitor
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|(v, _)| v.as_str()),
-            Some("CACHED_VISITOR"),
-            "ephemeral resolve must never read or mutate the cached session visitor"
+                .resolve_recording_reply(url, &cancelled, &cancelled_replied)
+                .is_none()
         );
+        assert!(
+            !cancelled_replied.load(Ordering::Acquire),
+            "cancelled probe must never claim visionos ran"
+        );
+
+        let broken_guest = GuestPlayer::with_origin("http://127.0.0.1:9".to_owned());
+        let failed_replied = AtomicBool::new(false);
+        assert!(
+            broken_guest
+                .resolve_recording_reply(url, &control, &failed_replied)
+                .is_none()
+        );
+        assert!(
+            !failed_replied.load(Ordering::Acquire),
+            "unreachable host must never claim visionos ran"
+        );
+
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn guest_terminal_status_stops_immediately() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let player_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let player_srv = Arc::clone(&player_calls);
+        let stop_srv = Arc::clone(&stop);
+
+        thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let player_c = Arc::clone(&player_srv);
+                thread::spawn(move || {
+                    // Accepted sockets can inherit O_NONBLOCK on macOS. A request
+                    // may arrive after accept, so wait for it with a finite limit.
+                    conn.set_nonblocking(false).unwrap();
+                    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':')
+                            && k.eq_ignore_ascii_case("Content-Length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                    }
+                    let body = if req_line.starts_with("GET /sw.js_data") {
+                        r#")]}'
+[["yt.sw.adr",null,[[["en","IL",null,"203.0.113.1",null,null,null,null,null,null,null,"","","vis_term"]]]]]"#
+                    } else if req_line.starts_with("POST /youtubei/v1/player") {
+                        player_c.fetch_add(1, Ordering::AcqRel);
+                        r#"{"playabilityStatus":{"status":"UNPLAYABLE"}}"#
+                    } else {
+                        return;
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let guest = GuestPlayer::with_origin(format!("http://{addr}"));
+        let control = ResolveControl::new();
+        assert!(
+            guest
+                .resolve("https://www.youtube.com/watch?v=fixture0004", &control)
+                .is_none()
+        );
+        assert_eq!(
+            player_calls.load(Ordering::Acquire),
+            1,
+            "terminal UNPLAYABLE must stop after single request"
+        );
+        stop.store(true, Ordering::Release);
     }
 }

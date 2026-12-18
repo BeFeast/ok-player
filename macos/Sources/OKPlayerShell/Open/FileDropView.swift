@@ -25,8 +25,10 @@ final class FileDropView: NSView {
     private var sourceAllowsCopy = false
     private var accepted: Bool { payloadAccepted && sourceAllowsCopy }
     let highlight = DropHighlightView()
+    let content: NSView
 
     init(content: NSView) {
+        self.content = content
         super.init(frame: .zero)
         for view in [content, highlight] {
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -131,10 +133,10 @@ final class FileDropView: NSView {
 final class DropHighlightView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let frame = NSBezierPath(roundedRect: bounds.insetBy(dx: 6, dy: 6), xRadius: 10, yRadius: 10)
-        PaletteRole.accent.color.withAlphaComponent(0.12).setFill()
+        NSColor.controlAccentColor.withAlphaComponent(0.09).setFill()
         frame.fill()
-        frame.lineWidth = 3
-        PaletteRole.accent.color.setStroke()
+        frame.lineWidth = 2
+        NSColor.controlAccentColor.setStroke()
         frame.stroke()
     }
 

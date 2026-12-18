@@ -11,6 +11,10 @@ enum TrackMenuAction: Equatable {
     case select(kind: TrackKind, id: Int64?)
     /// Select or turn off the secondary subtitle track.
     case selectSecondary(id: Int64?)
+    case replayDialogue
+    case secondaryOnPause(enabled: Bool)
+    case openScenes
+    case openSubtitleServices
     /// Open the subtitle file panel, which the shell carries out (`add-subtitle`).
     case addSubtitle
     /// Step to the previous or next subtitle cue.
@@ -19,10 +23,6 @@ enum TrackMenuAction: Equatable {
     case openSearch
     /// Cycle the subtitle style preset.
     case cycleStyle
-    /// Attempt reserved Scribe generation (returns truthful unavailable message).
-    case attemptScribe
-    /// Attempt reserved online subtitle search (returns truthful unavailable message).
-    case attemptOnlineSearch
     /// Open Settings → Subtitles.
     case openSubtitleSettings
     /// Run a registry command the session carries out: the delay and size steps.
@@ -102,7 +102,7 @@ enum TrackMenus {
     }
 
     /// The extended Subtitles popover and menu: primary tracks, optional secondary tracks,
-    /// cue stepping, supported text search, quick style cycling, reserved services, and Settings link.
+    /// dialogue replay, search, subtitle providers, style cycling and Settings.
     static func extendedSubtitleItems(_ view: SubtitleSettingsView, secondaryGuardDisabled: Bool = false) -> [TrackMenuItem] {
         var items = view.primaryTracks.map { choice(.subtitle, $0, enabled: view.hasMedia) }
         if view.canOfferSecondary {
@@ -120,9 +120,18 @@ enum TrackMenus {
                     detail: row.isPrimary && !secondaryGuardDisabled ? "Primary" : nil
                 ))
             }
+            let onPause = view.secondaryOnPause == true
+            items.append(TrackMenuItem(
+                kind: .command, title: "Show on Pause and Replay Only",
+                checked: onPause, enabled: view.hasMedia,
+                action: .secondaryOnPause(enabled: !onPause)
+            ))
         }
         items.append(.separator)
         items.append(TrackMenuItem(kind: .command, title: "Add Subtitle File…", enabled: view.hasMedia, action: .addSubtitle))
+        items.append(TrackMenuItem(kind: .command, title: "Get Subtitles…", enabled: view.hasMedia, action: .openSubtitleServices))
+        items.append(TrackMenuItem(kind: .command, title: "What Did They Say?", enabled: view.hasMedia, action: .replayDialogue))
+        items.append(TrackMenuItem(kind: .command, title: "Find a Scene…", enabled: view.hasMedia, action: .openScenes))
         items.append(TrackMenuItem(kind: .command, title: "Previous Subtitle Cue", enabled: view.canStepCue, action: .stepCue(.previous)))
         items.append(TrackMenuItem(kind: .command, title: "Next Subtitle Cue", enabled: view.canStepCue, action: .stepCue(.next)))
         items.append(TrackMenuItem(
@@ -138,21 +147,6 @@ enum TrackMenus {
             enabled: view.hasMedia && view.presetApplies,
             action: .cycleStyle,
             detail: view.presetStatus
-        ))
-        items.append(.separator)
-        items.append(TrackMenuItem(
-            kind: .command,
-            title: view.scribe.label,
-            enabled: view.scribe.available,
-            action: .attemptScribe,
-            detail: "\(view.scribe.badge) · \(view.scribe.message)"
-        ))
-        items.append(TrackMenuItem(
-            kind: .command,
-            title: view.onlineSearch.label,
-            enabled: view.onlineSearch.available,
-            action: .attemptOnlineSearch,
-            detail: "\(view.onlineSearch.badge) · \(view.onlineSearch.message)"
         ))
         items.append(.separator)
         items.append(TrackMenuItem(
@@ -200,12 +194,12 @@ enum TrackMenus {
         case .selectSecondary(let id): return .subtitles(action: .selectSecondary(id: id))
         case .stepCue(let direction): return .subtitles(action: .stepCue(direction: direction))
         case .cycleStyle: return .subtitles(action: .cycleStyle)
-        case .attemptScribe: return .subtitles(action: .attemptScribe)
-        case .attemptOnlineSearch: return .subtitles(action: .attemptOnlineSearch)
+        case .replayDialogue: return .subtitles(action: .replayDialogue)
+        case .secondaryOnPause(let enabled): return .subtitles(action: .secondaryOnPause(enabled: enabled))
         case .invoke(let id): return .invokeCommand(id: id)
         case .resetDelay: return .setSubtitleDelay(seconds: 0)
         case .resetSize: return .setSubtitleScale(scale: 1)
-        case .addSubtitle, .openSearch, .openSubtitleSettings: return nil
+        case .addSubtitle, .openSearch, .openSubtitleSettings, .openScenes, .openSubtitleServices: return nil
         }
     }
 

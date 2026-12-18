@@ -1,0 +1,731 @@
+use super::*;
+
+fn page(rows: Vec<Value>) -> (u16, Vec<u8>) {
+    body(&json!({"Items":rows,"TotalRecordCount":rows.len()}).to_string())
+}
+
+fn node(n: u128, name: &str, kind: &str) -> Value {
+    json!({"Id":format!("{n:032x}"),"Name":name,"Type":kind})
+}
+
+fn child(parent: u128, n: u128, name: &str, kind: &str) -> Value {
+    let mut row = node(n, name, kind);
+    row["ParentId"] = format!("{parent:032x}").into();
+    row
+}
+
+fn root(n: u128, name: &str, collection: &str) -> Value {
+    let mut view = node(n, name, "CollectionFolder");
+    view["CollectionType"] = collection.into();
+    view
+}
+
+fn configure(client: &mut Jellyfin, private: bool) -> Value {
+    request(
+        client,
+        json!({"action":"visibility", "libraries":true, "private_session":private,
+        "show_adult":false,"private_libraries":[format!("{:032x}",99)]}),
+    )
+}
+
+fn children(client: &mut Jellyfin, root: u128, parent: u128, offset: u32) -> Value {
+    request(
+        client,
+        json!({"action":"children","root":format!("{root:032x}"),
+        "parent":format!("{parent:032x}"),"offset":offset}),
+    )
+}
+
+fn music(client: &mut Jellyfin, root: u128, parent: u128, offset: u32) -> Value {
+    request(
+        client,
+        json!({"action":"children","music":true,"root":format!("{root:032x}"),
+        "parent":format!("{parent:032x}"),"offset":offset}),
+    )
+}
+
+#[test]
+fn authorized_photo_supplies_an_image_but_never_a_video_or_folder_grant() {
+    let mut photo = child(1, 2, "Morning", "Photo");
+    photo["ImageTags"] = json!({"Primary":"private-version"});
+    let mut art = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut art)
+        .encode_image(&image::RgbImage::new(9, 16))
+        .unwrap();
+    let (url, calls) = serve(vec![
+        body(
+            &json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(21)},
+            "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"})
+            .to_string(),
+        ),
+        page(vec![root(1, "Travel", "photos")]),
+        page(vec![photo, child(1, 3, "No image", "Photo")]),
+        (200, art.clone()),
+        page(vec![root(1, "Travel", "photos")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    configure(&mut client, false);
+    let result = children(&mut client, 1, 1, 0);
+    let rows = &result["entries"];
+    assert_eq!(rows[0]["artwork"], true);
+    assert_eq!(rows[0]["folder"], false);
+    assert!(rows[0]["video"].is_null());
+    assert_eq!(rows[1]["artwork"], false);
+    assert!(!result.to_string().contains("private-version"));
+    let id = format!("{:032x}", 2);
+    for action in ["play", "details", "backdrop"] {
+        assert!(request(&mut client, json!({"action":action,"id":id}))["error"].is_string());
+    }
+    assert!(children(&mut client, 1, 2, 0)["error"].is_string());
+    let query = json!({"action":"artworks","ids":[id,format!("{:032x}",3)]});
+    let reply = request(&mut client, query);
+    assert_eq!(reply["images"], json!({(id.clone()):STANDARD.encode(&art)}));
+    configure(&mut client, true);
+    assert!(request(&mut client, json!({"action":"artwork","id":id}))["error"].is_string());
+    let requests = calls.join().unwrap();
+    assert!(requests[3].line.contains("/Images/Primary?"));
+}
+
+#[test]
+fn directory_artwork_uses_the_issued_image_only_and_never_grants_playback_for_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut series = child(1, 2, "Stories", "Series");
+    series["ImageTags"] = json!({"Primary":"private-version","Thumb":"ignore"});
+    let mut clip = child(1, 3, "Morning", "Video");
+    clip["ImageTags"] = json!({"Thumb":"private-version"});
+    let mut other = child(1, 4, "Evening", "Video");
+    other["BackdropImageTags"] = json!(["private-version"]);
+    let mut art = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut art)
+        .encode_image(&image::RgbImage::new(16, 9))
+        .unwrap();
+    let (url, calls) = serve(vec![
+        body(
+            &json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(21)},
+            "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"})
+            .to_string(),
+        ),
+        page(vec![root(1, "Studio", "mixed")]),
+        page(vec![series, clip, other, child(1, 5, "Clips", "Folder")]),
+        (200, art.clone()),
+        (200, art.clone()),
+        (200, art.clone()),
+        page(vec![child(1, 2, "Stories", "Series")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,
+        "private_libraries":[],"viewing":{"directory":dir.path(),"cache_directory":dir.path().join("cache")}}),
+    );
+    let result = children(&mut client, 1, 1, 0);
+    let entries = &result["entries"];
+    let series = &entries[0];
+    assert_eq!(series["artwork"], true);
+    assert_eq!(entries[1]["video"]["artwork"], true);
+    assert_eq!(entries[2]["video"]["artwork"], true);
+    assert!(!result.to_string().contains("private-version"));
+    let id = series["id"].as_str().unwrap();
+    for action in ["play", "details", "backdrop"] {
+        assert!(request(&mut client, json!({"action":action,"id":id}))["error"].is_string());
+    }
+    for n in 2..=4 {
+        let key = format!("{n:032x}");
+        let query = json!({"action":"artworks","ids":[key,format!("{:032x}",5)]});
+        for _ in 0..2 {
+            let batch = request(&mut client, query.clone());
+            assert_eq!(
+                batch["images"],
+                json!({(key.clone()):STANDARD.encode(&art)})
+            );
+        }
+    }
+    let refreshed = children(&mut client, 1, 1, 0);
+    assert_eq!(refreshed["entries"][0]["artwork"], false);
+    assert!(request(&mut client, json!({"action":"artwork","id":id}))["error"].is_string());
+    let requests = calls.join().unwrap();
+    for (req, source) in requests[3..6]
+        .iter()
+        .zip(["Primary", "Thumb", "Backdrop/0"])
+    {
+        assert!(req.line.contains(&format!("/Images/{source}?")));
+        assert!(req.line.contains("maxWidth=380"));
+    }
+}
+
+#[test]
+fn music_grid_pages_are_scoped_to_the_selected_library_and_reuse_versioned_artwork() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut album = child(40, 5, "Night Shift", "MusicAlbum");
+    album["Artists"] = json!(["Guest"]);
+    album["AlbumArtists"] = json!([{"Name":"Quartet"}]);
+    album["RunTimeTicks"] = 9_500_000_000u64.into();
+    album["ProductionYear"] = 1998.into();
+    album["ImageTags"] = json!({"Primary":"private-version"});
+    album["Path"] = "never-expose".into();
+    let mut art = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut art)
+        .encode_image(&image::RgbImage::new(12, 12))
+        .unwrap();
+    let roots = page(vec![
+        root(1, "Records", "music"),
+        root(2, "Cinema", "movies"),
+    ]);
+    let (url, calls) =
+        serve(vec![
+        body(&json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(21)},
+                    "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"}).to_string()),
+        roots.clone(),
+        body(&json!({"Items":[album,child(2,6,"Foreign","MusicAlbum"),child(1,7,"Film","Movie")],
+            "StartIndex":0,"TotalRecordCount":4}).to_string()),
+        (200, art.clone()),
+        body(&json!({"Items":[child(1,8,"Recital","MusicAlbum")],
+            "StartIndex":3,"TotalRecordCount":4}).to_string()),
+        roots,
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let policy = json!({"action":"visibility","show_adult":false,"private_libraries":[],
+        "libraries":true,"viewing":{"directory":dir.path(),"cache_directory":dir.path().join("cache")}});
+    request(&mut client, policy.clone());
+    assert!(music(&mut client, 2, 2, 0)["error"].is_string());
+    let first = music(&mut client, 1, 1, 0);
+    assert_eq!(first["nextOffset"], 3);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+    let record = &first["entries"][0];
+    assert_eq!(record["artists"], json!(["Quartet"]));
+    assert_eq!(record["year"], 1998);
+    assert_eq!(record["duration"], 950.0);
+    assert_eq!(record["artwork"], true);
+    assert!(record["artworkTag"].is_string());
+    assert!(!first.to_string().contains("private-version"));
+    assert!(!first.to_string().contains("never-expose"));
+    let id = record["id"].as_str().unwrap();
+    assert!(request(&mut client, json!({"action":"details","id":id}))["error"].is_string());
+    let query = json!({"action":"artworks","ids":[id,format!("{:032x}",6)]});
+    for _ in 0..2 {
+        let batch = request(&mut client, query.clone());
+        assert_eq!(batch["images"], json!({(id):STANDARD.encode(&art)}));
+    }
+    assert!(children(&mut client, 1, 1, 3)["error"].is_string());
+    assert!(music(&mut client, 1, 1, 2)["error"].is_string());
+    let second = music(&mut client, 1, 1, 3);
+    assert_eq!(second["entries"][0]["title"], "Recital");
+    assert_eq!(second["entries"][0]["artwork"], false);
+    assert!(second["nextOffset"].is_null());
+    request(&mut client, policy);
+    assert_eq!(request(&mut client, query)["images"], json!({}));
+    assert!(music(&mut client, 1, 5, 0)["error"].is_string());
+    let requests = calls.join().unwrap();
+    for fragment in [
+        "recursive=true",
+        "includeItemTypes=MusicAlbum",
+        "sortBy=SortName",
+        "enableUserData=false",
+    ] {
+        assert!(requests[2].line.contains(fragment), "{fragment}");
+    }
+    assert!(
+        requests[3]
+            .line
+            .contains(&format!("/Items/{id}/Images/Primary"))
+    );
+    assert!(requests[4].line.contains("startIndex=3"));
+    assert_eq!(requests.len(), 6);
+}
+
+#[test]
+fn music_album_pages_order_discs_and_tracks_and_reject_cross_library_audio() {
+    let records = root(1, "Records", "music");
+    let other = root(2, "Session", "music");
+    let song = |n: u128, disc: u32, number: u32| {
+        let mut row = child(5, n, "Song", "Audio");
+        row["ParentIndexNumber"] = disc.into();
+        row["IndexNumber"] = number.into();
+        row["AlbumId"] = format!("{:032x}", 5).into();
+        row
+    };
+    let mut foreign = song(14, 1, 3);
+    foreign["AlbumId"] = format!("{:032x}", 6).into();
+    let mut nested = song(13, 2, 1);
+    nested["ParentId"] = format!("{:032x}", 70).into();
+    let (url, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![records.clone(), other.clone()]),
+        page(vec![
+            child(1, 5, "Double", "MusicAlbum"),
+            child(1, 6, "Other", "MusicAlbum"),
+        ]),
+        body(
+            &json!({"Items":[song(12,1,2),song(11,1,1),foreign,child(5,15,"Movie","Video")],
+            "StartIndex":0,"TotalRecordCount":6})
+            .to_string(),
+        ),
+        body(
+            &json!({"Items":[nested,song(16,2,2)],"StartIndex":4,"TotalRecordCount":6}).to_string(),
+        ),
+        body(&json!([records]).to_string()),
+        page(vec![child(6, 17, "Another", "Audio")]),
+        (403, Vec::new()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    configure(&mut client, true);
+    assert_eq!(
+        music(&mut client, 1, 1, 0)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(music(&mut client, 2, 5, 0)["error"].is_string());
+    let first = music(&mut client, 1, 5, 0);
+    assert_eq!(first["nextOffset"], 4);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(first["entries"][0]["number"], 1);
+    assert_eq!(first["entries"][1]["number"], 2);
+    let play = |n: u128| {
+        json!({"action":"playmusic","root":format!("{:032x}",1),
+        "parent":format!("{:032x}",5),"id":format!("{n:032x}")})
+    };
+    assert!(request(&mut client, play(11))["error"].is_string());
+    let second = music(&mut client, 1, 5, 4);
+    assert_eq!(second["entries"][0]["disc"], 2);
+    assert_eq!(second["entries"][0]["number"], 1);
+    assert!(second["nextOffset"].is_null());
+    assert!(request(&mut client, play(14))["error"].is_string());
+    assert!(request(&mut client, play(15))["error"].is_string());
+    assert_eq!(
+        music(&mut client, 1, 6, 0)["entries"][0]["title"],
+        "Another"
+    );
+    assert!(request(&mut client, play(17))["error"].is_string());
+    assert_eq!(music(&mut client, 1, 6, 0)["accessDenied"], true);
+    assert!(request(&mut client, play(11))["error"].is_string());
+    let requests = calls.join().unwrap();
+    assert_eq!(requests.len(), 8);
+    assert!(requests[3].line.contains("includeItemTypes=Audio"));
+    assert!(requests[3].line.contains("sortBy=ParentIndexNumber"));
+    assert!(requests[4].line.contains("startIndex=4"));
+    assert!(requests[5].line.contains("/Ancestors"));
+}
+
+#[test]
+fn music_virtual_album_does_not_import_another_visible_library() {
+    let mut album = child(1, 5, "Variations", "MusicAlbum");
+    album["LocationType"] = "Virtual".into();
+    album["AlbumArtist"] = "Quartet".into();
+    let mut foreign = child(2, 12, "Foreign", "Audio");
+    foreign["AlbumId"] = format!("{:032x}", 5).into();
+    let (url, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Records", "music"),
+            root(2, "Studio", "music"),
+        ]),
+        page(vec![album]),
+        page(vec![
+            child(5, 10, "Here", "Audio"),
+            child(2, 11, "Other", "Audio"),
+            foreign,
+        ]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(
+        &mut client,
+        json!({"action":"visibility","show_adult":false,"private_libraries":[],"libraries":true}),
+    );
+    let grid = music(&mut client, 1, 1, 0);
+    assert_eq!(grid["entries"][0]["artists"], json!(["Quartet"]));
+    let songs = music(&mut client, 1, 5, 0);
+    assert_eq!(songs["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(songs["entries"][0]["title"], "Here");
+    assert_eq!(calls.join().unwrap().len(), 4);
+}
+
+#[test]
+fn user_views_preserve_server_order_and_scope_each_music_library_without_a_scan() {
+    let mut track = child(6, 8, "Overture", "Audio");
+    track["RunTimeTicks"] = 1_235_000_000u64.into();
+    track["Artists"] = json!(["A", "B"]);
+    track["IndexNumber"] = 2.into();
+    track["Path"] = "/not-for-the-shell".into();
+    let mut video = child(1, 9, "Rehearsal", "Video");
+    video["UserData"] = json!({"PlaybackPositionTicks":20_000_000,"Played":true,"IsFavorite":true});
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(4, "Records", "music"),
+            root(1, "Cinema", "movies"),
+            root(2, "Records", "music"),
+            root(4, "Repeated ID", "music"),
+            root(3, "XXX", "music"),
+            root(99, "Hidden", "music"),
+        ]),
+        page(vec![child(4, 5, "Studio", "Folder")]),
+        page(vec![child(5, 6, "Evening", "MusicAlbum")]),
+        page(vec![track]),
+        page(vec![child(2, 7, "Concerts", "MusicArtist")]),
+        page(vec![video]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let reply = configure(&mut client, true);
+    let roots = reply["libraries"].as_array().unwrap();
+    assert_eq!(roots.len(), 3);
+    assert_eq!(
+        roots
+            .iter()
+            .map(|v| v["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        [4, 1, 2]
+            .iter()
+            .map(|n| format!("{n:032x}"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(roots[0]["title"], "Records");
+    assert_eq!(roots[2]["title"], "Records");
+    assert!(children(&mut client, 99, 99, 0)["error"].is_string());
+    assert!(children(&mut client, 4, 6, 0)["error"].is_string());
+    assert_eq!(children(&mut client, 4, 4, 0)["entries"][0]["folder"], true);
+    assert!(children(&mut client, 2, 5, 0)["error"].is_string());
+    assert_eq!(
+        children(&mut client, 4, 5, 0)["entries"][0]["kind"],
+        "MusicAlbum"
+    );
+    let tracks = children(&mut client, 4, 6, 0);
+    let audio = &tracks["entries"][0];
+    assert_eq!(audio["title"], "Overture");
+    assert_eq!(audio["duration"], 123.5);
+    assert_eq!(audio["artists"], json!(["A", "B"]));
+    assert_eq!(audio["number"], 2);
+    assert!(audio["video"].is_null() && !tracks.to_string().contains("not-for-the-shell"));
+    assert!(children(&mut client, 4, 8, 0)["error"].is_string());
+    assert!(request(&mut client, json!({"action":"play","id":audio["id"]}))["error"].is_string());
+    assert_eq!(
+        children(&mut client, 2, 2, 0)["entries"][0]["title"],
+        "Concerts"
+    );
+    let cinema = children(&mut client, 1, 1, 0);
+    let film = &cinema["entries"][0]["video"];
+    assert_eq!(film["position"], 0.0);
+    assert!(film.get("played").is_none() && film.get("favorite").is_none());
+    let calls = calls.join().unwrap();
+    assert!(calls[1].line.starts_with("GET /jf/UserViews?"));
+    for (call, parent) in calls[2..].iter().zip([4, 5, 6, 2, 1]) {
+        assert!(call.line.starts_with("GET /jf/Items?"));
+        for query in [
+            format!("parentId={parent:032x}"),
+            "recursive=false".into(),
+            "enableUserData=false".into(),
+            "limit=36".into(),
+        ] {
+            assert!(call.line.contains(&query), "{query}");
+        }
+    }
+}
+
+#[test]
+fn refresh_renames_views_and_a_new_login_cannot_reuse_a_folder_or_playback_grant() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "A", "music")]),
+        page(vec![root(1, "B", "music")]),
+        page(vec![
+            child(1, 5, "First", "Folder"),
+            child(1, 7, "Feature", "Movie"),
+        ]),
+        (204, vec![]),
+        body(LOGIN),
+        page(vec![root(2, "Screen", "movies")]),
+        page(vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    assert_eq!(configure(&mut client, false)["libraries"][0]["title"], "A");
+    assert_eq!(configure(&mut client, false)["libraries"][0]["title"], "B");
+    let items = children(&mut client, 1, 1, 0);
+    let id = items["entries"][1]["id"].as_str().unwrap();
+    assert_eq!(client.catalogue.title(id).unwrap(), "Feature");
+    request(&mut client, json!({"action":"logout"}));
+    login(&mut client, &address);
+    assert_eq!(
+        configure(&mut client, false)["libraries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(children(&mut client, 1, 5, 0)["error"].is_string());
+    assert!(children(&mut client, 2, 5, 0)["error"].is_string());
+    assert!(client.catalogue.title(id).is_err());
+    assert_eq!(children(&mut client, 2, 2, 0)["entries"], json!([]));
+    calls.join().unwrap();
+}
+
+#[test]
+fn offsets_count_raw_entries_and_expiry_invalidates_the_whole_chain() {
+    let mut rows = (10..46)
+        .map(|n| child(1, n, "Folder", "Folder"))
+        .collect::<Vec<_>>();
+    rows[1]["Tags"] = json!(["Adult"]);
+    rows[2] = rows[3].clone();
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Root", "mixed")]),
+        body(&json!({"Items":rows,"TotalRecordCount":37,"StartIndex":0}).to_string()),
+        body(
+            &json!({"Items":[child(1,47,"Last","Folder")],"TotalRecordCount":37,"StartIndex":36})
+                .to_string(),
+        ),
+        (401, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let first = children(&mut client, 1, 1, 0);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 34);
+    assert_eq!(first["nextOffset"], 36);
+    assert!(children(&mut client, 1, 11, 0)["error"].is_string());
+    assert!(children(&mut client, 1, 1, 35)["error"].is_string());
+    let last = children(&mut client, 1, 1, 36);
+    assert_eq!(last["entries"][0]["title"], "Last");
+    assert!(last["nextOffset"].is_null());
+    assert_eq!(children(&mut client, 1, 47, 0)["expired"], true);
+    assert_eq!(children(&mut client, 1, 1, 0)["expired"], true);
+    let calls = calls.join().unwrap();
+    assert!(calls[3].line.contains("startIndex=36"));
+}
+
+#[test]
+fn refusing_a_folder_retires_its_cached_navigation_and_video_actions() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(2, "Screen", "movies")]),
+        page(vec![
+            child(2, 5, "Seasons", "Folder"),
+            child(2, 7, "Feature", "Movie"),
+            child(99, 8, "Elsewhere", "Folder"),
+        ]),
+        (403, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let page = children(&mut client, 2, 2, 0);
+    assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+    let id = page["entries"][1]["video"]["id"].as_str().unwrap();
+    assert_eq!(client.catalogue.title(id).unwrap(), "Feature");
+    let queued = request(
+        &mut client,
+        json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+    );
+    assert_eq!(queued["queued"][0]["id"], id);
+    let denied = children(&mut client, 2, 5, 0);
+    assert_eq!(denied["accessDenied"], true);
+    assert_eq!(denied["queued"], json!([]));
+    assert!(client.queue.next(id).is_err());
+    assert!(request(&mut client, json!({"action":"playqueued","id":id}))["error"].is_string());
+    assert!(client.catalogue.title(id).is_err());
+    assert!(children(&mut client, 2, 2, 0)["error"].is_string());
+    calls.join().unwrap();
+}
+
+#[test]
+fn virtual_album_cannot_launder_a_denied_item_through_a_physical_page() {
+    let visible = root(1, "Cinema", "movies");
+    let hidden = root(99, "Other", "movies");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            visible.clone(),
+            hidden.clone(),
+            node(3, "All", "UserView"),
+        ]),
+        page(vec![child(3, 4, "Collection", "MusicAlbum")]),
+        body(&json!([visible]).to_string()),
+        page(vec![child(4, 7, "Unlisted", "Movie")]),
+        body(&json!([hidden]).to_string()),
+        page(vec![
+            child(1, 7, "Same title", "Movie"),
+            child(1, 8, "Other film", "Movie"),
+        ]),
+        page(vec![child(1, 7, "Same title", "Movie")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    assert_eq!(
+        children(&mut client, 3, 3, 0)["entries"][0]["kind"],
+        "MusicAlbum"
+    );
+    assert_eq!(children(&mut client, 3, 4, 0)["entries"], json!([]));
+    let direct = children(&mut client, 1, 1, 0);
+    assert_eq!(direct["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(direct["entries"][0]["title"], "Other film");
+    let lookup = request(&mut client, json!({"action":"lookup","query":"title"}));
+    assert_eq!(lookup["items"], json!([]));
+    assert!(client.catalogue.title(&format!("{:032x}", 7)).is_err());
+    let log = calls.join().unwrap();
+    assert_eq!(
+        log.iter().filter(|r| r.line.contains("/Ancestors")).count(),
+        2
+    );
+    assert!(log[7].line.contains("searchTerm=title"));
+}
+
+#[test]
+fn missing_parent_needs_proof_and_a_foreign_parent_never_issues_a_grant() {
+    let visible = root(1, "Home", "unknown");
+    let other = root(2, "New", "trailers");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![visible.clone(), other]),
+        page(vec![
+            node(4, "With evidence", "Video"),
+            node(5, "Unknown folder", "Folder"),
+            child(2, 6, "Different root", "Folder"),
+            child(1, 7, " Adult ", "Folder"),
+            child(1, 8, "xXx", "MusicAlbum"),
+            child(1, 9, "Young Adult", "MusicAlbum"),
+        ]),
+        body(&json!([visible]).to_string()),
+        body("[]"),
+        page(vec![child(2, 10, "Preview", "Video")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let home = children(&mut client, 1, 1, 0);
+    let titles = home["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["title"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(titles, ["With evidence", "Young Adult"]);
+    for id in [5, 6, 7, 8] {
+        assert!(children(&mut client, 1, id, 0)["error"].is_string());
+    }
+    assert_eq!(
+        children(&mut client, 2, 2, 0)["entries"][0]["title"],
+        "Preview"
+    );
+    let log = calls.join().unwrap();
+    assert!(
+        log[3]
+            .line
+            .contains(&format!("/Items/{:032x}/Ancestors", 4))
+    );
+    assert!(
+        log[4]
+            .line
+            .contains(&format!("/Items/{:032x}/Ancestors", 5))
+    );
+    assert!(log[5].line.contains(&format!("parentId={:032x}", 2)));
+}
+
+#[test]
+fn virtual_album_in_a_physical_folder_checks_the_album_and_its_tracks() {
+    let visible = root(1, "Audio", "music");
+    let mut album = child(1, 3, "Songs", "MusicAlbum");
+    album["LocationType"] = "Virtual".into();
+    album["AlbumArtists"] = json!([{"Name":"Example"}]);
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![visible.clone()]),
+        page(vec![album]),
+        body(&json!([visible]).to_string()),
+        page(vec![child(3, 7, "Hidden track", "Audio")]),
+        body(&json!([root(99, "Other", "music")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let first = children(&mut client, 1, 1, 0);
+    assert_eq!(first["entries"][0]["artists"], json!(["Example"]));
+    assert_eq!(children(&mut client, 1, 3, 0)["entries"], json!([]));
+    assert_eq!(calls.join().unwrap().len(), 6);
+}
+
+#[test]
+fn physical_storage_parents_are_distinct_from_the_user_facing_collection() {
+    let a = root(1, "Records", "music");
+    let b = root(2, "Live", "music");
+    let album = child(40, 5, "Night Shift", "MusicAlbum");
+    let other = child(41, 6, "Other library", "MusicAlbum");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![a.clone(), b.clone()]),
+        page(vec![album.clone(), other.clone()]),
+        body(&json!([a.clone()]).to_string()),
+        body(&json!([b.clone()]).to_string()),
+        page(vec![child(5, 7, "Track", "Audio")]),
+        page(vec![other.clone()]),
+        page(vec![a, b]),
+        page(vec![album, child(2, 8, "Foreign", "Folder")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let first = children(&mut client, 1, 1, 0);
+    assert_eq!(first["entries"][0]["title"], "Night Shift");
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+    assert!(children(&mut client, 1, 6, 0)["error"].is_string());
+    assert_eq!(
+        children(&mut client, 1, 5, 0)["entries"][0]["title"],
+        "Track"
+    );
+    assert_eq!(
+        children(&mut client, 2, 2, 0)["entries"][0]["title"],
+        "Other library"
+    );
+    request(
+        &mut client,
+        json!({"action":"visibility","show_adult":false,"private_libraries":[],"libraries":true}),
+    );
+    let public = children(&mut client, 1, 1, 0);
+    assert_eq!(public["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(public["entries"][0]["title"], "Night Shift");
+    let log = calls.join().unwrap();
+    assert!(log[5].line.contains(&format!("parentId={:032x}", 5)));
+    assert_eq!(
+        log.iter().filter(|r| r.line.contains("/Ancestors")).count(),
+        2
+    );
+}
+
+#[test]
+fn browsing_folders_cannot_revoke_a_separately_issued_library_root() {
+    let movies = root(2, "Cinema", "movies");
+    let hidden = root(99, "Hidden", "movies");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            node(1, "Folders", "UserView"),
+            movies.clone(),
+            hidden.clone(),
+        ]),
+        page(vec![movies, hidden]),
+        page(vec![
+            child(2, 10, "Public", "Movie"),
+            child(99, 11, "Private", "Movie"),
+        ]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let policy = configure(&mut client, false);
+    assert_eq!(policy["libraries"].as_array().unwrap().len(), 2);
+    assert_eq!(children(&mut client, 1, 1, 0)["entries"], json!([]));
+    // The aggregate does not issue a route through itself to either root.
+    assert!(children(&mut client, 1, 2, 0)["error"].is_string());
+    assert!(children(&mut client, 99, 99, 0)["error"].is_string());
+    let result = children(&mut client, 2, 2, 0);
+    assert_eq!(result["entries"][0]["title"], "Public", "{result}");
+    assert_eq!(result["entries"].as_array().unwrap().len(), 1);
+    let log = calls.join().unwrap();
+    assert!(log[3].line.contains(&format!("parentId={:032x}", 2)));
+}

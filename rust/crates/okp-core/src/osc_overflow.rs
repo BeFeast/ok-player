@@ -38,6 +38,7 @@ pub enum OscControlId {
     Audio,
     Chapters,
     Screenshot,
+    InFocus,
     Fullscreen,
     /// The persistent `…` entry point. Always the final visible action and
     /// never collapses — it *is* where collapsed actions live.
@@ -47,7 +48,7 @@ pub enum OscControlId {
 impl OscControlId {
     /// Canonical bar order. The shell appends its widgets in this order and the
     /// policy preserves it, so visual order and collapse math never diverge.
-    pub const CANONICAL_ORDER: [OscControlId; 14] = [
+    pub const CANONICAL_ORDER: [OscControlId; 15] = [
         OscControlId::Play,
         OscControlId::Previous,
         OscControlId::Next,
@@ -60,6 +61,7 @@ impl OscControlId {
         OscControlId::Audio,
         OscControlId::Chapters,
         OscControlId::Screenshot,
+        OscControlId::InFocus,
         OscControlId::Fullscreen,
         OscControlId::Overflow,
     ];
@@ -80,7 +82,8 @@ impl OscControlId {
             | OscControlId::Timeline
             | OscControlId::Volume
             | OscControlId::Overflow => 0,
-            OscControlId::Screenshot => 8,
+            OscControlId::Screenshot => 9,
+            OscControlId::InFocus => 8,
             OscControlId::Chapters => 7,
             OscControlId::Duration => 6,
             OscControlId::Speed => 5,
@@ -124,6 +127,7 @@ impl OscControlId {
             OscControlId::Audio => "okp-osc-slot-audio",
             OscControlId::Chapters => "okp-osc-slot-chapters",
             OscControlId::Screenshot => "okp-osc-slot-screenshot",
+            OscControlId::InFocus => "okp-osc-slot-in-focus",
             OscControlId::Fullscreen => "okp-osc-slot-fullscreen",
             OscControlId::Overflow => "okp-osc-slot-overflow",
         }
@@ -607,6 +611,21 @@ mod tests {
         assert!(!layout.is_visible(OscControlId::Screenshot));
         assert!(layout.is_visible(OscControlId::Subtitles));
         assert_disjoint(&layout);
+    }
+
+    #[test]
+    fn in_focus_folds_after_screenshot_and_before_chapters() {
+        let focus: OscControlId = serde_json::from_str(r#""in_focus""#).unwrap();
+        let slots = canonical_slots();
+        let natural = natural_min_width(&slots, SPACING) + 2 * PAD;
+        let wide = plan(&slots, natural, SPACING, PAD, PAD);
+        assert!(wide.is_visible(focus));
+        let medium = plan(&slots, natural - 1, SPACING, PAD, PAD);
+        assert_eq!(medium.collapsed(), [OscControlId::Screenshot]);
+        let narrow = plan(&slots, natural - 32 - SPACING - 1, SPACING, PAD, PAD);
+        assert_eq!(narrow.collapsed(), [OscControlId::Screenshot, focus]);
+        assert!(narrow.is_visible(OscControlId::Chapters));
+        assert_disjoint(&narrow);
     }
 
     #[test]

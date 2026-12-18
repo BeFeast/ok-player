@@ -77,7 +77,8 @@ extension VerifyRun {
                   self.app.statusLayer.toastView.isHidden,
                   !self.app.history.welcomeView.isHidden,
                   !self.app.history.welcomeView.bounds.isEmpty else { return false }
-            return self.app.history.welcome.isFirstRun || !self.app.history.shelfBounds.isEmpty
+            let controls = self.app.history.shelfBounds
+            return controls["shelf-title"] != nil && controls["featured-preview"] != nil && controls["drop-target"] != nil
         }
         guard let root = app.window.contentView, let video = app.video else {
             throw VerifyError("The Welcome window or video plane disappeared")
@@ -96,8 +97,11 @@ extension VerifyRun {
             throw VerifyError("Cannot capture the Welcome window", blocked: true)
         }
         let bitmap = NSBitmapImageRep(cgImage: image)
-        let quietPoints = [0.25, 0.45, 0.65, 0.82, 0.965].flatMap { y in
-            [24, width - 25].map { x in (x, Int(Double(height) * y)) }
+        let host = app.history.welcomeView
+        let hostRect = host.convert(host.bounds, to: root)
+        guard let quietPoints = Self.welcomeCanvasSamples(controls: app.history.shelfBounds, host: hostRect,
+                                                         imageHeight: height) else {
+            throw VerifyError("Missing Welcome canvas geometry")
         }
         var canvasMatches = 0
         var fixtureSamples = 0
@@ -110,13 +114,11 @@ extension VerifyRun {
             if isFixtureColor(actual) { fixtureSamples += 1 }
             if colorDistance(actual, expected) < 0.12 { canvasMatches += 1 }
         }
-        let host = app.history.welcomeView
-        let hostRect = host.convert(host.bounds, to: root)
         let heading = headingPixels(bitmap, host: hostRect, appearance: host.effectiveAppearance)
         if !app.history.showsWelcome || snapshot.source != nil || app.history.welcome.entries.isEmpty {
             failures.append("welcome_return:state:\(name)")
         }
-        if fixtureSamples != 0 || canvasMatches != quietPoints.count {
+        if retainedFrame != nil || fixtureSamples != 0 || canvasMatches != quietPoints.count {
             failures.append("welcome_return:canvas:\(name)")
         }
         let chromeBottom = app.windowBehaviour?.trafficLights.map {
@@ -141,6 +143,25 @@ extension VerifyRun {
         observations.append(facts)
     }
 
+    // The featured poster can legitimately show the magenta fixture across
+    // the whole width. Sample both content margins below it, clear of the
+    // optional sidebar and footer. SwiftUI publishes top-origin point rects.
+    static func welcomeCanvasSamples(controls: [String: HistoryControl], host: CGRect,
+                                     imageHeight: Int) -> [(Int, Int)]? {
+        guard let viewport = controls["drop-target"]?.frame,
+              let poster = controls["featured-preview"]?.frame, !poster.isEmpty,
+              viewport.width > 24, viewport.maxY - poster.maxY >= 6,
+              CGRect(origin: .zero, size: host.size).contains(viewport) else { return nil }
+        let left = Int((host.minX + viewport.minX) * 2) + 24
+        let right = Int((host.minX + viewport.maxX) * 2) - 25
+        let top = CGFloat(imageHeight) - (host.maxY - poster.maxY) * 2
+        let step = (viewport.maxY - poster.maxY) * 2 / 6
+        return (1...5).flatMap { index -> [(Int, Int)] in
+            let y = Int(top + CGFloat(index) * step)
+            return [(left, y), (right, y)]
+        }
+    }
+
     private func welcomeCanvas(_ root: NSView, width: Int, height: Int) -> CGImage? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -155,16 +176,24 @@ extension VerifyRun {
     }
 
     private func headingPixels(_ bitmap: NSBitmapImageRep, host: CGRect, appearance: NSAppearance) -> CGRect? {
-        let x = Int(max(24, (host.width - 680) / 2) * 2)
-        let y = bitmap.pixelsHigh - Int(host.maxY * 2)
-        // On the controlled wide viewport the 30pt heading occupies this box,
-        // above the smaller subtitle. Require complete ink, away from its edges.
-        let region = CGRect(x: x - 4, y: y + 52, width: 590, height: 74)
+        // Use the mounted title's top-origin bounds in the 2× capture. The shelf
+        // moves as a group and its width depends on the number of entries.
+        guard let title = app.history.shelfBounds["shelf-title"]?.frame, !title.isEmpty else { return nil }
+        let box = CGRect(x: (host.minX + title.minX) * 2,
+                         y: CGFloat(bitmap.pixelsHigh) - (host.maxY - title.minY) * 2,
+                         width: title.width * 2, height: title.height * 2)
+        let region = box.integral.insetBy(dx: -4, dy: -4)
         guard region.minX >= 0, region.maxX <= CGFloat(bitmap.pixelsWide),
               region.minY >= 0, region.maxY <= CGFloat(bitmap.pixelsHigh) else { return nil }
+        // WelcomeView draws its featured heading in the active studio palette.
+        // The legacy heading is translucent white over the dark artwork wash.
         let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let palette = PaletteRole.text.srgb
-        let ink = NSColor.fromSRGB(dark ? palette.dark : palette.light)
+        let ink: NSColor
+        if Riviera.enabled {
+            ink = dark ? .fromSRGB(0xFFF2E1) : Riviera.color(Riviera.azure ? .link : .accent, dark: false)
+        } else {
+            ink = NSColor(srgbRed: 0.85, green: 0.85, blue: 0.85, alpha: 1)
+        }
         var painted = CGRect.null
         for row in stride(from: Int(region.minY), to: Int(region.maxY), by: 2) {
             for column in stride(from: Int(region.minX), to: Int(region.maxX), by: 2) {
@@ -173,7 +202,8 @@ extension VerifyRun {
                 }
             }
         }
-        guard painted.width >= 440, painted.height >= 38, region.insetBy(dx: 2, dy: 2).contains(painted) else {
+        guard painted.width >= box.width * 0.9, painted.height >= box.height * 0.55,
+              region.insetBy(dx: 2, dy: 2).contains(painted) else {
             return nil
         }
         return painted

@@ -112,15 +112,17 @@ final class NowPlayingArtworkTests: XCTestCase {
                                        remoteSource: FakeRemoteCommandSource(), power: FakePowerAssertions(),
                                        recentList: FakeRecentDocumentList(), artwork: nil, clock: { 0 })
         let loader = Loader()
+        loader.image = solid(16, 16, CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
         system.artworkLoader = { request in
             loader.requests.append(request)
-            return nil
+            return loader.image
         }
         system.privateSession = true
         system.update(Snapshots.media(.opening, path: "/Users/me/Music/Song.flac", duration: nil, video: false))
         await settle()
         XCTAssertEqual(loader.requests.map(\.mediaKind), [.audio])
         XCTAssertEqual(loader.requests.first?.privateSession, true)
+        XCTAssertNil(artwork(center), "Private must block publication even if a loader returns an image")
 
         system.update(Snapshots.media(.playing, path: "https://example.com/live", kind: .url))
         await settle()

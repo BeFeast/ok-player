@@ -46,6 +46,9 @@ final class SessionStore {
             case .karaokeChanged:
                 // Handled by KaraokeController; nothing to keep in the store.
                 break
+            case .chapterFramesChanged:
+                // UpNextController requests the new frames only while Chapters is visible.
+                break
             case .replayCacheChanged, .audioSettingsChanged:
                 // Handled by PlayerSettings; nothing to keep in the store.
                 break
@@ -129,7 +132,14 @@ final class SessionClient {
         do {
             let json = try SessionClient.encode(CommandEnvelope(command: command))
             let reply = json.withCString { okp_session_dispatch(handle, $0) }
-            return try SessionClient.decode(DispatchReply.self, from: reply).result
+            let result = try SessionClient.decode(DispatchReply.self, from: reply).result
+            // Apply the privacy boundary before a following Open can replace
+            // the old source. Otherwise one coalesced batch can close the new
+            // guest movie and leave a prior Jellyfin grant alive too long.
+            if case .history(action: .setPrivate) = command, case .history(.done) = result {
+                drainEvents()
+            }
+            return result
         } catch {
             return .rejected(reason: .malformed, message: "\(error)")
         }

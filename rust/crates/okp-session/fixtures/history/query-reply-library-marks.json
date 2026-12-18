@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "result": {
+    "history": {
+      "result": {
+        "library_marks": {
+          "private_session": false,
+          "marks": [
+            {
+              "path": "/media/Example.mkv",
+              "duration": 3600.0,
+              "progress": 0.5,
+              "state": "progress",
+              "state_label": "30m left",
+              "resume_from": 1800.0,
+              "preview_from": 90.0
+            }
+          ]
+        }
+      }
+    }
+  }
+}

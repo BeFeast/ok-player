@@ -157,6 +157,7 @@ final class AudioSettingsPane: NSView {
         bind(resetDelay, #selector(resetDelayValue), label: "Reset audio delay")
 
         for field in [languageField, delayField] {
+            field.bezelStyle = .roundedBezel
             field.widthAnchor.constraint(equalToConstant: 92).isActive = true
             field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         }
@@ -167,10 +168,10 @@ final class AudioSettingsPane: NSView {
             picker.cell?.lineBreakMode = .byTruncatingTail
         }
         for button in [applyDelay, resetDelay] { button.bezelStyle = .rounded }
-        outputLabel.textColor = PaletteRole.textMuted.color
-        normalizationDetail.textColor = PaletteRole.textMuted.color
+        outputLabel.textColor = .secondaryLabelColor
+        normalizationDetail.textColor = .secondaryLabelColor
         normalizationDetail.font = .systemFont(ofSize: 12)
-        deviceNote.textColor = PaletteRole.textMuted.color
+        deviceNote.textColor = .secondaryLabelColor
         problemLabel.textColor = PaletteRole.danger.color
         problemLabel.isHidden = true
         [outputLabel, deviceNote, problemLabel, volumeLabel, defaultVolumeLabel].forEach {
@@ -179,26 +180,21 @@ final class AudioSettingsPane: NSView {
 
         let delayControls = NSStackView(views: [delayField, label("ms", muted: true), applyDelay, resetDelay])
         delayControls.alignment = .centerY
-        let current = card("Audio", [
+        delayControls.distribution = .fill
+        delayControls.spacing = 6
+        let current = card("Playback", [
             volumeRow("Current volume", volumeSlider, volumeLabel),
             controlRow("Audio delay", "Remembered for the current file.", delayControls),
             controlRow("Loudness normalization", detailView: normalizationDetail, normalizationSwitch),
             controlRow("Downmix surround to stereo", "Mixes multichannel audio to stereo.", downmixSwitch),
         ])
-        let output = card("Output Device", [controlRow("Output", nil, devicePicker), outputLabel, deviceNote])
-        let tracks = card("Audio Tracks & Defaults", [
+        let output = card("Output", [controlRow("Device", detailView: outputLabel, devicePicker), deviceNote])
+        let tracks = card("Tracks and defaults", [
             controlRow("Current track", nil, trackPicker),
             controlRow("Preferred language", "ISO code, such as en or jpn. Applies to new files.", languageField),
             volumeRow("Starting volume", defaultVolumeSlider, defaultVolumeLabel),
         ])
-        let content = NSStackView(views: [current, output, tracks, problemLabel])
-        content.orientation = .vertical
-        content.alignment = .leading
-        content.spacing = 12
-        attach(content, to: self)
-        for row in content.arrangedSubviews {
-            row.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        }
+        SettingsStyle.column([output, current, tracks, problemLabel], in: self)
     }
 
     private func bind(_ control: NSControl, _ action: Selector, label: String) {
@@ -214,59 +210,33 @@ final class AudioSettingsPane: NSView {
     private func controlRow(_ title: String, detailView: NSView?, _ control: NSView) -> NSView {
         var labels: [NSView] = [label(title)]
         if let detailView { labels.append(detailView) }
-        let notes = NSStackView(views: labels)
-        notes.orientation = .vertical
-        notes.alignment = .leading
-        notes.spacing = 2
-        notes.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        control.setContentHuggingPriority(.required, for: .horizontal)
-        let row = NSStackView(views: [notes, NSView(), control])
-        row.alignment = .centerY
-        return row
+        return SettingsStyle.row(labels, control: control)
     }
 
     private func volumeRow(_ title: String, _ slider: NSSlider, _ value: NSTextField) -> NSView {
-        let row = NSStackView(views: [label(title), NSView(), slider, value])
+        let caption = label(title)
+        caption.widthAnchor.constraint(equalToConstant: 116).isActive = true
+        let row = NSStackView(views: [caption, slider, value])
         row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 12
+        value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         value.alignment = .right
         value.widthAnchor.constraint(equalToConstant: 40).isActive = true
-        slider.widthAnchor.constraint(equalToConstant: 132).isActive = true
+        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
         slider.isContinuous = false
         slider.toolTip = "Above 100% boosts the signal"
         return row
     }
 
     private func card(_ title: String, _ rows: [NSView]) -> NSView {
-        let panel = PalettePanel(radius: 8)
-        let heading = label(title, muted: true)
-        heading.font = .systemFont(ofSize: 11, weight: .semibold)
-        let stack = NSStackView(views: [heading] + rows)
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 13, left: 17, bottom: 13, right: 17)
-        attach(stack, to: panel)
-        for row in stack.arrangedSubviews {
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
-        return panel
-    }
-
-    private func attach(_ child: NSView, to parent: NSView) {
-        child.translatesAutoresizingMaskIntoConstraints = false
-        parent.addSubview(child)
-        NSLayoutConstraint.activate([
-            child.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
-            child.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
-            child.topAnchor.constraint(equalTo: parent.topAnchor),
-            child.bottomAnchor.constraint(equalTo: parent.bottomAnchor),
-        ])
+        SettingsStyle.form([SettingsStyle.heading(title)] + rows)
     }
 
     private func label(_ text: String, muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: 12)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? 12 : 13)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 }

@@ -103,7 +103,8 @@ final class Toast {
 /// so it stays clear of captions at the bottom. Plain toasts never take clicks;
 /// interactive saved-screenshot toasts only accept clicks on their Finder reveal button.
 final class ToastView: NSView {
-    let pill = PalettePanel(fill: PaletteRole.surfaceRaised.color, radius: 10)
+    let pill = PalettePanel(fill: NSColor.panelTint(opacity: 0.76),
+                            border: .separatorColor, radius: 16)
     let thumbnailView = NSImageView()
     let label = NSTextField(labelWithString: "")
     let actionButton = NSButton(title: "", target: nil, action: nil)
@@ -112,12 +113,13 @@ final class ToastView: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        pill.installBackdrop()
         pill.translatesAutoresizingMaskIntoConstraints = false
         addSubview(pill)
 
         thumbnailView.imageScaling = .scaleProportionallyUpOrDown
         thumbnailView.wantsLayer = true
-        thumbnailView.layer?.cornerRadius = 4
+        thumbnailView.layer?.cornerRadius = 6
         thumbnailView.layer?.masksToBounds = true
         thumbnailView.translatesAutoresizingMaskIntoConstraints = false
         thumbnailView.isHidden = true
@@ -125,7 +127,7 @@ final class ToastView: NSView {
         thumbnailView.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         label.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        label.textColor = PaletteRole.text.color
+        label.textColor = .labelColor
         label.lineBreakMode = .byTruncatingMiddle
         label.maximumNumberOfLines = 1
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -139,7 +141,7 @@ final class ToastView: NSView {
         actionButton.action = #selector(actionClicked)
         actionButton.translatesAutoresizingMaskIntoConstraints = false
         actionButton.isHidden = true
-        actionButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        actionButton.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         let row = NSStackView(views: [thumbnailView, label, actionButton])
         row.orientation = .horizontal

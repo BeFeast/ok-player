@@ -7,18 +7,20 @@ final class MusicArtworkView: NSView {
     private let art = MusicCover()
     private let placeholder = NSImageView()
     private var drifts = false
+    var onArtworkChanged: ((CGImage?) -> Void)?
     var hasImage: Bool { art.image != nil }
 
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = 18
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         art.wantsLayer = true
         addSubview(art)
         placeholder.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 48, weight: .light))
-        placeholder.contentTintColor = .white
+            .withSymbolConfiguration(.init(pointSize: 42, weight: .regular))
+        placeholder.contentTintColor = .secondaryLabelColor
         addSubview(placeholder)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
@@ -37,16 +39,18 @@ final class MusicArtworkView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !hasImage else { return }
-        NSGradient(starting: NSColor.fromSRGB(PaletteRole.surfaceRaised.srgb.dark),
-                   ending: NSColor.fromSRGB(PaletteRole.accent.srgb.light))?.draw(in: bounds, angle: -55)
+        NSColor.controlBackgroundColor.setFill()
+        dirtyRect.fill()
     }
 
     func show(_ image: CGImage?) {
         resetMotion()
+        if hasImage != (image != nil) { superview?.needsLayout = true }
         art.image = image
+        onArtworkChanged?(image)
         art.isHidden = image == nil
         placeholder.isHidden = image != nil
-        setAccessibilityLabel(image == nil ? "Artwork unavailable" : "Embedded artwork")
+        setAccessibilityLabel(image == nil ? "Artwork unavailable" : "Album artwork")
         needsDisplay = true
     }
 
@@ -86,6 +90,39 @@ final class MusicArtworkView: NSView {
     }
 }
 
+/// Diffuse the embedded cover into the space around it. Keep just nine
+/// pixels for the backdrop and clear those at the same time as the cover.
+final class MusicBackdrop: NSView {
+    private var sample: CGImage?
+
+    func show(_ cover: CGImage?) {
+        sample = nil
+        defer { needsDisplay = true }
+        guard let cover, let context = CGContext(data: nil, width: 3, height: 3, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        context.interpolationQuality = .high
+        context.draw(cover, in: CGRect(x: 0, y: 0, width: 3, height: 3))
+        sample = context.makeImage()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let sample, let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        context.setAlpha(0.40)
+        context.interpolationQuality = .high
+        context.draw(sample, in: bounds)
+        context.restoreGState()
+        let base = NSColor.windowBackgroundColor
+        NSGradient(starting: base, ending: base.withAlphaComponent(0))?
+            .draw(from: NSPoint(x: bounds.midX, y: bounds.height * 0.36),
+                  to: NSPoint(x: bounds.midX, y: bounds.height * 0.85),
+                  options: [.drawsBeforeStartingLocation, .drawsAfterEndingLocation])
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private final class MusicCover: NSView {
     var image: CGImage? { didSet { needsDisplay = true } }
 
@@ -95,6 +132,31 @@ private final class MusicCover: NSView {
         let size = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
         context.draw(image, in: CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
                                        width: size.width, height: size.height))
+    }
+}
+
+/// Compact and Now Playing use the active profile's poster store. A video
+/// can look like audio until its first frame, so check the core's file types
+/// before requesting audio artwork without a duration.
+struct MusicArtworkLoader {
+    let posters: HistoryPosters
+    let audioExtensions: [String]
+
+    func load(_ source: MediaSource, privateSession: Bool) async -> CGImage? {
+        let path = source.location
+        guard !privateSession, source.kind == .local,
+              audioExtensions.contains((path as NSString).pathExtension.lowercased()),
+              let preview = await posters.cachedPreview(path: path, mounted: nil),
+              !Task.isCancelled else { return nil }
+        if let image = preview.image { return image }
+        // Keep native-resolution embedded pictures, including tags AVFoundation
+        // understands beyond the core's bounded metadata reader.
+        if let embedded = await EmbeddedMusicArtwork.load(source) {
+            guard !Task.isCancelled,
+                  await posters.cachedPreview(path: path, mounted: nil)?.key == preview.key else { return nil }
+            return embedded
+        }
+        return await posters.image(path: path, duration: 0, privateSession: privateSession)
     }
 }
 

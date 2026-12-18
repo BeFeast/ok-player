@@ -213,6 +213,7 @@ final class SaveVideoTests: XCTestCase {
         XCTAssertNotNil(controller.progressPanel)
         XCTAssertEqual(controller.progressPanel?.stageLabel.stringValue, "Downloading video… 45%")
         XCTAssertEqual(controller.progressPanel?.destinationLabel.stringValue, "Public Sample.mkv")
+        XCTAssertEqual(controller.progressPanel?.titleLabel.isHidden, true)
         XCTAssertEqual(controller.progressPanel?.progressBar.isIndeterminate, false)
         XCTAssertEqual(controller.progressPanel?.progressBar.doubleValue ?? -1, 45.0, accuracy: 0.001)
         XCTAssertEqual(controller.progressPanel?.cancelButton.isEnabled, true)

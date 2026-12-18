@@ -13,6 +13,9 @@ struct HistorySessionLink {
     var dispatch: (Command) -> DispatchResult
     /// The shell's current offset from UTC; the session's days and `when` labels
     /// are local to it.
+    var candidates: () -> [HistoryCandidate] = { [] }
+    var playRemote: (String, HistoryOpening, Bool) -> Void = { _, _, _ in }
+    var enqueue: (HistoryEntry) -> Void = { _ in }
     var utcOffsetSeconds: () -> Int32 = { Int32(TimeZone.current.secondsFromGMT()) }
 
     /// One history query: the session's answer, or why there is none.
@@ -64,8 +67,10 @@ extension HistoryEntry: Identifiable {
 /// With nothing listed the view shows the first-run card instead.
 @Observable
 final class ContinueWatchingModel {
-    /// How many cards the shelf asks for, as on Linux.
-    static let shelfLimit: UInt32 = 3
+    var showAll = false
+    var canExpand: Bool { entries.count > 3 }
+    var recent: Bool { entries.first?.recent == true }
+    var visible: ArraySlice<HistoryEntry> { entries.prefix(3) }
 
     private(set) var entries: [HistoryEntry] = []
     private(set) var privateSession = false
@@ -79,6 +84,7 @@ final class ContinueWatchingModel {
     @ObservationIgnored var onOpenFile: () -> Void = {}
     /// The Open URL button.
     @ObservationIgnored var onOpenURL: () -> Void = {}
+    @ObservationIgnored var onOpenLibrary: (() -> Void)?
     /// The History button beside the cards.
     @ObservationIgnored var onShowHistory: () -> Void = {}
     @ObservationIgnored var onShowSettings: () -> Void = {}
@@ -99,10 +105,13 @@ final class ContinueWatchingModel {
 
     /// Ask the session for the shelf again.
     func refresh() {
-        let query = HistoryQuery.welcomeShelf(limit: Self.shelfLimit, utcOffsetSeconds: session.utcOffsetSeconds())
+        let query = HistoryQuery.continueWatching(limit: UInt32.max, utcOffsetSeconds: session.utcOffsetSeconds(),
+                                                  remote: session.candidates())
         switch session.history(query) {
         case .success(.welcomeShelf(let privateSession, let entries)):
-            self.entries = showsKaraokeBadge ? entries : entries.map { var entry = $0; entry.karaoke = nil; return entry }
+            let allowed = privateSession ? [] : entries
+            if allowed.count <= 3 { showAll = false }
+            self.entries = showsKaraokeBadge ? allowed : allowed.map { var entry = $0; entry.karaoke = nil; return entry }
             self.privateSession = privateSession
             onPrivacyChanged(privateSession)
             problem = nil
@@ -115,9 +124,43 @@ final class ContinueWatchingModel {
         }
     }
 
+    func onBrowseLibrary() {
+        guard !privateSession else { return }
+        onOpenLibrary?()
+    }
+
+    /// History routes can disappear while a menu is open. Resolve again at click time.
+    func showDetails(_ entry: HistoryEntry, in library: JellyfinLibrary) {
+        guard !privateSession, !library.privateSession, !library.applyingVisibility,
+              let id = entry.remoteId, let item = library.remoteViewing(id),
+              entries.contains(where: { $0.remoteId == id }), let onOpenLibrary else { return }
+        onOpenLibrary()
+        guard library.remoteViewing(id) == item else { return }
+        library.selectViewing(item)
+    }
+
     /// A click on a card.
-    func resume(_ entry: HistoryEntry) {
-        opener(entry.source, HistoryOpening.resume.resumeFrom)
+    func resume(_ entry: HistoryEntry, preview: Bool = false) {
+        guard !privateSession, entry.isAvailable else { return }
+        if let remote = entry.remoteId { session.playRemote(remote, .resume, preview) }
+        else { opener(entry.source, preview ? entry.previewFrom : nil) }
+    }
+
+    func enqueue(_ entry: HistoryEntry) {
+        guard !privateSession else { return }
+        session.enqueue(entry)
+    }
+
+    func hide(_ entry: HistoryEntry) {
+        guard !privateSession else { return }
+        let action: HistoryAction
+        if let id = entry.remoteId {
+            action = .setRemoteHidden(id: entry.seriesId ?? id, updatedAtUnix: entry.updatedAtUnix,
+                                      fromHistory: false, hidden: true)
+        } else { action = .setContinueHidden(source: entry.source, hidden: true) }
+        let reply = session.dispatch(.history(action: action))
+        refresh()
+        if let failure = HistoryPageModel.failure(of: reply) { problem = failure }
     }
 
     /// The card's Open in Karaoke: the file opens and plays its cached karaoke result.
@@ -151,6 +194,64 @@ final class HistoryPageModel {
 
     /// The search field's text. Each change asks the session again.
     private(set) var search = ""
+    private(set) var category: HistoryCategory?
+    enum Facet: String, CaseIterable {
+        case device = "Device", source = "Source", date = "Date"
+        var options: [String] {
+            switch self {
+            case .device: return ["TV", "Mac"]
+            case .source: return ["Jellyfin", "Local", "YouTube"]
+            case .date: return ["Today", "Yesterday"]
+            }
+        }
+    }
+    private(set) var filters: [Facet: String] = [:]
+    var showMoreFilters = false
+    var prefersCovers = false
+    var anchor: String?
+    var scrollTarget: String?
+    func restoreSelection() { scrollTarget = anchor; anchor = nil }
+    var expanded: Set<String> = []
+    @ObservationIgnored var onRetentionChanged: (Int) -> Void = { _ in }
+
+    func setCategory(_ selected: HistoryCategory?) {
+        guard category != selected else { return }
+        category = selected
+        anchor = nil
+        limit = pageSize
+        refresh()
+    }
+
+    func setFilter(_ facet: Facet, to value: String?) {
+        guard filters[facet] != value else { return }
+        filters[facet] = value
+        anchor = nil
+        limit = pageSize
+        refresh()
+    }
+
+    func clearFilters() {
+        category = nil
+        filters.removeAll()
+        search = ""
+        anchor = nil
+        limit = pageSize
+        refresh()
+    }
+
+    func resetBrowsing() {
+        search = ""
+        filters.removeAll()
+        showMoreFilters = false
+        anchor = nil
+        category = nil
+        scrollTarget = nil
+        expanded = []
+        notice = nil
+        summary = ""
+        content = .empty
+        limit = pageSize
+    }
     private(set) var content = Content.loading
     private(set) var privateSession = false
     /// Set once the user clears history until a new item is recorded.
@@ -217,6 +318,7 @@ final class HistoryPageModel {
     func setSearch(_ text: String) {
         guard text != search else { return }
         search = text
+        anchor = nil
         limit = pageSize
         refresh()
     }
@@ -229,12 +331,24 @@ final class HistoryPageModel {
 
     /// Ask the session for the page again, for the current search.
     func refresh() {
-        let search = self.search
-        let query = HistoryQuery.pageWindow(search: search, utcOffsetSeconds: session.utcOffsetSeconds(), limit: limit)
+        let terms = Facet.allCases.compactMap { facet -> String? in
+            guard let value = filters[facet] else { return nil }
+            return facet == .source && value == "YouTube" ? "source:youtube" : value
+        }
+        let search = ([self.search] + terms)
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        let query = HistoryQuery.timeline(search: search, utcOffsetSeconds: session.utcOffsetSeconds(), limit: limit,
+                                          category: category, remote: session.candidates())
         switch session.history(query) {
         case .success(.page(let privateSession, let readFailed, let unreadableCopy, let summary, let endCap, let sections)):
             self.privateSession = privateSession
             onPrivacyChanged(privateSession)
+            if privateSession {
+                resetBrowsing()
+                self.endCap = ""
+                readFailure = nil
+                return
+            }
             self.summary = summary
             self.endCap = endCap
             readFailure = readFailed ? Self.readFailureText(unreadableCopy: unreadableCopy) : nil
@@ -262,6 +376,7 @@ final class HistoryPageModel {
         onPrivacyChanged(privateSession)
         self.retention = retention
         retentionOptions = options.isEmpty ? HistoryRetention.defaultOptions : options
+        onRetentionChanged(Int(retentionOptions.first { $0.retention == retention }?.days ?? 0))
         self.cleared = cleared
         self.entryCount = entryCount
     }
@@ -271,10 +386,38 @@ final class HistoryPageModel {
         refresh()
     }
 
-    func open(_ entry: HistoryEntry, _ opening: HistoryOpening) {
-        guard entry.isAvailable else { return }
+    func open(_ entry: HistoryEntry, _ opening: HistoryOpening, preview: Bool = false) {
+        guard !privateSession, entry.isAvailable else { return }
         notice = nil
-        opener(entry.source, opening.resumeFrom)
+        anchor = entry.id
+        if let remote = entry.remoteId { session.playRemote(remote, opening, preview) }
+        else { opener(entry.source, preview ? entry.previewFrom : opening.resumeFrom) }
+    }
+
+    func enqueue(_ entry: HistoryEntry) {
+        if !privateSession { session.enqueue(entry) }
+    }
+
+    func changeCategory(_ entry: HistoryEntry, to category: HistoryCategory?) {
+        guard !privateSession, entry.remoteId == nil else { return }
+        apply(.setCategory(source: entry.source, category: category))
+    }
+
+    func hide(_ entry: HistoryEntry, fromHistory: Bool) {
+        guard !privateSession else { return }
+        if let id = entry.remoteId {
+            apply(.setRemoteHidden(id: fromHistory ? id : (entry.seriesId ?? id), updatedAtUnix: entry.updatedAtUnix,
+                                   fromHistory: fromHistory, hidden: fromHistory || entry.hiddenFromContinue != true))
+        } else if fromHistory {
+            apply(.setHistoryHidden(source: entry.source, hidden: true))
+        } else {
+            apply(.setContinueHidden(source: entry.source, hidden: entry.hiddenFromContinue != true))
+        }
+    }
+
+    private func apply(_ action: HistoryAction) {
+        notice = Self.failure(of: session.dispatch(.history(action: action)))
+        refresh()
     }
 
     /// Open in Karaoke, offered only on rows with a cached karaoke result. The session opens
@@ -306,7 +449,7 @@ final class HistoryPageModel {
 
     /// Only online URLs offer Save Video….
     func canSaveVideo(_ entry: HistoryEntry) -> Bool {
-        entry.source.kind == .url
+        entry.remoteId == nil && entry.source.kind == .url
     }
 
     /// Trigger explicit Save Video for an online History entry.
@@ -407,7 +550,7 @@ final class HistoryPageModel {
 
     /// What went wrong with a history command, or `nil` when it was carried out or
     /// there was nothing to change.
-    private static func failure(of reply: DispatchResult) -> String? {
+    static func failure(of reply: DispatchResult) -> String? {
         switch reply {
         case .history(.done), .history(.unchanged): return nil
         case .history(.failed(let message)), .rejected(_, let message), .failed(_, let message): return message

@@ -407,6 +407,7 @@ struct PlayerState {
     /// Export Clip: okp-session's clip export coordinator owns the job; this shell presents it.
     clip_export: ClipExportRuntime,
     url_resolver: ShellUrlResolver,
+    resolved_playback: okp_session::url_resolve::ResolvedPlayback,
     /// Resolved stream identity for matching engine events. History keeps the page URL.
     resolved_engine_url: Option<String>,
     resolved_url_title: Option<String>,

@@ -11,7 +11,10 @@ final class StatusOverlay: NSView {
     /// Takes keyboard focus back from the card: the video view.
     weak var focusReturn: NSView?
 
-    let progressPanel = PalettePanel(radius: 12)
+    // Keep the same contrast over black, white and moving video, even when
+    // there is no frame for a visual effect view to sample.
+    let progressPanel = PalettePanel(fill: PaletteRole.surface.overVideo,
+                                     border: PaletteRole.border.overVideo, radius: 16)
     let spinner = NSProgressIndicator()
     let progressLabel = NSTextField(labelWithString: "")
     let elapsedLabel = NSTextField(labelWithString: "")
@@ -21,10 +24,22 @@ final class StatusOverlay: NSView {
     private var thumbnailURL: URL?
     private var thumbnailTask: Task<Void, Never>?
     private let thumbnailSession = URLSession(configuration: .ephemeral)
-    let cardPanel = PalettePanel(radius: 14)
+    let cardPanel = PalettePanel(fill: NSColor.panelTint(opacity: 0.82),
+                                 border: .separatorColor, radius: 18)
     let iconView = NSImageView()
     let titleLabel = NSTextField(labelWithString: "")
-    let sourceLabel = NSTextField(labelWithString: "")
+    let sourceLabel = NSTextField(wrappingLabelWithString: "")
+    private let pathScroll = NSScrollView()
+    private var pathHeight: NSLayoutConstraint!
+    private var preferredWidth: NSLayoutConstraint!
+    private lazy var heading = NSStackView(views: [iconView, titleLabel, NSView()])
+    private(set) var revealButton = NSButton()
+    private(set) var forgetButton = NSButton()
+    private(set) var closeButton = NSButton()
+    var isCurrentFailure: (FailureCard) -> Bool = { _ in false }
+    var onReveal: ((MediaSource) -> String?)?
+    var onForget: ((MediaSource) -> String?)?
+    var onClose: ((MediaSource) -> String?)?
     let messageLabel = NSTextField(wrappingLabelWithString: "")
     let buttonRow = NSStackView()
     private(set) var display = StatusDisplay.clear
@@ -33,6 +48,9 @@ final class StatusOverlay: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        progressPanel.wantsLayer = true
+        progressPanel.appearance = NSAppearance(named: .darkAqua)
+        cardPanel.installBackdrop()
         buildProgress()
         buildCard()
         progressPanel.isHidden = true
@@ -67,7 +85,7 @@ final class StatusOverlay: NSView {
             progressPanel.isHidden = false
             cardPanel.isHidden = true
         case .urlOpening(let view):
-            progressLabel.stringValue = view.label
+            progressLabel.stringValue = view.progress.step == .openingStream ? "Loading…" : view.label
             showUrlDetails(view)
             progressPanel.isHidden = false
             cardPanel.isHidden = true
@@ -76,8 +94,18 @@ final class StatusOverlay: NSView {
         case .shellFailure(let message):
             showCard(title: StatusRules.shellFailureTitle, message: message, detail: nil, actions: [])
         }
-        if wasProgressHidden != progressPanel.isHidden {
-            if progressPanel.isHidden { spinner.stopAnimation(nil) } else { spinner.startAnimation(nil) }
+        if progressPanel.isHidden {
+            progressLabel.stringValue = ""
+            if !wasProgressHidden { spinner.stopAnimation(nil) }
+        } else if wasProgressHidden {
+            spinner.startAnimation(nil)
+            // Announce the wait once. The static text remains available to
+            // VoiceOver as the session updates its percentage or elapsed time.
+            if window?.isVisible == true {
+                NSAccessibility.post(element: progressLabel, notification: .announcementRequested,
+                                     userInfo: [.announcement: progressLabel.stringValue,
+                                                .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            }
         }
     }
 
@@ -121,9 +149,20 @@ final class StatusOverlay: NSView {
     private func showCard(title: String, message: String, detail: String?, actions: [FailureActionView]) {
         titleLabel.stringValue = title
         messageLabel.stringValue = message
-        sourceLabel.stringValue = detail?.components(separatedBy: .newlines).dropFirst().first ?? ""
-        sourceLabel.toolTip = detail
-        sourceLabel.isHidden = detail == nil
+        let local = localFailure
+        sourceLabel.stringValue = local?.location ?? detail?.components(separatedBy: .newlines).dropFirst().first ?? ""
+        sourceLabel.toolTip = sourceLabel.stringValue
+        pathScroll.isHidden = sourceLabel.stringValue.isEmpty
+        preferredWidth.constant = local == nil ? 420 : 680
+        // A mouse-up from the previous card must never target its replacement.
+        for button in [closeButton, revealButton, forgetButton] { button.removeFromSuperview() }
+        if case .failure = display {
+            closeButton = fileButton("Close Media", symbol: "xmark")
+            closeButton.isBordered = false
+            heading.addArrangedSubview(closeButton)
+        } else {
+            closeButton.isHidden = true
+        }
         for (_, button) in buttons { button.removeFromSuperview() }
         buttons = actions.enumerated().map { index, view -> (action: FailureAction, button: NSButton) in
             // The first action is the card's primary one (Retry).
@@ -131,12 +170,86 @@ final class StatusOverlay: NSView {
                 ? AccentButton(label: view.label, target: self, action: #selector(pressed(_:)))
                 : NSButton(title: view.label, target: self, action: #selector(pressed(_:)))
             button.tag = index
+            if view.action == .copyDetails {
+                button.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+                button.imagePosition = .imageOnly
+                button.setAccessibilityLabel(view.label)
+                button.toolTip = view.label
+            }
             buttonRow.addArrangedSubview(button)
             return (action: view.action, button: button)
         }
-        buttonRow.isHidden = buttons.isEmpty
+        if local != nil {
+            revealButton = fileButton("Show in Finder", symbol: "folder")
+            forgetButton = fileButton("Remove from History", symbol: "clock.badge.xmark")
+            forgetButton.toolTip = "Remove from History and close. The file stays on disk."
+            buttonRow.addArrangedSubview(revealButton)
+            buttonRow.addArrangedSubview(forgetButton)
+        }
+        updatePathLayout()
+        pathScroll.contentView.scroll(to: .zero)
+        buttonRow.isHidden = buttons.isEmpty && local == nil
         progressPanel.isHidden = true
         cardPanel.isHidden = false
+    }
+
+    private var localFailure: MediaSource? {
+        guard case .failure(let card) = display, card.source.kind == .local else { return nil }
+        return card.source
+    }
+
+    private func fileButton(_ title: String, symbol: String) -> NSButton {
+        let button = NSButton(title: title, target: self, action: #selector(handleFileAction(_:)))
+        button.toolTip = title
+        button.setAccessibilityLabel(title)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
+        button.imagePosition = .imageOnly
+        button.bezelStyle = .rounded
+        return button
+    }
+
+    @objc private func handleFileAction(_ sender: NSButton) {
+        guard case .failure(let card) = display else { return }
+        let handler: ((MediaSource) -> String?)?
+        if sender === closeButton {
+            handler = onClose
+        } else if sender === revealButton, localFailure != nil {
+            handler = onReveal
+        } else if sender === forgetButton, localFailure != nil {
+            handler = onForget
+        } else {
+            return
+        }
+        guard canAct(on: card) else { return }
+        guard let handler else {
+            messageLabel.stringValue = "This action is unavailable."
+            return
+        }
+        // Ordinary toasts are suppressed while a failure is on screen.
+        if let error = handler(card.source), display == .failure(card) { messageLabel.stringValue = error }
+    }
+
+    override func layout() {
+        if !cardPanel.isHidden { updatePathLayout() }
+        super.layout()
+    }
+
+    private func updatePathLayout() {
+        let width = max(1, min(preferredWidth.constant, bounds.width - 32) - 40)
+        let compact = width < 540
+        for button in [revealButton, forgetButton] {
+            let position: NSControl.ImagePosition = compact ? .imageOnly : .imageLeading
+            if button.imagePosition != position { button.imagePosition = position }
+        }
+        guard !pathScroll.isHidden else { return }
+        let textWidth = max(1, width - 16)
+        let size = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+        let required = ceil(sourceLabel.cell?.cellSize(forBounds: NSRect(origin: .zero, size: size)).height ?? 16)
+        let height = min(required, max(30, min(144, bounds.height - 232)))
+        if pathHeight.constant != height { pathHeight.constant = height }
+        let frameSize = NSSize(width: textWidth, height: required)
+        if sourceLabel.frame.size != frameSize { sourceLabel.setFrameSize(frameSize) }
     }
 
     private func returnFocus(leavingUrlOpen: Bool) {
@@ -153,8 +266,19 @@ final class StatusOverlay: NSView {
     }
 
     @objc private func pressed(_ sender: NSButton) {
-        guard case .failure(let card) = display, buttons.indices.contains(sender.tag) else { return }
+        guard case .failure(let card) = display, buttons.indices.contains(sender.tag),
+              buttons[sender.tag].button === sender, canAct(on: card) else { return }
         onAction?(buttons[sender.tag].action, card)
+    }
+
+    // A click can arrive after playback advances but before AppKit gets the
+    // next batch. Even Copy details must still belong to the current failure.
+    private func canAct(on card: FailureCard) -> Bool {
+        guard isCurrentFailure(card) else {
+            messageLabel.stringValue = "Playback changed. No action was taken."
+            return false
+        }
+        return true
     }
 
     // MARK: Layout
@@ -163,22 +287,30 @@ final class StatusOverlay: NSView {
         progressPanel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(progressPanel)
         spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
-        progressLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        spinner.controlSize = .regular
+        spinner.isIndeterminate = true
+        spinner.isDisplayedWhenStopped = true
+        spinner.setAccessibilityElement(false)
+        progressLabel.setAccessibilityElement(true)
+        progressLabel.setAccessibilityRole(.staticText)
+        progressLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
         progressLabel.textColor = PaletteRole.text.color
         progressLabel.lineBreakMode = .byWordWrapping
         progressLabel.maximumNumberOfLines = 2
         progressLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        elapsedLabel.textColor = PaletteRole.textMuted.color
+        elapsedLabel.textColor = .secondaryLabelColor
         elapsedLabel.isHidden = true
         progressTitle.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
-        progressTitle.textColor = PaletteRole.text.color
+        progressTitle.textColor = .labelColor
         progressTitle.lineBreakMode = .byTruncatingTail
         progressTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         progressTitle.isHidden = true
         progressThumbnail.imageScaling = .scaleProportionallyUpOrDown
+        progressThumbnail.wantsLayer = true
+        progressThumbnail.layer?.cornerRadius = 8
+        progressThumbnail.layer?.cornerCurve = .continuous
+        progressThumbnail.layer?.masksToBounds = true
         progressThumbnail.isHidden = true
         cancelButton.bezelStyle = .rounded
         cancelButton.target = self
@@ -188,64 +320,100 @@ final class StatusOverlay: NSView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 10
-        let column = NSStackView(views: [progressThumbnail, progressTitle, row, cancelButton])
+        let column = NSStackView(views: [progressTitle, row])
         column.orientation = .vertical
-        column.alignment = .centerX
-        column.spacing = 8
-        column.translatesAutoresizingMaskIntoConstraints = false
-        progressPanel.addSubview(column)
+        column.alignment = .leading
+        column.spacing = 5
+        let content = NSStackView(views: [progressThumbnail, column, cancelButton])
+        content.orientation = .horizontal
+        content.alignment = .centerY
+        content.spacing = 12
+        content.translatesAutoresizingMaskIntoConstraints = false
+        progressPanel.addSubview(content)
+        // The OSC is 104 points high and 14 points from the bottom. Leave
+        // another 8 points even when the player is at its minimum height.
+        positionAboveTransport(progressPanel, clearance: 126)
         NSLayoutConstraint.activate([
-            progressPanel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            progressPanel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            progressPanel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
+            spinner.widthAnchor.constraint(equalToConstant: 20),
+            spinner.heightAnchor.constraint(equalToConstant: 20),
+            row.widthAnchor.constraint(equalTo: column.widthAnchor),
             progressPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
-            column.topAnchor.constraint(equalTo: progressPanel.topAnchor, constant: 10),
-            column.bottomAnchor.constraint(equalTo: progressPanel.bottomAnchor, constant: -10),
-            column.leadingAnchor.constraint(equalTo: progressPanel.leadingAnchor, constant: 14),
-            column.trailingAnchor.constraint(equalTo: progressPanel.trailingAnchor, constant: -16),
-            progressThumbnail.widthAnchor.constraint(equalToConstant: 144),
-            progressThumbnail.heightAnchor.constraint(equalToConstant: 81),
+            content.topAnchor.constraint(equalTo: progressPanel.topAnchor, constant: 14),
+            content.bottomAnchor.constraint(equalTo: progressPanel.bottomAnchor, constant: -14),
+            content.leadingAnchor.constraint(equalTo: progressPanel.leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: progressPanel.trailingAnchor, constant: -16),
+            progressThumbnail.widthAnchor.constraint(equalToConstant: 96),
+            progressThumbnail.heightAnchor.constraint(equalToConstant: 54),
+        ])
+    }
+
+    private func positionAboveTransport(_ panel: NSView, clearance gap: CGFloat = 98) {
+        // Center on the film when there is space. Give the controls room at
+        // the window floor, keeping the top of a longer error on-screen.
+        let center = panel.centerYAnchor.constraint(equalTo: centerYAnchor)
+        center.priority = .defaultLow
+        let clearance = panel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -gap)
+        clearance.priority = .defaultHigh
+        let top = panel.topAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.topAnchor, constant: 6)
+        top.priority = .init(900)
+        NSLayoutConstraint.activate([
+            panel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            panel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
+            center, clearance, top,
         ])
     }
 
     private func buildCard() {
         cardPanel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(cardPanel)
-        iconView.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Error")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 26, weight: .regular))
-        iconView.contentTintColor = PaletteRole.danger.color
-        titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = PaletteRole.text.color
-        titleLabel.alignment = .center
+        iconView.image = NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: "Error")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold))
+        iconView.contentTintColor = .systemOrange
+        titleLabel.font = NSFont.systemFont(ofSize: 19, weight: .bold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         messageLabel.font = NSFont.systemFont(ofSize: 13)
-        messageLabel.textColor = PaletteRole.textMuted.color
-        messageLabel.alignment = .center
-        messageLabel.preferredMaxLayoutWidth = 360
+        messageLabel.textColor = .labelColor
+        messageLabel.alignment = .left
+        messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         sourceLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        sourceLabel.textColor = PaletteRole.textMuted.color
-        sourceLabel.lineBreakMode = .byTruncatingMiddle
-        sourceLabel.maximumNumberOfLines = 1
-        sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sourceLabel.textColor = .secondaryLabelColor
+        sourceLabel.isSelectable = true
+        sourceLabel.maximumNumberOfLines = 0
+        sourceLabel.lineBreakMode = .byCharWrapping
+        sourceLabel.drawsBackground = false
+        pathScroll.drawsBackground = false
+        pathScroll.hasVerticalScroller = true
+        pathScroll.autohidesScrollers = true
+        pathScroll.documentView = sourceLabel
+        pathHeight = pathScroll.heightAnchor.constraint(equalToConstant: 16)
+        preferredWidth = cardPanel.widthAnchor.constraint(equalToConstant: 420)
+        // Hidden cards still participate in layout. Let the next video's window fit win.
+        preferredWidth.priority = .init(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 10)
         buttonRow.orientation = .horizontal
         buttonRow.spacing = 8
-        let column = NSStackView(views: [iconView, titleLabel, messageLabel, sourceLabel, buttonRow])
+        heading.orientation = .horizontal
+        heading.alignment = .centerY
+        heading.spacing = 8
+        let column = NSStackView(views: [heading, messageLabel, pathScroll, buttonRow])
         column.orientation = .vertical
-        column.alignment = .centerX
-        column.spacing = 8
-        column.setCustomSpacing(14, after: messageLabel)
+        column.alignment = .leading
+        column.spacing = 6
+        column.setCustomSpacing(10, after: heading)
+        column.setCustomSpacing(12, after: pathScroll)
         column.translatesAutoresizingMaskIntoConstraints = false
         cardPanel.addSubview(column)
+        positionAboveTransport(cardPanel)
         NSLayoutConstraint.activate([
-            cardPanel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            cardPanel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            cardPanel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
-            cardPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
-            column.topAnchor.constraint(equalTo: cardPanel.topAnchor, constant: 18),
-            column.bottomAnchor.constraint(equalTo: cardPanel.bottomAnchor, constant: -16),
+            preferredWidth, pathHeight,
+            heading.widthAnchor.constraint(equalTo: column.widthAnchor),
+            column.topAnchor.constraint(equalTo: cardPanel.topAnchor, constant: 14),
+            column.bottomAnchor.constraint(equalTo: cardPanel.bottomAnchor, constant: -14),
             column.leadingAnchor.constraint(equalTo: cardPanel.leadingAnchor, constant: 20),
             column.trailingAnchor.constraint(equalTo: cardPanel.trailingAnchor, constant: -20),
-            messageLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
-            sourceLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
+            messageLabel.widthAnchor.constraint(equalTo: column.widthAnchor),
+            pathScroll.widthAnchor.constraint(equalTo: column.widthAnchor),
         ])
     }
 }

@@ -1,0 +1,318 @@
+use super::*;
+
+type Reply = (u16, Vec<u8>, &'static str);
+const PROBE: &str = "Content-Range: bytes 0-0/8\r\nETag: \"song\"\r\n";
+const READ: &str = "Content-Range: bytes 0-7/8\r\nETag: \"song\"\r\n";
+
+fn item(n: u32) -> String {
+    format!("{n:032x}")
+}
+
+fn page(rows: Vec<Value>) -> Reply {
+    (
+        200,
+        json!({"Items":rows,"TotalRecordCount":rows.len()})
+            .to_string()
+            .into_bytes(),
+        "",
+    )
+}
+
+fn catalogue() -> Vec<Reply> {
+    vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        page(vec![
+            json!({"Id":item(1),"Name":"Studio","Type":"CollectionFolder","CollectionType":"music"}),
+        ]),
+        page(vec![
+            json!({"Id":item(2),"Name":"Dawn","Type":"MusicAlbum","ParentId":item(1)}),
+            json!({"Id":item(6),"Name":"Dusk","Type":"MusicAlbum","ParentId":item(1)}),
+        ]),
+        page(vec![
+            json!({"Id":item(3),"Name":"Overture","Type":"Audio","ParentId":item(2),"IndexNumber":1}),
+            json!({"Id":item(4),"Name":"Finale","Type":"Audio","ParentId":item(2),"IndexNumber":2}),
+        ]),
+    ]
+}
+
+fn browse(client: &mut Jellyfin, album: u32) -> Value {
+    request(
+        client,
+        json!({"action":"children","root":item(1),"parent":item(album),"music":true}),
+    )
+}
+
+fn album(address: &str) -> Jellyfin {
+    let mut client = Jellyfin::default();
+    login(&mut client, address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    assert_eq!(browse(&mut client, 1)["entries"][0]["title"], "Dawn");
+    assert_eq!(browse(&mut client, 2)["entries"][0]["title"], "Overture");
+    client
+}
+
+fn source() -> Value {
+    json!({
+        "Id":ID,"Container":"flac","Protocol":"File","SupportsDirectPlay":true,
+        "MediaStreams":[{"Type":"Audio","Codec":"flac","Index":0}],
+        "Path":"/private/music.flac","DirectStreamUrl":"https://untrusted.invalid/music"
+    })
+}
+
+fn info(sources: Vec<Value>) -> Reply {
+    (
+        200,
+        json!({"MediaSources":sources}).to_string().into_bytes(),
+        "",
+    )
+}
+
+fn play(root: u32, album: u32, song: u32) -> Value {
+    json!({"action":"playmusic","root":item(root),"parent":item(album),"id":item(song)})
+}
+
+fn prepare(client: &mut Jellyfin, song: u32) -> String {
+    let reply = request(client, play(1, 2, song));
+    assert_eq!(reply["canResume"], false, "{reply}");
+    let stream = reply["stream"].as_str().unwrap();
+    assert!(is_direct_play(stream) && stream.ends_with("/Music.flac"));
+    for secret in ["private", "untrusted", ID, &item(song)] {
+        assert!(!reply.to_string().contains(secret));
+    }
+    stream.to_owned()
+}
+
+#[test]
+fn music_reads_authenticated_originals_while_browsing_another_album() {
+    let mut replies = catalogue();
+    replies.extend([
+        info(vec![source()]),
+        (206, vec![b'f'], PROBE),
+        page(vec![
+            json!({"Id":item(7),"Name":"Moonlight","Type":"Audio","ParentId":item(6)}),
+        ]),
+        info(vec![source()]),
+        (206, vec![b'f'], PROBE),
+        (206, b"fLaC1234".to_vec(), READ),
+        (206, b"fLaC5678".to_vec(), READ),
+        (403, vec![], ""),
+    ]);
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    for invalid in [play(9, 2, 3), play(1, 6, 3), play(1, 2, 7), play(1, 1, 2)] {
+        assert!(request(&mut client, invalid)["error"].is_string());
+    }
+    assert!(request(&mut client, json!({"action":"play","id":item(3)}))["error"].is_string());
+    let first = prepare(&mut client, 3);
+    assert_eq!(browse(&mut client, 6)["entries"][0]["title"], "Moonlight");
+    let next = prepare(&mut client, 4);
+    assert_eq!(direct_play_title(&first).as_deref(), Some("Overture"));
+    assert_eq!(direct_play_title(&next).as_deref(), Some("Finale"));
+    assert!(!has_trickplay_source(&first));
+    assert_eq!(initial_tracks(&first), [("vid", "no".to_owned())]);
+    let mut audio = DirectStream::open(&first).unwrap();
+    assert!(DirectStream::open(&first).is_none());
+    assert!(ClipSource::current(&first).is_none() && !has_trickplay_source(&first));
+    assert_eq!(audio.read_chunk(4).unwrap(), b"fLaC");
+    let mut upcoming = DirectStream::open(&next).unwrap();
+    assert_eq!(upcoming.read_chunk(8).unwrap(), b"fLaC5678");
+    assert_eq!(audio.read_chunk(4).unwrap(), b"1234");
+    assert!(audio.seek_to(5));
+    assert_eq!(audio.read_chunk(3).unwrap(), b"234");
+    assert_eq!(browse(&mut client, 6)["accessDenied"], true);
+    assert!(audio.seek_to(0) && audio.read_chunk(1).is_err());
+    assert!(upcoming.seek_to(0) && upcoming.read_chunk(1).is_err());
+    assert!(request(&mut client, play(1, 2, 3))["error"].is_string());
+    let calls = calls.join().unwrap();
+    assert!(
+        calls[1..]
+            .iter()
+            .all(|c| c.line.starts_with("GET ") && !c.line.contains("private"))
+    );
+    for (n, song) in [(5, 3), (8, 4), (9, 3), (10, 4)] {
+        let call = &calls[n];
+        assert!(
+            call.line
+                .starts_with(&format!("GET /jf/Audio/{}/stream?", item(song)))
+        );
+        assert!(
+            call.line.contains("static=true") && call.line.contains(&format!("mediaSourceId={ID}"))
+        );
+        assert!(call.auth.contains("private-token"));
+        assert_eq!(call.range, if n < 9 { "bytes=0-0" } else { "bytes=0-7" });
+        if n >= 9 {
+            assert_eq!(call.validator, "\"song\"");
+        }
+    }
+}
+
+#[test]
+fn dismissing_an_album_retires_only_its_pending_reader() {
+    let mut replies = catalogue();
+    for _ in 0..2 {
+        replies.extend([info(vec![source()]), (206, vec![b'f'], PROBE)]);
+    }
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    let first = prepare(&mut client, 3);
+    let next = prepare(&mut client, 4);
+    discard_music_stream(&first);
+    assert!(DirectStream::open(&first).is_none());
+    assert!(DirectStream::open(&next).is_some());
+    calls.join().unwrap();
+}
+
+#[test]
+fn music_keeps_only_two_pending_grants_and_revokes_them_on_policy_change() {
+    let mut replies = catalogue();
+    for _ in 0..3 {
+        replies.extend([info(vec![source()]), (206, vec![b'f'], PROBE)]);
+    }
+    replies.push(page(vec![]));
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    let stale = prepare(&mut client, 3);
+    let first = prepare(&mut client, 3);
+    let next = prepare(&mut client, 4);
+    assert_ne!(first, stale);
+    assert!(DirectStream::open(&stale).is_none());
+    assert!(DirectStream::open(&first).is_some());
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    assert!(DirectStream::open(&next).is_none());
+    calls.join().unwrap();
+}
+
+#[test]
+fn music_rejects_changed_edition_unsafe_source_redirect_and_non_range_reply() {
+    let mut replies = catalogue();
+    let mut invalid = source();
+    invalid["Id"] = "../private".into();
+    let mut remote = source();
+    remote["IsRemote"] = true.into();
+    let mut external = source();
+    external["MediaStreams"][0]["IsExternal"] = true.into();
+    replies.extend([
+        info(vec![invalid]),
+        info(vec![remote]),
+        info(vec![external]),
+        info(vec![source(), source()]),
+        info(vec![source()]),
+        (307, vec![], ""),
+        info(vec![source()]),
+        (200, vec![0], ""),
+        info(vec![source()]),
+        (206, vec![b'f'], PROBE),
+        (
+            206,
+            b"fLaC1234".to_vec(),
+            "Content-Range: bytes 0-7/8\r\nETag: \"changed\"\r\n",
+        ),
+    ]);
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    for _ in 0..6 {
+        let reply = request(&mut client, play(1, 2, 3));
+        assert!(reply["error"].is_string() && reply["stream"].is_null());
+        assert!(!reply.to_string().contains("private"));
+    }
+    let uri = prepare(&mut client, 3);
+    assert!(DirectStream::open(&uri).unwrap().read_chunk(8).is_err());
+    calls.join().unwrap();
+}
+
+#[test]
+fn saved_album_uses_edited_order_and_revalidates_each_audio_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies = catalogue();
+    replies[0].1 = serde_json::to_vec(&json!({
+        "User":{"Id":item(91),"Name":"Viewer"},"ServerId":item(92),"AccessToken":"private-token"
+    }))
+    .unwrap();
+    let rows = || {
+        page(vec![
+            json!({"Id":item(3),"Name":"Overture","Type":"Audio","MediaSources":[source()]}),
+            json!({"Id":item(4),"Name":"Finale","Type":"Audio","MediaSources":[source()]}),
+        ])
+    };
+    let mut other = source();
+    other["Id"] = "different".into();
+    replies.extend([
+        rows(),
+        rows(),
+        info(vec![source()]),
+        (206, vec![b'f'], PROBE),
+        (206, b"fLaC5678".to_vec(), READ),
+        info(vec![source()]),
+        (206, vec![b'f'], PROBE),
+        (206, b"fLaC1234".to_vec(), READ),
+        info(vec![other]),
+    ]);
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,
+        "private_libraries":[],"viewing":{"directory":dir.path()}}),
+    );
+    browse(&mut client, 1);
+    browse(&mut client, 2);
+    let capture = request(
+        &mut client,
+        json!({"action":"captureplaylist","streams":[],
+        "album":{"root":item(1),"parent":item(2),"tracks":[item(4),item(3),item(4)]}}),
+    );
+    let entries = capture["playlistEntries"].as_array().unwrap();
+    assert_eq!(entries[0]["label"], "Finale");
+    assert_eq!(entries[1]["label"], "Overture");
+    assert_eq!(entries[2], entries[0]);
+    assert!(!capture.to_string().contains("untrusted"));
+    let pins = entries.iter().map(|row| &row["source"]).collect::<Vec<_>>();
+    let prepared = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":pins}),
+    );
+    let first = prepared["playlistStreams"][0].as_str().unwrap();
+    let second = prepared["playlistStreams"][1].as_str().unwrap();
+    let repeated = prepared["playlistStreams"][2].as_str().unwrap();
+    request(
+        &mut client,
+        json!({"action":"activateplaylist","batch":prepared["playlistBatch"]}),
+    );
+    assert_eq!(initial_tracks(first), [("vid", "no".into())]);
+    let mut audio = DirectStream::open(first).unwrap();
+    assert_eq!(audio.read_chunk(4).unwrap(), b"fLaC");
+    assert!(ClipSource::current(first).is_none());
+    let mut next = DirectStream::open(second).unwrap();
+    assert_eq!(next.read_chunk(8).unwrap(), b"fLaC1234");
+    // The repeated track's edition disappeared before it came up again.
+    // Do not even probe one byte of the newly substituted recording.
+    assert!(DirectStream::open(repeated).is_none());
+    request(&mut client, json!({"action":"disconnect"}));
+    assert!(!is_saved_playlist_stream(first));
+    assert!(audio.read_chunk(1).is_err());
+    let requests = calls.join().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.line.contains("PlaybackInfo"))
+            .count(),
+        3
+    );
+    assert!(
+        requests[7]
+            .line
+            .starts_with(&format!("GET /jf/Audio/{}/stream?", item(4)))
+    );
+    assert!(
+        requests[10]
+            .line
+            .starts_with(&format!("GET /jf/Audio/{}/stream?", item(3)))
+    );
+}

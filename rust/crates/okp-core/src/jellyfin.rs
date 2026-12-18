@@ -1,0 +1,1077 @@
+//! Jellyfin catalogue, Direct Play and opt-in playback reporting. A client represents one window's
+//! session. Only an explicit credential request can return a secure-store
+//! grant. Secrets stay out of normal replies, history and persistent settings.
+
+mod credential;
+mod direct;
+mod discover;
+mod excerpt;
+mod focus;
+mod identity;
+pub(crate) mod lan;
+mod libraries;
+mod matroska;
+mod mp4;
+mod posters;
+mod queue;
+mod scenes;
+pub use scenes::{local_scene_movie, scene_at};
+mod server;
+mod subtitle_audio;
+pub(crate) mod subtitle_lookup;
+mod subtitles;
+#[cfg(test)]
+mod tests;
+mod transport;
+mod trickplay;
+mod viewing;
+mod visibility;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use uuid::Uuid;
+use visibility::Visibility;
+
+pub use direct::saved::{is_saved_playlist_stream, is_unavailable_playlist_stream};
+pub(crate) use direct::valid_media_source_id;
+pub use direct::{
+    AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, direct_play_title,
+    discard_music_stream, initial_tracks, is_direct_play, is_sidecar_choice,
+};
+use discover::{Catalogue, Shelf};
+pub use focus::{focus, focus_portrait};
+use server::{Failure, Server};
+pub use subtitle_audio::subtitle_audio;
+pub use subtitles::{has_subtitle_audio, subtitles};
+pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
+
+const PAGE_SIZE: usize = 36;
+const ARTWORK_BATCH: usize = 6;
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum Action {
+    Connect {
+        server: String,
+        #[serde(default)]
+        allow_lan_http: bool,
+        hint: Option<String>,
+        #[serde(default, deserialize_with = "lan::optional_route")]
+        route: Option<lan::PreferredRoute>,
+    },
+    Poll,
+    Credential,
+    Restore {
+        server: String,
+        credential: String,
+        hint: Option<String>,
+        #[serde(default, deserialize_with = "lan::optional_route")]
+        route: Option<lan::PreferredRoute>,
+    },
+    Disconnect,
+    Login {
+        server: String,
+        username: String,
+        password: String,
+        hint: Option<String>,
+        #[serde(default, deserialize_with = "lan::optional_route")]
+        route: Option<lan::PreferredRoute>,
+    },
+    Resume {
+        #[serde(default)]
+        browse: bool,
+    },
+    Recent {
+        #[serde(default)]
+        browse: bool,
+    },
+    Movies {
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        browse: bool,
+    },
+    Search {
+        query: String,
+        #[serde(default)]
+        browse: bool,
+    },
+    Visibility {
+        show_adult: bool,
+        private_libraries: Vec<String>,
+        #[serde(default)]
+        private_session: bool,
+        viewing: Option<viewing::Config>,
+        #[serde(default)]
+        libraries: bool,
+    },
+    Children(libraries::Page),
+    PlayMusic {
+        root: Uuid,
+        parent: Uuid,
+        id: Uuid,
+    },
+    Home,
+    History,
+    Following {
+        id: String,
+    },
+    Lookup {
+        query: String,
+    },
+    Verify {
+        id: String,
+        version: String,
+        revision: String,
+        path: std::path::PathBuf,
+        confirmed: bool,
+        #[serde(default)]
+        report: bool,
+    },
+    Compare {
+        ticket: String,
+    },
+    CancelCompare,
+    Enqueue {
+        id: String,
+        version: Option<String>,
+        selection: Option<direct::options::Selection>,
+    },
+    Unqueue {
+        id: String,
+    },
+    PlayQueued {
+        id: String,
+    },
+    CapturePlaylist {
+        streams: Vec<String>,
+        album: Option<direct::saved::Album>,
+    },
+    PreparePlaylist {
+        sources: Vec<crate::playlist_library::PlaylistSource>,
+    },
+    ActivatePlaylist {
+        batch: Uuid,
+    },
+    PlaylistThumbnail {
+        stream: String,
+    },
+    Consent {
+        enabled: bool,
+    },
+    Observe(viewing::Sample),
+    ClearViewing,
+    RetainViewing {
+        days: u16,
+    },
+    Discover(discover::Options),
+    Backdrop {
+        id: String,
+    },
+    VideoThumbnail {
+        id: String,
+    },
+    Artwork {
+        id: String,
+    },
+    Artworks {
+        ids: Vec<String>,
+    },
+    Details {
+        id: String,
+    },
+    Play {
+        #[serde(default)]
+        allow_copy: bool,
+        selection: Option<direct::options::Selection>,
+        id: String,
+        version: Option<String>,
+    },
+    Logout,
+}
+
+#[derive(Default)]
+enum Session {
+    #[default]
+    SignedOut,
+    Pairing {
+        server: Box<Server>,
+        secret: String,
+        code: PairingCode,
+        missed_polls: u8,
+    },
+    Ready(Arc<Server>),
+}
+
+struct PairingCode {
+    digits: String,
+    web_url: String,
+}
+
+impl PairingCode {
+    fn new(server: &Server, digits: &str) -> Result<Self, Failure> {
+        if !(4..=12).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Failure::InvalidReply);
+        }
+        // Jellyfin Web reads the fragment once when the form mounts. Give a
+        // replacement code a fresh document even if the browser reuses a tab.
+        // Only an independent random value goes in the HTTP query.
+        let web_url = format!(
+            "{}/web/index.html?okp={}#/quickconnect?code={digits}",
+            server.origin(),
+            Uuid::new_v4().simple()
+        );
+        Ok(Self {
+            digits: digits.to_owned(),
+            web_url,
+        })
+    }
+
+    fn reply(&self) -> Value {
+        json!({"code": self.digits, "quickConnectURL": self.web_url})
+    }
+}
+
+/// A shell can invalidate current playback grants without waiting for the
+/// worker to finish its network reads. This never grants consent.
+#[derive(Clone, Default)]
+pub struct ReportCancellation(Arc<AtomicU64>);
+
+impl ReportCancellation {
+    pub fn cancel(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn generation(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+// Older clients can sign in without supplying a visibility configuration.
+// A restored session must always pass a fresh policy check before browsing.
+#[derive(Default)]
+enum Scope {
+    #[default]
+    Legacy,
+    AwaitingPolicy,
+    Closed,
+    Configured,
+}
+
+/// Dispatch requests serially on a worker thread. Logout revokes the remote
+/// session when reachable. Dropping this client only discards local state.
+#[derive(Default)]
+pub struct Jellyfin {
+    session: Session,
+    handoff: Option<direct::Handoff>,
+    music: direct::Music,
+    catalogue: Catalogue,
+    scope: Scope,
+    credential: Option<credential::Credential>,
+    libraries: libraries::Libraries,
+    viewing: viewing::Viewing,
+    queue: queue::Queue,
+    saved: direct::saved::Playlists,
+    comparison: Option<identity::Comparison>,
+    page_focus: Option<focus::FocusLease>,
+    page_preview: Option<trickplay::PreviewLease>,
+}
+
+impl Jellyfin {
+    /// The handle remains valid across logins for the lifetime of this client.
+    pub fn report_cancellation(&self) -> ReportCancellation {
+        self.viewing.reports.clone()
+    }
+
+    /// The small JSON envelope is shared by every shell. Never forward raw
+    /// server errors, which can contain the request URL or credentials.
+    pub fn request(&mut self, request: &[u8]) -> Value {
+        let action = serde_json::from_slice(request).map_err(|_| Failure::InvalidRequest);
+        let polling = matches!(action, Ok(Action::Poll));
+        match action.and_then(|action| self.dispatch(action)) {
+            Ok(response) => response,
+            Err(error) => {
+                // Retryable polls return the current code. A terminal failure
+                // must discard the secret and link together, even before expiry.
+                if error.expired() || (polling && matches!(self.session, Session::Pairing { .. })) {
+                    self.clear_playback();
+                    self.session = Session::SignedOut;
+                }
+                let mut reply = json!({"error": error.message(), "expired": error.expired()});
+                if matches!(error, Failure::SavedServerChanged) {
+                    reply["serverChanged"] = Value::Bool(true);
+                }
+                reply
+            }
+        }
+    }
+
+    fn dispatch(&mut self, action: Action) -> Result<Value, Failure> {
+        match action {
+            Action::Connect {
+                server,
+                allow_lan_http,
+                hint,
+                route,
+            } => {
+                self.logout();
+                let server = Server::for_pairing(&server, allow_lan_http)?.with_route(route);
+                server.lan.restore(hint.as_deref());
+                let reply = server.post("/QuickConnect/Initiate", None)?;
+                let code = PairingCode::new(&server, field(&reply, "Code")?)?;
+                let pairing = code.reply();
+                self.session = Session::Pairing {
+                    server: Box::new(server),
+                    secret: field(&reply, "Secret")?.to_owned(),
+                    code,
+                    missed_polls: 0,
+                };
+                Ok(pairing)
+            }
+            Action::Poll => {
+                let Session::Pairing {
+                    server,
+                    secret,
+                    code,
+                    missed_polls,
+                } = &mut self.session
+                else {
+                    return Err(Failure::InvalidRequest);
+                };
+                // Keep the code alive across brief transport failures. Retry only
+                // the idempotent status read on the normal five-second cadence.
+                let reply = match server.get("/QuickConnect/Connect", &[("secret", secret)]) {
+                    Err(Failure::Unavailable) if *missed_polls < 2 => {
+                        *missed_polls += 1;
+                        return Ok(code.reply());
+                    }
+                    Err(Failure::Unavailable) => return Err(Failure::PairingUnavailable),
+                    result => result?,
+                };
+                *missed_polls = 0;
+                match reply["Authenticated"].as_bool() {
+                    Some(false) => {
+                        if reply.get("Code").is_some() {
+                            let digits = field(&reply, "Code")?;
+                            if digits != code.digits {
+                                *code = PairingCode::new(server, digits)?;
+                            }
+                        }
+                        return Ok(code.reply());
+                    }
+                    Some(true) => {}
+                    None => return Err(Failure::InvalidReply),
+                }
+                let login = server.post(
+                    "/Users/AuthenticateWithQuickConnect",
+                    Some(json!({"Secret":secret})),
+                )?;
+                let Session::Pairing { server, .. } = std::mem::take(&mut self.session) else {
+                    return Err(Failure::InvalidRequest);
+                };
+                self.authorize(*server, login)
+            }
+            Action::Login {
+                server,
+                username,
+                password,
+                hint,
+                route,
+            } => {
+                self.logout();
+                let server = Server::new(&server)?.with_route(route);
+                server.lan.restore(hint.as_deref());
+                if username.trim().is_empty() {
+                    return Err(Failure::InvalidRequest);
+                }
+                let reply = server.post(
+                    "/Users/AuthenticateByName",
+                    Some(json!({
+                        "Username":username.trim(), "Pw":password,
+                    })),
+                )?;
+                self.authorize(server, reply)
+            }
+            Action::Restore {
+                server,
+                credential,
+                hint,
+                route,
+            } => {
+                if !matches!(self.session, Session::SignedOut) {
+                    return Err(Failure::InvalidRequest);
+                }
+                let (server, grant, login) =
+                    credential::Credential::restore(&server, &credential, route, hint.as_deref())?;
+                self.activate(server, &login, Some(grant), Scope::AwaitingPolicy)
+            }
+            Action::Disconnect => {
+                self.clear_playback();
+                self.session = Session::SignedOut;
+                Ok(json!({}))
+            }
+            Action::Logout => {
+                self.logout();
+                Ok(json!({}))
+            }
+            action => {
+                let Session::Ready(server) = &self.session else {
+                    return Err(Failure::Expired);
+                };
+                if matches!(self.scope, Scope::AwaitingPolicy)
+                    && !matches!(action, Action::Visibility { .. })
+                {
+                    return Err(Failure::InvalidRequest);
+                }
+                let visibility = &server.visibility()?;
+                let (shelf, browse, mut page) = match action {
+                    Action::Visibility {
+                        show_adult,
+                        private_libraries,
+                        private_session,
+                        viewing,
+                        libraries,
+                    } => {
+                        self.viewing.configure(None, private_session);
+                        self.queue = queue::Queue::default();
+                        self.saved = direct::saved::Playlists::default();
+                        self.comparison = None;
+                        self.catalogue = Catalogue::default();
+                        self.libraries = libraries::Libraries::default();
+                        self.page_preview = None;
+                        self.page_focus = None;
+                        self.handoff = None;
+                        self.music = direct::Music::default();
+                        if !matches!(self.scope, Scope::AwaitingPolicy) {
+                            self.scope = Scope::Closed;
+                        }
+                        server.set_visibility(Visibility::closed())?;
+                        let policy =
+                            Visibility::load(server, show_adult, private_libraries, libraries)?;
+                        let mut reply = self.viewing.configure(viewing, private_session);
+                        if let Some(profile) = self.viewing.playlist_profile(&policy) {
+                            reply["playlistProfile"] = profile.into();
+                        }
+                        if libraries {
+                            reply["libraries"] = self.libraries.load(&policy);
+                        }
+                        server.set_visibility(policy)?;
+                        self.scope = Scope::Configured;
+                        return Ok(reply);
+                    }
+                    Action::Children(page) => {
+                        let mut reply = self.libraries.children(
+                            server,
+                            visibility,
+                            &self.viewing,
+                            &mut self.catalogue,
+                            page,
+                        )?;
+                        if reply["accessDenied"] == true {
+                            self.saved = direct::saved::Playlists::default();
+                            self.music = direct::Music::default();
+                            reply["queued"] = self.queue.revoke_folders(&self.catalogue);
+                        }
+                        return Ok(reply);
+                    }
+                    Action::PlayMusic { root, parent, id } => {
+                        let key = id.simple().to_string();
+                        let row = self
+                            .catalogue
+                            .music_tracks(root, parent)?
+                            .into_iter()
+                            .find(|row| row["id"] == key)
+                            .ok_or(Failure::InvalidRequest)?;
+                        return self.music.prepare(server, id, row, None);
+                    }
+                    Action::Credential => {
+                        if self.viewing.private || !matches!(self.scope, Scope::Configured) {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        return self
+                            .credential
+                            .as_ref()
+                            .ok_or(Failure::InvalidReply)?
+                            .export();
+                    }
+                    Action::Home => {
+                        return Ok(json!({"home":self.catalogue.home(&self.viewing)}));
+                    }
+                    Action::History => (
+                        Shelf::History,
+                        true,
+                        self.viewing.history(server, visibility)?,
+                    ),
+                    Action::Following { id } => (
+                        Shelf::Following,
+                        true,
+                        self.viewing.following(server, visibility, &id)?,
+                    ),
+                    Action::Lookup { query } => (
+                        Shelf::Lookup,
+                        true,
+                        catalogue(
+                            server,
+                            visibility,
+                            false,
+                            Some(query.trim()),
+                            true,
+                            &self.viewing,
+                        )?,
+                    ),
+                    Action::Verify {
+                        id,
+                        version,
+                        revision,
+                        path,
+                        confirmed,
+                        report,
+                    } => {
+                        self.comparison = None;
+                        if !confirmed || !self.viewing.writable() {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        let row = self.catalogue.row(&id)?;
+                        let job = identity::Comparison::start(
+                            server, row, &id, &version, &revision, &path, report,
+                        )?;
+                        let result = job.status();
+                        if result["ticket"].is_string() {
+                            self.comparison = Some(job);
+                        }
+                        return Ok(result);
+                    }
+                    Action::Compare { ticket } => {
+                        return identity::advance(
+                            server,
+                            &mut self.comparison,
+                            &ticket,
+                            &mut self.viewing,
+                        );
+                    }
+                    Action::CancelCompare => {
+                        self.comparison = None;
+                        return Ok(json!({}));
+                    }
+                    Action::Enqueue {
+                        id,
+                        version,
+                        selection,
+                    } => {
+                        return self
+                            .queue
+                            .insert(server, &self.catalogue, id, version, selection);
+                    }
+                    Action::Unqueue { id } => return Ok(json!({"queued":self.queue.remove(&id)})),
+                    Action::CapturePlaylist { streams, album } => {
+                        return direct::saved::capture(self, server, streams, album);
+                    }
+                    Action::PreparePlaylist { sources } => {
+                        let profile = self
+                            .viewing
+                            .playlist_profile(visibility)
+                            .ok_or(Failure::InvalidRequest)?;
+                        return self.saved.prepare(server, &profile, sources);
+                    }
+                    Action::ActivatePlaylist { batch } => {
+                        return self.saved.activate(batch);
+                    }
+                    Action::PlaylistThumbnail { stream } => {
+                        if self.viewing.playlist_profile(visibility).is_none() {
+                            return Ok(json!({"images":{}}));
+                        }
+                        let image =
+                            self.saved
+                                .thumbnail(server, &stream, self.viewing.posters.as_ref())?;
+                        return Ok(match image {
+                            Some(image) => json!({"images":{"current":image}}),
+                            None => json!({"images":{}}),
+                        });
+                    }
+                    Action::PlayQueued { id } => {
+                        let entry = self.queue.next(&id)?;
+                        let mut result = direct::prepare(
+                            server,
+                            &id,
+                            &entry.row,
+                            Some(&entry.version),
+                            Some(&entry.selection),
+                            &mut self.handoff,
+                            &mut self.viewing,
+                        )?;
+                        result["queued"] = self.queue.remove(&id);
+                        return Ok(result);
+                    }
+                    Action::Consent { enabled } => return self.viewing.configure_sync(enabled),
+                    Action::Observe(sample) => return self.viewing.observe(server, sample),
+                    Action::ClearViewing => {
+                        self.comparison = None;
+                        self.catalogue.forget_history();
+                        let mut reply = self.viewing.clear()?;
+                        self.catalogue.refresh_search(&mut reply);
+                        reply["home"] = self.catalogue.home(&self.viewing);
+                        return Ok(reply);
+                    }
+                    Action::RetainViewing { days } => {
+                        self.catalogue.forget_history();
+                        let mut reply = self.viewing.retain(days)?;
+                        reply["home"] = self.catalogue.home(&self.viewing);
+                        return Ok(reply);
+                    }
+                    Action::Resume { browse } if self.viewing.private => {
+                        (Shelf::Resume, browse, json!({"items":[]}))
+                    }
+                    Action::Resume { browse } => (
+                        Shelf::Resume,
+                        browse,
+                        catalogue(server, visibility, true, None, browse, &self.viewing)?,
+                    ),
+                    Action::Recent { browse } => (
+                        Shelf::Recent,
+                        browse,
+                        catalogue(server, visibility, false, None, browse, &self.viewing)?,
+                    ),
+                    Action::Movies { offset, browse } => (
+                        Shelf::Movies(offset),
+                        browse,
+                        movies(server, visibility, offset, browse, self.viewing.private)?,
+                    ),
+                    Action::Search { query, browse } => (
+                        Shelf::Search,
+                        browse,
+                        catalogue(
+                            server,
+                            visibility,
+                            false,
+                            Some(query.trim()),
+                            browse,
+                            &self.viewing,
+                        )?,
+                    ),
+                    Action::Discover(options) => return Ok(self.catalogue.discover(options)),
+                    Action::VideoThumbnail { id } => {
+                        if self.viewing.private {
+                            return Ok(json!({"images":{}}));
+                        }
+                        self.catalogue.title(&id)?;
+                        let row = self
+                            .catalogue
+                            .artwork_row(&id)
+                            .ok_or(Failure::InvalidRequest)?;
+                        let image = posters::video_thumbnail(
+                            server,
+                            &id,
+                            row,
+                            self.viewing.posters.as_ref(),
+                        )?;
+                        return Ok(match image {
+                            Some(image) => json!({"images":{(id):image}}),
+                            None => json!({"images":{}}),
+                        });
+                    }
+                    Action::Backdrop { id } => {
+                        self.catalogue.title(&id)?;
+                        return match artwork(server, &id, true) {
+                            Ok(image) => Ok(json!({"images":{(id):image}})),
+                            Err(Failure::Expired) => Err(Failure::Expired),
+                            Err(_) => Ok(json!({"images":{}})),
+                        };
+                    }
+                    Action::Artwork { id } => {
+                        if !matches!(self.scope, Scope::Legacy)
+                            && !self.catalogue.allows_artwork(&id)
+                        {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        let image = posters::get(
+                            server,
+                            &id,
+                            &self.catalogue,
+                            self.viewing.posters.as_ref(),
+                        )?;
+                        return Ok(json!({"image": image}));
+                    }
+                    Action::Artworks { mut ids } => {
+                        if !matches!(self.scope, Scope::Legacy) {
+                            ids.retain(|id| self.catalogue.allows_artwork(id));
+                        }
+                        return artworks(
+                            server,
+                            &ids,
+                            &self.catalogue,
+                            self.viewing.posters.as_ref(),
+                        );
+                    }
+                    Action::Details { id } => {
+                        self.catalogue.title(&id)?;
+                        let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
+                        let (versions, multiple) = direct::options::details(server, item)?;
+                        let (lease, mut result) = focus::page(server, item, !multiple)?;
+                        self.page_preview = if !multiple && versions.len() == 1 {
+                            let key = result["details"]["key"]
+                                .as_str()
+                                .ok_or(Failure::InvalidReply)?;
+                            versions[0]["id"]
+                                .as_str()
+                                .and_then(|id| Uuid::parse_str(id).ok())
+                                .map(|id| {
+                                    trickplay::PreviewLease::register(
+                                        key,
+                                        Arc::downgrade(server),
+                                        item,
+                                        id,
+                                    )
+                                })
+                        } else {
+                            None
+                        };
+                        self.page_focus = Some(lease);
+                        result["versions"] = json!(versions);
+                        result["multiple"] = json!(multiple);
+                        return Ok(result);
+                    }
+                    Action::Play {
+                        id,
+                        version,
+                        selection,
+                        allow_copy,
+                    } => {
+                        let row = self.catalogue.row(&id)?;
+                        let result = direct::prepare(
+                            server,
+                            &id,
+                            row,
+                            version.as_deref(),
+                            selection.as_ref(),
+                            &mut self.handoff,
+                            &mut self.viewing,
+                        );
+                        if allow_copy
+                            && version.is_none()
+                            && matches!(&result, Err(Failure::Unavailable))
+                            && let Some(copy) = self.viewing.copy_fallback(row)
+                        {
+                            return Ok(copy);
+                        }
+                        return result;
+                    }
+                    _ => return Err(Failure::InvalidRequest),
+                };
+                self.viewing.redact(&mut page);
+                self.catalogue.update(
+                    if browse { shelf } else { Shelf::Single },
+                    page,
+                    &self.viewing,
+                )
+            }
+        }
+    }
+
+    fn authorize(&mut self, mut server: Server, login: Value) -> Result<Value, Failure> {
+        server.authorize(field(&login, "AccessToken")?)?;
+        let credential = credential::Credential::from_login(&server, &login);
+        self.activate(server, &login, credential, Scope::Legacy)
+    }
+
+    fn activate(
+        &mut self,
+        server: Server,
+        login: &Value,
+        credential: Option<credential::Credential>,
+        scope: Scope,
+    ) -> Result<Value, Failure> {
+        let name = field(&login["User"], "Name")?;
+        let mut reply = json!({"user":name});
+        if server.lan.preferred() {
+            reply["verifiedLAN"] = true.into();
+        } else if let Some(hint) = server.lan.authenticated() {
+            reply["hint"] = hint.into();
+        }
+        self.viewing.authenticate(server.origin(), login);
+        self.credential = credential;
+        self.scope = scope;
+        self.session = Session::Ready(Arc::new(server));
+        Ok(reply)
+    }
+
+    fn logout(&mut self) {
+        self.clear_playback();
+        if let Session::Ready(server) = std::mem::take(&mut self.session) {
+            let _ = server.post("/Sessions/Logout", None);
+        }
+    }
+
+    fn clear_playback(&mut self) {
+        self.scope = Scope::Legacy;
+        self.credential = None;
+        self.viewing.reset();
+        self.queue = queue::Queue::default();
+        self.saved = direct::saved::Playlists::default();
+        self.comparison = None;
+        self.page_preview = None;
+        self.page_focus = None;
+        self.handoff = None;
+        self.music = direct::Music::default();
+        self.catalogue = Catalogue::default();
+        self.libraries = libraries::Libraries::default();
+        if let Session::Ready(server) = &self.session {
+            server.stop_streams();
+        }
+    }
+}
+
+impl Drop for Jellyfin {
+    fn drop(&mut self) {
+        self.clear_playback();
+    }
+}
+
+fn field<'a>(object: &'a Value, key: &str) -> Result<&'a str, Failure> {
+    object[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(Failure::InvalidReply)
+}
+
+fn fields(browse: bool) -> &'static str {
+    if browse {
+        "CustomRating,Genres,MediaSourceCount,Overview,ProviderIds,Tags"
+    } else {
+        "Overview,Genres,Tags,CustomRating"
+    }
+}
+
+fn catalogue(
+    server: &Server,
+    visibility: &Visibility,
+    resume: bool,
+    query: Option<&str>,
+    browse: bool,
+    viewing: &viewing::Viewing,
+) -> Result<Value, Failure> {
+    let limit = PAGE_SIZE.to_string();
+    let mut params = vec![
+        ("limit", limit.as_str()),
+        (
+            "enableUserData",
+            if viewing.private { "false" } else { "true" },
+        ),
+        ("fields", fields(browse)),
+    ];
+    let path = if resume {
+        params.push(("mediaTypes", "Video"));
+        "/UserItems/Resume"
+    } else {
+        params.extend([
+            ("recursive", "true"),
+            ("collapseBoxSetItems", "false"),
+            ("includeItemTypes", "Movie,Episode,Video"),
+        ]);
+        match query {
+            Some("") => return Ok(json!({"items":[]})),
+            Some(term) => params.push(("searchTerm", term)),
+            None => params.extend([("sortBy", "DateCreated"), ("sortOrder", "Descending")]),
+        }
+        "/Items"
+    };
+    let mut items = Vec::new();
+    // Fill gaps left by hidden entries without an unbounded scan of the server.
+    for page in 0..8 {
+        let start = page * PAGE_SIZE;
+        let offset = start.to_string();
+        let mut page_params = params.clone();
+        if start > 0 {
+            page_params.push(("startIndex", &offset));
+        }
+        let reply = server.get(path, &page_params)?;
+        let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+        visibility.prepare(server, &rows[..rows.len().min(PAGE_SIZE)])?;
+        items.extend(
+            rows.iter()
+                .take(PAGE_SIZE)
+                .filter(|row| visibility.permits(row))
+                .filter_map(|row| {
+                    let mut item = discover::project(row, browse)?;
+                    if browse && query.is_none() {
+                        viewing.identify_home_item(&mut item, row);
+                    }
+                    Some(item)
+                })
+                .take(PAGE_SIZE - items.len()),
+        );
+        if items.len() == PAGE_SIZE
+            || rows.len() < PAGE_SIZE
+            || reply["TotalRecordCount"]
+                .as_u64()
+                .is_none_or(|total| total <= (start + rows.len()) as u64)
+        {
+            break;
+        }
+    }
+    Ok(json!({"items":items}))
+}
+
+fn movies(
+    server: &Server,
+    visibility: &Visibility,
+    offset: u32,
+    browse: bool,
+    private: bool,
+) -> Result<Value, Failure> {
+    let limit = PAGE_SIZE as u32;
+    if !offset.is_multiple_of(limit)
+        || offset > i32::MAX as u32 - limit
+        || (browse && offset as usize >= discover::MAX_MOVIES)
+    {
+        return Err(Failure::InvalidRequest);
+    }
+    let reply = server.get(
+        "/Items",
+        &[
+            ("recursive", "true"),
+            ("includeItemTypes", "Movie"),
+            ("collapseBoxSetItems", "false"),
+            ("sortBy", "SortName"),
+            ("sortOrder", "Ascending"),
+            ("enableUserData", if private { "false" } else { "true" }),
+            ("enableTotalRecordCount", "true"),
+            ("fields", fields(browse)),
+            ("startIndex", &offset.to_string()),
+            ("limit", &limit.to_string()),
+        ],
+    )?;
+    let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+    let total = reply["TotalRecordCount"]
+        .as_u64()
+        .filter(|total| *total <= i32::MAX as u64)
+        .ok_or(Failure::InvalidReply)? as u32;
+    if reply["StartIndex"]
+        .as_u64()
+        .is_some_and(|start| start != u64::from(offset))
+    {
+        return Err(Failure::InvalidReply);
+    }
+    let end = if browse {
+        total.min(discover::MAX_MOVIES as u32)
+    } else {
+        total
+    };
+    let count = rows.len().min(PAGE_SIZE) as u32;
+    if count > 0 && offset + count > total {
+        return Err(Failure::InvalidReply);
+    }
+    // Preserve the server total so the UI can disclose a truncated collection.
+    let count = count.min(end.saturating_sub(offset));
+    visibility.prepare(server, &rows[..count as usize])?;
+    let items: Vec<_> = rows
+        .iter()
+        .take(count as usize)
+        .filter(|row| row["Type"] == "Movie" && visibility.permits(row))
+        .filter_map(|row| discover::project(row, browse))
+        .collect();
+    // Offsets count server rows, so an invalid row cannot shift subsequent pages.
+    let first = if count == 0 { 0 } else { offset + 1 };
+    let last = if count == 0 { 0 } else { offset + count };
+    let previous = offset.checked_sub(limit);
+    let next = (offset + limit < end).then_some(offset + limit);
+    Ok(json!({"items":items,"page":{
+        "offset":offset,"first":first,"last":last,"total":total,"previous":previous,"next":next
+    }}))
+}
+
+fn item(row: &Value) -> Option<Value> {
+    let id = field(row, "Id").ok()?;
+    Uuid::parse_str(id).ok()?;
+    let title = field(row, "Name").ok()?;
+    let kind = field(row, "Type").ok()?;
+    if !matches!(kind, "Movie" | "Episode" | "Video" | "MusicVideo") || row["IsFolder"] == true {
+        return None;
+    }
+    let data = &row["UserData"];
+    let seconds = |ticks: &Value| ticks.as_u64().unwrap_or(0) as f64 / 10_000_000.0;
+    let duration = seconds(&row["RunTimeTicks"]);
+    let position = seconds(&data["PlaybackPositionTicks"]);
+    let progress = if duration > 0.0 && position > 0.0 {
+        position / duration
+    } else {
+        data["PlayedPercentage"].as_f64().unwrap_or_default() / 100.0
+    };
+    let mut item = json!({
+        "id":id, "title":title, "kind":kind, "year":row["ProductionYear"].as_u64(),
+        "series":row["SeriesName"].as_str(), "overview":row["Overview"].as_str(),
+        "duration":duration, "position":position, "progress":progress.clamp(0.0,1.0),
+        "artwork":field(&row["ImageTags"],"Primary").is_ok(),
+    });
+    if kind == "Episode" {
+        item["season"] = row["ParentIndexNumber"].as_u64().into();
+        item["episode"] = row["IndexNumber"].as_u64().into();
+    }
+    Some(item)
+}
+
+fn artwork(server: &Server, id: &str, backdrop: bool) -> Result<String, Failure> {
+    let kind = if backdrop { "Backdrop/0" } else { "Primary" };
+    Ok(STANDARD.encode(download_artwork(server, id, kind, backdrop)?))
+}
+
+fn download_artwork(
+    server: &Server,
+    id: &str,
+    kind: &'static str,
+    backdrop: bool,
+) -> Result<Vec<u8>, Failure> {
+    let id = Uuid::parse_str(id).map_err(|_| Failure::InvalidRequest)?;
+    let bytes = server.image(&format!("/Items/{}/Images/{kind}", id.simple()), backdrop)?;
+    validate_artwork(&bytes, backdrop)?;
+    Ok(bytes)
+}
+
+fn validate_artwork(bytes: &[u8], backdrop: bool) -> Result<(), Failure> {
+    // Bound the decoded surface as well as the download before handing an
+    // image off to native codecs. Jellyfin was asked for a JPEG thumbnail.
+    let (width, height) =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
+            .into_dimensions()
+            .map_err(|_| Failure::InvalidReply)?;
+    let max_height = if backdrop { 576 } else { 1024 };
+    if !(1..=1024).contains(&width) || !(1..=max_height).contains(&height) {
+        return Err(Failure::InvalidReply);
+    }
+    Ok(())
+}
+
+fn artworks(
+    server: &Server,
+    ids: &[String],
+    catalogue: &Catalogue,
+    cache: Option<&posters::Cache>,
+) -> Result<Value, Failure> {
+    if ids.len() > ARTWORK_BATCH || ids.iter().any(|id| Uuid::parse_str(id).is_err()) {
+        return Err(Failure::InvalidRequest);
+    }
+    // A missing or invalid poster leaves one placeholder. A revoked session
+    // invalidates the whole batch, even when some posters arrived first.
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for id in ids {
+            let handle = std::thread::Builder::new()
+                .spawn_scoped(scope, move || posters::get(server, id, catalogue, cache))
+                .map_err(|_| Failure::Unavailable)?;
+            workers.push((id, handle));
+        }
+        let mut images = serde_json::Map::new();
+        for (id, handle) in workers {
+            match handle.join() {
+                Ok(Ok(image)) => {
+                    images.insert(id.clone(), image.into());
+                }
+                Ok(Err(Failure::Expired)) => return Err(Failure::Expired),
+                _ => {}
+            }
+        }
+        Ok(json!({"images":images}))
+    })
+}

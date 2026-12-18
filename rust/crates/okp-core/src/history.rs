@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use crate::nfo_metadata::HistoryTitleUpdate;
 use crate::playlist::PlaylistItem;
 use crate::video_geometry::VideoGeometry;
-use crate::youtube_access::{YoutubeVideo, is_video_title, youtube_video_id};
+use crate::watch_activity::{RemoteDismissals, ViewOptions};
+use crate::youtube_access::{YoutubeVideo, is_video_title};
 
 /// Version stamped into the canonical document. Bumped from the Linux alpha `1` to mark
 /// the unified cross-platform schema; a loaded `1` document upgrades to this.
@@ -38,6 +39,8 @@ pub struct History {
     pub version: u32,
     #[serde(default)]
     pub files: BTreeMap<String, FileEntry>,
+    #[serde(default, skip_serializing_if = "RemoteDismissals::is_empty")]
+    pub remote_dismissals: RemoteDismissals,
 }
 
 impl Default for History {
@@ -45,6 +48,7 @@ impl Default for History {
         Self {
             version: HISTORY_VERSION,
             files: BTreeMap::new(),
+            remote_dismissals: RemoteDismissals::default(),
         }
     }
 }
@@ -141,7 +145,11 @@ impl HistoryRecordingSession {
     }
 
     pub fn write_mode(&self, source: &PlaylistItem, private_session: bool) -> HistoryWriteMode {
-        if private_session {
+        // A Direct Play locator is consumed by one decoder in this process.
+        // It cannot be resumed from a saved document or used as a bookmark.
+        if private_session
+            || matches!(source, PlaylistItem::Url(url) if crate::jellyfin::is_direct_play(url))
+        {
             HistoryWriteMode::Private
         } else if self.suppressed_sources.contains(&source.history_key()) {
             HistoryWriteMode::RemovedFromHistory
@@ -213,6 +221,78 @@ pub struct HistoryOpenUpdate {
 }
 
 impl History {
+    /// Only match unambiguous public pages. Keep the original history keys,
+    /// timestamps, progress and dismissal state independent across aliases.
+    pub fn missing_youtube_pages(&self) -> BTreeSet<String> {
+        self.files
+            .iter()
+            .filter_map(|(key, entry)| {
+                if entry.view.hidden_from_history
+                    || entry.title.as_deref().is_some_and(is_video_title)
+                {
+                    return None;
+                }
+                Some(YoutubeVideo::from_page(key, None, None)?.page_url)
+            })
+            .collect()
+    }
+
+    /// Newest visible title per canonical video page, across share links.
+    pub fn known_youtube_titles(&self) -> BTreeMap<String, String> {
+        let mut known = BTreeMap::new();
+        for (key, entry) in &self.files {
+            if entry.view.hidden_from_history || !crate::youtube_open::is_youtube_url(key) {
+                continue;
+            }
+            let Some(page) = YoutubeVideo::from_page(key, None, None) else {
+                continue;
+            };
+            if let Some(title) = entry.title.as_deref().filter(|s| is_video_title(s)) {
+                let current = known
+                    .entry(page.page_url)
+                    .or_insert((i64::MIN, String::new()));
+                if current.0 <= entry.updated_at_unix {
+                    *current = (entry.updated_at_unix, title.trim().to_owned());
+                }
+            }
+        }
+        known
+            .into_iter()
+            .map(|(url, (_, title))| (url, title))
+            .collect()
+    }
+
+    /// Recover old decoder placeholders from the newest known name of the
+    /// same video. Saved queue labels are a fallback only.
+    pub fn recover_youtube_titles(&mut self, saved: &BTreeMap<String, String>) -> bool {
+        let known = self.known_youtube_titles();
+        if known.is_empty() && saved.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (key, entry) in &mut self.files {
+            if entry.view.hidden_from_history
+                || !crate::youtube_open::is_youtube_url(key)
+                || entry.title.as_deref().is_some_and(is_video_title)
+            {
+                continue;
+            }
+            let Some(page) = YoutubeVideo::from_page(key, None, None) else {
+                continue;
+            };
+            if let Some(title) = known.get(&page.page_url).map(String::as_str).or_else(|| {
+                saved
+                    .get(&page.page_url)
+                    .map(String::as_str)
+                    .filter(|s| is_video_title(s))
+            }) {
+                entry.title = Some(title.to_owned());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Load a history document from raw JSON, migrating whichever on-disk dialect it is.
     /// Returns `None` for input that matches no known dialect so the shell can fall back
     /// to an empty history, exactly as both shells already treat a corrupt file.
@@ -244,6 +324,7 @@ impl History {
             Some(History {
                 version: HISTORY_VERSION,
                 files,
+                remote_dismissals: RemoteDismissals::default(),
             })
         }
     }
@@ -264,68 +345,6 @@ impl History {
                 *geometry = geometry.normalized();
             }
         }
-    }
-
-    /// Public YouTube pages in History that still lack a trusted title.
-    pub fn missing_youtube_pages(&self) -> BTreeSet<String> {
-        self.files
-            .iter()
-            .filter_map(|(key, entry)| {
-                if entry.title.as_deref().is_some_and(is_video_title) {
-                    return None;
-                }
-                YoutubeVideo::from_page(key, youtube_video_id(key).as_deref(), None)
-                    .map(|page| page.page_url)
-            })
-            .collect()
-    }
-
-    /// Recover old decoder placeholders from the newest known name of the
-    /// same video. Saved queue labels are a fallback only.
-    pub fn recover_youtube_titles(&mut self, saved: &BTreeMap<String, String>) -> bool {
-        let mut known = BTreeMap::<String, (i64, String)>::new();
-        let mut to_repair = Vec::<(String, String)>::new();
-        for (key, entry) in &self.files {
-            if !crate::youtube_open::is_youtube_url(key) {
-                continue;
-            }
-            let Some(page) = YoutubeVideo::from_page(key, youtube_video_id(key).as_deref(), None)
-                .map(|video| video.page_url)
-            else {
-                continue;
-            };
-            if entry.title.as_deref().is_some_and(is_video_title) {
-                let slot = known.entry(page).or_insert((i64::MIN, String::new()));
-                if slot.0 <= entry.updated_at_unix {
-                    *slot = (
-                        entry.updated_at_unix,
-                        entry.title.as_ref().unwrap().trim().to_owned(),
-                    );
-                }
-            } else {
-                to_repair.push((page, key.clone()));
-            }
-        }
-        let mut changed = false;
-        for (page, key) in to_repair {
-            let Some(title) = known
-                .get(&page)
-                .map(|(_, title)| title.clone())
-                .or_else(|| {
-                    saved
-                        .get(&page)
-                        .cloned()
-                        .filter(|title| is_video_title(title))
-                })
-            else {
-                continue;
-            };
-            if let Some(entry) = self.files.get_mut(&key) {
-                entry.title = Some(title);
-                changed = true;
-            }
-        }
-        changed
     }
 
     /// Record progress without disturbing bookmarks, chapters, poster state, or
@@ -373,6 +392,13 @@ impl History {
         // An unknown sample adds recency/title information, not evidence that an
         // already known resume point or duration has disappeared.
         if update.duration > 0.0 || !record.duration.is_finite() || record.duration <= 0.0 {
+            if finished
+                || record
+                    .preview_from
+                    .is_some_and(|p| p + 120.0 >= stored_position)
+            {
+                record.preview_from = None;
+            }
             record.position = stored_position;
             record.duration = update.duration;
             record.finished = finished;
@@ -443,6 +469,7 @@ impl History {
         // and labelled from `updated_at_unix`, so a replay that ends where the last one
         // did still has to move the row to the top and refresh its "Opened" label.
         record.finished = true;
+        record.preview_from = None;
         record.position = 0.0;
         record.updated_at_unix = updated_at_unix;
         HistoryWriteResult::Changed
@@ -592,7 +619,7 @@ impl History {
         let before = self.files.len();
         self.files
             .retain(|_, record| record.updated_at_unix <= 0 || record.updated_at_unix >= cutoff);
-        before - self.files.len()
+        before - self.files.len() + self.remote_dismissals.prune(cutoff)
     }
 }
 
@@ -604,6 +631,11 @@ pub struct FileEntry {
     pub duration: f64,
     pub finished: bool,
     pub updated_at_unix: i64,
+    /// A short demonstration keeps a second point without disturbing resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_from: Option<f64>,
+    #[serde(default, skip_serializing_if = "ViewOptions::is_empty")]
+    pub view: ViewOptions,
     /// Windows `Title` — the display title cached for the continue-watching shelf.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -766,6 +798,8 @@ impl WindowsFileRecord {
         let (audio_enabled, audio_track_id) = track_selection(self.audio_id);
         let (subtitle_enabled, subtitle_track_id) = track_selection(self.subtitle_id);
         FileEntry {
+            preview_from: None,
+            view: ViewOptions::default(),
             position: self.position,
             duration: self.duration,
             finished: self.finished,

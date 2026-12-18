@@ -95,9 +95,9 @@ written as `null` and may be left out on input.
 | Document | Shape |
 |---|---|
 | Config (`okp_session_new`) | `schema_version`, `app` (`name`, `platform`), absolute `data_dir`, `config_dir`, `cache_dir`, optional `hwdec`, ordered `mpv_options` (`name`, `value`) applied after the session defaults, optional `shell_commands` (see Command registry) |
-| Command (`okp_session_dispatch`) | `{"schema_version":1,"command":{...}}`: `open`, `close`, `set_paused`, `toggle_pause`, `seek`, `set_volume`, `set_mute`, `set_speed`, `select_track` (`id: null` turns the kind off), `set_subtitle_delay`, `invoke_command {id}`, `playlist` (see Playlist), `chapters` (chapter selection/stepping and persistent bookmarks), `seek_details` (frame step, Go to Time, Copy current time, A–B loop, and preview hover cleanup), `screenshot` (`save_clean`, `save_with_subtitles`, `copy_frame`, `consume_clipboard`, `set_settings`), `clip_export` (`configure`, `start`, `cancel`, `dismiss`), `save_video` (`prepare`, `confirm_destination`, `dismiss_picker`, `cancel`), `nudge_volume` and `toggle_mute` (see Transport controls), `add_subtitle`, `set_subtitle_scale` and `nudge_subtitle_scale` (see Tracks and subtitles), `handle_link {uri, origin}`, `handle_launch_args {args, origin}`, `set_uri_scheme_handling {enabled}` (see Native handoffs and Integration), `replay_cache {action}` (`set_enabled`, `set_limit`, `cancel_download`, `clear`), `youtube_access {action}` (`configure`, `po_token`, `po_token_unavailable`, `cookies`; see Opening files) |
-| Reply | `{"schema_version":1,"result":{...}}`: `accepted {request_id}`, `no_op {}`, `rejected {reason, message}`, `failed {request_id, message}` when the engine refused an accepted command at once, `perform {}` (`invoke_command` only), `chapters {result}` for bookmark mutations (`done`, `unchanged`, `suppressed`, `failed`), `seek_details {result}` (`stepped`, `jumped`, `invalid_timecode`, `copied_time`, `ab_loop_updated`, `cleared`, `unavailable`), `screenshot {result}` (`started`, `done`, `unavailable`), `clip_export {result}` (`configured`, `started`, `cancelling`, `dismissed`, `rejected`), `save_video {result}` (`prepared`, `started`, `choose_again`, `done`, `unavailable`), or `applied {}` when the session carried the command out itself and nothing reached libmpv yet |
-| Query (`okp_session_query`) | `{"schema_version":1,"query":{...}}`: `snapshot {}`, answered with `result.snapshot.snapshot` (the full state); `command_registry {fullscreen, mini_player}` (both optional), answered with `result.command_registry.commands`; `shortcut_table {}`, answered with `result.shortcut_table.shortcuts`; `repeating_shortcuts {}`, answered with `result.repeating_shortcuts.actions`; `playlist {}`, answered with `result.playlist.playlist`; `queue_view {}`, answered with `result.queue_view.view` (see Playlist); `chapters {}`, answered with `result.chapters.view` (chapters, current index, prev/next eligibility, and bookmarks); `seek_details {}`, answered with `result.seek_details.view` (FPS/frame readout, Go to Time defaults, live fallback, preview capability, and A–B loop); `seek_preview {fraction}`, answered with `result.seek_preview.preview` (hover time/chapter and scheduled thumbnail status); `screenshot_settings {}`, answered with `result.screenshot_settings.settings` (format choices, configured and effective save folder); `clip_export {start_text, end_text, format}` (all optional), answered with `result.clip_export.view` (source/range eligibility, suggested filename, and active/recent export job); `save_video {}`, answered with `result.save_video.state` (active save phase, progress, and remembered saved path for the active online URL); `transport {at}` (`at` optional), answered with `result.transport.transport` (see Transport controls); `tracks {}`, answered with `result.tracks.tracks` (see Tracks and subtitles); `status_surface {}`, answered with `result.status_surface.surface` (see Status surface and notices); `window_fit`, `initial_window_fit` and `video_click` (see Window queries); `open_formats {}`, `open_paths {paths}`, `open_url_state {}`, `plan_open_url {text}` (see Opening files); `inspect_link {uri}`, `integration_status {probe}`, and `replay_cache {}` (see Native handoffs and Integration); or `result.rejected`; `history` queries are below |
+| Command (`okp_session_dispatch`) | `{"schema_version":1,"command":{...}}`: `open`, `close`, `set_paused`, `toggle_pause`, `seek`, `set_volume`, `set_mute`, `set_speed`, `select_track` (`id: null` turns the kind off), `set_subtitle_delay`, `invoke_command {id}`, `playlist` (see Playlist), `chapters` (chapter selection/stepping and persistent bookmarks), `seek_details` (frame step, Go to Time, Copy current time, A–B loop, and preview hover cleanup), `screenshot` (`save_clean`, `save_with_subtitles`, `copy_frame`, `consume_clipboard`, `set_settings`), `clip_export` (`configure`, `start`, `start_with_audio`, `start_for_source`, `render`, `cancel`, `dismiss`), `save_video` (`prepare`, `confirm_destination`, `dismiss_picker`, `cancel`), `nudge_volume` and `toggle_mute` (see Transport controls), `add_subtitle`, `set_subtitle_scale` and `nudge_subtitle_scale` (see Tracks and subtitles), `handle_link {uri, origin}`, `handle_launch_args {args, origin}`, `set_uri_scheme_handling {enabled}` (see Native handoffs and Integration), `replay_cache {action}` (`set_enabled`, `set_limit`, `cancel_download`, `clear`), `youtube_access {action}` (`configure`, `account`, `account_cookies`, `po_token`, `po_token_unavailable`, `cookies`; see Opening files) |
+| Reply | `{"schema_version":1,"result":{...}}`: `accepted {request_id}`, `no_op {}`, `rejected {reason, message}`, `failed {request_id, message}` when the engine refused an accepted command at once, `perform {}` (`invoke_command` only), `chapters {result}` for bookmark mutations (`done`, `unchanged`, `suppressed`, `failed`), `seek_details {result}` (`stepped`, `jumped`, `invalid_timecode`, `copied_time`, `ab_loop_updated`, `cleared`, `unavailable`), `screenshot {result}` (`started`, `done`, `unavailable`), `clip_export {result}` (`configured`, `started`, `preview_started`, `cancelling`, `dismissed`, `rejected`), `save_video {result}` (`prepared`, `started`, `choose_again`, `done`, `unavailable`), or `applied {}` when the session carried the command out itself and nothing reached libmpv yet |
+| Query (`okp_session_query`) | `{"schema_version":1,"query":{...}}`: `snapshot {}`, answered with `result.snapshot.snapshot` (the full state); `command_registry {fullscreen, mini_player}` (both optional), answered with `result.command_registry.commands`; `shortcut_table {}`, answered with `result.shortcut_table.shortcuts`; `repeating_shortcuts {}`, answered with `result.repeating_shortcuts.actions`; `playlist {}`, answered with `result.playlist.playlist`; `queue_view {}`, answered with `result.queue_view.view` (see Playlist); `chapters {}`, answered with `result.chapters.view` (chapters, current index, prev/next eligibility, and bookmarks); `chapter_frames {}`, answered with `result.chapter_frames` (see [Chapter previews](#chapter-previews)); `seek_details {}`, answered with `result.seek_details.view` (FPS/frame readout, Go to Time defaults, live fallback, preview capability, and A–B loop); `seek_preview {fraction}`, answered with `result.seek_preview.preview` (hover time/chapter and scheduled thumbnail status); `screenshot_settings {}`, answered with `result.screenshot_settings.settings` (format choices, configured and effective save folder); `clip_export {start_text, end_text, format}` (all optional), answered with `result.clip_export.view` (source/range eligibility, suggested filename, and active/recent export job); `save_video {}`, answered with `result.save_video.state` (active save phase, progress, and remembered saved path for the active online URL); `transport {at}` (`at` optional), answered with `result.transport.transport` (see Transport controls); `tracks {}`, answered with `result.tracks.tracks` (see Tracks and subtitles); `status_surface {}`, answered with `result.status_surface.surface` (see Status surface and notices); `window_fit`, `initial_window_fit` and `video_click` (see Window queries); `open_formats {}`, `open_paths {paths}`, `open_url_state {}`, `plan_open_url {text}` (see Opening files); `inspect_link {uri}`, `integration_status {probe}`, and `replay_cache {}` (see Native handoffs and Integration); or `result.rejected`; `history` queries are below |
 | Event batch (`okp_session_drain_events`) | `{"schema_version":1,"events":[...]}` |
 
 An open source is `{"kind":"local"|"url","location":"..."}`. Direct stream URLs
@@ -201,6 +201,11 @@ sizes its window and reads clicks on the video the same way.
   without a second click), `cancel_play_pause_and_toggle_fullscreen` (drop that
   pending toggle and toggle fullscreen) or `ignore`. The shell owns the timer.
   It reads no session state.
+- `okp_session_video_click(session, count)` commits a primary-button release
+  immediately and returns whether the shell should toggle fullscreen. macOS
+  uses this entry point for both normal and compact video surfaces. A second
+  release restores the prior pause state only for the same source generation.
+  Pass zero to discard the gesture after a drag or a view change.
 
 ## Command registry
 
@@ -250,6 +255,13 @@ window, clipboard). A shell lists the ones it implements in the config's
 out is `available: false`, and the shell should hide it. An id in
 `shell_commands` that is not in the registry fails `okp_session_new`.
 
+On macOS the session also handles `speed-up` (Shift+Period) and `speed-down`
+(Shift+Comma) during playback and while paused. Each invocation selects the
+nearest strictly higher or lower preset from the transport menu and dispatches
+`set_speed`. Rapid presses build on the last successful request until the
+engine reports it. The session returns `no_op` if there is no preset in that
+direction and rejects the command with `no_active_media` outside playback.
+
 `invoke_command {id}` answers `rejected` with `unknown_command` for an id
 outside the registry and `unavailable` for an unavailable command. A command
 the session runs is dispatched as the session command it stands for and
@@ -273,9 +285,9 @@ reserved combinations, including File → History's Cmd+Y, with
 conflict if another action now uses a default for that row. A successful edit
 persists the bindings and immediately updates the table and command registry.
 
-`repeating_shortcuts` lists the actions whose key repeats while held (the
-seek, frame, volume and subtitle delay, size and cue steps): each auto-repeat
-runs the action again. Every other action runs once per physical press (core
+`repeating_shortcuts` lists the actions whose key repeats while held (seek,
+frame, volume, subtitle delay, size and cue steps, plus speed on macOS).
+Each auto-repeat runs the action again. Every other action runs once per physical press (core
 `key_press`), so a held Space, M or F toggles once. The list is pinned by
 `query-reply-repeating-shortcuts.json`.
 
@@ -336,12 +348,11 @@ separate About destination in `result.settings.settings`. Each destination
 has an ID, title and availability. `settings_search {text}` returns matching
 labels and their destinations in `result.settings_search.hits`.
 
-`set_appearance_theme {theme}` accepts `light` or `auto`. The session saves
+`set_appearance_theme {theme}` accepts `light`, `dark` or `auto`. The session saves
 the edit to `config_dir/settings.json` before replying `applied`. It replies
 `no_op` for the current value and `rejected` if it cannot read or save the
-profile. Rejection leaves the previous theme active. The read view can also
-return `dark` from an existing profile. The shell applies the confirmed
-theme and resolves Auto against the system's effective appearance.
+profile. Rejection leaves the previous theme active. The shell applies the
+confirmed theme and resolves Auto against the system's effective appearance.
 
 Rust and Swift share fixtures in `rust/crates/okp-session/fixtures/settings/`.
 
@@ -372,6 +383,14 @@ a display title and `clipboard_text`. Rows carry values reported by libmpv.
 An unavailable diagnostic is omitted. The information is null while the
 active load is unready or its diagnostic sample is unavailable.
 
+The `media_information_with_page {app_build, platform}` query returns the same
+sample in `result.media_information_with_page` and opts into an optional
+`information.youtube` object. Its `page_url` is the canonical HTTPS watch page
+for the original video. Its optional `description` is plain text from the
+existing playback resolver and may arrive after playback starts. Recheck
+both the generation and the page before opening it in the default browser.
+Never use engine addresses, free-form text or a path as a browser target.
+
 The engine samples the current entry on its observation thread. A visible
 utility can repeat the query to request another statistics sample. When the
 source generation changes, the utility can reset its scroll position and
@@ -388,7 +407,7 @@ and after it changed the delay or the size.
 
 | Field | Meaning (core rule) |
 |---|---|
-| `audio` | the audio tracks in libmpv's order, each `{id, label, selected}`; empty without loaded media |
+| `audio` | audio tracks in libmpv order followed by unopened Jellyfin translations, each `{id, label, selected}` with optional `audio_detail` |
 | `subtitles` | `Off` (`id: null`, selected while no primary subtitle is active) first, then the subtitle tracks with the primary selection |
 | `label` | the one-line descriptor: name (title, else language, else `Track N`), language, channels and codec for audio; format, `Image`, `Native style` and `External` or `Default` for subtitles (`track_label`) |
 | `audio_detail` | optional suffix of an audio row’s `label`, covering the language, channels and codec displayed on a separate line in the switcher |
@@ -397,7 +416,18 @@ and after it changed the delay or the size.
 | `adjustable` | media is `playing` or `paused`, so a file can be added and the delay and size changed |
 
 A row's `id` goes to `select_track` with the menu's kind; `null` turns subtitles
-off.
+off. Treat each audio ID as an opaque signed 64-bit value, valid only for the
+current playback. Read the menu again after a track change.
+
+- Local video discovers matching audio files such as `Film.ru.m4a` beside
+  `Film.mp4`. The movie's audio remains the default unless an explicit player
+  preference selects another track. Subtitle auto-load is independent.
+- During Jellyfin Direct Play, the menu lists external AAC tracks in M4A from
+  the selected edition's playback information. Selecting one opens a seekable
+  stream through the [OK Player Audio plugin](../jellyfin/OKPlayer.Audio/README.md).
+  The engine's real track replaces the unopened choice. Closing the video or
+  signing out revokes access. The menu carries no file path or authorization
+  header. The current clip export uses the first embedded audio track.
 
 - `{"add_subtitle":{"path":"/…/film.en.srt"}}` loads a subtitle file for the
   current media and selects it (`sub-add … select`). A path whose extension is
@@ -438,15 +468,90 @@ it again after `subtitles_changed`. Send advanced actions through
   language selection. Track choices and `set_subtitle_delay` are per-file.
 - `select_secondary {id}` selects an additional track. A null ID turns it
   off. The primary and secondary selections cannot share a track.
+- `secondary_on_pause {enabled}` changes when libmpv shows the second track.
+  When enabled, it appears during pause and dialogue replay. Both tracks
+  stay selected. This session-only flag is omitted in the settings view
+  when false.
+- `replay_dialogue {}` replays the current or recent SRT/LRC line with
+  350 ms of lead-in, accounting for the live delay. When no nearby line
+  can be indexed, playback backs up by up to six seconds. With subtitles
+  Off, the session temporarily selects the last primary track or an
+  available alternative. Nothing about this temporary choice is written to
+  history. A paused replay pauses again at the original position. Manual
+  selection, seek, pause and opening another source interrupt the replay.
+  An active A–B loop or an unseekable live stream prevents replay.
 - `step_cue {direction}` steps backward or forward in the primary track.
   `subtitle_search {query, limit?}` searches supported external SRT and LRC
-  files. Supply a match's `start_seconds` and `context` to `seek_to_cue`.
+  files. A phrase split across two SRT cues at most 1.5 seconds apart
+  returns the first cue's start. Supply a match's `start_seconds` and
+  `context` to `seek_to_cue`.
   The session verifies the source and track and applies the live subtitle delay.
+- `sync_cue {cue_index, context}` aligns a hit from the latest search to the live
+  position without seeking. `undo_cue_sync {context}` restores the previous delay
+  if the same file and track are active and the applied value is still current.
+  Per-file memory and Private Session follow the normal subtitle delay rules.
+- `drift_anchor {cue_index, context, first}` pairs an external SRT search
+  hit with the live media clock. Send `first: true` at line A and
+  `first: false` at a line B at least ten subtitle seconds later. The
+  second call returns `retimed_srt {text}` with a plain-text SubRip copy.
+  Both anchors must belong to unchanged subtitle text. Timing adjustments
+  over 7% are refused. The shell offers a new file without replacing any
+  existing file. The current selection and delay are unchanged.
+- `scene_selection {}` is a separate metadata query. The result carries
+  `source_generation`, `path` and `track_id` for the searchable primary
+  external SRT/LRC track. The last two fields are null without a supported
+  absolute UTF-8 path. This query never reads subtitle contents. Check the
+  generation and track again before applying an asynchronous result.
 - `cycle_style` steps through the curated text presets. ASS/SSA keeps its
   authored style and image subtitles retain their bitmap appearance.
-  The settings view projects availability and messages for Scribe and online search.
+- Legacy `attempt_scribe` and `attempt_online_search` actions still return
+  `unavailable`. Their settings badges only describe those two actions.
+  The macOS Get Subtitles panel uses a separate
+  `okp_subtitle_services_new/request/free` handle off the main queue.
+  It supports local movies and Jellyfin Direct Play. Private Session allows
+  local imports only.
 
 The advanced documents are pinned by `rust/crates/okp-session/fixtures/subtitles/`.
+
+### Subtitle services and local scene search
+
+Use a single worker queue per subtitle service handle and a fresh handle for
+each movie. Include the current `private` flag, an `action` and exactly one
+source field in every request. Never log requests or replies. Release each
+returned string with `okp_string_free`.
+
+- For a local movie, pass the absolute `media` path. `suggest` returns a local
+  title. `local` reads an SRT or timed JSON file. `fetch` reads a Scribe
+  transcript by reference. After either preview, `save` creates a new sidecar
+  for the same movie. For generation, use `prepare` with the interval, review
+  the destination, costs and archive with the user, then `upload` the extracted
+  audio to that origin. `job` checks a submitted job by ID.
+- For Jellyfin Direct Play, pass `"jellyfin": true` and omit `media`. Keep the
+  stream locator in the shell. `local` previews an absolute UTF-8 SRT `path`.
+  `save` (Load in the panel) checks that the bytes still match the preview,
+  consumes it on success and returns the original `path` without writing a
+  file. Check that the same stream is active before attaching the track.
+  To use an SRT already on Jellyfin outside Private Session, use the
+  [Direct Play interface](#jellyfin-catalogue-and-direct-play) separately.
+
+For either source outside Private Session, `search` prepares a browser URL
+from the user-reviewed `title` and `language` only. Open it only on an explicit
+request and recheck playback and privacy after awaiting the reply.
+
+Call `okp_scene_context(path, position, delay, since, query)` on a worker
+with the current external subtitle file. Times are seconds. A null query
+requests recap candidates from completed cues within the supplied interval.
+For search pass a nonempty UTF-8 query. The shell tracks uninterrupted viewing,
+validates the selection on return and can rank the supplied evidence on device.
+
+`okp_picture_times(through, recent)` returns up to 120 sample times through
+the playhead. The recent interval covers at most 120 seconds. The native
+decoder checks actual frame times and supplies observations to
+`okp_picture_results` as JSON with `through`, `query`, `similar` and `frames`.
+Each observation has `time`, `text`, `labels` and optional feature `distance`.
+Results are zero-based indices into those observations. The shell retains
+the images only while the sheet is open. Release the owned JSON results
+of all three functions with `okp_string_free`.
 
 ## Audio presentation
 
@@ -482,6 +587,42 @@ requests and cache writes and cancels any in-flight online lookup immediately.
 `lines`, `active_index`, `lookup_in_flight`, `can_lookup_online`, and
 `private_session`.
 
+The separate `lyrics_stage {at}` query opts into word timing. Its
+`result.lyrics_stage.lyrics` carries the lookup fields plus an optional `stage`
+array of up to 16 cues over the next 250 ms of media time. Only Stage can
+advance the line to an earlier first word (up to two seconds before the line
+stamp, keeping the preceding line reachable). The first cue is the state at the
+query position. Each subsequent cue replaces it at `at_seconds`. The zero-based
+`line_index` is null before the first line. A non-null `word` gives `location`
+and `length` in UTF-16 code units of that line's normalized `text`, in logical
+order. A null word clears the word highlight, including at a final sung-end tag.
+If `stage` is absent, render `active_index` alone. Schedule transitions at playback
+speed while playing and discard pending cues on pause, buffering, seek, track
+change or a newer reply. The existing `lyrics` and `lyrics_lookup` replies
+retain line timestamps and never include `stage`, even for Enhanced LRC.
+
+Stage rehearsal adds three `lyrics {action}` commands. Each takes the sheet's
+`generation` to keep a menu left open across a track change from affecting the
+new song. These choices live in memory for this track.
+
+- `practice {generation, role, hints}` selects `solo`, `duet`, `a` or `b` and
+  `words`, `initials`, `rhythm` or `fade`. Duet alternates sung lines, skipping
+  gaps. A or B keeps the partner's words visible. Fade gives all words on
+  pass one, first letters on pass two and dots on subsequent passes.
+- `loop_phrase {generation, first_line, line_count, guide}` loops up to 1, 2
+  or 4 lines beginning at the zero-based sung line via the engine's A–B loop.
+  It keeps the current pause state and refuses to overwrite a manual loop.
+  Optional guidance requires both stems in instrumental mode. It requests 50%,
+  25% then 0% vocals, without writing the saved vocal preference. A manual
+  vocal-level or mode selection takes over immediately.
+- `end_phrase {generation}` releases a Stage loop and its guide. The shell
+  sends it when leaving Stage. Clearing A–B also ends rehearsal.
+
+Only `lyrics_stage` can include the optional `practice` object. Its `parts`
+array is empty for solo, otherwise one `a`, `b` or null per line. The optional
+`pass` and `guide_percent` follow the engine clock. Render the projected text
+as supplied. Hint masks preserve UTF-16 ranges and leave source files alone.
+
 The documents are pinned by `rust/crates/okp-session/fixtures/lyrics/`.
 
 ## Events
@@ -516,7 +657,7 @@ after each drained batch, and after it dispatches an `open`.
 | `failed {card}` | the current source did not play: the open was refused, or its load ended with an engine error or a decoder failure; it stays until the next accepted `open` or `close` |
 | `url_opening {view}` | a URL is resolving or libmpv is opening the stream |
 | `loading {label}` | a file is opening (`Opening film.mkv`) |
-| `buffering {percent, label}` | loaded media waits for libmpv's cache (the snapshot's `buffering`); `percent` is libmpv's `cache-buffering-state` (0-100) or `null`, and `label` reads `Buffering 45%` or `Buffering…` |
+| `buffering {percent, label}` | playback waits for libmpv's cache or for at least 300 ms of a remote seek or idle decoder while playing. During a cache pause, `percent` is libmpv's `cache-buffering-state` (0-100) if available. Otherwise it is `null`. The label reads `Buffering 45%` or `Buffering…`. A user pause clears this indicator |
 | `clear {}` | none of these |
 
 While a URL opens, each phase emits `url_open_progress {progress}`. The
@@ -576,6 +717,8 @@ from 0 in the order of the playlist's `items`.
 
 | Action | Effect | Reply |
 |---|---|---|
+| `open_saved {sources, index, youtube_titles?}` | play the selected occurrence in a saved queue, in the exact given order, without folder expansion or deduplication. Reject the entire request if the index or any source is invalid | the open's reply |
+| `open_title {source, resume_from?}` | one chosen title without implicitly queuing its directory, with an optional start in seconds. M3U files retain playlist handling | the open's reply |
 | `open {sources, subtitles?}` | replaces the playlist; see Opening below | the open's reply, `applied` while folders or a playlist file are read, `no_op` when nothing is playable |
 | `next {}`, `previous {}` | one step in play order, wrapping at both ends whatever the repeat mode | the open's reply; `no_op` with fewer than two items |
 | `jump {index}` | plays that item (the current one restarts) | the open's reply; `no_op` out of range |
@@ -627,14 +770,128 @@ playlist files belong in a playlist `open`); `close` empties it.
 The query `{"schema_version":1,"query":{"playlist":{}}}` answers
 `result.playlist.playlist`: `items` (`source`, `title`), `current_index`,
 `repeat`, `shuffle`, and `scanning` (a folder or playlist file is being read).
+When a standalone YouTube playlist was opened, the optional `original_url` is
+the canonical playlist page. It survives queue edits and track changes until
+the next replacement or close.
+
+### Normal relaunch
+
+These top-level commands opt the primary macOS session into a one-launch
+handoff. They use the existing command envelope and playlist events.
+
+- Send `close_for_quit {}` once in place of `close {}` on normal exit. It
+  captures the primary queue, position, occurrence, repeat, auto-advance
+  and actual shuffle order before unloading media. The reply is the close
+  result, or `rejected` if save preparation fails or exceeds 500 ms. Media
+  still closes. Only the session can publish a completed save.
+- Send `restore_queue {}` once after connecting the shell on an ordinary
+  launch. `applied` means the profile document was claimed and validation
+  started. `no_op` means there was no eligible restore. A valid current
+  file opens with file-local start and pause options. A missing, changed
+  or invalid file leaves the session idle. No other entry is tried.
+- Send `discard_queue_resume {}` for an explicit launch, even when the shell
+  rejects the file before sending an open command. New opens, handoffs,
+  Close Media and privacy changes also cancel a pending read.
+
+The bounded `queue-resume.json` document lives in the configuration directory.
+Local-only queues keep the v1 format. A v2 queue can also contain public
+YouTube video pages before or after the current **local file**. In the
+`paths` array, local paths stay strings and each video is a single
+`{"youtube_id":"SameVideo01"}` object. Only an unambiguous video page
+qualifies. Share parameters (`si`, `list`, `index`, `feature`, `start`, `t`)
+are discarded. Unknown parameters, credentials, stream URLs, Jellyfin
+grants and unexpanded playlists invalidate the entire handoff.
+
+Restoring a video row constructs the canonical watch page without fetching
+it. Up Next reuses visible titles from this profile's History by video ID.
+Resolution waits until playback reaches that row. A current video
+cannot be staged this way because opening a URL initiates resolution or
+cached playback immediately. No handoff is saved in that case. A document
+selecting a video or containing any invalid row is consumed without opening
+a replacement. Passive restoration leaves History unchanged until Play.
+
+Private mode and disabled Resume prevent automatic capture and restore.
+Leaving Private, clearing History or forgetting a queued source inhibits
+capture until a new public queue opens. Guest navigation cannot record
+items in History. The playlist query and change event include `guest: true` while
+the rows still belong to that private session, so shells can suppress system
+recents even after the toggle goes off. The field is absent for public rows.
+Saved playlists and the independent Music session are separate.
+
+### Saved playlists
+
+For `open_saved`, omit `youtube_titles` or send an empty array for the
+default labels. A nonempty array must have one entry per source, with
+`null` for non-YouTube rows. Only canonical YouTube pages can take a saved
+title. Each valid label follows its own occurrence through queue edits,
+even when a page repeats. Unsafe labels and labels for other sources are
+ignored. Jellyfin titles always come from the current authenticated grant.
+
+`okp_playlist_library_request` performs one operation against the application
+profile on a worker thread. `load` returns the saved records. `saveOriginal`
+stores a canonical YouTube playlist page. `saveSnapshot` stores the visible
+order, duplicates, labels and stable media identities. `replaceSnapshot` and
+`remove` apply only to the specified UUID. The shell calls these operations
+only outside private sessions. A profile or visibility change invalidates
+Jellyfin playback grants and hides playlists bound to another scope.
+
+Use a new `okp_playlist_preview_new` handle for each read-only preview of an
+original. Run `okp_playlist_preview_request` off the UI thread. The caller can
+request cancellation with `okp_playlist_preview_cancel` and must wait for
+both calls to finish before `okp_playlist_preview_free`. Free returned strings
+with `okp_string_free`. Explicit playback resolves the original again.
 
 `queue_view {}` projects the same playlist for the Up Next panel. It returns
 `rows` in playlist identity order, `current_index` for the pinned card, a
 `heading` for multiple items, and `scanning`. A row carries its playlist
 `index`, `source`, display `title`, `state` (`current`, `next`, `behind`,
-or `upcoming`) and `can_play_next`. The next badge follows the next distinct
-item at EOF. A single item has no heading
-and is still available to the pinned card.
+or `upcoming`) and `can_play_next`. If the saved Jellyfin item or its pinned
+edition is missing, the row also carries an optional `unavailable_reason`.
+The next badge and automatic playback both skip these rows in play order.
+Keep the row in place and send `jump` with its original index to retry, even
+when it is current. The decoder rechecks visibility and the exact edition
+before playback. A single playable item has no heading. A single unavailable
+item keeps its heading so that the retry action remains accessible.
+
+## Chapter previews
+
+A shell can render `chapters {}` immediately with titles and seek times.
+When a URL's Chapters pane is visible and has chapters or interval markers,
+request the current preview data separately.
+
+```json
+{"schema_version":1,"query":{"chapter_frames":{}}}
+```
+
+An empty reply is normal while previews are loading or unavailable.
+
+```json
+{"schema_version":1,"result":{"chapter_frames":{"replay_path":null,"frames":[]}}}
+```
+
+- `frames` contains zero or more `{time, jpeg}` objects. Match `time` in seconds
+  to the chapter start, rounded to milliseconds. The base64-encoded JPEG may
+  show a slightly later sample within the chapter to skip an opening fade.
+  Keep the original chapter time for seeking. On demand the session fetches
+  YouTube storyboard sheets in the background. The sheet addresses stay
+  inside the resolver and the derived images stay in memory.
+- `replay_path` is the absolute path to a completed local replay matching the
+  active URL and format, or `null`. Decode precise frames from this file off
+  the UI thread. Reading the path leaves the playing source, cache recency
+  and pin count unchanged. The file can disappear after the query. If it
+  does, retain any available storyboard image or show the text alone.
+- Refresh on `{"chapter_frames_changed":{}}` while the pane is open and when
+  reopening it. This event covers new storyboard images, replay completion,
+  cache invalidation and privacy changes. Download progress alone needs no
+  preview refresh. The reply is a complete set of available images for the
+  current source, so a shell can update rows in place.
+- Discard images and pending decodes on source change or entry into Private
+  Session. The session returns an empty reply during Private Session, for
+  live streams, for local files and outside playing or paused playback.
+  After leaving Private Session on the same page, a new query can request
+  fresh images using storyboard metadata from before the switch. Changing
+  the source also discards that metadata. Shells can decode local files
+  directly. Never save URL previews to the persistent bookmark cache.
 
 ## Opening files
 
@@ -675,28 +932,45 @@ reads the filesystem.
 
 The documents are pinned by `rust/crates/okp-session/fixtures/open/`.
 
-### YouTube's bot wall
+### YouTube accounts and playback recovery
 
-When YouTube answers a page with "Sign in to confirm you're not a bot", the
+A shell with a player-owned sign-in sends `youtube_access {action: {account: {connected: true}}}`
+after configuration and before playback when the user has authorized the sign-in
+for playback. On sign-out it sends `connected: false` before clearing the store.
+The resolver selects the account before public playback, only for eligible
+YouTube HTTPS video links and the managed extractor outside Private.
+The managed extractor includes the trusted legacy single-file installation.
+An external extractor receives no player-owned credentials. A host refusal
+of an already resolved audio or video URL reopens the page at most once,
+with the same active connection and current position. A change of connection,
+Private access or a missing sign-in ends that retry. Account refusal during
+extraction never starts guest recovery.
+The user may extend a legacy recovery-only grant without re-entering credentials.
+A browser or file selected for recovery does not grant this permission.
+
+Without a connected account, when YouTube answers a page with "Sign in to confirm you're not a bot", the
 session walks `okp_core::youtube_access`'s chain itself: yt-dlp's own clients,
 then alternative player clients, then a PO token, then the player's own
 YouTube sign-in. Only the last two need the shell, and only a shell that said
 so with `youtube_access {action: {configure: {web_view: true, managed_yt_dlp}}}`
 is asked. `managed_yt_dlp: true` makes the session keep its own `yt-dlp` copy
 and its own Deno (the JavaScript runtime yt-dlp needs for YouTube) in the data
-directory, checked daily and after a bot wall. The chain's first run is
-plain; the next runs get `--js-runtimes deno:<path>`. A resolved YouTube
+directory, checked daily and after a bot wall. The managed macOS directory
+release gets `--js-runtimes deno:<path>` on the first YouTube run when Deno
+is installed. Other installations keep a plain first run and add Deno on
+retry. A resolved YouTube
 stream is probed with one small ranged request, and a 403, 410 or 429 counts
 as the bot wall, so the chain goes on instead of handing libmpv a stream
 YouTube will refuse. Every action
 replies `applied {}`, or `rejected` for a malformed token.
 
 The session asks with `youtube_access {event}` events, and the source stays
-`opening` until the shell answers (at most 45 s, then the step is skipped):
+`opening` until the shell answers (up to 45 s for recovery, 10 s for connected playback):
 
 | Event | The shell answers |
 |---|---|
 | `mint_po_token {video_id}` | `po_token {video_id, visitor_data?, content_token, session_token?, lifetime_seconds}` with a token minted in a guest web view, or `po_token_unavailable {video_id}` |
+| `account_cookies {generation}` | `account_cookies {generation, cookies}` for the requested open only. An empty list means no current sign-in. The shell retries an empty read once. An empty reply allows signed-out playback for the first open only. Timeout after 10 s fails the open. The shell never presents a login window for this request. |
 | `export_cookies {}` | `cookies {cookies}`: its own sign-in store's youtube.com and google.com cookies, `[]` when not signed in. Never sent during a Private session; cookies that arrive in one are not used |
 | `cookies_rotated {cookies}` | nothing: it writes them back to its sign-in store, which stays the source of truth |
 
@@ -708,15 +982,405 @@ says what was tried, never yt-dlp's own text.
 
 The documents are pinned by `rust/crates/okp-session/fixtures/youtube_access/`.
 
+## Clip audio and SDR rendering
+
+The original `clip_export` action `start` keeps its existing shape and uses the
+first embedded audio track if present. The new `start_with_audio` action takes
+the same `start_seconds`, `end_seconds`, `format`, and `destination` plus a
+required `audio` value of `original` or `muted`. GIFs are always silent.
+
+For asynchronous save dialogs use `start_for_source` with the same fields
+as `start_with_audio` plus the `source_generation` from the clip view when
+the user chose the range. The session rejects the command if playback moved
+to a different source while choosing the destination. The generation of a
+seek preview is independent and cannot identify an export. Exported clips
+omit source metadata and chapters.
+
+Use `render {source_generation, start_seconds, end_seconds, edits, output}`
+for a comparison or edited MP4. Read the generation and optional `frame_steps`
+from the current view. Steps follow the nominal frame rate. `edits` specifies
+`look` (neutral, warm, cool, custom), optional `cube_path`, optional
+`portrait_position` (0–100) and `assume_untagged` (default false). FFprobe
+checks the first video stream. Limited-range BT.2020nc 10-bit HEVC HLG
+(including a compatible Dolby Vision 8.4 base layer) is tone mapped to SDR
+before applying a look. Both comparison images use that SDR conversion.
+MP4 with no look also maps supported HLG when ffprobe is available. This
+does not preserve Dolby Vision metadata. Other HDR profiles and conflicting
+editing tags are refused. Only
+untagged 8-bit YUV can use the explicit limited-range Rec.709 assumption.
+`output` is either `{"preview":{}}` or `{"file":{"destination":"…","audio":"muted"}}`.
+The preview reply is `preview_started {job_id}`. Use the completed view's
+temporary `preview_path` for that job only and discard it on dismissal or
+job replacement. A preview never writes the final destination.
+
+An evaluated selection can include `evaluated_start_label` and
+`evaluated_end_label`. These are editable timecodes for the proposed bounds,
+including ranges that still need adjustment. Use `range_ready` for validation.
+
+A live Jellyfin Direct Play reader for the main edition can also be a clip
+source. The worker checks the item's authenticated Download endpoint using
+a one-byte range (Jellyfin can log a download), checks the original length
+and reads the index and required media ranges into a private temporary file.
+No authorization header or stream URL goes to FFmpeg. Small files up to
+64 MiB are staged in full. Larger selections are limited to 1 GiB of
+transfer per job. Closing the source or signing out revokes access.
+Generic network sources remain ineligible.
+
+## Local folder catalogue
+
+`okp_local_catalog_new(config_dir)` opens a handle for one absolute profile
+configuration directory. It starts in private mode. Use
+`okp_local_catalog_set_private` on each privacy transition and discard replies
+from older sessions. Serialize blocking `okp_local_catalog_request` calls on
+a worker queue. Release replies with `okp_string_free` and the idle handle
+with `okp_local_catalog_free`. Request and response documents contain local
+paths and should stay out of logs.
+
+Each request has an `action`. After the user chooses a directory and answers
+the online metadata question, send `add {path, online}`. Use `permission
+{path, online}` to change that grant and `remove {path}` to disconnect it.
+Only folder grants persist in `library-folders.json`. Removing a folder leaves
+its files and playback history intact. These actions and `scan` return
+`folders`, `items` and a `partial` flag. An unavailable grant remains listed.
+Scans skip hidden entries and symbolic links. A scan visits at most 250,000
+directory entries and lists at most 20,000 videos across 64 folders.
+Before playing or queueing a result, revalidate it with `check {path}`.
+Only `scan` and `check` are available in a private session.
+
+File names and matching NFO sidecars can suggest types, titles and years.
+An optional `filmHint` groups possible editions on a detail card by title
+and year. Keep the independent sources and positions even when hints agree.
+Only a verified comparison can establish byte identity.
+
+Scanning makes no provider requests. When `lookupTitle` is present, show
+that suggestion before sending `details {path}` on user action. Cinemeta
+receives the proposed title. The year is checked locally. MetaHub receives
+the matched catalogue ID for artwork. Paths, sidecars and video data stay
+on the device. A successful reply includes `details.overview`, `details.cast`
+and optionally a base64 JPEG in `details.poster`.
+
+## Jellyfin catalogue and Direct Play
+
+The separate blocking `okp_jellyfin_new/request/free` interface owns the
+signed-in client. Serialize calls per client on a worker queue, release each JSON
+reply with `okp_string_free` and never log either document. Requests use an
+`action` tag. Sign in via `connect` (server) then `poll` while the response
+contains a code, or `login` (server, username, password). Both default to
+HTTPS for a bare host, preserving an optional port and base path. A failed
+HTTPS connection never triggers a retry over HTTP. An explicit
+`allow_lan_http: true` on Quick Connect permits an unencrypted private IPv4
+literal. Login requires HTTPS except on loopback. Never store passwords,
+pairing codes, pairing secrets, or authentication replies.
+
+### Remembering a sign-in
+
+After a successful non-private `visibility` request, a shell with permission
+to remember this sign-in can send `credential`. This is the only reply
+containing a secure-store record. It returns the original HTTPS `server`
+and an opaque `credential` string. Both password and Quick Connect logins
+support this operation when the server supplies stable server and user IDs.
+HTTP sessions and unidentified accounts remain in memory only. Treat the
+record as a bearer token. Only put the pair in a per-profile OS credential
+store, such as the macOS login Keychain. Never log the request or response,
+write them to preferences or history, or transfer them to another device.
+A locked store must not prevent a one-session sign-in.
+
+On a signed-out client send `restore` with the exact stored `server` and
+`credential`. Optional `route` and `hint` have the same meaning as at login.
+The core checks the origin, port and base path, verifies the server UUID
+via unauthenticated `/System/Info/Public` over TLS and uses the original
+device ID and token for `/Users/Me`. The account ID must match. A successful
+reply has the same form as a normal sign-in. Apply a fresh `visibility`
+policy before browsing. The core blocks catalogue access until it succeeds.
+
+On `serverChanged: true` check the address and request a fresh sign-in.
+On `expired: true` discard the saved grant for this account and sign in
+again. Retain the grant through network failures and allow retry. Explicit
+sign-out invalidates the local record even when remote `logout` fails.
+Use `disconnect` to drop the local client without revoking the device on
+the server, for example to cancel an in-flight restore when entering a
+private session. An already open profile can stay connected in memory
+after applying a fresh private `visibility` policy. That policy suppresses
+history and credential export. Never load or change the saved sign-in
+from a private session.
+
+### Pairing and address hints
+
+While pairing, `connect` and `poll` return `code` as a string and
+`quickConnectURL` for the selected server's Jellyfin Web confirmation form.
+Keep them together, replace them on code changes and discard both on cancel,
+failure or sign-in. Open the URL only on explicit request. Its fragment
+prefills the code. The user still authorizes the device in Jellyfin Web.
+An independent random query value requests a fresh document for each new
+code because Web initializes the field only when the form mounts. The URL
+may appear in browser history. Never log or persist it in the player.
+
+On successful direct HTTPS login a single private IPv4 DNS answer may
+produce an optional opaque `hint`. The Mac shell may return it on the next
+`connect` or `login` through this in-process API only. Outside private sessions,
+it keeps one record in app caches and removes it on explicit sign-out. The
+record contains a SHA-256 digest of the hostname and effective port, an IP
+and a timestamp. It is not a credential and is never sent to a server.
+Only a failed lookup for the same HTTPS origin can use a hint under seven
+days old. DNS is retried after 30 seconds. A connection or TLS failure
+does not trigger this path. It never replaces the URL, HTTP Host, SNI or
+certificate name and is disabled for configured proxies.
+
+The Mac client applies `{"action":"visibility","show_adult":false,"private_libraries":[],"libraries":true}`
+after sign-in and before requesting a shelf. The optional local file
+`jellyfin-private-libraries.json` in the profile config directory supplies the
+array of library UUIDs. Never include these identifiers in distributed builds.
+The optional `libraries` flag requests the current user's ordered `/UserViews`
+as `libraries`. Each row contains `id`, `title`, `kind`, `folder` and an optional
+`collection`. Use the ID for navigation. Names and collection types may repeat.
+Refresh Library rebuilds the snapshot. With restrictions the core checks
+membership on demand using scoped listings and `/Items/{id}/Ancestors`.
+No recursive inventory is required. Unverified links stay hidden.
+Only matching rows can reach a shelf, artwork, discovery or a new Play.
+An exact, case-insensitive Adult or XXX tag, genre or rating also hides a row.
+Age ratings such as R and 18+ do not trigger this filter. Enabling the switch
+reveals what the signed-in user may already access until sign-out or quit.
+It does not grant additional rights. Use server permissions for parental controls.
+Changing the policy invalidates pending handoffs and the catalogue, including
+on failure. Drop stale shell results and images before requesting the change.
+When hiding content again, close the active Direct Play in the shell.
+
+To open a library, send `{"action":"children","root":"…","parent":"…","offset":0}`
+with its UUID in both fields. For a nested folder keep `root` and pass the
+folder's issued ID as `parent`. Each request reads one nonrecursive page
+of up to 36 server rows. Follow the returned `nextOffset` on demand until
+null, including when filtering leaves `entries` empty. Storage folders may
+have different UUIDs from user views. Never substitute a storage parent
+from a response for the ID of a displayed node.
+
+Entries use the library row fields. Music rows can carry `artists`, `number`
+and `duration` in seconds. Only rows with a nested `video` supply a video
+card for the existing details and playback actions. Private browsing requests
+no user data and strips playback marks even if the server includes them.
+On `accessDenied: true` drop the tree and its selection, apply the returned
+`queued` list and request a fresh visibility snapshot before navigating again.
+Invalidate all outstanding pages and controls when changing profiles or
+privacy settings. A reply from an older snapshot must never restore a page.
+
+After a `user` reply, request `resume`, `recent` or `search` (query) for up to 36
+items. For the complete movie shelf, request `movies` with a zero-based
+`offset` divisible by 36. Follow `page.previous` and `page.next` until null.
+`page.first`, `page.last` and `page.total` describe server rows. Requesting
+individual movies expands box sets without changing the user's server settings.
+`artworks` accepts up to six IDs in `ids` and returns JPEGs encoded in
+base64 under `images`. Unavailable images may be absent. On `expired: true`
+discard the previous screen. `logout` drops local state, stops further reads
+and attempts remote sign-out. Keep the client alive during Direct Play. The
+shell should close the active Direct Play source on sign-out, as the engine
+may still hold decoded frames. Playback reporting defaults to off.
+
+### Profile-bound viewing
+
+The optional `visibility.viewing` object supplies the native profile's
+`directory` and `retention_days` (zero means forever). A stable identity
+requires the authenticated origin, server UUID and user UUID. Missing IDs
+disable viewing history and consent for that connection. The return flags
+`viewing`, `writable` and `sync` describe this profile. The sidecar stores
+edition stamps, item UUIDs, positions, dates, completion and opt-in state.
+It never stores a transport location, credential, title, image or file path.
+An unreadable sidecar is left intact. A change of login, visibility or
+privacy drops pending comparisons, playback grants and queued editions.
+
+Optional `viewing.data_directory` points to the native profile's data directory.
+Outside private sessions the Home projection reads `remote_dismissals`
+from its `history.json`. Shelf dismissals apply to a movie or series,
+history dismissals to one item. An old server Resume row cannot undo a
+dismissal. Undo or a newer viewing can bring the title back.
+
+Optional `viewing.cache_directory` enables a separate cache of primary JPEG
+thumbnails (up to 128 MiB and 2,048 files). Each lookup requires a current
+catalogue grant, a verified profile, and a matching server, account, item and
+image version. Browse rows expose the opaque version as `artworkTag`. Without
+a tag, or during a private session, the core bypasses this disk cache.
+Thumbnails cannot restore catalogue rows or grant playback access.
+
+Pass `private_session: true` with visibility before browsing in a guest
+session. Suppress history and resume requests, clear the old projection
+immediately and disregard late replies. The core requests no user data
+for private browsing, redacts unexpected user data from response rows,
+disables reporting and grants no saved playback point. Never display
+previously decoded artwork or send observations for an old reader.
+
+After visibility succeeds, `history` reads up to 288 recent server items
+ordered by DatePlayed. It includes only valid dated UserData or a real
+local observation for an item that is still visible. The local sidecar
+retains at most 288 edition marks. Unknown devices and missing play events
+remain unknown. `remoteID` and `seriesID` are opaque, profile-scoped keys.
+`nextEpisode` rows are suggestions for Continue, excluded from the timeline.
+`following {id}` checks an actual local completion and Jellyfin's ordered
+episode list. Offer the next visible, unplayed episode only on user action.
+`retainviewing {days}` prunes local marks. `clearviewing` clears the local
+marks and bindings without editing Jellyfin. The History session separately
+tracks dismissals of dated remote rows.
+If a search is open, `history` and `clearviewing` may also return
+`searchItems`, the same ordered search results with refreshed viewing
+badges. Discard this projection if the active account or results changed.
+
+The `observe` action takes only the current `stream`, `position` and
+`duration` in seconds, and `playing`, `stopped` and `finished` flags.
+The authenticated client already knows the target. It checkpoints playing
+media locally and consumes the grant at stop. A brief rewind retains
+`previewFrom` separately. Only an explicit `consent {enabled: true}`
+arms future single-original playback for a stop report. On stop, recheck
+the original size, runtime, source revision and current UserData. Suppress
+the report for a change or ambiguity. There is no offline write queue.
+The stop endpoint and its preceding reads are separate requests. Jellyfin
+does not guarantee an atomic conditional update.
+
+Call `okp_jellyfin_cancel_reports` immediately on sign-out, revocation or
+a privacy boundary. It can overlap a blocking client request. The core
+checks the reader's grant again after server validation, before sending
+a report. Cancellation cannot retract a request already sent. A failed
+opt-out can return `revokePending: true`. Show the failure and offer to
+retry saving. Sharing remains suspended for that identity in this client,
+including across sign-out. Its next visibility configuration retries the
+opt-out. A failed disk write cannot guarantee revocation after relaunch.
+
+`lookup {query}` searches the catalogue on an independent shelf.
+`enqueue {id, version?, selection?}` pins a verified version for Play Next.
+The in-memory queue holds at most 100 entries. `playqueued {id}` requires
+the current head and obtains a fresh decoder handoff. `unqueue {id}`
+removes a choice. Queue replies include `queued` in playback order.
+
+To compare one user-selected file, send `verify` with `id`, `version`,
+`revision`, local `path`, `confirmed: true` and a separate `report` opt-in.
+Continue with `compare {ticket}` until `identical` is returned, or issue
+`cancelcompare`. A full byte comparison and a revalidated edition are
+required. The resulting `okpverified://` reference is for observations
+only. Play the file from the native chooser. A verified path may appear
+in this account's in-memory projection while the file remains unchanged.
+With `allow_copy: true`, a transport failure can return this `verifiedPath`
+and its own edition mark. Accept only a previously selected path.
+
+### Catalogue shelves and streams
+
+For a multi-shelf library, set `browse: true` on every list request. This
+retains separate resume, recent, search and movie lists for the signed-in
+session. Refreshing one list replaces only its rights. Movie pages accumulate
+in offset order until the next zero offset, up to 8192 movies and 32 MiB
+of projected metadata. A list request without this flag returns to single-page
+mode. Sign-out and expiry discard the catalogue.
+
+Browse responses include `genres`, `favorite`, `played` and `backdrop`.
+Request `backdrop` with a known `id` to read a JPEG up to 1024 × 576 under
+`images`. Use `discover` to filter the loaded movies locally. The optional
+`genre` string, integer release `year`, `filter` (all, unseen, started or favorites), `sort` (title,
+year, shortest or shuffle) and integer `seed` select an ordered list.
+With shuffle, `keep` moves one eligible ID first and `previous` moves up to
+three previous options last. A positive `minutes` restricts the selection
+to unfinished movies with a known duration whose remaining time fits.
+Movies flagged with multiple originals are excluded from timed picks
+because they require a version choice. The result includes
+all available genres and distinct release `years` in descending order.
+Unknown years are excluded only when filtering by year.
+`scopeCounts` maps each filter to its result count
+with the year, time and genre kept fixed. `genreCounts` maps each genre to its
+count with year, time and filter kept fixed. Both use the same visible, deduplicated
+movie set. A movie can belong to more than one genre or filter.
+When separate movie entries have matching IMDb and TMDb identifiers (at
+least one present, same set on both entries) and year, discovery returns
+one card and puts the other entries in its optional `copies` array. Each
+entry has its own playback ID and position, and may include a normalized
+`container`. The opaque `movieKey` keeps the card stable across progress
+updates. Only an individual item's `id` can be used to open or enqueue it.
+An item's `multiple` flag still refers to its own media sources.
+The macOS Movies shelf requests `sort: "year"` by default (newest release year
+first, unknown years last). `title` preserves the library's SortName order.
+The home shelf of recent additions uses the server's creation date.
+Tonight displays three quick picks or the full matching list from that same
+ordered result, preserving the pin and filters when switching presentations.
+
+For Direct Play send `{"action":"play","id":"<item id>"}` for a title in a
+retained list. The client reads Jellyfin's
+[`PlaybackInfo`](https://repo.jellyfin.org/releases/openapi/stable/jellyfin-openapi-12.4.json)
+and accepts finite local originals marked for direct playback. Known FFmpeg
+format families such as `mov,mp4,m4a,3gp,3g2,mj2` map to a single safe
+extension for the decoder. Multiple
+sources return `versions` with `id` and `label`. Ask the viewer to choose,
+then repeat `play` with the chosen `version` ID. The client checks the
+version against fresh metadata. A matching local edition can return its
+own `resumeAt` in seconds. Without that evidence multiple editions start
+at zero because the catalogue position is shared by the whole item.
+
+Pass the returned `stream` to the normal session `open` as a URL within
+60 seconds. Prefer the verified `resumeAt`. Use the catalogue position in
+seconds only if no verified point is supplied, `canResume` is true and the
+viewer wants to resume. This single-use `okpjellyfin://` reference
+works only in-process through libmpv's read-only stream callbacks. It is
+excluded from History and the replay cache. To retry, request a fresh stream.
+The reader fetches bounded byte ranges of `/Videos/{itemId}/stream` with
+`static=true`, the selected `mediaSourceId` and header authorization. It
+requires HTTP 206, checks the returned range and size and uses a strong
+ETag for If-Range when available. It never follows a redirect or falls back
+to transcoding. Repeated reads of recent bytes are served from a bounded
+in-memory cache tied to the open stream. The catalogue never asks for a
+local file or opens a path received from the server. Opening a file by
+drag and drop remains a separate local action with ordinary history rules.
+
+In Get Subtitles outside Private Session, call `okp_jellyfin_subtitles(location, -1)`
+with the open Direct Play location. It returns `{"tracks":[{"index":2,"language":"rus"}]}`
+from that edition's PlaybackInfo without a network request. An empty list
+means there are no eligible external SubRip tracks. An unknown language is
+`und`. After the viewer chooses a track, pass its `index` (the Jellyfin stream
+index, which can be zero) to the same function on a worker. Rust downloads
+only that track from the authenticated origin and returns `{"srt":"…"}` with
+the original UTF-8 SRT text, limited to 2 MiB. The shell supplies no server
+path, URL or credentials. Null indicates an invalid or unavailable request,
+including a closed stream or revoked session. Release each non-null reply
+with `okp_string_free`. Never log the location or reply. Discard late results
+on dismissal, a source change or a switch into Private Session. Keep the
+temporary SRT readable only by its owner for the duration of playback so
+subtitle search still works after the panel closes. Delete the copy when
+the source changes or the player shuts down.
+
+For a finite Jellyfin Direct Play source the seek worker can issue a read-only
+Trickplay request to the same authenticated origin. The first preview selects
+the grid for the specific media source via `/Items?ids=…&fields=Trickplay`.
+The worker fetches a single JPEG sheet at a time, crops a cell using its
+declared interval and returns the ordinary 160×90 BGRx frame through the
+existing `local_thumbnail` protocol. One decoded sheet is cached in memory.
+No original video seek or additional decoder is needed. Missing or invalid
+grids degrade to the timestamp and chapter. A new handoff invalidates the old
+preview generation, and the worker cannot serve a closed or revoked source.
+
+For chapter rows, call `okp_jellyfin_chapter_frame(location, start, end,
+pixels, capacity)` on a worker. It shares the active reader's Trickplay
+grid and decoded sheet with hover. Times are seconds. The first sample
+in the half-open interval [start, end) supplies the thumbnail. Zero end
+means unknown. The seek target remains the original chapter time. Supply
+at least 57,600 writable bytes for a 160×90 BGRx frame. A false result
+leaves the buffer unchanged, including when no sample falls inside the
+chapter. Request only current and visible rows. Discard late replies if
+the panel closes, the session becomes private or the source changes.
+
+For an open Direct Play location, `okp_jellyfin_focus(location, actor)` is
+a blocking worker call. Pass -1 to read the title's cast and timed chapters,
+or the zero-based index of an actor in that cast to include other visible
+movies in the same library account. The caller owns the resulting JSON
+(`title`, `cast`, `chapters`, `otherMovies`) and releases it with
+`okp_string_free`. A null result means the information is unavailable.
+The shell must discard late results after dismissal or a source change.
+Only the current chapter is tied to the playback position. Cast credits
+make no claim about the people visible in a particular frame. Opening
+the overlay neither seeks nor changes the pause state. An optional
+`okp_jellyfin_focus_portrait(location, actor)` call returns a base64 JPEG
+for an actor in those credits or null for a missing portrait. Release it
+with `okp_string_free`. A shell supplies no person ID or remote image URL.
+
 ## Watch history
 
 The session keeps the watch history in `history.json` under `data_dir`, in the
 same document the Linux build writes (`okp_core::history::History`), so the
 file moves between the two. Writes go to a temporary file that is flushed and
 renamed over the old one; a shell never touches the file. The session writes
-it on a thread of its own, so `dispatch`, `query` and `drain_events` never
-wait for those writes. Two calls do: `okp_session_free`, which waits for the last
-save, and `history.remove`, which waits for its own write to answer.
+progress asynchronously. `okp_session_free` waits for the last save. Explicit
+edits such as `history.remove`, dismissal and category changes return after
+their write succeeds or rolls back.
 
 What the session does on its own:
 
@@ -726,16 +1390,22 @@ What the session does on its own:
   a `resumed` event reports the position. A `resume_from` in the open wins.
 - Progress is saved every 10 s while playing, and on pause, `close`, the next
   `open`, `okp_session_free` and the engine quitting. Playing to the end marks
-  the entry finished, so it opens from the start next time.
+  the entry finished, so it opens from the start next time. A video shorter
+  than the save interval keeps its last observed sample on a clean EOF.
+  EOF alone creates no row when there was no sample or recording was suppressed.
 - `select_track`, `set_subtitle_delay`, `set_volume` and `set_speed` are
   remembered for the current media and written with the next save, or 10 s
   after the first unsaved one, so a dragged slider writes once. Reopening it
   sets the volume and speed with the open, and selects the tracks (only those
   the file has) and sets the subtitle delay once it has loaded; tracks named in
   the open win.
-- While the private session is on, nothing new is recorded and nothing
-  remembered is applied. The history stays readable and entries can still be
-  removed. It starts off with every session.
+- A rewind more than two minutes behind the main resume point saves a
+  separate `preview_from` until three minutes of playback have accumulated.
+  A pause or a seek alone cannot promote a preview. EOF clears both points.
+- Private Session starts off. While enabled it hides previous views from every
+  history query, returns zero for the entry count, records no progress and
+  applies no saved choices. Turning it off leaves the current media suppressed
+  until explicitly reopened.
 - A `history.json` that is there but cannot be read (damaged, written by a
   newer build, or unreadable when the session starts) is never written over.
   The first save renames it to `history.json.unreadable-<unix seconds>` and
@@ -762,6 +1432,73 @@ startup. `page_window` includes unavailable files and marks them with
 global prefix in newest-first order (history key breaks ties) and then groups
 the results. Increase the limit to extend a page. The `end_cap` is empty
 until all matching rows are included.
+
+### Unified Continue and History
+
+`continue_watching {limit, utc_offset_seconds, remote}` returns a
+`welcome_shelf` ordered by `updated_at_unix`, newest first across local
+files, URLs (including YouTube) and Jellyfin. Finished videos and short
+views keep their place even when an older movie or episode can resume.
+The shelf skips hidden and unavailable entries and shows at most one
+entry per series or verified set of copies before applying `limit`.
+
+Each entry without a saved resume point carries `recent: true`, except
+for a next-episode suggestion. A suggestion wins a tie with its predecessor.
+Use each entry's `resume_from` for playback. Disabling resume clears that
+field in the reply without changing the order or the saved positions.
+
+`timeline {search, utc_offset_seconds, limit, category, remote}` returns a
+`page` with local and remote entries in time order. `category` is optional
+and can be `movie`, `series`, `youtube`, `clip`, `concert` or `other`. The `summary` shows
+recognised search filters when present. Consecutive rows with the same
+`group` form a disclosure. The prefixes `short:` and `series:` distinguish
+quick openings from episodes. A `copies:` disclosure groups verified copies
+under the newest matching event. Each view keeps its timestamp, device and
+position. Source, device and date filters apply to the individual views.
+A page can exceed its limit to keep the last verified card together.
+
+Both queries accept an optional `remote` array from the active authenticated
+profile. Each snapshot contains `id`, `title`, `category`, `position`,
+`duration`, `finished`, `updated_at_unix` and optionally `series_id`, `device`,
+`preview_from`, `next_episode` and `equivalent_paths`. IDs are opaque SHA-256 digests bound to
+the server and profile. Supply a device only when known. A next episode
+inherits ranking time from its predecessor and never appears in the timeline.
+Discard the array and all derived views on sign-out or profile change.
+The session does not save this array.
+
+`library_marks {paths}` returns `library_marks {private_session, marks}` for
+the exact absolute local paths already enumerated by the folder scanner.
+Each mark has `path`, `duration`, `progress`, `state`, `state_label`,
+`resume_from` and `preview_from`. The session looks up the in-memory
+document without checking media availability or decoding artwork. A private
+session returns an empty array. Hidden, unknown, duplicate and URL keys
+are omitted. The shell still checks the folder grant when opening a file.
+
+Include an absolute local path in `equivalent_paths` only while the library
+still holds a valid same-file proof for the current profile and edition.
+Ambiguous paths and URLs are ignored. Continue selects the newest available
+copy. Grouping confers no permission to write progress or transfer positions.
+
+For a reply with `remote_id`, the `source.location` string is an identity
+only. Reopen through the authenticated library using `remote_id`. Never send
+this source to the player, replay cache, file controls or URL downloader.
+
+`set_category {source, category}` corrects a local classification. Pass
+`null` to restore automatic classification. `set_continue_hidden {source,
+hidden}` and `set_history_hidden {source, hidden}` preserve the underlying
+resume point. A successful new open restores visibility. For remote views,
+use `set_remote_hidden {id, updated_at_unix, from_history, hidden}` with
+the view's timestamp and opaque item ID. For a Continue dismissal of a series
+use the series ID instead. These local choices expire on a later view and
+never write to the server.
+
+Clearing history removes local records, including bookmarks and resume
+points. The Mac shell also clears local viewing marks for the connected
+Jellyfin profile when viewing is enabled. A refresh can import server views
+again. To avoid revealing previously hidden items, `clear` retains the
+profile-scoped dismissal keys and timestamps. They carry no titles, paths,
+devices or progress. A newer event becomes visible and the retention
+policy prunes expired dismissals.
 
 A local entry whose file has a ready karaoke result in the cache, for its
 current size and modification time, carries `karaoke: true`; the flag is
@@ -820,3 +1557,35 @@ The golden documents for this group are in
 - `okp_session_new` returns null on failure and copies a nul-terminated message
   into `error_buffer` when one is given.
 - JSON never carries video frames.
+
+### Movie details and the In Focus reference edit
+
+Send `{"action":"details","id":"…"}` for a visible catalogue item. This reads
+PlaybackInfo and credits without opening a video. The response contains
+`details`, `multiple` and `versions`. Use the opaque `details.key` for cast
+lookups and chapter images until the next page or visibility change. Portrait
+indices start with the cast, followed by crew. Crew indices are for portraits
+only. The key cannot start playback. Omit empty sections in the UI.
+
+For an explicit choice send `play` with the item ID, version ID and
+`selection` containing the returned `revision` and optional integer `audio`
+and `subtitle` server stream indices. Omit an index for automatic selection.
+Subtitle index -1 means off. A change to the source or track layout requires a
+fresh choice. File-local options apply only to the one-shot stream. Multiple
+sources suppress movie-level resume and chapter starts.
+
+The first scene sheet targets the Blender Foundation's
+[Tears of Steel, 720p](https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov)
+(SHA-256 `efa9062d9cdb7a338e40ad530dfdf234806743f29ae6a1a136b97ece4e588e8f`).
+No media is bundled. The film credits at 10:03, 10:06 and 10:22 are the
+sources for the score, cast and production fact. Set `OKP_SCENE_REFERENCE`
+to this file for the optional integration check and the local-media-tools
+verification run. Check 00:32, 10:03, 00:36 and 00:28 in that order.
+
+For a local file, call `okp_local_scene_movie` on a worker. For Direct Play,
+read `verifiedScenes` from the focus reply. Only when verified, call
+`okp_reference_scene_at` with the current playback time in seconds and whether
+the original audio is selected. Both return owned JSON or null, released with
+`okp_string_free`. Null clears the scene. The identity check uses byte length
+and SHA-256 of three 64 KiB samples, not an integrity check of the entire file.
+There is no title fallback, recognition service or background library scan.

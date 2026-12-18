@@ -131,6 +131,21 @@ final class TrackControlsTests: XCTestCase {
                        "nothing to choose without loaded media")
     }
 
+    func testPrimaryTracksAppearDirectlyAtTheTopOfSubtitlesWithoutDuplicates() throws {
+        let bar = MenuBar(commands: commands, openRecent: nil)
+        bar.rebuild()
+        let root = try XCTUnwrap(bar.menus[.subtitles])
+        bar.menuNeedsUpdate(root)
+        bar.menuNeedsUpdate(root)
+        XCTAssertEqual(root.items.prefix(3).map(\.title), ["Off", "English SDH · PGS · Image · Default", "en · SRT · External"])
+        XCTAssertEqual(root.items.filter { $0.title == "Off" }.count, 1)
+        XCTAssertEqual(root.items[2].state, .on)
+        root.performActionForItem(at: 1)
+        XCTAssertEqual(dispatched.last, .selectTrack(kind: .subtitle, id: 1))
+        let more = try submenu(of: .subtitles, in: bar)
+        XCTAssertFalse(more.items.contains(where: { $0.title == "Off" }))
+    }
+
     func testAMenuItemsStepShowsItsReadout() throws {
         let bar = MenuBar(commands: commands, openRecent: nil)
         bar.rebuild()
@@ -285,6 +300,12 @@ final class TrackControlsTests: XCTestCase {
         root.layoutSubtreeIfNeeded()
 
         let scroll = try XCTUnwrap(panel.subviews.compactMap { $0 as? NSScrollView }.first)
+        let add = try XCTUnwrap(panel.choiceButtons.first { $0.trackAction == .addSubtitle })
+        let pinned = add.convert(add.bounds, to: panel)
+        XCTAssertTrue(panel.bounds.contains(pinned))
+        XCTAssertFalse(pinned.intersects(scroll.frame))
+        let target = panel.convert(NSPoint(x: pinned.midX, y: pinned.midY), to: panel.superview)
+        XCTAssertTrue(panel.hitTest(target) === add)
         let visible = scroll.contentView.documentVisibleRect
         let selected = try XCTUnwrap(panel.choiceButtons.first { $0.state == .on })
         XCTAssertEqual(selected.title, "Track 20")
@@ -304,6 +325,8 @@ final class TrackControlsTests: XCTestCase {
         }
         finishScroll(at: 0)
         XCTAssertEqual(scroll.documentVisibleRect.minY, 0)
+        XCTAssertEqual(add.convert(add.bounds, to: panel), pinned)
+        XCTAssertTrue(panel.hitTest(target) === add)
         finishScroll(at: 12)
         XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 12)
         let second = try XCTUnwrap(panel.choiceButtons.dropFirst().first)

@@ -27,8 +27,12 @@ extension VerifyRun {
                           "single_window")
         case .settingsLegacy:
             let window = try settingsWindow()
-            checkSettings(window.shownTheme == .dark && window.themeControl.selectedSegment == -1
+            checkSettings(window.shownTheme == .dark && window.themeControl.selection == .dark
                           && settingsAppearance(window) == .darkAqua, "legacy_dark")
+            try clickTheme(.auto, in: window)
+            checkSettings(window.shownTheme == .auto, "manual_dark_setup")
+            try clickTheme(.dark, in: window)
+            checkSettings(window.shownTheme == .dark && settingsAppearance(window) == .darkAqua, "manual_dark")
         case .settingsSearch:
             try await searchSettings()
         case .settingsResize:
@@ -46,13 +50,9 @@ extension VerifyRun {
             try selectAppearancePage(window)
             if step.action == .settingsLight && options.control == "appearance_persistence_disabled" {
                 // Keep the live native effect and disconnect only the write to the shared profile.
-                app.settings.writeTheme = { selection in .success(selection == .light ? .light : .auto) }
+                app.settings.writeTheme = { selection in .success(selection) }
             }
-            window.themeControl.selectedSegment = step.action == .settingsLight ? 0 : 1
-            guard NSApp.sendAction(window.themeControl.action!, to: window.themeControl.target,
-                                   from: window.themeControl) else {
-                throw VerifyError("The Settings theme control is not connected")
-            }
+            try clickTheme(step.action == .settingsLight ? .light : .auto, in: window)
         case .settingsPlayerInput:
             try await verifySettingsPlayerInput()
         case .capture:
@@ -61,6 +61,19 @@ extension VerifyRun {
         default:
             throw VerifyError("Unsupported Settings action")
         }
+    }
+
+    private func clickTheme(_ theme: AppearanceTheme, in window: SettingsWindow) throws {
+        guard let root = window.contentView,
+              let button = window.themeControl.button(for: theme) else {
+            throw VerifyError("Missing \(theme.rawValue) theme choice")
+        }
+        root.layoutSubtreeIfNeeded()
+        let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+        guard root.hitTest(button.convert(center, to: root.superview)) === button else {
+            throw VerifyError("The \(theme.rawValue) theme choice is not clickable")
+        }
+        button.performClick(nil)
     }
 
     private func searchSettings() async throws {
@@ -130,8 +143,15 @@ extension VerifyRun {
         try await wait("Space reaches the native player responder after Settings") {
             self.snapshot.status == .paused
         }
-        checkSettings(settingsAppearance(app.window) == settingsAppearance(settings)
-                      && app.osc.panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua,
+        // Player III gives the OSC its own themed surface. Only the ink drawn
+        // directly over the movie (such as the pin) must stay in the video palette.
+        guard let chrome = app.windowBehaviour else { throw VerifyError("Player chrome disappeared") }
+        let player: NSAppearance.Name = options.appearance == "light" ? .aqua : .darkAqua
+        let panel = app.osc.panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        let pin = chrome.isPinned ? PaletteRole.link.overVideo : PaletteRole.onAccent.overVideo
+        checkSettings(settingsAppearance(app.window) == player && settingsAppearance(settings) == player
+                      && panel == (Riviera.enabled ? player : .darkAqua)
+                      && chrome.titleChrome.overVideo && chrome.pinButton.contentTintColor == pin,
                       "fixed_over_video_appearance")
     }
 
@@ -159,7 +179,7 @@ extension VerifyRun {
         let isLight = expected == .settingsLight
         let wanted: NSAppearance.Name = isLight || options.appearance == "light" ? .aqua : .darkAqua
         checkSettings(window.shownTheme == (isLight ? .light : .auto)
-                      && window.themeControl.selectedSegment == (isLight ? 0 : 1) && shown == wanted, name)
+                      && window.themeControl.selection == window.shownTheme && shown == wanted, name)
         checkSettings(window.railButtons.map(\.page) == [.appearance, .playback, .subtitles, .video, .audio,
                                                         .shortcuts, .integration, .updates, .advanced]
                       && window.aboutButton.page == .about && window.selectedPage == .appearance, "rail_order")
@@ -177,12 +197,11 @@ extension VerifyRun {
 
     func captureUtilityImage(_ window: NSWindow, name: String) async throws -> String {
         guard let root = window.contentView else { throw VerifyError("Utility window has no content view") }
-        let png: Data?
-        let mode: String
-        if let screen = await captureCompositor(width: Int((window.frame.width * 2).rounded()),
-                                                height: Int((window.frame.height * 2).rounded()), window: window) {
-            png = NSBitmapImageRep(cgImage: screen).representation(using: .png, properties: [:])
-            mode = "window_compositor_2x"
+        let frame = window.frame
+        if let screen = await captureCompositor(width: Int((frame.width * 2).rounded()),
+                                                height: Int((frame.height * 2).rounded()), window: window) {
+            try writeVerificationCapture(NSBitmapImageRep(cgImage: screen), bounds: frame, name: name)
+            return "window_compositor_2x"
         } else {
             let bounds = root.bounds
             guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int((bounds.width * 2).rounded()),
@@ -193,13 +212,9 @@ extension VerifyRun {
             }
             bitmap.size = bounds.size
             root.effectiveAppearance.performAsCurrentDrawingAppearance { root.cacheDisplay(in: bounds, to: bitmap) }
-            png = bitmap.representation(using: .png, properties: [:])
-            mode = "app_content_2x"
+            try writeVerificationCapture(bitmap, bounds: bounds, name: name)
+            return "app_content_2x"
         }
-        guard SmokeSnapshots.write(png, in: options.output.path, as: name) else {
-            throw VerifyError("Could not write the utility window PNG")
-        }
-        return mode
     }
 
     private func settingsAppearance(_ window: NSWindow) -> NSAppearance.Name? {

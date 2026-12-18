@@ -1,0 +1,276 @@
+use super::*;
+
+fn config(dir: &tempfile::TempDir, private: bool) -> Value {
+    let mut config = scope(dir, private);
+    config["viewing"]["cache_directory"] = json!(dir.path().join("cache"));
+    config
+}
+
+fn poster(red: u8) -> (u16, Vec<u8>) {
+    let mut jpg = Vec::new();
+    let pixels = image::RgbImage::from_pixel(4, 6, image::Rgb([red, 0, 0]));
+    image::codecs::jpeg::JpegEncoder::new(&mut jpg)
+        .encode_image(&pixels)
+        .unwrap();
+    (200, jpg)
+}
+
+fn movies(tag: &str) -> (u16, Vec<u8>) {
+    let mut item = movie();
+    item["ImageTags"] = json!({"Primary":tag});
+    body(&json!({"Items":[item],"TotalRecordCount":1}).to_string())
+}
+
+fn browse(client: &mut Jellyfin) -> Value {
+    request(client, json!({"action":"movies","browse":true}))["items"][0].clone()
+}
+
+fn batch(client: &mut Jellyfin) -> Value {
+    request(client, json!({"action":"artworks","ids":[ID]}))["images"][ID].clone()
+}
+
+#[test]
+fn posters_survive_relaunch_only_with_a_fresh_grant_and_matching_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = config(&dir, false);
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        movies("version-one"),
+        poster(10),
+        (200, account(1)),
+        movies("version-one"),
+        movies("version-two"),
+        poster(20),
+        (200, account(2)),
+        movies("version-two"),
+        poster(30),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, cache.clone());
+    let first = browse(&mut client);
+    assert!(first["artworkTag"].is_string());
+    assert!(!first.to_string().contains("version-one"));
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(10).1));
+    drop(client);
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, cache.clone());
+    assert_eq!(batch(&mut client), Value::Null);
+    assert_eq!(browse(&mut client)["artworkTag"], first["artworkTag"]);
+    let single = request(&mut client, json!({"action":"artwork","id":ID}));
+    assert_eq!(single["image"], STANDARD.encode(poster(10).1));
+    assert_ne!(browse(&mut client)["artworkTag"], first["artworkTag"]);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(20).1));
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(20).1));
+    request(&mut client, cache.clone());
+    assert!(request(&mut client, json!({"action":"artwork","id":ID}))["error"].is_string());
+    assert_eq!(batch(&mut client), Value::Null);
+    drop(client);
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, cache);
+    browse(&mut client);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(30).1));
+    assert_eq!(
+        calls
+            .join()
+            .unwrap()
+            .iter()
+            .filter(|r| r.line.contains("/Images/Primary"))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn private_and_unversioned_requests_neither_consume_nor_replace_a_saved_poster() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        movies("first"),
+        poster(10),
+        movies("first"),
+        poster(20),
+        movies(""),
+        poster(30),
+        poster(40),
+        movies("first"),
+        poster(50),
+        movies("first"),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let normal = config(&dir, false);
+    request(&mut client, normal.clone());
+    browse(&mut client);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(10).1));
+    request(&mut client, config(&dir, true));
+    browse(&mut client);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(20).1));
+    request(&mut client, normal.clone());
+    assert!(browse(&mut client)["artworkTag"].is_null());
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(30).1));
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(40).1));
+    request(&mut client, scope(&dir, false));
+    browse(&mut client);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(50).1));
+    request(&mut client, normal);
+    browse(&mut client);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(10).1));
+    calls.join().unwrap();
+}
+
+#[test]
+fn home_and_movies_reuse_advertised_thumb_or_backdrop_without_a_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = |tags: Value| {
+        let mut item = movie();
+        item["ImageTags"] = tags;
+        item["BackdropImageTags"] = json!(["same-tag"]);
+        body(&json!({"Items":[item],"TotalRecordCount":1}).to_string())
+    };
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        page(json!({"Thumb":"same-tag"})),
+        poster(10),
+        page(json!({"Thumb":"same-tag"})),
+        page(json!({})),
+        poster(20),
+        page(json!({"Thumb":"same-tag","Primary":"same-tag"})),
+        poster(30),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, config(&dir, false));
+    let home = request(&mut client, json!({"action":"recent","browse":true}));
+    let movie = &home["items"][0];
+    assert_eq!(movie["artwork"], true);
+    assert!(!movie.to_string().contains("same-tag"));
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(10).1));
+    assert_eq!(browse(&mut client)["artworkTag"], movie["artworkTag"]);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(10).1));
+    let wide = browse(&mut client);
+    assert_ne!(wide["artworkTag"], movie["artworkTag"]);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(20).1));
+    let primary = browse(&mut client);
+    assert_ne!(primary["artworkTag"], wide["artworkTag"]);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(30).1));
+    let calls = calls.join().unwrap();
+    for (index, kind) in [(2, "Thumb"), (5, "Backdrop/0"), (7, "Primary")] {
+        assert!(
+            calls[index]
+                .line
+                .starts_with(&format!("GET /jf/Items/{ID}/Images/{kind}?"))
+        );
+    }
+}
+
+#[test]
+fn a_newer_movies_page_supersedes_the_artwork_tag_on_an_older_home_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        movies("home"),
+        poster(10),
+        movies("changed"),
+        poster(20),
+        movies(""),
+        poster(30),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, config(&dir, false));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(10).1));
+    browse(&mut client);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(20).1));
+    browse(&mut client);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(30).1));
+    calls.join().unwrap();
+}
+
+#[test]
+fn video_thumbnail_prefers_wide_images_and_keeps_the_primary_cover_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = |thumb: &str, backdrop: &str| {
+        let mut item = movie();
+        item["ImageTags"] = json!({"Primary":"cover","Thumb":thumb});
+        item["BackdropImageTags"] = json!([backdrop]);
+        body(&json!({"Items":[item],"TotalRecordCount":1}).to_string())
+    };
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        page("one", "wide"),
+        poster(10),
+        poster(20),
+        page("two", "wide"),
+        (404, vec![]),
+        poster(30),
+        page("", ""),
+        page("two", "wide"),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, config(&dir, false));
+    let thumb = |client: &mut Jellyfin| {
+        request(client, json!({"action":"videothumbnail","id":ID}))["images"][ID].clone()
+    };
+    assert_eq!(thumb(&mut client), Value::Null);
+    browse(&mut client);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(10).1));
+    assert_eq!(thumb(&mut client), STANDARD.encode(poster(20).1));
+    assert_eq!(thumb(&mut client), STANDARD.encode(poster(20).1));
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(10).1));
+    browse(&mut client);
+    assert_eq!(thumb(&mut client), STANDARD.encode(poster(30).1));
+    browse(&mut client);
+    assert_eq!(thumb(&mut client), STANDARD.encode(poster(10).1));
+    request(&mut client, config(&dir, true));
+    browse(&mut client);
+    assert_eq!(thumb(&mut client), Value::Null);
+    let calls = calls.join().unwrap();
+    for (index, kind) in [
+        (2, "Primary"),
+        (3, "Thumb"),
+        (5, "Thumb"),
+        (6, "Backdrop/0"),
+    ] {
+        assert!(
+            calls[index]
+                .line
+                .starts_with(&format!("GET /jf/Items/{ID}/Images/{kind}?"))
+        );
+    }
+}
+
+#[test]
+fn video_thumbnail_reuses_the_only_image_and_never_probes_missing_art() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = |tags: Value| {
+        let mut item = movie();
+        item["ImageTags"] = tags;
+        body(&json!({"Items":[item],"TotalRecordCount":1}).to_string())
+    };
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        page(json!({"Thumb":"only"})),
+        poster(12),
+        page(json!({})),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, config(&dir, false));
+    browse(&mut client);
+    assert_eq!(batch(&mut client), STANDARD.encode(poster(12).1));
+    let thumb = json!({"action":"videothumbnail","id":ID});
+    assert_eq!(
+        request(&mut client, thumb.clone())["images"][ID],
+        STANDARD.encode(poster(12).1)
+    );
+    browse(&mut client);
+    assert_eq!(request(&mut client, thumb)["images"][ID], Value::Null);
+    assert_eq!(calls.join().unwrap().len(), 4);
+}

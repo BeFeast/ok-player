@@ -30,22 +30,42 @@ extension PlayerApp {
         }
     }
 
-    func feedbackScreenshot() -> Data? {
-        guard let root = window?.contentView, root.bounds.width > 0, root.bounds.height > 0 else { return nil }
+    func feedbackScreenshot() -> (png: Data, omittedVideo: Bool)? {
+        guard let window, let root = window.contentView else { return nil }
         root.layoutSubtreeIfNeeded()
-        // Cap pixel area so even a noisy RGBA frame fits the service's 8 MiB budget.
-        let scale = min(2, sqrt(1_500_000 / (root.bounds.width * root.bounds.height)))
+        let bounds = root.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let scale = min(2, sqrt(1_500_000 / (bounds.width * bounds.height)))
         var frame: CGImage?
         let status = client?.store.snapshot.status
-        if let video, status == .playing || status == .paused {
-            let width = Int((video.bounds.width * scale).rounded())
-            let height = Int((video.bounds.height * scale).rounded())
-            guard width > 0, height > 0,
-                  let drawn = video.videoLayer.verificationFrame(width: width, height: height) else { return nil }
-            frame = drawn.image
+        let visibleVideo = video.flatMap { view in
+            view.window === window && !view.isHiddenOrHasHiddenAncestor && !view.videoLayer.isHidden
+                && view.alphaValue > 0 && !view.visibleRect.isEmpty ? view : nil
         }
-        guard let image = windowComposite(root: root, video: video, frame: frame, scale: scale) else { return nil }
-        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        if let visibleVideo, status == .playing || status == .paused {
+            let width = Int((visibleVideo.bounds.width * scale).rounded())
+            let height = Int((visibleVideo.bounds.height * scale).rounded())
+            if width > 0, height > 0 {
+                frame = visibleVideo.videoLayer.verificationFrame(width: width, height: height)?.image
+            }
+        }
+        // A separate video surface can be unavailable during a transition. Keep
+        // the player UI, and disclose the missing plane before the user sends it.
+        if let image = windowComposite(root: root, video: video, frame: frame, scale: scale),
+           let png = FeedbackImage.png(image) {
+            return (png, visibleVideo != nil && frame == nil)
+        }
+
+        // Capture only this content view. Never enumerate windows or use a desktop screenshot.
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil,
+                                            pixelsWide: max(1, Int((bounds.width * scale).rounded())),
+                                            pixelsHigh: max(1, Int((bounds.height * scale).rounded())),
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        bitmap.size = bounds.size
+        root.effectiveAppearance.performAsCurrentDrawingAppearance { root.cacheDisplay(in: bounds, to: bitmap) }
+        guard let image = bitmap.cgImage, let png = FeedbackImage.png(image) else { return nil }
+        return (png, visibleVideo != nil)
     }
 }
 
@@ -53,7 +73,7 @@ extension PlayerApp {
 final class FeedbackPanel: NSObject, NSWindowDelegate {
     let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 460),
                          styleMask: [.titled], backing: .buffered, defer: false)
-    let descriptionView = NSTextView()
+    let descriptionView = FeedbackDescriptionView()
     let captureButton = NSButton(title: "Capture Player Window", target: nil, action: nil)
     let sendButton = NSButton(title: "Send", target: nil, action: nil)
     private(set) var screenshot: Data?
@@ -64,6 +84,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     private let includeDiagnostics = NSButton(checkboxWithTitle: "Include private diagnostics", target: nil, action: nil)
     private let remove = NSButton(title: "Remove Screenshot", target: nil, action: nil)
     private let thumbnail = NSImageView()
+    private let attachmentSize = NSTextField(labelWithString: "")
     private let status = NSTextField(wrappingLabelWithString: "")
     private let discard = NSButton(title: "Discard Saved Report", target: nil, action: nil)
     private let cancel = NSButton(title: "Close", target: nil, action: nil)
@@ -102,14 +123,30 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         window.title = "Send Feedback"
         window.appearance = app.window.effectiveAppearance
         window.delegate = self
-        let root = NSView()
+        let root = PalettePanel(fill: SettingsStyle.canvas, border: .clear, radius: 0)
         window.contentView = root
+        let heading = PlayerSheet.heading(NSTextField(labelWithString: window.title),
+                                          symbol: "bubble.left.and.bubble.right", in: window)
+        window.backgroundColor = SettingsStyle.canvas
 
         let scroll = NSScrollView()
-        scroll.borderType = .bezelBorder
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.documentView = descriptionView
         descriptionView.isRichText = false
+        descriptionView.toolTip = "Paste text or attach a screenshot with ⌘V."
+        descriptionView.attach = { [weak self] png in
+            guard let self, !self.sending, self.issue == nil else { return }
+            guard let png else {
+                self.status.stringValue = "Could not attach that image. Paste one PNG, JPEG or screenshot."
+                return
+            }
+            self.setScreenshot(png)
+            self.status.stringValue = "Pasted screenshot attached. Review it before sending."
+        }
+        descriptionView.drawsBackground = false
+        descriptionView.textContainerInset = NSSize(width: 0, height: 3)
         descriptionView.setAccessibilityLabel("Description")
         descriptionView.font = .systemFont(ofSize: NSFont.systemFontSize)
         descriptionView.isVerticallyResizable = true
@@ -120,6 +157,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
 
         reportKind.addItems(withTitles: ["Bug report", "Feature request"])
         reportKind.setAccessibilityLabel("Feedback type")
+        name.bezelStyle = .roundedBezel
         name.placeholderString = "Name or GitHub (optional)"
         name.setAccessibilityLabel("Name or GitHub (optional)")
         includeDiagnostics.state = form.draft.map { $0.report.diagnostics == nil ? .off : .on } ?? .on
@@ -128,38 +166,67 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         reportKind.selectItem(at: form.draft?.report.kind == .feature ? 1 : 0)
 
         thumbnail.imageScaling = .scaleProportionallyDown
-        thumbnail.setAccessibilityLabel("Attached player screenshot")
-        thumbnail.widthAnchor.constraint(equalToConstant: 112).isActive = true
-        thumbnail.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        thumbnail.wantsLayer = true
+        thumbnail.layer?.cornerRadius = 6
+        thumbnail.layer?.masksToBounds = true
+        thumbnail.setAccessibilityLabel("Attached screenshot")
+        thumbnail.widthAnchor.constraint(equalToConstant: 96).isActive = true
+        thumbnail.heightAnchor.constraint(equalToConstant: 54).isActive = true
+        attachmentSize.font = .systemFont(ofSize: 12, weight: .medium)
+        attachmentSize.textColor = .secondaryLabelColor
         setScreenshot(form.draft?.report.screenshot)
-        let attachments = horizontal([captureButton, thumbnail, remove])
+        captureButton.image = NSImage(systemSymbolName: "camera", accessibilityDescription: nil)
+        captureButton.imagePosition = .imageLeading
+        remove.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        remove.imagePosition = .imageOnly
+        remove.toolTip = remove.title
+        remove.setAccessibilityLabel(remove.title)
+        let attachments = horizontal([thumbnail, attachmentSize, NSView(), captureButton, remove])
+        let editor = SettingsStyle.group()
+        SettingsStyle.column([scroll, SettingsStyle.divider(), attachments], in: editor, inset: 12, spacing: 9)
 
         let privacy = NSTextField(wrappingLabelWithString: form.privacy)
+        privacy.font = .systemFont(ofSize: 12)
         privacy.textColor = .secondaryLabelColor
+        privacy.setContentCompressionResistancePriority(.required, for: .vertical)
         status.stringValue = form.draft?.message ?? ""
+        status.font = .systemFont(ofSize: 12, weight: .medium)
         status.textColor = .secondaryLabelColor
+        discard.hasDestructiveAction = true
         discard.isHidden = token == nil
         sendButton.title = token == nil ? "Send" : "Retry"
         cancel.keyEquivalent = "\u{1b}"
         sendButton.bezelStyle = .rounded
         sendButton.keyEquivalent = "\r"
-        let buttons = horizontal([discard, cancel, sendButton])
-        let body = NSStackView(views: [
-            NSTextField(labelWithString: "Description"), scroll, reportKind, name, includeDiagnostics,
-            attachments, privacy, status, buttons,
-        ])
+        let header = horizontal([heading, NSView(), reportKind])
+        let buttons = horizontal([discard, NSView(), cancel, sendButton])
+        let body = NSStackView(views: [header, editor, name, includeDiagnostics, privacy, status])
         body.orientation = .vertical
         body.alignment = .leading
-        body.spacing = 10
+        body.spacing = 12
+        body.setCustomSpacing(5, after: includeDiagnostics)
         body.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(body)
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(buttons)
+        let separator = NSBox()
+        separator.boxType = .separator
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(separator)
         NSLayoutConstraint.activate([
             body.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
             body.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             body.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            body.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -16),
-            scroll.widthAnchor.constraint(equalTo: body.widthAnchor),
-            scroll.heightAnchor.constraint(equalToConstant: 114),
+            body.bottomAnchor.constraint(equalTo: separator.topAnchor, constant: -10),
+            header.widthAnchor.constraint(equalTo: body.widthAnchor),
+            buttons.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            buttons.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+            buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            separator.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            separator.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -12),
+            editor.widthAnchor.constraint(equalTo: body.widthAnchor),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 64),
             name.widthAnchor.constraint(equalTo: body.widthAnchor),
             privacy.widthAnchor.constraint(equalTo: body.widthAnchor),
             status.widthAnchor.constraint(equalTo: body.widthAnchor),
@@ -187,19 +254,32 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         screenshot = png
         thumbnail.image = png.flatMap { NSImage(data: $0) }
         thumbnail.isHidden = png == nil
+        attachmentSize.isHidden = png == nil
+        attachmentSize.stringValue = png.map {
+            "PNG · " + ByteCountFormatter.string(fromByteCount: Int64($0.count), countStyle: .file)
+        } ?? ""
+        captureButton.title = png == nil ? "Capture Player Window" : "Retake"
+        captureButton.toolTip = "Capture Player Window"
         remove.isHidden = png == nil
     }
 
     @objc private func capture() {
-        guard let png = app.feedbackScreenshot() else {
-            status.stringValue = "The player window could not be captured."
+        guard let capture = app.feedbackScreenshot() else {
+            status.stringValue = "Could not capture the player. Paste a screenshot in Description with ⌘V."
+            window.makeFirstResponder(descriptionView)
             return
         }
-        setScreenshot(png)
-        status.stringValue = "Player window screenshot attached."
+        setScreenshot(capture.png)
+        status.stringValue = capture.omittedVideo
+            ? "Player controls attached without video. Paste a screenshot with ⌘V to replace it."
+            : "Player window screenshot attached."
+        if capture.omittedVideo { window.makeFirstResponder(descriptionView) }
     }
 
-    @objc private func removeScreenshot() { setScreenshot(nil) }
+    @objc private func removeScreenshot() {
+        setScreenshot(nil)
+        status.stringValue = "Screenshot removed."
+    }
 
     @objc private func close() {
         guard !sending else { return }

@@ -105,6 +105,15 @@ impl std::error::Error for SaveM3uError {
     }
 }
 
+/// An M3U has no way to represent a profile-bound Jellyfin edition. Even an
+/// expired decoder grant must never end up in an exported document.
+pub fn can_save(items: &[PlaylistItem]) -> bool {
+    !items.is_empty()
+        && !items.iter().any(|item| {
+            matches!(item, PlaylistItem::Url(location) if crate::jellyfin::is_direct_play(location))
+        })
+}
+
 /// Atomically save ordered playlist items as an `#EXTM3U` document.
 pub fn save_items(path: PathBuf, items: &[PlaylistItem]) -> Result<SavedM3u, SaveM3uError> {
     save_titled_items(path, items, |_| None)
@@ -120,6 +129,12 @@ pub fn save_titled_items(
 ) -> Result<SavedM3u, SaveM3uError> {
     if items.is_empty() {
         return Err(SaveM3uError::Empty);
+    }
+    if !can_save(items) {
+        return Err(SaveM3uError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Jellyfin streams cannot be saved in an M3U file.",
+        )));
     }
     if path.as_os_str().is_empty() || path.file_name().is_none() {
         return Err(SaveM3uError::InvalidPath);
@@ -251,6 +266,21 @@ mod tests {
             .filter_map(|entry| PlaylistItem::from_m3u_entry(entry))
             .collect();
         assert_eq!(reparsed, items);
+    }
+
+    #[test]
+    fn exporting_a_mixed_queue_never_writes_jellyfin_grants_or_replaces_a_saved_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.m3u");
+        let original = "#EXTM3U\nintro.flac\n";
+        std::fs::write(&path, original).unwrap();
+        let items = [
+            PlaylistItem::Local(dir.path().join("intro.flac")),
+            PlaylistItem::Url("okpjellyfin://temporary/Jellyfin.mkv".to_owned()),
+        ];
+        let error = save_items(path.clone(), &items).unwrap_err();
+        assert!(error.to_string().contains("Jellyfin"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]

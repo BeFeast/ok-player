@@ -9,6 +9,10 @@ enum SubtitleCueStep: String, Codable, CaseIterable, Equatable {
 }
 
 enum SubtitleAction: Codable, Equatable {
+    case preloadJellyfin(path: String, language: String, sourceGeneration: UInt64)
+    case driftAnchor(cueIndex: UInt64, context: SubtitleCueContext, first: Bool)
+    case replayDialogue
+    case secondaryOnPause(enabled: Bool)
     case selectSecondary(id: Int64?)
     case updateSettings(
         scale: Double? = nil,
@@ -20,12 +24,15 @@ enum SubtitleAction: Codable, Equatable {
     )
     case stepCue(direction: SubtitleCueStep)
     case seekToCue(startSeconds: Double, context: SubtitleCueContext)
+    case syncCue(cueIndex: UInt64, context: SubtitleCueContext)
+    case undoCueSync(context: SubtitleCueContext)
     case cycleStyle
     case attemptScribe
     case attemptOnlineSearch
 }
 
 enum SubtitleActionResult: Codable, Equatable {
+    case retimedSrt(text: String)
     case done(message: String, settings: SubtitleSettingsView)
     case unchanged(message: String, settings: SubtitleSettingsView)
     case unavailable(message: String)
@@ -82,6 +89,7 @@ struct SubtitleSettingsView: Codable, Equatable {
     var secondaryLabel: String
     var primaryTracks: [TrackChoice]
     var canOfferSecondary: Bool
+    var secondaryOnPause: Bool? = nil
     var secondaryTracks: [SecondaryTrackChoice]
     var delay: SubtitleValue
     var liveScale: SubtitleValue

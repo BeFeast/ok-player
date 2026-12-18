@@ -61,6 +61,8 @@ pub enum ShortcutAction {
     OpenSettings,
     ChaptersUpNext,
     ShowCommands,
+    SpeedUp,
+    SpeedDown,
 }
 
 impl ShortcutAction {
@@ -97,6 +99,8 @@ impl ShortcutAction {
             Self::OpenSettings => "open-settings",
             Self::ChaptersUpNext => "chapters-up-next",
             Self::ShowCommands => "show-commands",
+            Self::SpeedUp => "speed-up",
+            Self::SpeedDown => "speed-down",
         }
     }
 
@@ -133,6 +137,8 @@ impl ShortcutAction {
             Self::OpenSettings => "Settings",
             Self::ChaptersUpNext => "Chapters & Up Next",
             Self::ShowCommands => "Show Commands",
+            Self::SpeedUp => "Increase Playback Speed",
+            Self::SpeedDown => "Decrease Playback Speed",
         }
     }
 
@@ -167,7 +173,7 @@ impl ShortcutAction {
             Self::Fullscreen => "F",
             Self::EscapeFullscreen => "Escape",
             Self::OpenSettings => "Ctrl+,",
-            Self::ChaptersUpNext | Self::ShowCommands => {
+            Self::ChaptersUpNext | Self::ShowCommands | Self::SpeedUp | Self::SpeedDown => {
                 unreachable!("macOS-only actions have no Linux shortcut")
             }
         }
@@ -175,13 +181,13 @@ impl ShortcutAction {
 
     /// Built-in chord in config-text form for a platform.
     ///
-    /// The macOS table differs from the Linux one in two ways. Every Linux Ctrl chord moves to
+    /// On macOS every Linux Ctrl chord moves to
     /// Cmd (`Cmd+,` for Settings, `Cmd+Left`/`Cmd+Right` for subtitle cues; Ctrl+arrows switch
     /// Spaces on macOS). Menu commands that macOS users reach with a Command chord take one:
     /// `Cmd+O` Open File, `Shift+Cmd+O` Open URL, `Cmd+I` Media Info (the inspector chord),
     /// and `Shift+Cmd+C` Copy Frame (the previous in-window shortcut is a secondary).
     /// Every in-window key (Space, arrows, F, M, `,`/`.`, Z/Shift+Z, `[`/`]`, and the rest)
-    /// stays as it is on Linux.
+    /// stays as it is on Linux. Shift with the frame keys steps through playback speeds.
     pub fn default_shortcut_on(self, platform: Platform) -> &'static str {
         match platform {
             Platform::Linux => self.default_shortcut(),
@@ -195,6 +201,8 @@ impl ShortcutAction {
                 Self::OpenSettings => "Cmd+,",
                 Self::ChaptersUpNext => "Shift+Cmd+K",
                 Self::ShowCommands => "Shift+Cmd+P",
+                Self::SpeedUp => "Shift+.",
+                Self::SpeedDown => "Shift+,",
                 _ => self.default_shortcut(),
             },
         }
@@ -206,7 +214,7 @@ impl ShortcutAction {
     }
 
     /// Whether a held key runs the action again on every auto-repeat. Steps
-    /// through a value (seeking, frame stepping, volume, subtitle delay, size
+    /// through a value (seeking, frame stepping, speed, volume, subtitle delay, size
     /// and cues) repeat. Toggles, dialogs and item changes run once per physical
     /// press, as [`crate::key_press::KeyPressLatch`] decides for a toolkit
     /// without repeat flags, so a held Space, M or F does not flip back and forth.
@@ -217,6 +225,8 @@ impl ShortcutAction {
                 | Self::SeekForward
                 | Self::FrameForward
                 | Self::FrameBack
+                | Self::SpeedUp
+                | Self::SpeedDown
                 | Self::VolumeDown
                 | Self::VolumeUp
                 | Self::SubtitleDelayForward
@@ -275,8 +285,12 @@ pub const SHORTCUT_ACTIONS: &[ShortcutAction] = &[
     ShortcutAction::OpenSettings,
 ];
 
-const MACOS_SHORTCUT_ACTIONS: &[ShortcutAction] =
-    &[ShortcutAction::ChaptersUpNext, ShortcutAction::ShowCommands];
+const MACOS_SHORTCUT_ACTIONS: &[ShortcutAction] = &[
+    ShortcutAction::ChaptersUpNext,
+    ShortcutAction::ShowCommands,
+    ShortcutAction::SpeedUp,
+    ShortcutAction::SpeedDown,
+];
 
 /// Actions with a binding on this platform, in editor order.
 pub fn shortcut_actions_on(platform: Platform) -> impl Iterator<Item = ShortcutAction> {
@@ -561,6 +575,8 @@ fn is_upgrade_shadowable_default(platform: Platform, binding: &ShortcutBinding) 
             (ShortcutAction::PlayPause, "k")
                 | (ShortcutAction::CopyFrame, "c")
                 | (ShortcutAction::CloseMedia, "w")
+                | (ShortcutAction::SpeedUp, "period")
+                | (ShortcutAction::SpeedDown, "comma")
         ))
 }
 
@@ -796,6 +812,21 @@ impl KeyNames for MacShortcutKeyNames {
     }
 }
 
+/// AppKit reports the shifted character on US keyboards. Non-ASCII layouts
+/// can report the underlying key instead. Only Shift alone aliases the two.
+fn mac_frame_key(chord: &ShortcutChord) -> Option<ShortcutChord> {
+    let mods = chord.modifiers;
+    if !mods.shift || mods.ctrl || mods.alt || mods.cmd {
+        return None;
+    }
+    let key = match chord.key() {
+        "greater" => "period",
+        "less" => "comma",
+        _ => return None,
+    };
+    Some(ShortcutChord::new(key, mods))
+}
+
 fn mac_shortcut_reservation(chord: &ShortcutChord) -> Option<&'static str> {
     let ShortcutModifiers {
         ctrl,
@@ -873,6 +904,11 @@ pub fn edit_mac_shortcuts(text: &str, edit: &ShortcutEdit) -> Result<String, Sho
                 return Err(config_error(0, "This key cannot be recorded on macOS."));
             }
             validate_mac_shortcut_reservation(chord)?;
+            let chord = if bindings.iter().any(|b| &b.chord == chord) {
+                chord.clone()
+            } else {
+                mac_frame_key(chord).unwrap_or_else(|| chord.clone())
+            };
             let index = match slot {
                 ShortcutSlot::Primary => 0,
                 ShortcutSlot::Secondary if chords.is_empty() => {
@@ -881,9 +917,9 @@ pub fn edit_mac_shortcuts(text: &str, edit: &ShortcutEdit) -> Result<String, Sho
                 ShortcutSlot::Secondary => 1,
             };
             if index == chords.len() {
-                chords.push(chord.clone());
+                chords.push(chord);
             } else {
-                chords[index] = chord.clone();
+                chords[index] = chord;
             }
         }
         ShortcutEdit::ClearSecondary { .. } => chords.truncate(1),
@@ -898,7 +934,7 @@ pub fn edit_mac_shortcuts(text: &str, edit: &ShortcutEdit) -> Result<String, Sho
             return Err(config_error(
                 0,
                 &format!(
-                    "{} already uses {}. Choose another shortcut.",
+                    "{} already uses {} — choose another shortcut.",
                     owner.action.label(),
                     chord.label()
                 ),
@@ -1016,6 +1052,19 @@ fn parse_config_overrides(
         overrides.push((action, chord));
     }
 
+    if platform == Platform::MacOs {
+        // An older profile may have explicitly assigned both spellings on
+        // different layouts. Preserve both so exact matches can still win.
+        let aliases: Vec<_> = overrides
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, chord))| Some((i, mac_frame_key(chord)?)))
+            .filter(|(_, base)| !overrides.iter().any(|(_, key)| key == base))
+            .collect();
+        for (i, base) in aliases {
+            overrides[i].1 = base;
+        }
+    }
     Ok(overrides)
 }
 
@@ -1747,6 +1796,8 @@ play-pause=Ctrl+P
             ("open-settings", "Cmd+,"),
             ("chapters-up-next", "Shift+Cmd+K"),
             ("show-commands", "Shift+Cmd+P"),
+            ("speed-up", "Shift+."),
+            ("speed-down", "Shift+,"),
         ]);
 
         assert_eq!(table_labels(&default_bindings_on(Platform::MacOs)), golden);
@@ -1758,6 +1809,87 @@ play-pause=Ctrl+P
 
         assert_eq!(validate_conflicts(&defaults), Ok(()));
         assert_eq!(mac_resolved(""), Ok(defaults));
+    }
+
+    #[test]
+    fn macos_shifted_frame_keys_step_speed_and_repeat() {
+        let bindings = mac_shortcut_bindings("").unwrap();
+        for (key, speed, frame) in [
+            ("period", "speed-up", ShortcutAction::FrameForward),
+            ("comma", "speed-down", ShortcutAction::FrameBack),
+        ] {
+            let action = action_for_key(&bindings, key, shift()).expect("shifted key is bound");
+            assert_eq!(action.id(), speed);
+            assert!(action.repeats_while_held());
+            assert_eq!(action_for_key(&bindings, key, no_mods()), Some(frame));
+            assert_eq!(action_for_key(&bindings, key, ctrl_shift()), None);
+            assert_eq!(action_for_key(&default_bindings(), key, shift()), None);
+        }
+    }
+
+    #[test]
+    fn macos_saved_keys_shadow_speed_defaults_across_layouts_and_edits() {
+        for profile in [
+            "mute=Shift+greater\nopen-file=Shift+less",
+            "mute=Shift+.\nopen-file=Shift+,",
+        ] {
+            let edited = edit_mac_shortcuts(
+                profile,
+                &ShortcutEdit::Assign {
+                    action: ShortcutAction::PlayPause,
+                    slot: ShortcutSlot::Primary,
+                    chord: portable_chord("P"),
+                },
+            )
+            .unwrap();
+            let bindings = mac_shortcut_bindings(&edited).unwrap();
+            assert_eq!(
+                action_for_key(&bindings, "period", shift()),
+                Some(ShortcutAction::Mute)
+            );
+            assert_eq!(
+                action_for_key(&bindings, "comma", shift()),
+                Some(ShortcutAction::OpenFile)
+            );
+            assert_eq!(
+                action_for_key(&bindings, "p", no_mods()),
+                Some(ShortcutAction::PlayPause)
+            );
+        }
+    }
+
+    #[test]
+    fn macos_keeps_both_layouts_when_both_were_explicitly_bound() {
+        let saved = "mute=Shift+greater\nopen-file=Shift+.";
+        let bindings = mac_shortcut_bindings(saved).unwrap();
+        assert_eq!(
+            action_for_key(&bindings, "greater", shift()),
+            Some(ShortcutAction::Mute)
+        );
+        assert_eq!(
+            action_for_key(&bindings, "period", shift()),
+            Some(ShortcutAction::OpenFile)
+        );
+        assert_eq!(
+            config_text_from_bindings_on(Platform::MacOs, &bindings),
+            saved
+        );
+    }
+
+    #[test]
+    fn macos_captured_shifted_punctuation_conflicts_with_speed_keys_only_for_shift_alone() {
+        let assign = |modifiers| ShortcutEdit::Assign {
+            action: ShortcutAction::Mute,
+            slot: ShortcutSlot::Primary,
+            chord: chord_from_captured_key(Some("greater"), modifiers).unwrap(),
+        };
+        let error = edit_mac_shortcuts("", &assign(shift())).unwrap_err();
+        assert_eq!(
+            error.message,
+            "Increase Playback Speed already uses Shift+. — choose another shortcut."
+        );
+        let edited = edit_mac_shortcuts("", &assign(ctrl_shift())).unwrap();
+        assert_eq!(edited, "mute=Ctrl+Shift+greater");
     }
 
     #[test]

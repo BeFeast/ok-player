@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Publish a verified hosted macOS ZIP using OK Player's existing R2 authority."""
+"""Publish a verified macOS ZIP using OK Player's existing R2 authority."""
 import argparse
 import hashlib
 import importlib.util
+import io
 import os
 from pathlib import Path
 import plistlib
@@ -15,6 +16,8 @@ import zipfile
 PREFIX = "ok-player/macos"
 FILENAME = "ok-player-macos-arm64.zip"
 BUNDLE_ID = "uk.oklabs.ok-player"
+KEYCHAIN = "OK Player.app/Contents/Helpers/okp-jellyfin-keychain"
+KEYCHAIN_SHA256 = "05898083c2426cf969b90c9d0aee2d165fb9bd733802d284fb29b531f7c21455"
 SIGNING_CERTIFICATE = "C559D043379C4CB20AB2A1432B593E89AA7706A6"
 
 
@@ -45,7 +48,7 @@ def describe(directory, source):
     if not re.fullmatch(r"[0-9a-f]{40}", source):
         raise ValueError("Expected the exact Forgejo source SHA")
     if (directory / "source-sha.txt").read_text().strip() != source:
-        raise ValueError("The hosted receipt names a different source")
+        raise ValueError("The build receipt names a different source")
     signing = (directory / "signing.txt").read_text().splitlines()
     expected_requirement = f'identifier "{BUNDLE_ID}" and certificate leaf = H"{SIGNING_CERTIFICATE.lower()}"'
     if (f"mode=self-signed identity={SIGNING_CERTIFICATE}" not in signing
@@ -57,11 +60,18 @@ def describe(directory, source):
     image = archive.read_bytes()
     sha256 = hashlib.sha256(image).hexdigest()
     if (directory / "SHA256SUMS.txt").read_text().split() != [sha256, FILENAME]:
-        raise ValueError("The ZIP differs from the hosted runner's checksum")
+        raise ValueError("The ZIP differs from the build receipt's checksum")
     check = update_bundle()
-    if check.problems(archive, check.signing_mode(signing), require_self_signed=True):
+    if check.problems(io.BytesIO(image), check.signing_mode(signing), require_self_signed=True):
         raise ValueError("The ZIP does not contain the expected update-capable bundle")
-    with zipfile.ZipFile(archive) as bundle:
+    # Inspect the same bytes that will be signed. The digest includes the
+    # original client's embedded signature, verified at Mac packaging time.
+    with zipfile.ZipFile(io.BytesIO(image)) as bundle:
+        helpers = [entry for entry in bundle.infolist() if entry.filename.casefold() == KEYCHAIN.casefold()]
+        if (len(helpers) != 1 or helpers[0].filename != KEYCHAIN or helpers[0].create_system != 3
+                or helpers[0].external_attr >> 16 != 0o100755 or helpers[0].file_size > 1024 * 1024
+                or hashlib.sha256(bundle.read(helpers[0])).hexdigest() != KEYCHAIN_SHA256):
+            raise ValueError("The ZIP requires the original signed Jellyfin Keychain helper")
         info = plistlib.loads(bundle.read("OK Player.app/Contents/Info.plist"))
         if info["CFBundleIdentifier"] != BUNDLE_ID or info["OKPSourceSHA"] != source:
             raise ValueError("The ZIP does not contain the expected update-capable bundle")
@@ -73,7 +83,17 @@ def describe(directory, source):
                    "sha256": sha256, "size": len(image)}
 
 
+def require_main_source(repo, source):
+    git = ["git", "--no-replace-objects", "-C", str(repo)]
+    if subprocess.check_output(git + ["rev-parse", "--is-shallow-repository"], text=True).strip() != "false":
+        raise ValueError("The publisher requires full Forgejo history")
+    history = subprocess.check_output(git + ["rev-list", "--first-parent", "refs/remotes/origin/main"], text=True)
+    if source not in history.splitlines():
+        raise ValueError("The Beta source must be a first-parent revision of origin/main")
+
+
 def publish(directory, source):
+    require_main_source(Path(__file__).resolve().parents[1], source)
     common = appimage_publisher()
     image, metadata = describe(directory, source)
     provenance = common.encode(metadata)

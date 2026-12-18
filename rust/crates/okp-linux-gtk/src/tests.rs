@@ -5150,6 +5150,8 @@ fn a_fetched_sheet_names_where_it_came_from_and_local_or_status_views_do_not() {
         detail: None,
         lines: Vec::new(),
         active_index: None,
+        stage: Vec::new(),
+        practice: None,
         lookup_in_flight: false,
         can_lookup_online: false,
         private_session: false,

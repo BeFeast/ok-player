@@ -42,30 +42,10 @@ final class MiniPlayer: NSObject {
         let shadow: Bool
     }
 
-    private struct Edges: OptionSet {
-        let rawValue: Int
-        static let left = Self(rawValue: 1)
-        static let right = Self(rawValue: 2)
-        static let bottom = Self(rawValue: 4)
-        static let top = Self(rawValue: 8)
-
-        var cursor: NSCursor {
-            if #available(macOS 15.0, *) {
-                if contains(.left) && contains(.top) || contains(.right) && contains(.bottom) {
-                    return .frameResize(position: .topLeft, directions: .all)
-                }
-                if contains(.right) && contains(.top) || contains(.left) && contains(.bottom) {
-                    return .frameResize(position: .topRight, directions: .all)
-                }
-            }
-            return contains(.left) || contains(.right) ? .resizeLeftRight : .resizeUpDown
-        }
-    }
-
     private struct Drag {
         let start: CGPoint
         let frame: CGRect
-        let edges: Edges
+        let edges: WindowEdges
         var moved = false
     }
 
@@ -356,7 +336,7 @@ final class MiniPlayer: NSObject {
         let point = event.windowNumber == window.windowNumber ? event.locationInWindow
             : window.convertPoint(fromScreen: event.locationInWindow)
         let screenPoint = window.convertPoint(toScreen: point)
-        let edges = resizeEdges(at: root.convert(point, from: nil), in: root.bounds)
+        let edges = WindowEdges.at(root.convert(point, from: nil), in: root.bounds)
         switch event.type {
         case .scrollWheel:
             guard let hit = root.hitTest(host.convert(point, from: nil)),
@@ -410,31 +390,14 @@ final class MiniPlayer: NSObject {
         return false
     }
 
-    private func resizeEdges(at point: CGPoint, in bounds: CGRect) -> Edges {
-        guard bounds.contains(point) else { return [] }
-        let grab: CGFloat = 8
-        var edges: Edges = []
-        if point.x < bounds.minX + grab { edges.insert(.left) }
-        if point.x > bounds.maxX - grab { edges.insert(.right) }
-        if point.y < bounds.minY + grab { edges.insert(.bottom) }
-        if point.y > bounds.maxY - grab { edges.insert(.top) }
-        return edges
-    }
-
     private func resized(_ drag: Drag, by delta: CGPoint, on area: CGRect?) -> CGRect {
         let old = drag.frame
-        let width = old.width + (drag.edges.contains(.left) ? -delta.x : drag.edges.contains(.right) ? delta.x : 0)
-        let height = old.height + (drag.edges.contains(.bottom) ? -delta.y : drag.edges.contains(.top) ? delta.y : 0)
         guard let area, let video = aspectVideo,
               let size = session?.compactSize(for: video, maximum: area.size,
-                                              proposed: CGSize(width: width, height: height), current: old.size) else {
+                                              proposed: drag.edges.proposal(from: old, delta: delta), current: old.size) else {
             return old
         }
-        let x = drag.edges.contains(.left) ? old.maxX - size.width
-            : drag.edges.contains(.right) ? old.minX : old.midX - size.width / 2
-        let y = drag.edges.contains(.bottom) ? old.maxY - size.height
-            : drag.edges.contains(.top) ? old.minY : old.midY - size.height / 2
-        return CGRect(origin: CGPoint(x: x, y: y), size: size)
+        return drag.edges.anchored(size, to: old)
     }
 
     private func settle(_ window: PlayerWindow, snap: Bool) {

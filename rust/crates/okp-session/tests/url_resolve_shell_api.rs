@@ -5,6 +5,8 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -133,4 +135,147 @@ fn a_canceled_resolution_never_comes_back() {
         resolver.poll().is_none(),
         "a late completion of a canceled job is dropped"
     );
+}
+
+fn next_probe(listener: &TcpListener) -> (String, TcpStream) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    listener.set_nonblocking(true).unwrap();
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "missing loopback probe");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("accept probe: {error}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut lines = BufReader::new(&mut socket).lines();
+    let request = lines.next().unwrap().unwrap();
+    let path = request.split_whitespace().nth(1).unwrap().to_owned();
+    let headers: Vec<_> = lines
+        .map(|line| line.unwrap().to_ascii_lowercase())
+        .take_while(|line| !line.is_empty())
+        .collect();
+    assert!(headers.iter().any(|line| line == "range: bytes=0-1023"));
+    if path != "/recovered" {
+        assert!(headers.iter().any(|line| line == "user-agent: fixture/1"));
+        let referer = format!("referer: http://{}/page", socket.local_addr().unwrap());
+        assert!(headers.contains(&referer));
+    }
+    (path, socket)
+}
+
+fn answer(mut socket: TcpStream, status: u16) {
+    write!(
+        socket,
+        "HTTP/1.1 {status} Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+}
+
+fn split_tool(dir: &Path, base: &str) -> PathBuf {
+    fake_yt_dlp(
+        dir,
+        &format!(
+            r#"case "$*" in
+  *--extractor-args*) printf '{{"url":"{base}/recovered"}}' ;;
+  *) printf '{{"http_headers":{{"User-Agent":"Fixture/1","Referer":"{base}/page"}},
+      "requested_formats":[
+        {{"url":"{base}/video","vcodec":"av01","acodec":"none"}},
+        {{"url":"{base}/audio","vcodec":"none","acodec":"opus"}}]}}' ;;
+esac"#
+        ),
+    )
+}
+
+#[test]
+fn a_refused_track_allows_recovery_while_its_peer_is_still_pending() {
+    let mut blocked = Vec::new();
+    for (refused, status) in [("/video", 403), ("/audio", 410), ("/audio", 429)] {
+        let dir = unique_temp_dir("okp-probe-recovery");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let tool = split_tool(dir.path(), &base);
+        let mut resolver = resolver(UrlResolverMode::Executable, Some(&tool));
+        resolver.start(tool, YOUTUBE.to_owned(), Some(12.0), 7);
+        // Neither track answers until both probes are in flight.
+        let mut pair = [next_probe(&listener), next_probe(&listener)];
+        pair.sort_by_key(|(path, _)| path != refused);
+        let [(path, rejected), (_, peer)] = pair;
+        assert_eq!(path, refused);
+        let (release, gate) = std::sync::mpsc::channel();
+        let held = std::thread::spawn(move || {
+            // Break a deadlock on the old resolver before its HTTP timeout.
+            let completed = gate.recv_timeout(Duration::from_millis(1500)).is_ok();
+            answer(peer, 206);
+            completed
+        });
+        let start = Instant::now();
+        answer(rejected, status);
+        let (path, recovered) = next_probe(&listener);
+        assert_eq!(path, "/recovered");
+        answer(recovered, 206);
+        let done = settle(&mut resolver).expect("recovery completes");
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        let before_peer = held.join().unwrap();
+        eprintln!(
+            "refusal={status} recovery_ms={} before_peer={before_peer}",
+            elapsed.as_millis()
+        );
+        if !before_peer {
+            blocked.push(status);
+        }
+        assert_eq!(done.request_id, 7);
+        assert_eq!(done.resume_from, Some(12.0));
+        assert_eq!(done.outcome.unwrap().media_url, format!("{base}/recovered"));
+        assert!(resolver.poll().is_none());
+        assert!(resolver.take_access_events().is_empty());
+    }
+    assert!(
+        blocked.is_empty(),
+        "recovery waited for a peer of {blocked:?}"
+    );
+}
+
+#[test]
+fn late_probes_cannot_affect_a_replacement_open() {
+    let dir = unique_temp_dir("okp-probe-replacement");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let tool = split_tool(dir.path(), &base);
+    let mut resolver = resolver(UrlResolverMode::Executable, Some(&tool));
+    resolver.start(tool.clone(), YOUTUBE.to_owned(), Some(12.0), 7);
+    let (_, first) = next_probe(&listener);
+    let (_, late) = next_probe(&listener);
+    answer(first, 403);
+    let (path, retry) = next_probe(&listener);
+    assert_eq!(path, "/recovered");
+
+    // Replace the open while both the old sibling and the retry are pending.
+    resolver.cancel();
+    resolver.set_private(true);
+    let replacement = "https://youtu.be/fixture0002";
+    resolver.start(tool, replacement.to_owned(), None, 8);
+    let (_, video_or_audio) = next_probe(&listener);
+    let (_, other) = next_probe(&listener);
+    answer(late, 410);
+    answer(retry, 206);
+    answer(video_or_audio, 206);
+    answer(other, 503); // Not an explicit refusal. The engine still gets the pair.
+    let done = settle(&mut resolver).expect("replacement completes");
+    assert_eq!(done.request_id, 8);
+    assert_eq!(done.original_url, replacement);
+    assert_eq!(done.resume_from, None);
+    let stream = done.outcome.unwrap();
+    assert_eq!(stream.media_url, format!("{base}/video"));
+    assert_eq!(stream.audio_url, Some(format!("{base}/audio")));
+    assert_eq!(resolver.cached_streams(), 0);
+    assert!(resolver.take_access_events().is_empty());
+    assert!(resolver.poll().is_none());
 }

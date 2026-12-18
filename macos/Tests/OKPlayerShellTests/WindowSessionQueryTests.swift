@@ -109,33 +109,81 @@ final class WindowSessionQueryTests: XCTestCase {
         XCTAssertEqual(client.videoClickIntent(clickCount: 2), .cancelPlayPauseAndToggleFullscreen)
         XCTAssertEqual(client.videoClickIntent(clickCount: 3), .ignore)
         XCTAssertEqual(client.videoClickIntent(clickCount: Int.max), .ignore)
-        XCTAssertEqual((1...3).map(WindowBehaviourTests.coreRules),
-                       (1...3).map { client.videoClickIntent(clickCount: $0) },
-                       "the hand-written rules in WindowBehaviourTests match the session's")
     }
 
-    func testADoubleClickClassifiedByTheSessionTogglesFullscreenWithoutPausing() {
-        var timers: [DispatchWorkItem] = []
-        var pauses = 0
-        var fullscreens = 0
-        let client = self.client!
-        let arbiter = VideoClickArbiter(interval: { 0.35 },
-                                        classify: { client.videoClickIntent(clickCount: $0) }) { _, body in
-            let item = DispatchWorkItem(block: body)
-            timers.append(item)
-            return item
-        }
-        arbiter.onTogglePause = { pauses += 1 }
-        arbiter.onToggleFullscreen = { fullscreens += 1 }
-        arbiter.released(clickCount: 1)
-        arbiter.released(clickCount: 2)
-        for item in timers where !item.isCancelled { item.perform() }
-        XCTAssertEqual(fullscreens, 1)
-        XCTAssertEqual(pauses, 0)
+    func testReleasesWithoutMediaCanOnlyRequestFullscreen() {
+        XCTAssertFalse(client.releaseVideoClick(count: 1))
+        XCTAssertTrue(client.releaseVideoClick(count: 2))
+        XCTAssertFalse(client.releaseVideoClick(count: 3))
+        XCTAssertFalse(client.releaseVideoClick(count: 0))
+        client.close()
+        XCTAssertFalse(client.releaseVideoClick(count: 2))
+    }
 
-        arbiter.released(clickCount: 1)
-        for item in timers where !item.isCancelled { item.perform() }
-        XCTAssertEqual(pauses, 1, "a lone click still toggles pause")
+    func testFirstReleaseCommitsAndSecondRestoresPlayingOrPausedWithLibmpv() throws {
+        // Ten seconds of silent PCM, 8 kHz unsigned mono. The test session
+        // uses null audio and video outputs and a fresh profile.
+        let file = root.appendingPathComponent("silence.wav")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var wave = Data()
+        func append(_ value: UInt32) {
+            var field = value.littleEndian
+            withUnsafeBytes(of: &field) { wave.append(contentsOf: $0) }
+        }
+        wave.append(contentsOf: "RIFF".utf8)
+        append(80_036)
+        wave.append(contentsOf: "WAVEfmt ".utf8)
+        append(16)
+        wave.append(contentsOf: [1, 0, 1, 0])
+        append(8_000)
+        append(8_000)
+        wave.append(contentsOf: [1, 0, 8, 0])
+        wave.append(contentsOf: "data".utf8)
+        append(80_000)
+        wave.append(Data(repeating: 128, count: 80_000))
+        try wave.write(to: file)
+
+        let store = client.store
+        func expectStatus(_ target: Status, step: String, action: () -> Void) throws {
+            let reached = expectation(description: "\(step) reached \(target)")
+            let before = store.snapshot.timePos ?? 0
+            let clock = ProcessInfo.processInfo
+            var firstStatus: TimeInterval?
+            var complete = false
+            client.onBatch = { _ in
+                let snapshot = store.snapshot
+                guard !complete, snapshot.source?.location == file.path, snapshot.status == target,
+                      let duration = snapshot.duration, abs(duration - 10) < 0.1,
+                      let position = snapshot.timePos else { return }
+                if firstStatus == nil { firstStatus = clock.systemUptime }
+                // A playing snapshot can be optimistic. Require a running
+                // decoder before the first pause and after each resume.
+                guard target != .playing || position > before + 0.05 else { return }
+                complete = true
+                reached.fulfill()
+            }
+            defer { client.onBatch = nil }
+            let start = clock.systemUptime
+            action()
+            let dispatched = clock.systemUptime
+            let outcome = XCTWaiter.wait(for: [reached], timeout: 4)
+            let statusMs = firstStatus.map { ($0 - start) * 1000 } ?? -1
+            print("OKP_CLICK \(step) dispatch_ms=\((dispatched - start) * 1000) status_ms=\(statusMs)",
+                  "status=\(store.snapshot.status) before=\(before) position=\(store.snapshot.timePos ?? -1)")
+            guard outcome == .completed else {
+                throw SessionClientError(description: "\(step) failed to reach \(target) (\(outcome))")
+            }
+        }
+        try expectStatus(.playing, step: "open") {
+            client.dispatch(.open(source: MediaSource(kind: .local, location: file.path)))
+        }
+        let sequence: [(Int, Status)] = [(1, .paused), (2, .playing), (1, .paused), (1, .playing), (2, .paused)]
+        for (index, step) in sequence.enumerated() {
+            let (count, target) = step
+            try expectStatus(target, step: "release-\(index + 1)-count-\(count)") {
+                XCTAssertEqual(client.releaseVideoClick(count: count), count == 2)
+            }
+        }
     }
 
     // MARK: Golden documents

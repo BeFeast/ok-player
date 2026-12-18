@@ -136,7 +136,7 @@ extension VerifyRun {
         case .dragBackground:
             controller.allowWindowDrag = options.control != "window_drag_disabled"
             let welcome = app.history.firstRun
-            try await wait("first-run Welcome is visible") { self.viewVisible(welcome) }
+            try await wait("first-run Home is visible") { self.viewVisible(welcome) }
             root.layoutSubtreeIfNeeded()
             let before = window.frame
             let start = welcome.convert(NSPoint(x: 50, y: welcome.bounds.midY), to: nil)
@@ -147,6 +147,7 @@ extension VerifyRun {
             interactionChecks.append(["name": "drag-background", "window_before": dimensions(before),
                                       "window_after": dimensions(window.frame)])
         case .dragVideo:
+            try await verifyVideoClicks(window, video: video)
             // #1012: a press and drag on the video moves the window and is not a click.
             controller.allowWindowDrag = options.control != "window_drag_disabled"
             let before = window.frame
@@ -185,6 +186,17 @@ extension VerifyRun {
                                root: NSView, video: VideoView, controller: PlayerWindowController) async throws {
         let window = controller.window
         let title = controller.titleChrome
+        // Player III displays the media title in the OSC. Waiting for the hidden
+        // title-bar duplicate would outlast the OSC's auto-hide deadline.
+        let transportTitle = expected == .playing || expected == .chromeHidden
+            || expected == .landscape || expected == .portrait
+        let label = transportTitle ? app.osc.titleLabel : title.label
+        func titleVisible() -> Bool {
+            guard viewVisible(title), viewVisible(label), label.window === window else { return false }
+            if !transportTitle { return true }
+            return title.label.isHidden && app.osc.isRevealed && viewVisible(app.osc.panel)
+                && label.stringValue == title.title && app.osc.panel.bounds.contains(label.frame)
+        }
         // Wait for transitions (chrome fade, playhead advance, window fit/restore) to settle
         // without masking negative-control assertion failures.
         switch expected {
@@ -193,7 +205,7 @@ extension VerifyRun {
             _ = try await waitUntil(timeout: 3) {
                 root.layoutSubtreeIfNeeded()
                 let lights = controller.trafficLights
-                let chromeVisible = self.viewVisible(title) && self.viewVisible(title.label)
+                let chromeVisible = titleVisible()
                 let pinVisible = self.viewVisible(controller.pinButton) && controller.pinButton.isEnabled
                 if expectsChrome {
                     return chromeVisible && pinVisible && lights.count == 3 && lights.allSatisfy(self.viewVisible)
@@ -222,7 +234,7 @@ extension VerifyRun {
                     guard let area = controller.verificationWorkArea else { return false }
                     return controller.lastFit != nil && area.contains(window.frame)
                         && self.videoFitsAspect(video, controller: controller)
-                        && self.viewVisible(title) && self.viewVisible(title.label)
+                        && titleVisible()
                 }
             }
         case .idle:
@@ -230,7 +242,7 @@ extension VerifyRun {
                 root.layoutSubtreeIfNeeded()
                 return self.app.history.showsWelcome
                     && (self.initialFrame.map { self.sameFrame(window.frame, $0) } ?? true)
-                    && self.viewVisible(title) && self.viewVisible(title.label)
+                    && titleVisible()
             }
         default:
             try await Task.sleep(nanoseconds: 150_000_000)
@@ -240,14 +252,15 @@ extension VerifyRun {
         guard let screen = window.screen else {
             throw VerifyError("The player lost its display at \(name)", blocked: true)
         }
-        let titleRect = title.label.convert(title.label.bounds, to: root)
+        let titleRect = label.convert(label.bounds, to: root)
         let videoRect = video.convert(video.bounds, to: root)
         let hasVideo = snapshot.video != nil
-        let chromeVisible = viewVisible(title) && viewVisible(title.label)
+        let chromeVisible = titleVisible()
         var facts: [String: Any] = [
             "name": name, "fullscreen": window.isInFullscreen, "fullscreen_entries": fullscreenEntries,
             "window_frame_points": dimensions(window.frame), "video_plane_points": dimensions(videoRect),
-            "title_frame_points": dimensions(titleRect), "title": title.title, "title_visible": chromeVisible,
+            "title_frame_points": dimensions(titleRect), "title": label.stringValue, "title_visible": chromeVisible,
+            "title_surface": transportTitle ? "osc" : "titlebar",
             "pin_visible": viewVisible(controller.pinButton), "pinned": controller.isPinned,
             "window_level": window.level.rawValue, "playback": snapshot.status.rawValue,
             "time_seconds": snapshot.timePos ?? -1, "swap_count": swaps, "render_scale": 2,
@@ -257,7 +270,10 @@ extension VerifyRun {
             let lights = controller.trafficLights
             let lightRects = lights.map { $0.convert($0.bounds, to: root) }
             let lightsRight = lightRects.map(\.maxX).max() ?? 0
-            let offset = lightRects.map { abs($0.midY - titleRect.midY) }.max() ?? .infinity
+            let detail = app.osc.detailLabel
+            let detailRect = detail.convert(detail.bounds, to: root)
+            let offset = transportTitle ? abs(titleRect.minX - detailRect.minX)
+                : (lightRects.map { abs($0.midY - titleRect.midY) }.max() ?? .infinity)
             let pin = controller.pinButton.convert(controller.pinButton.bounds, to: root)
             let visiblePin = viewVisible(controller.pinButton) && controller.pinButton.isEnabled
             let mediaTitle = snapshot.title ?? options.fixture.lastPathComponent
@@ -272,8 +288,12 @@ extension VerifyRun {
                 failures.append("window_chrome:\(name)")
             }
             if expectsChrome {
+                let placed = transportTitle
+                    ? viewVisible(detail) && titleRect.minY >= detailRect.maxY
+                        && titleRect.midX < app.osc.playButton.convert(app.osc.playButton.bounds, to: root).midX
+                    : titleRect.minX > lightsRight && titleRect.maxX <= pin.minX
                 if !chromeVisible || !lights.allSatisfy(viewVisible) || !visiblePin ||
-                    titleRect.minX <= lightsRight || titleRect.maxX > pin.minX || offset > 1 {
+                    lightsRight >= pin.minX || !placed || offset > 1 {
                     failures.append("window_chrome:alignment:\(name)")
                 }
             } else if chromeVisible || visiblePin || lights.contains(where: viewVisible) ||
@@ -281,7 +301,8 @@ extension VerifyRun {
                 failures.append("window_chrome:auto_hide")
             }
             facts["native_lights"] = lightRects.map(dimensions)
-            facts["title_center_offset_points"] = offset.isFinite ? offset : nil
+            let offsetKey = transportTitle ? "title_leading_offset_points" : "title_center_offset_points"
+            facts[offsetKey] = offset.isFinite ? offset : nil
             facts["pin_frame_points"] = dimensions(pin)
             facts["osc_visible"] = oscVisible
         case .fullscreen, .restored:
@@ -368,6 +389,38 @@ extension VerifyRun {
         facts["png_pixels"] = [image.width, image.height]
         observations.append(facts)
         print("OKP_VERIFY captured \(name)")
+    }
+
+    /// Measure dispatch through AppKit and the first matching status delivered
+    /// to the shell separately. Neither time measures physical display latency.
+    private func verifyVideoClicks(_ window: NSWindow, video: VideoView) async throws {
+        let point = video.convert(NSPoint(x: video.bounds.midX, y: video.bounds.midY), to: nil)
+        let clock = ProcessInfo.processInfo
+        for target in [Status.paused, .playing] {
+            func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                    timestamp: clock.systemUptime, windowNumber: window.windowNumber,
+                                                    context: nil, eventNumber: 0, clickCount: 1,
+                                                    pressure: type == .leftMouseUp ? 0 : 1) else {
+                    throw VerifyError("Could not construct a video click")
+                }
+                return event
+            }
+            window.sendEvent(try mouse(.leftMouseDown))
+            let release = try mouse(.leftMouseUp)
+            let start = clock.systemUptime
+            window.sendEvent(release)
+            let returned = clock.systemUptime
+            guard case .snapshot(let state)? = app.client?.query(.snapshot), state.status == target else {
+                throw VerifyError("The video click was not dispatched before mouseUp returned")
+            }
+            guard try await waitUntil(timeout: 2, intervalNs: 1_000_000, condition: {
+                self.snapshot.status == target
+            }) else { throw VerifyError("The click did not reach the player window") }
+            interactionChecks.append(["name": "video-click-\(target.rawValue)",
+                                      "mouse_up_return_ms": (returned - start) * 1000,
+                                      "status_ms": (clock.systemUptime - start) * 1000])
+        }
     }
 
     /// Press at `start` (window coordinates), drag in steps to `offset` points

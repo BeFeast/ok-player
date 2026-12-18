@@ -2,23 +2,38 @@ import SwiftUI
 
 struct HistoryFooter: View {
     let privateSession: Bool
-    let returnsToWelcome: Bool
-    let navigate: () -> Void
+    var onBack: (() -> Void)?
+    var inline = false
     let settings: () -> Void
+
+    private var status: Text {
+        Text(privateSession ? "Private session" : "Recording history")
+    }
 
     var body: some View {
         ZStack {
-            Text(privateSession ? "Private session" : "Recording history")
-                .font(.caption)
-                .foregroundStyle((privateSession ? PaletteRole.textMuted : PaletteRole.link).swiftUI)
+            if onBack != nil {
+                status
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             HStack {
-                HistoryButton("footer-navigation", action: navigate) {
-                    Label(returnsToWelcome ? "Continue watching" : "History",
-                          systemImage: returnsToWelcome ? "chevron.left" : "clock.arrow.circlepath")
-                        .contentShape(Rectangle())
+                if let onBack {
+                    HistoryButton("footer-navigation", action: onBack) {
+                        Label("Home", systemImage: "house")
+                            .contentShape(Rectangle())
+                    }
+                } else {
+                    Label {
+                        status
+                    } icon: {
+                        Image(systemName: privateSession ? "eye.slash" : "clock")
+                    }
+                    .font(.callout)
+                    .historyBounds("recording-status")
                 }
                 Spacer()
-                Button(action: settings) {
+                HistoryButton("footer-settings", action: settings) {
                     // A plain-style button hit-tests only the symbol's opaque
                     // strokes; the whole 28-point square must take the click.
                     Image(systemName: "gearshape")
@@ -29,14 +44,12 @@ struct HistoryFooter: View {
                 .help("Settings")
             }
             .buttonStyle(.plain)
-            .foregroundStyle(PaletteRole.textMuted.swiftUI)
+            .foregroundStyle(.secondary)
             .padding(.horizontal, 24)
         }
         .frame(maxWidth: .infinity)
         .frame(height: 42)
-        .overlay(alignment: .top) {
-            Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 1)
-        }
+        .overlay(alignment: .top) { if !inline { Divider() } }
         .historyBounds("footer")
     }
 }

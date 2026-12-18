@@ -32,7 +32,9 @@
         { "action": "escape-fullscreen", "label": "Exit Fullscreen", "command": "escape-fullscreen", "primary": { "key": "Escape", "modifiers": { "ctrl": false, "alt": false, "shift": false, "cmd": false }, "label": "Escape" }, "secondary": null },
         { "action": "open-settings", "label": "Settings", "command": "open-settings", "primary": { "key": "comma", "modifiers": { "ctrl": false, "alt": false, "shift": false, "cmd": true }, "label": "Cmd+," }, "secondary": null },
         { "action": "chapters-up-next", "label": "Chapters & Up Next", "command": "chapters-up-next", "primary": { "key": "k", "modifiers": { "ctrl": false, "alt": false, "shift": true, "cmd": true }, "label": "Shift+Cmd+K" }, "secondary": null },
-        { "action": "show-commands", "label": "Show Commands", "command": "show-commands", "primary": { "key": "p", "modifiers": { "ctrl": false, "alt": false, "shift": true, "cmd": true }, "label": "Shift+Cmd+P" }, "secondary": null }
+        { "action": "show-commands", "label": "Show Commands", "command": "show-commands", "primary": { "key": "p", "modifiers": { "ctrl": false, "alt": false, "shift": true, "cmd": true }, "label": "Shift+Cmd+P" }, "secondary": null },
+        { "action": "speed-up", "label": "Increase Playback Speed", "command": "speed-up", "primary": { "key": "period", "modifiers": { "ctrl": false, "alt": false, "shift": true, "cmd": false }, "label": "Shift+." }, "secondary": null },
+        { "action": "speed-down", "label": "Decrease Playback Speed", "command": "speed-down", "primary": { "key": "comma", "modifiers": { "ctrl": false, "alt": false, "shift": true, "cmd": false }, "label": "Shift+," }, "secondary": null }
       ]
     }
   }

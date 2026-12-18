@@ -150,6 +150,54 @@ impl HistoryStore {
         self.data.recover_youtube_titles(saved)
     }
 
+    pub(super) fn is_listed(&self, path: &str) -> bool {
+        self.listable_paths.contains(path)
+    }
+
+    pub(super) fn edit_document(
+        &mut self,
+        edit: impl FnOnce(&mut History) -> bool,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let before = self.snapshot();
+        if !edit(&mut self.data) {
+            return Ok(false);
+        }
+        self.dirty = true;
+        self.commit_with(before, write)?;
+        Ok(true)
+    }
+
+    /// Only a confirmed, recorded reopen cancels a dismissal. Periodic saves
+    /// from the existing play must leave the user's choice intact.
+    pub(super) fn confirmed_open(&mut self, source: &PlaylistItem, private: bool) {
+        if self.write_mode(source, private) != HistoryWriteMode::Record {
+            return;
+        }
+        let key = source.history_key();
+        if let Some(entry) = self.data.files.get_mut(&key)
+            && (entry.view.hidden_from_history || entry.view.hidden_from_continue)
+        {
+            entry.view.hidden_from_history = false;
+            entry.view.hidden_from_continue = false;
+            self.dirty = true;
+        }
+    }
+
+    fn mark_device(&mut self, path: &str) {
+        if let Some(record) = self.data.files.get_mut(path) {
+            record.view.device = Some(
+                match std::env::consts::OS {
+                    "macos" => "Mac",
+                    "linux" => "Linux",
+                    "windows" => "Windows",
+                    other => other,
+                }
+                .to_owned(),
+            );
+        }
+    }
+
     /// Record a progress sample for `source`.
     pub fn record_source_with_title(
         &mut self,
@@ -174,8 +222,30 @@ impl HistoryStore {
             mode,
         );
         if result == HistoryWriteResult::Changed {
+            // Device attribution belongs to a confirmed open. A progress
+            // sample alone must preserve an older entry's optional metadata.
             self.listable_paths.insert(key);
             self.cleared = false;
+            self.dirty = true;
+        }
+    }
+
+    /// Keep the earlier point separately. Never create a row here: a user may
+    /// have removed the entry or cleared the entire history during playback.
+    pub(super) fn record_preview(
+        &mut self,
+        source: &PlaylistItem,
+        position: f64,
+        private_session: bool,
+    ) {
+        if self.write_mode(source, private_session) != HistoryWriteMode::Record {
+            return;
+        }
+        let now = self.now_unix();
+        if let Some(record) = self.data.files.get_mut(&source.history_key()) {
+            record.preview_from = Some(position);
+            record.updated_at_unix = now;
+            self.mark_device(&source.history_key());
             self.dirty = true;
         }
     }
@@ -204,6 +274,7 @@ impl HistoryStore {
             if okp_core::youtube_open::is_youtube_url(&key) {
                 self.data.recover_youtube_titles(&Default::default());
             }
+            self.mark_device(&key);
             self.listable_paths.insert(key);
             self.cleared = false;
             self.dirty = true;
@@ -243,6 +314,7 @@ impl HistoryStore {
             return None;
         }
         self.dirty = true;
+        self.mark_device(&key);
         self.data.files.get(&key).map(|record| record.duration)
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import COKPCore
 import MediaPlayer
 import UniformTypeIdentifiers
 
@@ -6,6 +7,21 @@ import UniformTypeIdentifiers
 // alone. Elapsed time and rate let the system move the position forward on its own,
 // so the info is written when the state changes or the position jumps (a seek), not
 // on every time update.
+
+extension MediaSource {
+    // A Swift string may contain an interior NUL. Never validate just its C prefix.
+    var isYouTubeVideoPage: Bool {
+        kind == .url && !location.utf8.contains(0) && location.withCString { okp_is_youtube_video_page($0) }
+    }
+
+    func playbackTitle(_ title: String) -> String {
+        // The independent album transport has no source location.
+        guard kind == .url, !location.isEmpty else { return title }
+        guard title != location, !title.utf8.contains(0),
+              title.withCString({ okp_is_public_video_title($0) }) else { return "OK Player" }
+        return title
+    }
+}
 
 /// Whether the media counts as video or audio for Now Playing and display sleep.
 enum MediaKind: Equatable {
@@ -29,7 +45,7 @@ enum MediaKind: Equatable {
 
 extension SessionSnapshot {
     var mediaKind: MediaKind {
-        if let source, MediaKind.isAudioFile(source.location) { return .audio }
+        if let source, MediaKind.isAudioFile(source.location), !source.isYouTubeVideoPage { return .audio }
         return video == nil ? .audio : .video
     }
 
@@ -95,13 +111,14 @@ struct NowPlayingState: Equatable {
     /// The media title libmpv reports, else the file or link name.
     static func displayTitle(_ mediaTitle: String?, source: MediaSource) -> String {
         if let mediaTitle = mediaTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !mediaTitle.isEmpty {
-            return mediaTitle
+            return source.playbackTitle(mediaTitle)
         }
-        let name: String
-        switch source.kind {
-        case .local: name = (source.location as NSString).lastPathComponent
-        case .url: name = URL(string: source.location)?.lastPathComponent ?? ""
+        if source.kind == .url {
+            guard !source.isYouTubeVideoPage, !source.isJellyfinStream,
+                  let name = URL(string: source.location)?.lastPathComponent, name != "/" else { return "OK Player" }
+            return source.playbackTitle(name)
         }
+        let name = (source.location as NSString).lastPathComponent
         if !name.isEmpty, name != "/" { return name }
         return source.location.isEmpty ? "OK Player" : source.location
     }

@@ -115,13 +115,18 @@ extension VerifyRun {
         switch step.action {
         case .historyPlay:
             try await recordHistory()
-        case .historyArrow, .historyFooter:
-            guard history.showsWelcome, !history.showsInlineHistory else {
-                throw VerifyError("The shelf must be visible before navigating to History")
-            }
-            try await activateHistory(step.action == .historyArrow ? "shelf-arrow" : "footer-navigation", shelf: true)
-            try await wait("History takes the idle player surface") { history.showsInlineHistory }
+        case .historyArrow:
+            try await openHistoryFromShelf()
             try verifyHistoryRows()
+            let rows = historyRows
+            guard let key = rows.first?.group, key.hasPrefix("short:"),
+                  rows.prefix(2).allSatisfy({ $0.group == key }) else {
+                throw VerifyError("The two quick openings did not share a disclosure")
+            }
+            if !history.page.expanded.contains(key) { try await activateHistory("group:\(key)") }
+            try await wait("Quick openings expand to their individual rows") {
+                rows.prefix(2).allSatisfy { history.pageBounds[$0.id] != nil }
+            }
         case .historyBack:
             try await activateHistory(step.name == "footer" ? "footer-navigation" : "back")
             try await wait("Back returns to the shelf in the same window") {
@@ -176,8 +181,15 @@ extension VerifyRun {
             }
         case .historyCompact:
             app.window.setContentSize(CGSize(width: 442, height: 580))
-            try await wait("compact History keeps navigation and row actions in bounds") {
-                self.historyGeometryFits()
+            do {
+                try await wait("compact History keeps navigation and row actions in bounds") {
+                    self.historyGeometryFits()
+                }
+            } catch {
+                let id = historyRows.first?.id ?? ""
+                let frames = ["back", "search", id, "actions:\(id)", "footer", "footer-navigation"]
+                    .map { history.pageBounds[$0]?.frame ?? .zero }
+                throw VerifyError("Compact History \(history.historyPane.bounds) could not fit back, search, first row, actions, footer and navigation: \(frames)")
             }
         case .historyResume:
             guard let first = history.welcome.entries.first, let position = first.resumeFrom, position > 4 else {
@@ -293,10 +305,16 @@ extension VerifyRun {
         app.window.setContentSize(CGSize(width: 1120, height: 780))
         app.window.center()
         let shelf = app.history.welcome.entries
-        guard shelf.map(\.title) == ["Episode 3", "Dark fallback", "Finished"],
+        let older = options.scenarioID == "history-page"
+            ? ["Archive episode", "recorded-stream", "older-stream"]
+            : ["Episode 2", "Episode 1", "Barely started"]
+        guard shelf.map(\.title) == ["Episode 3", "Dark fallback", "Finished"] + older,
+              app.history.welcome.canExpand,
+              app.history.welcome.visible.map(\.title) == ["Episode 3", "Dark fallback", "Finished"],
               shelf[0].state == .progress, abs(shelf[0].progress - 7.0 / 18) < 0.02,
-              shelf[1].state == .progress, shelf[2].state == .finished else {
-            throw VerifyError("The shelf does not project the newest playback records: \(shelf.map(\.title))")
+              shelf[2].state == .finished, shelf[2].resumeFrom == nil,
+              shelf.filter({ $0.resumeFrom != nil }).count == 4 else {
+            throw VerifyError("Home lost viewing order or resume state: \(shelf.map(\.title))")
         }
         if options.scenarioID == "welcome-resume-shelf" {
             guard case .history(.page(_, _, _, _, _, let sections))? =
@@ -368,6 +386,30 @@ extension VerifyRun {
         return view.subviews.lazy.compactMap { self.historySearchField(in: $0) }.first
     }
 
+    private func openHistoryFromShelf() async throws {
+        let history = app.history
+        guard history.showsWelcome, !history.showsInlineHistory, !history.welcome.showAll else {
+            throw VerifyError("The shelf must be visible before navigating to History")
+        }
+        let canExpand = history.welcome.canExpand
+        try await activateHistory("shelf-arrow", shelf: true)
+        if canExpand {
+            // With more than three cards this button opens Show All. Exercise
+            // its Back action, then use the History menu shortcut from Home.
+            try await wait("Show All exposes the fourth card") {
+                guard let fourth = history.welcome.entries.dropFirst(3).first else { return false }
+                return history.welcome.showAll && history.shelfBounds["featured-preview"] == nil &&
+                    history.shelfBounds[fourth.id]?.activate != nil
+            }
+            try await activateHistory("shelf-arrow", shelf: true)
+            try await wait("Back restores the Home preview") {
+                !history.welcome.showAll && history.shelfBounds["featured-preview"]?.activate != nil
+            }
+            try pressKey("y", code: 16, focusVideo: false, modifiers: .command, throughApplication: true)
+        }
+        try await wait("History takes the idle player surface") { history.showsInlineHistory }
+    }
+
     private func activateHistory(_ id: String, shelf: Bool = false) async throws {
         let history = app.history
         let host = shelf ? history.shelfView : history.historyPane
@@ -398,8 +440,12 @@ extension VerifyRun {
             }
             let dark = history.welcome.entries.first(where: { $0.title == "Dark fallback" })?.id ?? ""
             let bounds = onPage ? history.pageBounds : history.shelfBounds
-            guard let firstRect = bounds[first]?.frame, let darkRect = bounds[dark]?.frame,
-                  firstRect.size == darkRect.size, bounds["poster:\(dark)"] == nil else {
+            // On Welcome the first entry has a dedicated preview and caption.
+            // Compare the fallback with the other thumbnail row in that layout.
+            let peer = onPage ? first : history.welcome.visible.last?.id
+            guard let peer, peer != dark, let peerRect = bounds[peer]?.frame,
+                  let darkRect = bounds[dark]?.frame, peerRect.size == darkRect.size,
+                  bounds["poster:\(dark)"] == nil else {
                 throw VerifyError("The dark fallback changes card/row geometry or displays a black poster")
             }
             if !onPage { initialShelfBounds = bounds }
@@ -416,7 +462,7 @@ extension VerifyRun {
         let file = name + ".png"
         try png.write(to: options.output.appendingPathComponent(file))
         let bounds = onPage ? history.pageBounds : history.shelfBounds
-        let entries = onPage ? historyRows : history.welcome.entries
+        let entries = onPage ? historyRows : Array(history.welcome.visible)
         observations.append([
             "name": name, "png": file, "capture": "app_composite_2x", "render_scale": 2,
             "surface": onPage ? "history" : "continue-watching", "window_points": dimensions(root.bounds),
@@ -456,7 +502,7 @@ extension VerifyRun {
 
     private func welcomeDropTarget(_ urls: [URL]) throws -> (FileDropView, VerificationDrag) {
         guard let target = app.dropTarget else { throw VerifyError("No FileDropView drop target") }
-        let plane = app.history.shelfView
+        let plane: NSView = app.history.welcome.isFirstRun ? app.history.firstRun : app.history.shelfView
         target.layoutSubtreeIfNeeded()
         let point = CGPoint(x: plane.bounds.midX, y: plane.bounds.midY)
         var hit = target.hitTest(plane.convert(point, to: target.superview))
@@ -490,15 +536,20 @@ extension VerifyRun {
         let cachedBefore = posterCacheFiles()
         _ = app.commands.run("private-session")
         let turnedPrivate = try await waitUntil(timeout: 2) {
-            self.app.history.welcome.privateSession && self.app.history.welcome.entries.first?.resumeFrom == nil
+            history.welcome.privateSession && history.welcome.entries.isEmpty
+                && !history.firstRun.isHiddenOrHasHiddenAncestor && history.shelfView.isHidden
         }
         if !turnedPrivate {
             failures.append("welcome_private_and_drop:private_guard")
+        } else {
+            guard case .history(.page(true, _, _, _, _, let sections))? =
+                app.client?.query(.history(query: .pageWindow(search: "Seeded", utcOffsetSeconds: 0, limit: 1))),
+                  sections.isEmpty else {
+                throw VerifyError("A private search returned a previously watched title")
+            }
         }
-        guard app.history.welcome.entries.map(\.title) == ["Seeded episode"],
-              app.history.shelfBounds["poster:\(seededID)"] != nil,
-              posterCacheFiles() == cachedBefore else {
-            throw VerifyError("Existing history or cached poster changed unexpectedly when toggling Private session")
+        guard posterCacheFiles() == cachedBefore else {
+            throw VerifyError("Toggling Private session changed the poster cache on disk")
         }
     }
 
@@ -510,8 +561,13 @@ extension VerifyRun {
               app.history.welcome.dragActive else {
             throw VerifyError("Valid drag onto Welcome shelf did not activate the inline drop highlight")
         }
-        try await wait("Welcome drop zone bounds are laid out") {
-            self.app.history.shelfBounds["drop-target"] != nil && self.app.history.welcome.dragActive
+        try await wait("The visible drop zone has an active highlight") {
+            let history = self.app.history
+            if history.welcome.privateSession {
+                return !history.firstRun.isHiddenOrHasHiddenAncestor && history.firstRun.openButton.dragActive
+                    && !history.firstRun.bounds.isEmpty && history.welcome.entries.isEmpty
+            }
+            return history.shelfBounds["drop-target"] != nil && history.welcome.dragActive
         }
     }
 
@@ -539,8 +595,10 @@ extension VerifyRun {
         _ = app.client?.dispatch(.seek(seconds: 6, mode: .absolute, precision: .exact))
         try await wait("dropped clip reached 6 s") { abs((self.snapshot.timePos ?? -1) - 6) < 0.25 }
         try await closeHistoryMedia()
-        try await wait("Welcome shelf is back after closing dropped clip") {
-            self.app.history.showsWelcome && !self.app.history.shelfView.isHidden
+        try await wait("Closing the dropped clip restores the active Welcome surface") {
+            let history = self.app.history
+            return history.showsWelcome && (history.welcome.privateSession
+                ? !history.firstRun.isHiddenOrHasHiddenAncestor : !history.shelfView.isHiddenOrHasHiddenAncestor)
         }
         let recordedDrop = savedHistory("Private drop") != nil
         if recordedDrop {
@@ -548,8 +606,8 @@ extension VerifyRun {
                 failures.append("welcome_private_and_drop:private_guard")
             }
         } else {
-            guard savedHistory("Seeded episode") != nil,
-                  app.history.welcome.entries.map(\.title) == ["Seeded episode"],
+            guard savedHistory("Seeded episode")?["position"] as? Double == 7,
+                  app.history.welcome.entries.isEmpty, app.history.shelfView.isHidden,
                   posterCacheFiles() == cachedBefore else {
                 throw VerifyError("Private drop modified existing history or wrote a new poster")
             }
@@ -562,39 +620,43 @@ extension VerifyRun {
         try await wait("Welcome shelf ready for privacy scenario") {
             self.app.history.showsWelcome && !self.app.history.welcome.entries.isEmpty
         }
-        try await activateHistory("footer-navigation", shelf: true)
+        try await openHistoryFromShelf()
         try await wait("History lists Current clip and Old clip") {
             self.app.history.showsInlineHistory
                 && self.historyRows.map(\.title) == ["Current clip", "Old clip"]
                 && self.app.history.page.retention == .forever
         }
+        let historyFile = options.profile.appendingPathComponent("data/history.json")
+        let before = try Data(contentsOf: historyFile)
         try await activateHistory("private-toggle")
-        try await wait("History Private session switch enabled") {
-            self.app.history.page.privateSession
+        try await wait("Private Session hides all previous viewing information") {
+            self.app.history.page.privateSession && self.app.history.welcome.entries.isEmpty
+                && !self.app.history.firstRun.isHiddenOrHasHiddenAncestor
         }
         try await playAndPauseShortClip("Private clip", seconds: 5)
-        try await activateHistory("footer-navigation", shelf: true)
-        try await wait("History keeps only existing rows after Private playback") {
-            self.app.history.showsInlineHistory
-                && self.app.history.page.privateSession
-                && self.historyRows.map(\.title) == ["Current clip", "Old clip"]
+        app.browser.chrome.select(.history)
+        try await wait("History hides saved and private rows") {
+            self.app.history.showsInlineHistory && self.app.history.page.privateSession
+                && self.app.history.page.content == .empty && self.app.history.page.entryCount == 0
+                && self.historyRows.isEmpty
         }
-        guard savedHistory("Private clip") == nil else {
-            throw VerifyError("Private playback was written to history.json")
+        guard try Data(contentsOf: historyFile) == before else {
+            throw VerifyError("Private playback changed the saved history")
         }
     }
 
     private func runHistoryPrivacyRecordAndRetain() async throws {
         try await activateHistory("private-toggle")
-        try await wait("History Private session switch disabled") {
-            !self.app.history.page.privateSession
+        try await wait("Normal playback restores the existing shelf") {
+            !self.app.history.page.privateSession && !self.app.history.welcome.privateSession
+                && !self.app.history.welcome.entries.isEmpty
         }
         try await nextHistorySecond()
         try await playAndPauseShortClip("Recorded clip", seconds: 6)
         try await wait("Recorded clip persisted to history.json after leaving Private session") {
             self.savedHistory("Recorded clip") != nil
         }
-        try await activateHistory("footer-navigation", shelf: true)
+        if !app.history.showsInlineHistory { try await openHistoryFromShelf() }
         try await wait("History lists Recorded clip, Current clip and Old clip") {
             self.app.history.showsInlineHistory
                 && self.historyRows.map(\.title) == ["Recorded clip", "Current clip", "Old clip"]
@@ -648,7 +710,7 @@ extension VerifyRun {
         try await wait("Welcome shelf ready after relaunch") {
             self.app.history.showsWelcome && !self.app.history.welcome.entries.isEmpty
         }
-        try await activateHistory("footer-navigation", shelf: true)
+        try await openHistoryFromShelf()
         try await wait("History ready after relaunch") {
             self.app.history.showsInlineHistory && !self.historyRows.isEmpty
         }
@@ -683,7 +745,7 @@ extension VerifyRun {
         try await wait("Welcome shelf ready for remove/trash/clear scenario") {
             self.app.history.showsWelcome && !self.app.history.welcome.entries.isEmpty
         }
-        try await activateHistory("footer-navigation", shelf: true)
+        try await openHistoryFromShelf()
         try await wait("History lists all 5 seeded entries") {
             self.app.history.showsInlineHistory && self.historyRows.count == 5
         }

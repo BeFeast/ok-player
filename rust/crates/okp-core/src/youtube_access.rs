@@ -1,13 +1,14 @@
 //! How a YouTube page that answers "Sign in to confirm you're not a bot" still
 //! plays (#1117).
 //!
-//! The resolver walks one chain, in this order, and stops at the first step that
+//! A user who opted into account playback starts at [`AccessStep::SignedIn`]
+//! with the player's own sign-in. All other opens walk this chain until a step
 //! yields a stream:
 //!
 //! 1. [`AccessStep::Default`]: the current `yt-dlp` with its own client choice,
-//!    without a JavaScript runtime.
-//! 1. [`AccessStep::JsRuntime`]: the same with the player's own Deno, which
-//!    unlocks yt-dlp's JavaScript-backed clients.
+//!    using the player's Deno immediately for the managed macOS directory build.
+//! 1. [`AccessStep::JsRuntime`]: add the player's own Deno if the default
+//!    attempt did not already use it.
 //! 2. [`AccessStep::AlternativeClients`]: the YouTube player clients that need no
 //!    sign-in ([`ALTERNATIVE_PLAYER_CLIENTS`]).
 //! 3. [`AccessStep::PoToken`]: a proof-of-origin token the shell minted in a
@@ -27,13 +28,18 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::playback_failure::{PlaybackFailureDiagnostic, PlaybackFailureKind};
 use crate::url_resolver::{self, ResolveControl, ResolvedUrlStream, UrlResolveError};
-use crate::youtube_open;
+use crate::{youtube_open, youtube_stream};
+
+/// Combine two existing public clients in one managed macOS invocation.
+/// Keep the guest client available to the extractor for incomplete replies.
+const PRIMARY_PLAYER_CLIENTS: &str = "tv_samsung,tv";
 
 /// The YouTube player clients tried after the default ones hit the bot wall:
 /// `tv` (which resolved a bot-walled video on the affected Mac, #1117), then
@@ -50,6 +56,27 @@ use crate::youtube_open;
 /// and keeps the formats of those that answer, so one run covers the set.
 pub const ALTERNATIVE_PLAYER_CLIENTS: &str =
     "tv,android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless";
+
+/// Fallback clients after [`PRIMARY_PLAYER_CLIENTS`] (`tv_samsung,tv`) when
+/// the direct guest lane did not already check `visionos`.
+const FALLBACK_AFTER_PRIMARY_CLIENTS: &str =
+    "visionos,android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless";
+
+/// Fallback clients after [`PRIMARY_PLAYER_CLIENTS`] (`tv_samsung,tv`) when
+/// the direct guest lane already checked `visionos`.
+const FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS: &str =
+    "android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless";
+
+/// Keep visionos in reserve until its direct request has had time to
+/// reply. The two public sets remain disjoint in either order.
+fn remaining_clients(recovery_first: bool, guest_refused: bool) -> &'static str {
+    match (recovery_first, guest_refused) {
+        (false, false) => FALLBACK_AFTER_PRIMARY_CLIENTS,
+        (false, true) => FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS,
+        (true, false) => "tv_samsung,tv,visionos",
+        (true, true) => PRIMARY_PLAYER_CLIENTS,
+    }
+}
 
 /// The client a web-view PO token is minted for: yt-dlp's PO Token Guide
 /// recommends `mweb` with a GVS token.
@@ -121,6 +148,8 @@ pub enum SignInOffer {
     PrivateSession,
     /// Not signed in yet: the card offers it.
     Offered,
+    /// Playback was authorized but the app's store has no live session.
+    AccountUnavailable,
     /// The sign-in was used and YouTube still refused.
     AlreadySignedIn,
 }
@@ -308,6 +337,85 @@ impl PoTokenCache {
     }
 }
 
+/// Limit dialog speculation to ordinary YouTube web links. The general
+/// video-id parser also accepts non-web locators and URL credentials.
+#[must_use]
+pub fn can_prefetch_video(url: &str) -> bool {
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    matches!(uri.scheme_str(), Some("http" | "https"))
+        && !authority.as_str().contains(['@', ':', '%', '\\'])
+        && !url.contains(['\\', '\0'])
+        && crate::media_formats::is_playable_url(Some(url))
+        && youtube_video_id(url).is_some()
+}
+
+/// Only ordinary HTTPS video links on the playback hosts can request account
+/// access. A privacy embed, URL credentials or an alternate port cannot.
+#[must_use]
+pub fn is_account_video(url: &str) -> bool {
+    youtube_video_id(url).is_some()
+        && !url.contains(['\\', '\0'])
+        && url.parse::<ureq::http::Uri>().is_ok_and(|uri| {
+            uri.scheme_str() == Some("https")
+                && uri.authority().is_some_and(|authority| {
+                    [
+                        "youtube.com",
+                        "www.youtube.com",
+                        "m.youtube.com",
+                        "music.youtube.com",
+                        "youtu.be",
+                    ]
+                    .iter()
+                    .any(|allowed| authority.as_str().eq_ignore_ascii_case(allowed))
+                })
+        })
+}
+
+/// The 11-character id of a YouTube video URL (`watch?v=`, `youtu.be/`,
+/// `/shorts/`, `/embed/`, `/live/`, `/v/`).
+#[must_use]
+pub fn youtube_video_id(url: &str) -> Option<String> {
+    let url = url.trim();
+    if !youtube_open::is_youtube_url(url) {
+        return None;
+    }
+    let host = youtube_open::url_host(url)?.to_ascii_lowercase();
+    let (_, rest) = url.split_once("://")?;
+    let after_host = rest
+        .find(['/', '?', '#'])
+        .map_or("", |index| &rest[index..]);
+    let (path, query) = match after_host.split_once('?') {
+        Some((path, query)) => (path, query.split('#').next().unwrap_or(query)),
+        None => (after_host.split('#').next().unwrap_or(after_host), ""),
+    };
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    let candidate = if youtube_open::host_matches_domain(&host, "youtu.be") {
+        segments.next().map(str::to_owned)
+    } else {
+        match segments.next() {
+            Some("watch") | None => query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("v="))
+                .map(str::to_owned),
+            Some("shorts" | "embed" | "live" | "v") => segments.next().map(str::to_owned),
+            Some(_) => None,
+        }
+    }?;
+    is_video_id(&candidate).then_some(candidate)
+}
+
+fn is_video_id(value: &str) -> bool {
+    value.len() == 11
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 /// The decoder may hand back a placeholder or a stream locator when it
 /// drops the media-title property. Neither identifies the public video.
 #[must_use]
@@ -384,6 +492,7 @@ impl YoutubeVideo {
         let (base, query) = page.split_once('?').unwrap_or((page, ""));
         let (host, path) = base.split_once('/')?;
         let path = path.strip_suffix('/').unwrap_or(path);
+        // An encoded key could be a second spelling of the video parameter.
         if query.split('&').any(|pair| {
             pair.split_once('=')
                 .is_some_and(|(key, _)| key.contains('%'))
@@ -415,6 +524,8 @@ impl YoutubeVideo {
         }
         Some(Self {
             page_url: format!("https://www.youtube.com/watch?v={id}"),
+            // YouTube descriptions are limited to 5,000 characters. Bound the
+            // amount retained in memory and sent on every sheet refresh.
             description: description
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
@@ -422,8 +533,17 @@ impl YoutubeVideo {
                 .filter(|text| !contains_private_locator(text)),
         })
     }
+
+    /// The full extractor may finish after the guest stream starts.
+    pub fn update_description(&mut self, full: Self) {
+        if self.page_url == full.page_url && full.description.is_some() {
+            self.description = full.description;
+        }
+    }
 }
 
+/// Keep public links in the creator's text, but withhold descriptions that
+/// echo a playback endpoint or an authorization parameter.
 fn contains_private_locator(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
@@ -439,46 +559,6 @@ fn contains_private_locator(text: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
-}
-
-/// The 11-character id of a YouTube video URL (`watch?v=`, `youtu.be/`,
-/// `/shorts/`, `/embed/`, `/live/`, `/v/`).
-#[must_use]
-pub fn youtube_video_id(url: &str) -> Option<String> {
-    let url = url.trim();
-    if !youtube_open::is_youtube_url(url) {
-        return None;
-    }
-    let host = youtube_open::url_host(url)?.to_ascii_lowercase();
-    let (_, rest) = url.split_once("://")?;
-    let after_host = rest
-        .find(['/', '?', '#'])
-        .map_or("", |index| &rest[index..]);
-    let (path, query) = match after_host.split_once('?') {
-        Some((path, query)) => (path, query.split('#').next().unwrap_or(query)),
-        None => (after_host.split('#').next().unwrap_or(after_host), ""),
-    };
-    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
-    let candidate = if youtube_open::host_matches_domain(&host, "youtu.be") {
-        segments.next().map(str::to_owned)
-    } else {
-        match segments.next() {
-            Some("watch") | None => query
-                .split('&')
-                .find_map(|pair| pair.strip_prefix("v="))
-                .map(str::to_owned),
-            Some("shorts" | "embed" | "live" | "v") => segments.next().map(str::to_owned),
-            Some(_) => None,
-        }
-    }?;
-    is_video_id(&candidate).then_some(candidate)
-}
-
-fn is_video_id(value: &str) -> bool {
-    value.len() == 11
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 /// A public thumbnail address available before the extractor starts.
@@ -518,8 +598,7 @@ pub fn preview_title(video_id: &str) -> Option<String> {
 
 /// The `yt-dlp` arguments that point it at the player's own Deno
 /// (`--js-runtimes deno:<path>`), which it needs for full YouTube support.
-/// Deno changes the clients yt-dlp asks, so it is a step of its own
-/// ([`AccessStep::JsRuntime`]) rather than part of every run.
+/// Other installations retain the separate [`AccessStep::JsRuntime`] retry.
 #[must_use]
 pub fn js_runtime_args(deno: &Path) -> Vec<String> {
     vec![
@@ -528,13 +607,19 @@ pub fn js_runtime_args(deno: &Path) -> Vec<String> {
     ]
 }
 
+/// The `yt-dlp` arguments restricting YouTube extraction to `clients`.
+#[must_use]
+fn player_clients_args(clients: &str) -> Vec<String> {
+    vec![
+        "--extractor-args".to_owned(),
+        format!("youtube:player_client={clients}"),
+    ]
+}
+
 /// The `yt-dlp` arguments of the alternative-clients step.
 #[must_use]
 pub fn alternative_clients_args() -> Vec<String> {
-    vec![
-        "--extractor-args".to_owned(),
-        format!("youtube:player_client={ALTERNATIVE_PLAYER_CLIENTS}"),
-    ]
+    player_clients_args(ALTERNATIVE_PLAYER_CLIENTS)
 }
 
 /// The `yt-dlp` arguments of the PO-token step: the `mweb` client with the
@@ -597,6 +682,28 @@ fn writable_cookie(cookie: &WebCookie) -> bool {
         && [&cookie.name, &cookie.value, &cookie.domain, &cookie.path]
             .iter()
             .all(|field| cookie_field_ok(field))
+}
+
+/// The app checks the sign-in marker again at the extraction boundary. A
+/// consent or preferences cookie on its own is not a YouTube sign-in.
+#[must_use]
+pub fn has_youtube_sign_in(cookies: &[WebCookie], now: u64) -> bool {
+    cookies.iter().any(|cookie| {
+        writable_cookie(cookie)
+            && cookie.secure
+            && matches!(
+                cookie.name.as_str(),
+                "SAPISID" | "__Secure-3PAPISID" | "LOGIN_INFO"
+            )
+            && !cookie.value.is_empty()
+            && cookie
+                .expires
+                .is_none_or(|expiry| expiry > 0 && expiry as u64 > now)
+            && youtube_open::host_matches_domain(
+                &cookie.domain.trim_start_matches('.').to_ascii_lowercase(),
+                "youtube.com",
+            )
+    })
 }
 
 /// The Netscape cookies file `yt-dlp --cookies` reads, holding only the
@@ -731,9 +838,28 @@ pub struct AccessMaterial {
     /// Points yt-dlp at the managed JavaScript runtime ([`js_runtime_args`]);
     /// empty without one. Every step after the first uses it.
     pub js_runtime: Vec<String>,
+    /// The current managed extractor and Deno are available as a pair.
+    /// Supply that runtime on the default YouTube attempt exactly once.
+    pub js_on_default: bool,
+    /// Use the paired public clients on the managed directory release.
+    pub prefer_direct_vod: bool,
+    /// A recent managed HD load in this session needed the recovery clients.
+    pub recovery_first: bool,
+    /// Shared flag set by [`crate::youtube_direct::GuestPlayer`] only when its
+    /// direct guest request actually returned LOGIN_REQUIRED.
+    pub guest_visionos_replied: Option<Arc<AtomicBool>>,
+    /// Dedicated `yt-dlp` cache directory (`--cache-dir`) for public opens.
+    pub cache_dir: Option<PathBuf>,
+    /// Keep Private and authenticated extraction out of persistent caches.
+    pub no_cache: bool,
     /// Checks that a resolved YouTube stream is actually served
     /// ([`probe_stream`]); `None` accepts every resolved stream.
     pub stream_check: Option<fn(&ResolvedUrlStream) -> StreamCheck>,
+    /// Capture validated open HTTP responses for public, cookie-free VOD tracks
+    /// during the pre-open probe for one-shot handoff into `run_prewarm`.
+    pub capture_public_vod_probe: bool,
+    /// A dialog worker may keep a response only after the same Open adopts it.
+    pub dialog_confirmed: Option<Arc<AtomicBool>>,
     pub po_token: Option<PoToken>,
     /// The signed-in web view's cookies; `None` when not to be used.
     pub cookies: Option<Vec<WebCookie>>,
@@ -752,6 +878,11 @@ pub struct RecoveryOutcome {
     pub tried: Vec<AccessStep>,
     /// Cookies yt-dlp rotated during the signed-in step.
     pub rotated_cookies: Vec<WebCookie>,
+    /// True only for a public 1080p VOD resolved by the recovery set alone.
+    /// The session must still verify the engine loaded it before using the hint.
+    pub recovered_hd: bool,
+    /// Move-only validated HTTP responses captured for public VOD handoff.
+    pub probed_tracks: Option<youtube_stream::ProbedVodTracks>,
 }
 
 /// Whether YouTube serves a resolved stream.
@@ -768,7 +899,202 @@ pub enum StreamCheck {
 /// network errors included, lets the stream through for the engine to try.
 #[must_use]
 pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
-    probe_statuses(stream, Duration::from_secs(3))
+    check_responses(probe_statuses(stream))
+}
+
+/// During resolution, either track can rule out the pair. Only an explicit
+/// refusal is decisive early. A playable result still needs every probe.
+#[must_use]
+pub fn probe_stream_for_open(stream: &ResolvedUrlStream) -> StreamCheck {
+    if stream.audio_url.is_none() {
+        return probe_stream(stream);
+    }
+    check_open_probes(probe_requests(stream), probe_status)
+}
+
+/// Check a public, cookie-free open. Callers must use [`probe_stream_for_open`]
+/// for Private playback and signed-in material. Only pool direct tracks that
+/// the YouTube VOD reader can actually play over the same connection.
+#[must_use]
+pub fn probe_public_vod_for_open(stream: &ResolvedUrlStream) -> StreamCheck {
+    let urls = std::iter::once(&stream.media_url).chain(stream.audio_url.as_ref());
+    if !stream.is_youtube_vod() || !urls.clone().all(|url| public_probe_target(url)) {
+        return probe_stream_for_open(stream);
+    }
+    let requests = urls.map(|url| {
+        (
+            url.clone(),
+            stream.user_agent.clone(),
+            stream.referrer.clone(),
+        )
+    });
+    check_open_probes(requests, |(url, user_agent, referrer)| {
+        public_probe_status(url, user_agent.as_deref(), referrer.as_deref())
+    })
+}
+
+/// Check a public, cookie-free YouTube VOD open and capture validated open
+/// HTTP responses (`bytes=0-N`) for one-shot handoff into `run_prewarm`.
+/// Cancellation is controlled exclusively by this coordinator loop so a sibling
+/// worker never observes premature cancellation ahead of another track's `Refused`.
+#[must_use]
+pub fn probe_public_vod_for_open_with_control(
+    stream: &ResolvedUrlStream,
+    control: &ResolveControl,
+) -> (StreamCheck, Option<youtube_stream::ProbedVodTracks>) {
+    probe_public_vod_for_open_with_budget(stream, control, youtube_stream::PROBE_TOTAL_TIMEOUT)
+}
+
+/// Exercise the actual HTTP handoff in a dependent crate's engine tests.
+/// This entry point is absent from application builds.
+#[cfg(feature = "loopback-fixtures")]
+#[doc(hidden)]
+pub fn probe_loopback_vod_fixture(
+    stream: &ResolvedUrlStream,
+    control: &ResolveControl,
+) -> (StreamCheck, Option<youtube_stream::ProbedVodTracks>) {
+    assert!(
+        std::iter::once(&stream.media_url)
+            .chain(stream.audio_url.as_ref())
+            .all(|url| youtube_stream::is_test_loopback_stream_url(url))
+    );
+    probe_vod_pair(stream, control, youtube_stream::PROBE_TOTAL_TIMEOUT, true)
+}
+
+fn probe_public_vod_for_open_with_budget(
+    stream: &ResolvedUrlStream,
+    control: &ResolveControl,
+    budget: Duration,
+) -> (StreamCheck, Option<youtube_stream::ProbedVodTracks>) {
+    probe_vod_pair(stream, control, budget, cfg!(test))
+}
+
+fn probe_vod_pair(
+    stream: &ResolvedUrlStream,
+    control: &ResolveControl,
+    budget: Duration,
+    allow_loopback: bool,
+) -> (StreamCheck, Option<youtube_stream::ProbedVodTracks>) {
+    let all_eligible = stream.is_youtube_vod()
+        && std::iter::once(&stream.media_url)
+            .chain(stream.audio_url.as_ref())
+            .all(|url| {
+                youtube_stream::is_eligible_stream_url(url)
+                    || (allow_loopback && youtube_stream::is_test_loopback_stream_url(url))
+            });
+    if !all_eligible {
+        return (probe_stream_for_open(stream), None);
+    }
+    if control.is_cancelled() {
+        return (StreamCheck::Served, None);
+    }
+
+    let cancel_pair = Arc::new(AtomicBool::new(false));
+    let expected = if stream.audio_url.is_some() { 2 } else { 1 };
+    let pair_deadline = Instant::now() + budget;
+    let (send, responses) = std::sync::mpsc::channel();
+    let tracks = [(false, stream.media_url.clone(), stream.media_content_length)]
+        .into_iter()
+        .chain(
+            stream
+                .audio_url
+                .clone()
+                .map(|url| (true, url, stream.audio_content_length)),
+        );
+
+    for (is_audio, url, content_length) in tracks {
+        let send = send.clone();
+        let cancel = Arc::clone(&cancel_pair);
+        let user_agent = stream.user_agent.clone();
+        let referrer = stream.referrer.clone();
+        std::thread::spawn(move || {
+            let outcome = youtube_stream::probe_public_vod_track_with_budget(
+                url,
+                user_agent,
+                referrer,
+                content_length,
+                is_audio,
+                &cancel,
+                allow_loopback,
+                budget,
+            );
+            let _ = send.send((is_audio, outcome));
+        });
+    }
+    drop(send);
+
+    let mut video = None;
+    let mut audio = None;
+    let mut received = 0usize;
+    while received < expected {
+        if control.is_cancelled() {
+            cancel_pair.store(true, Ordering::Release);
+            return (StreamCheck::Served, None);
+        }
+        let Some(remaining) = pair_deadline.checked_duration_since(Instant::now()) else {
+            cancel_pair.store(true, Ordering::Release);
+            break;
+        };
+        match responses.recv_timeout(Duration::from_millis(25).min(remaining)) {
+            Ok((_, youtube_stream::ProbeTrackOutcome::Refused(status))) => {
+                cancel_pair.store(true, Ordering::Release);
+                return (StreamCheck::Refused(status), None);
+            }
+            Ok((_, youtube_stream::ProbeTrackOutcome::Cancelled)) => {
+                if control.is_cancelled() {
+                    return (StreamCheck::Served, None);
+                }
+                received += 1;
+            }
+            Ok((false, youtube_stream::ProbeTrackOutcome::Served(range))) => {
+                video = range;
+                received += 1;
+            }
+            Ok((true, youtube_stream::ProbeTrackOutcome::Served(range))) => {
+                audio = range;
+                received += 1;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if control.is_cancelled() {
+        cancel_pair.store(true, Ordering::Release);
+        return (StreamCheck::Served, None);
+    }
+    let probed = youtube_stream::ProbedVodTracks { video, audio };
+    (StreamCheck::Served, (!probed.is_empty()).then_some(probed))
+}
+
+fn check_open_probes<T: Send + 'static>(
+    requests: impl Iterator<Item = T>,
+    probe: fn(T) -> Option<u16>,
+) -> StreamCheck {
+    if requests.size_hint().1 == Some(1) {
+        return check_responses(requests.map(probe));
+    }
+    check_responses(parallel_probes(requests, probe))
+}
+
+fn parallel_probes<T: Send + 'static>(
+    requests: impl Iterator<Item = T>,
+    probe: fn(T) -> Option<u16>,
+) -> std::sync::mpsc::Receiver<Option<u16>> {
+    let (send, responses) = std::sync::mpsc::channel();
+    for request in requests {
+        let send = send.clone();
+        // A slow sibling keeps its original HTTP deadline. It owns only its
+        // request and this attempt's sender, never the session or the retry.
+        std::thread::spawn(move || {
+            let _ = send.send(probe(request));
+        });
+    }
+    drop(send);
+    responses
+}
+
+fn check_responses(statuses: impl IntoIterator<Item = Option<u16>>) -> StreamCheck {
+    statuses
         .into_iter()
         .flatten()
         .find(|status| matches!(status, 403 | 410 | 429))
@@ -783,9 +1109,9 @@ pub fn check_guest_stream(stream: &ResolvedUrlStream) -> StreamCheck {
     if stream.audio_url.is_none() {
         return StreamCheck::Refused(0);
     }
-    // A single failure hands playback to the racing extractor. Do not wait out
-    // the other track's HTTP deadline once the pair cannot play (#1316, #1331).
-    let responses = parallel_probes(stream, Duration::from_secs(3));
+    // A single failure hands playback to the racing extractor. Do not
+    // wait out the other track's HTTP deadline once the pair cannot play.
+    let responses = parallel_probes(probe_requests(stream), probe_status);
     for _ in 0..2 {
         match responses.recv() {
             Ok(Some(200 | 206)) => {}
@@ -796,10 +1122,10 @@ pub fn check_guest_stream(stream: &ResolvedUrlStream) -> StreamCheck {
     StreamCheck::Served
 }
 
-fn parallel_probes(
-    stream: &ResolvedUrlStream,
-    timeout: Duration,
-) -> std::sync::mpsc::Receiver<Option<u16>> {
+type ProbeRequest = ureq::RequestBuilder<ureq::typestate::WithoutBody>;
+
+fn probe_requests(stream: &ResolvedUrlStream) -> impl Iterator<Item = ProbeRequest> {
+    let timeout = Duration::from_secs(3);
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
@@ -808,63 +1134,121 @@ fn parallel_probes(
             .http_status_as_error(false)
             .build(),
     );
-    let (send, responses) = std::sync::mpsc::channel();
-    for url in std::iter::once(&stream.media_url).chain(stream.audio_url.as_ref()) {
-        let send = send.clone();
-        let agent = agent.clone();
-        let url = url.clone();
-        let user_agent = stream.user_agent.clone();
-        let referrer = stream.referrer.clone();
-        let _ = std::thread::Builder::new()
-            .name("okp-stream-probe".to_owned())
-            .spawn(move || {
-                let mut request = agent.get(&url).header("Range", "bytes=0-1023");
-                if let Some(user_agent) = &user_agent {
-                    request = request.header("User-Agent", user_agent);
-                }
-                if let Some(referrer) = &referrer {
-                    request = request.header("Referer", referrer);
-                }
-                let status = request
-                    .call()
-                    .ok()
-                    .map(|response| response.status().as_u16());
-                let _ = send.send(status);
-            });
-    }
-    drop(send);
-    responses
+    std::iter::once(&stream.media_url)
+        .chain(stream.audio_url.as_ref())
+        .map(move |url| {
+            probe_request(
+                &agent,
+                url,
+                stream.user_agent.as_deref(),
+                stream.referrer.as_deref(),
+            )
+        })
 }
 
-fn probe_statuses(stream: &ResolvedUrlStream, timeout: Duration) -> Vec<Option<u16>> {
-    // On the path to the first frame: short timeouts, video and audio at once.
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .timeout_connect(Some(timeout.min(Duration::from_secs(2))))
-            .max_redirects(5)
-            .http_status_as_error(false)
-            .build(),
-    );
+fn probe_request(
+    agent: &ureq::Agent,
+    url: &str,
+    user_agent: Option<&str>,
+    referrer: Option<&str>,
+) -> ProbeRequest {
+    let mut request = agent.get(url).header("Range", "bytes=0-1023");
+    if let Some(user_agent) = user_agent {
+        request = request.header("User-Agent", user_agent);
+    }
+    if let Some(referrer) = referrer {
+        request = request.header("Referer", referrer);
+    }
+    request
+}
+
+fn public_probe_target(url: &str) -> bool {
+    youtube_stream::is_eligible_stream_url(url)
+        || (cfg!(test) && youtube_stream::is_test_loopback_stream_url(url))
+}
+
+fn public_probe_status(
+    mut url: String,
+    user_agent: Option<&str>,
+    referrer: Option<&str>,
+) -> Option<u16> {
+    let agent = youtube_stream::shared_http_agent();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for _ in 0..=youtube_stream::MAX_REDIRECTS {
+        if !public_probe_target(&url) {
+            return Some(403);
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let mut response = probe_request(&agent, &url, user_agent, referrer)
+            .config()
+            .max_redirects(0)
+            .timeout_global(Some(remaining))
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_recv_body(Some(PROBE_DRAIN))
+            .build()
+            .call()
+            .ok()?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = response
+                .headers()
+                .get("Location")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Some(403);
+            };
+            url = location.trim().to_owned();
+            continue;
+        }
+        if status == 206 {
+            drain_probe_range(&mut response, deadline);
+        }
+        return Some(status);
+    }
+    Some(403)
+}
+
+const PROBE_DRAIN: Duration = Duration::from_millis(40);
+
+fn drain_probe_range(response: &mut ureq::http::Response<ureq::Body>, deadline: Instant) {
+    let Some(length @ 1..=1024) = response.body().content_length() else {
+        return;
+    };
+    let Some((0, end, total)) = response
+        .headers()
+        .get("Content-Range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(youtube_stream::parse_content_range)
+    else {
+        return;
+    };
+    if end != length - 1
+        || total.is_some_and(|size| size <= end)
+        || response.headers().contains_key("Content-Encoding")
+        || response.headers().contains_key("Transfer-Encoding")
+    {
+        return;
+    }
+    // ureq puts a length-delimited socket back in the pool on the EOF read.
+    // A short or slow body only forfeits reuse. The HTTP status still wins.
+    let until = deadline.min(Instant::now() + PROBE_DRAIN);
+    let mut body = response.body_mut().as_reader();
+    let mut buf = [0; 1024];
+    while Instant::now() < until && matches!(body.read(&mut buf), Ok(1..)) {}
+}
+
+fn probe_status(request: ProbeRequest) -> Option<u16> {
+    request
+        .call()
+        .ok()
+        .map(|response| response.status().as_u16())
+}
+
+// Alongside playback, keep both results in video/audio order.
+fn probe_statuses(stream: &ResolvedUrlStream) -> Vec<Option<u16>> {
     std::thread::scope(|scope| {
-        let checks: Vec<_> = std::iter::once(&stream.media_url)
-            .chain(stream.audio_url.as_ref())
-            .map(|url| {
-                let agent = agent.clone();
-                scope.spawn(move || {
-                    let mut request = agent.get(url).header("Range", "bytes=0-1023");
-                    if let Some(user_agent) = &stream.user_agent {
-                        request = request.header("User-Agent", user_agent);
-                    }
-                    if let Some(referrer) = &stream.referrer {
-                        request = request.header("Referer", referrer);
-                    }
-                    request
-                        .call()
-                        .ok()
-                        .map(|response| response.status().as_u16())
-                })
-            })
+        let checks: Vec<_> = probe_requests(stream)
+            .map(|request| scope.spawn(move || probe_status(request)))
             .collect();
         checks
             .into_iter()
@@ -883,6 +1267,16 @@ fn continues_after(step: AccessStep, error: &UrlResolveError) -> bool {
         UrlResolveError::Cancelled | UrlResolveError::ToolMissing => false,
         _ => step != AccessStep::Default,
     }
+}
+
+/// A reduced client set can lack the requested formats, particularly
+/// on a live watch page. Only format misses qualify for this retry.
+fn missing_formats(error: &UrlResolveError) -> bool {
+    let UrlResolveError::NotPlayableMedia { detail } = error else {
+        return false;
+    };
+    let msg = detail.to_ascii_lowercase();
+    msg.contains("requested format is not available") || msg.contains("no video formats found")
 }
 
 /// Resolve `url` through `executable`, walking the chain from `start`. A
@@ -904,37 +1298,118 @@ pub fn resolve_with_recovery(
     // chain of slow steps stays bounded instead of costing a full timeout
     // per step (#1345).
     let mut step_timeout = timeout;
-    let plain = |extra: &[String], timeout: Duration| {
-        url_resolver::resolve_with_yt_dlp_args(executable, url, format, timeout, control, extra)
+    let run_traced = |extra: &[String], budget: Duration| {
+        // Mark only phase boundaries; never emit arguments or locators.
+        crate::open_trace::mark("extractor process start");
+        let result =
+            url_resolver::resolve_with_yt_dlp_args(executable, url, format, budget, control, extra);
+        crate::open_trace::mark(match &result {
+            Ok(_) => "extractor process ready",
+            Err(_) => "extractor process failed",
+        });
+        result
     };
     if !youtube_open::is_youtube_url(url) {
         started(AccessStep::Default);
         return RecoveryOutcome {
-            result: plain(&[], timeout),
+            result: run_traced(&[], timeout),
             tried: vec![AccessStep::Default],
             rotated_cookies: Vec::new(),
+            recovered_hd: false,
+            probed_tracks: None,
         };
     }
+    let mut base_args = Vec::new();
+    let no_cache = material.no_cache || material.cookies.is_some();
+    if no_cache || material.cache_dir.is_some() || material.prefer_direct_vod {
+        base_args.push("--ignore-config".to_owned());
+    }
+    if no_cache {
+        base_args.push("--no-cache-dir".to_owned());
+    } else if let Some(dir) = &material.cache_dir
+        && !dir.as_os_str().is_empty()
+    {
+        base_args.push("--cache-dir".to_owned());
+        base_args.push(dir.to_string_lossy().into_owned());
+    }
+    let plain = |extra: &[String], budget: Duration| {
+        let mut combined = base_args.clone();
+        combined.extend(extra.iter().cloned());
+        run_traced(&combined, budget)
+    };
     let mut tried = Vec::new();
     let mut rotated = Vec::new();
     let mut bot_wall: Option<String> = None;
     let mut last_error: Option<UrlResolveError> = None;
     let mut jump_to_signed_in = false;
     let has_signed_in_material = material.cookies.is_some() || material.external_cookies.is_some();
-    // Every step after the first runs with the JavaScript runtime, and a
-    // resolved stream YouTube refuses to serve counts as the bot wall.
+    let mut degraded_fallback: Option<ResolvedUrlStream> = None;
+    // A resolved stream YouTube refuses to serve counts as the bot wall.
+    let js_on_default = material.js_on_default && !material.js_runtime.is_empty();
+    let paired = material.prefer_direct_vod
+        && js_on_default
+        && start == AccessStep::Default
+        && format == url_resolver::DEFAULT_YTDL_FORMAT
+        && !material.no_cache
+        && material.po_token.is_none()
+        && material.cookies.is_none()
+        && material.external_cookies.is_none()
+        && youtube_video_id(url).is_some()
+        && !url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .contains("/live/");
+    let allow_probe_capture = material.capture_public_vod_probe
+        && format == url_resolver::DEFAULT_YTDL_FORMAT
+        && !material.no_cache
+        && material.cookies.is_none()
+        && material.external_cookies.is_none()
+        && material.po_token.is_none();
     let checked = |result: Result<ResolvedUrlStream, UrlResolveError>| {
         let stream = result?;
         if control.is_cancelled() {
             return Err(UrlResolveError::Cancelled);
         }
-        match material.stream_check.map(|check| check(&stream)) {
+        let (status, probed) = if let Some(check) = material.stream_check {
+            (Some(check(&stream)), None)
+        } else if allow_probe_capture
+            && material
+                .dialog_confirmed
+                .as_ref()
+                .is_none_or(|flag| flag.load(Ordering::Acquire))
+        {
+            let (check, tracks) = probe_public_vod_for_open_with_control(&stream, control);
+            (Some(check), tracks)
+        } else if material.capture_public_vod_probe {
+            let check = if !material.no_cache
+                && material.cookies.is_none()
+                && material.po_token.is_none()
+            {
+                probe_public_vod_for_open(&stream)
+            } else {
+                probe_stream_for_open(&stream)
+            };
+            (Some(check), None)
+        } else {
+            (None, None)
+        };
+        if let Some(outcome) = status {
+            crate::open_trace::mark(match outcome {
+                StreamCheck::Refused(_) => "extractor probe refused",
+                StreamCheck::Served => "extractor probe passed",
+            });
+        }
+        if control.is_cancelled() {
+            return Err(UrlResolveError::Cancelled);
+        }
+        match status {
             Some(StreamCheck::Refused(status)) => Err(UrlResolveError::BotWall {
                 detail: format!("YouTube refused the resolved stream (HTTP {status})"),
                 tried: Vec::new(),
                 sign_in: SignInOffer::Unavailable,
             }),
-            _ => Ok(stream),
+            _ => Ok((stream, probed)),
         }
     };
     let run = |extra: &[String], timeout: Duration| {
@@ -946,13 +1421,29 @@ pub fn resolve_with_recovery(
             continue;
         }
         let begun = Instant::now();
+        let mut recovery_set = false;
         let result = match step {
             AccessStep::Default => {
                 started(step);
-                checked(plain(&[], step_timeout))
+                if paired {
+                    recovery_set = material.recovery_first;
+                    run(
+                        &player_clients_args(if recovery_set {
+                            FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS
+                        } else {
+                            PRIMARY_PLAYER_CLIENTS
+                        }),
+                        step_timeout,
+                    )
+                } else if js_on_default {
+                    run(&[], step_timeout)
+                } else {
+                    checked(plain(&[], step_timeout))
+                }
             }
             AccessStep::JsRuntime => {
-                if material.js_runtime.is_empty() {
+                if material.js_runtime.is_empty() || (start == AccessStep::Default && js_on_default)
+                {
                     continue;
                 }
                 started(step);
@@ -960,7 +1451,24 @@ pub fn resolve_with_recovery(
             }
             AccessStep::AlternativeClients => {
                 started(step);
-                run(&alternative_clients_args(), step_timeout)
+                let visionos_replied = material
+                    .guest_visionos_replied
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                let clients = if paired {
+                    recovery_set = !material.recovery_first && visionos_replied;
+                    remaining_clients(material.recovery_first, visionos_replied)
+                } else {
+                    ALTERNATIVE_PLAYER_CLIENTS
+                };
+                let extra = player_clients_args(clients);
+                if degraded_fallback.is_some() {
+                    // Already playable. Bound the optional higher-quality lookup.
+                    let args: Vec<_> = material.js_runtime.iter().cloned().chain(extra).collect();
+                    checked(plain(&args, step_timeout.min(Duration::from_secs(4))))
+                } else {
+                    run(&extra, step_timeout)
+                }
             }
             AccessStep::PoToken => {
                 let Some(token) = material.po_token.as_ref() else {
@@ -1061,18 +1569,58 @@ pub fn resolve_with_recovery(
             }
         ));
         tried.push(step);
+        let recovered_hd = recovery_set
+            && result.as_ref().is_ok_and(|(stream, _)| {
+                stream.is_youtube_vod() && stream.video_height == Some(1080)
+            });
+        if let Some(fallback) = degraded_fallback.take() {
+            // A confirmed lower-resolution VOD is still useful when the
+            // optional lookup times out. Never publish it after cancellation.
+            let (result, probed_tracks) = match result {
+                _ if control.is_cancelled() => (Err(UrlResolveError::Cancelled), None),
+                Err(UrlResolveError::Cancelled) => (Err(UrlResolveError::Cancelled), None),
+                Ok((stream, probed)) if stream.video_height > fallback.video_height => {
+                    (Ok(stream), probed)
+                }
+                _ => (Ok(fallback), None),
+            };
+            return RecoveryOutcome {
+                result,
+                tried,
+                rotated_cookies: rotated,
+                recovered_hd,
+                probed_tracks,
+            };
+        }
         match result {
-            Ok(stream) => {
+            Ok((stream, probed)) => {
+                if paired
+                    && step == AccessStep::Default
+                    && stream.is_youtube_vod()
+                    && stream.video_height.is_some_and(|height| height < 1080)
+                {
+                    // Partial client hits (e.g. `tv` yielding only muxed 360p)
+                    // must not short-circuit recovery ahead of higher-res clients.
+                    // Drop the open probe response rather than holding sockets idle.
+                    drop(probed);
+                    degraded_fallback = Some(stream);
+                    continue;
+                }
                 return RecoveryOutcome {
                     result: Ok(stream),
                     tried,
                     rotated_cookies: rotated,
+                    recovered_hd,
+                    probed_tracks: probed,
                 };
             }
             Err(error @ UrlResolveError::SignInRequired { .. })
                 if step < AccessStep::SignedIn && has_signed_in_material =>
             {
                 jump_to_signed_in = true;
+                last_error = Some(error);
+            }
+            Err(error) if paired && step == AccessStep::Default && missing_formats(&error) => {
                 last_error = Some(error);
             }
             Err(error) if continues_after(step, &error) => {
@@ -1091,6 +1639,8 @@ pub fn resolve_with_recovery(
                     result: Err(error),
                     tried,
                     rotated_cookies: rotated,
+                    recovered_hd: false,
+                    probed_tracks: None,
                 };
             }
         }
@@ -1110,6 +1660,8 @@ pub fn resolve_with_recovery(
         result,
         tried,
         rotated_cookies: rotated,
+        recovered_hd: false,
+        probed_tracks: None,
     }
 }
 
@@ -1145,6 +1697,10 @@ pub fn bot_wall_diagnostic(
             format!(
                 "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. A private session does not use your YouTube sign-in; turn Private session off and retry."
             ),
+        ),
+        SignInOffer::AccountUnavailable => (
+            PlaybackFailureKind::Application,
+            "Your YouTube sign-in is unavailable. Sign in again in Settings → Integration → YouTube and retry.".to_owned(),
         ),
         SignInOffer::AlreadySignedIn => (
             PlaybackFailureKind::Application,

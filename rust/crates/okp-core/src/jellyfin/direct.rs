@@ -1,0 +1,671 @@
+//! One-shot, in-process handoff to libmpv's read-only stream API. No local
+//! listener, cookies, persistent URL or globally configured HTTP headers.
+
+use std::collections::HashMap;
+use std::io::{self, Read};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use ureq::http::HeaderValue;
+use uuid::Uuid;
+
+mod audio;
+mod music;
+pub(super) mod options;
+pub(super) mod saved;
+pub use audio::{AudioChoice, audio_choices, is_sidecar_choice};
+pub(super) use music::Music;
+mod clip;
+use super::focus::FocusLease;
+use super::server::{Failure, MediaRoute, RangeBudget, Server};
+use super::subtitles::{self, SubtitleLease};
+use super::trickplay::PreviewLease;
+pub use clip::{ClipSource, StagedClip};
+
+const BLOCK: u64 = 1024 * 1024;
+const STREAM_RANGE: u64 = 16 * BLOCK;
+const STREAM_CHUNK: u64 = BLOCK / 8;
+const MAX_BLOCKS: usize = (32 * BLOCK / STREAM_CHUNK) as usize;
+const LIFETIME: Duration = Duration::from_secs(60);
+const PREFIX: &str = "okpjellyfin://";
+
+/// This protocol can never be restored from history, even within one launch.
+pub fn is_direct_play(location: &str) -> bool {
+    location.starts_with(PREFIX)
+}
+
+#[derive(Clone)]
+enum Grant {
+    Video,
+    SavedVideo(Weak<()>),
+    Sidecar(audio::AudioRange),
+    Music(Weak<()>),
+}
+
+impl Grant {
+    fn active(&self) -> bool {
+        match self {
+            Self::Video => true,
+            Self::Sidecar(audio) => audio.active(),
+            Self::Music(scope) | Self::SavedVideo(scope) => scope.strong_count() != 0,
+        }
+    }
+
+    fn route(&self) -> MediaRoute {
+        match self {
+            Self::Video | Self::SavedVideo(_) => MediaRoute::Video,
+            Self::Sidecar(audio) => MediaRoute::Sidecar(audio.index),
+            Self::Music(_) => MediaRoute::Music,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Original {
+    grant: Grant,
+    item: Uuid,
+    version: String,
+    item_chapters: bool,
+    embedded_audio: bool,
+    length: u64,
+    validator: Option<HeaderValue>,
+    server: Weak<Server>,
+}
+
+impl Original {
+    fn range(
+        &mut self,
+        server: &Server,
+        offset: u64,
+        last: u64,
+    ) -> Result<ureq::http::Response<ureq::Body>, Failure> {
+        self.read_range(server, offset, last, RangeBudget::Standard)
+    }
+
+    fn read_range(
+        &mut self,
+        server: &Server,
+        offset: u64,
+        last: u64,
+        budget: RangeBudget,
+    ) -> Result<ureq::http::Response<ureq::Body>, Failure> {
+        if offset > last || last >= self.length {
+            return Err(Failure::InvalidRange);
+        }
+        let reply = server.fetch_range(
+            self.item,
+            &self.version,
+            self.grant.route(),
+            offset..=last,
+            // A weak tag can indicate a change but is invalid in If-Range.
+            self.validator
+                .as_ref()
+                .filter(|tag| tag.as_bytes().starts_with(b"\"") && tag.as_bytes().ends_with(b"\"")),
+            budget,
+        )?;
+        if content_length(&reply, offset, last)? != self.length
+            || reply.headers().get("Content-Length").is_some_and(|v| {
+                v.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(last + 1 - offset)
+            })
+        {
+            return Err(Failure::InvalidRange);
+        }
+        if let Some(current) = reply.headers().get("ETag") {
+            if self.validator.as_ref().is_some_and(|tag| tag != current) {
+                return Err(Failure::InvalidRange);
+            }
+            self.validator.get_or_insert_with(|| current.clone());
+        }
+        Ok(reply)
+    }
+}
+
+pub fn initial_tracks(location: &str) -> Vec<(&'static str, String)> {
+    if saved::is_music(location) {
+        return vec![("vid", "no".into())];
+    }
+    pending()
+        .get(location)
+        .map(|entry| entry.initial.options.clone())
+        .unwrap_or_default()
+}
+
+struct Pending {
+    initial: options::Initial,
+    verified_scenes: bool,
+    audio: Vec<AudioChoice>,
+    source: Original,
+    subtitles: Vec<subtitles::Track>,
+    title: String,
+    created: Instant,
+}
+
+type PendingMap = HashMap<String, Pending>;
+
+fn pending() -> MutexGuard<'static, PendingMap> {
+    static PENDING: LazyLock<Mutex<PendingMap>> = LazyLock::new(Mutex::default);
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Release an unused one-shot album grant without affecting a playing reader.
+pub fn discard_music_stream(location: &str) {
+    let mut grants = pending();
+    if grants
+        .get(location)
+        .is_some_and(|item| matches!(item.source.grant, Grant::Music(_)))
+    {
+        grants.remove(location);
+    }
+}
+
+/// A client owns one unclaimed video handoff and up to two for music.
+/// Once opened, libmpv owns the reader until close.
+pub(super) struct Handoff(String, Option<saved::Pin>);
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        pending().remove(&self.0);
+    }
+}
+
+pub fn direct_play_title(location: &str) -> Option<String> {
+    if !is_direct_play(location) {
+        return None;
+    }
+    saved::title(location).or_else(|| pending().get(location).map(|entry| entry.title.clone()))
+}
+
+pub(super) fn has_pending_preview(location: &str) -> bool {
+    pending().get(location).is_some_and(|entry| {
+        entry.created.elapsed() <= LIFETIME
+            && matches!(entry.source.grant, Grant::Video)
+            && Uuid::parse_str(&entry.source.version).is_ok()
+            && entry.source.server.upgrade().is_some_and(|s| !s.stopped())
+    })
+}
+
+struct Version<'a> {
+    id: &'a str,
+    streams: &'a Value,
+    container: String,
+    description: String,
+}
+
+// Jellyfin can expose the FFmpeg demuxer's comma-separated aliases rather
+// than a file extension. Only map known families to a decoder hint. Never
+// put an arbitrary server value or path in the handoff URI.
+pub(super) fn canonical_container(raw: &str) -> Option<String> {
+    if raw.len() > 128 {
+        return None;
+    }
+    let name = raw.trim().to_ascii_lowercase();
+    let family = |allowed: &[&str]| name.split(',').all(|part| allowed.contains(&part.trim()));
+    match name.as_str() {
+        "mkv" | "mp4" | "webm" | "m4v" | "mov" | "avi" | "mpeg" | "mpg" | "ts" | "m2ts" | "wmv"
+        | "flv" | "ogv" | "wav" => Some(name),
+        "mpegts" => Some("ts".into()),
+        "matroska" => Some("mkv".into()),
+        _ if name.contains(',') && family(&["matroska", "mkv", "webm"]) => Some("mkv".into()),
+        _ if name.split(',').any(|part| part.trim() == "mp4")
+            && family(&["mov", "mp4", "m4a", "3gp", "3g2", "mj2", "m4v"]) =>
+        {
+            Some("mp4".into())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn eligible(source: &Value) -> bool {
+    version(source).is_some()
+}
+
+fn direct_source_id(source: &Value) -> Option<&str> {
+    if source["SupportsDirectPlay"] != true {
+        return None;
+    }
+    file_source_id(source)
+}
+
+pub(super) fn file_source_id(source: &Value) -> Option<&str> {
+    if source["Protocol"] != "File"
+        || [
+            "IsRemote",
+            "IsInfiniteStream",
+            "RequiresOpening",
+            "RequiresClosing",
+        ]
+        .iter()
+        .any(|key| source[*key] == true)
+    {
+        return None;
+    }
+    let id = source["Id"].as_str()?;
+    valid_media_source_id(id).then_some(id)
+}
+
+pub(crate) fn valid_media_source_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn version(source: &Value) -> Option<Version<'_>> {
+    let id = direct_source_id(source)?;
+    let container = canonical_container(source["Container"].as_str()?)?;
+    let mut description = container.to_ascii_uppercase();
+    if let Some(height) = source["MediaStreams"]
+        .as_array()
+        .and_then(|streams| streams.iter().find(|s| s["Type"] == "Video")?["Height"].as_u64())
+    {
+        description.push_str(&format!(" · {height}p"));
+    }
+    if let Some(ticks) = source["RunTimeTicks"].as_u64() {
+        let sec = ticks / 10_000_000;
+        description.push_str(&format!(
+            " · {}:{:02}:{:02}",
+            sec / 3600,
+            sec / 60 % 60,
+            sec % 60
+        ));
+    }
+    if let Some(bytes) = source["Size"].as_u64() {
+        description.push_str(&format!(" · {:.2} GB", bytes as f64 / 1e9));
+    }
+    Some(Version {
+        id,
+        streams: &source["MediaStreams"],
+        container,
+        description,
+    })
+}
+
+pub(super) fn prepare(
+    server: &Arc<Server>,
+    id: &str,
+    row: &Value,
+    choice: Option<&str>,
+    selection: Option<&options::Selection>,
+    handoff: &mut Option<Handoff>,
+    viewing: &mut super::viewing::Viewing,
+) -> Result<Value, Failure> {
+    let title = super::field(row, "title")?;
+    let item = Uuid::parse_str(id).map_err(|_| Failure::InvalidRequest)?;
+    let info = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    let sources = info["MediaSources"]
+        .as_array()
+        .ok_or(Failure::InvalidReply)?;
+    let versions: Vec<_> = sources.iter().filter_map(version).collect();
+    if versions.is_empty() {
+        return Err(Failure::NoDirectPlay);
+    }
+    // UserData is item-wide. Never assume the same timeline across editions.
+    let multiple = sources.len() > 1;
+    let selected = match choice {
+        Some(id) => versions
+            .iter()
+            .find(|v| v.id == id)
+            .ok_or(Failure::NoDirectPlay)?,
+        None if multiple => {
+            let choices: Vec<_> = versions
+                .iter()
+                .map(|v| json!({"id":v.id,"label":v.description}))
+                .collect();
+            return Ok(json!({"versions":choices}));
+        }
+        None => &versions[0],
+    };
+    let audio = audio::choices(selected.streams);
+    let mut subs = subtitles::tracks(selected.streams);
+    let initial = if let Some(settings) = selection {
+        let source = sources
+            .iter()
+            .find(|s| s["Id"] == selected.id)
+            .ok_or(Failure::NoDirectPlay)?;
+        options::resolve(server, item, source, multiple, settings, &audio)?
+    } else {
+        options::Initial::default()
+    };
+    subs.retain(|s| Some(s.index) != initial.subtitle);
+    let probe = server.video(item, selected.id, 0, 0, None)?;
+    let length = content_length(&probe, 0, 0)?;
+    let validator = probe.headers().get("ETag").cloned();
+    read_body(probe, 1)?;
+    let mut source = Original {
+        grant: Grant::Video,
+        server: Arc::downgrade(server),
+        item,
+        version: selected.id.to_owned(),
+        // Item-level chapters describe the main cut. For a single source the
+        // playback ID need not be the item's UUID.
+        item_chapters: !multiple || Uuid::parse_str(selected.id).ok() == Some(item),
+        embedded_audio: selected.streams.as_array().is_some_and(|streams| {
+            streams
+                .iter()
+                .any(|stream| stream["Type"] == "Audio" && stream["IsExternal"] != true)
+        }),
+        length,
+        validator,
+    };
+    let verified_scenes = super::scenes::matches(length, |offset, len| {
+        let response = source.range(server, offset, offset + len - 1).ok()?;
+        read_body(response, len).ok()
+    });
+    let location = format!(
+        "{PREFIX}{}/Jellyfin.{}",
+        Uuid::new_v4().simple(),
+        selected.container
+    );
+    let mut reply = json!({"stream":location, "canResume":!multiple && (choice.is_none() || selection.is_some())});
+    let original = super::viewing::Original {
+        item,
+        row,
+        multiple,
+        length,
+        source: sources
+            .iter()
+            .find(|s| s["Id"] == selected.id)
+            .ok_or(Failure::InvalidReply)?,
+    };
+    viewing.open(server, original, &mut reply)?;
+    pending().insert(
+        location.clone(),
+        Pending {
+            verified_scenes,
+            source,
+            subtitles: subs,
+            audio,
+            initial,
+            title: title
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(300)
+                .collect(),
+            created: Instant::now(),
+        },
+    );
+    *handoff = Some(Handoff(
+        location,
+        Some(saved::Pin::new(item, selected.id, title)),
+    ));
+    Ok(reply)
+}
+
+pub(super) fn content_length(
+    response: &ureq::http::Response<ureq::Body>,
+    first: u64,
+    last: u64,
+) -> Result<u64, Failure> {
+    let raw = response
+        .headers()
+        .get("Content-Range")
+        .and_then(|value| value.to_str().ok())
+        .ok_or(Failure::InvalidRange)?;
+    let prefix = format!("bytes {first}-{last}/");
+    raw.strip_prefix(&prefix)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > last && *n <= i64::MAX as u64)
+        .ok_or(Failure::InvalidRange)
+}
+
+pub(super) fn read_body(
+    response: ureq::http::Response<ureq::Body>,
+    expected: u64,
+) -> Result<Vec<u8>, Failure> {
+    let mut reader = response.into_body().into_reader();
+    read_part(&mut reader, expected, true)
+}
+
+/// A Direct Play grant alone must not authorize exporting video or audio.
+pub(super) fn check_download(server: &Server, item: Uuid, length: u64) -> Result<(), &'static str> {
+    let probe = server.download_probe(item).map_err(|e| match e {
+        Failure::Denied | Failure::InvalidReply => {
+            "This account cannot download the movie. Check Jellyfin download permission."
+        }
+        _ => e.message(),
+    })?;
+    if content_length(&probe, 0, 0).ok() != Some(length) {
+        return Err("The Jellyfin file changed. Reopen the movie.");
+    }
+    read_body(probe, 1).map_err(|e| e.message())?;
+    Ok(())
+}
+
+fn read_part(reader: &mut impl Read, expected: u64, last: bool) -> Result<Vec<u8>, Failure> {
+    let mut data = vec![0; expected as usize];
+    reader
+        .read_exact(&mut data)
+        .map_err(|_| Failure::Unavailable)?;
+    if last && reader.read(&mut [0]).map_err(|_| Failure::Unavailable)? != 0 {
+        return Err(Failure::InvalidRange);
+    }
+    Ok(data)
+}
+
+/// One live HTTP body per decoder. Keep random probes small and extend the
+/// next contiguous request. The demuxer can start processing the first chunk
+/// while the rest of the range is still travelling over the network.
+#[derive(Default)]
+struct PlaybackReader {
+    next: Option<u64>,
+    body: Option<(u64, ureq::BodyReader<'static>)>,
+}
+
+impl PlaybackReader {
+    fn fetch(
+        &mut self,
+        source: &mut Original,
+        server: &Server,
+        offset: u64,
+    ) -> Result<Vec<u8>, Failure> {
+        let sequential = self.next.take() == Some(offset);
+        if let Some((end, body)) = self.body.take()
+            && sequential
+        {
+            match self.chunk(body, offset, end) {
+                Ok(bytes) => return Ok(bytes),
+                // A pause or a slow connection can outlive ureq's global
+                // timeout. Restart once at the first byte not yet delivered.
+                Err(Failure::Unavailable) => {}
+                Err(reason) => return Err(reason),
+            }
+        }
+        let span = if sequential { STREAM_RANGE } else { BLOCK };
+        let end = (offset + span).min(source.length);
+        let budget = if end - offset > BLOCK {
+            RangeBudget::Sequential
+        } else {
+            RangeBudget::Standard
+        };
+        let reply = source.read_range(server, offset, end - 1, budget)?;
+        // A tiny file fits into the initial probe, including any tail index.
+        if source.length <= BLOCK && offset == 0 {
+            return read_body(reply, end - offset);
+        }
+        self.chunk(reply.into_body().into_reader(), offset, end)
+    }
+
+    fn chunk(
+        &mut self,
+        mut body: ureq::BodyReader<'static>,
+        offset: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, Failure> {
+        let size = STREAM_CHUNK.min(end - offset);
+        let bytes = read_part(&mut body, size, offset + size == end)?;
+        self.next = Some(offset + size);
+        if offset + size < end {
+            self.body = Some((end, body));
+        }
+        Ok(bytes)
+    }
+}
+
+/// Most recently read range first. A seek can start anywhere within a range.
+/// Only the Vec handles move on hits. Evict before allocating the next body.
+#[derive(Default)]
+pub(super) struct BlockCache {
+    blocks: Vec<(u64, Vec<u8>)>,
+}
+
+impl BlockCache {
+    pub(super) fn read(
+        &mut self,
+        offset: u64,
+        fetch: impl FnOnce() -> Result<Vec<u8>, Failure>,
+    ) -> Result<&[u8], Failure> {
+        if let Some(index) = self
+            .blocks
+            .iter()
+            .position(|(base, bytes)| (*base..*base + bytes.len() as u64).contains(&offset))
+        {
+            self.blocks[..=index].rotate_right(1);
+        } else {
+            if self.blocks.len() == MAX_BLOCKS {
+                self.blocks.pop();
+            }
+            let data = fetch().inspect_err(|_| self.blocks.clear())?;
+            self.blocks.insert(0, (offset, data));
+        }
+        let (base, data) = &self.blocks[0];
+        Ok(&data[(offset - base) as usize..])
+    }
+}
+
+/// Absolute seek with a per-original RAM cache. The reader never keeps a
+/// session alive. Signing out also prevents further reads of buffered bytes.
+pub struct DirectStream {
+    _initial_subtitle: Option<tempfile::NamedTempFile>,
+    source: Original,
+    offset: u64,
+    cache: BlockCache,
+    reader: PlaybackReader,
+    _preview: Option<PreviewLease>,
+    _focus: Option<FocusLease>,
+    _audio: Option<audio::Lease>,
+    _clip: Option<clip::ClipLease>,
+    _subtitles: Option<SubtitleLease>,
+}
+
+impl DirectStream {
+    fn audio_only(source: Original) -> Self {
+        Self {
+            source,
+            _initial_subtitle: None,
+            offset: 0,
+            cache: BlockCache::default(),
+            reader: PlaybackReader::default(),
+            _preview: None,
+            _focus: None,
+            _clip: None,
+            _subtitles: None,
+            _audio: None,
+        }
+    }
+
+    pub fn open(location: &str) -> Option<Self> {
+        if location.ends_with("/audio.m4a") {
+            return Some(Self::audio_only(audio::open(location)?));
+        }
+        // Resolve a saved edition only when the decoder reaches that row.
+        // Never hold the registry or handoff locks during network access.
+        let saved = saved::open(location);
+        // Publish the preview lease before releasing the handoff lock. A
+        // concurrent capability query sees either the pending or the open item.
+        let mut handoffs = pending();
+        let entry = saved.or_else(|| handoffs.remove(location))?;
+        if entry.source.server.upgrade()?.stopped() {
+            return None;
+        }
+        // A queued song can wait through a long track or pause. Its bounded
+        // grant follows this profile and is retired on replacement or logout.
+        if matches!(entry.source.grant, Grant::Music(_)) {
+            return entry
+                .source
+                .grant
+                .active()
+                .then(|| Self::audio_only(entry.source));
+        }
+        if entry.created.elapsed() > LIFETIME {
+            return None;
+        }
+        let preview = Uuid::parse_str(&entry.source.version).ok().map(|version| {
+            PreviewLease::register(
+                location,
+                entry.source.server.clone(),
+                entry.source.item,
+                version,
+            )
+        });
+        let focus = FocusLease::register(
+            location,
+            entry.source.server.clone(),
+            entry.source.item,
+            entry.source.item_chapters,
+            entry.verified_scenes,
+        );
+        let subtitles = SubtitleLease::register(
+            location,
+            entry.source.server.clone(),
+            entry.source.item,
+            &entry.source.version,
+            entry.source.item_chapters.then_some(entry.source.length),
+            entry.subtitles,
+        );
+        Some(Self {
+            _initial_subtitle: entry.initial.file,
+            _audio: audio::Lease::register(location, &entry.source, entry.audio),
+            _clip: clip::ClipLease::register(location, &entry.source),
+            source: entry.source,
+            offset: 0,
+            cache: BlockCache::default(),
+            reader: PlaybackReader::default(),
+            _preview: preview,
+            _focus: Some(focus),
+            _subtitles: Some(subtitles),
+        })
+    }
+
+    pub fn size(&self) -> i64 {
+        self.source.length as i64
+    }
+
+    pub fn seek_to(&mut self, offset: i64) -> bool {
+        if !(0..=self.size()).contains(&offset) {
+            return false;
+        }
+        self.offset = offset as u64;
+        true
+    }
+
+    /// Return a bounded window for the decoder to copy to its own buffer.
+    pub fn read_chunk(&mut self, limit: usize) -> io::Result<&[u8]> {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let server = self
+            .source
+            .server
+            .upgrade()
+            .filter(|s| !s.stopped())
+            .ok_or_else(denied)?;
+        if !self.source.grant.active() {
+            return Err(denied());
+        }
+        if limit == 0 || self.offset == self.source.length {
+            return Ok(&[]);
+        }
+        let data = self
+            .cache
+            .read(self.offset, || {
+                self.reader.fetch(&mut self.source, &server, self.offset)
+            })
+            .map_err(|failure| io::Error::other(failure.message()))?;
+        if server.stopped() || !self.source.grant.active() {
+            return Err(denied());
+        }
+        let count = limit.min(data.len());
+        self.offset += count as u64;
+        Ok(&data[..count])
+    }
+}

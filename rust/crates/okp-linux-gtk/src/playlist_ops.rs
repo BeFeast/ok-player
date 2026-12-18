@@ -800,14 +800,24 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
         return notice;
     }
-    let Some(completion) = completion else {
+    let Some(mut completion) = completion else {
         apply_guest_metadata(state);
         return None;
     };
-    if matches!(
-        completion.outcome,
-        Err(UrlResolveError::NotPlayableMedia { .. })
-    ) {
+    let recovering = {
+        let mut player = state.borrow_mut();
+        let player = &mut *player;
+        player
+            .resolved_playback
+            .prepare_retry(&mut player.url_resolver, &mut completion);
+        player.resolved_playback.recovering()
+    };
+    if !recovering
+        && matches!(
+            completion.outcome,
+            Err(UrlResolveError::NotPlayableMedia { .. })
+        )
+    {
         let next = state
             .borrow_mut()
             .playlist
@@ -817,16 +827,21 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             return None;
         }
     }
-    let url = completion.original_url;
-    let load = match completion.outcome {
-        Ok(resolved) => {
+    let url = completion.original_url.clone();
+    let load = match &completion.outcome {
+        Ok(_) => {
             let mut state = state.borrow_mut();
+            let mut playback = std::mem::take(&mut state.resolved_playback);
+            let mut target = None;
             let result = load_new_source(&state, |mpv| {
-                okp_session::url_resolve::load_resolved_mpv(mpv, &resolved, completion.resume_from)
-                    .map(|_| ())
+                target = playback.load(mpv, &state.url_resolver, &mut completion)?;
+                Ok(())
             });
-            if matches!(result, Some(Ok(()))) {
-                state.resolved_engine_url = Some(resolved.media_url);
+            state.resolved_playback = playback;
+            if matches!(result, Some(Ok(())))
+                && let Ok(resolved) = completion.outcome
+            {
+                state.resolved_engine_url = target;
                 state.resolved_url_title = resolved.title;
                 let private = state.private_session;
                 let posters = state.url_posters.get_or_insert_with(|| {
@@ -837,11 +852,11 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             }
             result
         }
-        Err(error) if url_resolver::falls_back_to_direct(&error, &url) => {
+        Err(error) if url_resolver::falls_back_to_direct(error, &url) => {
             load_new_url_source(&state.borrow(), &url)
         }
         Err(error) => {
-            let mut diagnostic = url_resolver::diagnose_resolve_error(&error);
+            let mut diagnostic = url_resolver::diagnose_resolve_error(error);
             if matches!(error, UrlResolveError::SignInRequired { .. })
                 && okp_core::youtube_open::is_youtube_url(&url)
                 && !state.borrow().private_session
@@ -1443,6 +1458,7 @@ fn track_selection_id(selection: launch_args::TrackSelection) -> Option<i64> {
 /// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch
 /// survives for that start to adopt (#1340); every other new source ends the prefetch.
 fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
+    state.resolved_playback.clear();
     match resolving {
         Some(url) => state.url_resolver.cancel_for_open(url),
         None => state.url_resolver.cancel(),
@@ -2005,6 +2021,7 @@ pub(crate) fn current_engine_path_matches(
 }
 
 fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
+    player.resolved_playback.clear();
     let resume_from = player
         .mpv
         .as_ref()
@@ -2102,6 +2119,53 @@ pub(crate) fn retry_refused_stream(
     }
     eprintln!("The stream host refused the resolved stream (HTTP {status}); resolving it again");
     reopen_url_for_retry(&mut player, url);
+    true
+}
+
+/// A demuxer can drain its last buffered packets and report a clean EOF
+/// after a network interruption. Do not finish History or advance Up Next.
+pub(crate) fn handle_interrupted_eof(
+    state: &Rc<RefCell<PlayerState>>,
+    path: Option<&str>,
+    duration: Option<f64>,
+) -> bool {
+    use okp_session::url_resolve::VodEnd;
+    {
+        let player = state.borrow();
+        if !player.resolved_playback.is_youtube_vod()
+            || player.resolved_engine_url.is_none()
+            || player.replay_engine_path.is_some()
+        {
+            return false;
+        }
+        if player.media_load_state != network_media::MediaLoadState::Playing {
+            return true;
+        }
+    }
+    if path.is_some_and(|p| !current_engine_path_matches(state, p)) {
+        return true;
+    }
+    let mut player = state.borrow_mut();
+    let player = &mut *player;
+    match player
+        .resolved_playback
+        .end(&mut player.url_resolver, duration)
+    {
+        VodEnd::Complete => return false,
+        VodEnd::Recovering => {
+            player.resolved_engine_url = None;
+            player.media_load_state = network_media::MediaLoadState::Loading;
+            player.last_load_diagnostic = None;
+        }
+        VodEnd::Truncated => {
+            player.media_load_state = network_media::MediaLoadState::Failed;
+            player.last_load_diagnostic = Some(
+                okp_core::playback_failure::PlaybackFailureDiagnostic::application(
+                    "The YouTube stream ended before the video finished.".to_owned(),
+                ),
+            );
+        }
+    }
     true
 }
 

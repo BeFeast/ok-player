@@ -35,6 +35,8 @@ const CHECKED: &[&str] = &[
     "reply-failed.json",
     "query-welcome-shelf.json",
     "query-page.json",
+    "query-library-marks.json",
+    "query-reply-library-marks.json",
     "query-privacy.json",
     "query-reply-welcome-shelf.json",
     "query-reply-welcome-shelf-karaoke.json",
@@ -150,6 +152,28 @@ fn every_history_command_and_reply_matches_its_fixture() {
 
 #[test]
 fn every_history_query_and_its_answer_match_their_fixtures() {
+    let path = "/media/Example.mkv".to_owned();
+    golden(
+        "query-library-marks.json",
+        query(HistoryQuery::LibraryMarks {
+            paths: vec![path.clone()],
+        }),
+    );
+    golden(
+        "query-reply-library-marks.json",
+        query_reply(HistoryQueryResult::LibraryMarks {
+            private_session: false,
+            marks: vec![okp_core::local_catalog::LibraryMark {
+                path,
+                duration: 3600.0,
+                progress: 0.5,
+                state: okp_core::history_format::HistoryStateKind::Progress,
+                state_label: "30m left".to_owned(),
+                resume_from: Some(1800.0),
+                preview_from: Some(90.0),
+            }],
+        }),
+    );
     golden(
         "query-welcome-shelf.json",
         query(HistoryQuery::WelcomeShelf {
@@ -205,6 +229,15 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                 resume_from: Some(1325.5),
                 available: None,
                 karaoke: None,
+                category: None,
+                preview_from: None,
+                group: None,
+                hidden_from_continue: None,
+                recent: None,
+                remote_id: None,
+                series_id: None,
+                next_episode: None,
+                device: None,
             }],
         }),
     );
@@ -230,6 +263,15 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                 resume_from: Some(42.0),
                 available: None,
                 karaoke: Some(true),
+                category: None,
+                preview_from: None,
+                group: None,
+                hidden_from_continue: None,
+                recent: None,
+                remote_id: None,
+                series_id: None,
+                next_episode: None,
+                device: None,
             }],
         }),
     );
@@ -262,6 +304,15 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                     resume_from: None,
                     available: None,
                     karaoke: None,
+                    category: None,
+                    preview_from: None,
+                    group: None,
+                    hidden_from_continue: None,
+                    recent: None,
+                    remote_id: None,
+                    series_id: None,
+                    next_episode: None,
+                    device: None,
                 }],
             }],
         }),

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "karaoke-stems",
-  "fixture": "karaoke-song.mp3",
+  "fixture": "karaoke-song.flac",
   "appearances": ["light", "dark"],
   "steps": [
     {"action": "open"},

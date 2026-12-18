@@ -1,9 +1,18 @@
 import AppKit
 
-/// The first-run hero has one native button, covering the entire drop surface.
+/// Decorative artwork must never take a Finder drag away from the player.
+private final class WelcomeArtwork: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Keep the native Open button in the keyboard loop. The whole player receives drops.
 final class WelcomeFirstRun: NSView {
     let openButton = WelcomeOpenButton()
-    let mark = NSImageView()
+    let urlButton = WelcomeOpenButton(label: "Open URL", symbol: "link")
+    let libraryButton = WelcomeOpenButton(label: "Jellyfin", symbol: "rectangle.stack")
+    let mark: NSImageView = WelcomeArtwork()
+    private let heading = NSTextField(labelWithString: "OK Player")
+    private let hint = NSTextField(labelWithString: WelcomeOpenButton.dropHint)
     private let problem = NSTextField(wrappingLabelWithString: "")
 
     init() {
@@ -11,41 +20,79 @@ final class WelcomeFirstRun: NSView {
         mark.image = BrandIcon.welcome
         mark.imageScaling = .scaleProportionallyUpOrDown
         mark.setAccessibilityElement(false)
-        let heading = NSTextField(labelWithString: "Welcome to OK Player")
-        heading.font = .systemFont(ofSize: 17, weight: .semibold)
-        heading.textColor = PaletteRole.text.color
-        let subtitle = NSTextField(labelWithString: "Open a file to start playing.")
-        subtitle.font = .systemFont(ofSize: 13)
-        subtitle.textColor = PaletteRole.textMuted.color
+        heading.font = .systemFont(ofSize: 26, weight: .bold)
+        openButton.bezelColor = .controlAccentColor
+        hint.font = .systemFont(ofSize: 12)
+        hint.textColor = .secondaryLabelColor
         problem.font = .systemFont(ofSize: 11)
-        problem.textColor = PaletteRole.danger.color
+        problem.textColor = .systemRed
         problem.alignment = .center
         problem.isHidden = true
 
-        let stack = NSStackView(views: [mark, heading, subtitle, openButton, problem])
+        libraryButton.setAccessibilityHelp("Open Jellyfin Library")
+        let actions = NSStackView(views: [openButton, urlButton, libraryButton])
+        actions.orientation = .horizontal
+        actions.spacing = 12
+        actions.distribution = .fillEqually
+        let stack = NSStackView(views: [mark, heading, actions, hint, problem])
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 12
-        stack.setCustomSpacing(3, after: heading)
+        stack.spacing = 9
+        stack.setCustomSpacing(20, after: heading)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
             stack.centerXAnchor.constraint(equalTo: centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            mark.widthAnchor.constraint(equalToConstant: 48),
+            mark.widthAnchor.constraint(equalToConstant: 80),
             mark.heightAnchor.constraint(equalTo: mark.widthAnchor),
-            openButton.widthAnchor.constraint(equalToConstant: 320),
-            openButton.heightAnchor.constraint(equalToConstant: 96),
-            problem.widthAnchor.constraint(lessThanOrEqualTo: openButton.widthAnchor),
+            openButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 124),
+            problem.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
         ])
+        openButton.onDragChange = { [weak self] in self?.needsDisplay = true }
     }
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
-    func isPassiveBackground(_ hit: NSView) -> Bool {
-        guard hit === self || hit.isDescendant(of: self) else { return false }
-        if let text = hit as? NSTextField { return !text.isEditable && !text.isSelectable }
-        return hit === self || hit === mark || hit is NSStackView
+    static func isPassiveBackground(_ hit: NSView) -> Bool {
+        if hit is WelcomeFirstRun { return true }
+        var ancestor = hit.superview
+        while let view = ancestor {
+            if view is WelcomeFirstRun {
+                if let text = hit as? NSTextField { return !text.isEditable && !text.isSelectable }
+                return hit is NSStackView
+            }
+            ancestor = view.superview
+        }
+        return false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // Carry the rising bars in the application mark out into the empty stage.
+        let center = convert(mark.bounds, from: mark)
+        let spacing = min(13, max(8, bounds.width / 62))
+        let count = max(0, Int((bounds.width * 0.45 - center.width / 2 - 14) / spacing))
+        for index in 0..<count {
+            let fraction = 1 - CGFloat(index) / CGFloat(count)
+            let offset = center.width / 2 + 18 + CGFloat(index) * spacing
+            let length = 3 + fraction * (28 + 23 * cos(CGFloat(index) * 1.28))
+            NSColor.controlAccentColor.withAlphaComponent(0.22 * fraction).setFill()
+            for side: CGFloat in [-1, 1] {
+                let bar = NSRect(x: center.midX + side * offset - 1.5, y: center.midY - length / 2,
+                                 width: 3, height: length)
+                NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
+            }
+        }
+        guard openButton.dragActive else { return }
+        let target = NSBezierPath(roundedRect: bounds.insetBy(dx: 7, dy: 7), xRadius: 12, yRadius: 12)
+        NSColor.controlAccentColor.setStroke()
+        target.lineWidth = 2
+        target.stroke()
+    }
+
+    func setPrivate(_ enabled: Bool) {
+        heading.stringValue = enabled ? "Private Session" : "OK Player"
+        hint.stringValue = enabled ? "History is hidden. Playback starts from the beginning." : WelcomeOpenButton.dropHint
     }
 
     func showProblem(_ message: String?) {
@@ -57,20 +104,24 @@ final class WelcomeFirstRun: NSView {
 final class WelcomeOpenButton: NSButton {
     static let dropHint = "or drop a file, folder, or link"
     var onOpen: () -> Void = {}
+    var onDragChange: () -> Void = {}
     var dragActive = false {
-        didSet { if dragActive != oldValue { needsDisplay = true } }
+        didSet { if dragActive != oldValue { onDragChange() } }
     }
     var allowsKeyFocus = true
     var showsKeyFocus: Bool { window?.firstResponder === self && window?.isKeyWindow == true }
 
-    init() {
+    init(label: String = "Open File", symbol: String = "folder") {
         super.init(frame: .zero)
-        title = "Open File…"
-        isBordered = false
-        focusRingType = .none
+        title = label + "…"
+        isBordered = true
+        bezelStyle = .rounded
+        controlSize = .large
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        imagePosition = .imageLeading
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel("Open File")
+        setAccessibilityLabel(label)
         setAccessibilityHelp(Self.dropHint)
         target = self
         action = #selector(open)
@@ -80,48 +131,6 @@ final class WelcomeOpenButton: NSButton {
 
     override var acceptsFirstResponder: Bool { allowsKeyFocus }
     override var canBecomeKeyView: Bool { allowsKeyFocus && isEnabled && !isHiddenOrHasHiddenAncestor }
-
-    override func becomeFirstResponder() -> Bool {
-        needsDisplay = true
-        return super.becomeFirstResponder()
-    }
-
-    override func resignFirstResponder() -> Bool {
-        needsDisplay = true
-        return super.resignFirstResponder()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let surface = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 10, yRadius: 10)
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let fill = (dark ? PaletteRole.text : PaletteRole.surface).color.withAlphaComponent(dark ? 0.04 : 0.5)
-        let pressed = cell?.isHighlighted == true
-        (dragActive || pressed ? PaletteRole.accent.color.withAlphaComponent(0.14) : fill).setFill()
-        surface.fill()
-        if showsKeyFocus || dragActive {
-            (dragActive ? PaletteRole.link : PaletteRole.focus).color.setStroke()
-            surface.lineWidth = 2
-        } else {
-            PaletteRole.border.color.withAlphaComponent(0.65).setStroke()
-            surface.setLineDash([3, 2], count: 2, phase: 0)
-        }
-        surface.stroke()
-        drawLine(title, color: .link, font: .systemFont(ofSize: 13, weight: .semibold),
-                 offset: isFlipped ? -9 : 9)
-        drawLine(Self.dropHint, color: .textMuted, font: .systemFont(ofSize: 11),
-                 offset: isFlipped ? 9 : -9)
-    }
-
-    private func drawLine(_ text: String, color: PaletteRole, font: NSFont, offset: CGFloat) {
-        let line = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color.color])
-        let size = line.size()
-        line.draw(at: CGPoint(x: bounds.midX - size.width / 2, y: bounds.midY + offset - size.height / 2))
-    }
 
     @objc private func open() { onOpen() }
 }

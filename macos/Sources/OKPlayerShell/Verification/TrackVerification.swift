@@ -261,8 +261,23 @@ extension VerifyRun {
     }
 
     private func clickOutsideTrackPanel() throws {
-        guard let video = app.video, let window = app.window else { throw VerifyError("Missing video window") }
-        let location = video.convert(NSPoint(x: 40, y: video.bounds.midY), to: nil)
+        guard let video = app.video, let window = app.window, let root = window.contentView else {
+            throw VerifyError("Missing video window")
+        }
+        // The panel can grow to either side of its trigger. Click the wider
+        // exposed strip of video and verify AppKit actually routes the hit there.
+        let panel = tracks.panel.convert(tracks.panel.bounds, to: video)
+        let bounds = video.bounds
+        let x = panel.minX - bounds.minX > bounds.maxX - panel.maxX
+            ? (bounds.minX + panel.minX) / 2 : (panel.maxX + bounds.maxX) / 2
+        let point = NSPoint(x: x, y: bounds.midY)
+        let location = video.convert(point, to: nil)
+        guard bounds.contains(point), !panel.contains(point),
+              root.hitTest(root.superview?.convert(location, from: nil) ?? location) === video else {
+            throw VerifyError("No exposed video target outside the track panel")
+        }
+        trackChecks["outside_panel_in_video"] = dimensions(panel)
+        trackChecks["outside_click_in_video"] = [point.x, point.y]
         for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
                                                 timestamp: ProcessInfo.processInfo.systemUptime,
@@ -292,12 +307,13 @@ extension VerifyRun {
         let panel = tracks.panel
         let rect = panel.convert(panel.bounds, to: root)
         let bar = app.osc.panel.convert(app.osc.panel.bounds, to: root)
-        let light = panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
+        let appearance = panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        let expected: NSAppearance.Name = options.appearance == "dark" ? .darkAqua : .aqua
         let anchor = kind == .audio ? tracks.audioButton : tracks.subtitleButton
         let anchorCenter = anchor.convert(NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY), to: root)
         let drawn = try await captureTrackFrame()
         if !root.bounds.contains(rect) || !rect.width.isFinite || rect.height <= 0 ||
-            abs(rect.minY - bar.maxY - 4) > 0.5 || !app.osc.isRevealed || !light ||
+            abs(rect.minY - bar.maxY - 4) > 0.5 || !app.osc.isRevealed || appearance != expected ||
             !(rect.minX...rect.maxX).contains(anchorCenter.x) {
             failures.append("track_switcher:geometry_\(name)")
         }
@@ -319,7 +335,7 @@ extension VerifyRun {
         observations.append([
             "name": name, "png": file.lastPathComponent, "capture": capture.mode, "render_scale": 2,
             "window_bounds_points": dimensions(root.bounds), "panel_bounds_points": dimensions(rect),
-            "osc_rect_points": dimensions(bar), "panel_light": light, "kind": kind.rawValue,
+            "osc_rect_points": dimensions(bar), "panel_light": appearance == .aqua, "kind": kind.rawValue,
             "time_seconds": snapshot.timePos ?? -1, "glyph_width_pixels": drawn.glyphBounds?.width ?? 0,
             "rows": panel.choiceButtons.map(\.title), "adjustments": panel.adjustmentValues,
         ])

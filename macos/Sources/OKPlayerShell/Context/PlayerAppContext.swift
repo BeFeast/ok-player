@@ -45,6 +45,8 @@ extension PlayerApp {
             let local = root.convert(point, from: nil)
             guard root.bounds.contains(local) else { return false }
             let hit = root.hitTest(parent.convert(point, from: nil))
+            if let panel = MainActor.assumeIsolated({ self.focus.panel }),
+               hit?.isDescendant(of: panel) == true { return false }
             // Controls, title chrome and the queue retain their own input.
             let interactive: [NSView] = [behaviour.titleChrome, self.osc.panel, self.osc.volumeCapsule,
                                          self.upNext.panel, self.tracks.panel, self.miniPlayer.controls]

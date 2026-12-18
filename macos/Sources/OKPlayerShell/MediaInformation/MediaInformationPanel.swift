@@ -1,14 +1,15 @@
 import AppKit
 import SwiftUI
 
-/// The Linux window's tabs (#993): streams and tracks, then playback diagnostics.
+/// A YouTube page adds its description after the two diagnostics tabs.
 enum MediaInformationTab: Int, CaseIterable {
-    case streams, stats
+    case streams, stats, videoDescription
 
     var title: String {
         switch self {
         case .streams: "Streams"
         case .stats: "Stats"
+        case .videoDescription: "Description"
         }
     }
 }
@@ -17,13 +18,23 @@ struct MediaInformationPresentation: Equatable {
     let generation: UInt64
     let status: Status
     let information: MediaInfoSheet?
+
+    var youtubePage: URL? {
+        switch status {
+        case .idle, .opening: nil
+        case .playing, .paused, .ended: information?.youtubePage
+        }
+    }
 }
 
 @MainActor
 final class MediaInformationPanel: NSPanel, NSWindowDelegate {
-    let tabs = NSSegmentedControl(labels: MediaInformationTab.allCases.map(\.title), trackingMode: .selectOne,
+    let tabs = NSSegmentedControl(labels: [MediaInformationTab.streams.title, MediaInformationTab.stats.title],
+                                  trackingMode: .selectOne,
                                   target: nil, action: nil)
     let copyButton = NSButton(title: "Copy All", target: nil, action: nil)
+    let browserButton = NSButton(title: "Open in Browser", target: nil, action: nil)
+    var openInBrowser: (URL) -> Void = { NSWorkspace.shared.open($0) }
     private let sourceLabel = NSTextField(labelWithString: "")
     /// The footer path, as the Linux window shows it.
     let pathLabel = NSTextField(labelWithString: "")
@@ -32,6 +43,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     private(set) var presentation: MediaInformationPresentation?
     var readInformation: () -> MediaInformationPresentation?
     var selectedTab: MediaInformationTab { model.tab }
+    var displayedDescription: String? { model.content.videoDescription }
 
     init(readInformation: @escaping () -> MediaInformationPresentation?) {
         self.readInformation = readInformation
@@ -73,10 +85,31 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         guard next != presentation else { return }
         presentation = next
         sourceLabel.stringValue = next?.information?.title ?? ""
+        sourceLabel.toolTip = next?.information?.title
         pathLabel.stringValue = next?.information?.path ?? ""
         pathLabel.toolTip = next?.information?.path
         copyButton.isEnabled = next?.information != nil
+        let hasPage = next?.youtubePage != nil
+        browserButton.isHidden = !hasPage
+        browserButton.isEnabled = hasPage
+        let descriptionTab = MediaInformationTab.videoDescription
+        let count = descriptionTab.rawValue + (hasPage ? 1 : 0)
+        if tabs.segmentCount != count {
+            if !hasPage && model.tab == descriptionTab { model.tab = .streams }
+            tabs.segmentCount = count
+            if hasPage { tabs.setLabel(descriptionTab.title, forSegment: descriptionTab.rawValue) }
+            tabs.selectedSegment = model.tab.rawValue
+        }
         updateContent()
+    }
+
+    @objc private func openVideo() {
+        // A new item can load between a refresh and the click. Do not send
+        // either video to the browser if the displayed item has changed.
+        guard let shown = presentation, let page = shown.youtubePage else { return }
+        refresh()
+        guard presentation?.generation == shown.generation, presentation?.youtubePage == page else { return }
+        openInBrowser(page)
     }
 
     @objc private func changeTab() {
@@ -109,6 +142,9 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         case .stats:
             sections = info?.stats ?? []
             empty = info?.statsEmpty
+        case .videoDescription:
+            sections = []
+            empty = "No description available."
         }
         let tracks = model.tab == .streams ? info?.trackGroups ?? [] : []
         let placeholder: String
@@ -117,37 +153,28 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         case nil, .idle: placeholder = "Open media to view its information."
         default: placeholder = empty ?? "No \(model.tab.title.lowercased()) available."
         }
-        let content = MediaInformationContent(generation: presentation?.generation, sections: sections,
-                                              tracks: tracks, placeholder: placeholder)
+        let content = MediaInformationContent(generation: presentation?.generation,
+                                              readings: MediaReadings(sections, tab: model.tab),
+                                              tracks: tracks, placeholder: placeholder,
+                                              videoDescription: model.tab == .videoDescription
+                                                  ? info?.youtube?.description : nil)
         if model.content != content { model.content = content }
     }
 
     private func build() {
-        let root = PaletteSurface(fill: .canvas)
+        let root = PalettePanel(fill: SettingsStyle.canvas, border: .clear, radius: 0)
         contentView = root
-
-        let icon = NSImageView()
-        icon.image = NSImage(systemSymbolName: "info.circle.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 28, weight: .regular))
-        icon.contentTintColor = PaletteRole.accent.color
-        icon.setAccessibilityElement(false)
-        let heading = NSTextField(labelWithString: title)
-        heading.font = .systemFont(ofSize: 19, weight: .semibold)
-        sourceLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        sourceLabel.textColor = PaletteRole.textMuted.color
+        backgroundColor = SettingsStyle.canvas
+        sourceLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+        sourceLabel.textColor = .labelColor
         sourceLabel.lineBreakMode = .byTruncatingMiddle
         sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let headerLabels = NSStackView(views: [heading, sourceLabel])
-        headerLabels.orientation = .vertical
-        headerLabels.alignment = .leading
-        headerLabels.spacing = 3
-        let header = NSStackView(views: [icon, headerLabels])
-        header.alignment = .centerY
-        header.spacing = 12
+        sourceLabel.setAccessibilityLabel("Media title")
 
         tabs.selectedSegment = MediaInformationTab.streams.rawValue
-        tabs.segmentStyle = .rounded
+        tabs.segmentStyle = .automatic
+        tabs.setContentHuggingPriority(.required, for: .horizontal)
+        tabs.setContentCompressionResistancePriority(.required, for: .horizontal)
         tabs.target = self
         tabs.action = #selector(changeTab)
         tabs.setAccessibilityLabel("Media information tabs")
@@ -157,17 +184,23 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         let done = NSButton(title: "Done", target: self, action: #selector(performClose(_:)))
         done.bezelStyle = .rounded
         done.keyEquivalent = "\u{1b}"
-        pathLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        pathLabel.textColor = PaletteRole.textMuted.color
+        pathLabel.font = .systemFont(ofSize: 12)
+        pathLabel.textColor = .secondaryLabelColor
         pathLabel.lineBreakMode = .byTruncatingMiddle
         pathLabel.isSelectable = true
         pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         pathLabel.setAccessibilityLabel("Path")
-        let footer = NSStackView(views: [copyButton, done])
+        browserButton.bezelStyle = .rounded
+        browserButton.target = self
+        browserButton.action = #selector(openVideo)
+        browserButton.toolTip = "Open this video on YouTube in the default browser"
+        browserButton.isHidden = true
+        browserButton.isEnabled = false
+        let footer = NSStackView(views: [browserButton, copyButton, done])
         footer.alignment = .centerY
         footer.spacing = 8
 
-        [header, tabs, body, pathLabel, footer].forEach {
+        [sourceLabel, tabs, body, pathLabel, footer].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview($0)
         }
@@ -185,14 +218,12 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         root.addSubview(split)
 
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            header.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -20),
-            icon.widthAnchor.constraint(equalToConstant: 32),
-            icon.heightAnchor.constraint(equalToConstant: 32),
-            tabs.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            tabs.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 14),
-            body.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 7),
+            sourceLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            sourceLabel.trailingAnchor.constraint(equalTo: tabs.leadingAnchor, constant: -14),
+            sourceLabel.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
+            tabs.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            tabs.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            body.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 6),
             body.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             body.bottomAnchor.constraint(equalTo: split.topAnchor),
@@ -208,11 +239,41 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     }
 }
 
+/// Pull a few readings out of the session's table without reformatting their
+/// values. Match both section and row so a file tag cannot become a diagnostic.
+struct MediaReadings: Equatable {
+    var headline: [MediaInfoSheet.Row] = []
+    var details: [MediaInfoSheet.Section]
+
+    init(_ sections: [MediaInfoSheet.Section], tab: MediaInformationTab) {
+        let candidates = tab == .streams
+            ? [("Video", "Resolution"), ("Video", "Container FPS"), ("Video", "Bit Depth"),
+               ("File", "Duration"), ("File", "Size"), ("File", "Average Bitrate")]
+            : [("Live · Performance", "A/V Sync"), ("Live · Performance", "Dropped Frames"),
+               ("Display · Output", "Presented FPS"), ("Display · Output", "Display FPS"),
+               ("Live · Performance", "Cache")]
+        details = sections
+        for (title, label) in candidates {
+            guard let index = details.firstIndex(where: { $0.title == title }) else { continue }
+            var rows = details[index].rows
+            guard let match = rows.firstIndex(where: { $0.label == label }) else { continue }
+            headline.append(rows.remove(at: match))
+            if rows.isEmpty {
+                details.remove(at: index)
+            } else {
+                details[index] = .init(title: title, rows: rows)
+            }
+            if headline.count == 3 { break }
+        }
+    }
+}
+
 private struct MediaInformationContent: Equatable {
     var generation: UInt64?
-    var sections: [MediaInfoSheet.Section] = []
+    var readings = MediaReadings([], tab: .streams)
     var tracks: [MediaInfoSheet.TrackGroup] = []
     var placeholder = "Open media to view its information."
+    var videoDescription: String?
 }
 
 private final class MediaInformationModel: ObservableObject {
@@ -224,38 +285,53 @@ private struct MediaInformationBody: View {
     @ObservedObject var model: MediaInformationModel
 
     var body: some View {
+        let readings = model.content.readings
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if model.content.sections.isEmpty && model.content.tracks.isEmpty {
-                    Text(model.content.placeholder).foregroundStyle(PaletteRole.textMuted.swiftUI)
-                        .padding(.vertical, 14)
+            VStack(alignment: .leading, spacing: 18) {
+                if let description = model.content.videoDescription {
+                    Text(verbatim: description)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if !readings.headline.isEmpty {
+                    summary(readings.headline)
+                } else if readings.details.isEmpty && model.content.tracks.isEmpty {
+                    Text(model.content.placeholder)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
                 }
-                ForEach(model.content.sections, id: \.title) { section in
-                    card(section.title) {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 20, alignment: .topLeading)],
-                                  alignment: .leading, spacing: 8) {
-                            ForEach(section.rows, id: \.label) { row in
-                                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                    Text(row.label).foregroundStyle(PaletteRole.textMuted.swiftUI)
-                                        .frame(width: 106, alignment: .leading)
-                                    Text(row.value)
-                                        .fontWeight(row.highlight ? .semibold : .regular)
-                                        .foregroundStyle(row.highlight ? PaletteRole.accent.swiftUI
-                                                         : PaletteRole.text.swiftUI)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .accessibilityElement(children: .combine)
+                ForEach(Array(readings.details.enumerated()), id: \.offset) { index, section in
+                    if index > 0 { Divider() }
+                    heading(section.title, symbol: symbol(for: section.title))
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 284), spacing: 24, alignment: .topLeading)],
+                              alignment: .leading, spacing: 9) {
+                        ForEach(Array(section.rows.enumerated()), id: \.offset) { _, row in
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(row.label).foregroundStyle(.secondary)
+                                    .frame(width: 111, alignment: .leading)
+                                Text(row.value)
+                                    .fontWeight(row.highlight ? .semibold : .medium)
+                                    .foregroundStyle(row.highlight ? Color.accentColor : Color.primary)
+                                    .monospacedDigit()
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            .font(.callout)
+                            .accessibilityElement(children: .combine)
                         }
                     }
                 }
                 ForEach(model.content.tracks, id: \.title) { group in
-                    trackCard(group)
+                    Divider()
+                    heading(group.title, symbol: group.kind == .audio ? "waveform" : "captions.bubble")
+                    tracks(group)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 20)
         }
         .id(ScrollIdentity(generation: model.content.generation, tab: model.tab))
     }
@@ -265,50 +341,74 @@ private struct MediaInformationBody: View {
         let tab: MediaInformationTab
     }
 
-    private func trackCard(_ group: MediaInfoSheet.TrackGroup) -> some View {
-        card(group.title) {
-            // External tracks share the `ext` label, so rows are identified by position.
+    private func summary(_ rows: [MediaInfoSheet.Row]) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                if index > 0 { Divider() }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(row.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Text(row.value)
+                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .minimumScaleFactor(0.68)
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(16)
+        .background(LinearGradient(colors: [Color.accentColor.opacity(0.14), Color.accentColor.opacity(0.055)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 15))
+    }
+
+    private func symbol(for section: String) -> String {
+        switch section {
+        case "File": "doc"
+        case "Video": "film"
+        case "Tags": "tag"
+        case "Decode · Render": "cpu"
+        case "Live · Performance": "waveform.path.ecg"
+        case "Display · Output": "display"
+        default: "info.circle"
+        }
+    }
+
+    private func heading(_ title: String, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.system(size: 15, weight: .semibold))
+            .accessibilityAddTraits(.isHeader)
+            .padding(.bottom, -6)
+    }
+
+    private func tracks(_ group: MediaInfoSheet.TrackGroup) -> some View {
+        VStack(spacing: 2) {
+            // External tracks share the same label.
             ForEach(Array(group.tracks.enumerated()), id: \.offset) { _, track in
-                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    Text(track.idLabel).monospacedDigit()
-                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                HStack(spacing: 12) {
+                    Text(track.idLabel).font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
                         .frame(width: 44, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(track.title).fontWeight(track.selected ? .semibold : .regular)
                         if !track.detail.isEmpty {
-                            Text(track.detail).font(.caption)
-                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                            Text(track.detail).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     Spacer(minLength: 8)
                     if let badge = track.badge {
-                        Text(badge).font(.caption2.weight(.semibold))
-                            .foregroundStyle(PaletteRole.accent.swiftUI)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 4).strokeBorder(PaletteRole.accent.swiftUI)
-                            }
+                        Label(badge, systemImage: "checkmark.circle.fill").font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
                     }
                 }
+                .padding(10)
+                .background(Color.accentColor.opacity(track.selected ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 10))
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(track.selected ? .isSelected : [])
             }
-        }
-    }
-
-    private func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title).font(.subheadline.weight(.semibold))
-                .foregroundStyle(PaletteRole.accent.swiftUI)
-                .accessibilityAddTraits(.isHeader)
-            content().font(.callout).foregroundStyle(PaletteRole.text.swiftUI)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(PaletteRole.surface.swiftUI, in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8).strokeBorder(PaletteRole.borderSubtle.swiftUI)
-                .allowsHitTesting(false)
         }
     }
 }
@@ -319,9 +419,9 @@ extension PlayerApp {
         if mediaInformationPanel == nil {
             mediaInformationPanel = MediaInformationPanel { [weak self] in
                 let identity = MediaInfoSheet.clipboardIdentity()
-                guard case .mediaInformation(let generation, let status, let information)? =
-                        self?.client?.query(.mediaInformation(appBuild: identity.appBuild,
-                                                              platform: identity.platform)) else { return nil }
+                let query = Query.mediaInformationWithPage(appBuild: identity.appBuild, platform: identity.platform)
+                guard case .mediaInformationWithPage(let generation, let status, let information)? =
+                        self?.client?.query(query) else { return nil }
                 return MediaInformationPresentation(generation: generation, status: status, information: information)
             }
         }

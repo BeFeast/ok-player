@@ -117,7 +117,7 @@ pub enum KaraokeState {
     Unavailable,
     /// A local audio file is loaded; karaoke can start.
     Idle,
-    /// Looking up the cache before anything is sent.
+    /// Looking up the cache or preparing audio before anything is sent.
     Checking,
     Uploading,
     /// The service is working on the job.
@@ -352,8 +352,7 @@ impl SessionKaraoke {
         title: Option<&str>,
         private_session: bool,
     ) -> bool {
-        let changed = self.private_session != private_session;
-        self.private_session = private_session;
+        let changed = self.set_private(private_session);
         let next = source
             .filter(|source| audio_file && source.kind == SourceKind::Local)
             .cloned();
@@ -381,6 +380,9 @@ impl SessionKaraoke {
     pub fn set_private(&mut self, private_session: bool) -> bool {
         let changed = self.private_session != private_session;
         self.private_session = private_session;
+        if changed && private_session && matches!(self.phase, Phase::Running(_)) {
+            self.dispatch(&KaraokeAction::Cancel {});
+        }
         changed
     }
 
@@ -775,12 +777,22 @@ impl SessionKaraoke {
     /// first blend above 0 moves the file into an audio graph, and the file stays there until
     /// it is reloaded: the original and the bare instrumental then play as one-input graphs.
     pub fn plan(&mut self, tracks: &[Track]) -> Option<EngineStep> {
+        self.plan_with_guide(tracks, None)
+    }
+
+    /// A rehearsal can override the level for this pass only. Never save this
+    /// override as a user preference or substitute the main volume for a stem.
+    pub(crate) fn plan_with_guide(
+        &mut self,
+        tracks: &[Track],
+        guide: Option<u8>,
+    ) -> Option<EngineStep> {
         let Phase::Ready(ready) = &self.phase else {
             return None;
         };
         let stems = &ready.stems;
         let level = if stems.vocals.is_some() && self.blend_failed.is_none() {
-            self.vocal_level
+            guide.unwrap_or(self.vocal_level).min(MAX_VOCAL_LEVEL)
         } else {
             0
         };
@@ -930,6 +942,10 @@ impl SessionKaraoke {
                     None => {
                         view.state = KaraokeState::Checking;
                         view.message = Some("Preparing karaoke".to_owned());
+                    }
+                    Some(KaraokeProgress::PreparingAudio) => {
+                        view.state = KaraokeState::Checking;
+                        view.message = Some("Preparing a smaller audio copy".to_owned());
                     }
                     Some(KaraokeProgress::Uploading { sent, total }) => {
                         view.state = KaraokeState::Uploading;
@@ -1346,6 +1362,33 @@ mod tests {
         "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]";
 
     #[test]
+    fn guide_reuses_the_ready_stems_without_changing_the_saved_level() {
+        let mut f = fixture_with(true, true);
+        f.karaoke
+            .observe(Some(&f.source), true, Some("Song"), false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        f.release.send(Ok(())).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        level(&mut f.karaoke, 35);
+        let all = [
+            track(1, false, false, None),
+            track(2, true, true, Some(INSTRUMENTAL_TRACK_TITLE)),
+            track(3, true, false, Some(VOCALS_TRACK_TITLE)),
+        ];
+        assert_eq!(
+            graph_step(f.karaoke.plan_with_guide(&all, Some(50))),
+            MIX_50
+        );
+        assert!(graph_step(f.karaoke.plan_with_guide(&all, Some(25))).contains("volume=0.25["));
+        assert_eq!(
+            graph_step(f.karaoke.plan_with_guide(&all, Some(0))),
+            "[aid2]anull[ao]"
+        );
+        assert_eq!(f.karaoke.view().vocal_level, 35);
+        assert!(graph_step(f.karaoke.plan_with_guide(&all, None)).contains("volume=0.35["));
+    }
+
+    #[test]
     fn vocal_blend_moves_the_file_into_a_graph_and_keeps_it_there() {
         let mut f = fixture_with(true, true);
         f.karaoke
@@ -1655,6 +1698,28 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         f.karaoke.poll();
         assert_eq!(f.karaoke.view().state, KaraokeState::Idle);
+    }
+
+    #[test]
+    fn going_private_cancels_audio_preparation_and_ignores_the_worker() {
+        let mut f = fixture(false);
+        f.karaoke.observe(Some(&f.source), true, None, false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        wait_for(&mut f.karaoke, KaraokeState::Uploading);
+        lock(&f.karaoke.inbox).progress = Some(KaraokeProgress::PreparingAudio);
+        assert!(f.karaoke.poll());
+        let view = f.karaoke.view();
+        assert_eq!(view.state, KaraokeState::Checking);
+        assert_eq!(
+            view.message.as_deref(),
+            Some("Preparing a smaller audio copy")
+        );
+        assert!(view.can_cancel);
+        assert!(f.karaoke.set_private(true));
+        assert!(f.karaoke.cancel.load(Ordering::Acquire));
+        f.release.send(Ok(())).unwrap();
+        assert!(!f.karaoke.poll());
+        assert_eq!(f.karaoke.view().state, KaraokeState::Cancelled);
     }
 
     #[test]

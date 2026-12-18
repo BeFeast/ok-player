@@ -8,18 +8,29 @@ use std::thread::{self, JoinHandle};
 
 use okp_core::ab_loop::{self, AbLoopMarker, AbLoopPoints, AbLoopRegion};
 use okp_core::clip_export::{ClipExportLimits, ClipExportTooling, clip_export_eligibility};
+use okp_core::jellyfin;
 use okp_core::seek_preview::{
-    self, DEFAULT_CACHE_CAPACITY, PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH, PreviewCapability,
-    PreviewChapter, PreviewCompletion, PreviewJob, PreviewScheduleDecision, PreviewScheduler,
+    self, DEFAULT_CACHE_CAPACITY, HoverProjection, PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH,
+    PreviewCapability, PreviewChapter, PreviewCompletion, PreviewJob, PreviewScheduleDecision,
+    PreviewScheduler, PreviewSource,
 };
 use okp_core::{seek_readout, time_code};
 use okp_mpv::{AbLoopState, Mpv, MpvError};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{SessionSnapshot, SourceKind, Status};
+use crate::protocol::{MediaSource, SessionSnapshot, SourceKind, Status};
 
 /// Expected byte length of one decoded 160×90 BGRx preview frame.
 pub const PREVIEW_FRAME_BYTES: usize = PREVIEW_THUMB_WIDTH * PREVIEW_THUMB_HEIGHT * 4;
+
+/// Only consult the in-process registry on a shell query. Manifest and tile
+/// requests must run outside both the session and scheduler locks.
+fn has_thumbnails(source: &MediaSource) -> bool {
+    match source.kind {
+        SourceKind::Local => !jellyfin::is_direct_play(&source.location),
+        SourceKind::Url => jellyfin::has_trickplay_source(&source.location),
+    }
+}
 
 /// `{"seek_details":{"action":{...}}}` inside a command envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,10 +157,6 @@ impl SeekDetailsView {
         source_generation: u64,
     ) -> Self {
         let has_media = snapshot.source.is_some();
-        let is_local = snapshot
-            .source
-            .as_ref()
-            .is_some_and(|source| source.kind == SourceKind::Local);
         let is_url = snapshot
             .source
             .as_ref()
@@ -177,7 +184,11 @@ impl SeekDetailsView {
             Some(dur) => format!("Duration {}", time_code::format(dur)),
             None => "Duration unknown".to_owned(),
         };
-        let preview_capability = seek_preview::capability(has_media && loaded, is_local, duration);
+        let preview_capability = seek_preview::capability(
+            has_media && loaded,
+            snapshot.source.as_ref().is_some_and(has_thumbnails),
+            duration,
+        );
 
         Self {
             has_media,
@@ -227,10 +238,6 @@ impl SeekPreviewView {
             Status::Playing | Status::Paused | Status::Ended
         );
         let has_media = snapshot.source.is_some() && loaded;
-        let is_local = snapshot
-            .source
-            .as_ref()
-            .is_some_and(|source| source.kind == SourceKind::Local);
         let duration = snapshot
             .duration
             .filter(|value| value.is_finite() && *value > 0.0);
@@ -244,7 +251,26 @@ impl SeekPreviewView {
                 title: chapter.title.as_deref(),
             })
             .collect();
-        Self::project_hover(has_media, is_local, duration, &chapters, fraction, worker)
+        let mut hover = seek_preview::project_hover(
+            has_media,
+            snapshot.source.as_ref().is_some_and(has_thumbnails),
+            duration,
+            &chapters,
+            fraction,
+        );
+        if hover.thumbnail_time.is_some()
+            && let Some(source) = &snapshot.source
+            && source.kind == SourceKind::Url
+        {
+            // Trickplay tiles cover intervals starting at their timestamp.
+            // Before the first manifest arrives, ask for the actual pointer
+            // time, never a rounded local keyframe in the next interval.
+            hover.thumbnail_time = Some(
+                jellyfin::trickplay_time(&source.location, hover.time)
+                    .unwrap_or_else(|| (hover.time * 1000.0).floor() / 1000.0),
+            );
+        }
+        Self::schedule(hover, worker)
     }
 
     /// Project the time, chapter and thumbnail request from a native shell's playback state.
@@ -257,6 +283,13 @@ impl SeekPreviewView {
         worker: &SessionPreviewWorker<F>,
     ) -> Self {
         let hover = seek_preview::project_hover(has_media, is_local, duration, chapters, fraction);
+        Self::schedule(hover, worker)
+    }
+
+    fn schedule<F: Send + 'static>(
+        hover: HoverProjection,
+        worker: &SessionPreviewWorker<F>,
+    ) -> Self {
         let generation = worker.generation();
 
         if !hover.visible {
@@ -281,7 +314,10 @@ impl SeekPreviewView {
                 let (key, ready) = worker.request_frame(thumb_time);
                 (key, ready)
             }
-            None => (None, false),
+            None => {
+                worker.clear_hover();
+                (None, false)
+            }
         };
 
         Self {
@@ -328,14 +364,33 @@ pub struct SessionPreviewWorker<F = Vec<u8>> {
 
 impl SessionPreviewWorker {
     pub(crate) fn new(notify_session: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self::with_decoder(
+        Self::with_source_decoder(
             notify_session,
-            |path, time| {
-                okp_mpv::decode_frame_at(path.to_str()?, time)
-                    .filter(|bytes| bytes.len() == PREVIEW_FRAME_BYTES)
+            |source, time| {
+                match source {
+                    PreviewSource::Local(path) => okp_mpv::decode_frame_at(path.to_str()?, time),
+                    PreviewSource::Jellyfin(location) => {
+                        jellyfin::trickplay_preview(location, time)
+                    }
+                }
+                .filter(|bytes| bytes.len() == PREVIEW_FRAME_BYTES)
             },
             DEFAULT_CACHE_CAPACITY,
         )
+    }
+
+    /// Track the handoff identity even while libmpv claims it. Eligibility
+    /// is checked at hover time so sign-out and missing manifests take effect.
+    pub(crate) fn set_media_source(&self, source: Option<&MediaSource>) -> u64 {
+        let source = source.and_then(|source| {
+            if jellyfin::is_direct_play(&source.location) {
+                (source.kind == SourceKind::Url)
+                    .then(|| PreviewSource::Jellyfin(source.location.clone()))
+            } else {
+                source.local_path().map(PreviewSource::Local)
+            }
+        });
+        self.set_preview_source(source).0
     }
 
     /// Copy one cached 160×90 BGRx preview frame into `output`.
@@ -344,6 +399,11 @@ impl SessionPreviewWorker {
             return false;
         }
         let state = lock(&self.shared.state);
+        if let Some(PreviewSource::Jellyfin(location)) = state.scheduler.source()
+            && !jellyfin::has_trickplay_source(location)
+        {
+            return false;
+        }
         let Some(pixels) = state.frames.get(key) else {
             return false;
         };
@@ -361,6 +421,21 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
     pub fn with_decoder(
         notify_session: Arc<dyn Fn() + Send + Sync>,
         decoder: impl Fn(&Path, f64) -> Option<F> + Send + 'static,
+        capacity: usize,
+    ) -> Self {
+        Self::with_source_decoder(
+            notify_session,
+            move |source, time| match source {
+                PreviewSource::Local(path) => decoder(path, time),
+                PreviewSource::Jellyfin(_) => None,
+            },
+            capacity,
+        )
+    }
+
+    fn with_source_decoder(
+        notify_session: Arc<dyn Fn() + Send + Sync>,
+        decoder: impl Fn(&PreviewSource, f64) -> Option<F> + Send + 'static,
         capacity: usize,
     ) -> Self {
         let shared = Arc::new(PreviewWorkerShared {
@@ -391,9 +466,13 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
     /// Update the active local source path (`None` for idle or streams).
     /// Returns `(generation, changed)`.
     pub fn set_source(&self, source_path: Option<&Path>) -> (u64, bool) {
+        self.set_preview_source(source_path.map(|path| PreviewSource::Local(path.to_owned())))
+    }
+
+    fn set_preview_source(&self, source: Option<PreviewSource>) -> (u64, bool) {
         let mut state = lock(&self.shared.state);
         let before = state.scheduler.generation();
-        let after = state.scheduler.set_source(source_path);
+        let after = state.scheduler.set_preview_source(source);
         if after != before {
             state.frames.clear();
             state.next_job = None;
@@ -414,8 +493,8 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
         }
     }
 
-    /// Schedule or look up a quantized timestamp for the active local source.
-    /// Returns `(Some(key), ready)` when a local source is active.
+    /// Schedule or look up a quantized timestamp for the active preview source.
+    /// Returns `(Some(key), ready)` when a source is active.
     pub fn request_frame(&self, time: f64) -> (Option<String>, bool) {
         if self.thread.is_none() {
             return (None, false);
@@ -485,7 +564,7 @@ impl<F> Drop for SessionPreviewWorker<F> {
 
 fn preview_worker_loop<F>(
     shared: &PreviewWorkerShared<F>,
-    decoder: impl Fn(&Path, f64) -> Option<F>,
+    decoder: impl Fn(&PreviewSource, f64) -> Option<F>,
 ) {
     loop {
         let job = {
@@ -505,11 +584,14 @@ fn preview_worker_loop<F>(
             continue;
         };
 
-        let decoded = decoder(&job.source_path, job.time);
+        let decoded = decoder(&job.source, job.time);
         let succeeded = decoded.is_some();
 
         let should_notify = {
             let mut state = lock(&shared.state);
+            if state.shutdown {
+                return;
+            }
             match state
                 .scheduler
                 .complete(job.generation, &job.key, succeeded)

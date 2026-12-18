@@ -4,9 +4,13 @@ import XCTest
 
 /// A web view stand-in: answers at once with what the test set.
 private final class FakeWebAccess: YouTubeWebAccessing {
+    var playbackAuthorized = false
+    var postponeExport = false
+    var reply: (([WebCookie]) -> Void)?
     var minted: MintedPoToken?
     var storeCookies: [WebCookie] = []
     var signInSucceeds = true
+    var beforeSignInReply: (() -> Void)?
     private(set) var mintedFor: [String] = []
     private(set) var stored: [[WebCookie]] = []
     private(set) var signInShown = 0
@@ -17,7 +21,9 @@ private final class FakeWebAccess: YouTubeWebAccessing {
         completion(minted)
     }
 
-    func exportCookies(completion: @escaping ([WebCookie]) -> Void) { completion(storeCookies) }
+    func exportCookies(completion: @escaping ([WebCookie]) -> Void) {
+        if postponeExport { reply = completion } else { completion(storeCookies) }
+    }
 
     func store(cookies: [WebCookie], completion: @escaping () -> Void) {
         stored.append(cookies)
@@ -27,6 +33,7 @@ private final class FakeWebAccess: YouTubeWebAccessing {
     func presentSignIn(completion: @escaping (Bool) -> Void) {
         signInShown += 1
         if signInSucceeds { storeCookies = [YouTubeAccessTests.cookie("SAPISID")] }
+        beforeSignInReply?()
         completion(signInSucceeds)
     }
 
@@ -40,6 +47,8 @@ private final class FakeWebAccess: YouTubeWebAccessing {
 final class YouTubeAccessTests: XCTestCase {
     static let fixtures: Set<String> = [
         "youtube_access/command-configure.json",
+        "youtube_access/command-account.json",
+        "youtube_access/command-account-cookies.json",
         "youtube_access/command-po-token.json",
         "youtube_access/command-po-token-unavailable.json",
         "youtube_access/command-cookies.json",
@@ -54,6 +63,10 @@ final class YouTubeAccessTests: XCTestCase {
     func testYouTubeAccessDocumentsRoundTrip() throws {
         let commands: [String: Command] = [
             "youtube_access/command-configure.json": .youtubeAccess(action: .configure(webView: true, managedYtDlp: true)),
+            "youtube_access/command-account.json": .youtubeAccess(action: .account(connected: true)),
+            "youtube_access/command-account-cookies.json": .youtubeAccess(action: .accountCookies(
+                generation: 31, cookies: [Self.cookie("SAPISID")]
+            )),
             "youtube_access/command-po-token.json": .youtubeAccess(action: .poToken(
                 videoId: "yAOEZbQL2H0",
                 visitorData: "CgtWaXNpdG9y",
@@ -76,6 +89,7 @@ final class YouTubeAccessTests: XCTestCase {
             .youtubeAccess(event: .mintPoToken(videoId: "yAOEZbQL2H0")),
             .youtubeAccess(event: .exportCookies),
             .youtubeAccess(event: .cookiesRotated(cookies: [Self.cookie("__Secure-1PSIDTS", httpOnly: false)])),
+            .youtubeAccess(event: .accountCookies(generation: 31)),
         ])
     }
 
@@ -142,6 +156,125 @@ final class YouTubeAccessTests: XCTestCase {
         XCTAssertEqual(sent.count, sentBefore, "and nothing goes to the session")
     }
 
+    func testRecoveryOnlyAccountCanConnectWithoutSigningInAgain() {
+        let web = FakeWebAccess()
+        web.storeCookies = [Self.cookie("SAPISID")]
+        let controller = YouTubeAccessController(web: web)
+        var sent: [Command] = []
+        controller.dispatch = { command in sent.append(command); return .applied }
+        controller.start()
+        let model = YouTubeAccountModel(access: controller)
+        model.refresh()
+        XCTAssertTrue(model.canConnect)
+        XCTAssertEqual(sent.count, 1)
+        model.connect()
+        XCTAssertFalse(model.canConnect)
+        XCTAssertEqual(web.signInShown, 0)
+        XCTAssertEqual(sent.last, .youtubeAccess(action: .account(connected: true)))
+        let reopened = YouTubeAccessController(web: web)
+        reopened.dispatch = controller.dispatch
+        sent = []
+        reopened.start()
+        XCTAssertEqual(sent.last, .youtubeAccess(action: .account(connected: true)))
+        reopened.handle(.accountCookies(generation: 31))
+        XCTAssertEqual(sent.last, .youtubeAccess(action: .accountCookies(
+            generation: 31, cookies: web.storeCookies
+        )))
+        web.postponeExport = true
+        reopened.handle(.accountCookies(generation: 32))
+        reopened.signOut {}
+        web.reply?([Self.cookie("SAPISID")])
+        reopened.handle(.cookiesRotated(cookies: [Self.cookie("SAPISID")]))
+        XCTAssertFalse(web.playbackAuthorized)
+        XCTAssertEqual(sent.last, .youtubeAccess(action: .account(connected: false)))
+        XCTAssertTrue(web.stored.isEmpty)
+    }
+
+    func testFreshSignInConnectsBeforeRetryAndExpiredStoreRequestsNoLogin() {
+        let web = FakeWebAccess()
+        let controller = YouTubeAccessController(web: web)
+        var sent: [Command] = []
+        controller.dispatch = { command in sent.append(command); return .applied }
+        controller.signIn(forPlayback: true) { signedIn in
+            XCTAssertTrue(signedIn)
+            XCTAssertEqual(sent.last, .youtubeAccess(action: .account(connected: true)))
+        }
+        var expired = Self.cookie("SAPISID")
+        expired.expires = 1
+        web.storeCookies = [expired, Self.cookie("LOGIN_INFO", domain: ".notyoutube.com")]
+        controller.handle(.accountCookies(generation: 2))
+        XCTAssertEqual(sent.last, .youtubeAccess(action: .accountCookies(generation: 2, cookies: [])))
+        XCTAssertEqual(web.signInShown, 1)
+        XCTAssertTrue(web.playbackAuthorized)
+        web.storeCookies = [Self.cookie("SAPISID")]
+        controller.handle(.accountCookies(generation: 3))
+        XCTAssertEqual(sent.last, .youtubeAccess(action: .accountCookies(generation: 3, cookies: web.storeCookies)))
+    }
+
+    func testFailureCardAndExistingStoreDoNotExtendRecoveryConsent() {
+        let web = FakeWebAccess()
+        let controller = YouTubeAccessController(web: web)
+        var sent: [Command] = []
+        controller.dispatch = { command in sent.append(command); return .applied }
+        controller.signIn { XCTAssertTrue($0) }
+        XCTAssertEqual(web.signInShown, 1)
+        XCTAssertFalse(web.playbackAuthorized)
+        XCTAssertTrue(YouTubeCookies.isSignedIn(web.storeCookies))
+        // A subsequent card or a stale Settings button cannot grant consent
+        // because WebKit could complete immediately with the existing login.
+        controller.signIn { XCTAssertTrue($0) }
+        controller.signIn(forPlayback: true) { XCTAssertTrue($0) }
+        XCTAssertEqual(web.signInShown, 1)
+        XCTAssertFalse(web.playbackAuthorized)
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    func testChangingIdentityDuringSignInAlwaysCompletesWithoutConnecting() {
+        for duringRead in [false, true] {
+            let web = FakeWebAccess()
+            let controller = YouTubeAccessController(web: web)
+            web.postponeExport = duringRead
+            web.beforeSignInReply = { [weak controller] in controller?.signOut {} }
+            var replies: [Bool] = []
+            controller.signIn(forPlayback: true) { replies.append($0) }
+            if duringRead {
+                controller.signOut {}
+                web.reply?([])
+            }
+            XCTAssertEqual(replies, [false])
+            XCTAssertEqual(web.signInShown, duringRead ? 0 : 1)
+            XCTAssertFalse(web.playbackAuthorized)
+        }
+    }
+
+    func testTransientEmptyCookieSnapshotKeepsConnectedPlayback() {
+        let web = FakeWebAccess()
+        web.playbackAuthorized = true
+        web.postponeExport = true
+        let controller = YouTubeAccessController(web: web)
+        var sent: [Command] = []
+        controller.dispatch = { command in sent.append(command); return .applied }
+        controller.handle(.accountCookies(generation: 7))
+        web.reply?([])
+        XCTAssertTrue(sent.isEmpty)
+        let cookies = [Self.cookie("SAPISID")]
+        web.reply?(cookies)
+        XCTAssertEqual(sent, [.youtubeAccess(action: .accountCookies(generation: 7, cookies: cookies))])
+        XCTAssertTrue(web.playbackAuthorized)
+    }
+
+    func testConsentIsBoundToTheSignInStore() throws {
+        let suite = "okplayer-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = YouTubeWebAccess(defaults: defaults)
+        XCTAssertFalse(store.playbackAuthorized)
+        store.playbackAuthorized = true
+        XCTAssertTrue(YouTubeWebAccess(defaults: defaults).playbackAuthorized)
+        defaults.set(UUID().uuidString, forKey: YouTubeWebAccess.storeIdentifierKey)
+        XCTAssertFalse(YouTubeWebAccess(defaults: defaults).playbackAuthorized)
+    }
+
     func testTheSettingsModelShowsAndChangesTheSignIn() {
         let web = FakeWebAccess()
         let model = YouTubeAccountModel(access: YouTubeAccessController(web: web))
@@ -157,6 +290,7 @@ final class YouTubeAccessTests: XCTestCase {
         model.signIn()
         XCTAssertEqual(web.signInShown, 1)
         XCTAssertEqual(model.state, .signedIn)
+        XCTAssertTrue(web.playbackAuthorized)
         XCTAssertEqual(states, [.checking, .signedOut, .signingIn, .signedIn])
 
         model.signOut()

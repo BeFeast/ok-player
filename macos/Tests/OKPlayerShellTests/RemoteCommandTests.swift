@@ -92,6 +92,8 @@ final class RemoteCommandTests: XCTestCase {
     func testTheSessionsAnswerBecomesTheHandlerStatus() {
         controller.start()
         let answers: [(DispatchResult, MPRemoteCommandHandlerStatus)] = [
+            (.clipExport(result: .previewStarted(jobId: 7)), .success),
+            (.subtitles(result: .retimedSrt(text: "A line")), .success),
             (.accepted(requestId: 3), .success),
             (.noOp, .success),
             (.rejected(reason: .noActiveMedia, message: "nothing is open"), .noActionableNowPlayingItem),
@@ -128,6 +130,16 @@ final class RemoteCommandTests: XCTestCase {
         let writes = source.offeredSteps.count
         controller.refresh()
         XCTAssertEqual(source.offeredSteps.count, writes, "an unchanged offer is not written again")
+    }
+
+    func testPlaylistRetryStaysOnTheFailedOccurrenceAndKeepsItsNeighbors() {
+        let song = MediaSource(kind: .url, location: "https://example.org/song")
+        let other = MediaSource(kind: .url, location: "https://example.org/other")
+        let tracks = [song, other, song, other].map { PlaylistEntry(source: $0, title: "Track") }
+        let queue = PlaylistState(items: tracks, currentIndex: 2)
+        XCTAssertEqual(queue.retryURL(song), .playlist(action: .jump(index: 2)))
+        XCTAssertEqual(queue.retryURL(other), .open(source: other))
+        XCTAssertEqual(PlaylistState().retryURL(song), .open(source: song))
     }
 
     func testNextAndPreviousTrackSendTheSessionPlaylistCommands() {

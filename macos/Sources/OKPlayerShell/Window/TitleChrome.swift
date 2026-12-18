@@ -20,7 +20,7 @@ final class TitleChrome: NSView {
     var overVideo = false {
         didSet {
             guard oldValue != overVideo else { return }
-            label.textColor = overVideo ? PaletteRole.onAccent.overVideo : PaletteRole.text.color
+            label.textColor = overVideo ? PaletteRole.onAccent.overVideo : NSColor.labelColor
             if overVideo {
                 let shadow = NSShadow()
                 shadow.shadowColor = NSColor.black
@@ -36,7 +36,7 @@ final class TitleChrome: NSView {
     init() {
         super.init(frame: .zero)
         label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = PaletteRole.text.color
+        label.textColor = NSColor.labelColor
         label.lineBreakMode = .byTruncatingMiddle
         addSubview(label)
     }
@@ -69,7 +69,7 @@ final class TitleChrome: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, let superview, label.frame.contains(convert(point, from: superview)) else { return nil }
+        guard !isHidden, !label.isHidden, let superview, label.frame.contains(convert(point, from: superview)) else { return nil }
         return self
     }
 

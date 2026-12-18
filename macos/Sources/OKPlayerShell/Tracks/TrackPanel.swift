@@ -1,6 +1,6 @@
 import AppKit
 
-/// A light switcher over video in either player appearance.
+/// A track picker that follows the window, independently of the dark transport.
 final class TrackPanel: PalettePanel {
     private let scroll = TrackPanelScrollView()
     private let contents = TrackPanelContents()
@@ -12,7 +12,10 @@ final class TrackPanel: PalettePanel {
     private var preferredHeight: NSLayoutConstraint!
     private var projectedItems: [TrackMenuItem] = []
     private var choiceRows: [NSView] = []
-    private lazy var titleRow = TrackLabelRow(title)
+    private let header = NSView()
+    private let symbol = NSImageView()
+    private let headerHeight: CGFloat = 40
+    private var addFile: TrackRowButton?
     private var adjustmentRows: [TrackAdjustmentRow] = []
     private let adjustmentDivider = PaletteSurface(fill: .borderSubtle)
 
@@ -23,13 +26,19 @@ final class TrackPanel: PalettePanel {
     var showsEmptyAudio: Bool { projectedItems.first?.kind == .placeholder }
 
     init() {
-        super.init(radius: 8)
-        appearance = NSAppearance(named: .aqua)
+        super.init(fill: NSColor.panelTint(opacity: 0.74),
+                   border: NSColor.labelColor.withAlphaComponent(0.12), radius: 16)
+        installBackdrop()
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         isHidden = true
-        title.font = .systemFont(ofSize: 13, weight: .bold)
-        title.textColor = PaletteRole.text.color
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.textColor = .labelColor
+        symbol.contentTintColor = .secondaryLabelColor
+        symbol.setAccessibilityElement(false)
+        header.addSubview(symbol)
+        header.addSubview(title)
+        addSubview(header)
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
@@ -77,7 +86,12 @@ final class TrackPanel: PalettePanel {
         let focused = (window?.firstResponder as? TrackPanelButton)?.trackAction
         if rebuild {
             projectedItems = items
+            symbol.image = NSImage(systemSymbolName: subtitleList ? "captions.bubble" : "waveform",
+                                   accessibilityDescription: nil)
+            addFile?.removeFromSuperview()
             choiceRows = items.map(makeRow)
+            addFile = choiceButtons.first { $0.trackAction == .addSubtitle }
+            if let addFile { header.addSubview(addFile) }
             adjustmentRows = adjustments.map { adjustment in
                 TrackAdjustmentRow(adjustment) { [weak self] action in self?.onAction?(action) }
             }
@@ -87,14 +101,15 @@ final class TrackPanel: PalettePanel {
                 case .sectionHeader: return 22
                 case .placeholder: return 36
                 case .command: return item.detail == nil ? 36 : 46
-                case .choice: return kind == .audio ? 54 : (item.detail == nil ? 40 : 48)
+                case .choice: return kind == .audio ? 54 : (item.detail == nil && !item.title.contains(" · ") ? 40 : 48)
                 }
             }
-            var rows: [(NSView, CGFloat)] = [(titleRow, 24)] + Array(zip(choiceRows, rowHeights))
+            var rows = zip(choiceRows, rowHeights).filter { $0.0 !== addFile }
+            if rows.last?.0 is PaletteSurface { rows.removeLast() }
             if !adjustmentRows.isEmpty { rows.append((adjustmentDivider, 1)) }
             rows += adjustmentRows.map { ($0, 38) }
             contents.replaceRows(rows)
-            preferredHeight.constant = min(contents.frame.height + 16, 460)
+            preferredHeight.constant = min(contents.frame.height + headerHeight + 16, 460)
         }
         for (row, adjustment) in zip(adjustmentRows, adjustments) { row.update(adjustment) }
         if kindChanged || isHidden {
@@ -149,14 +164,14 @@ final class TrackPanel: PalettePanel {
         case .separator:
             return PaletteSurface(fill: .borderSubtle)
         case .sectionHeader:
-            let label = NSTextField(labelWithString: item.title.uppercased())
-            label.font = .systemFont(ofSize: 10.5, weight: .semibold)
-            label.textColor = PaletteRole.textMuted.color
+            let label = NSTextField(labelWithString: item.title)
+            label.font = .systemFont(ofSize: 11.5, weight: .semibold)
+            label.textColor = .secondaryLabelColor
             return TrackLabelRow(label)
         case .placeholder:
             let label = NSTextField(labelWithString: item.title)
             label.font = .systemFont(ofSize: 12)
-            label.textColor = PaletteRole.textMuted.color
+            label.textColor = .secondaryLabelColor
             return TrackLabelRow(label)
         case .choice, .command:
             guard let action = item.action else { return NSView() }
@@ -170,8 +185,15 @@ final class TrackPanel: PalettePanel {
 
     override func layout() {
         super.layout()
-        let inset = bounds.insetBy(dx: 8, dy: 8)
-        guard inset.width > 0, inset.height > 0 else { return }
+        // AppKit can lay out a newly installed picker at zero size. Insetting
+        // that rectangle would give the header an infinite origin.
+        guard bounds.width > 16, bounds.height > headerHeight + 16 else { return }
+        var inset = bounds.insetBy(dx: 8, dy: 8)
+        header.frame = NSRect(x: inset.minX, y: inset.maxY - headerHeight, width: inset.width, height: headerHeight)
+        symbol.frame = NSRect(x: 7, y: 13, width: 18, height: 18)
+        title.frame = NSRect(x: 30, y: 12, width: 90, height: 20)
+        addFile?.frame = NSRect(x: inset.width - 150, y: 7, width: 150, height: 30)
+        inset.size.height -= headerHeight
         let overflow = subtitleList && contents.frame.height > inset.height
         hint?.isHidden = !overflow
         hint?.frame = NSRect(x: inset.minX, y: inset.minY, width: inset.width, height: 16)
@@ -239,7 +261,7 @@ private final class TrackPanelContents: NSView {
             }
             y += 2
         }
-        setFrameSize(NSSize(width: frame.width, height: y - 2))
+        setFrameSize(NSSize(width: frame.width, height: max(0, y - 2)))
         needsLayout = true
     }
 
@@ -308,11 +330,29 @@ class TrackPanelButton: NSButton {
 
 final class TrackRowButton: TrackPanelButton {
     private let item: TrackMenuItem
+    private let displayName: String
+    private let metadata: String?
     private let onAction: (TrackMenuAction) -> Void
     private var hovering = false
 
     init(item: TrackMenuItem, action: TrackMenuAction, onAction: @escaping (TrackMenuAction) -> Void) {
         self.item = item
+        if item.kind == .choice {
+            // Preserve the session's label for menus, accessibility and
+            // automation. Only the two lines drawn in this picker differ.
+            var parts = item.title.components(separatedBy: " · ")
+            let name = parts.removeFirst()
+            if (2...3).contains(name.count), name.allSatisfy({ $0.isLowercase && $0.isASCII }) {
+                displayName = Locale(identifier: "en").localizedString(forLanguageCode: name) ?? name
+            } else {
+                displayName = name
+            }
+            if let detail = item.detail, !item.title.hasSuffix(" · " + detail) { parts.append(detail) }
+            metadata = parts.isEmpty ? nil : parts.joined(separator: " · ")
+        } else {
+            displayName = item.title
+            metadata = item.detail
+        }
         self.onAction = onAction
         super.init(trackAction: action)
         isBordered = false
@@ -326,6 +366,9 @@ final class TrackRowButton: TrackPanelButton {
         if item.kind == .choice {
             state = item.checked ? .on : .off
             setAccessibilityRole(.radioButton)
+            setAccessibilityValue(NSNumber(value: item.checked))
+        } else if case .secondaryOnPause = action {
+            setAccessibilityRole(.checkBox)
             setAccessibilityValue(NSNumber(value: item.checked))
         }
     }
@@ -345,16 +388,15 @@ final class TrackRowButton: TrackPanelButton {
     override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let background = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
+        let background = NSBezierPath(roundedRect: bounds.insetBy(dx: 0, dy: 1), xRadius: 8, yRadius: 8)
         let selected = item.checked && isEnabled
-        if selected {
-            PaletteRole.accent.color.withAlphaComponent(0.12).setFill()
+        let pinned = trackAction == .addSubtitle
+        if selected || pinned {
+            NSColor.controlAccentColor.withAlphaComponent(pinned ? 0.09 : 0.14).setFill()
             background.fill()
-            PaletteRole.accent.color.withAlphaComponent(0.28).setStroke()
-            background.stroke()
         }
         if isEnabled && (hovering || isHighlighted) {
-            NSColor.black.withAlphaComponent(isHighlighted ? 0.09 : 0.055).setFill()
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.12 : 0.06).setFill()
             background.fill()
         }
         if window?.firstResponder === self {
@@ -363,11 +405,11 @@ final class TrackRowButton: TrackPanelButton {
             background.stroke()
         }
 
-        let color = selected ? PaletteRole.link.color : PaletteRole.text.color
+        let color = pinned ? NSColor.controlAccentColor : NSColor.labelColor
         let textColor = color.withAlphaComponent(isEnabled ? 1 : 0.38)
         let y = bounds.midY
         let path = NSBezierPath()
-        if item.kind == .command {
+        if item.kind == .command && !selected {
             if case .addSubtitle = item.action {
                 path.move(to: NSPoint(x: 10, y: y))
                 path.line(to: NSPoint(x: 20, y: y))
@@ -388,17 +430,14 @@ final class TrackRowButton: TrackPanelButton {
         path.lineWidth = 1.5
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
-        textColor.setStroke()
+        (selected ? NSColor.controlAccentColor : textColor).setStroke()
         path.stroke()
 
-        let detail = item.detail
-        let suffix = detail.map { " · \($0)" }
-        let name = suffix.flatMap { title.hasSuffix($0) ? String(title.dropLast($0.count)) : nil } ?? title
-        let offset: CGFloat = isFlipped ? -7 : 7
-        drawLine(name, y: y + (detail == nil ? 0 : offset),
-                 font: .systemFont(ofSize: 12, weight: selected ? .semibold : .regular), color: textColor)
-        if let detail {
-            drawLine(detail, y: y - offset, font: .systemFont(ofSize: 10.5), color: PaletteRole.textMuted.color)
+        let offset: CGFloat = isFlipped ? -8 : 8
+        drawLine(displayName, y: y + (metadata == nil ? 0 : offset),
+                 font: .systemFont(ofSize: pinned ? 12 : 13, weight: selected ? .semibold : .medium), color: textColor)
+        if let detail = metadata {
+            drawLine(detail, y: y - offset, font: .systemFont(ofSize: 11.5), color: .secondaryLabelColor)
         }
     }
 
@@ -410,7 +449,8 @@ final class TrackRowButton: TrackPanelButton {
     }
 }
 
-final class TrackAdjustmentRow: NSStackView {
+final class TrackAdjustmentRow: NSView {
+    private let title = NSTextField(labelWithString: "")
     let value = NSTextField(labelWithString: "")
     private(set) var buttons: [TrackStepButton] = []
     private let onAction: (TrackMenuAction) -> Void
@@ -418,29 +458,37 @@ final class TrackAdjustmentRow: NSStackView {
     init(_ adjustment: SubtitleAdjustment, onAction: @escaping (TrackMenuAction) -> Void) {
         self.onAction = onAction
         super.init(frame: .zero)
-        orientation = .horizontal
-        alignment = .centerY
-        distribution = .fill
-        spacing = 2
-        let title = NSTextField(labelWithString: adjustment.title)
+        title.stringValue = adjustment.title
         title.font = .systemFont(ofSize: 12)
-        title.textColor = PaletteRole.textMuted.color
-        title.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        title.textColor = .secondaryLabelColor
         value.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         value.textColor = PaletteRole.link.color
         value.alignment = .right
-        value.setContentHuggingPriority(.required, for: .horizontal)
-        addArrangedSubview(title)
-        addArrangedSubview(value)
+        addSubview(title)
+        addSubview(value)
         buttons = [
             step("minus", adjustment.decreaseHelp, adjustment.decrease),
             step("arrow.counterclockwise", "Reset subtitle \(adjustment.title.lowercased())", adjustment.reset),
             step("plus", adjustment.increaseHelp, adjustment.increase),
         ]
-        buttons.forEach(addArrangedSubview)
+        buttons.forEach(addSubview)
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(_:onAction:)") }
+
+    override func layout() {
+        super.layout()
+        // The document has no width until its first scroll viewport is
+        // installed. Give the stepper its fixed targets only once it fits.
+        guard bounds.width >= 90 else { return }
+        let steps = bounds.maxX - 90
+        let valueWidth = min(86, max(0, steps - 8))
+        value.frame = NSRect(x: steps - valueWidth - 8, y: bounds.midY - 8, width: valueWidth, height: 16)
+        title.frame = NSRect(x: 0, y: bounds.midY - 8, width: max(0, value.frame.minX - 4), height: 16)
+        for (index, button) in buttons.enumerated() {
+            button.frame = NSRect(x: steps + CGFloat(index) * 30, y: bounds.midY - 14, width: 28, height: 28)
+        }
+    }
 
     func update(_ adjustment: SubtitleAdjustment) {
         value.stringValue = adjustment.value
@@ -457,8 +505,6 @@ final class TrackAdjustmentRow: NSStackView {
         button.contentTintColor = PaletteRole.textMuted.color
         button.toolTip = help
         button.setAccessibilityLabel(help)
-        button.widthAnchor.constraint(equalToConstant: 28).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 28).isActive = true
         return button
     }
 

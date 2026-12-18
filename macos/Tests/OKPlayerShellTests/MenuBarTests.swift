@@ -135,6 +135,7 @@ final class MenuBarTests: XCTestCase {
             command("play-pause", "Play / Pause"), .separator,
             command("seek-back", "Seek Back"), command("seek-forward", "Seek Forward"), .separator,
             command("playback-speed", "Playback speed", submenu: true),
+            command("speed-up", "Increase Playback Speed"), command("speed-down", "Decrease Playback Speed"),
         ])
         XCTAssertEqual(entries(models, .audio), [
             command("volume-up", "Volume Up"), command("volume-down", "Volume Down"), command("mute", "Mute"),
@@ -211,6 +212,27 @@ final class MenuBarTests: XCTestCase {
     }
 
     // MARK: AppKit menus
+
+    @MainActor
+    func testLibraryShortcutYieldsToACustomBinding() throws {
+        let app = PlayerApp()
+        let commands = connected(try MenuFixtures.registry())
+        let bar = MenuBar(commands: commands, openRecent: nil, playerTarget: app)
+        bar.rebuild()
+        let library = try XCTUnwrap(bar.menus[.file]?.items.first {
+            $0.action == #selector(PlayerApp.toggleJellyfinLibrary)
+        })
+        XCTAssertEqual(library.keyEquivalent, "j")
+        XCTAssertEqual(library.keyEquivalentModifierMask, .command)
+        let chord = ShortcutChord(key: "j", modifiers: ShortcutModifiers(cmd: true), label: "Cmd+J")
+        commands.replaceShortcuts([ShortcutRow(action: "Mute", label: "Mute", command: "mute",
+                                               primary: nil, secondary: chord)])
+        bar.refreshShortcuts()
+        XCTAssertEqual(library.keyEquivalent, "")
+        commands.replaceShortcuts([])
+        bar.refreshShortcuts()
+        XCTAssertEqual(library.keyEquivalent, "j")
+    }
 
     private func connected(_ rows: [RegistryCommand]) -> PlayerCommands {
         let commands = PlayerCommands()

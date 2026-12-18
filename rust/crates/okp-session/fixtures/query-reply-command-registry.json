@@ -69,7 +69,9 @@
         { "id": "subtitle-previous-cue", "group": "tracks_subtitles", "menu": null, "label": "Previous Subtitle Cue", "available": false, "enabled": true, "checked": false, "shortcut": { "key": "Left", "modifiers": { "ctrl": false, "alt": false, "shift": false, "cmd": true }, "label": "Cmd+Left" } },
         { "id": "subtitle-next-cue", "group": "tracks_subtitles", "menu": null, "label": "Next Subtitle Cue", "available": false, "enabled": true, "checked": false, "shortcut": { "key": "Right", "modifiers": { "ctrl": false, "alt": false, "shift": false, "cmd": true }, "label": "Cmd+Right" } },
         { "id": "escape-fullscreen", "group": "view_window", "menu": null, "label": "Exit Fullscreen", "available": true, "enabled": true, "checked": false, "shortcut": { "key": "Escape", "modifiers": { "ctrl": false, "alt": false, "shift": false, "cmd": false }, "label": "Escape" } },
-        { "id": "show-commands", "group": "view_window", "menu": null, "label": "Show Commands", "available": false, "enabled": true, "checked": false, "shortcut": { "key": "p", "modifiers": { "ctrl": false, "alt": false, "shift": true, "cmd": true }, "label": "Shift+Cmd+P" } }
+        { "id": "show-commands", "group": "view_window", "menu": null, "label": "Show Commands", "available": false, "enabled": true, "checked": false, "shortcut": { "key": "p", "modifiers": { "ctrl": false, "alt": false, "shift": true, "cmd": true }, "label": "Shift+Cmd+P" } },
+        { "id": "speed-up", "group": "playback_navigation", "menu": null, "label": "Increase Playback Speed", "available": true, "enabled": true, "checked": false, "shortcut": { "key": "period", "modifiers": { "ctrl": false, "alt": false, "shift": true, "cmd": false }, "label": "Shift+." } },
+        { "id": "speed-down", "group": "playback_navigation", "menu": null, "label": "Decrease Playback Speed", "available": true, "enabled": true, "checked": false, "shortcut": { "key": "comma", "modifiers": { "ctrl": false, "alt": false, "shift": true, "cmd": false }, "label": "Shift+," } }
       ]
     }
   }

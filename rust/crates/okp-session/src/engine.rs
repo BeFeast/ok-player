@@ -32,6 +32,8 @@ pub(crate) struct Observation {
     /// Active secondary subtitle track id (`secondary-sid`), if any.
     pub(crate) secondary_subtitle_id: Option<i64>,
     pub(crate) buffering: bool,
+    /// Playback can be pending without a cache pause during a demuxer seek.
+    pub(crate) waiting_for_playback: bool,
     /// How far the cache has refilled towards resuming, in percent, when the
     /// engine reports it.
     pub(crate) buffering_percent: Option<i64>,
@@ -56,13 +58,21 @@ pub(crate) trait Engine: Send + Sync {
     /// once the file has loaded and shows it has those tracks.
     fn forward(&self, command: &Command, request_id: u64) -> Result<Option<i64>, String>;
 
+    /// A restore must be silent from the first sample. Never fall back to an
+    /// ordinary load followed by a separately queued pause or seek.
+    fn open_paused(&self, _source: &MediaSource, _seconds: f64) -> Result<Option<i64>, String> {
+        Err("Paused loading is unavailable.".to_owned())
+    }
+
     /// Load a resolved stream produced by `yt-dlp`, keeping file-local title,
-    /// separate audio track, and HTTP headers isolated to this entry.
+    /// separate audio track, and HTTP headers isolated to this entry. Return
+    /// the exact engine path too, for end events without a playlist entry id.
     fn forward_resolved_url(
         &self,
         resolved: &ResolvedUrlStream,
         resume_from: Option<f64>,
-    ) -> Result<Option<i64>, String> {
+        _private: bool,
+    ) -> Result<(Option<i64>, String), String> {
         self.forward(
             &Command::Open {
                 source: MediaSource {
@@ -76,6 +86,42 @@ pub(crate) trait Engine: Send + Sync {
             },
             0,
         )
+        .map(|entry| (entry, resolved.media_url.clone()))
+    }
+
+    /// Variant of [`Engine::forward_resolved_url`] handing off validated one-shot
+    /// open HTTP responses captured during public VOD pre-open checks.
+    fn forward_resolved_url_with_probe(
+        &self,
+        resolved: &ResolvedUrlStream,
+        resume_from: Option<f64>,
+        private: bool,
+        probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+    ) -> Result<(Option<i64>, String), String> {
+        self.start_resolved_url(resolved, resume_from, private, probed, false)
+            .map(|(entry, target, _)| (entry, target))
+    }
+
+    /// Return whether this load is held silently for a transport check.
+    fn start_resolved_url(
+        &self,
+        resolved: &ResolvedUrlStream,
+        resume_from: Option<f64>,
+        private: bool,
+        _probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+        _check_guest: bool,
+    ) -> Result<(Option<i64>, String, bool), String> {
+        self.forward_resolved_url(resolved, resume_from, private)
+            .map(|(entry, target)| (entry, target, false))
+    }
+
+    fn youtube_handoff_refusal(&self) -> Option<u16> {
+        None
+    }
+
+    fn release_guest_start(&self) -> Result<(), String> {
+        self.forward(&Command::SetPaused { paused: false }, 0)
+            .map(|_| ())
     }
 
     /// Stop any previously loaded engine media while `yt-dlp` resolves a new URL.
@@ -101,11 +147,18 @@ pub(crate) trait Engine: Send + Sync {
         )
     }
 
-    /// Step playback by one frame (`forward` = `.`, `!forward` = `,`).
     /// Add `path` as an external audio track of the current file, titled `title`; select it
     /// when `select`, otherwise leave the current selection alone.
     fn add_external_audio(&self, _path: &str, _title: &str, _select: bool) -> Result<(), String> {
         Err("external audio tracks are not supported by this engine".to_owned())
+    }
+
+    fn select_jellyfin_audio(
+        &self,
+        _track: &okp_core::jellyfin::AudioChoice,
+        _request_id: u64,
+    ) -> Result<(), String> {
+        Err("External Jellyfin audio is unavailable.".to_owned())
     }
 
     /// Route the current file's audio through an mpv `lavfi-complex` graph for this file only
@@ -123,6 +176,10 @@ pub(crate) trait Engine: Send + Sync {
         Err("A-B loop is unavailable on this engine".to_owned())
     }
 
+    fn set_ab_loop(&self, _start: f64, _end: f64) -> Result<(), String> {
+        Err("A-B loop is unavailable on this engine".to_owned())
+    }
+
     /// Clear both A–B loop endpoints and return the cleared state.
     fn clear_ab_loop(&self) -> Result<AbLoopState, String> {
         Err("A-B loop is unavailable on this engine".to_owned())
@@ -131,6 +188,10 @@ pub(crate) trait Engine: Send + Sync {
     /// Capture the current video frame (clean or with subtitles) as raw pixels asynchronously.
     fn screenshot_raw(&self, _include_subtitles: bool, _request_id: u64) -> Result<(), String> {
         Err("screenshots are unavailable on this engine".to_owned())
+    }
+
+    fn preload_jellyfin_subtitle(&self, _path: &str, _language: &str) -> Result<(), String> {
+        Err("Subtitle preloading is unavailable.".to_owned())
     }
 
     /// Select or turn off the secondary subtitle track (`secondary-sid`).
@@ -249,6 +310,9 @@ pub(crate) struct MpvEngine {
     /// Declared before `mpv` so it is dropped first, as libmpv requires.
     renderer: Mutex<Option<OpenGlRenderer>>,
     mpv: Mpv,
+    jellyfin_options: Vec<(&'static str, String)>,
+    youtube_options: Vec<(&'static str, String)>,
+    youtube_stream_options: Vec<(&'static str, String)>,
     mpv_version: Option<String>,
     ffmpeg_version: Option<String>,
     normalization_requires_tags: bool,
@@ -260,6 +324,14 @@ pub(crate) struct MpvEngine {
     /// count after each swap. Separate from `renderer` so a query never waits
     /// for a draw.
     presentation: Mutex<PresentationMeter>,
+    cache_scope: String,
+    active_youtube_uris: Mutex<Vec<String>>,
+}
+
+impl Drop for MpvEngine {
+    fn drop(&mut self) {
+        self.cancel_active_youtube_streams(false);
+    }
 }
 
 // SAFETY: the libmpv client API is thread-safe, and `Mpv` serialises its own
@@ -297,8 +369,16 @@ impl MpvEngine {
         } else {
             mpv.start_event_pump_without_audio_devices();
         }
+        let cache_scope_seed = format!(
+            "{}\0{}",
+            config.data_dir.to_string_lossy(),
+            config.cache_dir.to_string_lossy()
+        );
         Ok(Self {
             renderer: Mutex::new(None),
+            jellyfin_options: jellyfin_cache_options(&options),
+            youtube_options: youtube_cache_options(&options),
+            youtube_stream_options: youtube_stream_options(&options),
             mpv,
             mpv_version,
             ffmpeg_version,
@@ -308,6 +388,8 @@ impl MpvEngine {
             base_subtitle_margin,
             subtitle_margin: Mutex::new(base_subtitle_margin),
             presentation: Mutex::new(PresentationMeter::from_env(Instant::now())),
+            cache_scope: okp_core::sha256sums::sha256_hex(cache_scope_seed.as_bytes()),
+            active_youtube_uris: Mutex::new(Vec::new()),
         })
     }
 
@@ -339,13 +421,21 @@ impl MpvEngine {
             .map_err(|error| error.to_string())
     }
 
-    fn open(&self, source: &MediaSource, resume_from: Option<f64>) -> Result<Option<i64>, String> {
+    fn open(
+        &self,
+        source: &MediaSource,
+        resume_from: Option<f64>,
+        paused: bool,
+    ) -> Result<Option<i64>, String> {
         // The start position is file-local, so libmpv applies it as this file
         // loads, not to whatever is loaded when a later seek would arrive.
-        let options: Vec<(&str, String)> = resume_from
+        let mut options: Vec<(&str, String)> = resume_from
             .map(|seconds| ("start", media_position(seconds).to_string()))
             .into_iter()
             .collect();
+        if paused {
+            options.push(("pause", "yes".to_owned()));
+        }
         let target = match source.to_item() {
             PlaylistItem::Local(path) => {
                 self.mpv.set_media_source(Some(path.clone()));
@@ -353,12 +443,66 @@ impl MpvEngine {
             }
             PlaylistItem::Url(url) => {
                 self.mpv.set_media_source(None);
+                if okp_core::jellyfin::is_direct_play(&url) {
+                    // A missing edition has no trusted title until the stream
+                    // callback rechecks it. Only a live retry ticket may reach
+                    // that callback without a title.
+                    if let Some(title) = okp_core::jellyfin::direct_play_title(&url) {
+                        options.push(("force-media-title", title));
+                    } else if !okp_core::jellyfin::is_unavailable_playlist_stream(&url) {
+                        return Err("Open this video again from the Jellyfin library.".into());
+                    }
+                    options.extend_from_slice(&self.jellyfin_options);
+                    options.extend(okp_core::jellyfin::initial_tracks(&url));
+                }
                 url
             }
         };
+        self.cancel_active_youtube_streams(true);
         self.mpv
             .load_with_file_options(&target, &options)
             .map_err(|error| error.to_string())
+    }
+
+    fn current_playback_fraction(&self) -> Option<f64> {
+        let playback = self.mpv.observed_playback_state();
+        let pos = playback.time_pos?;
+        let dur = playback.duration?;
+        (pos.is_finite() && dur.is_finite() && dur > 0.0 && pos > 0.5)
+            .then(|| (pos / dur).clamp(0.0, 0.995))
+    }
+
+    fn cancel_active_youtube_streams(&self, save_position: bool) {
+        let uris = {
+            let mut guard = self
+                .active_youtube_uris
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        if !uris.is_empty() {
+            if save_position {
+                okp_core::youtube_stream::cancel_handoffs_with_position(
+                    &uris,
+                    self.current_playback_fraction(),
+                );
+            } else {
+                okp_core::youtube_stream::cancel_handoffs(&uris);
+            }
+        }
+    }
+
+    fn replace_active_youtube_streams(&self, uris: Vec<String>) {
+        let previous = {
+            let mut guard = self
+                .active_youtube_uris
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *guard, uris)
+        };
+        if !previous.is_empty() {
+            okp_core::youtube_stream::cancel_handoffs(&previous);
+        }
     }
 
     fn presentation(&self) -> std::sync::MutexGuard<'_, PresentationMeter> {
@@ -369,6 +513,258 @@ impl MpvEngine {
 
     fn renderer(&self) -> std::sync::MutexGuard<'_, Option<OpenGlRenderer>> {
         self.renderer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// libmpv's custom stream callback does not identify the source as a network
+/// stream. Keep a seekable packet cache for arrows in both directions, scoped
+/// to this load. No disk spool or initial wait to fill the buffer.
+fn jellyfin_cache_options(startup: &[(String, String)]) -> Vec<(&'static str, String)> {
+    [
+        ("cache", "yes"),
+        ("cache-secs", "20"),
+        ("demuxer-max-bytes", "134217728"),     // 128 MiB ahead
+        ("demuxer-max-back-bytes", "67108864"), // 64 MiB behind
+        ("cache-pause-initial", "no"),
+        ("cache-on-disk", "no"),
+    ]
+    .into_iter()
+    .filter(|(name, _)| *name == "cache-on-disk" || !startup.iter().any(|(key, _)| key == name))
+    .map(|(name, value)| (name, value.to_owned()))
+    .collect()
+}
+
+/// Let mpv buffer before the clock begins and when it restarts after a
+/// seek. The threshold is media time, so a warm seek incurs no fixed wait.
+/// Keep the demuxer's read-ahead and back buffer, including user limits.
+pub(crate) fn youtube_cache_options(startup: &[(String, String)]) -> Vec<(&'static str, String)> {
+    let configured = |name: &str| {
+        startup
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    if configured("cache") == Some("no") {
+        return Vec::new();
+    }
+    let mut options = Vec::new();
+    if configured("cache").is_none() {
+        options.push(("cache", "yes".to_owned()));
+    }
+    if configured("cache-pause") != Some("no") {
+        if configured("cache-pause-initial").is_none() {
+            options.push(("cache-pause-initial", "yes".to_owned()));
+        }
+        if configured("cache-pause-wait").is_none() {
+            options.push(("cache-pause-wait", "1".to_owned()));
+        }
+    }
+    options
+}
+
+pub(crate) fn youtube_stream_options(startup: &[(String, String)]) -> Vec<(&'static str, String)> {
+    [
+        ("demuxer-max-bytes", "134217728"),     // 128 MiB ahead
+        ("demuxer-max-back-bytes", "67108864"), // 64 MiB behind
+        ("cache-on-disk", "no"),
+    ]
+    .into_iter()
+    .filter(|(name, _)| *name == "cache-on-disk" || !startup.iter().any(|(key, _)| key == name))
+    .map(|(name, value)| (name, value.to_owned()))
+    .collect()
+}
+
+fn is_okpyt_allowed_url(url: &str) -> bool {
+    okp_core::youtube_stream::is_eligible_stream_url(url)
+        || (cfg!(test) && okp_core::youtube_stream::is_test_loopback_stream_url(url))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolved_engine_target(
+    resolved: &ResolvedUrlStream,
+    youtube_options: &[(&'static str, String)],
+    youtube_stream_options: &[(&'static str, String)],
+    options: &mut Vec<(&'static str, String)>,
+    resume_from: Option<f64>,
+    cache_scope: Option<&str>,
+    mpv_version: Option<&str>,
+    probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+) -> (String, Vec<String>) {
+    let eligible_video = resolved.is_youtube_vod() && is_okpyt_allowed_url(&resolved.media_url);
+    let eligible_audio = resolved
+        .audio_url
+        .as_deref()
+        .is_none_or(is_okpyt_allowed_url);
+    if eligible_video && eligible_audio {
+        options.extend_from_slice(youtube_options);
+        options.extend_from_slice(youtube_stream_options);
+        let private = cache_scope.is_none();
+        let (probed_video, probed_audio) = if !private {
+            probed.map_or((None, None), |tracks| (tracks.video, tracks.audio))
+        } else {
+            (None, None)
+        };
+        let spec_cache_scope = cache_scope.map(str::to_owned);
+        let resume_fraction = cache_scope
+            .and(resume_from)
+            .zip(resolved.duration)
+            .and_then(|(pos, dur)| {
+                (pos.is_finite() && dur.is_finite() && dur > 0.0 && pos > 0.5)
+                    .then(|| (pos / dur).clamp(0.0, 0.995))
+            });
+        let video_uri = okp_core::youtube_stream::register_handoff_with_probe(
+            okp_core::youtube_stream::StreamSpec {
+                url: resolved.media_url.clone(),
+                user_agent: resolved.user_agent.clone(),
+                referrer: resolved.referrer.clone(),
+                content_length: resolved.media_content_length,
+                is_audio: false,
+                private,
+                ext_hint: resolved.media_ext.clone(),
+                cache_scope: spec_cache_scope.clone(),
+                resume_fraction,
+                allow_test_loopback: cfg!(test),
+            },
+            probed_video,
+        );
+        if let Some(audio) = &resolved.audio_url {
+            if resolved.title.is_none() {
+                options.push(("force-media-title", "YouTube".to_owned()));
+            }
+            // Only the generated EDL on runtimes that restrict callbacks needs
+            // this per-file override. Keep nested lavf protocols disabled.
+            if okp_mpv::edl_restricts_callbacks(mpv_version) {
+                options.push(("load-unsafe-playlists", "yes".to_owned()));
+            }
+            options.push(("demuxer-lavf-o", "protocol_whitelist=okp_none".to_owned()));
+            let audio_uri = okp_core::youtube_stream::register_handoff_with_probe(
+                okp_core::youtube_stream::StreamSpec {
+                    url: audio.clone(),
+                    user_agent: resolved.user_agent.clone(),
+                    referrer: resolved.referrer.clone(),
+                    content_length: resolved.audio_content_length,
+                    is_audio: true,
+                    private,
+                    ext_hint: resolved.audio_ext.clone(),
+                    cache_scope: spec_cache_scope,
+                    resume_fraction,
+                    allow_test_loopback: cfg!(test),
+                },
+                probed_audio,
+            );
+            let target = format!(
+                "edl://!no_clip;!no_chapters;%{}%{video_uri};!new_stream;!no_clip;!no_chapters;%{}%{audio_uri}",
+                video_uri.len(),
+                audio_uri.len()
+            );
+            return (target, vec![video_uri, audio_uri]);
+        }
+        if resolved.title.is_none() {
+            options.push(("force-media-title", "YouTube".to_owned()));
+        }
+        return (video_uri.clone(), vec![video_uri]);
+    }
+    if resolved.is_youtube_vod() {
+        options.extend_from_slice(youtube_stream_options);
+    }
+    (
+        resolved_target(resolved, youtube_options, options),
+        Vec::new(),
+    )
+}
+
+fn resolved_target(
+    resolved: &ResolvedUrlStream,
+    youtube_options: &[(&'static str, String)],
+    options: &mut Vec<(&'static str, String)>,
+) -> String {
+    if resolved.is_youtube_vod() {
+        options.extend_from_slice(youtube_options);
+        if let Some(audio) = &resolved.audio_url {
+            // Never let mpv use the EDL with both signed URLs as a title.
+            if resolved.title.is_none() {
+                options.push(("force-media-title", "YouTube".to_owned()));
+            }
+            // mpv bases cache pauses on the main demuxer. With audio-file
+            // the video cache can be full while the separate audio stalls.
+            // Parallel EDL streams share one timeline demuxer. Byte-length
+            // quoting keeps URL punctuation out of the EDL grammar.
+            let video = &resolved.media_url;
+            return format!(
+                "edl://!no_clip;!no_chapters;%{}%{video};!new_stream;!no_clip;!no_chapters;%{}%{audio}",
+                video.len(),
+                audio.len()
+            );
+        }
+    } else if let Some(audio) = &resolved.audio_url {
+        options.push(("audio-file", audio.clone()));
+    }
+    resolved.media_url.clone()
+}
+
+pub(crate) struct ResolvedLoad {
+    pub(crate) target: String,
+    pub(crate) uris: Vec<String>,
+    pub(crate) held: bool,
+    pub(crate) options: Vec<(&'static str, String)>,
+}
+
+/// One transport and file-local option set for Session and shells which
+/// own their libmpv instance. No synchronous property reads on the UI thread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_resolved_load(
+    mpv: &Mpv,
+    resolved: &ResolvedUrlStream,
+    resume_from: Option<f64>,
+    cache_scope: Option<&str>,
+    mpv_version: Option<&str>,
+    probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+    check_guest: bool,
+    youtube_options: &[(&'static str, String)],
+    youtube_stream_options: &[(&'static str, String)],
+) -> ResolvedLoad {
+    let mut options: Vec<(&str, String)> = Vec::new();
+    let (target, registered_uris) = resolved_engine_target(
+        resolved,
+        youtube_options,
+        youtube_stream_options,
+        &mut options,
+        resume_from,
+        cache_scope,
+        mpv_version,
+        probed,
+    );
+    // Pause is an entry option. Queueing it after loadfile can already
+    // have sent samples from a refused guest stream to the audio output.
+    let held = check_guest
+        && cache_scope.is_some()
+        && !registered_uris.is_empty()
+        && !mpv.observed_playback_state().paused;
+    if held {
+        options.push(("pause", "yes".to_owned()));
+    }
+    if let Some(seconds) = resume_from {
+        options.push(("start", media_position(seconds).to_string()));
+    }
+    if let Some(title) = resolved.title.as_ref() {
+        options.push(("force-media-title", title.clone()));
+    }
+    if let Some(user_agent) = resolved.user_agent.as_ref() {
+        options.push(("user-agent", user_agent.clone()));
+    }
+    if let Some(referrer) = resolved.referrer.as_ref() {
+        options.push(("referrer", referrer.clone()));
+    }
+    // The stream URL has no chapters of its own: hand libmpv the page's.
+    if let Some(chapters) = resolved.chapters_ffmetadata() {
+        options.push(("chapters-file", format!("memory://{chapters}")));
+    }
+    ResolvedLoad {
+        target,
+        uris: registered_uris,
+        held,
+        options,
     }
 }
 
@@ -401,6 +797,10 @@ fn engine_options(config: &SessionConfig) -> Vec<(String, String)> {
 }
 
 impl Engine for MpvEngine {
+    fn open_paused(&self, source: &MediaSource, seconds: f64) -> Result<Option<i64>, String> {
+        self.open(source, Some(seconds), true)
+    }
+
     fn forward(&self, command: &Command, request_id: u64) -> Result<Option<i64>, String> {
         let engine = &self.mpv;
         let result = match command {
@@ -408,11 +808,14 @@ impl Engine for MpvEngine {
                 source,
                 resume_from,
                 ..
-            } => return self.open(source, *resume_from),
+            } => return self.open(source, *resume_from, false),
             // `load_with_file_options` runs `loadfile` synchronously, so `Close`
             // must also stop synchronously or a queued async `stop` races an
             // immediate reopen (for example reopening a cached replay after close).
-            Command::Close {} => engine.stop_sync(),
+            Command::Close {} => {
+                self.cancel_active_youtube_streams(true);
+                engine.stop_sync()
+            }
             Command::SetPaused { paused } => engine.command_async_with_userdata(
                 &["set", "pause", if *paused { "yes" } else { "no" }],
                 request_id,
@@ -481,7 +884,10 @@ impl Engine for MpvEngine {
             | Command::CancelUrlOpen { .. } => {
                 return Err("the session handles URL resolver commands".to_owned());
             }
-            Command::HandleLink { .. }
+            Command::RestoreQueue {}
+            | Command::DiscardQueueResume {}
+            | Command::CloseForQuit {}
+            | Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
             | Command::SetUriSchemeHandling { .. }
             | Command::ReplayCache { .. } => {
@@ -535,12 +941,69 @@ impl Engine for MpvEngine {
         &self,
         resolved: &ResolvedUrlStream,
         resume_from: Option<f64>,
-    ) -> Result<Option<i64>, String> {
-        crate::url_resolve::load_resolved_mpv(&self.mpv, resolved, resume_from)
+        private: bool,
+    ) -> Result<(Option<i64>, String), String> {
+        self.forward_resolved_url_with_probe(resolved, resume_from, private, None)
+    }
+
+    fn start_resolved_url(
+        &self,
+        resolved: &ResolvedUrlStream,
+        resume_from: Option<f64>,
+        private: bool,
+        probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+        check_guest: bool,
+    ) -> Result<(Option<i64>, String, bool), String> {
+        self.cancel_active_youtube_streams(true);
+        let ResolvedLoad {
+            target,
+            uris: registered_uris,
+            held,
+            options,
+        } = prepare_resolved_load(
+            &self.mpv,
+            resolved,
+            resume_from,
+            (!private).then_some(self.cache_scope.as_str()),
+            self.mpv_version.as_deref(),
+            probed,
+            check_guest,
+            &self.youtube_options,
+            &self.youtube_stream_options,
+        );
+        self.mpv.set_media_source(None);
+        if !registered_uris.is_empty() {
+            self.replace_active_youtube_streams(registered_uris);
+        }
+        okp_core::open_trace::mark("mpv loadfile");
+        match self.mpv.load_with_file_options(&target, &options) {
+            Ok(entry) => Ok((entry, target, held)),
+            Err(error) => {
+                self.cancel_active_youtube_streams(false);
+                Err(error.to_string())
+            }
+        }
+    }
+
+    fn youtube_handoff_refusal(&self) -> Option<u16> {
+        let uris = self
+            .active_youtube_uris
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if uris.is_empty() {
+            return None;
+        }
+        okp_core::youtube_stream::handoff_refusal(&uris)
+    }
+
+    fn release_guest_start(&self) -> Result<(), String> {
+        self.mpv
+            .set_paused(false)
             .map_err(|error| error.to_string())
     }
 
     fn stop_for_resolution(&self) {
+        self.cancel_active_youtube_streams(true);
         let _ = self.mpv.stop_sync();
     }
 
@@ -557,6 +1020,25 @@ impl Engine for MpvEngine {
         self.mpv
             .command_async_with_userdata(&["audio-add", path, flag, title], 0)
             .map_err(|error| error.to_string())
+    }
+
+    fn select_jellyfin_audio(
+        &self,
+        track: &okp_core::jellyfin::AudioChoice,
+        request_id: u64,
+    ) -> Result<(), String> {
+        self.mpv
+            .command_async_with_userdata(
+                &[
+                    "audio-add",
+                    &track.uri,
+                    "cached",
+                    &track.title,
+                    &track.language,
+                ],
+                request_id,
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn set_audio_graph(&self, graph: &str) -> Result<(), String> {
@@ -578,6 +1060,18 @@ impl Engine for MpvEngine {
         crate::seek_details::toggle_mpv_ab_loop(&self.mpv).map_err(|error| error.to_string())
     }
 
+    fn set_ab_loop(&self, start: f64, end: f64) -> Result<(), String> {
+        // The pump may still be delivering the previous clear when the user
+        // has just set A. Check mpv itself before changing either endpoint.
+        let current = self.mpv.ab_loop_state().map_err(|e| e.to_string())?;
+        if current.a.is_some() || current.b.is_some() {
+            return Err("Clear the active A–B loop before rehearsing".to_owned());
+        }
+        self.mpv
+            .set_ab_loop(start, end)
+            .map_err(|error| error.to_string())
+    }
+
     fn clear_ab_loop(&self) -> Result<AbLoopState, String> {
         self.mpv
             .clear_ab_loop()
@@ -588,6 +1082,14 @@ impl Engine for MpvEngine {
     fn screenshot_raw(&self, include_subtitles: bool, request_id: u64) -> Result<(), String> {
         self.mpv
             .screenshot_raw_async_with_userdata(include_subtitles, request_id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn preload_jellyfin_subtitle(&self, path: &str, language: &str) -> Result<(), String> {
+        // Unlike an explicit Add Subtitle, this must not turn captions on
+        // or replace a subtitle already selected by the viewer.
+        self.mpv
+            .command_async_with_userdata(&["sub-add", path, "auto", "Jellyfin", language], 0)
             .map_err(|error| error.to_string())
     }
 
@@ -684,6 +1186,7 @@ impl Engine for MpvEngine {
             subtitle_scale: Some(engine.observed_subtitle_scale()),
             secondary_subtitle_id,
             buffering: diagnostics.paused_for_cache,
+            waiting_for_playback: diagnostics.seeking || diagnostics.core_idle,
             buffering_percent: diagnostics.cache_buffering_state,
             tracks,
             chapters: engine.observed_chapters(),
@@ -841,6 +1344,96 @@ mod tests {
     use okp_core::app::AppIdentity;
 
     #[test]
+    fn only_finite_youtube_pages_get_the_vod_cache_and_parallel_streams() {
+        let mut stream = okp_core::url_resolver::parse_yt_dlp_json(
+            r#"{"duration":60,"url":"https://cdn.example/movie.mp4"}"#,
+            "https://youtu.be/fixture0001",
+        )
+        .unwrap();
+        let cache = youtube_cache_options(&[]);
+        let mut options = Vec::new();
+        assert_eq!(
+            resolved_target(&stream, &cache, &mut options),
+            stream.media_url
+        );
+        assert!(options.contains(&("cache-pause-initial", "yes".into())));
+        assert!(!options.iter().any(|(name, _)| *name == "pause"));
+
+        let audio = "https://cdn.example/track.m4a";
+        stream.audio_url = Some(audio.to_owned());
+        options.clear();
+        let target = resolved_target(&stream, &cache, &mut options);
+        assert!(target.starts_with("edl://"));
+        assert!(options.contains(&("force-media-title", "YouTube".into())));
+        assert!(!options.iter().any(|(name, _)| *name == "audio-file"));
+
+        for (page, live, duration) in [
+            ("https://youtube.com/live/fixture0001", true, Some(60.0)),
+            ("https://youtu.be/fixture0001", false, None),
+            ("https://youtube.com.example/watch", false, Some(60.0)),
+        ] {
+            stream.original_url = page.into();
+            stream.is_live = live;
+            stream.duration = duration;
+            options.clear();
+            assert_eq!(
+                resolved_target(&stream, &cache, &mut options),
+                stream.media_url
+            );
+            assert_eq!(options, [("audio-file", audio.to_owned())]);
+        }
+    }
+
+    #[test]
+    fn youtube_cache_respects_explicit_startup_choices() {
+        assert!(youtube_cache_options(&[("cache".into(), "no".into())]).is_empty());
+        assert_eq!(
+            youtube_cache_options(&[("cache-pause".into(), "no".into())]),
+            [("cache", "yes".to_owned())]
+        );
+        let options = youtube_cache_options(&[
+            ("cache".into(), "auto".into()),
+            ("cache-pause-wait".into(), "0.5".into()),
+            ("demuxer-max-bytes".into(), "4000000".into()),
+        ]);
+        assert_eq!(options, [("cache-pause-initial", "yes".to_owned())]);
+        assert!(
+            youtube_cache_options(&[
+                ("cache".into(), "yes".into()),
+                ("cache-pause-initial".into(), "no".into()),
+                ("cache-pause-wait".into(), "2".into()),
+            ])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn jellyfin_buffers_both_directions_without_spooling_or_delaying_startup() {
+        let options = jellyfin_cache_options(&[]);
+        for (name, value) in [
+            ("cache", "yes"),
+            ("cache-secs", "20"),
+            ("demuxer-max-bytes", "134217728"),
+            ("demuxer-max-back-bytes", "67108864"),
+            ("cache-pause-initial", "no"),
+            ("cache-on-disk", "no"),
+        ] {
+            assert!(options.contains(&(name, value.to_owned())));
+        }
+        let tuned = jellyfin_cache_options(&[
+            ("cache".into(), "no".into()),
+            ("demuxer-max-bytes".into(), "8388608".into()),
+            ("cache-on-disk".into(), "yes".into()),
+        ]);
+        assert!(
+            !tuned
+                .iter()
+                .any(|(name, _)| matches!(*name, "cache" | "demuxer-max-bytes"))
+        );
+        assert!(tuned.contains(&("cache-on-disk", "no".into())));
+    }
+
+    #[test]
     fn shell_options_follow_and_override_the_session_defaults() {
         let config = SessionConfig {
             schema_version: crate::protocol::SCHEMA_VERSION,
@@ -879,4 +1472,103 @@ mod tests {
             "absolute+exact"
         );
     }
+
+    #[test]
+    fn youtube_vod_direct_streams_wrap_into_okpyt_edl_while_manifests_and_other_hosts_keep_original_url()
+     {
+        let vod = okp_core::url_resolver::parse_yt_dlp_json(
+            r#"{"duration":60,"requested_formats":[
+                {"url":"https://v1.googlevideo.com/videoplayback?itag=299","vcodec":"avc1","acodec":"none","ext":"mp4","filesize":1000},
+                {"url":"https://v2.googlevideo.com/videoplayback?itag=140","vcodec":"none","acodec":"mp4a","ext":"m4a","filesize":500}
+            ]}"#,
+            "https://youtu.be/fixture0001",
+        )
+        .unwrap();
+        let cache = youtube_cache_options(&[]);
+        let stream = youtube_stream_options(&[]);
+        let mut options = Vec::new();
+        let (target, uris) = resolved_engine_target(
+            &vod,
+            &cache,
+            &stream,
+            &mut options,
+            None,
+            None,
+            Some("mpv 0.41.0"),
+            None,
+        );
+        assert!(target.starts_with("edl://"));
+        assert!(target.contains("okpyt://"));
+        assert_eq!(uris.len(), 2);
+        okp_core::youtube_stream::cancel_handoffs(&uris);
+        assert!(options.contains(&("load-unsafe-playlists", "yes".into())));
+        assert!(options.contains(&("demuxer-lavf-o", "protocol_whitelist=okp_none".into())));
+        assert!(options.contains(&("demuxer-max-bytes", "134217728".into())));
+        assert!(options.contains(&("demuxer-max-back-bytes", "67108864".into())));
+        assert!(options.contains(&("cache-on-disk", "no".into())));
+
+        for version in [Some("mpv 0.36.0"), Some("0.39.0"), None] {
+            options.clear();
+            let (_, uris) = resolved_engine_target(
+                &vod,
+                &cache,
+                &stream,
+                &mut options,
+                None,
+                None,
+                version,
+                None,
+            );
+            okp_core::youtube_stream::cancel_handoffs(&uris);
+            assert!(!options.iter().any(|(k, _)| *k == "load-unsafe-playlists"));
+        }
+        let hls = okp_core::url_resolver::parse_yt_dlp_json(
+            r#"{"duration":60,"url":"https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8"}"#,
+            "https://youtu.be/fixture0001",
+        )
+        .unwrap();
+        options.clear();
+        let (hls_target, hls_uris) = resolved_engine_target(
+            &hls,
+            &cache,
+            &stream,
+            &mut options,
+            None,
+            Some("scope-a"),
+            Some("mpv 0.41.0"),
+            None,
+        );
+        assert_eq!(hls_target, hls.media_url);
+        assert!(hls_uris.is_empty());
+        assert!(!hls_target.contains("okpyt://"));
+        assert!(!options.iter().any(|(k, _)| *k == "load-unsafe-playlists"));
+        assert!(!options.iter().any(|(k, _)| *k == "demuxer-lavf-o"));
+
+        let arbitrary = okp_core::url_resolver::parse_yt_dlp_json(
+            r#"{"duration":60,"requested_formats":[
+                {"url":"https://cdn.example.invalid/googlevideo.com/v.mp4","vcodec":"avc1","acodec":"none","ext":"mp4","filesize":1000},
+                {"url":"https://cdn.example.invalid/googlevideo.com/a.m4a","vcodec":"none","acodec":"mp4a","ext":"m4a","filesize":500}
+            ]}"#,
+            "https://youtu.be/fixture0001",
+        )
+        .unwrap();
+        options.clear();
+        let (arb_target, arb_uris) = resolved_engine_target(
+            &arbitrary,
+            &cache,
+            &stream,
+            &mut options,
+            None,
+            Some("scope-a"),
+            Some("mpv 0.41.0"),
+            None,
+        );
+        assert!(arb_uris.is_empty());
+        assert!(!arb_target.contains("okpyt://"));
+        assert!(!options.iter().any(|(k, _)| *k == "load-unsafe-playlists"));
+        assert!(!options.iter().any(|(k, _)| *k == "demuxer-lavf-o"));
+    }
 }
+
+#[cfg(test)]
+mod youtube_vod;

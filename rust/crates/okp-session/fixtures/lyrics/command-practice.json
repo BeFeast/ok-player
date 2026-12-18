@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "command": {
+    "lyrics": {
+      "action": {
+        "practice": {
+          "generation": 7,
+          "role": "a",
+          "hints": "fade"
+        }
+      }
+    }
+  }
+}

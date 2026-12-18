@@ -1,10 +1,8 @@
 import AppKit
 
-enum AppearanceSelection: String, Codable {
-    case light, auto
-}
+typealias AppearanceSelection = AppearanceTheme
 
-enum AppearanceTheme: String, Codable {
+enum AppearanceTheme: String, Codable, CaseIterable {
     case light, dark, auto
 
     var appearanceOverride: NSAppearance? {
@@ -19,16 +17,27 @@ enum AppearanceTheme: String, Codable {
 enum SettingsPage: String, Codable {
     case appearance, playback, subtitles, video, audio, shortcuts, integration, updates, advanced, about
 
+    var tint: NSColor {
+        switch self {
+        case .appearance: return .systemOrange
+        case .playback, .updates: return .systemBlue
+        case .video, .integration: return .systemIndigo
+        case .subtitles: return .systemTeal
+        case .audio: return .systemPink
+        case .shortcuts, .advanced, .about: return .secondaryLabelColor
+        }
+    }
+
     var symbol: String {
         switch self {
-        case .appearance: return "sun.max"
-        case .playback: return "play"
-        case .subtitles: return "captions.bubble"
+        case .appearance: return "sun.max.fill"
+        case .playback: return "play.circle"
+        case .subtitles: return "captions.bubble.fill"
         case .video: return "display"
-        case .audio: return "speaker.wave.2"
+        case .audio: return "speaker.wave.2.fill"
         case .shortcuts: return "keyboard"
         case .integration: return "link"
-        case .updates: return "square.and.arrow.down"
+        case .updates: return "arrow.down.circle"
         case .advanced: return "curlybraces"
         case .about: return "info.circle"
         }

@@ -178,6 +178,7 @@ struct ActiveReplayDownload {
     staging: ReplayCacheStaging,
     control: Arc<DownloadControl>,
     worker: Option<JoinHandle<()>>,
+    yielded: bool,
 }
 
 /// Replay cache runtime: policy, lazy storage, background `yt-dlp` downloads,
@@ -540,6 +541,16 @@ impl SessionReplayCache {
         self.last_notice = Some("Cached replay unavailable — streaming instead".to_owned());
     }
 
+    /// Relinquish bandwidth without waiting for the worker on the session
+    /// thread. A user's explicit cancel retains its normal notification.
+    pub(crate) fn yield_to_playback(&mut self) {
+        if let Some(active) = self.active.as_mut()
+            && active.control.cancel()
+        {
+            active.yielded = true;
+        }
+    }
+
     /// Cancel an active background download, returning true if one was running.
     pub fn cancel_active(&mut self) -> bool {
         let Some(active) = self.active.as_ref() else {
@@ -790,11 +801,26 @@ impl SessionReplayCache {
     }
 
     fn has_cached_entry(&self, url: &str, format_selector: Option<&str>) -> bool {
-        let Some(cache) = self.cache.as_ref() else {
-            return false;
-        };
-        cache.contains_for_format(&replay_source_key(url), format_selector)
-            || cache.contains_for_format(url, format_selector)
+        self.cached_path(url, format_selector).is_some()
+    }
+
+    /// A non-pinning, read-only lookup for chapter decoders. It never starts a
+    /// download. A subsequent Clear may remove the file before decoding.
+    pub fn preview_path(&self, url: &str, format_selector: Option<&str>) -> Option<PathBuf> {
+        if self.private_session || !self.enabled {
+            return None;
+        }
+        self.cached_path(url, format_selector)
+    }
+
+    fn cached_path(&self, url: &str, format_selector: Option<&str>) -> Option<PathBuf> {
+        let cache = self.cache.as_ref()?;
+        let key = replay_source_key(url);
+        cache.preview_path(&key, format_selector).or_else(|| {
+            (key != url)
+                .then(|| cache.preview_path(url, format_selector))
+                .flatten()
+        })
     }
 
     fn open_cache(&mut self) -> Option<&ReplayCache> {
@@ -950,6 +976,7 @@ impl SessionReplayCache {
                     staging,
                     control,
                     worker: Some(worker),
+                    yielded: false,
                 });
                 self.candidate = None;
                 self.status = InternalStatus::Downloading { percent: None };
@@ -1030,8 +1057,13 @@ impl SessionReplayCache {
                         MediaDownloadOutcome::Cancelled => {
                             self.abandon(active.staging);
                             self.status = InternalStatus::Idle;
-                            self.last_notice = Some("Replay download canceled".to_owned());
-                            notices.push("Replay download canceled".to_owned());
+                            if active.yielded {
+                                self.last_notice =
+                                    Some("Replay skipped to protect playback".into());
+                            } else {
+                                self.last_notice = Some("Replay download canceled".to_owned());
+                                notices.push("Replay download canceled".to_owned());
+                            }
                         }
                         MediaDownloadOutcome::Rejected(reason) => {
                             self.abandon(active.staging);
@@ -1243,6 +1275,7 @@ mod tests {
             staging: previous,
             control: Arc::new(DownloadControl::default()),
             worker: None,
+            yielded: false,
         });
         cache.source_changed();
         cache.offer_stream(url.into(), 7, None);

@@ -264,17 +264,18 @@ pub(crate) fn project_stage(
     let lrc_lines: Vec<lrc::LrcLine> = view
         .lines
         .iter()
-        .map(|line| lrc::LrcLine {
-            time_seconds: line.time_seconds,
-            text: line.text.clone(),
-            words: line
-                .words
-                .iter()
-                .map(|word| lrc::LrcWord {
-                    time_seconds: word.time_seconds,
-                    text: word.text.clone(),
-                })
-                .collect(),
+        .map(|line| {
+            lrc::LrcLine::from_words(
+                line.time_seconds,
+                line.text.clone(),
+                line.words
+                    .iter()
+                    .map(|word| lrc::LrcWord {
+                        time_seconds: word.time_seconds,
+                        text: word.text.clone(),
+                    })
+                    .collect(),
+            )
         })
         .collect();
 

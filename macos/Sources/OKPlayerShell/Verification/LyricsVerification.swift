@@ -387,10 +387,19 @@ extension VerifyRun {
 
             // 3) Private Session suppresses online lookup completely (zero network requests).
             _ = client.dispatch(.history(action: .setPrivate(enabled: true)))
+            try await wait("Private Session closed the previous track and Lyrics") {
+                client.store.privateSession && self.snapshot.source == nil && self.app.history.showsWelcome &&
+                    !lyrics.isShown && panel.isHidden && panel.displayedState == .unavailable
+            }
             app.application(NSApp, open: [miss])
+            try await wait("private track opened in Compact Music") {
+                self.snapshot.source?.location == miss.path && music.isActive && lyrics.canToggle &&
+                    (self.snapshot.status == .playing || self.snapshot.status == .paused)
+            }
+            controls.lyrics.performClick(nil)
             try await wait("private session hides online lookup control") {
-                self.snapshot.source?.location == miss.path &&
-                    panel.displayedSource?.location == miss.path &&
+                self.snapshot.source?.location == miss.path && lyrics.isShown && controls.lyricsShown &&
+                    !panel.isHidden && panel.displayedSource?.location == miss.path &&
                     panel.displayedState == .missing &&
                     panel.displayed.privateSession &&
                     !panel.displayed.canLookupOnline &&
@@ -398,11 +407,11 @@ extension VerifyRun {
             }
             let rejected = lyrics.requestOnlineLookup()
             if case .rejected(let reason, _) = rejected, reason == .unavailable {
-                // Expected privacy refusal.
+                interactionChecks.append(["name": "lyrics-private-lookup", "rejection": reason.rawValue,
+                                          "panel_visible": lyrics.isShown, "lookup_hidden": panel.lookupButton.isHidden])
             } else {
                 recordLyricsFailure("lyrics_lookup:private_session_block")
             }
-            _ = client.dispatch(.history(action: .setPrivate(enabled: false)))
 
         case .capture:
             guard let name = step.name, let expected = step.expect else {
@@ -415,6 +424,12 @@ extension VerifyRun {
             if lyrics.isShown || !panel.isHidden || panel.displayedState != .unavailable ||
                 !panel.syncedRowButtons.isEmpty || !panel.plainRowLabels.isEmpty {
                 recordLyricsFailure("lyrics_lookup:close_cleanup")
+            }
+            // Leaving Private Session also closes media. Exercise File > Close
+            // Media on the active private track before restoring normal mode.
+            _ = client.dispatch(.history(action: .setPrivate(enabled: false)))
+            try await wait("normal session restored after Close Media") {
+                !client.store.privateSession && self.snapshot.source == nil && self.app.history.showsWelcome
             }
 
         default:

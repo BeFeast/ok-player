@@ -79,6 +79,7 @@ pub struct SubtitleValue {
 /// subtitle delay and size asked for.
 #[derive(Debug, Default)]
 pub(crate) struct TrackState {
+    pub(crate) pending_audio_request: Option<u64>,
     /// The engine's last report of the current media's tracks.
     details: Vec<okp_mpv::Track>,
     /// The delay asked for and not yet reported.
@@ -214,6 +215,7 @@ impl TrackState {
             }
             // The delay and secondary selection belong to one file; the next starts from libmpv's.
             Command::Open { .. } | Command::Close {} => {
+                self.pending_audio_request = None;
                 self.asked_delay = None;
                 self.asked_secondary_id = None;
                 self.observed_secondary_id = None;
@@ -234,6 +236,26 @@ impl TrackState {
         let mut audio: Vec<TrackChoice> = of_kind(TrackKind::Audio)
             .map(|track| self.choice(track, None))
             .collect();
+        // Unopened translations are menu choices, not fictitious libmpv tracks.
+        // Once selected, the engine's real track takes the place of the offer.
+        if let Some(source) = &snapshot.source
+            && matches!(snapshot.status, Status::Playing | Status::Paused)
+        {
+            for choice in okp_core::jellyfin::audio_choices(&source.location) {
+                if self.details.iter().any(|t| {
+                    t.kind == okp_mpv::TrackKind::Audio
+                        && t.external_filename.as_deref() == Some(choice.uri.as_str())
+                }) {
+                    continue;
+                }
+                audio.push(TrackChoice {
+                    id: Some(choice.id),
+                    label: format!("{} · Jellyfin", choice.title),
+                    selected: false,
+                    audio_detail: Some("Jellyfin".to_owned()),
+                });
+            }
+        }
         disambiguate(&mut audio, true);
         let has_primary = subtitle_tracks::has_primary_subtitle(
             of_kind(TrackKind::Subtitle).map(|track| (track.id, track.selected)),

@@ -235,7 +235,7 @@ fn file_url_path(rest: &str, flavor: PathFlavor) -> Result<OsString, Reason> {
     os_string_from_bytes(bytes)
 }
 
-fn check_path_syntax(path: &OsStr, flavor: PathFlavor) -> Result<(), Reason> {
+pub(crate) fn check_path_syntax(path: &OsStr, flavor: PathFlavor) -> Result<(), Reason> {
     match flavor {
         PathFlavor::Posix => check_posix_path(path.as_encoded_bytes()),
         PathFlavor::Windows => check_windows_path(path.to_str().ok_or(Reason::NonUtf8Path)?),
