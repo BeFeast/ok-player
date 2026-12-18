@@ -5586,10 +5586,46 @@ mod tests {
             live_path.clone()
         ]));
 
-        // Dropping the listener leaves the socket file on disk with no daemon listening.
         drop(listener);
-        assert!(live_path.exists());
-        assert!(!any_unix_socket_reachable(&[missing, live_path]));
+
+        // A stale socket file: a socket inode with no listener behind it. It is
+        // created by binding a socket that never calls listen(), rather than by
+        // dropping a listener: other tests in this binary spawn child processes
+        // concurrently, and a child forked before exec holds a copy of the
+        // listener fd, keeping it accepting connections after drop (#1348).
+        let stale_path = dir.join("stale-pipewire-0");
+        bind_unix_socket_without_listening(&stale_path);
+        assert!(stale_path.exists());
+        assert!(!any_unix_socket_reachable(&[missing, stale_path]));
+    }
+
+    /// Creates a Unix stream socket file at `path` that never accepts connections.
+    #[cfg(target_os = "linux")]
+    fn bind_unix_socket_without_listening(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: plain libc socket calls on a zero-initialised sockaddr_un; the
+        // path length is checked against sun_path (leaving the NUL terminator)
+        // and the fd is closed before returning.
+        unsafe {
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            assert!(bytes.len() < addr.sun_path.len(), "socket path too long");
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+                *dst = *src as libc::c_char;
+            }
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            let rc = libc::bind(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            );
+            let bind_error = std::io::Error::last_os_error();
+            libc::close(fd);
+            assert_eq!(rc, 0, "bind {}: {bind_error}", path.display());
+        }
     }
 
     #[test]
