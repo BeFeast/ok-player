@@ -81,6 +81,15 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 14px;
         }
 
+        window.okp-player-window.tiled,
+        window.okp-player-window.is-tiled,
+        window.okp-player-window.tiled .okp-root,
+        window.okp-player-window.is-tiled .okp-root {
+            border-radius: 0;
+            box-shadow: none;
+            outline: none;
+        }
+
         window.okp-player-window.is-compact-mode,
         window.okp-player-window.is-compact-mode .okp-root {
             /* Keep in sync with COMPACT_SHELL_CORNER_RADIUS in mpv_bridge.rs:
@@ -114,21 +123,24 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-player-window-controls {
             min-height: 42px;
+            padding-right: 8px;
             background: transparent;
         }
 
         .okp-player-window-controls button,
         button.okp-player-window-control {
-            min-width: 46px;
-            min-height: 42px;
+            min-width: 32px;
+            min-height: 30px;
+            margin: 6px 2px;
             padding: 0;
             border: none;
-            border-radius: 0;
+            border-radius: 8px;
             background: transparent;
             box-shadow: none;
             color: rgba(255, 255, 255, 0.84);
             font-size: 15px;
             font-weight: 400;
+            transition: background-color 140ms ease, color 140ms ease;
         }
 
         .okp-window-media-icon {
@@ -162,18 +174,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-player-window-controls button:hover,
         button.okp-player-window-control:hover {
-            background: rgba(255, 255, 255, 0.12);
+            background: rgba(255, 255, 255, 0.14);
             color: rgba(255, 255, 255, 0.96);
-        }
-
-        label.okp-player-window-control-glyph {
-            color: rgba(255, 255, 255, 0.86);
-            font-size: 15px;
-            font-weight: 400;
-        }
-
-        button.okp-player-window-control:hover label.okp-player-window-control-glyph {
-            color: rgba(255, 255, 255, 0.98);
         }
 
         .okp-player-window-controls button:active,
@@ -262,6 +264,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: rgba(255, 255, 255, 0.72);
             font-size: 10.5px;
             font-weight: 700;
+            letter-spacing: 0.08em;
         }
 
         .okp-loading-state {
@@ -337,6 +340,26 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: rgba(255, 255, 255, 0.08);
             border-color: rgba(255, 255, 255, 0.08);
             color: rgba(255, 255, 255, 0.34);
+        }
+
+        button.okp-error-primary:hover,
+        button.okp-error-secondary:hover {
+            opacity: 0.92;
+        }
+
+        button.okp-error-secondary:hover {
+            background: rgba(255, 255, 255, 0.14);
+        }
+
+        button.okp-error-primary:active,
+        button.okp-error-secondary:active {
+            opacity: 0.82;
+        }
+
+        button.okp-error-primary:focus-visible,
+        button.okp-error-secondary:focus-visible {
+            outline: 2px solid @okp_dark_focus;
+            outline-offset: 2px;
         }
 
         .okp-media-state-text {
@@ -505,7 +528,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             min-width: 0;
             min-height: 4px;
             border: none;
-            border-radius: 0 0 0 8px;
+            border-radius: 999px;
             background: @okp_dark_accent;
         }
 
@@ -889,11 +912,12 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         button.okp-recent-card {
             min-width: 194px;
-            padding: 0;
+            padding: 6px;
             border: none;
-            border-radius: 8px;
+            border-radius: 14px;
             background: transparent;
             box-shadow: none;
+            transition: background-color 140ms ease;
         }
 
         button.okp-recents-history-button {
@@ -952,7 +976,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             min-width: 0;
             min-height: 4px;
             border: none;
-            border-radius: 0 0 8px 8px;
+            border-radius: 999px;
             background: rgba(255, 255, 255, 0.30);
         }
 
@@ -1166,7 +1190,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-history-result-caption,
         .okp-history-bucket {
             margin-top: 20px;
-            padding: 0 12px 8px;
+            padding: 0 0 8px 0;
             font-size: 11px;
             font-weight: 600;
         }
@@ -1536,14 +1560,15 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 10px;
             background: transparent;
             box-shadow: none;
-            color: rgba(255, 255, 255, 0.42);
-            font-size: 18px;
-            font-weight: 600;
+            color: rgba(255, 255, 255, 0.44);
+            font-size: 20px;
+            font-weight: 500;
+            transition: background-color 160ms ease, color 160ms ease;
         }
 
         button.okp-lyrics-line:hover {
             background: rgba(255, 255, 255, 0.06);
-            color: rgba(255, 255, 255, 0.72);
+            color: rgba(255, 255, 255, 0.78);
         }
 
         button.okp-lyrics-line.is-gap {
@@ -1553,8 +1578,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
         button.okp-lyrics-line.is-active {
             background: transparent;
             color: #ffffff;
-            font-size: 21px;
-            font-weight: 780;
+            font-size: 20px;
+            font-weight: 700;
         }
 
         button.okp-lyrics-line.is-active:hover {
@@ -3826,19 +3851,19 @@ pub(crate) const OKP_STYLESHEET: &str = "
             min-height: 16px;
             margin-bottom: 6px;
             padding: 7px 10px;
-            border-radius: 7px;
+            border-radius: 8px;
             background: @okp_light_surface;
-            border: 1px solid rgba(0, 0, 0, 0.09);
+            border: 1px solid @okp_light_border_subtle;
             box-shadow: none;
-            color: rgba(0, 0, 0, 0.40);
-            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
-            font-size: 12px;
+            color: @okp_light_text;
+            font-size: 12.5px;
             font-weight: 400;
         }
 
-        entry.okp-settings-search:focus {
-            border-color: alpha(@okp_light_focus, 0.68);
-            box-shadow: 0 0 0 1px alpha(@okp_light_focus, 0.18);
+        entry.okp-settings-search:focus,
+        entry.okp-settings-search:focus-within {
+            border-color: alpha(@okp_light_focus, 0.78);
+            box-shadow: 0 0 0 2px alpha(@okp_light_focus, 0.16);
         }
 
         /* The Windows rail states the distance from the magnifier to the query outright:
@@ -3919,8 +3944,9 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-settings-nav-row.is-selected {
-            background: alpha(@okp_light_accent, 0.12);
-            box-shadow: inset 3px 0 0 @okp_light_accent;
+            background: alpha(@okp_light_accent, 0.13);
+            box-shadow: none;
+            border-radius: 10px;
             color: @okp_light_link;
             font-weight: 600;
         }
@@ -3986,7 +4012,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-settings-page {
-            padding: 28px 44px 28px 24px;
+            padding: 24px 28px 28px 28px;
         }
 
         .okp-settings-content {
@@ -3994,7 +4020,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-about-pane {
-            padding: 28px 44px 0 24px;
+            padding: 24px 28px 0 28px;
             background: @okp_light_canvas;
         }
 
@@ -4269,11 +4295,12 @@ pub(crate) const OKP_STYLESHEET: &str = "
            matching border. That keeps grouped settings from reading as
            card-inside-card clutter. */
         .okp-settings-switch-row {
-            min-height: 42px;
-            padding: 10px;
-            border-radius: 8px;
-            background: @okp_light_surface;
-            border: 1px solid rgba(0, 0, 0, 0.05);
+            min-height: 44px;
+            padding: 8px 2px;
+            border-radius: 0;
+            background: transparent;
+            border: none;
+            border-bottom: 1px solid alpha(@okp_light_border_subtle, 0.72);
         }
 
         .okp-settings-state-pill {
@@ -4757,9 +4784,10 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         window.okp-settings-window.is-dark .okp-settings-nav-row.is-selected {
-            background: alpha(@okp_dark_accent, 0.16);
-            box-shadow: inset 3px 0 0 @okp_dark_accent;
-            color: @okp_dark_link;
+            background: alpha(@okp_dark_accent, 0.18);
+            box-shadow: none;
+            border-radius: 10px;
+            color: @okp_dark_accent;
         }
 
         window.okp-settings-window.is-dark .okp-settings-footer-rule {
@@ -4861,7 +4889,13 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: rgba(255, 255, 255, 0.42);
         }
 
-        window.okp-settings-window.is-dark .okp-settings-switch-row,
+        window.okp-settings-window.is-dark .okp-settings-switch-row {
+            background: transparent;
+            border: none;
+            border-bottom: 1px solid alpha(@okp_dark_border_subtle, 0.65);
+            color: @okp_dark_text;
+        }
+
         window.okp-settings-window.is-dark button.okp-settings-track-row,
         window.okp-settings-window.is-dark .okp-info-track-row,
         window.okp-settings-window.is-dark button.okp-shortcut-chip,
@@ -5342,48 +5376,50 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         button.okp-top-capsule-button,
-        togglebutton.okp-top-capsule-button {
+        button.toggle.okp-top-capsule-button {
             min-width: 28px;
-            min-height: 26px;
+            min-height: 28px;
             padding: 0;
             margin: 0 1px;
             border: none;
             border-radius: 999px;
             background: transparent;
             box-shadow: none;
-            transition: background 120ms ease, color 120ms ease;
+            transition: background-color 140ms ease, color 140ms ease;
         }
 
         .is-light button.okp-top-capsule-button,
-        .is-light togglebutton.okp-top-capsule-button { color: @okp_light_text_muted; }
+        .is-light button.toggle.okp-top-capsule-button { color: @okp_light_text_muted; }
         .is-dark button.okp-top-capsule-button,
-        .is-dark togglebutton.okp-top-capsule-button { color: @okp_dark_text_muted; }
+        .is-dark button.toggle.okp-top-capsule-button { color: @okp_dark_text_muted; }
 
         .is-light button.okp-top-capsule-button:hover,
-        .is-light togglebutton.okp-top-capsule-button:hover {
+        .is-light button.toggle.okp-top-capsule-button:hover {
             background: alpha(@okp_light_text, 0.07);
             color: @okp_light_text;
         }
 
         .is-dark button.okp-top-capsule-button:hover,
-        .is-dark togglebutton.okp-top-capsule-button:hover {
+        .is-dark button.toggle.okp-top-capsule-button:hover {
             background: alpha(@okp_dark_text, 0.09);
             color: @okp_dark_text;
         }
 
-        .is-light togglebutton.okp-top-capsule-button.is-active {
+        .is-light button.toggle.okp-top-capsule-button.is-active,
+        .is-light button.toggle.okp-top-capsule-button:checked {
             background: @okp_light_selected;
             color: @okp_light_link;
         }
 
-        .is-dark togglebutton.okp-top-capsule-button.is-active {
+        .is-dark button.toggle.okp-top-capsule-button.is-active,
+        .is-dark button.toggle.okp-top-capsule-button:checked {
             background: @okp_dark_selected;
             color: @okp_dark_accent;
         }
 
         button.okp-top-nav-icon-button {
-            min-width: 30px;
-            min-height: 30px;
+            min-width: 28px;
+            min-height: 28px;
             padding: 0;
             margin: 0 2px;
             border: none;
@@ -5470,18 +5506,18 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .is-dark .okp-home-hero-eyebrow { color: @okp_dark_text_muted; }
 
         .is-light .okp-home-hero-title {
-            font-family: 'Liberation Serif', Georgia, serif;
-            font-size: 38px;
-            font-weight: 500;
-            letter-spacing: -0.5px;
+            font-family: inherit;
+            font-size: 36px;
+            font-weight: 700;
+            letter-spacing: -0.025em;
             color: @okp_light_text;
         }
 
         .is-dark .okp-home-hero-title {
-            font-family: 'Adwaita Sans', 'Liberation Sans', sans-serif;
-            font-size: 38px;
-            font-weight: 720;
-            letter-spacing: -0.6px;
+            font-family: inherit;
+            font-size: 36px;
+            font-weight: 700;
+            letter-spacing: -0.025em;
             color: @okp_dark_text;
         }
 
@@ -5771,8 +5807,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-root.is-light.has-video-scrim .okp-player-window-controls button,
-        .okp-root.is-light.has-video-scrim button.okp-player-window-control,
-        .okp-root.is-light.has-video-scrim label.okp-player-window-control-glyph {
+        .okp-root.is-light.has-video-scrim button.okp-player-window-control {
             color: #ffffff;
         }
 
@@ -5825,8 +5860,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-root.is-light:not(.has-video-scrim) .okp-player-window-controls button,
-        .okp-root.is-light:not(.has-video-scrim) button.okp-player-window-control,
-        .okp-root.is-light:not(.has-video-scrim) label.okp-player-window-control-glyph {
+        .okp-root.is-light:not(.has-video-scrim) button.okp-player-window-control {
             color: @okp_light_text;
         }
 
@@ -6541,6 +6575,457 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-up-next-panel scrollbar slider {
             background: rgba(255, 255, 255, 0.24);
         }
+
+        /* ===== Omarchy / Hyprland Unified Design System Overrides ===== */
+        .okp-root, .okp-settings-window, popover {
+            font-family: 'Adwaita Sans', 'Inter', 'Cantarell', 'Noto Sans', sans-serif;
+        }
+
+        /* Remove mouse-click dashed GTK4 focus rings; keep crisp keyboard focus-visible rings. */
+        .okp-root button:focus,
+        .okp-root menubutton > button:focus,
+        .okp-root button.toggle:focus,
+        .okp-settings-window button:focus,
+        popover.okp-track-popover button:focus,
+        popover.okp-browse-popover button:focus {
+            outline: none;
+        }
+
+        .is-light button:focus-visible,
+        .is-light menubutton > button:focus-visible,
+        window.okp-settings-window.is-light button:focus-visible {
+            outline: 2px solid alpha(@okp_light_focus, 0.72);
+            outline-offset: 2px;
+        }
+
+        .is-dark button:focus-visible,
+        .is-dark menubutton > button:focus-visible,
+        window.okp-settings-window.is-dark button:focus-visible,
+        .okp-up-next-panel button:focus-visible,
+        popover.okp-track-popover.is-cinema button:focus-visible {
+            outline: 2px solid alpha(@okp_dark_focus, 0.78);
+            outline-offset: 2px;
+        }
+
+        /* Slim translucent pill scrollbars without black GTK overshoot glow. */
+        .okp-idle-canvas scrollbar,
+        .okp-idle-canvas scrollbar trough,
+        .okp-lyrics-surface scrollbar,
+        .okp-lyrics-surface scrollbar trough,
+        .okp-up-next-panel scrollbar,
+        .okp-up-next-panel scrollbar trough,
+        window.okp-settings-window scrollbar,
+        window.okp-settings-window scrollbar trough {
+            background: transparent;
+            border: none;
+            box-shadow: none;
+        }
+
+        .okp-idle-canvas scrollbar slider,
+        .okp-lyrics-surface scrollbar slider,
+        .okp-up-next-panel scrollbar slider,
+        window.okp-settings-window scrollbar slider {
+            min-width: 5px;
+            min-height: 5px;
+            border-radius: 999px;
+            margin: 2px;
+        }
+
+        .okp-idle-canvas.is-light scrollbar slider,
+        window.okp-settings-window.is-light scrollbar slider {
+            background: alpha(@okp_light_text, 0.22);
+        }
+
+        .okp-idle-canvas.is-dark scrollbar slider,
+        window.okp-settings-window.is-dark scrollbar slider {
+            background: alpha(@okp_dark_text, 0.24);
+        }
+
+        .okp-idle-canvas overshoot,
+        .okp-lyrics-surface overshoot,
+        .okp-up-next-panel overshoot,
+        window.okp-settings-window overshoot {
+            background: none;
+        }
+
+        /* Reset GTK4 default 3px FlowBoxChild padding & focus outline. */
+        .okp-music-grid-host > flowboxchild,
+        .okp-stage-controls > flowboxchild {
+            padding: 0;
+            border: none;
+            background: transparent;
+            outline: none;
+        }
+
+        /* Tabular numerals across dynamic readouts. */
+        .okp-recent-time-left,
+        .okp-home-hero-meta,
+        .okp-home-hero-state,
+        .okp-osc-media-meta,
+        .okp-karaoke-vocal-value,
+        .okp-speed-popover button.okp-track-row,
+        .okp-integration-state-pill,
+        .okp-about-row-value {
+            font-feature-settings: 'tnum';
+        }
+
+        /* Clean borderless Home Movie posters (single frame, no double/triple border). */
+        .okp-home-movie-poster {
+            border-radius: 10px;
+            border: 1px solid alpha(@okp_dark_border_subtle, 0.35);
+        }
+        .is-light .okp-home-movie-poster {
+            border-color: alpha(@okp_light_text, 0.10);
+            box-shadow: 0 3px 10px alpha(@okp_light_text, 0.10);
+        }
+        .is-dark .okp-home-movie-poster {
+            border-color: alpha(@okp_dark_text, 0.10);
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        }
+        .okp-home-movie-poster .okp-history-thumbnail-placeholder,
+        .okp-home-movie-poster .okp-home-movie-picture {
+            border: none;
+            border-radius: 0;
+        }
+
+        /* Interactive hover/active polish for Home hero & pills. */
+        button.okp-home-hero-button,
+        button.okp-home-show-all-pill,
+        button.okp-return-video-pill,
+        button.okp-history-filter-chip,
+        button.okp-home-history-heading,
+        menubutton.okp-home-hero-circle-button > button {
+            transition: background-color 140ms ease, opacity 140ms ease, border-color 140ms ease;
+        }
+        button.okp-home-hero-button:hover { opacity: 0.90; }
+        button.okp-home-hero-button:active { opacity: 0.80; }
+        .is-light button.okp-home-show-all-pill:hover,
+        .is-light menubutton.okp-home-hero-circle-button > button:hover,
+        .is-light button.okp-history-filter-chip:hover:not(.is-selected),
+        .is-light button.okp-return-video-pill:hover {
+            background: @okp_light_selected;
+            color: @okp_light_text;
+        }
+        .is-dark button.okp-home-show-all-pill:hover,
+        .is-dark menubutton.okp-home-hero-circle-button > button:hover,
+        .is-dark button.okp-history-filter-chip:hover:not(.is-selected),
+        .is-dark button.okp-return-video-pill:hover {
+            background: @okp_dark_selected;
+            color: @okp_dark_text;
+        }
+
+        /* Unified shell popovers (Browse menu, Home info/more, History actions). */
+        popover.okp-browse-popover > contents {
+            border-radius: 12px;
+            padding: 6px;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+        }
+        .is-light popover.okp-browse-popover > contents {
+            background: @okp_light_surface_raised;
+            border: 1px solid @okp_light_border_subtle;
+            color: @okp_light_text;
+        }
+        .is-dark popover.okp-browse-popover > contents {
+            background: @okp_dark_surface_raised;
+            border: 1px solid @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+        popover.okp-browse-popover separator {
+            margin: 4px 6px;
+        }
+        .is-light popover.okp-browse-popover separator { background: @okp_light_border_subtle; }
+        .is-dark popover.okp-browse-popover separator { background: @okp_dark_border_subtle; }
+        popover.okp-browse-popover button.okp-history-menu-action {
+            background: transparent;
+            border: none;
+            border-radius: 8px;
+            box-shadow: none;
+            transition: background-color 120ms ease;
+        }
+        .is-light popover.okp-browse-popover button.okp-history-menu-action { color: @okp_light_text; }
+        .is-dark popover.okp-browse-popover button.okp-history-menu-action { color: @okp_dark_text; }
+        .is-light popover.okp-browse-popover button.okp-history-menu-action:hover { background: @okp_light_selected; }
+        .is-dark popover.okp-browse-popover button.okp-history-menu-action:hover { background: @okp_dark_selected; }
+
+        /* Dark-mode History Covers/List toggle, divider, private switch & state button. */
+        .okp-idle-canvas.is-dark .okp-settings-segmented {
+            background: alpha(@okp_dark_text, 0.08);
+        }
+        .okp-idle-canvas.is-dark button.okp-settings-segment-button {
+            color: @okp_dark_text_muted;
+        }
+        .okp-idle-canvas.is-dark button.okp-settings-segment-button:hover {
+            background: alpha(@okp_dark_text, 0.08);
+        }
+        .okp-idle-canvas.is-dark button.okp-settings-segment-button.is-selected {
+            background: @okp_dark_surface_raised;
+            color: @okp_dark_text;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+        }
+        .okp-history-private-label {
+            font-size: 12.5px;
+            font-weight: 500;
+            margin: 0;
+        }
+        .is-light .okp-history-private-label { color: @okp_light_text_muted; }
+        .is-dark .okp-history-private-label { color: @okp_dark_text_muted; }
+        switch.okp-history-private-switch {
+            min-width: 40px;
+            min-height: 22px;
+            border-radius: 999px;
+            border: none;
+            box-shadow: none;
+        }
+        .is-light switch.okp-history-private-switch { background: alpha(@okp_light_text, 0.16); }
+        .is-dark switch.okp-history-private-switch { background: alpha(@okp_dark_text, 0.20); }
+        .is-light switch.okp-history-private-switch:checked { background: @okp_light_accent; }
+        .is-dark switch.okp-history-private-switch:checked { background: @okp_dark_accent; }
+        switch.okp-history-private-switch slider {
+            min-width: 18px;
+            min-height: 18px;
+            margin: 2px;
+            border-radius: 999px;
+            border: none;
+            background: #ffffff;
+            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+        }
+        .is-light .okp-history-divider { background: @okp_light_border_subtle; }
+        .is-dark .okp-history-divider { background: @okp_dark_border_subtle; }
+        .is-dark button.okp-history-state-button {
+            background: @okp_dark_accent;
+            color: @okp_dark_on_accent;
+        }
+
+        /* Cinema popovers (including right-click context menu and Up Next actions) & Drawer fixes. */
+        popover.okp-track-popover.is-cinema > contents,
+        popover.okp-track-popover.is-cinema contents {
+            background: @okp_dark_cinema_drawer_bg;
+            border: 1px solid @okp_dark_cinema_glass_border;
+            border-radius: 12px;
+            box-shadow: 0 18px 46px rgba(0, 0, 0, 0.56);
+            color: #ffffff;
+        }
+        popover.okp-track-popover.is-cinema .okp-track-popover-content,
+        popover.okp-track-popover.is-cinema .okp-track-popover-scroll,
+        popover.okp-track-popover.is-cinema .okp-up-next-actions-popover {
+            background: transparent;
+            border: none;
+            color: #ffffff;
+        }
+        popover.okp-track-popover.is-cinema .okp-track-popover-title,
+        popover.okp-track-popover.is-cinema button.okp-track-row,
+        popover.okp-track-popover.is-cinema button.okp-up-next-menu-action,
+        popover.okp-track-popover.is-cinema button.okp-scribe-row,
+        popover.okp-track-popover.is-cinema .okp-subtitle-action-icon {
+            color: rgba(255, 255, 255, 0.94);
+        }
+        popover.okp-track-popover.is-cinema .okp-track-group-title,
+        popover.okp-track-popover.is-cinema .okp-track-subgroup-title,
+        popover.okp-track-popover.is-cinema .okp-audio-track-detail,
+        popover.okp-track-popover.is-cinema .okp-track-empty,
+        popover.okp-track-popover.is-cinema .okp-subtitle-preset-status,
+        popover.okp-track-popover.is-cinema .okp-quick-preference-footer {
+            color: rgba(255, 255, 255, 0.66);
+        }
+        popover.okp-track-popover.is-cinema button.okp-track-row:hover,
+        popover.okp-track-popover.is-cinema button.okp-up-next-menu-action:hover,
+        popover.okp-track-popover.is-cinema button.okp-scribe-row:hover {
+            background: rgba(255, 255, 255, 0.09);
+            color: #ffffff;
+        }
+        popover.okp-track-popover.is-cinema button.okp-track-row.is-selected {
+            background: alpha(@okp_dark_accent, 0.22);
+            border-color: alpha(@okp_dark_accent, 0.36);
+            color: #ffffff;
+        }
+        popover.okp-track-popover.is-cinema .okp-track-check,
+        popover.okp-track-popover.is-cinema .okp-quick-delay-value,
+        popover.okp-track-popover.is-cinema .okp-scribe-icon,
+        popover.okp-track-popover.is-cinema .okp-scribe-spinner {
+            color: @okp_dark_accent;
+        }
+        popover.okp-track-popover.is-cinema .okp-subtitle-action-badge {
+            background: rgba(255, 255, 255, 0.12);
+            color: rgba(255, 255, 255, 0.90);
+        }
+        popover.okp-track-popover.is-cinema .okp-track-divider {
+            background: rgba(255, 255, 255, 0.12);
+        }
+        popover.okp-track-popover.is-cinema button.okp-quick-style-button,
+        popover.okp-track-popover.is-cinema button.okp-quick-delay-button {
+            background: rgba(255, 255, 255, 0.09);
+            color: rgba(255, 255, 255, 0.94);
+        }
+        popover.okp-track-popover.is-cinema button.okp-quick-style-button:hover,
+        popover.okp-track-popover.is-cinema button.okp-quick-delay-button:hover {
+            background: rgba(255, 255, 255, 0.16);
+        }
+
+        /* Higher-specificity fix so played Up Next rows dim properly over white label default. */
+        .okp-up-next-panel .okp-up-next-row.is-behind .okp-up-next-file {
+            color: rgba(255, 255, 255, 0.48);
+        }
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current,
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-row.is-current {
+            border-color: transparent;
+        }
+        .okp-root.is-light .okp-up-next-panel .okp-chapter-current-rail {
+            background: @okp_dark_accent;
+        }
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current .okp-chapter-thumb {
+            border-color: alpha(@okp_dark_accent, 0.72);
+        }
+
+        /* Karaoke vocal slider & lyrics button states. */
+        scale.okp-karaoke-vocal-scale { padding: 4px 0; }
+        scale.okp-karaoke-vocal-scale trough { min-height: 4px; border: none; border-radius: 999px; background: rgba(255, 255, 255, 0.22); }
+        scale.okp-karaoke-vocal-scale highlight { min-height: 4px; border: none; border-radius: 999px; background: @okp_dark_accent; }
+        scale.okp-karaoke-vocal-scale slider { min-width: 14px; min-height: 14px; margin: -5px; border-radius: 999px; border: none; background: #ffffff; }
+        button.okp-lyrics-tool-button:disabled { opacity: 0.36; background: transparent; border-color: transparent; }
+
+        /* Video top nav pill: sleek frosted hairline. */
+        .okp-root.is-light .okp-video-nav-group,
+        .okp-root.is-dark .okp-video-nav-group {
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
+        }
+
+        /* Settings shared entries, dropdowns (with styled popovers) & missing dark overrides. */
+        entry.okp-settings-entry,
+        passwordentry.okp-settings-entry {
+            min-height: 32px;
+            padding: 0 10px;
+            border-radius: 8px;
+            font-size: 13px;
+            box-shadow: none;
+        }
+        window.okp-settings-window.is-light entry.okp-settings-entry,
+        window.okp-settings-window.is-light passwordentry.okp-settings-entry {
+            background: @okp_light_canvas;
+            border: 1px solid @okp_light_border_subtle;
+            color: @okp_light_text;
+        }
+        window.okp-settings-window.is-dark entry.okp-settings-entry,
+        window.okp-settings-window.is-dark passwordentry.okp-settings-entry {
+            background: @okp_dark_canvas;
+            border: 1px solid @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+        window.okp-settings-window.is-light entry.okp-settings-entry:focus-within,
+        window.okp-settings-window.is-light passwordentry.okp-settings-entry:focus-within {
+            border-color: @okp_light_focus;
+        }
+        window.okp-settings-window.is-dark entry.okp-settings-entry:focus-within,
+        window.okp-settings-window.is-dark passwordentry.okp-settings-entry:focus-within {
+            border-color: @okp_dark_focus;
+        }
+        dropdown.okp-settings-dropdown > button {
+            min-height: 32px;
+            padding: 0 12px;
+            border-radius: 8px;
+            font-size: 12.5px;
+            font-weight: 500;
+            box-shadow: none;
+        }
+        window.okp-settings-window.is-light dropdown.okp-settings-dropdown > button {
+            background: @okp_light_surface_raised;
+            border: 1px solid @okp_light_border_subtle;
+            color: @okp_light_text;
+        }
+        window.okp-settings-window.is-dark dropdown.okp-settings-dropdown > button {
+            background: @okp_dark_surface_raised;
+            border: 1px solid @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+        dropdown.okp-settings-dropdown popover > contents {
+            border-radius: 12px;
+            padding: 6px;
+            box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
+        }
+        window.okp-settings-window.is-light dropdown.okp-settings-dropdown popover > contents {
+            background: @okp_light_surface_raised;
+            border: 1px solid @okp_light_border_subtle;
+            color: @okp_light_text;
+        }
+        window.okp-settings-window.is-dark dropdown.okp-settings-dropdown popover > contents {
+            background: @okp_dark_surface_raised;
+            border: 1px solid @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+        dropdown.okp-settings-dropdown popover listview > row {
+            border-radius: 7px;
+            padding: 6px 10px;
+        }
+        window.okp-settings-window.is-light dropdown.okp-settings-dropdown popover listview > row:selected {
+            background: @okp_light_selected;
+            color: @okp_light_link;
+        }
+        window.okp-settings-window.is-dark dropdown.okp-settings-dropdown popover listview > row:selected {
+            background: @okp_dark_selected;
+            color: @okp_dark_accent;
+        }
+
+        window.okp-settings-window.is-dark .okp-about-card,
+        window.okp-settings-window.is-dark .okp-update-action-surface {
+            background: @okp_dark_surface;
+            border-color: @okp_dark_border_subtle;
+        }
+        window.okp-settings-window.is-dark .okp-settings-button:disabled {
+            background: alpha(@okp_dark_text, 0.05);
+            border-color: alpha(@okp_dark_text, 0.06);
+            color: alpha(@okp_dark_text_muted, 0.45);
+        }
+        window.okp-settings-window.is-dark button.okp-about-check-button {
+            background: @okp_dark_surface_raised;
+            border-color: @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+        window.okp-settings-window.is-dark button.okp-about-check-button:hover {
+            background: @okp_dark_selected;
+        }
+        window.okp-settings-window.is-dark button.okp-update-primary-button {
+            background: @okp_dark_accent;
+            border-color: @okp_dark_accent;
+            color: @okp_dark_on_accent;
+        }
+        window.okp-settings-window.is-dark button.okp-screenshot-format-button.is-selected,
+        window.okp-settings-window.is-dark button.okp-settings-track-row.is-selected {
+            background: @okp_dark_selected;
+            color: @okp_dark_accent;
+        }
+        window.okp-settings-window.is-dark button.okp-shortcut-chip.is-empty,
+        window.okp-settings-window.is-dark button.okp-shortcut-chip.is-capturing,
+        window.okp-settings-window.is-dark button.okp-shortcut-chip.is-conflict {
+            color: @okp_dark_text;
+        }
+        window.okp-settings-window.is-dark button.okp-shortcut-reset:disabled {
+            color: alpha(@okp_dark_text_muted, 0.35);
+        }
+        window.okp-settings-window.is-dark scale.okp-settings-scale trough {
+            background: alpha(@okp_dark_text, 0.16);
+        }
+        window.okp-settings-window.is-dark .okp-empty-state-icon,
+        window.okp-settings-window.is-dark .okp-empty-state-text {
+            color: @okp_dark_text_muted;
+        }
+        window.okp-settings-window.is-dark textview.okp-mpv-conf-editor text selection {
+            background: @okp_dark_selected;
+            color: @okp_dark_text;
+        }
+        window.okp-settings-window.is-dark .okp-sub-adjust-label,
+        window.okp-settings-window.is-dark .okp-sub-adjust-unit {
+            color: @okp_dark_text_muted;
+        }
+        window.okp-settings-window.is-dark .okp-sub-adjust-entry {
+            background: @okp_dark_canvas;
+            border-color: @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+        window.okp-settings-window.is-dark .okp-sub-adjust-button {
+            background: @okp_dark_surface_raised;
+            border-color: @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
         ";
 
 /// The complete application stylesheet: the colour roles generated from
@@ -6824,7 +7309,7 @@ mod tests {
     fn playback_chrome_keeps_the_canonical_redlines() {
         for required in [
             "min-height: 42px;",
-            "min-width: 46px;",
+            "min-width: 32px;",
             "border-radius: 14px;",
             "background: rgba(22, 22, 25, 0.50);",
             "background: rgba(22, 22, 25, 0.60);",

@@ -692,6 +692,7 @@ where
     let state_label = gtk::Label::new(Some(if active { "On" } else { "Off" }));
     state_label.add_css_class("okp-settings-state-pill");
     state_label.set_valign(gtk::Align::Center);
+    state_label.set_visible(false);
     row.append(&state_label);
 
     let toggle = settings_switch_button(active, title);
@@ -1137,6 +1138,7 @@ pub(crate) fn settings_audio_normalization_row(
     let state_label = gtk::Label::new(Some(if active { "On" } else { "Off" }));
     state_label.add_css_class("okp-settings-state-pill");
     state_label.set_valign(gtk::Align::Center);
+    state_label.set_visible(false);
     row.append(&state_label);
 
     let toggle = settings_switch_button(active, "Loudness normalization");
@@ -1436,6 +1438,7 @@ pub(crate) fn settings_hwdec_row(
     let state_label = gtk::Label::new(Some(if enabled { "On" } else { "Off" }));
     state_label.add_css_class("okp-settings-state-pill");
     state_label.set_valign(gtk::Align::Center);
+    state_label.set_visible(false);
     row.append(&state_label);
 
     let toggle = settings_switch_button(enabled, "Hardware decode");
@@ -2216,10 +2219,13 @@ pub(crate) fn settings_youtube_access_section(
                             IntegrationStatus::Warning,
                         ),
                     },
-                    YoutubeCookiesSource::Browser => {
-                        let name = st.settings.youtube_cookies_browser().unwrap_or("Browser");
-                        (format!("Browser · {name}"), IntegrationStatus::Good)
-                    }
+                    YoutubeCookiesSource::Browser => match st.settings.youtube_cookies_browser() {
+                        Some(name) => (format!("Browser · {name}"), IntegrationStatus::Good),
+                        None => (
+                            "Browser not selected".to_owned(),
+                            IntegrationStatus::Warning,
+                        ),
+                    },
                     YoutubeCookiesSource::Off => {
                         ("Guest only".to_owned(), IntegrationStatus::Warning)
                     }
@@ -2271,14 +2277,16 @@ pub(crate) fn settings_youtube_access_section(
         .map(|(_, label)| *label)
         .collect();
     let browser_dropdown = gtk::DropDown::from_strings(&browser_labels);
+    browser_dropdown.add_css_class("okp-settings-dropdown");
     browser_dropdown
         .update_property(&[gtk::accessible::Property::Label("YouTube cookies browser")]);
     let initial_browser_idx = initial_browser
         .as_deref()
         .and_then(|configured| {
-            SUPPORTED_COOKIE_BROWSERS
-                .iter()
-                .position(|(id, _)| id.eq_ignore_ascii_case(configured))
+            let prefix = configured.split(':').next().unwrap_or(configured);
+            SUPPORTED_COOKIE_BROWSERS.iter().position(|(id, _)| {
+                id.eq_ignore_ascii_case(configured) || id.eq_ignore_ascii_case(prefix)
+            })
         })
         .unwrap_or(0);
     browser_dropdown.set_selected(initial_browser_idx as u32);
@@ -2446,6 +2454,7 @@ pub(crate) fn settings_youtube_access_section(
     po_row.append(&po_label);
 
     let po_entry = gtk::Entry::new();
+    po_entry.add_css_class("okp-settings-entry");
     po_entry.set_hexpand(true);
     po_entry.set_visibility(false);
     po_entry.set_placeholder_text(Some(if has_po_token {
@@ -2470,6 +2479,7 @@ pub(crate) fn settings_youtube_access_section(
     visitor_row.append(&visitor_label);
 
     let visitor_entry = gtk::Entry::new();
+    visitor_entry.add_css_class("okp-settings-entry");
     visitor_entry.set_hexpand(true);
     visitor_entry.set_visibility(false);
     visitor_entry.set_placeholder_text(Some("Optional visitor data (paired with PO token)"));
@@ -2555,6 +2565,7 @@ pub(crate) fn settings_history_retention_row(
     let labels = HistoryRetention::ALL.map(HistoryRetention::label);
     let dropdown = gtk::DropDown::from_strings(&labels);
     dropdown.add_css_class("okp-history-retention");
+    dropdown.add_css_class("okp-settings-dropdown");
     dropdown.update_property(&[gtk::accessible::Property::Label("Keep history for")]);
     let selected = HistoryRetention::ALL
         .iter()

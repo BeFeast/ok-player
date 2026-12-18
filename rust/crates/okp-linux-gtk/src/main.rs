@@ -324,6 +324,8 @@ impl ShellUrlResolver {
             return;
         };
         self.0.set_data_dir(Some(data_home.join("ok-player")));
+        self.0.set_cache_dir(Some(thumbnails::cache_base()));
+        self.0.set_prewarm_managed_tools(true);
         self.0.set_release_source(source);
         self.0.configure_access(false, true);
     }

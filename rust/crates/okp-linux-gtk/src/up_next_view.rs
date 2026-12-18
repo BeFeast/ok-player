@@ -725,6 +725,8 @@ pub(crate) fn playlist_actions_popover(
     content.append(&clear_queue);
 
     let popover = gtk::Popover::new();
+    popover.add_css_class("okp-track-popover");
+    popover.add_css_class("is-cinema");
     popover.set_has_arrow(false);
     popover.set_child(Some(&content));
     popover

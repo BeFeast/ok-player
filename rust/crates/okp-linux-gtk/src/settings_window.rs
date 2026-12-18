@@ -1142,13 +1142,14 @@ pub(crate) fn draw_window_control_icon(
         color.blue().into(),
         color.alpha().into(),
     );
-    cr.set_line_width(1.0);
-    cr.set_line_cap(cairo::LineCap::Square);
+    cr.set_line_width(1.4);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
 
     match kind {
         WindowControlKind::Minimize => {
-            cr.move_to(1.0, 5.0);
-            cr.line_to(9.0, 5.0);
+            cr.move_to(1.5, 5.2);
+            cr.line_to(8.5, 5.2);
             let _ = cr.stroke();
         }
         WindowControlKind::Maximize => {
@@ -1156,15 +1157,14 @@ pub(crate) fn draw_window_control_icon(
             let _ = cr.stroke();
         }
         WindowControlKind::Restore => {
-            cr.rectangle(2.7, 1.5, 5.8, 5.8);
+            cr.rectangle(2.8, 1.5, 5.7, 5.7);
             let _ = cr.stroke();
-            cr.move_to(1.5, 2.8);
+            cr.move_to(1.5, 3.0);
             cr.line_to(1.5, 8.5);
-            cr.line_to(7.2, 8.5);
+            cr.line_to(7.0, 8.5);
             let _ = cr.stroke();
         }
         WindowControlKind::Close => {
-            cr.set_line_cap(cairo::LineCap::Round);
             cr.move_to(2.0, 2.0);
             cr.line_to(8.0, 8.0);
             cr.move_to(8.0, 2.0);

@@ -785,16 +785,74 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     }
 }
 
+fn persist_rotated_cookies_file(path: &Path, rotated: &[okp_core::youtube_access::WebCookie]) {
+    if rotated.is_empty() || !path.is_file() {
+        return;
+    }
+    let Ok(existing_raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut merged = okp_core::youtube_access::parse_netscape_cookie_text(&existing_raw);
+    for cookie in rotated {
+        if let Some(slot) = merged.iter_mut().find(|existing| {
+            existing.domain.eq_ignore_ascii_case(&cookie.domain)
+                && existing.path == cookie.path
+                && existing.name == cookie.name
+        }) {
+            *slot = cookie.clone();
+        } else {
+            merged.push(cookie.clone());
+        }
+    }
+    let text = okp_core::youtube_access::netscape_cookie_text(&merged);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
+    }
+    if std::io::Write::write_all(&mut tmp, text.as_bytes()).is_ok() {
+        let _ = tmp.persist(path);
+    }
+}
+
 pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
-    let (completion, playlist) = {
+    let (completion, playlist, rotated_cookies_target) = {
         let mut player = state.borrow_mut();
         if let Some(url) = player.url_resolver.take_refused() {
             reopen_url_for_retry(&mut player, url);
         }
         let completion = player.url_resolver.poll();
         let playlist = player.url_resolver.take_playlist();
-        (completion, playlist)
+        let mut rotated = Vec::new();
+        for event in player.url_resolver.take_access_events() {
+            if let okp_session::youtube_access::YoutubeAccessEvent::CookiesRotated { cookies } =
+                event
+            {
+                rotated.extend(cookies);
+            }
+        }
+        let rotated_cookies_target = (!rotated.is_empty()
+            && !player.private_session
+            && player.settings.youtube_cookies_source()
+                == okp_core::settings::YoutubeCookiesSource::File)
+            .then(|| {
+                player
+                    .settings
+                    .youtube_cookies_file()
+                    .map(|path| (path, rotated))
+            })
+            .flatten();
+        (completion, playlist, rotated_cookies_target)
     };
+    if let Some((path, rotated)) = rotated_cookies_target {
+        persist_rotated_cookies_file(&path, &rotated);
+    }
     if let Some(outcome) = playlist {
         let page = state.borrow().current_url.clone()?;
         let request_id = state.borrow().source_generation;

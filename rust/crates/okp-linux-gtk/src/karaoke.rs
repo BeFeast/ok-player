@@ -338,6 +338,8 @@ fn build_word_highlight_markup(
     active_word: Option<usize>,
 ) -> String {
     let mut out = String::new();
+    let accent = palette::active_surface_color("accent").hex();
+    let muted = palette::active_surface_color("textMuted").hex();
     for (idx, word) in words.iter().enumerate() {
         if idx > 0 {
             out.push(' ');
@@ -345,7 +347,7 @@ fn build_word_highlight_markup(
         let escaped = glib::markup_escape_text(&word.text);
         match active_word {
             Some(active) if idx == active => {
-                out.push_str("<span foreground=\"#4DE3D5\" weight=\"ultrabold\">");
+                out.push_str(&format!("<span foreground=\"{accent}\" weight=\"bold\">"));
                 out.push_str(&escaped);
                 out.push_str("</span>");
             }
@@ -355,7 +357,9 @@ fn build_word_highlight_markup(
                 out.push_str("</span>");
             }
             _ => {
-                out.push_str("<span foreground=\"#94A3B8\" weight=\"semibold\">");
+                out.push_str(&format!(
+                    "<span foreground=\"{muted}\" weight=\"semibold\">"
+                ));
                 out.push_str(&escaped);
                 out.push_str("</span>");
             }
@@ -415,23 +419,27 @@ pub(crate) fn settings_karaoke_service_section(
     section.append(&intro);
 
     let url_entry = gtk::Entry::new();
+    url_entry.add_css_class("okp-settings-entry");
     url_entry.set_placeholder_text(Some("https://karaoke.example.com"));
     url_entry.set_hexpand(true);
     let url_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     url_row.add_css_class("okp-settings-row");
     let url_label = gtk::Label::new(Some("Service URL"));
-    url_label.add_css_class("okp-settings-label");
+    url_label.add_css_class("okp-info-label");
+    url_label.set_width_chars(14);
     url_label.set_xalign(0.0);
     url_row.append(&url_label);
     url_row.append(&url_entry);
     section.append(&url_row);
 
     let token_entry = gtk::PasswordEntry::new();
+    token_entry.add_css_class("okp-settings-entry");
     token_entry.set_hexpand(true);
     let token_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     token_row.add_css_class("okp-settings-row");
     let token_label = gtk::Label::new(Some("Service token"));
-    token_label.add_css_class("okp-settings-label");
+    token_label.add_css_class("okp-info-label");
+    token_label.set_width_chars(14);
     token_label.set_xalign(0.0);
     token_row.append(&token_label);
     token_row.append(&token_entry);

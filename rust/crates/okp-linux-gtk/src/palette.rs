@@ -89,6 +89,11 @@ impl Rgb {
             f64::from(self.blue) / 255.0,
         )
     }
+
+    /// Six-digit `#RRGGBB` string for Pango markup.
+    pub(crate) fn hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.red, self.green, self.blue)
+    }
 }
 
 struct Palette {

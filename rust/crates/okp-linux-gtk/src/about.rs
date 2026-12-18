@@ -89,6 +89,7 @@ pub(crate) fn settings_about_section(
     );
 
     let feedback = gtk::Button::with_label("Send Feedback…");
+    feedback.add_css_class("okp-settings-button");
     feedback.set_halign(gtk::Align::Start);
     let player = parent.downgrade();
     let feedback_state = Rc::clone(&state);

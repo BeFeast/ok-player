@@ -1205,11 +1205,17 @@ pub(crate) fn subtitle_action_icon(kind: SubtitleActionIcon, muted: bool) -> gtk
     icon.add_css_class("okp-subtitle-action-icon");
     icon.set_content_width(16);
     icon.set_content_height(16);
-    icon.set_draw_func(move |_, cr, width, height| {
+    icon.set_draw_func(move |area, cr, width, height| {
         let width = f64::from(width);
         let height = f64::from(height);
-        let alpha = if muted { 0.34 } else { 0.78 };
-        cr.set_source_rgba(0.10, 0.12, 0.14, alpha);
+        let color = area.color();
+        let alpha = if muted { 0.42 } else { 0.90 };
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()) * alpha,
+        );
         cr.set_line_width(1.45);
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_join(cairo::LineJoin::Round);
@@ -1459,10 +1465,16 @@ pub(crate) fn quick_control_icon(kind: QuickControlIcon) -> gtk::DrawingArea {
     let icon = gtk::DrawingArea::new();
     icon.set_content_width(12);
     icon.set_content_height(12);
-    icon.set_draw_func(move |_, cr, width, height| {
+    icon.set_draw_func(move |area, cr, width, height| {
         let width = f64::from(width);
         let height = f64::from(height);
-        cr.set_source_rgba(0.10, 0.12, 0.14, 0.78);
+        let color = area.color();
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()) * 0.90,
+        );
         cr.set_line_width(1.35);
         cr.set_line_cap(cairo::LineCap::Round);
         match kind {

@@ -204,7 +204,14 @@ fn draw_timeline_rail(
     } else {
         fill_timeline_layer(cr, geometry.buffered, (trough_r, trough_g, trough_b, 0.42));
     }
-    let (red, green, blue) = palette::active_surface_color("accent").unit();
+    // The cinema OSC always sits over obsidian dark glass, so use the dark accent token
+    // when the shell is in light mode for crisp readability (especially Riviera Teal).
+    let accent = if palette::active_palette().is_dark() {
+        palette::active_surface_color("accent")
+    } else {
+        palette::color(palette::Scheme::Dark, "accent")
+    };
+    let (red, green, blue) = accent.unit();
     fill_timeline_layer(cr, geometry.played, (red, green, blue, 1.0));
 
     for mark in snapshot.marks {
@@ -365,6 +372,7 @@ impl VolumeControl {
         wick.set_content_width(VOLUME_WICK_WIDTH);
         wick.set_content_height(VOLUME_WICK_HEIGHT);
         wick.set_can_target(false);
+        wick.set_visible(false);
         let wick_model = Rc::clone(&model);
         wick.set_draw_func(move |_, cr, width, height| {
             draw_volume_wick(cr, width, height, wick_model.get());
@@ -1225,6 +1233,7 @@ pub(crate) fn build_controls(
     let elapsed_label = gtk::Label::new(Some("00:00"));
     elapsed_label.add_css_class("okp-time-label");
     elapsed_label.add_css_class("okp-elapsed-time");
+    elapsed_label.set_xalign(0.0);
 
     let next_button = gtk::Button::builder()
         .icon_name("okp-media-skip-forward-symbolic")
@@ -1328,6 +1337,7 @@ pub(crate) fn build_controls(
     let duration_label = gtk::Label::new(Some("-00:00"));
     duration_label.add_css_class("okp-time-label");
     duration_label.add_css_class("okp-remaining-time");
+    duration_label.set_xalign(1.0);
     duration_label.set_tooltip_text(Some("Show total time"));
     duration_label.set_can_target(true);
     let trailing_time_mode = Rc::new(Cell::new(time_code::TrailingTimeMode::Remaining));
@@ -1444,13 +1454,29 @@ pub(crate) fn build_controls(
             SIDE_PANEL_BOTTOM_INSET
         }
     }
-    up_next_revealer.set_margin_bottom(side_panel_bottom(
-        window.width().max(window.default_width()),
-    ));
+    up_next_revealer.set_margin_bottom(side_panel_bottom(if window.width() > 0 {
+        window.width()
+    } else {
+        window.default_width()
+    }));
     {
         let panel_rev = up_next_revealer.clone();
         window.connect_default_width_notify(move |win| {
-            panel_rev.set_margin_bottom(side_panel_bottom(win.width().max(win.default_width())));
+            let w = if win.width() > 0 {
+                win.width()
+            } else {
+                win.default_width()
+            };
+            panel_rev.set_margin_bottom(side_panel_bottom(w));
+        });
+        let panel_rev = up_next_revealer.clone();
+        window.connect_realize(move |win| {
+            if let Some(surface) = win.surface() {
+                let panel_rev = panel_rev.clone();
+                surface.connect_layout(move |_, width, _| {
+                    panel_rev.set_margin_bottom(side_panel_bottom(width));
+                });
+            }
         });
     }
     up_next_revealer.set_transition_duration(if playback_animations_enabled() {
@@ -1895,6 +1921,7 @@ pub(crate) fn connect_popover_chrome_pin(popover: &gtk::Popover, chrome: Rc<Chro
 
 pub(crate) fn prepare_track_popover(popover: &gtk::Popover, kind: PlayerPopoverKind) {
     popover.add_css_class("okp-track-popover");
+    popover.add_css_class("is-cinema");
     popover.add_css_class(kind.css_class());
     popover.set_has_arrow(false);
     popover.set_position(gtk::PositionType::Top);

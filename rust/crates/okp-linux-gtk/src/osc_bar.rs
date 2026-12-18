@@ -31,11 +31,11 @@ pub(crate) const SPACING: i32 = 8;
 /// three-row narrow layout.
 pub(crate) const NARROW_BREAKPOINT: i32 = 680;
 const WIDE_ROW1_HEIGHT: i32 = 24;
-const WIDE_ROW2_HEIGHT: i32 = 42;
+const WIDE_ROW2_HEIGHT: i32 = 44;
 const WIDE_ROW_GAP: i32 = 6;
 const NARROW_ROW1_HEIGHT: i32 = 34;
 const NARROW_ROW2_HEIGHT: i32 = 24;
-const NARROW_ROW3_HEIGHT: i32 = 40;
+const NARROW_ROW3_HEIGHT: i32 = 44;
 const NARROW_ROW_GAP: i32 = 6;
 const MEDIA_INFO_MAX_WIDTH: i32 = 340;
 const MEDIA_INFO_MIN_WIDTH: i32 = 96;
@@ -614,7 +614,7 @@ mod imp {
                 if *kind == VideoIIIKind::MediaInfo
                     && let Some(first) = child.first_child()
                 {
-                    first.set_visible(!layout.narrow);
+                    first.set_child_visible(!layout.narrow);
                 }
             }
 
@@ -639,14 +639,19 @@ mod imp {
                 } else {
                     placement.rect.x
                 };
-                let transform = gsk::Transform::new()
-                    .translate(&graphene::Point::new(x as f32, placement.rect.y as f32));
-                child.allocate(
-                    placement.rect.width,
-                    placement.rect.height,
-                    -1,
-                    Some(transform),
-                );
+                let (child_h, y) = if placement.kind == VideoIIIKind::Core(OscControlId::Play)
+                    || placement.kind == VideoIIIKind::Core(OscControlId::Timeline)
+                    || placement.kind == VideoIIIKind::MediaInfo
+                {
+                    (placement.rect.height, placement.rect.y)
+                } else {
+                    let (_, nat_h, _, _) = child.measure(gtk::Orientation::Vertical, -1);
+                    let h = nat_h.clamp(1, placement.rect.height);
+                    (h, placement.rect.y + (placement.rect.height - h) / 2)
+                };
+                let transform =
+                    gsk::Transform::new().translate(&graphene::Point::new(x as f32, y as f32));
+                child.allocate(placement.rect.width, child_h, -1, Some(transform));
                 if log_layout {
                     eprintln!(
                         "osc-layout: kind={:?} narrow={} x={} y={} width={} height={} bar_width={width} bar_height={height}",

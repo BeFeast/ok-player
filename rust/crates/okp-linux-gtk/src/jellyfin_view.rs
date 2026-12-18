@@ -15,9 +15,36 @@ use std::rc::Weak;
 const ARTWORK_BATCH: usize = 6;
 /// Quick Connect status reads, the same cadence the macOS shell uses.
 const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
-const COVER_WIDTH: i32 = 150;
-const COVER_HEIGHT: i32 = 222;
+const COVER_WIDTH: i32 = 154;
+const COVER_HEIGHT: i32 = 231;
+const ALBUM_COVER_SIZE: i32 = 154;
+const EPISODE_COVER_WIDTH: i32 = 216;
+const EPISODE_COVER_HEIGHT: i32 = 122;
 const HOME_MOVIE_LIMIT: usize = 10;
+
+fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
+    let kind = entry["kind"]
+        .as_str()
+        .or_else(|| entry["video"]["kind"].as_str())
+        .unwrap_or("");
+    if matches!(kind, "MusicAlbum" | "MusicArtist" | "Audio") || entry["artists"].is_array() {
+        (
+            ALBUM_COVER_SIZE,
+            ALBUM_COVER_SIZE,
+            "okp-audio-x-generic-symbolic",
+        )
+    } else if kind == "Episode" {
+        (
+            EPISODE_COVER_WIDTH,
+            EPISODE_COVER_HEIGHT,
+            "okp-video-x-generic-symbolic",
+        )
+    } else if entry["folder"] == true {
+        (COVER_WIDTH, COVER_HEIGHT, "okp-document-open-symbolic")
+    } else {
+        (COVER_WIDTH, COVER_HEIGHT, "okp-video-x-generic-symbolic")
+    }
+}
 
 /// What happened after a Library item started playing, so the surface can get out of the way.
 pub(crate) type PlayedHandler = Rc<dyn Fn(MediaLane)>;
@@ -286,6 +313,8 @@ impl LibrarySurface {
         page.append(&notice);
 
         let content = gtk::Stack::new();
+        content.set_hhomogeneous(false);
+        content.set_vhomogeneous(false);
         content.set_hexpand(true);
         content.set_vexpand(true);
         page.append(&content);
@@ -308,25 +337,28 @@ impl LibrarySurface {
         sign_in.append(&intro);
         let server_entry = gtk::Entry::new();
         server_entry.set_placeholder_text(Some("Server address (https://…)"));
-        server_entry.add_css_class("okp-music-search");
+        server_entry.add_css_class("okp-library-input");
         sign_in.append(&server_entry);
         let user_entry = gtk::Entry::new();
         user_entry.set_placeholder_text(Some("Username"));
-        user_entry.add_css_class("okp-music-search");
+        user_entry.add_css_class("okp-library-input");
         sign_in.append(&user_entry);
         let password_entry = gtk::PasswordEntry::new();
+        password_entry.set_property("placeholder-text", "Password");
         password_entry.set_show_peek_icon(true);
-        password_entry.add_css_class("okp-music-search");
+        password_entry.add_css_class("okp-library-input");
         sign_in.append(&password_entry);
         let keep_signed_in = gtk::CheckButton::with_label("Keep me signed in");
+        keep_signed_in.add_css_class("okp-library-checkbox");
         keep_signed_in.set_active(true);
         sign_in.append(&keep_signed_in);
         let sign_in_button = gtk::Button::with_label("Sign In");
-        sign_in_button.add_css_class("okp-music-play-album");
-        sign_in_button.add_css_class("suggested-action");
+        sign_in_button.add_css_class("okp-library-primary-btn");
+        sign_in_button.set_has_frame(false);
         sign_in.append(&sign_in_button);
         let quick_connect_button = gtk::Button::with_label("Use Quick Connect");
-        quick_connect_button.add_css_class("okp-music-back");
+        quick_connect_button.add_css_class("okp-library-secondary-btn");
+        quick_connect_button.set_has_frame(false);
         sign_in.append(&quick_connect_button);
         let quick_connect_code = gtk::Label::new(None);
         quick_connect_code.add_css_class("okp-library-quick-code");
@@ -336,23 +368,29 @@ impl LibrarySurface {
         sign_in.append(&quick_connect_code);
         content.add_named(&sign_in, Some("signin"));
 
-        // Browser: libraries sidebar beside the folder grid.
-        let browser = gtk::Paned::new(gtk::Orientation::Horizontal);
-        browser.set_position(230);
-        browser.set_shrink_start_child(false);
-        browser.set_resize_start_child(false);
-        let side = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        // Browser: compact fixed-width libraries sidebar beside the fluid content grid.
+        let browser = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        browser.set_hexpand(true);
+        browser.set_vexpand(true);
+        let side = gtk::Box::new(gtk::Orientation::Vertical, 8);
         side.add_css_class("okp-library-sidebar");
+        side.set_size_request(204, -1);
+        side.set_hexpand(false);
+        side.set_vexpand(true);
         let account_label = gtk::Label::new(None);
-        account_label.add_css_class("okp-music-albums-toggle");
+        account_label.add_css_class("okp-library-account-label");
         account_label.set_xalign(0.0);
+        account_label.set_width_chars(1);
+        account_label.set_max_width_chars(18);
         account_label.set_ellipsize(pango::EllipsizeMode::End);
         side.append(&account_label);
-        let sidebar_filter = gtk::SearchEntry::new();
+        let sidebar_filter = chrome_search_entry();
+        sidebar_filter.add_css_class("okp-library-sidebar-search");
         sidebar_filter.set_placeholder_text(Some("Filter libraries"));
+        sidebar_filter.set_width_chars(8);
+        sidebar_filter.set_max_width_chars(16);
         side.append(&sidebar_filter);
         let sidebar = gtk::ListBox::new();
-        sidebar.add_css_class("navigation-sidebar");
         sidebar.add_css_class("okp-library-roots");
         sidebar.set_selection_mode(gtk::SelectionMode::Single);
         let side_scroll = gtk::ScrolledWindow::new();
@@ -362,62 +400,75 @@ impl LibrarySurface {
         side_scroll.set_child(Some(&sidebar));
         side.append(&side_scroll);
         let sign_out = gtk::Button::with_label("Sign Out");
-        sign_out.add_css_class("okp-music-back");
+        sign_out.add_css_class("okp-library-signout");
+        sign_out.set_has_frame(false);
         side.append(&sign_out);
-        browser.set_start_child(Some(&side));
+        browser.append(&side);
 
         let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
         main.add_css_class("okp-music-grid-pane");
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        header.add_css_class("okp-music-header");
+        main.add_css_class("okp-library-main");
+        main.set_hexpand(true);
+        main.set_vexpand(true);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        header.add_css_class("okp-library-header");
         let back_button = gtk::Button::from_icon_name("okp-go-previous-symbolic");
-        back_button.add_css_class("okp-music-back");
+        back_button.add_css_class("okp-library-icon-btn");
+        back_button.set_has_frame(false);
+        back_button.set_valign(gtk::Align::Center);
         back_button.set_tooltip_text(Some("Back"));
         back_button.set_visible(false);
         header.append(&back_button);
         let heading = gtk::Label::new(Some("Overview"));
-        heading.add_css_class("okp-music-heading");
+        heading.add_css_class("okp-library-heading");
         heading.set_xalign(0.0);
         heading.set_hexpand(true);
         heading.set_ellipsize(pango::EllipsizeMode::End);
         header.append(&heading);
         let sort_labels: Vec<&str> = LibrarySort::ALL.iter().map(|s| s.label()).collect();
         let sort = gtk::DropDown::from_strings(&sort_labels);
+        sort.add_css_class("okp-library-sort");
         sort.set_tooltip_text(Some("Sort"));
         sort.set_valign(gtk::Align::Center);
         header.append(&sort);
         main.append(&header);
-        let filter = gtk::SearchEntry::new();
+        let filter = chrome_search_entry();
         filter.set_placeholder_text(Some("Search this library"));
-        filter.add_css_class("okp-music-search");
+        filter.add_css_class("okp-library-search");
         main.append(&filter);
         let status = gtk::Label::new(None);
         status.add_css_class("okp-music-empty-text");
+        status.add_css_class("okp-library-status");
         status.set_visible(false);
         main.append(&status);
         let grid = gtk::FlowBox::new();
         grid.add_css_class("okp-music-grid-host");
+        grid.add_css_class("okp-library-grid");
         grid.set_selection_mode(gtk::SelectionMode::None);
         grid.set_homogeneous(false);
+        grid.set_hexpand(true);
         grid.set_valign(gtk::Align::Start);
-        grid.set_min_children_per_line(3);
+        grid.set_min_children_per_line(1);
         grid.set_max_children_per_line(8);
-        grid.set_column_spacing(16);
-        grid.set_row_spacing(18);
-        let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        grid.set_column_spacing(12);
+        grid.set_row_spacing(16);
+        let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
         grid_box.append(&grid);
         let more_button = gtk::Button::with_label("Load more");
-        more_button.add_css_class("okp-music-back");
+        more_button.add_css_class("okp-library-secondary-btn");
+        more_button.set_has_frame(false);
         more_button.set_halign(gtk::Align::Center);
+        more_button.set_margin_bottom(24);
         more_button.set_visible(false);
         grid_box.append(&more_button);
         let scroller = gtk::ScrolledWindow::new();
         scroller.add_css_class("okp-music-scroller");
+        scroller.set_hexpand(true);
         scroller.set_vexpand(true);
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroller.set_child(Some(&grid_box));
         main.append(&scroller);
-        browser.set_end_child(Some(&main));
+        browser.append(&main);
         content.add_named(&browser, Some("browse"));
 
         // Reconnecting a saved sign-in: a spinner instead of an empty sign-in form.
@@ -1294,6 +1345,16 @@ impl LibrarySurface {
         self.heading.set_text(&heading);
         self.back_button.set_visible(can_go_back);
         self.more_button.set_visible(more);
+        if in_album {
+            self.grid.set_min_children_per_line(1);
+            self.grid.set_max_children_per_line(1);
+            self.grid.set_row_spacing(4);
+        } else {
+            self.grid.set_min_children_per_line(1);
+            self.grid.set_max_children_per_line(8);
+            self.grid.set_column_spacing(12);
+            self.grid.set_row_spacing(16);
+        }
         if entries.is_empty() && !self.status.is_visible() {
             self.status.set_text(if can_go_back {
                 "Nothing here yet."
@@ -1345,41 +1406,76 @@ impl LibrarySurface {
             }
             let button = gtk::Button::new();
             button.add_css_class("okp-music-track");
+            button.set_has_frame(false);
+            button.set_hexpand(true);
             button.set_child(Some(&row));
-            button.set_width_request(420);
             self.connect_entry(&button, entry.clone(), action);
             return button.upcast();
         }
-        let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let (cover_w, cover_h, placeholder_icon_name) = card_cover_size(entry);
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         column.add_css_class("okp-music-card");
-        column.set_size_request(COVER_WIDTH, -1);
+        column.set_size_request(cover_w, -1);
         column.set_halign(gtk::Align::Start);
         column.set_valign(gtk::Align::Start);
-        let cover_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        cover_frame.add_css_class("okp-music-card-cover");
-        cover_frame.add_css_class("okp-library-cover");
-        cover_frame.set_size_request(COVER_WIDTH, COVER_HEIGHT);
-        cover_frame.set_halign(gtk::Align::Start);
-        cover_frame.set_valign(gtk::Align::Start);
-        cover_frame.set_hexpand(false);
-        cover_frame.set_vexpand(false);
-        cover_frame.set_overflow(gtk::Overflow::Hidden);
+        let cover_overlay = gtk::Overlay::new();
+        cover_overlay.add_css_class("okp-library-cover");
+        cover_overlay.set_size_request(cover_w, cover_h);
+        cover_overlay.set_halign(gtk::Align::Start);
+        cover_overlay.set_valign(gtk::Align::Start);
+        cover_overlay.set_hexpand(false);
+        cover_overlay.set_vexpand(false);
+        cover_overlay.set_overflow(gtk::Overflow::Hidden);
+        let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        placeholder.add_css_class("okp-library-cover-placeholder");
+        placeholder.set_size_request(cover_w, cover_h);
+        let ph_icon = gtk::Image::from_icon_name(placeholder_icon_name);
+        ph_icon.add_css_class("okp-history-thumbnail-icon");
+        ph_icon.set_pixel_size(28);
+        ph_icon.set_halign(gtk::Align::Center);
+        ph_icon.set_valign(gtk::Align::Center);
+        ph_icon.set_vexpand(true);
+        placeholder.append(&ph_icon);
+        cover_overlay.set_child(Some(&placeholder));
         let cover = gtk::Picture::new();
-        cover.set_hexpand(true);
-        cover.set_vexpand(true);
+        cover.set_size_request(cover_w, cover_h);
         cover.set_content_fit(gtk::ContentFit::Cover);
         cover.set_can_shrink(true);
         cover.set_widget_name(&id);
         if let Some(texture) = self.model.borrow().textures.get(&id) {
             cover.set_paintable(Some(texture));
         }
-        cover_frame.append(&cover);
-        column.append(&cover_frame);
+        cover_overlay.add_overlay(&cover);
+        cover_overlay.set_measure_overlay(&cover, false);
+        let pos = entry["video"]["position"]
+            .as_f64()
+            .or_else(|| entry["position"].as_f64());
+        let dur = entry["video"]["duration"]
+            .as_f64()
+            .or_else(|| entry["duration"].as_f64());
+        if let (Some(pos), Some(dur)) = (pos, dur)
+            && dur > 0.0
+            && pos > 1.0
+        {
+            let prog = gtk::ProgressBar::new();
+            prog.add_css_class("okp-recent-progress");
+            prog.set_size_request(cover_w - 12, -1);
+            prog.set_fraction((pos / dur).clamp(0.02, 0.99));
+            prog.set_valign(gtk::Align::End);
+            prog.set_halign(gtk::Align::Fill);
+            prog.set_margin_start(6);
+            prog.set_margin_end(6);
+            prog.set_margin_bottom(6);
+            cover_overlay.add_overlay(&prog);
+            cover_overlay.set_measure_overlay(&prog, false);
+        }
+        column.append(&cover_overlay);
         let title = gtk::Label::new(Some(entry_title(entry)));
         title.add_css_class("okp-music-card-title");
         title.set_xalign(0.0);
+        title.set_width_chars(1);
+        title.set_max_width_chars(1);
         title.set_ellipsize(pango::EllipsizeMode::End);
-        title.set_max_width_chars(18);
         column.append(&title);
         let byline = match (&action, entry_year(entry)) {
             (_, _) if entry["artists"].is_array() => entry["artists"]
@@ -1393,14 +1489,18 @@ impl LibrarySurface {
             (_, Some(year)) => year.to_string(),
             _ => String::new(),
         };
-        let byline_label = gtk::Label::new(Some(&byline));
-        byline_label.add_css_class("okp-music-card-byline");
-        byline_label.add_css_class("dim-label");
-        byline_label.set_xalign(0.0);
-        byline_label.set_ellipsize(pango::EllipsizeMode::End);
-        column.append(&byline_label);
+        if !byline.is_empty() {
+            let byline_label = gtk::Label::new(Some(&byline));
+            byline_label.add_css_class("okp-music-card-byline");
+            byline_label.set_xalign(0.0);
+            byline_label.set_width_chars(1);
+            byline_label.set_max_width_chars(1);
+            byline_label.set_ellipsize(pango::EllipsizeMode::End);
+            column.append(&byline_label);
+        }
         let button = gtk::Button::new();
         button.add_css_class("okp-music-card-button");
+        button.set_has_frame(false);
         button.set_halign(gtk::Align::Start);
         button.set_valign(gtk::Align::Start);
         button.set_hexpand(false);
@@ -1661,9 +1761,13 @@ fn find_picture(widget: &gtk::Widget, id: &str) -> Option<gtk::Picture> {
 
 fn sidebar_row(title: &str, icon: &str, id: &str) -> gtk::ListBoxRow {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    line.append(&gtk::Image::from_icon_name(icon));
+    let image = gtk::Image::from_icon_name(icon);
+    image.set_pixel_size(15);
+    line.append(&image);
     let label = gtk::Label::new(Some(title));
     label.set_xalign(0.0);
+    label.set_width_chars(1);
+    label.set_max_width_chars(18);
     label.set_ellipsize(pango::EllipsizeMode::End);
     line.append(&label);
     let row = gtk::ListBoxRow::new();
@@ -1681,21 +1785,78 @@ fn clear_box_children(list: &gtk::ListBox) {
 pub(crate) const LIBRARY_CSS: &str = "
         /* OK Player III Library and Jellyfin (jellyfin_view.rs). */
         .okp-library-page { padding: 0; }
-        .okp-library-notice { margin: 10px 16px 0 16px; padding: 8px 12px; border-radius: 8px; }
-        .okp-idle-canvas.is-light .okp-library-notice { background: alpha(@okp_light_accent, 0.12); }
-        .okp-idle-canvas.is-dark .okp-library-notice { background: alpha(@okp_dark_accent, 0.18); }
-        .okp-library-signin { padding: 24px; }
+        .okp-library-notice { margin: 12px 24px 0 24px; padding: 10px 14px; border-radius: 10px; font-size: 13px; }
+        .okp-idle-canvas.is-light .okp-library-notice { background: alpha(@okp_light_accent, 0.12); color: @okp_light_text; }
+        .okp-idle-canvas.is-dark .okp-library-notice { background: alpha(@okp_dark_accent, 0.18); color: @okp_dark_text; }
+        .okp-library-signin { padding: 28px; }
         .okp-library-quick-code { font-size: 15px; font-weight: 700; margin-top: 8px; }
-        .okp-library-sidebar { padding: 14px 8px 10px 12px; }
-        .okp-library-roots, .okp-library-roots > row { background: transparent; }
-        .okp-library-roots > row { border-radius: 8px; padding: 6px 10px; font-weight: 500; transition: background 120ms ease; }
+        .okp-library-sidebar { padding: 14px 10px 12px 10px; }
+        .okp-idle-canvas.is-light .okp-library-sidebar { background: alpha(@okp_light_surface, 0.94); border-right: 1px solid @okp_light_border_subtle; }
+        .okp-idle-canvas.is-dark .okp-library-sidebar { background: alpha(@okp_dark_surface, 0.94); border-right: 1px solid @okp_dark_border_subtle; }
+        .okp-library-account-label { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; padding: 0 8px 4px 8px; }
+        .okp-idle-canvas.is-light .okp-library-account-label { color: @okp_light_text_muted; }
+        .okp-idle-canvas.is-dark .okp-library-account-label { color: @okp_dark_text_muted; }
+        .okp-library-sidebar-search { min-height: 30px; border-radius: 8px; margin: 0 2px 4px 2px; padding: 0 8px; font-size: 12.5px; }
+        .okp-idle-canvas.is-light .okp-library-sidebar-search { background: @okp_light_canvas; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
+        .okp-idle-canvas.is-dark .okp-library-sidebar-search { background: @okp_dark_canvas; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
+        .okp-idle-canvas.is-light .okp-library-sidebar-search:focus-within { border-color: @okp_light_focus; }
+        .okp-idle-canvas.is-dark .okp-library-sidebar-search:focus-within { border-color: @okp_dark_focus; }
+        .okp-library-roots, .okp-library-roots > row { background: transparent; border: none; outline: none; box-shadow: none; }
+        .okp-library-roots > row { border-radius: 8px; padding: 7px 10px; margin: 1px 0; font-size: 13px; font-weight: 500; transition: background-color 140ms ease, color 140ms ease; }
+        .okp-idle-canvas.is-light .okp-library-roots > row { color: @okp_light_text; }
+        .okp-idle-canvas.is-dark .okp-library-roots > row { color: @okp_dark_text; }
         .okp-idle-canvas.is-light .okp-library-roots > row:hover { background: alpha(@okp_light_text, 0.05); }
         .okp-idle-canvas.is-dark .okp-library-roots > row:hover { background: alpha(@okp_dark_text, 0.07); }
-        .okp-idle-canvas.is-light .okp-library-roots > row:selected { background: @okp_light_selected; color: @okp_light_link; font-weight: 600; }
-        .okp-idle-canvas.is-dark .okp-library-roots > row:selected { background: @okp_dark_selected; color: @okp_dark_accent; font-weight: 600; }
+        .okp-idle-canvas.is-light .okp-library-roots > row:selected,
+        .okp-idle-canvas.is-light .okp-library-roots > row:selected:hover { background: @okp_light_selected; color: @okp_light_link; font-weight: 600; }
+        .okp-idle-canvas.is-dark .okp-library-roots > row:selected,
+        .okp-idle-canvas.is-dark .okp-library-roots > row:selected:hover { background: @okp_dark_selected; color: @okp_dark_accent; font-weight: 600; }
+        .okp-library-header { padding: 14px 24px 10px 24px; }
+        .okp-library-heading { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+        .okp-idle-canvas.is-light .okp-library-heading { color: @okp_light_text; }
+        .okp-idle-canvas.is-dark .okp-library-heading { color: @okp_dark_text; }
+        .okp-library-search { min-height: 32px; margin: 0 24px 14px 24px; padding: 0 10px; border-radius: 9px; font-size: 13px; }
+        .okp-idle-canvas.is-light .okp-library-search { background: @okp_light_surface_raised; border: 1px solid alpha(@okp_light_border_subtle, 0.85); color: @okp_light_text; }
+        .okp-idle-canvas.is-dark .okp-library-search { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
+        .okp-idle-canvas.is-light .okp-library-search:focus-within { border-color: @okp_light_focus; }
+        .okp-idle-canvas.is-dark .okp-library-search:focus-within { border-color: @okp_dark_focus; }
+        .okp-library-status { padding: 20px 24px; }
+        .okp-library-grid { padding: 2px 18px 20px 18px; }
         .okp-library-cover { border-radius: 10px; }
-        .okp-idle-canvas.is-light .okp-library-cover { background: alpha(@okp_light_border, 0.35); border: 1px solid @okp_light_border_subtle; }
-        .okp-idle-canvas.is-dark .okp-library-cover { background: alpha(@okp_dark_border, 0.45); border: 1px solid @okp_dark_border_subtle; }
+        .okp-idle-canvas.is-light .okp-library-cover { background: @okp_light_surface_raised; box-shadow: 0 2px 8px alpha(@okp_light_text, 0.10); }
+        .okp-idle-canvas.is-dark .okp-library-cover { background: @okp_dark_surface_raised; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34); }
+        .okp-library-cover-placeholder { border-radius: 0; border: none; }
+        .okp-idle-canvas.is-light .okp-library-cover-placeholder { background: @okp_light_surface_raised; }
+        .okp-idle-canvas.is-dark .okp-library-cover-placeholder { background: @okp_dark_surface_raised; }
+        dropdown.okp-library-sort > button { min-height: 30px; padding: 0 12px; border-radius: 999px; font-size: 12.5px; font-weight: 500; box-shadow: none; transition: background-color 140ms ease, border-color 140ms ease; }
+        .okp-idle-canvas.is-light dropdown.okp-library-sort > button { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
+        .okp-idle-canvas.is-dark dropdown.okp-library-sort > button { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
+        .okp-idle-canvas.is-light dropdown.okp-library-sort > button:hover { background: @okp_light_selected; }
+        .okp-idle-canvas.is-dark dropdown.okp-library-sort > button:hover { background: @okp_dark_selected; }
+        dropdown.okp-library-sort popover > contents { border-radius: 12px; padding: 6px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22); }
+        .okp-idle-canvas.is-light dropdown.okp-library-sort popover > contents { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
+        .okp-idle-canvas.is-dark dropdown.okp-library-sort popover > contents { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
+        dropdown.okp-library-sort popover listview > row { border-radius: 7px; padding: 6px 10px; }
+        .okp-idle-canvas.is-light dropdown.okp-library-sort popover listview > row:selected { background: @okp_light_selected; color: @okp_light_link; }
+        .okp-idle-canvas.is-dark dropdown.okp-library-sort popover listview > row:selected { background: @okp_dark_selected; color: @okp_dark_accent; }
+        button.okp-library-icon-btn { min-width: 32px; min-height: 32px; padding: 0; border: none; border-radius: 999px; background: transparent; box-shadow: none; }
+        .okp-idle-canvas.is-light button.okp-library-icon-btn { color: @okp_light_text_muted; }
+        .okp-idle-canvas.is-dark button.okp-library-icon-btn { color: @okp_dark_text_muted; }
+        .okp-idle-canvas.is-light button.okp-library-icon-btn:hover { background: alpha(@okp_light_text, 0.06); color: @okp_light_text; }
+        .okp-idle-canvas.is-dark button.okp-library-icon-btn:hover { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_text; }
+        button.okp-library-signout, button.okp-library-secondary-btn { min-height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; box-shadow: none; transition: background-color 140ms ease; }
+        .okp-idle-canvas.is-light button.okp-library-signout, .okp-idle-canvas.is-light button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_light_border_subtle; color: @okp_light_text_muted; }
+        .okp-idle-canvas.is-dark button.okp-library-signout, .okp-idle-canvas.is-dark button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text_muted; }
+        .okp-idle-canvas.is-light button.okp-library-signout:hover, .okp-idle-canvas.is-light button.okp-library-secondary-btn:hover { background: alpha(@okp_light_text, 0.05); color: @okp_light_text; }
+        .okp-idle-canvas.is-dark button.okp-library-signout:hover, .okp-idle-canvas.is-dark button.okp-library-secondary-btn:hover { background: alpha(@okp_dark_text, 0.07); color: @okp_dark_text; }
+        button.okp-library-primary-btn { min-height: 36px; padding: 0 18px; border: none; border-radius: 10px; font-size: 13.5px; font-weight: 600; box-shadow: none; }
+        .okp-idle-canvas.is-light button.okp-library-primary-btn { background: @okp_light_accent; color: @okp_light_on_accent; }
+        .okp-idle-canvas.is-dark button.okp-library-primary-btn { background: @okp_dark_accent; color: @okp_dark_on_accent; }
+        .okp-library-input { min-height: 34px; border-radius: 9px; padding: 0 10px; font-size: 13px; }
+        .okp-idle-canvas.is-light .okp-library-input { background: @okp_light_canvas; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
+        .okp-idle-canvas.is-dark .okp-library-input { background: @okp_dark_canvas; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
+        .okp-idle-canvas.is-light .okp-library-input:focus-within { border-color: @okp_light_focus; }
+        .okp-idle-canvas.is-dark .okp-library-input:focus-within { border-color: @okp_dark_focus; }
         .okp-library-connecting { padding: 32px; }
 ";
 

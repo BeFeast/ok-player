@@ -2879,33 +2879,34 @@ fn draw_appearance_scene_preview(
 
     // Titlebar
     let bar_h = 26.0;
-    let (bar_bg, title_fg) = if palette.is_dark() {
-        ((0.15, 0.09, 0.20), (0.94, 0.90, 0.97))
-    } else {
-        ((0.93, 0.96, 1.0), (0.11, 0.17, 0.26))
-    };
-    cr.set_source_rgb(bar_bg.0, bar_bg.1, bar_bg.2);
+    let bar_rgb = crate::palette::palette_color(palette, "surface").unit();
+    let title_rgb = crate::palette::palette_color(palette, "text").unit();
+    let muted_rgb = crate::palette::palette_color(palette, "textMuted").unit();
+    cr.set_source_rgb(bar_rgb.0, bar_rgb.1, bar_rgb.2);
     cr.rectangle(0.0, 0.0, w, bar_h);
     let _ = cr.fill();
 
-    // Traffic-light dots
-    for (i, (r, g, b)) in [(0.98, 0.37, 0.34), (0.99, 0.74, 0.18), (0.16, 0.78, 0.25)]
-        .into_iter()
-        .enumerate()
-    {
-        cr.set_source_rgb(r, g, b);
-        cr.arc(
-            15.0 + i as f64 * 12.0,
-            bar_h / 2.0,
-            3.6,
-            0.0,
-            std::f64::consts::TAU,
-        );
-        let _ = cr.fill();
-    }
+    // Minimal Linux/Hyprland window glyphs on the right side of the preview header.
+    cr.set_line_width(1.2);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_source_rgba(muted_rgb.0, muted_rgb.1, muted_rgb.2, 0.78);
+    let cy = bar_h / 2.0;
+    let x_min = w - 42.0;
+    cr.move_to(x_min - 3.0, cy);
+    cr.line_to(x_min + 3.0, cy);
+    let _ = cr.stroke();
+    let x_max = w - 28.0;
+    cr.rectangle(x_max - 2.8, cy - 2.8, 5.6, 5.6);
+    let _ = cr.stroke();
+    let x_close = w - 14.0;
+    cr.move_to(x_close - 2.8, cy - 2.8);
+    cr.line_to(x_close + 2.8, cy + 2.8);
+    cr.move_to(x_close + 2.8, cy - 2.8);
+    cr.line_to(x_close - 2.8, cy + 2.8);
+    let _ = cr.stroke();
 
     // Centered window caption
-    cr.set_source_rgba(title_fg.0, title_fg.1, title_fg.2, 0.88);
+    cr.set_source_rgba(title_rgb.0, title_rgb.1, title_rgb.2, 0.90);
     cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     cr.set_font_size(11.0);
     let caption = format!("OK Player · {}", palette.display_name());

@@ -278,7 +278,13 @@ impl EmptySurface {
             .canvas
             .root()
             .and_downcast::<gtk::Window>()
-            .map(|window| window.width().max(window.default_width()))
+            .map(|window| {
+                if window.width() > 0 {
+                    window.width()
+                } else {
+                    window.default_width()
+                }
+            })
             .unwrap_or(1280);
         let wide = width >= 900;
         let is_empty = matches!(self.model.borrow().as_ref(), Some(WelcomeShelf::Empty));
@@ -345,7 +351,7 @@ impl EmptySurface {
             && page == IdlePage::Welcome
             && !is_empty
             && !self.nav_return_button.is_visible()
-            && width >= 660;
+            && width >= 820;
         self.nav_center_pills.set_visible(show_center_pills);
         self.sync_narrow_nav();
     }
@@ -401,7 +407,7 @@ impl EmptySurface {
         rail.add_css_class("okp-home-movies-scroller");
         rail.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
         rail.set_hexpand(true);
-        rail.set_min_content_height(HOME_MOVIE_HEIGHT + 52);
+        rail.set_min_content_height(HOME_MOVIE_HEIGHT + 64);
 
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
         row.add_css_class("okp-home-movies-rail");
@@ -422,7 +428,13 @@ impl EmptySurface {
             .canvas
             .root()
             .and_downcast::<gtk::Window>()
-            .map(|window| window.width().max(window.default_width()))
+            .map(|window| {
+                if window.width() > 0 {
+                    window.width()
+                } else {
+                    window.default_width()
+                }
+            })
             .unwrap_or(1280);
         let narrow = parent_width < 560;
         let music_page = matches!(self.page.get(), IdlePage::Music | IdlePage::NowPlaying);
@@ -456,7 +468,14 @@ impl EmptySurface {
                 .canvas
                 .root()
                 .and_downcast::<gtk::Window>()
-                .is_some_and(|window| window.width().max(window.default_width()) < 560);
+                .is_some_and(|window| {
+                    let w = if window.width() > 0 {
+                        window.width()
+                    } else {
+                        window.default_width()
+                    };
+                    w < 560
+                });
             let text = if narrow {
                 title
             } else {
@@ -631,7 +650,7 @@ fn continue_watching_welcome(
     shelf.set_hexpand(true);
     shelf.set_halign(gtk::Align::Fill);
     let secondary_items = if items.len() > 1 { &items[1..] } else { items };
-    for item in secondary_items.iter().take(3) {
+    for item in secondary_items.iter().take(6) {
         let card = home_continuation_card(
             item,
             surface.clone(),
@@ -679,15 +698,13 @@ fn home_hero_fallback_art(is_audio: bool, is_dark: bool) -> gtk::DrawingArea {
             return;
         }
         let bg = cairo::LinearGradient::new(0.0, 0.0, w, h);
-        if is_dark {
-            bg.add_color_stop_rgb(0.0, 0.137, 0.082, 0.184);
-            bg.add_color_stop_rgb(0.55, 0.224, 0.137, 0.294);
-            bg.add_color_stop_rgb(1.0, 0.302, 0.165, 0.333);
-        } else {
-            bg.add_color_stop_rgb(0.0, 0.945, 0.969, 1.0);
-            bg.add_color_stop_rgb(0.45, 0.875, 0.933, 1.0);
-            bg.add_color_stop_rgb(1.0, 0.722, 0.855, 0.992);
-        }
+        let c_canvas = palette::active_surface_color("canvas").unit();
+        let c_surface = palette::active_surface_color("surfaceRaised").unit();
+        let c_selected = palette::active_surface_color("selected").unit();
+        let c_accent = palette::active_surface_color("accent").unit();
+        bg.add_color_stop_rgb(0.0, c_canvas.0, c_canvas.1, c_canvas.2);
+        bg.add_color_stop_rgb(0.55, c_surface.0, c_surface.1, c_surface.2);
+        bg.add_color_stop_rgb(1.0, c_selected.0, c_selected.1, c_selected.2);
         let _ = cr.set_source(&bg);
         let _ = cr.paint();
 
@@ -695,15 +712,21 @@ fn home_hero_fallback_art(is_audio: bool, is_dark: bool) -> gtk::DrawingArea {
         let cy = h * 0.44;
         let radius = f64::max(w, h) * 0.36;
         let halo = cairo::RadialGradient::new(cx, cy, radius * 0.05, cx, cy, radius);
-        if is_dark {
-            halo.add_color_stop_rgba(0.0, 1.0, 0.824, 0.698, 0.24);
-            halo.add_color_stop_rgba(0.5, 0.945, 0.788, 0.953, 0.10);
-            halo.add_color_stop_rgba(1.0, 0.224, 0.137, 0.294, 0.0);
-        } else {
-            halo.add_color_stop_rgba(0.0, 0.988, 0.992, 1.0, 0.85);
-            halo.add_color_stop_rgba(0.55, 0.486, 0.769, 1.0, 0.32);
-            halo.add_color_stop_rgba(1.0, 0.824, 0.914, 1.0, 0.0);
-        }
+        halo.add_color_stop_rgba(
+            0.0,
+            c_accent.0,
+            c_accent.1,
+            c_accent.2,
+            if is_dark { 0.24 } else { 0.20 },
+        );
+        halo.add_color_stop_rgba(
+            0.55,
+            c_selected.0,
+            c_selected.1,
+            c_selected.2,
+            if is_dark { 0.12 } else { 0.26 },
+        );
+        halo.add_color_stop_rgba(1.0, c_canvas.0, c_canvas.1, c_canvas.2, 0.0);
         let _ = cr.set_source(&halo);
         let _ = cr.paint();
 
@@ -713,11 +736,7 @@ fn home_hero_fallback_art(is_audio: bool, is_dark: bool) -> gtk::DrawingArea {
         let origin_y = h * 0.50;
         cr.translate(origin_x, origin_y);
         cr.scale(art_scale, art_scale);
-        let (r, g, b) = if is_dark {
-            (1.0, 0.824, 0.698)
-        } else {
-            (0.0, 0.416, 0.788)
-        };
+        let (r, g, b) = c_accent;
 
         if is_audio {
             // Balanced studio spectrum motif on the right half for audio tracks without cover art.
@@ -849,8 +868,9 @@ fn home_hero_card(
     let title = gtk::Label::new(Some(&item.title));
     title.add_css_class("okp-home-hero-title");
     title.set_xalign(0.0);
-    title.set_width_chars(1);
-    title.set_max_width_chars(24);
+    title.set_wrap(true);
+    title.set_wrap_mode(pango::WrapMode::WordChar);
+    title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
     body.append(&title);
 
@@ -900,7 +920,8 @@ fn home_hero_card(
     info_button.set_valign(gtk::Align::Center);
     info_button.set_tooltip_text(Some("Media details"));
     let info_popover = gtk::Popover::new();
-    info_popover.set_has_arrow(true);
+    info_popover.add_css_class("okp-browse-popover");
+    info_popover.set_has_arrow(false);
     let info_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
     info_box.add_css_class("okp-history-actions-popover");
     let info_title = gtk::Label::new(Some(&item.title));
@@ -931,7 +952,8 @@ fn home_hero_card(
     more_button.set_valign(gtk::Align::Center);
     more_button.set_tooltip_text(Some("More actions"));
     let more_popover = gtk::Popover::new();
-    more_popover.set_has_arrow(true);
+    more_popover.add_css_class("okp-browse-popover");
+    more_popover.set_has_arrow(false);
     let more_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     more_list.add_css_class("okp-history-actions-popover");
     let hist_btn = history_action_button("okp-document-open-recent-symbolic", "Show in History");
@@ -1033,7 +1055,7 @@ fn home_movie_poster_card(
 
     if let Some(tex) = texture {
         let pic = gtk::Picture::for_paintable(tex);
-        pic.add_css_class("okp-library-cover");
+        pic.add_css_class("okp-home-movie-picture");
         pic.set_size_request(HOME_MOVIE_WIDTH, HOME_MOVIE_HEIGHT);
         pic.set_can_shrink(true);
         pic.set_content_fit(gtk::ContentFit::Cover);
@@ -1147,6 +1169,7 @@ fn home_continuation_card(
         picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::Cover);
         thumb_wrap.add_overlay(&picture);
+        thumb_wrap.set_measure_overlay(&picture, false);
     }
 
     let badge_text = if item.state_kind == HistoryStateKind::Finished {
@@ -1468,7 +1491,7 @@ pub(crate) struct IdleNavWidgets {
 }
 
 /// Width the idle top bar leaves free for the window controls drawn over its right edge.
-const WINDOW_CONTROLS_RESERVE: i32 = 4 * 46 + 8;
+const WINDOW_CONTROLS_RESERVE: i32 = 4 * 36 + 12;
 
 #[derive(Clone, Copy)]
 enum ShellGlyphKind {
@@ -1605,7 +1628,8 @@ fn build_browse_menu_button(
     browse_button.set_child(Some(&inner));
 
     let popover = gtk::Popover::new();
-    popover.set_has_arrow(true);
+    popover.add_css_class("okp-browse-popover");
+    popover.set_has_arrow(false);
     let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
     menu.add_css_class("okp-history-actions-popover");
 
@@ -1701,7 +1725,8 @@ pub(crate) fn build_studio_sidebar(
 ) -> StudioSidebarWidgets {
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
     sidebar.add_css_class("okp-studio-sidebar");
-    sidebar.set_width_request(214);
+    sidebar.set_width_request(204);
+    sidebar.set_hexpand(false);
     sidebar.set_vexpand(true);
 
     let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -1816,6 +1841,7 @@ pub(crate) fn build_studio_sidebar(
 
     let revealer = gtk::Revealer::new();
     revealer.add_css_class("okp-studio-sidebar-revealer");
+    revealer.set_hexpand(false);
     revealer.set_transition_type(gtk::RevealerTransitionType::SlideRight);
     revealer.set_transition_duration(if playback_animations_enabled() {
         180
@@ -1849,10 +1875,14 @@ pub(crate) fn idle_navigation_bar(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> IdleNavWidgets {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.add_css_class("okp-idle-titlebar");
     bar.add_css_class("okp-top-nav-bar");
     bar.set_hexpand(true);
+
+    let center_box = gtk::CenterBox::new();
+    center_box.set_hexpand(true);
+    bar.append(&center_box);
 
     // Top-left cluster (only visible when StudioSidebar is collapsed or on subpages).
     let top_left_nav = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -1877,7 +1907,7 @@ pub(crate) fn idle_navigation_bar(
     let (browse_button, browse_label, menu_btns) =
         build_browse_menu_button(parent, Rc::clone(&state), Rc::clone(&status_toast));
     top_left_nav.append(&browse_button);
-    bar.append(&top_left_nav);
+    center_box.set_start_widget(Some(&top_left_nav));
 
     let title = gtk::Label::new(Some("OK Player"));
     title.add_css_class("okp-idle-titlebar-text");
@@ -1939,7 +1969,10 @@ pub(crate) fn idle_navigation_bar(
     return_content.append(&return_label);
     return_button.set_child(Some(&return_content));
     center_host.append(&return_button);
-    bar.append(&center_host);
+    center_box.set_center_widget(Some(&center_host));
+
+    let right_cluster = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    right_cluster.set_valign(gtk::Align::Center);
 
     // Right frosted utility capsule matching macOS Player III (`[Jellyfin | Search | Queue | Private]`).
     let utility_capsule = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -1971,7 +2004,7 @@ pub(crate) fn idle_navigation_bar(
     util_private_button.set_child(Some(&shell_glyph(ShellGlyphKind::Eye, 15)));
     utility_capsule.append(&util_private_button);
 
-    bar.append(&utility_capsule);
+    right_cluster.append(&utility_capsule);
 
     let settings_button = gtk::Button::from_icon_name("okp-emblem-system-symbolic");
     settings_button.add_css_class("okp-top-nav-icon-button");
@@ -1986,14 +2019,15 @@ pub(crate) fn idle_navigation_bar(
             open_settings_window(&parent, Rc::clone(&state), Rc::clone(&status_toast));
         });
     }
-    bar.append(&settings_button);
+    right_cluster.append(&settings_button);
 
     // The window controls (pin, minimize, maximize, close) sit at the right edge above the bar.
     let controls_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     controls_gap.add_css_class("okp-top-nav-controls-gap");
     controls_gap.set_size_request(WINDOW_CONTROLS_RESERVE, -1);
     controls_gap.set_can_target(false);
-    bar.append(&controls_gap);
+    right_cluster.append(&controls_gap);
+    center_box.set_end_widget(Some(&right_cluster));
 
     IdleNavWidgets {
         bar,
@@ -2239,7 +2273,9 @@ fn history_page(
     header.add_css_class("okp-history-header");
     let back = gtk::Button::from_icon_name("okp-go-previous-symbolic");
     back.add_css_class("okp-history-back-button");
+    back.set_has_frame(false);
     back.set_tooltip_text(Some("Back to Home"));
+    back.set_visible(false);
     let back_surface = surface.clone();
     back.connect_clicked(move |_| back_surface.show_welcome());
     header.append(&back);
@@ -2250,7 +2286,11 @@ fn history_page(
     search.set_hexpand(true);
     header.append(&search);
 
-    let narrow_history = parent.width().max(parent.default_width()) < 560;
+    let narrow_history = (if parent.width() > 0 {
+        parent.width()
+    } else {
+        parent.default_width()
+    }) < 560;
     if narrow_history {
         header.set_spacing(6);
         search.set_width_chars(4);
@@ -2283,8 +2323,9 @@ fn history_page(
     let private_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     private_box.set_valign(gtk::Align::Center);
     let private_label = gtk::Label::new(Some("Private session"));
-    private_label.add_css_class("okp-history-subtitle");
+    private_label.add_css_class("okp-history-private-label");
     let private_switch = gtk::Switch::new();
+    private_switch.add_css_class("okp-history-private-switch");
     private_switch.set_active(model.private_session);
     private_switch.set_valign(gtk::Align::Center);
     {
@@ -2710,6 +2751,7 @@ fn history_row(
     let action_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     action_list.add_css_class("okp-history-actions-popover");
     let popover = gtk::Popover::new();
+    popover.add_css_class("okp-browse-popover");
     popover.set_has_arrow(false);
     popover.set_child(Some(&action_list));
 
@@ -2788,6 +2830,7 @@ pub(crate) fn history_action_button(icon_name: &str, label: &str) -> gtk::Button
 fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool) -> gtk::Overlay {
     let overlay = gtk::Overlay::new();
     overlay.add_css_class("okp-history-thumbnail");
+    overlay.set_overflow(gtk::Overflow::Hidden);
     if finished {
         overlay.add_css_class("is-finished");
     }
@@ -2833,6 +2876,7 @@ fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool
 fn missing_thumbnail(width: i32, height: i32) -> gtk::Overlay {
     let overlay = gtk::Overlay::new();
     overlay.add_css_class("okp-history-thumbnail");
+    overlay.set_overflow(gtk::Overflow::Hidden);
     overlay.add_css_class("is-missing");
     overlay.set_size_request(width, height);
     let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);

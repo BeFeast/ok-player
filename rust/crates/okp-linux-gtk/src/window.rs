@@ -161,10 +161,10 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         let mut state = state.borrow_mut();
         state.karaoke = karaoke::ShellKaraoke::from_settings(&state.settings);
         state.signed_appimage = crate::signed_appimage::AppImageUpdates::detect();
-        state.url_resolver.enable_managed_tools();
-        state.url_resolver.enable_guest_start();
         let external_cookies = state.settings.youtube_external_cookies();
         state.url_resolver.set_external_cookies(external_cookies);
+        state.url_resolver.enable_managed_tools();
+        state.url_resolver.enable_guest_start();
     }
     let retention = state.borrow().settings.history_retention();
     match state
@@ -238,6 +238,42 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             );
         });
     }
+    {
+        let tiled_state = Rc::clone(&state);
+        window.connect_realize(move |window| {
+            let Some(toplevel) = window
+                .surface()
+                .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok())
+            else {
+                return;
+            };
+            let apply_tiled = {
+                let win = window.clone();
+                let tiled_state = Rc::clone(&tiled_state);
+                move |toplevel: &gdk::Toplevel| {
+                    let s = toplevel.state();
+                    let tiled = s.intersects(
+                        gdk::ToplevelState::TILED
+                            | gdk::ToplevelState::TOP_TILED
+                            | gdk::ToplevelState::RIGHT_TILED
+                            | gdk::ToplevelState::BOTTOM_TILED
+                            | gdk::ToplevelState::LEFT_TILED,
+                    );
+                    if tiled {
+                        win.add_css_class("is-tiled");
+                    } else {
+                        win.remove_css_class("is-tiled");
+                    }
+                    mpv_bridge::sync_native_plane_corner_radius(
+                        &tiled_state,
+                        mpv_bridge::shell_corner_radius(&win),
+                    );
+                }
+            };
+            apply_tiled(&toplevel);
+            toplevel.connect_state_notify(move |toplevel| apply_tiled(toplevel));
+        });
+    }
     connect_aspect_resize_shift(&window, &aspect_resize_state);
     connect_resize_authority(&window, &aspect_resize_state);
 
@@ -250,6 +286,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
 
     let initial_appearance = resolve_live_appearance(&state.borrow().settings);
     css::apply_palette_css(initial_appearance);
+    if initial_appearance.is_dark() {
+        window.add_css_class("is-dark");
+    } else {
+        window.add_css_class("is-light");
+    }
     let overlay = gtk::Overlay::new();
     overlay.add_css_class("okp-root");
     if initial_appearance.is_dark() {
@@ -3161,7 +3202,7 @@ pub(crate) fn build_empty_surface(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> EmptySurface {
-    let initial_dark = idle_theme_is_dark();
+    let initial_dark = resolve_live_appearance(&state.borrow().settings).is_dark();
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     root.add_css_class("okp-idle-canvas");
     root.add_css_class(if initial_dark { "is-dark" } else { "is-light" });
@@ -3303,6 +3344,19 @@ pub(crate) fn build_empty_surface(
             let resize_surface = surface.clone();
             window.connect_default_width_notify(move |_| {
                 resize_surface.sync_shell_chrome();
+            });
+            let resize_surface = surface.clone();
+            window.connect_realize(move |window| {
+                if let Some(surface) = window.surface() {
+                    let resize_surface = resize_surface.clone();
+                    let last_w = Cell::new(-1);
+                    surface.connect_layout(move |_, width, _| {
+                        if last_w.replace(width) != width {
+                            let s = resize_surface.clone();
+                            glib::idle_add_local_once(move || s.sync_shell_chrome());
+                        }
+                    });
+                }
             });
         }
         for home_btn in [

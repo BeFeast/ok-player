@@ -939,7 +939,7 @@ fn area_video_plane_geometry(area: &gtk::DrawingArea) -> fullscreen_toggle::Vide
 /// stylesheet's `border-radius`, so the plane must follow them exactly (#778).
 pub(crate) fn shell_corner_radius(window: &impl IsA<gtk::Window>) -> i32 {
     let window = window.as_ref();
-    if window.is_maximized() || window.is_fullscreen() {
+    if window.is_maximized() || window.is_fullscreen() || window.has_css_class("is-tiled") {
         0
     } else {
         crate::css::SHELL_CORNER_RADIUS_PX
