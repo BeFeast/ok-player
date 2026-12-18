@@ -387,7 +387,7 @@ pub(crate) fn plan_video_iii_layout(
                     height: row2_h,
                 },
             );
-            right_cursor -= 5;
+            right_cursor -= 1;
         }
 
         let chap_w = nat_w(VideoIIIKind::Core(OscControlId::Chapters));
@@ -615,6 +615,12 @@ mod imp {
             } else {
                 self.obj().remove_css_class("is-narrow");
             }
+            let compact_panels = !layout.narrow && width < 1040;
+            if compact_panels {
+                self.obj().add_css_class("is-compact-panels");
+            } else {
+                self.obj().remove_css_class("is-compact-panels");
+            }
             for (child, kind) in children.iter() {
                 if *kind == VideoIIIKind::MediaInfo
                     && let Some(first) = child.first_child()
@@ -626,6 +632,17 @@ mod imp {
                         let thumb = first.clone();
                         glib::idle_add_local_once(move || thumb.set_visible(want_visible));
                     }
+                }
+                if (*kind == VideoIIIKind::Core(OscControlId::Chapters)
+                    || *kind == VideoIIIKind::UpNext)
+                    && let Some(content) = child.first_child()
+                    && let Some(label) = content.last_child()
+                    && label.has_css_class("okp-osc-panel-button-label")
+                    && label.is_visible() == compact_panels
+                {
+                    let label = label.clone();
+                    let want = !compact_panels;
+                    glib::idle_add_local_once(move || label.set_visible(want));
                 }
             }
 

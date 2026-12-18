@@ -2077,7 +2077,7 @@ pub(crate) fn connect_state_poll(
             let has_media = has_media && !surface_owns_window;
             chrome.set_has_media(has_media || seek_preview || command_preview);
         }
-        let media_title = if has_media {
+        let (media_title, active_chapter) = if has_media {
             let state = state.borrow();
             let base = current_media_title(&state);
             let chapter = playback
@@ -2089,15 +2089,19 @@ pub(crate) fn connect_state_poll(
                         .map(|chapter| chapter.time)
                         .collect::<Vec<_>>();
                     chapter_math::current_index(&times, position, chapter_math::DEFAULT_EPSILON)
-                        .and_then(|index| state.chapters_snapshot.get(index))
-                })
-                .and_then(|chapter| chapter.title.as_deref())
-                .filter(|title| !title.trim().is_empty());
-            chapter
-                .map(|chapter| format!("{base} · {chapter}"))
-                .unwrap_or(base)
+                        .and_then(|index| {
+                            state
+                                .chapters_snapshot
+                                .get(index)
+                                .and_then(|chapter| chapter.title.as_deref())
+                                .map(str::trim)
+                                .filter(|title| !title.is_empty())
+                                .map(|title| (index + 1, title.to_owned()))
+                        })
+                });
+            (base, chapter)
         } else {
-            String::new()
+            (String::new(), None)
         };
         compact_mode.update(has_media, playback, &media_title);
         window_chrome.set_title(&media_title);
@@ -2111,7 +2115,9 @@ pub(crate) fn connect_state_poll(
                 media_title.clone()
             };
             controls.media_title_label.set_text(&title_display);
-            let meta_display = if let Some(dims) = state_ref.current_video_dimensions {
+            let meta_display = if let Some((number, ref chapter_title)) = active_chapter {
+                format!("Ch. {number} · {chapter_title}")
+            } else if let Some(dims) = state_ref.current_video_dimensions {
                 if state_ref.current_url.is_some() {
                     format!("Stream · {} × {}", dims.width, dims.height)
                 } else {

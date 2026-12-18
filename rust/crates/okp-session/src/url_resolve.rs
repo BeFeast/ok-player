@@ -2267,12 +2267,13 @@ impl SessionUrlResolver {
                             DirectSignedOutcome::Resolved {
                                 stream,
                                 probed_tracks,
+                                rotated_cookies,
                             } => {
                                 okp_core::open_trace::mark("direct signed ready");
                                 break 'resolve RecoveryOutcome {
                                     result: Ok(*stream),
                                     tried: vec![AccessStep::SignedIn],
-                                    rotated_cookies: Vec::new(),
+                                    rotated_cookies,
                                     recovered_hd: false,
                                     probed_tracks: probed_tracks.map(|b| *b),
                                 };

@@ -761,6 +761,10 @@ pub(crate) fn interval_row(marker: &IntervalMarkerRow) -> gtk::ListBoxRow {
     let title = gtk::Label::new(Some(&marker.title));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
+    title.set_wrap(true);
+    title.set_wrap_mode(pango::WrapMode::Word);
+    title.set_lines(2);
+    title.set_ellipsize(pango::EllipsizeMode::End);
 
     let time = gtk::Label::new(Some(&marker.time_label));
     time.add_css_class("okp-up-next-marker");
@@ -796,12 +800,20 @@ pub(crate) fn detect_chapters_row(detection: &DetectionRow) -> gtk::ListBoxRow {
     let title = gtk::Label::new(Some(&detection.title));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
+    title.set_wrap(true);
+    title.set_wrap_mode(pango::WrapMode::Word);
+    title.set_lines(2);
+    title.set_ellipsize(pango::EllipsizeMode::End);
     label_box.append(&title);
 
     if let Some(text) = detection.subtitle.as_deref() {
         let subtitle = gtk::Label::new(Some(text));
         subtitle.add_css_class("okp-detect-subtitle");
         subtitle.set_xalign(0.0);
+        subtitle.set_wrap(true);
+        subtitle.set_wrap_mode(pango::WrapMode::Word);
+        subtitle.set_lines(2);
+        subtitle.set_ellipsize(pango::EllipsizeMode::End);
         label_box.append(&subtitle);
     }
     row_box.append(&icon);
@@ -850,14 +862,6 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
     let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     row_box.set_hexpand(true);
 
-    let current_rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    current_rail.add_css_class("okp-chapter-current-rail");
-    current_rail.set_size_request(3, 28);
-    current_rail.set_valign(gtk::Align::Center);
-    if is_current {
-        current_rail.add_css_class("is-current");
-    }
-
     let picture = if let Some(thumbnail) = chapter.thumbnail.as_deref() {
         let pic = gtk::Picture::for_filename(thumbnail);
         Some(pic)
@@ -869,43 +873,79 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
         None
     };
 
-    row_box.append(&current_rail);
     if let Some(picture) = picture {
-        let thumbnail_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        thumbnail_box.add_css_class("okp-chapter-thumb");
-        thumbnail_box.set_size_request(64, 36);
-        thumbnail_box.set_valign(gtk::Align::Center);
-        thumbnail_box.set_overflow(gtk::Overflow::Hidden);
-        picture.set_size_request(64, 36);
+        // Film layout: 100x56 16:9 thumbnail with timestamp pill overlaid bottom-right,
+        // plus a vertical title stack beside it so long chapter names wrap cleanly without
+        // crushing or mid-word truncation.
+        let thumb_overlay = gtk::Overlay::new();
+        thumb_overlay.add_css_class("okp-chapter-thumb");
+        thumb_overlay.set_size_request(100, 56);
+        thumb_overlay.set_halign(gtk::Align::Start);
+        thumb_overlay.set_valign(gtk::Align::Center);
+        thumb_overlay.set_hexpand(false);
+        thumb_overlay.set_overflow(gtk::Overflow::Hidden);
+        picture.set_size_request(100, 56);
         picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::Cover);
-        thumbnail_box.append(&picture);
-        row_box.append(&thumbnail_box);
+        thumb_overlay.set_child(Some(&picture));
+
+        let time_badge = gtk::Label::new(Some(&chapter.time_label));
+        time_badge.add_css_class("okp-chapter-time-badge");
+        time_badge.set_halign(gtk::Align::End);
+        time_badge.set_valign(gtk::Align::End);
+        time_badge.set_margin_end(4);
+        time_badge.set_margin_bottom(4);
+        time_badge.set_can_target(false);
+        thumb_overlay.add_overlay(&time_badge);
+        row_box.append(&thumb_overlay);
+
+        let text_col = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        text_col.set_hexpand(true);
+        text_col.set_valign(gtk::Align::Center);
+
+        let title = gtk::Label::new(Some(&chapter.title));
+        title.add_css_class("okp-up-next-file");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        title.set_wrap(true);
+        title.set_wrap_mode(pango::WrapMode::Word);
+        title.set_lines(3);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        text_col.append(&title);
+
+        if is_current {
+            let now_label = gtk::Label::new(Some("Now playing"));
+            now_label.add_css_class("okp-chapter-now-label");
+            now_label.set_xalign(0.0);
+            text_col.append(&now_label);
+        }
+        row_box.append(&text_col);
     } else {
+        // Text layout: compact index, full-width word-wrapped title, right-aligned time.
         let index_label = gtk::Label::new(Some(&(chapter.index + 1).to_string()));
         index_label.add_css_class("okp-chapter-index");
         index_label.set_width_chars(2);
         index_label.set_xalign(1.0);
         index_label.set_valign(gtk::Align::Center);
         row_box.append(&index_label);
+
+        let title = gtk::Label::new(Some(&chapter.title));
+        title.add_css_class("okp-up-next-file");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        title.set_wrap(true);
+        title.set_wrap_mode(pango::WrapMode::Word);
+        title.set_lines(3);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+
+        let time = gtk::Label::new(Some(&chapter.time_label));
+        time.add_css_class("okp-up-next-marker");
+        time.set_xalign(1.0);
+        time.set_valign(gtk::Align::Center);
+
+        row_box.append(&title);
+        row_box.append(&time);
     }
-
-    let title = gtk::Label::new(Some(&chapter.title));
-    title.add_css_class("okp-up-next-file");
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    title.set_wrap(true);
-    title.set_wrap_mode(pango::WrapMode::WordChar);
-    title.set_lines(2);
-    title.set_ellipsize(pango::EllipsizeMode::End);
-
-    let time = gtk::Label::new(Some(&chapter.time_label));
-    time.add_css_class("okp-up-next-marker");
-    time.set_xalign(1.0);
-    time.set_valign(gtk::Align::Center);
-
-    row_box.append(&title);
-    row_box.append(&time);
     row.set_child(Some(&row_box));
     row
 }

@@ -147,6 +147,140 @@ fn is_fresh_meta(meta: &CachedPlayerMeta, now_unix: u64) -> bool {
         && now_unix - meta.fetched_unix < PLAYER_CACHE_TTL_SECS
 }
 
+/// Parse HTTP `Set-Cookie` headers from a YouTube player response into account cookies
+/// so rotated session cookies (such as `*PSIDTS`) can be persisted back to disk.
+fn parse_set_cookie_headers<'a>(
+    headers: impl IntoIterator<Item = &'a str>,
+    now_unix: u64,
+) -> Vec<WebCookie> {
+    let mut out = Vec::new();
+    for raw in headers {
+        let mut parts = raw.split(';');
+        let Some(pair) = parts.next() else {
+            continue;
+        };
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty()
+            || value.is_empty()
+            || name.contains(['\t', '\n', '\r'])
+            || value.contains(['\t', '\n', '\r'])
+        {
+            continue;
+        }
+        let mut domain = ".youtube.com".to_owned();
+        let mut path = "/".to_owned();
+        let mut secure = false;
+        let mut http_only = false;
+        let mut expires: Option<i64> = None;
+        let mut saw_max_age = false;
+        for attr in parts {
+            let attr = attr.trim();
+            if attr.eq_ignore_ascii_case("secure") {
+                secure = true;
+            } else if attr.eq_ignore_ascii_case("httponly") {
+                http_only = true;
+            } else if let Some((k, v)) = attr.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("domain") && !v.is_empty() {
+                    domain = if v.starts_with('.') {
+                        v.to_owned()
+                    } else {
+                        format!(".{v}")
+                    };
+                } else if k.eq_ignore_ascii_case("path") && !v.is_empty() {
+                    path = v.to_owned();
+                } else if k.eq_ignore_ascii_case("max-age") {
+                    if let Ok(secs) = v.parse::<i64>() {
+                        saw_max_age = true;
+                        expires = if secs <= 0 {
+                            Some(1)
+                        } else {
+                            Some(now_unix.saturating_add(secs as u64) as i64)
+                        };
+                    }
+                } else if k.eq_ignore_ascii_case("expires")
+                    && !saw_max_age
+                    && let Some(ts) = parse_http_date(v)
+                {
+                    expires = Some(ts);
+                }
+            }
+        }
+        if !youtube_access::is_account_cookie_domain(&domain) {
+            continue;
+        }
+        out.push(WebCookie {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            domain,
+            path,
+            secure,
+            http_only,
+            expires,
+        });
+    }
+    out
+}
+
+/// Minimal RFC 7231 / cookie-date parser (`DD Mon YYYY HH:MM:SS GMT` or `DD-Mon-YYYY ...`).
+fn parse_http_date(raw: &str) -> Option<i64> {
+    let trimmed = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| c.is_ascii_whitespace() || c == '-')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 4 {
+        return None;
+    }
+    let day: i64 = tokens[0].parse().ok()?;
+    let month: i64 = match tokens[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let mut year: i64 = tokens[2].parse().ok()?;
+    if year < 100 {
+        year += if year >= 70 { 1900 } else { 2000 };
+    }
+    let time_parts: Vec<&str> = tokens[3].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: i64 = time_parts[0].parse().ok()?;
+    let min: i64 = time_parts[1].parse().ok()?;
+    let sec: i64 = time_parts[2].parse().ok()?;
+    if !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil algorithm.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
 fn is_valid_player_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -158,6 +292,7 @@ pub enum DirectSignedOutcome {
     Resolved {
         stream: Box<ResolvedUrlStream>,
         probed_tracks: Option<Box<ProbedVodTracks>>,
+        rotated_cookies: Vec<WebCookie>,
     },
     /// YouTube explicitly refused access (`LOGIN_REQUIRED`). Never fall back to guest.
     LoginRequired(String),
@@ -248,15 +383,16 @@ impl DirectSignedPlayer {
             return DirectSignedOutcome::Cancelled;
         }
 
-        let reply = match self.fetch_player_reply(&video_id, sts, &auth_header, &cookie_header) {
-            Ok(reply) => reply,
-            Err(reason) => {
-                if used_cached_meta {
-                    cache.clear(cache_dir);
+        let (reply, rotated_cookies) =
+            match self.fetch_player_reply(&video_id, sts, &auth_header, &cookie_header, now_unix) {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    if used_cached_meta {
+                        cache.clear(cache_dir);
+                    }
+                    return DirectSignedOutcome::FallbackToYtDlp(reason);
                 }
-                return DirectSignedOutcome::FallbackToYtDlp(reason);
-            }
-        };
+            };
         if control.is_cancelled() {
             return DirectSignedOutcome::Cancelled;
         }
@@ -382,6 +518,7 @@ impl DirectSignedPlayer {
                     DirectSignedOutcome::Resolved {
                         stream: Box::new(stream),
                         probed_tracks: probed_tracks.map(Box::new),
+                        rotated_cookies,
                     }
                 }
                 youtube_access::StreamCheck::Refused(_) => {
@@ -450,7 +587,8 @@ impl DirectSignedPlayer {
         sts: u64,
         auth_header: &str,
         cookie_header: &str,
-    ) -> Result<Value, &'static str> {
+        now_unix: u64,
+    ) -> Result<(Value, Vec<WebCookie>), &'static str> {
         let payload = json!({
             "videoId": video_id,
             "context": {
@@ -490,6 +628,13 @@ impl DirectSignedPlayer {
             .send(payload.to_string().as_bytes())
             .map_err(|_| "player_request_failed")?;
         let status = resp.status().as_u16();
+        let rotated_cookies = parse_set_cookie_headers(
+            resp.headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|value| value.to_str().ok()),
+            now_unix,
+        );
         let bytes = read_bounded(resp.into_body(), MAX_PLAYER_REPLY_BYTES)
             .ok_or("player_reply_too_large")?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
@@ -506,7 +651,7 @@ impl DirectSignedPlayer {
         if !(200..300).contains(&status) && playability != Some("LOGIN_REQUIRED") {
             return Err("player_http_error");
         }
-        Ok(value)
+        Ok((value, rotated_cookies))
     }
 
     fn probe_isolated_pair(
@@ -1791,6 +1936,7 @@ for line in sys.stdin:
             let DirectSignedOutcome::Resolved {
                 stream: s1,
                 probed_tracks: p1,
+                ..
             } = out1
             else {
                 panic!("expected Resolved on 1st open, got {out1:?}");
@@ -1817,6 +1963,7 @@ for line in sys.stdin:
             let DirectSignedOutcome::Resolved {
                 stream: s2,
                 probed_tracks: p2,
+                ..
             } = out2
             else {
                 panic!("expected Resolved on 2nd open, got {out2:?}");
@@ -2104,6 +2251,32 @@ for line in sys.stdin:
             assert_eq!(stream.chapters[1].start, 95.0);
             assert_eq!(stream.chapters[1].title.as_deref(), Some("Main Topic"));
             assert_eq!(next_hits.load(Ordering::Acquire), 1);
+        }
+
+        #[test]
+        fn parse_set_cookie_headers_captures_rotated_account_cookies_and_filters_domains() {
+            let now = 1_800_000_000;
+            let parsed = parse_set_cookie_headers(
+                [
+                    "__Secure-1PSIDTS=rotated-val; Domain=.youtube.com; Path=/; Max-Age=3600; Secure; HttpOnly",
+                    "__Secure-3PSIDTS=rotated-3; expires=Sat, 18-Dec-2027 20:00:00 GMT; path=/; domain=google.com; Secure; HttpOnly",
+                    "OTHER=ignored; Domain=.example.com; Path=/; Max-Age=3600",
+                    "EMPTY=; Domain=.youtube.com; Path=/",
+                ],
+                now,
+            );
+            assert_eq!(parsed.len(), 2);
+            assert_eq!(parsed[0].name, "__Secure-1PSIDTS");
+            assert_eq!(parsed[0].value, "rotated-val");
+            assert_eq!(parsed[0].domain, ".youtube.com");
+            assert_eq!(parsed[0].expires, Some((now + 3600) as i64));
+            assert!(parsed[0].secure);
+            assert!(parsed[0].http_only);
+            assert_eq!(parsed[1].name, "__Secure-3PSIDTS");
+            assert_eq!(parsed[1].domain, ".google.com");
+            assert_eq!(parsed[1].expires, Some(1_829_160_000));
+            assert!(parsed[1].secure);
+            assert!(parsed[1].http_only);
         }
     }
 }

@@ -2183,7 +2183,7 @@ pub(crate) fn settings_youtube_access_section(
 
     let section = settings_section("YouTube access");
     let detail = gtk::Label::new(Some(
-        "Used only when YouTube blocks playback with a bot check or sign-in prompt. Disabled during Private sessions.",
+        "Sign in once with a dedicated profile for instant YouTube playback. Disabled during Private sessions.",
     ));
     detail.add_css_class("okp-update-status");
     detail.set_xalign(0.0);
@@ -2211,9 +2211,15 @@ pub(crate) fn settings_youtube_access_section(
             } else {
                 match st.settings.youtube_cookies_source() {
                     YoutubeCookiesSource::File => match st.settings.youtube_cookies_file() {
-                        Some(path) if path.is_file() => {
-                            ("Cookies file · Ready".to_owned(), IntegrationStatus::Good)
+                        Some(path)
+                            if crate::youtube_signin::file_has_live_youtube_sign_in(&path) =>
+                        {
+                            ("Signed in · Ready".to_owned(), IntegrationStatus::Good)
                         }
+                        Some(path) if path.is_file() => (
+                            "Cookies file · Expired".to_owned(),
+                            IntegrationStatus::Warning,
+                        ),
                         _ => (
                             "Cookies file missing".to_owned(),
                             IntegrationStatus::Warning,
@@ -2223,11 +2229,11 @@ pub(crate) fn settings_youtube_access_section(
                         Some(name) => (format!("Browser · {name}"), IntegrationStatus::Good),
                         None => (
                             "Browser not selected".to_owned(),
-                            IntegrationStatus::Warning,
+                            IntegrationStatus::Neutral,
                         ),
                     },
                     YoutubeCookiesSource::Off => {
-                        ("Guest only".to_owned(), IntegrationStatus::Warning)
+                        ("Guest only".to_owned(), IntegrationStatus::Neutral)
                     }
                 }
             };
@@ -2247,6 +2253,30 @@ pub(crate) fn settings_youtube_access_section(
             state.url_resolver.has_session_po_token(),
         )
     };
+
+    // Dedicated one-click YouTube sign-in row (isolated browser profile).
+    let account_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    account_row.add_css_class("okp-settings-row");
+    let account_label = gtk::Label::new(Some("Account"));
+    account_label.add_css_class("okp-info-label");
+    account_label.set_xalign(0.0);
+    account_label.set_hexpand(true);
+    account_row.append(&account_label);
+
+    let sign_in_button = gtk::Button::with_label("Sign in to YouTube…");
+    sign_in_button.add_css_class("okp-settings-button");
+    sign_in_button.add_css_class("okp-settings-primary-button");
+    let sign_out_button = gtk::Button::with_label("Sign out");
+    sign_out_button.add_css_class("okp-settings-button");
+    sign_out_button.set_sensitive(
+        initial_source == YoutubeCookiesSource::File
+            && initial_file
+                .as_deref()
+                .is_some_and(crate::youtube_signin::file_has_live_youtube_sign_in),
+    );
+    account_row.append(&sign_in_button);
+    account_row.append(&sign_out_button);
+    section.append(&account_row);
 
     let source_values = [
         YoutubeCookiesSource::Off,
@@ -2411,6 +2441,110 @@ pub(crate) fn settings_youtube_access_section(
     section.append(&file_row);
 
     let source_buttons = Rc::new(RefCell::new(source_buttons));
+    {
+        let si_state = Rc::clone(&state);
+        let si_toast = Rc::clone(&status_toast);
+        let si_refresh = Rc::clone(&refresh_yt_status);
+        let si_sign_out = sign_out_button.clone();
+        let si_file_label = file_value.clone();
+        let si_clear_file = clear_file_button.clone();
+        let si_buttons = Rc::clone(&source_buttons);
+        let si_browser_row = browser_row.clone();
+        let si_file_row = file_row.clone();
+        sign_in_button.connect_clicked(move |button| {
+            button.set_sensitive(false);
+            button.set_label("Waiting for sign-in…");
+            let rx = crate::youtube_signin::start_youtube_sign_in();
+            let button = button.clone();
+            let state = Rc::clone(&si_state);
+            let toast = Rc::clone(&si_toast);
+            let refresh = Rc::clone(&si_refresh);
+            let sign_out = si_sign_out.clone();
+            let file_label = si_file_label.clone();
+            let clear_file = si_clear_file.clone();
+            let buttons = Rc::clone(&si_buttons);
+            let browser_row = si_browser_row.clone();
+            let file_row = si_file_row.clone();
+            glib::timeout_add_local(Duration::from_millis(250), move || match rx.try_recv() {
+                Ok(crate::youtube_signin::SignInResult::SignedIn { cookies_path }) => {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.settings
+                            .set_youtube_cookies_source(YoutubeCookiesSource::File);
+                        st.settings
+                            .set_youtube_cookies_file(Some(cookies_path.clone()));
+                        sync_youtube_access_settings(&mut st);
+                        save_settings_or_toast(&mut st, &toast);
+                    }
+                    file_label.set_text(&youtube_cookies_file_display(Some(&cookies_path)));
+                    clear_file.set_sensitive(true);
+                    sign_out.set_sensitive(true);
+                    if let Some(file_btn) = buttons.borrow().get(2).cloned() {
+                        mark_settings_track_selected(&buttons, &file_btn);
+                    }
+                    browser_row.set_visible(false);
+                    file_row.set_visible(true);
+                    button.set_label("Sign in to YouTube…");
+                    button.set_sensitive(true);
+                    refresh();
+                    toast.show("Signed in to YouTube");
+                    glib::ControlFlow::Break
+                }
+                Ok(crate::youtube_signin::SignInResult::Cancelled) => {
+                    button.set_label("Sign in to YouTube…");
+                    button.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Ok(crate::youtube_signin::SignInResult::Failed(message)) => {
+                    button.set_label("Sign in to YouTube…");
+                    button.set_sensitive(true);
+                    toast.show(&message);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    button.set_label("Sign in to YouTube…");
+                    button.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+            });
+        });
+    }
+    {
+        let so_state = Rc::clone(&state);
+        let so_toast = Rc::clone(&status_toast);
+        let so_refresh = Rc::clone(&refresh_yt_status);
+        let so_file_label = file_value.clone();
+        let so_clear_file = clear_file_button.clone();
+        let so_buttons = Rc::clone(&source_buttons);
+        let so_browser_row = browser_row.clone();
+        let so_file_row = file_row.clone();
+        sign_out_button.connect_clicked(move |button| {
+            let cookies_path = {
+                let mut st = so_state.borrow_mut();
+                let path = st.settings.youtube_cookies_file();
+                st.settings
+                    .set_youtube_cookies_source(YoutubeCookiesSource::Off);
+                st.settings.set_youtube_cookies_file(None);
+                sync_youtube_access_settings(&mut st);
+                save_settings_or_toast(&mut st, &so_toast);
+                path
+            };
+            if let Some(path) = cookies_path {
+                let _ = fs::remove_file(path);
+            }
+            so_file_label.set_text(&youtube_cookies_file_display(None));
+            so_clear_file.set_sensitive(false);
+            button.set_sensitive(false);
+            if let Some(off_btn) = so_buttons.borrow().first().cloned() {
+                mark_settings_track_selected(&so_buttons, &off_btn);
+            }
+            so_browser_row.set_visible(false);
+            so_file_row.set_visible(false);
+            so_refresh();
+            so_toast.show("Signed out of YouTube");
+        });
+    }
     for (button, source) in source_buttons.borrow().iter().cloned().zip(source_values) {
         let selected = button.clone();
         let buttons = Rc::clone(&source_buttons);

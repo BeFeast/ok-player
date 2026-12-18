@@ -513,7 +513,7 @@ fn connect_row_drop_target(
 /// (source icon + ellipsizing title) without the reorder / remove controls, so the lone
 /// entry of a short queue reads as a calm pinned card instead of a row of greyed controls.
 fn now_playing_pinned_content(item: &PlaylistItem, entry: &QueueRow) -> gtk::Box {
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row_box.set_hexpand(true);
 
     let thumbnail = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -558,7 +558,7 @@ fn heading_content(text: &str) -> gtk::Label {
 /// The "Add files to queue" affordance of the short-queue state. Activation is dispatched
 /// through [`SidePanelAction::AddFiles`] by the list's activate handler.
 fn add_files_content() -> gtk::Box {
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row_box.set_hexpand(true);
 
     let icon = gtk::Image::from_icon_name("okp-list-add-symbolic");
@@ -589,7 +589,7 @@ fn playlist_row_content(
     let is_next = entry.state == QueueRowState::Next;
     let is_behind = entry.state == QueueRowState::Behind;
 
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row_box.set_hexpand(true);
 
     // A fixed-width lane keeps the now/next badge or queue number in a single

@@ -82,6 +82,7 @@ pub(crate) struct TimelineRail {
     buffered_fraction: Rc<Cell<f64>>,
     loading: Rc<Cell<bool>>,
     loading_phase: Rc<Cell<f64>>,
+    hovered: Rc<Cell<bool>>,
     marks: Rc<RefCell<Vec<TimelineMark>>>,
 }
 
@@ -97,11 +98,13 @@ impl TimelineRail {
         let buffered_fraction = Rc::new(Cell::new(0.0));
         let loading = Rc::new(Cell::new(false));
         let loading_phase = Rc::new(Cell::new(0.0));
+        let hovered = Rc::new(Cell::new(false));
         let marks = Rc::new(RefCell::new(Vec::new()));
         let draw_adjustment = adjustment.clone();
         let draw_buffered_fraction = Rc::clone(&buffered_fraction);
         let draw_loading = Rc::clone(&loading);
         let draw_loading_phase = Rc::clone(&loading_phase);
+        let draw_hovered = Rc::clone(&hovered);
         let draw_marks = Rc::clone(&marks);
         area.set_draw_func(move |_, cr, width, height| {
             let marks = draw_marks.borrow();
@@ -110,6 +113,7 @@ impl TimelineRail {
                 buffered_fraction: draw_buffered_fraction.get(),
                 loading: draw_loading.get(),
                 loading_phase: draw_loading_phase.get(),
+                hovered: draw_hovered.get(),
                 marks: &marks,
             };
             draw_timeline_rail(cr, width, height, snapshot);
@@ -125,7 +129,14 @@ impl TimelineRail {
             buffered_fraction,
             loading,
             loading_phase,
+            hovered,
             marks,
+        }
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        if self.hovered.replace(hovered) != hovered {
+            self.area.queue_draw();
         }
     }
 
@@ -168,6 +179,7 @@ struct TimelineDrawSnapshot<'a> {
     buffered_fraction: f64,
     loading: bool,
     loading_phase: f64,
+    hovered: bool,
     marks: &'a [TimelineMark],
 }
 
@@ -186,13 +198,36 @@ fn draw_timeline_rail(
         0.0
     };
     let geometry = timeline_geometry(width, height, played_fraction, snapshot.buffered_fraction);
+    let rail_height = if snapshot.hovered {
+        5.5
+    } else {
+        TIMELINE_RAIL_HEIGHT
+    };
+    let thumb_diameter = if snapshot.hovered { 13.0 } else { 10.0 };
     let rail_center_y = geometry.trough.center_y();
+    let rail_y = rail_center_y - rail_height / 2.0;
+    let trough = TimelineLayerGeometry {
+        y: rail_y,
+        height: rail_height,
+        ..geometry.trough
+    };
+    let buffered = TimelineLayerGeometry {
+        y: rail_y,
+        height: rail_height,
+        ..geometry.buffered
+    };
+    let played = TimelineLayerGeometry {
+        y: rail_y,
+        height: rail_height,
+        ..geometry.played
+    };
 
     let is_dark = palette::active_palette().is_dark();
     let (trough_r, trough_g, trough_b) = palette::active_surface_color("text").unit();
+    let (canvas_r, canvas_g, canvas_b) = palette::active_surface_color("canvas").unit();
     fill_timeline_layer(
         cr,
-        geometry.trough,
+        trough,
         (
             trough_r,
             trough_g,
@@ -202,16 +237,16 @@ fn draw_timeline_rail(
     );
     if snapshot.loading {
         let segment_fraction = 0.22;
-        let travel = geometry.trough.width * (1.0 + segment_fraction);
-        let segment_x = geometry.trough.x - geometry.trough.width * segment_fraction
-            + travel * snapshot.loading_phase;
+        let travel = trough.width * (1.0 + segment_fraction);
+        let segment_x =
+            trough.x - trough.width * segment_fraction + travel * snapshot.loading_phase;
         let segment = TimelineLayerGeometry {
-            x: segment_x.max(geometry.trough.x),
-            y: geometry.trough.y,
-            width: (geometry.trough.width * segment_fraction)
-                .min(geometry.trough.x + geometry.trough.width - segment_x)
+            x: segment_x.max(trough.x),
+            y: trough.y,
+            width: (trough.width * segment_fraction)
+                .min(trough.x + trough.width - segment_x)
                 .max(0.0),
-            height: geometry.trough.height,
+            height: trough.height,
         };
         fill_timeline_layer(
             cr,
@@ -226,7 +261,7 @@ fn draw_timeline_rail(
     } else {
         fill_timeline_layer(
             cr,
-            geometry.buffered,
+            buffered,
             (
                 trough_r,
                 trough_g,
@@ -237,39 +272,62 @@ fn draw_timeline_rail(
     }
     let accent = palette::active_surface_color("accent");
     let (red, green, blue) = accent.unit();
-    fill_timeline_layer(cr, geometry.played, (red, green, blue, 1.0));
+    fill_timeline_layer(cr, played, (red, green, blue, 1.0));
+
+    let (mark_red, mark_green, mark_blue) = palette::active_surface_color("warning").unit();
+    // Draw a subtle translucent span bar between A and B loop markers when both exist.
+    if range.is_finite() && range > 0.0 {
+        let ab_start = snapshot
+            .marks
+            .iter()
+            .find(|m| matches!(m.kind, TimelineMarkKind::AbStart))
+            .map(|m| ((m.time - lower) / range).clamp(0.0, 1.0));
+        let ab_end = snapshot
+            .marks
+            .iter()
+            .find(|m| matches!(m.kind, TimelineMarkKind::AbEnd))
+            .map(|m| ((m.time - lower) / range).clamp(0.0, 1.0));
+        if let (Some(start_f), Some(end_f)) = (ab_start, ab_end) {
+            let (lo, hi) = if start_f <= end_f {
+                (start_f, end_f)
+            } else {
+                (end_f, start_f)
+            };
+            let span = TimelineLayerGeometry {
+                x: trough.x + trough.width * lo,
+                y: rail_y,
+                width: (trough.width * (hi - lo)).max(0.0),
+                height: rail_height,
+            };
+            fill_timeline_layer(cr, span, (mark_red, mark_green, mark_blue, 0.36));
+        }
+    }
 
     for mark in snapshot.marks {
         if !range.is_finite() || range <= 0.0 {
             continue;
         }
         let fraction = ((mark.time - lower) / range).clamp(0.0, 1.0);
-        let x = geometry.trough.x + geometry.trough.width * fraction;
-        let (mark_red, mark_green, mark_blue) = palette::active_surface_color("warning").unit();
+        let x = trough.x + trough.width * fraction;
+        let on_played = x <= geometry.thumb_center_x;
         let mark_amber = (mark_red, mark_green, mark_blue, 0.96);
+        let notch_color = if on_played {
+            if is_dark {
+                (canvas_r, canvas_g, canvas_b, 0.85)
+            } else {
+                (1.0, 1.0, 1.0, 0.86)
+            }
+        } else {
+            (
+                trough_r,
+                trough_g,
+                trough_b,
+                if is_dark { 0.48 } else { 0.34 },
+            )
+        };
         let (mark_width, mark_height, color, label) = match mark.kind {
-            TimelineMarkKind::Chapter => (
-                2.0,
-                7.0,
-                (
-                    trough_r,
-                    trough_g,
-                    trough_b,
-                    if is_dark { 0.42 } else { 0.32 },
-                ),
-                None,
-            ),
-            TimelineMarkKind::Interval => (
-                1.5,
-                5.0,
-                (
-                    trough_r,
-                    trough_g,
-                    trough_b,
-                    if is_dark { 0.25 } else { 0.20 },
-                ),
-                None,
-            ),
+            TimelineMarkKind::Chapter => (2.0, rail_height + 3.0, notch_color, None),
+            TimelineMarkKind::Interval => (1.5, rail_height + 1.5, notch_color, None),
             TimelineMarkKind::Bookmark => (3.0, 9.0, mark_amber, None),
             TimelineMarkKind::AbStart => (3.0, 9.0, mark_amber, Some("A")),
             TimelineMarkKind::AbEnd => (3.0, 9.0, mark_amber, Some("B")),
@@ -283,19 +341,25 @@ fn draw_timeline_rail(
         };
         fill_timeline_layer(cr, marker, color);
         if let Some(label) = label {
+            let label_width = if label.len() > 1 { 18.0 } else { 9.0 };
+            let label_x = (x + 3.0).clamp(
+                trough.x,
+                (trough.x + trough.width - label_width).max(trough.x),
+            );
             cr.set_source_rgba(mark_red, mark_green, mark_blue, 0.98);
             cr.select_font_face("sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
             cr.set_font_size(8.0);
-            cr.move_to(x + 3.0, f64::from(height) - 1.0);
+            cr.move_to(label_x, f64::from(height) - 1.0);
             let _ = cr.show_text(label);
         }
     }
 
-    cr.set_source_rgba(0.0, 0.0, 0.0, if is_dark { 0.42 } else { 0.20 });
+    let radius = thumb_diameter / 2.0;
+    cr.set_source_rgba(0.0, 0.0, 0.0, if is_dark { 0.42 } else { 0.22 });
     cr.arc(
         geometry.thumb_center_x,
         rail_center_y + 1.0,
-        TIMELINE_THUMB_DIAMETER / 2.0 + 0.5,
+        radius + 0.5,
         0.0,
         std::f64::consts::TAU,
     );
@@ -304,18 +368,18 @@ fn draw_timeline_rail(
     cr.arc(
         geometry.thumb_center_x,
         rail_center_y,
-        TIMELINE_THUMB_DIAMETER / 2.0,
+        radius,
         0.0,
         std::f64::consts::TAU,
     );
     let _ = cr.fill();
     if !is_dark {
-        cr.set_source_rgba(trough_r, trough_g, trough_b, 0.22);
+        cr.set_source_rgba(trough_r, trough_g, trough_b, 0.24);
         cr.set_line_width(1.0);
         cr.arc(
             geometry.thumb_center_x,
             rail_center_y,
-            TIMELINE_THUMB_DIAMETER / 2.0,
+            radius,
             0.0,
             std::f64::consts::TAU,
         );
@@ -351,6 +415,7 @@ fn timeline_rounded_rect(
     height: f64,
     radius: f64,
 ) {
+    let radius = radius.min(width / 2.0).min(height / 2.0).max(0.0);
     let right = x + width;
     let bottom = y + height;
     cr.new_sub_path();
@@ -393,17 +458,19 @@ pub(crate) struct VolumeControl {
     wick: gtk::DrawingArea,
     scale: gtk::Scale,
     track: gtk::DrawingArea,
+    track_stack: gtk::Overlay,
     readout: gtk::Button,
     readout_input: gtk::Entry,
-    readout_revealer: gtk::Revealer,
+    readout_pill: gtk::Box,
+    readout_host: Rc<RefCell<Option<gtk::Overlay>>>,
     capsule: gtk::Box,
-    popover: gtk::Popover,
     model: Rc<Cell<volume::VolumeState>>,
     state: Rc<RefCell<PlayerState>>,
     updating: Rc<Cell<bool>>,
     close_source: Rc<RefCell<Option<glib::SourceId>>>,
     preview_override: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
+    pill_hovered: Rc<Cell<bool>>,
     exact_input_active: Rc<Cell<bool>>,
     exact_input_focused: Rc<Cell<bool>>,
     pointer_drag: Rc<Cell<bool>>,
@@ -502,7 +569,6 @@ impl VolumeControl {
         let readout_stack = gtk::Overlay::new();
         readout_stack.add_css_class("okp-volume-readout-stack");
         readout_stack.set_valign(gtk::Align::Center);
-        readout_stack.set_margin_start(6);
         readout_stack.set_child(Some(&readout));
         readout_stack.add_overlay(&readout_input);
         readout_stack.set_measure_overlay(&readout_input, true);
@@ -510,26 +576,22 @@ impl VolumeControl {
         let animations_enabled =
             gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
 
-        let readout_revealer = gtk::Revealer::new();
-        readout_revealer.add_css_class("okp-volume-readout-revealer");
-        readout_revealer.set_transition_type(gtk::RevealerTransitionType::SlideRight);
-        readout_revealer.set_transition_duration(if animations_enabled { 140 } else { 0 });
-        readout_revealer.set_valign(gtk::Align::Center);
-        readout_revealer.set_reveal_child(false);
-        readout_revealer.set_child(Some(&readout_stack));
+        // Floating readout pill sits in the bottom chrome overlay directly above the volume
+        // slider so revealing `%` never changes VolumeControl's width or jumps controls at 960px.
+        let readout_pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        readout_pill.add_css_class("okp-volume-readout-pill");
+        readout_pill.set_halign(gtk::Align::Start);
+        readout_pill.set_valign(gtk::Align::End);
+        readout_pill.set_visible(false);
+        readout_pill.append(&readout_stack);
 
         let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         capsule.add_css_class("okp-volume-capsule");
         capsule.add_css_class("is-inline");
         capsule.set_valign(gtk::Align::Center);
         capsule.append(&track_stack);
-        capsule.append(&readout_revealer);
         root.append(&capsule);
 
-        let popover = gtk::Popover::new();
-        popover.add_css_class("okp-volume-popover");
-        popover.set_autohide(false);
-        popover.set_has_arrow(false);
         let _ = chrome;
 
         if !animations_enabled {
@@ -543,17 +605,19 @@ impl VolumeControl {
             wick,
             scale,
             track,
+            track_stack,
             readout,
             readout_input,
-            readout_revealer,
+            readout_pill,
+            readout_host: Rc::new(RefCell::new(None)),
             capsule,
-            popover,
             model,
             state,
             updating,
             close_source: Rc::new(RefCell::new(None)),
             preview_override: Rc::new(Cell::new(false)),
             hovered: Rc::new(Cell::new(false)),
+            pill_hovered: Rc::new(Cell::new(false)),
             exact_input_active: Rc::new(Cell::new(false)),
             exact_input_focused: Rc::new(Cell::new(false)),
             pointer_drag: Rc::new(Cell::new(false)),
@@ -565,6 +629,52 @@ impl VolumeControl {
 
     pub(crate) fn widget(&self) -> &gtk::Box {
         &self.root
+    }
+
+    pub(crate) fn attach_readout_overlay(&self, host: &gtk::Overlay) {
+        host.add_overlay(&self.readout_pill);
+        host.set_measure_overlay(&self.readout_pill, false);
+        *self.readout_host.borrow_mut() = Some(host.clone());
+        let reposition = self.clone();
+        self.track_stack.connect_map(move |_| {
+            if reposition.readout_pill.is_visible() {
+                reposition.position_readout_pill();
+            }
+        });
+    }
+
+    fn position_readout_pill(&self) {
+        let Some(host) = self.readout_host.borrow().clone() else {
+            return;
+        };
+        let host_w = host.width();
+        let host_h = host.height();
+        let track_w = self.track_stack.width();
+        if host_w <= 0 || host_h <= 0 || track_w <= 0 {
+            let delayed = self.clone();
+            glib::timeout_add_local_once(Duration::from_millis(90), move || {
+                if delayed.readout_pill.is_visible() {
+                    delayed.position_readout_pill();
+                }
+            });
+            return;
+        }
+        let anchor = gtk::graphene::Point::new(track_w as f32 / 2.0, 0.0);
+        let Some(pos) = self.track_stack.compute_point(&host, &anchor) else {
+            return;
+        };
+        let (_, pill_w, _, _) = self.readout_pill.measure(gtk::Orientation::Horizontal, -1);
+        let (_, pill_h, _, _) = self
+            .readout_pill
+            .measure(gtk::Orientation::Vertical, pill_w);
+        let pill_w = pill_w.max(46);
+        let pill_h = pill_h.max(24);
+        let start =
+            (f64::from(pos.x()).round() as i32 - pill_w / 2).clamp(8, (host_w - pill_w - 8).max(8));
+        let bottom = (host_h - f64::from(pos.y()).round() as i32 + 12)
+            .clamp(8, (host_h - pill_h - 4).max(8));
+        self.readout_pill.set_margin_start(start);
+        self.readout_pill.set_margin_bottom(bottom);
     }
 
     pub(crate) fn queue_draw(&self) {
@@ -673,12 +783,19 @@ impl VolumeControl {
             blurred.schedule_close();
         });
         self.readout_input.add_controller(exact_focus);
-        let dismiss = self.clone();
-        self.popover.connect_closed(move |_| {
-            if dismiss.exact_input_active.get() {
-                dismiss.commit_exact_input_on_blur();
-            }
+
+        let pill_motion = gtk::EventControllerMotion::new();
+        let enter = self.clone();
+        pill_motion.connect_enter(move |_, _, _| {
+            enter.pill_hovered.set(true);
+            enter.open();
         });
+        let leave = self.clone();
+        pill_motion.connect_leave(move |_| {
+            leave.pill_hovered.set(false);
+            leave.schedule_close();
+        });
+        self.readout_pill.add_controller(pill_motion);
 
         let motion = gtk::EventControllerMotion::new();
         let enter = self.clone();
@@ -867,48 +984,6 @@ impl VolumeControl {
             glib::Propagation::Proceed
         });
         self.capsule.add_controller(pointer);
-
-        // Where the capsule track sits in the parent window, so a harness can aim real
-        // pointer input at it: the capsule is a popup surface the window cannot see.
-        let control = self.clone();
-        self.popover.connect_map(move |_| {
-            let control = control.clone();
-            // After the open transition has settled.
-            glib::timeout_add_local_once(Duration::from_millis(300), move || {
-                control.report_track_origin();
-            });
-        });
-    }
-
-    fn report_track_origin(&self) {
-        let Some(native) = self.track.native() else {
-            return;
-        };
-        let Some(origin) = self.track.compute_point(
-            native.upcast_ref::<gtk::Widget>(),
-            &gtk::graphene::Point::new(0.0, 0.0),
-        ) else {
-            return;
-        };
-        let (surface_x, surface_y) = native.surface_transform();
-        let Some(popup) = native
-            .surface()
-            .and_then(|surface| surface.downcast::<gdk::Popup>().ok())
-        else {
-            return;
-        };
-        let (window_x, window_y) = self
-            .root
-            .native()
-            .map(|window| window.surface_transform())
-            .unwrap_or((0.0, 0.0));
-        let x = f64::from(popup.position_x()) + f64::from(origin.x()) + surface_x - window_x;
-        let y = f64::from(popup.position_y()) + f64::from(origin.y()) + surface_y - window_y;
-        eprintln!(
-            "interaction: volume-track window-x={x:.2} window-y={y:.2} width={} height={}",
-            self.track.width(),
-            self.track.height()
-        );
     }
 
     /// Pointer x of a capsule event in track coordinates.
@@ -1050,6 +1125,8 @@ impl VolumeControl {
         set_state_class(&self.root, "is-boosted", model.is_boosted());
         set_state_class(&self.capsule, "is-muted", model.is_muted());
         set_state_class(&self.capsule, "is-boosted", model.is_boosted());
+        set_state_class(&self.readout_pill, "is-muted", model.is_muted());
+        set_state_class(&self.readout_pill, "is-boosted", model.is_boosted());
         self.wick.queue_draw();
         self.track.queue_draw();
 
@@ -1074,7 +1151,9 @@ impl VolumeControl {
         self.cancel_close();
         self.capsule.remove_css_class("is-closing");
         self.capsule.add_css_class("is-open");
-        self.readout_revealer.set_reveal_child(true);
+        self.readout_pill.set_visible(true);
+        self.readout_pill.add_css_class("is-open");
+        self.position_readout_pill();
     }
 
     fn schedule_close(&self) {
@@ -1088,6 +1167,7 @@ impl VolumeControl {
                 control.close_source.borrow_mut().take();
                 if control.preview_override.get()
                     || control.hovered.get()
+                    || control.pill_hovered.get()
                     || control.pointer_drag.get()
                     || control.exact_input_active.get()
                     || control.exact_input_focused.get()
@@ -1099,7 +1179,8 @@ impl VolumeControl {
                 }
                 control.capsule.remove_css_class("is-open");
                 control.capsule.add_css_class("is-closing");
-                control.readout_revealer.set_reveal_child(false);
+                control.readout_pill.remove_css_class("is-open");
+                control.readout_pill.set_visible(false);
             });
         *self.close_source.borrow_mut() = Some(source);
     }
@@ -1383,7 +1464,7 @@ pub(crate) fn build_controls(
     let elapsed_label = gtk::Label::new(Some("00:00"));
     elapsed_label.add_css_class("okp-time-label");
     elapsed_label.add_css_class("okp-elapsed-time");
-    elapsed_label.set_xalign(0.0);
+    elapsed_label.set_xalign(1.0);
 
     let next_button = gtk::Button::builder()
         .icon_name("okp-media-skip-forward-symbolic")
@@ -1395,10 +1476,12 @@ pub(crate) fn build_controls(
     next_button.set_sensitive(false);
 
     let chapters_button = osc_panel_toggle_button("okp-user-bookmarks-symbolic", "Chapters");
+    chapters_button.add_css_class("is-pair-start");
     chapters_button.set_tooltip_text(Some("Toggle Chapters panel"));
     chapters_button.set_sensitive(false);
 
     let up_next_button = osc_panel_toggle_button("okp-view-list-symbolic", "Up Next");
+    up_next_button.add_css_class("is-pair-end");
     up_next_button.set_tooltip_text(Some("Toggle Up Next panel"));
     up_next_button.set_sensitive(false);
 
@@ -1489,7 +1572,7 @@ pub(crate) fn build_controls(
     let duration_label = gtk::Label::new(Some("-00:00"));
     duration_label.add_css_class("okp-time-label");
     duration_label.add_css_class("okp-remaining-time");
-    duration_label.set_xalign(1.0);
+    duration_label.set_xalign(0.0);
     duration_label.set_tooltip_text(Some("Show total time"));
     duration_label.set_can_target(true);
     let trailing_time_mode = Rc::new(Cell::new(time_code::TrailingTimeMode::Remaining));
@@ -1521,6 +1604,14 @@ pub(crate) fn build_controls(
     seek.add_css_class("okp-seek");
 
     let timeline_rail = TimelineRail::new(&seek.adjustment());
+    {
+        let hover_motion = gtk::EventControllerMotion::new();
+        let rail_enter = timeline_rail.clone();
+        hover_motion.connect_enter(move |_, _, _| rail_enter.set_hovered(true));
+        let rail_leave = timeline_rail.clone();
+        hover_motion.connect_leave(move |_| rail_leave.set_hovered(false));
+        seek.add_controller(hover_motion);
+    }
 
     let timeline = gtk::Overlay::new();
     timeline.add_css_class("okp-timeline");
@@ -1540,16 +1631,18 @@ pub(crate) fn build_controls(
     let chapters_tab = side_panel_segment_button("Chapters", true);
     let up_next_tab = side_panel_segment_button("Up Next", false);
     let side_panel_mode = Rc::new(Cell::new(SidePanelMode::Chapters));
-    let side_panel_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let side_panel_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 3);
     side_panel_tabs.add_css_class("okp-side-panel-tabs");
-    side_panel_tabs.set_halign(gtk::Align::Start);
+    side_panel_tabs.set_halign(gtk::Align::Fill);
     side_panel_tabs.set_hexpand(true);
+    side_panel_tabs.set_homogeneous(true);
     side_panel_tabs.append(&chapters_tab);
     side_panel_tabs.append(&up_next_tab);
 
     let side_panel_close = gtk::Button::from_icon_name("okp-window-close-symbolic");
     side_panel_close.add_css_class("okp-side-panel-close");
     side_panel_close.set_has_frame(false);
+    side_panel_close.set_valign(gtk::Align::Center);
     side_panel_close.set_tooltip_text(Some("Close panel"));
 
     let up_next_list = gtk::ListBox::new();
@@ -1571,14 +1664,36 @@ pub(crate) fn build_controls(
     side_panel_stack.add_named(&up_next.scroller, Some(SIDE_PANEL_PAGE_UP_NEXT));
     side_panel_stack.set_visible_child_name(SIDE_PANEL_PAGE_CHAPTERS);
 
-    let up_next_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let up_next_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     up_next_header.add_css_class("okp-side-panel-header");
     up_next_header.append(&side_panel_tabs);
     up_next_header.append(&side_panel_close);
 
+    fn side_panel_width(w: i32) -> i32 {
+        if w >= 1280 {
+            SIDE_PANEL_WIDE_WIDTH
+        } else if w >= 1040 {
+            SIDE_PANEL_MEDIUM_WIDTH
+        } else {
+            SIDE_PANEL_WIDTH
+        }
+    }
+    fn side_panel_bottom(w: i32) -> i32 {
+        if w > 0 && w < 708 {
+            156
+        } else {
+            SIDE_PANEL_BOTTOM_INSET
+        }
+    }
+    let initial_win_w = if window.width() > 0 {
+        window.width()
+    } else {
+        window.default_width()
+    };
+
     let up_next_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     up_next_panel.add_css_class("okp-up-next-panel");
-    up_next_panel.set_width_request(SIDE_PANEL_WIDTH);
+    up_next_panel.set_width_request(side_panel_width(initial_win_w));
     up_next_panel.append(&up_next_header);
     up_next_panel.append(&side_panel_stack);
 
@@ -1598,21 +1713,11 @@ pub(crate) fn build_controls(
     up_next_revealer.set_halign(gtk::Align::End);
     up_next_revealer.set_valign(gtk::Align::Fill);
     up_next_revealer.set_margin_top(SIDE_PANEL_TOP_INSET);
-    up_next_revealer.set_margin_end(18);
-    fn side_panel_bottom(w: i32) -> i32 {
-        if w > 0 && w < 680 {
-            144
-        } else {
-            SIDE_PANEL_BOTTOM_INSET
-        }
-    }
-    up_next_revealer.set_margin_bottom(side_panel_bottom(if window.width() > 0 {
-        window.width()
-    } else {
-        window.default_width()
-    }));
+    up_next_revealer.set_margin_end(14);
+    up_next_revealer.set_margin_bottom(side_panel_bottom(initial_win_w));
     {
         let panel_rev = up_next_revealer.clone();
+        let panel_box = up_next_panel.clone();
         window.connect_default_width_notify(move |win| {
             let w = if win.width() > 0 {
                 win.width()
@@ -1620,13 +1725,17 @@ pub(crate) fn build_controls(
                 win.default_width()
             };
             panel_rev.set_margin_bottom(side_panel_bottom(w));
+            panel_box.set_width_request(side_panel_width(w));
         });
         let panel_rev = up_next_revealer.clone();
+        let panel_box = up_next_panel.clone();
         window.connect_realize(move |win| {
             if let Some(surface) = win.surface() {
                 let panel_rev = panel_rev.clone();
+                let panel_box = panel_box.clone();
                 surface.connect_layout(move |_, width, _| {
                     panel_rev.set_margin_bottom(side_panel_bottom(width));
+                    panel_box.set_width_request(side_panel_width(width));
                 });
             }
         });
@@ -1636,7 +1745,7 @@ pub(crate) fn build_controls(
     } else {
         0
     });
-    up_next_revealer.set_transition_type(gtk::RevealerTransitionType::SlideRight);
+    up_next_revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
     up_next_revealer.set_reveal_child(false);
     up_next_revealer.set_can_target(false);
     up_next_revealer.set_sensitive(false);
@@ -2049,6 +2158,7 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     chrome.set_valign(gtk::Align::End);
     chrome.set_child(Some(&scrim));
     chrome.add_overlay(&bar);
+    controls.volume.attach_readout_overlay(&chrome);
     chrome.add_overlay(controls.seek_hover_preview.widget());
     chrome
 }
@@ -2073,7 +2183,7 @@ pub(crate) fn connect_popover_chrome_pin(popover: &gtk::Popover, chrome: Rc<Chro
 }
 
 pub(crate) fn sync_popover_theme(popover: &gtk::Popover) {
-    if palette::active_palette().is_dark() {
+    if idle_theme_is_dark() {
         popover.add_css_class("is-dark");
         popover.remove_css_class("is-light");
     } else {

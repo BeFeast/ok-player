@@ -140,6 +140,7 @@ mod vaapi_probe;
 mod video_redraw;
 mod window;
 mod window_frame;
+mod youtube_signin;
 pub(crate) use about::*;
 pub(crate) use branding::*;
 pub(crate) use chrome_icons::*;
@@ -1103,8 +1104,9 @@ struct PlayerWindowChrome {
     drag_zone: gtk::Box,
     browse_nav: gtk::Box,
     browse_home_button: gtk::Button,
-    browse_history_button: gtk::Button,
+    browse_movies_button: gtk::Button,
     browse_music_button: gtk::Button,
+    browse_history_button: gtk::Button,
     browse_library_button: gtk::Button,
     always_on_top: Rc<Cell<bool>>,
 }
@@ -2373,10 +2375,10 @@ impl SeekHoverPreview {
         let (_, height, _, _) = self.content.measure(gtk::Orientation::Vertical, width);
         let width = width.max(1);
         let height = height.max(1);
-        let root_width = self.root.width().max(width + 16);
+        let root_width = self.root.width().max(width + 28);
         let left = (anchor_x - f64::from(width) / 2.0)
-            .clamp(8.0, f64::from((root_width - width - 8).max(8)));
-        let top = (anchor_y - f64::from(height) - 8.0).max(8.0);
+            .clamp(14.0, f64::from((root_width - width - 14).max(14)));
+        let top = (anchor_y - f64::from(height) - 10.0).max(8.0);
         self.root.move_(&self.content, left, top);
     }
 }
@@ -2441,6 +2443,8 @@ enum SidePanelMode {
 }
 
 const SIDE_PANEL_WIDTH: i32 = 316;
+const SIDE_PANEL_MEDIUM_WIDTH: i32 = 368;
+const SIDE_PANEL_WIDE_WIDTH: i32 = 420;
 const SIDE_PANEL_TOP_INSET: i32 = 44;
 const SIDE_PANEL_BOTTOM_INSET: i32 = 114;
 const SIDE_PANEL_TRANSITION_MS: u32 = 250;
@@ -2718,6 +2722,7 @@ impl LinuxUpdateSession {
 #[derive(Clone, Copy)]
 pub(crate) enum IntegrationStatus {
     Good,
+    Neutral,
     Warning,
     Bad,
 }
@@ -2726,6 +2731,7 @@ impl IntegrationStatus {
     fn css_class(self) -> &'static str {
         match self {
             Self::Good => "is-good",
+            Self::Neutral => "is-neutral",
             Self::Warning => "is-warning",
             Self::Bad => "is-bad",
         }

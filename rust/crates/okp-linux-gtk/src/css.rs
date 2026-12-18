@@ -5780,33 +5780,37 @@ pub(crate) const OKP_STYLESHEET: &str = "
             );
         }
 
+        /* Video nav bar: cohesive architectural glass (12px) matching the right-side window
+           controls capsule and OSC/drawer family instead of candy-pill 999px capsules. */
         .okp-video-nav-group {
             padding: 3px;
-            border-radius: 999px;
+            min-height: 34px;
+            border-radius: 12px;
         }
 
         .okp-root.is-light .okp-video-nav-group {
             border: 1px solid @okp_light_capsule_border;
             background: @okp_light_capsule_bg;
-            box-shadow: 0 6px 20px rgba(16, 44, 76, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+            box-shadow: 0 8px 24px rgba(16, 44, 76, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.80);
         }
 
         .okp-root.is-dark .okp-video-nav-group {
             border: 1px solid @okp_dark_cinema_glass_border;
             background: @okp_dark_cinema_capsule_bg;
-            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.08);
         }
 
         .okp-video-nav-group button.okp-video-nav-pill {
-            min-height: 24px;
+            min-height: 28px;
             min-width: 0;
             padding: 0 11px;
             border: none;
-            border-radius: 999px;
+            border-radius: 8px;
             background: transparent;
             box-shadow: none;
             font-size: 12.5px;
             font-weight: 560;
+            transition: background-color 140ms ease, color 140ms ease;
         }
 
         .okp-root.is-light .okp-video-nav-group button.okp-video-nav-pill {
@@ -5825,7 +5829,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-root.is-dark .okp-video-nav-group button.okp-video-nav-pill:hover {
-            background: rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.12);
             color: #ffffff;
         }
 
@@ -5849,6 +5853,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-light.has-video-scrim button.okp-player-window-control:hover {
             background: alpha(@okp_light_text, 0.08);
             color: @okp_light_text;
+        }
+
+        .okp-root.is-light button.okp-player-window-pin.is-selected {
+            background: @okp_light_selected;
+            color: @okp_light_link;
         }
 
         .okp-root.is-light.has-video-scrim button.okp-player-window-close:hover,
@@ -5955,7 +5964,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: @okp_light_osc_glass_bg;
             border: 1px solid @okp_light_osc_glass_border;
             border-radius: 16px;
-            box-shadow: 0 14px 36px rgba(16, 44, 76, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.80);
+            box-shadow: 0 18px 46px rgba(16, 44, 76, 0.24), 0 0 0 1px alpha(@okp_light_text, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.86);
             color: @okp_light_text;
         }
 
@@ -5963,7 +5972,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: @okp_dark_cinema_glass_bg;
             border: 1px solid @okp_dark_cinema_glass_border;
             border-radius: 16px;
-            box-shadow: 0 16px 42px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            box-shadow: 0 18px 48px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.08);
             color: @okp_dark_text;
         }
 
@@ -6056,12 +6065,23 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: alpha(@okp_dark_text, 0.46);
         }
 
+        /* Circular 32px utility, mute, prev/next buttons inside the floating OSC. */
+        .okp-controls button.okp-control-button:not(.okp-play-button):not(.okp-osc-panel-button),
+        .okp-controls menubutton.okp-control-button:not(.okp-speed-chip) > button,
+        .okp-controls button.okp-volume-button {
+            min-width: 32px;
+            min-height: 32px;
+            padding: 0;
+            border-radius: 999px;
+            transition: background-color 140ms ease, color 140ms ease;
+        }
+
         .okp-root.is-light .okp-controls menubutton.okp-speed-chip > button {
             min-height: 28px;
-            padding: 0 9px;
-            border-radius: 999px;
+            padding: 0 10px;
+            border-radius: 8px;
             background: @okp_light_osc_pill_bg;
-            border: 1px solid alpha(@okp_light_accent, 0.14);
+            border: 1px solid alpha(@okp_light_accent, 0.18);
             color: @okp_light_text;
         }
 
@@ -6072,10 +6092,72 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-root.is-dark .okp-controls menubutton.okp-speed-chip > button {
             min-height: 28px;
-            padding: 0 9px;
-            border-radius: 999px;
-            background: rgba(255, 255, 255, 0.10);
+            padding: 0 10px;
+            border-radius: 8px;
+            background: @okp_dark_osc_pill_bg;
+            border: 1px solid alpha(@okp_dark_accent, 0.22);
             color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark .okp-controls menubutton.okp-speed-chip > button:hover {
+            background: alpha(@okp_dark_accent, 0.24);
+            color: #ffffff;
+        }
+
+        /* Floating volume readout pill anchored in the chrome overlay above the slider. */
+        .okp-volume-readout-pill {
+            padding: 2px 6px;
+            min-height: 28px;
+            border-radius: 10px;
+            transition: opacity 140ms ease;
+        }
+
+        .okp-root.is-light .okp-volume-readout-pill {
+            background: @okp_light_drawer_glass_bg;
+            border: 1px solid @okp_light_osc_glass_border;
+            box-shadow: 0 8px 22px rgba(16, 44, 76, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.80);
+            color: @okp_light_text;
+        }
+
+        .okp-root.is-dark .okp-volume-readout-pill {
+            background: @okp_dark_cinema_drawer_bg;
+            border: 1px solid @okp_dark_cinema_glass_border;
+            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-light .okp-volume-readout-pill button.okp-volume-readout {
+            min-width: 40px;
+            color: @okp_light_text;
+        }
+
+        .okp-root.is-dark .okp-volume-readout-pill button.okp-volume-readout {
+            min-width: 40px;
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-light .okp-volume-readout-pill.is-boosted {
+            border-color: alpha(@okp_light_warning, 0.48);
+        }
+
+        .okp-root.is-light .okp-volume-readout-pill.is-boosted button.okp-volume-readout {
+            color: @okp_light_warning;
+        }
+
+        .okp-root.is-dark .okp-volume-readout-pill.is-boosted {
+            border-color: alpha(@okp_dark_warning, 0.46);
+        }
+
+        .okp-root.is-dark .okp-volume-readout-pill.is-boosted button.okp-volume-readout {
+            color: @okp_dark_warning;
+        }
+
+        .okp-root.is-light .okp-volume-readout-pill.is-muted button.okp-volume-readout {
+            color: alpha(@okp_light_text, 0.50);
+        }
+
+        .okp-root.is-dark .okp-volume-readout-pill.is-muted button.okp-volume-readout {
+            color: alpha(@okp_dark_text, 0.50);
         }
 
         .okp-root.is-light .okp-controls button.okp-volume-readout,
@@ -6087,18 +6169,71 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_light_warning;
         }
 
+        .okp-root.is-dark .okp-volume-capsule.is-boosted button.okp-volume-readout {
+            color: @okp_dark_warning;
+        }
+
         .okp-root.is-light .okp-volume-capsule.is-muted button.okp-volume-readout {
             color: alpha(@okp_light_text, 0.54);
         }
 
-        .okp-root.is-light .okp-volume-capsule.is-boosted button.okp-volume-button {
-            color: @okp_light_warning;
+        .okp-root.is-light entry.okp-volume-readout-input {
+            background: rgba(255, 255, 255, 0.90);
+            border: 1px solid @okp_light_accent;
+            border-radius: 6px;
+            color: @okp_light_text;
         }
 
-        .okp-root.is-light entry.okp-volume-readout-input {
-            background: rgba(255, 255, 255, 0.88);
-            border: 1px solid @okp_light_accent;
+        .okp-root.is-dark entry.okp-volume-readout-input {
+            background: alpha(@okp_dark_canvas, 0.88);
+            border: 1px solid @okp_dark_accent;
+            border-radius: 6px;
+            color: @okp_dark_text;
+        }
+
+        /* Themed seek hover preview card matching frosted glass OSC (Light + Dark). */
+        .okp-root.is-light .okp-seek-preview {
+            padding: 8px 10px;
+            border-radius: 12px;
+            background: @okp_light_drawer_glass_bg;
+            border: 1px solid @okp_light_osc_glass_border;
+            box-shadow: 0 14px 36px rgba(16, 44, 76, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.80);
             color: @okp_light_text;
+        }
+
+        .okp-root.is-light .okp-seek-preview-thumb {
+            border-radius: 8px;
+            background: alpha(@okp_light_text, 0.08);
+        }
+
+        .okp-root.is-light .okp-seek-preview-time {
+            color: @okp_light_text;
+        }
+
+        .okp-root.is-light .okp-seek-preview-chapter {
+            color: @okp_light_text_muted;
+        }
+
+        .okp-root.is-dark .okp-seek-preview {
+            padding: 8px 10px;
+            border-radius: 12px;
+            background: @okp_dark_cinema_drawer_bg;
+            border: 1px solid @okp_dark_cinema_glass_border;
+            box-shadow: 0 16px 40px rgba(0, 0, 0, 0.54), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark .okp-seek-preview-thumb {
+            border-radius: 8px;
+            background: rgba(255, 255, 255, 0.08);
+        }
+
+        .okp-root.is-dark .okp-seek-preview-time {
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark .okp-seek-preview-chapter {
+            color: @okp_dark_text_muted;
         }
 
         .okp-root.is-light .okp-controls scale.okp-volume-slider slider {
@@ -6132,10 +6267,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 999px;
             min-width: 44px;
             min-height: 44px;
+            box-shadow: 0 4px 14px alpha(@okp_dark_accent, 0.26);
         }
 
         .okp-root.is-dark .okp-controls button.okp-play-button:hover {
-            background: @okp_dark_accent_hover;
+            background: shade(@okp_dark_accent, 0.90);
         }
 
         .okp-osc-thumb {
@@ -6193,21 +6329,47 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         button.okp-osc-panel-button {
             min-height: 30px;
-            padding: 3px 8px;
+            padding: 3px 10px;
             border-radius: 8px;
             font-size: 12px;
             font-weight: 600;
+            transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+        }
+
+        button.okp-osc-panel-button.is-pair-start {
+            border-radius: 8px 0 0 8px;
+        }
+
+        button.okp-osc-panel-button.is-pair-end {
+            border-radius: 0 8px 8px 0;
+        }
+
+        .okp-root.is-light button.okp-osc-panel-button.is-pair-start,
+        .okp-root.is-light button.okp-osc-panel-button.is-pair-end {
+            background: alpha(@okp_light_text, 0.055);
+            border: 1px solid @okp_light_border_subtle;
+        }
+
+        .okp-root.is-dark button.okp-osc-panel-button.is-pair-start,
+        .okp-root.is-dark button.okp-osc-panel-button.is-pair-end {
+            background: rgba(255, 255, 255, 0.06);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+        }
+
+        .okp-osc-bar.is-compact-panels button.okp-osc-panel-button {
+            min-width: 32px;
+            padding: 3px 8px;
         }
 
         .okp-root.is-light button.okp-osc-panel-button.is-selected {
             background: @okp_light_selected;
-            border-color: alpha(@okp_light_accent, 0.30);
+            border-color: alpha(@okp_light_accent, 0.34);
             color: @okp_light_link;
         }
 
         .okp-root.is-dark button.okp-osc-panel-button.is-selected {
             background: alpha(@okp_dark_accent, 0.22);
-            border-color: alpha(@okp_dark_accent, 0.36);
+            border-color: alpha(@okp_dark_accent, 0.38);
             color: @okp_dark_text;
         }
 
@@ -6401,20 +6563,27 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_light_link;
         }
 
-        .okp-root.is-dark .okp-bottom-chrome popover.okp-command-popover.is-dark > contents,
-        .okp-root.is-dark .okp-bottom-chrome popover.okp-command-popover.is-dark contents,
-        .okp-root.is-dark .okp-bottom-chrome popover.okp-command-popover.is-dark .okp-command-surface {
+        popover.okp-track-popover button.okp-track-row,
+        popover.okp-track-popover button.okp-up-next-menu-action,
+        popover.okp-track-popover button.okp-scribe-row,
+        popover.okp-command-popover button.okp-command-row {
+            border-radius: 7px;
+        }
+
+        popover.okp-command-popover.is-dark > contents,
+        popover.okp-command-popover.is-dark contents,
+        popover.okp-command-popover.is-dark .okp-command-surface {
             background: @okp_dark_cinema_drawer_bg;
             border-color: @okp_dark_cinema_glass_border;
         }
 
-        .okp-root.is-dark .okp-bottom-chrome popover.okp-command-popover.is-dark button.okp-command-row.is-selected {
+        popover.okp-command-popover.is-dark button.okp-command-row.is-selected {
             background: alpha(@okp_dark_accent, 0.22);
             border-color: alpha(@okp_dark_accent, 0.36);
             color: @okp_dark_text;
         }
 
-        .okp-root.is-dark .okp-bottom-chrome popover.okp-command-popover.is-dark .okp-track-check {
+        popover.okp-command-popover.is-dark .okp-track-check {
             color: @okp_dark_accent;
         }
 
@@ -6511,6 +6680,46 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_text;
         }
 
+        .okp-integration-state-pill.is-neutral {
+            background: alpha(@okp_light_text, 0.07);
+            color: @okp_light_text_muted;
+        }
+
+        button.okp-settings-primary-button {
+            min-height: 32px;
+            padding: 0 14px;
+            border-radius: 8px;
+            font-size: 12.5px;
+            font-weight: 650;
+            box-shadow: none;
+            background: @okp_light_accent;
+            border: 1px solid @okp_light_accent;
+            color: @okp_light_on_accent;
+        }
+
+        button.okp-settings-primary-button:hover {
+            background: @okp_light_accent_hover;
+        }
+
+        button.okp-settings-primary-button:disabled {
+            opacity: 0.48;
+        }
+
+        window.okp-settings-window.is-dark .okp-integration-state-pill.is-neutral {
+            background: alpha(@okp_dark_text, 0.10);
+            color: @okp_dark_text_muted;
+        }
+
+        window.okp-settings-window.is-dark button.okp-settings-primary-button {
+            background: @okp_dark_accent;
+            border-color: @okp_dark_accent;
+            color: @okp_dark_on_accent;
+        }
+
+        window.okp-settings-window.is-dark button.okp-settings-primary-button:hover {
+            background: shade(@okp_dark_accent, 0.90);
+        }
+
         window.okp-settings-window.is-dark .okp-integration-state-pill.is-good {
             background: alpha(@okp_dark_success, 0.16);
             color: @okp_dark_success;
@@ -6559,25 +6768,43 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         /* Chapters / Up Next shared frosted glass right drawer (Light + Dark). */
+        .okp-up-next-panel .okp-side-panel-header {
+            padding: 12px 12px 10px 12px;
+        }
+
+        .okp-root.is-light .okp-up-next-panel .okp-side-panel-header {
+            border-bottom: 1px solid @okp_light_border_subtle;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-side-panel-header {
+            border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+        }
+
         .okp-root.is-light .okp-up-next-panel .okp-side-panel-tabs {
             padding: 3px;
-            border-radius: 9px;
+            border-radius: 10px;
             background: alpha(@okp_light_text, 0.07);
         }
 
         .okp-root.is-dark .okp-up-next-panel .okp-side-panel-tabs {
             padding: 3px;
-            border-radius: 9px;
+            border-radius: 10px;
             background: rgba(255, 255, 255, 0.08);
         }
 
         .okp-root.is-light .okp-up-next-panel button.okp-side-panel-tab {
+            min-height: 30px;
+            padding: 0 10px;
+            border-radius: 7px;
             color: @okp_light_text_muted;
             font-size: 12.5px;
             font-weight: 600;
         }
 
         .okp-root.is-dark .okp-up-next-panel button.okp-side-panel-tab {
+            min-height: 30px;
+            padding: 0 10px;
+            border-radius: 7px;
             color: rgba(255, 255, 255, 0.68);
             font-size: 12.5px;
             font-weight: 600;
@@ -6603,6 +6830,13 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: rgba(255, 255, 255, 0.17);
             color: #ffffff;
             box-shadow: 0 1px 4px rgba(0, 0, 0, 0.30);
+        }
+
+        .okp-up-next-panel button.okp-side-panel-close {
+            min-width: 28px;
+            min-height: 28px;
+            padding: 0;
+            border-radius: 999px;
         }
 
         .okp-root.is-light .okp-up-next-panel button.okp-side-panel-close {
@@ -6681,6 +6915,23 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: rgba(255, 255, 255, 0.62);
         }
 
+        .okp-up-next-panel .okp-up-next-drag-handle {
+            opacity: 0.24;
+            transition: opacity 140ms ease, color 140ms ease;
+        }
+
+        .okp-up-next-panel .okp-up-next-row:hover .okp-up-next-drag-handle,
+        .okp-up-next-panel .okp-up-next-row.is-drop-target .okp-up-next-drag-handle {
+            opacity: 1;
+        }
+
+        .okp-up-next-panel .okp-up-next-row {
+            margin: 2px 8px;
+            padding: 7px 9px;
+            border-radius: 10px;
+            border: 1px solid transparent;
+        }
+
         .okp-root.is-light .okp-up-next-panel .okp-up-next-row {
             color: @okp_light_text;
             outline: none;
@@ -6689,6 +6940,18 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-dark .okp-up-next-panel .okp-up-next-row {
             color: rgba(255, 255, 255, 0.94);
             outline: none;
+        }
+
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-row:focus-visible,
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-list row:focus-visible {
+            outline: 2px solid alpha(@okp_light_focus, 0.72);
+            outline-offset: -2px;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-row:focus-visible,
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row:focus-visible {
+            outline: 2px solid alpha(@okp_dark_focus, 0.78);
+            outline-offset: -2px;
         }
 
         .okp-root.is-light .okp-up-next-panel .okp-up-next-row:hover {
@@ -6710,12 +6973,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current {
             background: @okp_light_selected;
             border-color: transparent;
+            box-shadow: inset 3px 0 0 @okp_light_accent;
             color: @okp_light_text;
         }
 
         .okp-root.is-dark .okp-up-next-panel .okp-up-next-row.is-current {
-            background: alpha(@okp_dark_accent, 0.18);
+            background: alpha(@okp_dark_accent, 0.16);
             border-color: transparent;
+            box-shadow: inset 3px 0 0 @okp_dark_accent;
             color: @okp_dark_text;
         }
 
@@ -6752,11 +7017,42 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current .okp-chapter-thumb {
-            border-color: alpha(@okp_light_accent, 0.64);
+            border: 2px solid @okp_light_accent;
+            box-shadow: 0 3px 10px alpha(@okp_light_accent, 0.24);
         }
 
         .okp-root.is-dark .okp-up-next-panel .okp-up-next-row.is-current .okp-chapter-thumb {
-            border-color: alpha(@okp_dark_accent, 0.60);
+            border: 2px solid @okp_dark_accent;
+            box-shadow: 0 3px 12px alpha(@okp_dark_accent, 0.22);
+        }
+
+        .okp-chapter-time-badge {
+            padding: 1px 5px;
+            border-radius: 5px;
+            background: rgba(10, 12, 16, 0.80);
+            color: #ffffff;
+            font-size: 10.5px;
+            font-weight: 650;
+            font-feature-settings: 'tnum';
+        }
+
+        .okp-root.is-light .okp-up-next-panel .okp-chapter-now-label {
+            color: @okp_light_link;
+            font-size: 10.5px;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-chapter-now-label {
+            color: @okp_dark_accent;
+            font-size: 10.5px;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+        }
+
+        .okp-root.is-light .okp-up-next-panel .okp-chapter-time-badge,
+        .okp-root.is-dark .okp-up-next-panel .okp-chapter-time-badge {
+            color: #ffffff;
         }
 
         .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-behind,
@@ -6858,25 +7154,43 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row {
-            background: @okp_light_accent;
-            border-color: @okp_light_accent;
-            color: @okp_light_on_accent;
+            margin: 6px 8px 10px 8px;
+            padding: 8px 10px;
+            border-radius: 10px;
+            background: alpha(@okp_light_accent, 0.07);
+            border: 1px dashed alpha(@okp_light_accent, 0.42);
+            color: @okp_light_link;
         }
 
         .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row {
-            background: @okp_dark_accent;
-            border-color: @okp_dark_accent;
-            color: @okp_dark_on_accent;
+            margin: 6px 8px 10px 8px;
+            padding: 8px 10px;
+            border-radius: 10px;
+            background: alpha(@okp_dark_accent, 0.09);
+            border: 1px dashed alpha(@okp_dark_accent, 0.42);
+            color: @okp_dark_accent;
+        }
+
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row:hover {
+            background: alpha(@okp_light_accent, 0.14);
+            border-color: alpha(@okp_light_accent, 0.66);
+            color: @okp_light_link;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row:hover {
+            background: alpha(@okp_dark_accent, 0.18);
+            border-color: alpha(@okp_dark_accent, 0.68);
+            color: @okp_dark_text;
         }
 
         .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row .okp-add-bookmark-icon,
         .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row label {
-            color: @okp_light_on_accent;
+            color: @okp_light_link;
         }
 
         .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row .okp-add-bookmark-icon,
         .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row label {
-            color: @okp_dark_on_accent;
+            color: @okp_dark_accent;
         }
 
         .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-now-playing-pinned-row {
@@ -6897,15 +7211,31 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: #ffffff;
         }
 
+        .okp-root.is-light .okp-up-next-panel .okp-now-playing-thumb {
+            background: linear-gradient(135deg, alpha(@okp_light_accent, 0.16), alpha(@okp_light_text, 0.08));
+            color: @okp_light_link;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-now-playing-thumb {
+            background: linear-gradient(135deg, alpha(@okp_dark_accent, 0.24), alpha(@okp_dark_surface_raised, 0.72));
+            color: @okp_dark_accent;
+        }
+
         .okp-root.is-light .okp-up-next-panel .okp-chapter-thumb {
+            min-width: 100px;
+            min-height: 56px;
+            border-radius: 8px;
             background: alpha(@okp_light_text, 0.06);
-            border-color: @okp_light_border_subtle;
+            border: 1px solid @okp_light_border_subtle;
             color: alpha(@okp_light_text, 0.44);
         }
 
         .okp-root.is-dark .okp-up-next-panel .okp-chapter-thumb {
+            min-width: 100px;
+            min-height: 56px;
+            border-radius: 8px;
             background: rgba(0, 0, 0, 0.35);
-            border-color: rgba(255, 255, 255, 0.14);
+            border: 1px solid rgba(255, 255, 255, 0.14);
             color: rgba(255, 255, 255, 0.56);
         }
 
@@ -6951,14 +7281,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: #ffffff;
         }
 
-        .okp-root.is-light .okp-up-next-panel .okp-up-next-actions-popover {
-            background: @okp_light_drawer_glass_bg;
-            border: 1px solid @okp_light_osc_glass_border;
-        }
-
+        /* Avoid double borders inside popovers (outer popover > contents owns border & glass). */
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-actions-popover,
         .okp-root.is-dark .okp-up-next-panel .okp-up-next-actions-popover {
-            background: @okp_dark_surface;
-            border: 1px solid @okp_dark_border_subtle;
+            background: transparent;
+            border: none;
         }
 
         .okp-root.is-light .okp-up-next-panel button.okp-up-next-menu-action {
@@ -7002,7 +7329,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .is-light button:focus-visible,
         .is-light menubutton > button:focus-visible,
-        window.okp-settings-window.is-light button:focus-visible {
+        window.okp-settings-window.is-light button:focus-visible,
+        .okp-root.is-light .okp-up-next-panel button:focus-visible {
             outline: 2px solid alpha(@okp_light_focus, 0.72);
             outline-offset: 2px;
         }
@@ -7010,7 +7338,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .is-dark button:focus-visible,
         .is-dark menubutton > button:focus-visible,
         window.okp-settings-window.is-dark button:focus-visible,
-        .okp-up-next-panel button:focus-visible,
+        .okp-root.is-dark .okp-up-next-panel button:focus-visible,
         popover.okp-track-popover.is-cinema button:focus-visible {
             outline: 2px solid alpha(@okp_dark_focus, 0.78);
             outline-offset: 2px;
@@ -7270,13 +7598,17 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: rgba(255, 255, 255, 0.16);
         }
 
-        /* Karaoke vocal slider & lyrics button states. */
+        /* Karaoke vocal slider sits on the always-dark .okp-lyrics-surface, so keep it
+           light-on-dark in both shell schemes; extra bottom margin clears the floating OSC. */
+        .okp-lyrics-content {
+            margin: 48px 20px 120px 20px;
+        }
         scale.okp-karaoke-vocal-scale { padding: 4px 0; }
-        .okp-root.is-light scale.okp-karaoke-vocal-scale trough { min-height: 4px; border: none; border-radius: 999px; background: alpha(@okp_light_text, 0.16); }
-        .okp-root.is-light scale.okp-karaoke-vocal-scale highlight { min-height: 4px; border: none; border-radius: 999px; background: @okp_light_accent; }
-        .okp-root.is-light scale.okp-karaoke-vocal-scale slider { min-width: 14px; min-height: 14px; margin: -5px; border-radius: 999px; border: 1px solid alpha(@okp_light_text, 0.22); background: #ffffff; }
+        .okp-root.is-light scale.okp-karaoke-vocal-scale trough,
         .okp-root.is-dark scale.okp-karaoke-vocal-scale trough { min-height: 4px; border: none; border-radius: 999px; background: rgba(255, 255, 255, 0.22); }
+        .okp-root.is-light scale.okp-karaoke-vocal-scale highlight { min-height: 4px; border: none; border-radius: 999px; background: @okp_light_accent; }
         .okp-root.is-dark scale.okp-karaoke-vocal-scale highlight { min-height: 4px; border: none; border-radius: 999px; background: @okp_dark_accent; }
+        .okp-root.is-light scale.okp-karaoke-vocal-scale slider,
         .okp-root.is-dark scale.okp-karaoke-vocal-scale slider { min-width: 14px; min-height: 14px; margin: -5px; border-radius: 999px; border: none; background: #ffffff; }
         button.okp-lyrics-tool-button:disabled { opacity: 0.36; background: transparent; border-color: transparent; }
 
@@ -7451,29 +7783,81 @@ pub(crate) const OKP_STYLESHEET: &str = "
             box-shadow: 0 0 0 1px alpha(@okp_dark_accent, 0.22);
         }
 
-        .okp-root.is-light.has-video-scrim .okp-player-transient-window-controls {
-            margin: 5px 8px 5px 0;
-            padding: 0 3px;
-            min-height: 32px;
-            border-radius: 999px;
+        /* Dark window outline (fixes light blue border leak in dark mode). */
+        window.okp-framed-window.is-dark:not(.maximized):not(.fullscreen):not(.tiled):not(.is-tiled) .okp-window-outline {
+            border-radius: 14px;
+            box-shadow: inset 0 0 0 1px alpha(@okp_dark_border_subtle, 0.85);
+        }
+
+        /* Theme-aware status toast, paused cue, and error card in frosted glass. */
+        .okp-root.is-dark .okp-status-toast {
+            background: @okp_dark_cinema_drawer_bg;
+            border: 1px solid @okp_dark_cinema_glass_border;
+            box-shadow: 0 14px 36px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-light .okp-paused-cue {
             background: @okp_light_capsule_bg;
             border: 1px solid @okp_light_capsule_border;
-            box-shadow: 0 6px 20px rgba(16, 44, 76, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+            box-shadow: 0 6px 18px rgba(16, 44, 76, 0.14);
+            color: @okp_light_text;
+        }
+
+        .okp-root.is-dark .okp-paused-cue {
+            background: @okp_dark_cinema_capsule_bg;
+            border: 1px solid @okp_dark_cinema_glass_border;
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-light .okp-error-card {
+            background: @okp_light_drawer_glass_bg;
+            border: 1px solid @okp_light_osc_glass_border;
+            box-shadow: 0 20px 52px rgba(16, 44, 76, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.82);
+            color: @okp_light_text;
+        }
+
+        .okp-root.is-light .okp-error-card .okp-error-title {
+            color: @okp_light_text;
+        }
+
+        .okp-root.is-light .okp-error-card .okp-error-body {
+            color: @okp_light_text_muted;
+        }
+
+        .okp-root.is-dark .okp-error-card {
+            background: @okp_dark_cinema_drawer_bg;
+            border: 1px solid @okp_dark_cinema_glass_border;
+            box-shadow: 0 20px 52px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-light.has-video-scrim .okp-player-transient-window-controls {
+            margin: 5px 14px 5px 0;
+            padding: 3px;
+            min-height: 34px;
+            border-radius: 12px;
+            background: @okp_light_capsule_bg;
+            border: 1px solid @okp_light_capsule_border;
+            box-shadow: 0 8px 24px rgba(16, 44, 76, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.80);
         }
 
         .okp-root.is-dark.has-video-scrim .okp-player-transient-window-controls {
-            margin: 5px 8px 5px 0;
-            padding: 0 3px;
-            min-height: 32px;
-            border-radius: 999px;
+            margin: 5px 14px 5px 0;
+            padding: 3px;
+            min-height: 34px;
+            border-radius: 12px;
             background: @okp_dark_cinema_capsule_bg;
             border: 1px solid @okp_dark_cinema_glass_border;
-            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.08);
         }
 
         .okp-root.has-video-scrim .okp-player-transient-window-controls button,
         .okp-root.has-video-scrim .okp-player-transient-window-controls button.okp-player-window-control {
-            margin: 1px 1px;
+            min-width: 28px;
+            min-height: 28px;
+            padding: 0;
+            margin: 0 1px;
             border-radius: 999px;
         }
         ";

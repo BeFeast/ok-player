@@ -237,13 +237,7 @@ pub(crate) fn populate_command_popover(
     reach: &PlayerCommandReach,
     surface: PlayerCommandSurface,
 ) {
-    if idle_theme_is_dark() {
-        popover.add_css_class("is-dark");
-        popover.remove_css_class("is-light");
-    } else {
-        popover.remove_css_class("is-dark");
-        popover.add_css_class("is-light");
-    }
+    crate::controls::sync_popover_theme(popover);
     if idle_theme_is_high_contrast() {
         popover.add_css_class("is-high-contrast");
     } else {

@@ -257,7 +257,7 @@ pub(crate) fn set_integration_state_pill(
 ) {
     label.set_text(value);
     label.add_css_class("okp-integration-state-pill");
-    for css_class in ["is-good", "is-warning", "is-bad"] {
+    for css_class in ["is-good", "is-neutral", "is-warning", "is-bad"] {
         label.remove_css_class(css_class);
     }
     label.add_css_class(status.css_class());

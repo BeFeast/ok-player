@@ -334,9 +334,26 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                 Rc::clone(&browse_toast),
             );
         });
+        {
+            let movies_surface = empty_surface.clone();
+            let movies_window = window.clone();
+            let movies_state = Rc::clone(&state);
+            let movies_toast = Rc::clone(&status_toast);
+            window_chrome
+                .browse_movies_button
+                .connect_clicked(move |_| {
+                    movies_surface.library.open_collection("movies");
+                    movies_surface.open_browse(
+                        IdlePage::Library,
+                        &movies_window,
+                        Rc::clone(&movies_state),
+                        Rc::clone(&movies_toast),
+                    );
+                });
+        }
         for (button, page) in [
-            (&window_chrome.browse_history_button, IdlePage::History),
             (&window_chrome.browse_music_button, IdlePage::Music),
+            (&window_chrome.browse_history_button, IdlePage::History),
             (&window_chrome.browse_library_button, IdlePage::Library),
         ] {
             let page_surface = empty_surface.clone();
@@ -1769,7 +1786,6 @@ pub(crate) fn build_player_window_chrome(
     drag_zone.add_css_class("okp-window-drag-zone");
     drag_zone.set_hexpand(true);
     drag_zone.set_can_target(true);
-    drag_zone.set_margin_start(14);
 
     let title_content = gtk::Box::new(gtk::Orientation::Horizontal, 9);
     title_content.add_css_class("okp-top-chrome-motion");
@@ -1791,11 +1807,12 @@ pub(crate) fn build_player_window_chrome(
         button
     };
     let browse_home_button = video_nav_pill("Home", "Browse Home while video stays active");
+    let browse_movies_button = video_nav_pill("Movies", "Browse Movies while video stays active");
+    let browse_music_button = video_nav_pill("Music", "Browse Music while video stays active");
     let browse_history_button =
         video_nav_pill("History", "Browse History while video stays active");
-    let browse_music_button = video_nav_pill("Music", "Browse Music while video stays active");
     let browse_library_button =
-        video_nav_pill("Library", "Browse the Library while video stays active");
+        video_nav_pill("Jellyfin", "Browse Jellyfin while video stays active");
     bar.append(&browse_nav);
     let media_icon = canonical_brand_mark(20, 11, "okp-window-media-icon");
     media_icon.set_visible(false);
@@ -1882,8 +1899,9 @@ pub(crate) fn build_player_window_chrome(
         drag_zone,
         browse_nav,
         browse_home_button,
-        browse_history_button,
+        browse_movies_button,
         browse_music_button,
+        browse_history_button,
         browse_library_button,
         always_on_top: pinned,
     }
