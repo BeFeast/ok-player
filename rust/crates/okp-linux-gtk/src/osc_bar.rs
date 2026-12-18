@@ -119,9 +119,11 @@ pub(crate) fn plan_video_iii_layout(
         let row3_y = row2_y + NARROW_ROW2_HEIGHT + NARROW_ROW_GAP;
         let content_right = (width - pad_h).max(pad_h);
 
-        // Row 1: Title (left) + Volume (right)
+        // Row 1: Title (left) + Volume (right). The volume keeps its whole natural width
+        // (Mute, slider and the 0-130% entry) while the title keeps its minimum; the title
+        // ellipsizes into whatever is left.
         let vol_w = nat_w(VideoIIIKind::Core(OscControlId::Volume))
-            .min((width - pad_h * 2) / 2)
+            .min((width - pad_h * 2 - MEDIA_INFO_MIN_WIDTH - SPACING).max((width - pad_h * 2) / 2))
             .max(0);
         let vol_x = (content_right - vol_w).max(pad_h);
         if vol_w > 0 {

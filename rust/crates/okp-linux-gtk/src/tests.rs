@@ -1054,7 +1054,7 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
 }
 
 #[test]
-fn narrow_video_iii_bar_keeps_more_reachable_before_up_next() {
+fn narrow_video_iii_bar_keeps_more_and_the_whole_volume_on_screen() {
     use crate::osc_bar::{VideoIIIKind, plan_video_iii_layout};
     use okp_core::osc_overflow::OscControlId;
 
@@ -1066,7 +1066,7 @@ fn narrow_video_iii_bar_keeps_more_reachable_before_up_next() {
         (VideoIIIKind::Core(OscControlId::Elapsed), 52, 20),
         (VideoIIIKind::Core(OscControlId::Timeline), 48, 20),
         (VideoIIIKind::Core(OscControlId::Duration), 52, 20),
-        (VideoIIIKind::Core(OscControlId::Volume), 163, 34),
+        (VideoIIIKind::Core(OscControlId::Volume), 220, 34),
         (VideoIIIKind::Core(OscControlId::Chapters), 103, 30),
         (VideoIIIKind::UpNext, 140, 30),
         (VideoIIIKind::Core(OscControlId::Overflow), 32, 30),
@@ -1082,6 +1082,30 @@ fn narrow_video_iii_bar_keeps_more_reachable_before_up_next() {
             more.visible && more.rect.x + more.rect.width <= width,
             "More must stay on screen at {width}px: {:?}",
             more.rect
+        );
+        // Mute, slider and the 0-130% entry: a narrower slot clips the entry at the edge.
+        let volume = layout
+            .placements
+            .iter()
+            .find(|p| p.kind == VideoIIIKind::Core(OscControlId::Volume))
+            .expect("Volume slot");
+        assert!(
+            volume.visible
+                && volume.rect.width == 220
+                && volume.rect.x + volume.rect.width <= width,
+            "the volume keeps its whole natural width at {width}px: {:?}",
+            volume.rect
+        );
+        let info = layout
+            .placements
+            .iter()
+            .find(|p| p.kind == VideoIIIKind::MediaInfo)
+            .expect("Title slot");
+        assert!(
+            !info.visible || info.rect.x + info.rect.width <= volume.rect.x,
+            "the title must end before the volume at {width}px: {:?} vs {:?}",
+            info.rect,
+            volume.rect
         );
     }
 }
