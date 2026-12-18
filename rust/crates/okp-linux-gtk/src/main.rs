@@ -102,6 +102,7 @@ mod history;
 mod history_actions;
 mod history_view;
 mod integration;
+mod jellyfin_view;
 mod karaoke;
 mod keyboard;
 mod link_dispatch;
@@ -1241,6 +1242,9 @@ struct EmptySurface {
     nav_return_button: gtk::Button,
     nav_return_label: gtk::Label,
     nav_music_button: gtk::Button,
+    nav_library_button: gtk::Button,
+    /// OK Player III Library: Jellyfin sign-in, libraries and Direct Play.
+    library: Rc<jellyfin_view::LibrarySurface>,
     nav_open_button: gtk::MenuButton,
     nav_title: gtk::Label,
     /// Music and Now Playing, with the Music bar shown under them.
@@ -1272,6 +1276,7 @@ enum IdlePage {
     History,
     Music,
     NowPlaying,
+    Library,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1348,6 +1353,7 @@ impl EmptySurface {
             IdlePage::History => self.show_history(parent, state, status_toast),
             IdlePage::Music => self.show_music(),
             IdlePage::NowPlaying => self.show_now_playing(),
+            IdlePage::Library => self.show_library(),
         }
         self.nav_return_button
             .set_visible(self.has_active_media.get());

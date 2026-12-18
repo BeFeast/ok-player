@@ -1,0 +1,1326 @@
+//! OK Player III Library: the native Jellyfin browser (okp-core `jellyfin`).
+//!
+//! One `Jellyfin` client per window, driven through the same JSON envelope every shell
+//! uses. Requests run one at a time off the main thread; replies land back here. Direct
+//! Play streams (`okpjellyfin://…`) open in the lane that fits them: films and episodes
+//! in Video, songs in Music, so the two queues never mix.
+
+use super::*;
+use okp_core::jellyfin::Jellyfin;
+use okp_core::media_lanes::MediaLane;
+use serde_json::{Value, json};
+use std::rc::Weak;
+
+/// Covers fetched per `artworks` request; the core rejects larger batches.
+const ARTWORK_BATCH: usize = 6;
+/// Quick Connect status reads, the same cadence the macOS shell uses.
+const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
+const COVER_WIDTH: i32 = 150;
+const COVER_HEIGHT: i32 = 222;
+
+/// What happened after a Library item started playing, so the surface can get out of the way.
+pub(crate) type PlayedHandler = Rc<dyn Fn(MediaLane)>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LibrarySort {
+    /// The server's order (track order for albums).
+    #[default]
+    Default,
+    NameAscending,
+    NameDescending,
+    YearNewest,
+    YearOldest,
+}
+
+impl LibrarySort {
+    const ALL: [LibrarySort; 5] = [
+        LibrarySort::Default,
+        LibrarySort::NameAscending,
+        LibrarySort::NameDescending,
+        LibrarySort::YearNewest,
+        LibrarySort::YearOldest,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            LibrarySort::Default => "Default order",
+            LibrarySort::NameAscending => "Name A–Z",
+            LibrarySort::NameDescending => "Name Z–A",
+            LibrarySort::YearNewest => "Newest first",
+            LibrarySort::YearOldest => "Oldest first",
+        }
+    }
+}
+
+/// Entries of one folder page, ordered and filtered for display. Pure, so it is testable
+/// without a server.
+pub(crate) fn arrange_entries(entries: &[Value], filter: &str, sort: LibrarySort) -> Vec<Value> {
+    let needle = filter.trim().to_lowercase();
+    let mut shown: Vec<Value> = entries
+        .iter()
+        .filter(|entry| needle.is_empty() || entry_matches(entry, &needle))
+        .cloned()
+        .collect();
+    let title = |entry: &Value| entry_title(entry).to_lowercase();
+    let year = |entry: &Value| entry_year(entry).unwrap_or(0);
+    match sort {
+        LibrarySort::Default => {}
+        LibrarySort::NameAscending => shown.sort_by_key(|a| title(a)),
+        LibrarySort::NameDescending => shown.sort_by_key(|b| std::cmp::Reverse(title(b))),
+        LibrarySort::YearNewest => shown.sort_by_key(|b| std::cmp::Reverse(year(b))),
+        LibrarySort::YearOldest => shown.sort_by_key(|a| year(a)),
+    }
+    shown
+}
+
+fn entry_matches(entry: &Value, needle: &str) -> bool {
+    if entry_title(entry).to_lowercase().contains(needle) {
+        return true;
+    }
+    entry["artists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|artist| artist.to_lowercase().contains(needle))
+}
+
+fn entry_title(entry: &Value) -> &str {
+    entry["title"]
+        .as_str()
+        .or_else(|| entry["video"]["title"].as_str())
+        .unwrap_or("")
+}
+
+fn entry_year(entry: &Value) -> Option<u64> {
+    entry["year"]
+        .as_u64()
+        .or_else(|| entry["video"]["year"].as_u64())
+}
+
+/// Libraries whose name matches the sidebar filter, in server order.
+pub(crate) fn filter_libraries(roots: &[Value], filter: &str) -> Vec<Value> {
+    let needle = filter.trim().to_lowercase();
+    roots
+        .iter()
+        .filter(|root| {
+            needle.is_empty()
+                || root["title"]
+                    .as_str()
+                    .is_some_and(|title| title.to_lowercase().contains(&needle))
+        })
+        .cloned()
+        .collect()
+}
+
+/// How a Library entry plays, or opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EntryAction {
+    /// A folder, series, season, album, playlist or box set.
+    Open,
+    /// A film or episode: Direct Play in the Video lane.
+    Video(String),
+    /// A song under a music library album: Direct Play in the Music lane.
+    Song,
+    /// Nothing this client can play (photos, books, unsupported rows).
+    None,
+}
+
+pub(crate) fn entry_action(entry: &Value, in_music_album: bool) -> EntryAction {
+    if entry["folder"] == true {
+        return EntryAction::Open;
+    }
+    if let Some(id) = entry["video"]["id"].as_str() {
+        return EntryAction::Video(id.to_owned());
+    }
+    if in_music_album && entry["kind"] == "Audio" {
+        return EntryAction::Song;
+    }
+    EntryAction::None
+}
+
+fn is_music_collection(node: &Value) -> bool {
+    node["collection"]
+        .as_str()
+        .is_some_and(|c| c.eq_ignore_ascii_case("music"))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SavedSession {
+    server: String,
+    credential: String,
+}
+
+fn saved_session_path() -> PathBuf {
+    if let Some(config_home) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(config_home).join("ok-player/jellyfin-session.json");
+    }
+    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(home).join(".config/ok-player/jellyfin-session.json");
+    }
+    PathBuf::from("ok-player-jellyfin-session.json")
+}
+
+fn load_saved_session() -> Option<SavedSession> {
+    let bytes = fs::read(saved_session_path()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The credential is a revocable device grant, never the password. The file is private
+/// to the user (0600) and written atomically.
+fn store_saved_session(session: &SavedSession) -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = saved_session_path();
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let Ok(bytes) = serde_json::to_vec(session) else {
+        return false;
+    };
+    let staging = path.with_extension("json.tmp");
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&staging)
+        .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()));
+    written.is_ok() && fs::rename(&staging, &path).is_ok()
+}
+
+fn forget_saved_session() {
+    let _ = fs::remove_file(saved_session_path());
+}
+
+/// One step of the folder path. The first step is the library root.
+#[derive(Clone, Debug)]
+struct Folder {
+    root: String,
+    id: String,
+    title: String,
+    music: bool,
+    entries: Vec<Value>,
+    next: Option<u64>,
+}
+
+#[derive(Default)]
+struct Model {
+    user: Option<String>,
+    roots: Vec<Value>,
+    path: Vec<Folder>,
+    /// Overview shelves: Continue Watching, then Recently Added.
+    overview: Vec<Value>,
+    textures: HashMap<String, gdk::Texture>,
+    requested_art: HashSet<String>,
+    sort: LibrarySort,
+    filter: String,
+    busy: bool,
+}
+
+pub(crate) struct LibrarySurface {
+    pub(crate) page: gtk::Box,
+    state: Rc<RefCell<PlayerState>>,
+    client: Arc<Mutex<Jellyfin>>,
+    content: gtk::Stack,
+    notice: gtk::Label,
+    server_entry: gtk::Entry,
+    user_entry: gtk::Entry,
+    password_entry: gtk::PasswordEntry,
+    keep_signed_in: gtk::CheckButton,
+    sign_in_button: gtk::Button,
+    quick_connect_button: gtk::Button,
+    quick_connect_code: gtk::Label,
+    sidebar: gtk::ListBox,
+    sidebar_filter: gtk::SearchEntry,
+    account_label: gtk::Label,
+    heading: gtk::Label,
+    back_button: gtk::Button,
+    more_button: gtk::Button,
+    grid: gtk::FlowBox,
+    status: gtk::Label,
+    model: RefCell<Model>,
+    /// Bumps on every sign-in, sign-out and navigation; stale replies are dropped.
+    epoch: Cell<u64>,
+    restored: Cell<bool>,
+    on_played: RefCell<Option<PlayedHandler>>,
+    me: RefCell<Weak<LibrarySurface>>,
+}
+
+impl LibrarySurface {
+    pub(crate) fn new(state: Rc<RefCell<PlayerState>>) -> Rc<Self> {
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        page.add_css_class("okp-library-page");
+        page.set_hexpand(true);
+        page.set_vexpand(true);
+
+        let notice = gtk::Label::new(None);
+        notice.add_css_class("okp-library-notice");
+        notice.set_wrap(true);
+        notice.set_xalign(0.0);
+        notice.set_visible(false);
+        page.append(&notice);
+
+        let content = gtk::Stack::new();
+        content.set_hexpand(true);
+        content.set_vexpand(true);
+        page.append(&content);
+
+        // Sign-in.
+        let sign_in = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        sign_in.add_css_class("okp-library-signin");
+        sign_in.set_halign(gtk::Align::Center);
+        sign_in.set_valign(gtk::Align::Center);
+        sign_in.set_width_request(360);
+        let title = gtk::Label::new(Some("Connect to Jellyfin"));
+        title.add_css_class("okp-music-heading");
+        sign_in.append(&title);
+        let intro = gtk::Label::new(Some(
+            "Browse your Jellyfin libraries and Direct Play the original files.",
+        ));
+        intro.add_css_class("okp-music-empty-text");
+        intro.set_wrap(true);
+        sign_in.append(&intro);
+        let server_entry = gtk::Entry::new();
+        server_entry.set_placeholder_text(Some("Server address (https://…)"));
+        server_entry.add_css_class("okp-music-search");
+        sign_in.append(&server_entry);
+        let user_entry = gtk::Entry::new();
+        user_entry.set_placeholder_text(Some("Username"));
+        user_entry.add_css_class("okp-music-search");
+        sign_in.append(&user_entry);
+        let password_entry = gtk::PasswordEntry::new();
+        password_entry.set_show_peek_icon(true);
+        password_entry.add_css_class("okp-music-search");
+        sign_in.append(&password_entry);
+        let keep_signed_in = gtk::CheckButton::with_label("Keep me signed in");
+        keep_signed_in.set_active(true);
+        sign_in.append(&keep_signed_in);
+        let sign_in_button = gtk::Button::with_label("Sign In");
+        sign_in_button.add_css_class("okp-music-play-album");
+        sign_in_button.add_css_class("suggested-action");
+        sign_in.append(&sign_in_button);
+        let quick_connect_button = gtk::Button::with_label("Use Quick Connect");
+        quick_connect_button.add_css_class("okp-music-back");
+        sign_in.append(&quick_connect_button);
+        let quick_connect_code = gtk::Label::new(None);
+        quick_connect_code.add_css_class("okp-library-quick-code");
+        quick_connect_code.set_selectable(true);
+        quick_connect_code.set_wrap(true);
+        quick_connect_code.set_visible(false);
+        sign_in.append(&quick_connect_code);
+        content.add_named(&sign_in, Some("signin"));
+
+        // Browser: libraries sidebar beside the folder grid.
+        let browser = gtk::Paned::new(gtk::Orientation::Horizontal);
+        browser.set_position(230);
+        browser.set_shrink_start_child(false);
+        browser.set_resize_start_child(false);
+        let side = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        side.add_css_class("okp-library-sidebar");
+        let account_label = gtk::Label::new(None);
+        account_label.add_css_class("okp-music-albums-toggle");
+        account_label.set_xalign(0.0);
+        account_label.set_ellipsize(pango::EllipsizeMode::End);
+        side.append(&account_label);
+        let sidebar_filter = gtk::SearchEntry::new();
+        sidebar_filter.set_placeholder_text(Some("Filter libraries"));
+        side.append(&sidebar_filter);
+        let sidebar = gtk::ListBox::new();
+        sidebar.add_css_class("navigation-sidebar");
+        sidebar.add_css_class("okp-library-roots");
+        sidebar.set_selection_mode(gtk::SelectionMode::Single);
+        let side_scroll = gtk::ScrolledWindow::new();
+        side_scroll.set_vexpand(true);
+        side_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+        side_scroll.add_css_class("okp-music-scroller");
+        side_scroll.set_child(Some(&sidebar));
+        side.append(&side_scroll);
+        let sign_out = gtk::Button::with_label("Sign Out");
+        sign_out.add_css_class("okp-music-back");
+        side.append(&sign_out);
+        browser.set_start_child(Some(&side));
+
+        let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        main.add_css_class("okp-music-grid-pane");
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        header.add_css_class("okp-music-header");
+        let back_button = gtk::Button::from_icon_name("okp-go-previous-symbolic");
+        back_button.add_css_class("okp-music-back");
+        back_button.set_tooltip_text(Some("Back"));
+        back_button.set_visible(false);
+        header.append(&back_button);
+        let heading = gtk::Label::new(Some("Overview"));
+        heading.add_css_class("okp-music-heading");
+        heading.set_xalign(0.0);
+        heading.set_hexpand(true);
+        heading.set_ellipsize(pango::EllipsizeMode::End);
+        header.append(&heading);
+        let sort_labels: Vec<&str> = LibrarySort::ALL.iter().map(|s| s.label()).collect();
+        let sort = gtk::DropDown::from_strings(&sort_labels);
+        sort.set_tooltip_text(Some("Sort"));
+        sort.set_valign(gtk::Align::Center);
+        header.append(&sort);
+        main.append(&header);
+        let filter = gtk::SearchEntry::new();
+        filter.set_placeholder_text(Some("Search this library"));
+        filter.add_css_class("okp-music-search");
+        main.append(&filter);
+        let status = gtk::Label::new(None);
+        status.add_css_class("okp-music-empty-text");
+        status.set_visible(false);
+        main.append(&status);
+        let grid = gtk::FlowBox::new();
+        grid.add_css_class("okp-music-grid-host");
+        grid.set_selection_mode(gtk::SelectionMode::None);
+        grid.set_homogeneous(true);
+        grid.set_valign(gtk::Align::Start);
+        grid.set_column_spacing(16);
+        grid.set_row_spacing(18);
+        grid.set_max_children_per_line(12);
+        let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        grid_box.append(&grid);
+        let more_button = gtk::Button::with_label("Load more");
+        more_button.add_css_class("okp-music-back");
+        more_button.set_halign(gtk::Align::Center);
+        more_button.set_visible(false);
+        grid_box.append(&more_button);
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.add_css_class("okp-music-scroller");
+        scroller.set_vexpand(true);
+        scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
+        scroller.set_child(Some(&grid_box));
+        main.append(&scroller);
+        browser.set_end_child(Some(&main));
+        content.add_named(&browser, Some("browse"));
+        content.set_visible_child_name("signin");
+
+        let surface = Rc::new(Self {
+            page,
+            state,
+            client: Arc::new(Mutex::new(Jellyfin::default())),
+            content,
+            notice,
+            server_entry,
+            user_entry,
+            password_entry,
+            keep_signed_in,
+            sign_in_button,
+            quick_connect_button,
+            quick_connect_code,
+            sidebar,
+            sidebar_filter,
+            account_label,
+            heading,
+            back_button,
+            more_button,
+            grid,
+            status,
+            model: RefCell::new(Model::default()),
+            epoch: Cell::new(0),
+            restored: Cell::new(false),
+            on_played: RefCell::new(None),
+            me: RefCell::new(Weak::new()),
+        });
+        *surface.me.borrow_mut() = Rc::downgrade(&surface);
+
+        let me = Rc::downgrade(&surface);
+        surface.sign_in_button.connect_clicked(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.sign_in();
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        surface.password_entry.connect_activate(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.sign_in();
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        surface.quick_connect_button.connect_clicked(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.quick_connect();
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        sign_out.connect_clicked(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.sign_out();
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        surface.sidebar_filter.connect_search_changed(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.render_sidebar();
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        surface.sidebar.connect_row_activated(move |_, row| {
+            if let Some(me) = me.upgrade() {
+                me.open_sidebar_row(row);
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        surface.back_button.connect_clicked(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.back();
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        surface.more_button.connect_clicked(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.load_more();
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        sort.connect_selected_notify(move |dropdown| {
+            if let Some(me) = me.upgrade() {
+                let index = dropdown.selected() as usize;
+                me.model.borrow_mut().sort =
+                    LibrarySort::ALL.get(index).copied().unwrap_or_default();
+                me.render_grid();
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        filter.connect_search_changed(move |entry| {
+            if let Some(me) = me.upgrade() {
+                me.model.borrow_mut().filter = entry.text().to_string();
+                me.render_grid();
+            }
+        });
+        surface
+    }
+
+    pub(crate) fn set_on_played(&self, handler: PlayedHandler) {
+        *self.on_played.borrow_mut() = Some(handler);
+    }
+
+    /// The Library page became visible: restore a saved sign-in once.
+    pub(crate) fn shown(&self) {
+        if self.restored.replace(true) || self.model.borrow().user.is_some() {
+            return;
+        }
+        if self.state.borrow().private_session {
+            return;
+        }
+        let Some(saved) = load_saved_session() else {
+            return;
+        };
+        self.server_entry.set_text(&saved.server);
+        self.set_notice(Some("Reconnecting to Jellyfin…"));
+        let epoch = self.epoch.get();
+        self.send(
+            json!({"action":"restore","server":saved.server,"credential":saved.credential}),
+            move |me, reply| {
+                if me.epoch.get() != epoch {
+                    return;
+                }
+                if reply["expired"] == true {
+                    forget_saved_session();
+                    me.set_notice(Some(
+                        "Your saved Jellyfin sign-in has expired. Sign in again.",
+                    ));
+                    return;
+                }
+                match reply["user"].as_str() {
+                    Some(user) => me.apply_visibility(user.to_owned(), false),
+                    None => me.set_notice(Some(&format!(
+                        "{} Your sign-in is still saved.",
+                        reply["error"]
+                            .as_str()
+                            .unwrap_or("Couldn’t reconnect to Jellyfin.")
+                    ))),
+                }
+            },
+        );
+    }
+
+    fn me(&self) -> Option<Rc<Self>> {
+        self.me.borrow().upgrade()
+    }
+
+    /// Run one request on a worker; `done` sees the reply on the main thread.
+    fn send(&self, request: Value, done: impl FnOnce(&Rc<Self>, Value) + 'static) {
+        let Some(me) = self.me() else { return };
+        let client = Arc::clone(&self.client);
+        let bytes = request.to_string().into_bytes();
+        glib::spawn_future_local(async move {
+            let reply = gtk::gio::spawn_blocking(move || match client.lock() {
+                Ok(mut client) => client.request(&bytes),
+                Err(_) => json!({"error":"Jellyfin is unavailable."}),
+            })
+            .await
+            .unwrap_or_else(|_| json!({"error":"Jellyfin is unavailable."}));
+            done(&me, reply);
+        });
+    }
+
+    fn set_notice(&self, text: Option<&str>) {
+        self.notice.set_visible(text.is_some());
+        self.notice.set_text(text.unwrap_or(""));
+    }
+
+    fn set_busy(&self, busy: bool) {
+        self.model.borrow_mut().busy = busy;
+        self.sign_in_button.set_sensitive(!busy);
+        self.quick_connect_button.set_sensitive(!busy);
+    }
+
+    fn server_address(&self) -> Option<String> {
+        let server = self.server_entry.text().trim().to_owned();
+        if server.is_empty() {
+            self.set_notice(Some("Enter your Jellyfin server address."));
+            return None;
+        }
+        Some(server)
+    }
+
+    fn sign_in(&self) {
+        if self.model.borrow().busy {
+            return;
+        }
+        let Some(server) = self.server_address() else {
+            return;
+        };
+        let username = self.user_entry.text().trim().to_owned();
+        if username.is_empty() {
+            self.set_notice(Some("Enter your Jellyfin username."));
+            return;
+        }
+        let password = self.password_entry.text().to_string();
+        self.password_entry.set_text("");
+        self.begin_attempt();
+        let remember = self.keep_signed_in.is_active();
+        let epoch = self.epoch.get();
+        self.send(
+            json!({"action":"login","server":server,"username":username,"password":password}),
+            move |me, reply| me.finish_attempt(epoch, reply, remember),
+        );
+    }
+
+    fn quick_connect(&self) {
+        if self.model.borrow().busy {
+            return;
+        }
+        let Some(server) = self.server_address() else {
+            return;
+        };
+        self.begin_attempt();
+        let remember = self.keep_signed_in.is_active();
+        let epoch = self.epoch.get();
+        self.send(
+            json!({"action":"connect","server":server}),
+            move |me, reply| me.finish_attempt(epoch, reply, remember),
+        );
+    }
+
+    fn begin_attempt(&self) {
+        self.epoch.set(self.epoch.get() + 1);
+        self.set_busy(true);
+        self.set_notice(None);
+        self.quick_connect_code.set_visible(false);
+    }
+
+    fn finish_attempt(&self, epoch: u64, reply: Value, remember: bool) {
+        if self.epoch.get() != epoch {
+            return;
+        }
+        if let Some(user) = reply["user"].as_str() {
+            self.set_busy(false);
+            self.quick_connect_code.set_visible(false);
+            self.apply_visibility(user.to_owned(), remember);
+            return;
+        }
+        if let Some(code) = reply["code"].as_str() {
+            // Pairing stays busy until approved or failed; poll on the core's cadence.
+            let link = reply["quickConnectURL"].as_str().unwrap_or("");
+            self.quick_connect_code.set_text(&format!(
+                "Quick Connect code: {code}\nApprove it in Jellyfin (Settings › Quick Connect){}",
+                if link.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{link}")
+                }
+            ));
+            self.quick_connect_code.set_visible(true);
+            let Some(me) = self.me() else { return };
+            glib::timeout_add_local_once(QUICK_CONNECT_POLL, move || {
+                if me.epoch.get() != epoch {
+                    return;
+                }
+                me.send(json!({"action":"poll"}), move |me, reply| {
+                    me.finish_attempt(epoch, reply, remember)
+                });
+            });
+            return;
+        }
+        self.set_busy(false);
+        self.quick_connect_code.set_visible(false);
+        self.set_notice(Some(
+            reply["error"].as_str().unwrap_or("Could not sign in."),
+        ));
+    }
+
+    /// Apply the content policy, then load the libraries. Required after every sign-in.
+    fn apply_visibility(&self, user: String, remember: bool) {
+        let private = self.state.borrow().private_session;
+        let mut request = json!({
+            "action":"visibility","show_adult":false,"private_libraries":[],"libraries":true,
+        });
+        if private {
+            request["private_session"] = Value::Bool(true);
+        }
+        let epoch = self.epoch.get();
+        self.send(request, move |me, reply| {
+            if me.epoch.get() != epoch {
+                return;
+            }
+            if reply["error"].is_string() || reply["expired"] == true {
+                me.set_notice(Some(
+                    reply["error"]
+                        .as_str()
+                        .unwrap_or("Couldn’t verify access to your library."),
+                ));
+                return;
+            }
+            let roots = reply["libraries"].as_array().cloned().unwrap_or_default();
+            {
+                let mut model = me.model.borrow_mut();
+                model.user = Some(user.clone());
+                model.roots = roots;
+                model.path.clear();
+                model.overview.clear();
+            }
+            me.set_notice(None);
+            me.account_label.set_text(&format!("Jellyfin · {user}"));
+            me.content.set_visible_child_name("browse");
+            me.render_sidebar();
+            me.show_overview();
+            if remember && !private {
+                me.remember_sign_in();
+            }
+        });
+    }
+
+    fn remember_sign_in(&self) {
+        self.send(json!({"action":"credential"}), |me, reply| {
+            let (Some(server), Some(credential)) =
+                (reply["server"].as_str(), reply["credential"].as_str())
+            else {
+                return;
+            };
+            let saved = SavedSession {
+                server: server.to_owned(),
+                credential: credential.to_owned(),
+            };
+            if !store_saved_session(&saved) {
+                me.set_notice(Some(
+                    "Signed in for this session only. Couldn’t save the Jellyfin sign-in.",
+                ));
+            }
+        });
+    }
+
+    fn sign_out(&self) {
+        self.epoch.set(self.epoch.get() + 1);
+        forget_saved_session();
+        *self.model.borrow_mut() = Model::default();
+        self.send(json!({"action":"logout"}), |_, _| {});
+        self.set_busy(false);
+        self.content.set_visible_child_name("signin");
+        self.set_notice(None);
+        clear_box_children(&self.sidebar);
+        self.clear_grid();
+    }
+
+    fn render_sidebar(&self) {
+        clear_box_children(&self.sidebar);
+        let overview = sidebar_row("Overview", "okp-document-open-recent-symbolic", "");
+        self.sidebar.append(&overview);
+        let filter = self.sidebar_filter.text().to_string();
+        let roots = filter_libraries(&self.model.borrow().roots, &filter);
+        for root in roots {
+            let icon = match root["collection"].as_str().unwrap_or("") {
+                "movies" => "okp-video-x-generic-symbolic",
+                "tvshows" => "okp-video-x-generic-symbolic",
+                "music" => "okp-audio-x-generic-symbolic",
+                "playlists" => "okp-view-list-symbolic",
+                _ => "okp-document-open-symbolic",
+            };
+            let row = sidebar_row(
+                root["title"].as_str().unwrap_or("Library"),
+                icon,
+                root["id"].as_str().unwrap_or(""),
+            );
+            self.sidebar.append(&row);
+        }
+    }
+
+    fn open_sidebar_row(&self, row: &gtk::ListBoxRow) {
+        let id = row.widget_name().to_string();
+        if id.is_empty() {
+            self.show_overview();
+            return;
+        }
+        let root = self
+            .model
+            .borrow()
+            .roots
+            .iter()
+            .find(|root| root["id"] == id.as_str())
+            .cloned();
+        let Some(root) = root else { return };
+        let folder = Folder {
+            root: id.clone(),
+            id,
+            title: root["title"].as_str().unwrap_or("Library").to_owned(),
+            music: is_music_collection(&root),
+            entries: Vec::new(),
+            next: Some(0),
+        };
+        self.epoch.set(self.epoch.get() + 1);
+        self.model.borrow_mut().path = vec![folder];
+        self.load_more();
+    }
+
+    fn show_overview(&self) {
+        self.epoch.set(self.epoch.get() + 1);
+        {
+            let mut model = self.model.borrow_mut();
+            model.path.clear();
+            model.overview.clear();
+        }
+        self.render_grid();
+        let epoch = self.epoch.get();
+        let private = self.state.borrow().private_session;
+        let resume = if private { "recent" } else { "resume" };
+        self.send(json!({"action":resume}), move |me, reply| {
+            if me.epoch.get() != epoch {
+                return;
+            }
+            me.append_overview(&reply);
+            if resume == "recent" {
+                return;
+            }
+            me.send(json!({"action":"recent"}), move |me, reply| {
+                if me.epoch.get() == epoch {
+                    me.append_overview(&reply);
+                }
+            });
+        });
+    }
+
+    fn append_overview(&self, reply: &Value) {
+        if let Some(error) = reply["error"].as_str() {
+            self.set_notice(Some(error));
+        }
+        let items = reply["items"].as_array().cloned().unwrap_or_default();
+        {
+            let mut model = self.model.borrow_mut();
+            for item in items {
+                if !model.overview.iter().any(|seen| seen["id"] == item["id"]) {
+                    // Shelf rows are videos: present them like a folder entry with a video.
+                    model.overview.push(json!({
+                        "id": item["id"].clone(),
+                        "title": item["title"].clone(),
+                        "year": item["year"].clone(),
+                        "folder": false,
+                        "artwork": item["artwork"].clone(),
+                        "video": item,
+                    }));
+                }
+            }
+        }
+        self.render_grid();
+    }
+
+    fn load_more(&self) {
+        let request = {
+            let model = self.model.borrow();
+            let Some(folder) = model.path.last() else {
+                return;
+            };
+            let Some(offset) = folder.next else { return };
+            let mut request = json!({
+                "action":"children","root":folder.root,"parent":folder.id,"offset":offset,
+            });
+            if folder.music {
+                request["music"] = Value::Bool(true);
+            }
+            request
+        };
+        self.status.set_text("Loading…");
+        self.status.set_visible(true);
+        self.more_button.set_sensitive(false);
+        let epoch = self.epoch.get();
+        self.render_grid();
+        self.send(request, move |me, reply| {
+            if me.epoch.get() != epoch {
+                return;
+            }
+            me.more_button.set_sensitive(true);
+            if reply["accessDenied"] == true || reply["expired"] == true {
+                me.model.borrow_mut().path.clear();
+                me.set_notice(Some(
+                    reply["error"]
+                        .as_str()
+                        .unwrap_or("This library is no longer available."),
+                ));
+                me.render_grid();
+                return;
+            }
+            if let Some(error) = reply["error"].as_str() {
+                me.status.set_text(error);
+                me.status.set_visible(true);
+                return;
+            }
+            let entries = reply["entries"].as_array().cloned().unwrap_or_default();
+            {
+                let mut model = me.model.borrow_mut();
+                if let Some(folder) = model.path.last_mut() {
+                    folder.entries.extend(entries);
+                    folder.next = reply["nextOffset"].as_u64();
+                }
+            }
+            me.status.set_visible(false);
+            me.render_grid();
+        });
+    }
+
+    fn open_folder(&self, entry: &Value) {
+        let (Some(id), Some(parent)) = (
+            entry["id"].as_str(),
+            self.model.borrow().path.last().cloned(),
+        ) else {
+            return;
+        };
+        let folder = Folder {
+            root: parent.root.clone(),
+            id: id.to_owned(),
+            title: entry_title(entry).to_owned(),
+            music: parent.music,
+            entries: Vec::new(),
+            next: Some(0),
+        };
+        self.epoch.set(self.epoch.get() + 1);
+        self.model.borrow_mut().path.push(folder);
+        self.load_more();
+    }
+
+    fn back(&self) {
+        self.epoch.set(self.epoch.get() + 1);
+        let empty = {
+            let mut model = self.model.borrow_mut();
+            model.path.pop();
+            model.path.is_empty()
+        };
+        if empty {
+            self.show_overview();
+        } else {
+            self.render_grid();
+        }
+    }
+
+    fn clear_grid(&self) {
+        while let Some(child) = self.grid.first_child() {
+            self.grid.remove(&child);
+        }
+    }
+
+    fn render_grid(&self) {
+        self.clear_grid();
+        let (entries, heading, in_album, can_go_back, more) = {
+            let model = self.model.borrow();
+            let (source, heading, in_album, more) = match model.path.last() {
+                Some(folder) => (
+                    folder.entries.as_slice(),
+                    folder.title.clone(),
+                    folder.music && model.path.len() > 1,
+                    folder.next.is_some() && !folder.entries.is_empty(),
+                ),
+                None => (
+                    model.overview.as_slice(),
+                    "Overview".to_owned(),
+                    false,
+                    false,
+                ),
+            };
+            (
+                arrange_entries(source, &model.filter, model.sort),
+                heading,
+                in_album,
+                !model.path.is_empty(),
+                more,
+            )
+        };
+        self.heading.set_text(&heading);
+        self.back_button.set_visible(can_go_back);
+        self.more_button.set_visible(more);
+        if entries.is_empty() && !self.status.is_visible() {
+            self.status.set_text(if can_go_back {
+                "Nothing here yet."
+            } else {
+                "Nothing to continue or recently added. Pick a library on the left."
+            });
+            self.status.set_visible(true);
+        } else if !entries.is_empty() && self.status.text() != "Loading…" {
+            self.status.set_visible(false);
+        }
+        let mut wanted = Vec::new();
+        for entry in &entries {
+            let card = self.entry_card(entry, in_album);
+            self.grid.insert(&card, -1);
+            if let Some(id) = entry["id"].as_str()
+                && (entry["artwork"] == true || entry["video"]["artwork"] == true)
+            {
+                wanted.push(id.to_owned());
+            }
+        }
+        self.fetch_artwork(wanted);
+    }
+
+    fn entry_card(&self, entry: &Value, in_album: bool) -> gtk::Widget {
+        let action = entry_action(entry, in_album);
+        let id = entry["id"].as_str().unwrap_or("").to_owned();
+        if in_album {
+            // Songs: a track row, number, title and duration.
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let number = gtk::Label::new(Some(
+                &entry["number"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            ));
+            number.add_css_class("okp-music-track-number");
+            row.append(&number);
+            let title = gtk::Label::new(Some(entry_title(entry)));
+            title.add_css_class("okp-music-track-title");
+            title.set_xalign(0.0);
+            title.set_hexpand(true);
+            title.set_ellipsize(pango::EllipsizeMode::End);
+            row.append(&title);
+            if let Some(seconds) = entry["duration"].as_f64() {
+                let total = seconds.max(0.0) as u64;
+                let duration = gtk::Label::new(Some(&format!("{}:{:02}", total / 60, total % 60)));
+                duration.add_css_class("okp-music-track-duration");
+                row.append(&duration);
+            }
+            let button = gtk::Button::new();
+            button.add_css_class("okp-music-track");
+            button.set_child(Some(&row));
+            button.set_width_request(420);
+            self.connect_entry(&button, entry.clone(), action);
+            return button.upcast();
+        }
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        column.add_css_class("okp-music-card");
+        let cover = gtk::Picture::new();
+        cover.add_css_class("okp-music-card-cover");
+        cover.add_css_class("okp-library-cover");
+        cover.set_size_request(COVER_WIDTH, COVER_HEIGHT);
+        cover.set_content_fit(gtk::ContentFit::Cover);
+        cover.set_can_shrink(true);
+        cover.set_widget_name(&id);
+        if let Some(texture) = self.model.borrow().textures.get(&id) {
+            cover.set_paintable(Some(texture));
+        }
+        column.append(&cover);
+        let title = gtk::Label::new(Some(entry_title(entry)));
+        title.add_css_class("okp-music-card-title");
+        title.set_xalign(0.0);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        title.set_max_width_chars(18);
+        column.append(&title);
+        let byline = match (&action, entry_year(entry)) {
+            (_, _) if entry["artists"].is_array() => entry["artists"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            (EntryAction::Open, _) => entry["kind"].as_str().unwrap_or("Folder").to_owned(),
+            (_, Some(year)) => year.to_string(),
+            _ => String::new(),
+        };
+        let byline_label = gtk::Label::new(Some(&byline));
+        byline_label.add_css_class("okp-music-card-byline");
+        byline_label.add_css_class("dim-label");
+        byline_label.set_xalign(0.0);
+        byline_label.set_ellipsize(pango::EllipsizeMode::End);
+        column.append(&byline_label);
+        let button = gtk::Button::new();
+        button.add_css_class("okp-music-card-button");
+        button.set_child(Some(&column));
+        button.set_tooltip_text(Some(entry_title(entry)));
+        if action == EntryAction::None {
+            button.set_sensitive(false);
+        }
+        self.connect_entry(&button, entry.clone(), action);
+        button.upcast()
+    }
+
+    fn connect_entry(&self, button: &gtk::Button, entry: Value, action: EntryAction) {
+        let me = self.me.borrow().clone();
+        button.connect_clicked(move |_| {
+            let Some(me) = me.upgrade() else { return };
+            match &action {
+                EntryAction::Open => me.open_folder(&entry),
+                EntryAction::Video(id) => me.play_video(id.clone(), None),
+                EntryAction::Song => me.play_song(&entry),
+                EntryAction::None => {}
+            }
+        });
+    }
+
+    fn play_video(&self, id: String, version: Option<String>) {
+        let mut request = json!({"action":"play","id":id});
+        if let Some(version) = &version {
+            request["version"] = Value::String(version.clone());
+        }
+        self.status.set_text("Opening…");
+        self.status.set_visible(true);
+        self.send(request, move |me, reply| {
+            me.status.set_visible(false);
+            if let Some(error) = reply["error"].as_str() {
+                me.set_notice(Some(error));
+                return;
+            }
+            // Several editions: Direct Play the first one the server lists.
+            if version.is_none()
+                && let Some(first) = reply["versions"][0]["id"].as_str()
+            {
+                me.play_video(id.clone(), Some(first.to_owned()));
+                return;
+            }
+            match reply["stream"].as_str() {
+                Some(stream) => me.start(MediaLane::Video, stream),
+                None => me.set_notice(Some("Could not open the original file from Jellyfin.")),
+            }
+        });
+    }
+
+    fn play_song(&self, entry: &Value) {
+        let (Some(id), Some(album)) = (
+            entry["id"].as_str().map(str::to_owned),
+            self.model.borrow().path.last().cloned(),
+        ) else {
+            return;
+        };
+        if album.next.is_some() {
+            self.set_notice(Some("The album is still loading. Try again in a moment."));
+            return;
+        }
+        self.send(
+            json!({"action":"playmusic","root":album.root,"parent":album.id,"id":id}),
+            |me, reply| {
+                if let Some(error) = reply["error"].as_str() {
+                    me.set_notice(Some(error));
+                    return;
+                }
+                match reply["stream"].as_str() {
+                    Some(stream) => me.start(MediaLane::Music, stream),
+                    None => me.set_notice(Some("This song is no longer available.")),
+                }
+            },
+        );
+    }
+
+    fn start(&self, lane: MediaLane, stream: &str) {
+        self.set_notice(None);
+        let items = vec![PlaylistItem::Url(stream.to_owned())];
+        if crate::music_lane::start_lane(&self.state, lane, items, 0, 0.0) {
+            let handler = self.on_played.borrow().clone();
+            if let Some(handler) = handler {
+                handler(lane);
+            }
+        } else {
+            self.set_notice(Some("OK Player could not start this Jellyfin stream."));
+        }
+    }
+
+    fn fetch_artwork(&self, ids: Vec<String>) {
+        let wanted: Vec<String> = {
+            let mut model = self.model.borrow_mut();
+            let fresh: Vec<String> = ids
+                .into_iter()
+                .filter(|id| !model.textures.contains_key(id) && !model.requested_art.contains(id))
+                .collect();
+            model.requested_art.extend(fresh.iter().cloned());
+            fresh
+        };
+        for batch in wanted.chunks(ARTWORK_BATCH) {
+            let epoch = self.epoch.get();
+            self.send(
+                json!({"action":"artworks","ids":batch}),
+                move |me, reply| {
+                    let Some(images) = reply["images"].as_object() else {
+                        return;
+                    };
+                    for (id, image) in images {
+                        let Some(encoded) = image.as_str() else {
+                            continue;
+                        };
+                        let bytes = glib::base64_decode(encoded);
+                        let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
+                        else {
+                            continue;
+                        };
+                        me.model
+                            .borrow_mut()
+                            .textures
+                            .insert(id.clone(), texture.clone());
+                        if me.epoch.get() == epoch {
+                            me.apply_texture(id, &texture);
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    fn apply_texture(&self, id: &str, texture: &gdk::Texture) {
+        let mut child = self.grid.first_child();
+        while let Some(widget) = child {
+            if let Some(picture) = find_picture(&widget, id) {
+                picture.set_paintable(Some(texture));
+            }
+            child = widget.next_sibling();
+        }
+    }
+}
+
+fn find_picture(widget: &gtk::Widget, id: &str) -> Option<gtk::Picture> {
+    if let Some(picture) = widget.downcast_ref::<gtk::Picture>()
+        && picture.widget_name() == id
+    {
+        return Some(picture.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        if let Some(found) = find_picture(&next, id) {
+            return Some(found);
+        }
+        child = next.next_sibling();
+    }
+    None
+}
+
+fn sidebar_row(title: &str, icon: &str, id: &str) -> gtk::ListBoxRow {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    line.append(&gtk::Image::from_icon_name(icon));
+    let label = gtk::Label::new(Some(title));
+    label.set_xalign(0.0);
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    line.append(&label);
+    let row = gtk::ListBoxRow::new();
+    row.set_child(Some(&line));
+    row.set_widget_name(id);
+    row
+}
+
+fn clear_box_children(list: &gtk::ListBox) {
+    list.remove_all();
+}
+
+pub(crate) const LIBRARY_CSS: &str = "
+        /* OK Player III Library and Jellyfin (jellyfin_view.rs). */
+        .okp-library-page { padding: 0; }
+        .okp-library-notice { margin: 10px 16px 0 16px; padding: 8px 12px; border-radius: 8px; }
+        .okp-idle-canvas.is-light .okp-library-notice { background: alpha(@okp_light_accent, 0.12); }
+        .okp-idle-canvas.is-dark .okp-library-notice { background: alpha(@okp_dark_accent, 0.18); }
+        .okp-library-signin { padding: 24px; }
+        .okp-library-quick-code { font-size: 15px; font-weight: 700; margin-top: 8px; }
+        .okp-library-sidebar { padding: 14px 8px 10px 12px; }
+        .okp-library-roots, .okp-library-roots > row { background: transparent; }
+        .okp-library-roots > row { border-radius: 8px; padding: 6px 8px; }
+        .okp-idle-canvas.is-light .okp-library-roots > row:selected { background: alpha(@okp_light_accent, 0.18); }
+        .okp-idle-canvas.is-dark .okp-library-roots > row:selected { background: alpha(@okp_dark_accent, 0.26); }
+        .okp-idle-canvas.is-light .okp-library-cover { background: alpha(@okp_light_border, 0.35); }
+        .okp-idle-canvas.is-dark .okp-library-cover { background: alpha(@okp_dark_border, 0.45); }
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows() -> Vec<Value> {
+        vec![
+            json!({"id":"b","title":"Blade Runner","year":1982,"folder":false,"video":{"id":"b"}}),
+            json!({"id":"a","title":"Arrival","year":2016,"folder":false,"video":{"id":"a"}}),
+            json!({"id":"c","title":"Casablanca","folder":true,"kind":"BoxSet"}),
+            json!({"id":"s","title":"Song","kind":"Audio","folder":false,"artists":["Nina"]}),
+        ]
+    }
+
+    fn ids(rows: &[Value]) -> Vec<&str> {
+        rows.iter().map(|row| row["id"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn sorting_orders_by_name_and_year_and_keeps_server_order_by_default() {
+        let rows = rows();
+        assert_eq!(
+            ids(&arrange_entries(&rows, "", LibrarySort::Default)),
+            ["b", "a", "c", "s"]
+        );
+        assert_eq!(
+            ids(&arrange_entries(&rows, "", LibrarySort::NameAscending)),
+            ["a", "b", "c", "s"]
+        );
+        assert_eq!(
+            ids(&arrange_entries(&rows, "", LibrarySort::NameDescending)),
+            ["s", "c", "b", "a"]
+        );
+        assert_eq!(
+            ids(&arrange_entries(&rows, "", LibrarySort::YearNewest))[..2],
+            ["a", "b"]
+        );
+        assert_eq!(
+            ids(&arrange_entries(&rows, "", LibrarySort::YearOldest))[2..],
+            ["b", "a"]
+        );
+    }
+
+    #[test]
+    fn filtering_matches_titles_and_artists_case_insensitively() {
+        let rows = rows();
+        assert_eq!(
+            ids(&arrange_entries(&rows, "  RUNNER ", LibrarySort::Default)),
+            ["b"]
+        );
+        assert_eq!(
+            ids(&arrange_entries(&rows, "nina", LibrarySort::Default)),
+            ["s"]
+        );
+        assert!(arrange_entries(&rows, "zzz", LibrarySort::Default).is_empty());
+    }
+
+    #[test]
+    fn library_filter_keeps_matching_roots_in_order() {
+        let roots = vec![
+            json!({"id":"1","title":"Movies","collection":"movies"}),
+            json!({"id":"2","title":"Music","collection":"music"}),
+            json!({"id":"3","title":"TV Shows","collection":"tvshows"}),
+        ];
+        assert_eq!(ids(&filter_libraries(&roots, "m")), ["1", "2"]);
+        assert_eq!(ids(&filter_libraries(&roots, "")), ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn entries_play_in_the_lane_that_fits_them() {
+        let rows = rows();
+        assert_eq!(
+            entry_action(&rows[0], false),
+            EntryAction::Video("b".into())
+        );
+        assert_eq!(entry_action(&rows[2], false), EntryAction::Open);
+        assert_eq!(entry_action(&rows[3], true), EntryAction::Song);
+        // A song outside a music album has no Music grant to play from.
+        assert_eq!(entry_action(&rows[3], false), EntryAction::None);
+        assert!(is_music_collection(&json!({"collection":"Music"})));
+    }
+}

@@ -3047,6 +3047,8 @@ pub(crate) fn build_empty_surface(
     let music = crate::music_view::MusicSurface::new(window, Rc::clone(&state));
     stack.add_named(&music.music_page, Some("music"));
     stack.add_named(&music.now_page, Some("now"));
+    let library = crate::jellyfin_view::LibrarySurface::new(Rc::clone(&state));
+    stack.add_named(&library.page, Some("library"));
     stack.set_visible_child_name("welcome");
     root.append(&stack);
     let music_bar = music.bar.clone();
@@ -3086,6 +3088,8 @@ pub(crate) fn build_empty_surface(
         nav_return_button: nav.return_button.clone(),
         nav_return_label: nav.return_label.clone(),
         nav_music_button: nav.music_button.clone(),
+        nav_library_button: nav.library_button.clone(),
+        library: Rc::clone(&library),
         nav_open_button: nav.open_button.clone(),
         nav_title: nav.title.clone(),
         music: Rc::clone(&music),
@@ -3119,6 +3123,17 @@ pub(crate) fn build_empty_surface(
         nav.music_button.connect_clicked(move |_| {
             music_surface.show_music();
         });
+        let library_surface = surface.clone();
+        nav.library_button.connect_clicked(move |_| {
+            library_surface.show_library();
+        });
+        // Direct Play hands the window to the stream: a film closes the browser, a song
+        // shows Now Playing over the Music lane.
+        let played_surface = surface.clone();
+        library.set_on_played(Rc::new(move |lane| match lane {
+            okp_core::media_lanes::MediaLane::Video => played_surface.close_browse(),
+            okp_core::media_lanes::MediaLane::Music => played_surface.show_now_playing(),
+        }));
         let ret_surface = surface.clone();
         let ret_state = Rc::clone(&state);
         nav.return_button.connect_clicked(move |_| {
@@ -3178,7 +3193,9 @@ pub(crate) fn build_empty_surface(
             Rc::clone(&toggle_state),
             Rc::clone(&toggle_toast),
         ),
-        IdlePage::History | IdlePage::Music | IdlePage::NowPlaying => toggle_surface.show_welcome(),
+        IdlePage::History | IdlePage::Music | IdlePage::NowPlaying | IdlePage::Library => {
+            toggle_surface.show_welcome()
+        }
     });
     {
         let nav_surface = surface.clone();

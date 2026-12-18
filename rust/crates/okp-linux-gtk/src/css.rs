@@ -5599,9 +5599,10 @@ pub(crate) const OKP_STYLESHEET: &str = "
 /// brand/palette.json, followed by the rules that name them.
 pub(crate) fn stylesheet() -> String {
     format!(
-        "{}{OKP_STYLESHEET}{}",
+        "{}{OKP_STYLESHEET}{}{}",
         palette::css_definitions(),
-        crate::music_view::MUSIC_CSS
+        crate::music_view::MUSIC_CSS,
+        crate::jellyfin_view::LIBRARY_CSS
     )
 }
 
@@ -5611,9 +5612,10 @@ pub(crate) fn stylesheet_for_palettes(
     dark_palette: okp_core::settings::ResolvedPalette,
 ) -> String {
     format!(
-        "{}{OKP_STYLESHEET}{}",
+        "{}{OKP_STYLESHEET}{}{}",
         palette::css_definitions_for(light_palette, dark_palette),
-        crate::music_view::MUSIC_CSS
+        crate::music_view::MUSIC_CSS,
+        crate::jellyfin_view::LIBRARY_CSS
     )
 }
 

@@ -253,13 +253,27 @@ impl EmptySurface {
         self.stack.set_visible_child_name(child);
         self.nav_home_button.remove_css_class("is-selected");
         self.nav_history_button.remove_css_class("is-selected");
+        self.nav_library_button.remove_css_class("is-selected");
         selected.add_css_class("is-selected");
         self.footer.set_visible(false);
         self.music_bar.set_visible(true);
         self.sync_narrow_nav();
     }
 
+    /// Library: Jellyfin sign-in, the libraries sidebar and the folder grid.
+    pub(crate) fn show_library(&self) {
+        self.page.set(IdlePage::Library);
+        self.stack.set_visible_child_name("library");
+        self.nav_home_button.remove_css_class("is-selected");
+        self.nav_history_button.remove_css_class("is-selected");
+        self.leave_music_pages();
+        self.nav_library_button.add_css_class("is-selected");
+        self.footer.set_visible(false);
+        self.library.shown();
+    }
+
     fn leave_music_pages(&self) {
+        self.nav_library_button.remove_css_class("is-selected");
         self.nav_music_button.remove_css_class("is-selected");
         self.music_bar.set_visible(false);
         self.music.set_showing_now(false);
@@ -976,6 +990,7 @@ pub(crate) struct IdleNavWidgets {
     pub(crate) return_button: gtk::Button,
     pub(crate) return_label: gtk::Label,
     pub(crate) music_button: gtk::Button,
+    pub(crate) library_button: gtk::Button,
     pub(crate) open_button: gtk::MenuButton,
     pub(crate) title: gtk::Label,
 }
@@ -1040,6 +1055,11 @@ pub(crate) fn idle_navigation_bar(
     music_button.add_css_class("okp-top-nav-button");
     music_button.set_has_frame(false);
     nav_group.append(&music_button);
+
+    let library_button = gtk::Button::with_label("Library");
+    library_button.add_css_class("okp-top-nav-button");
+    library_button.set_has_frame(false);
+    nav_group.append(&library_button);
 
     let open_button = gtk::MenuButton::builder().label("Open…").build();
     open_button.add_css_class("okp-top-nav-button");
