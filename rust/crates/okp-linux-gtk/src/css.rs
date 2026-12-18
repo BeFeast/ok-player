@@ -5432,9 +5432,9 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: linear-gradient(
                 90deg,
                 @okp_light_canvas 0%,
-                alpha(@okp_light_canvas, 0.96) 24%,
-                alpha(@okp_light_canvas, 0.72) 48%,
-                alpha(@okp_light_canvas, 0.0) 72%
+                alpha(@okp_light_canvas, 0.96) 42%,
+                alpha(@okp_light_canvas, 0.68) 68%,
+                alpha(@okp_light_canvas, 0.0) 88%
             );
         }
 
@@ -5442,9 +5442,9 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: linear-gradient(
                 90deg,
                 @okp_dark_canvas 0%,
-                alpha(@okp_dark_canvas, 0.94) 24%,
-                alpha(@okp_dark_canvas, 0.68) 48%,
-                alpha(@okp_dark_canvas, 0.0) 74%
+                alpha(@okp_dark_canvas, 0.94) 42%,
+                alpha(@okp_dark_canvas, 0.64) 68%,
+                alpha(@okp_dark_canvas, 0.0) 88%
             );
         }
 

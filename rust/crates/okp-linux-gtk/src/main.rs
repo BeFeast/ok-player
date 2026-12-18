@@ -1450,7 +1450,6 @@ impl EmptySurface {
         self.canvas.remove_css_class("is-preview-substrate");
         self.stack.set_visible(true);
         self.sync_shell_chrome();
-        self.footer.set_visible(true);
     }
 
     fn set_drop_active(&self, active: bool) {

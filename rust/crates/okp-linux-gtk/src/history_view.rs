@@ -324,10 +324,9 @@ impl EmptySurface {
             }
         }
 
-        let show_footer = !self.is_preview_substrate.get()
-            && !is_empty
-            && matches!(page, IdlePage::Welcome | IdlePage::History);
-        self.footer.set_visible(show_footer);
+        // Keep the redundant bottom footer hidden now that the Studio sidebar and top
+        // chrome own Open File/URL, History and Settings navigation.
+        self.footer.set_visible(false);
         let on_home = page == IdlePage::Welcome;
         self.footer_open_file.set_visible(on_home && width >= 560);
         self.footer_open_url.set_visible(on_home && width >= 560);
