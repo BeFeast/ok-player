@@ -112,12 +112,16 @@ extension VerifyRun {
         }
         window.setContentSize(CGSize(width: 960, height: 610))
         app.history.showHistory()
+        let opensBeforeHistory = app.navigation.openCount
         let filter = UnifiedHistoryFilter(fixture: fixture)
         try filter.resume(in: app.history.page)
+        // Re-opening the same local fixture keeps PreviewScheduler's sourceGeneration
+        // unchanged by design (seek_preview.rs); verify navigation.openCount and full-size playback.
         try await wait("History opens the movie full size") {
-            guard let details = self.app.osc.seekDetails else { return false }
-            return !self.app.history.showsWelcome && self.snapshot.source == fixture &&
-                self.snapshot.status == .playing && video.hasVideo && details.sourceGeneration != generation
+            !self.app.history.showsWelcome && !self.app.history.showsInlineHistory &&
+                !self.app.navigation.inCorner && self.app.navigation.openCount > opensBeforeHistory &&
+                self.snapshot.source == fixture && self.snapshot.status == .playing &&
+                video.hasVideo && video.bounds.width >= root.bounds.width - 1
         }
         app.closeMedia()
         try await wait("closing restores the History query") {
