@@ -333,6 +333,29 @@ fn timeline_layers_share_one_vertical_center_at_normal_and_live_widths() {
 }
 
 #[test]
+fn floating_volume_readout_rect_centers_above_slider_at_wide_and_compact_widths() {
+    // 1920x1080 wide shell with centered 1160px OSC: slider center 1260, bar top 50, pill 62x34.
+    assert_eq!(
+        floating_volume_readout_rect(1920, 156, 1260.0, 50.0, 62, 34),
+        (1229, 8)
+    );
+    // 960x540 compact shell with 932px OSC: slider center 740, bar top 50, pill 62x34.
+    assert_eq!(
+        floating_volume_readout_rect(960, 156, 740.0, 50.0, 62, 34),
+        (709, 8)
+    );
+    // Clamping near the horizontal and vertical host bounds.
+    assert_eq!(
+        floating_volume_readout_rect(960, 156, 10.0, 20.0, 62, 34),
+        (8, 4)
+    );
+    assert_eq!(
+        floating_volume_readout_rect(960, 156, 955.0, 200.0, 62, 34),
+        (890, 118)
+    );
+}
+
+#[test]
 fn floating_volume_css_pins_capsule_geometry_motion_and_state_colors() {
     let css = include_str!("css.rs");
     for required in [

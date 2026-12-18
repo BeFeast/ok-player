@@ -450,6 +450,21 @@ fn timeline_rounded_rect(
     cr.close_path();
 }
 
+pub(crate) fn floating_volume_readout_rect(
+    host_w: i32,
+    host_h: i32,
+    track_center_x: f64,
+    bar_top_y: f64,
+    pill_w: i32,
+    pill_h: i32,
+) -> (i32, i32) {
+    let pill_w = pill_w.max(46);
+    let pill_h = pill_h.max(24);
+    let x = (track_center_x.round() as i32 - pill_w / 2).clamp(8, (host_w - pill_w - 8).max(8));
+    let y = (bar_top_y.round() as i32 - pill_h - 8).clamp(4, (host_h - pill_h - 4).max(4));
+    (x, y)
+}
+
 #[derive(Clone)]
 pub(crate) struct VolumeControl {
     root: gtk::Box,
@@ -464,6 +479,7 @@ pub(crate) struct VolumeControl {
     readout_pill: gtk::Box,
     readout_host: Rc<RefCell<Option<gtk::Overlay>>>,
     readout_bar: Rc<RefCell<Option<gtk::Widget>>>,
+    readout_rect: Rc<Cell<Option<(i32, i32, i32, i32)>>>,
     readout_tick_active: Rc<Cell<bool>>,
     capsule: gtk::Box,
     model: Rc<Cell<volume::VolumeState>>,
@@ -613,6 +629,7 @@ impl VolumeControl {
             readout_pill,
             readout_host: Rc::new(RefCell::new(None)),
             readout_bar: Rc::new(RefCell::new(None)),
+            readout_rect: Rc::new(Cell::new(None)),
             readout_tick_active: Rc::new(Cell::new(false)),
             capsule,
             model,
@@ -644,6 +661,16 @@ impl VolumeControl {
         host.set_measure_overlay(&self.readout_pill, false);
         *self.readout_host.borrow_mut() = Some(host.clone());
         *self.readout_bar.borrow_mut() = Some(osc_bar.clone().upcast());
+        let target_pill = self.readout_pill.clone();
+        let positioned = self.clone();
+        host.connect_get_child_position(move |overlay, widget| {
+            if widget != &target_pill {
+                return None;
+            }
+            let rect = positioned.compute_readout_rect(overlay)?;
+            positioned.readout_rect.set(Some(rect));
+            Some(gdk::Rectangle::new(rect.0, rect.1, rect.2, rect.3))
+        });
         let reposition = self.clone();
         self.track_stack.connect_map(move |_| {
             if reposition.readout_pill.is_visible() {
@@ -652,26 +679,21 @@ impl VolumeControl {
         });
     }
 
-    fn position_readout_pill(&self) {
-        let Some(host) = self.readout_host.borrow().clone() else {
-            return;
-        };
+    fn compute_readout_rect(&self, host: &gtk::Overlay) -> Option<(i32, i32, i32, i32)> {
         let host_w = host.width();
         let host_h = host.height();
         let track_w = self.track_stack.width();
         if host_w <= 0 || host_h <= 0 || track_w <= 0 {
-            return;
+            return None;
         }
         let anchor = gtk::graphene::Point::new(track_w as f32 / 2.0, 0.0);
-        let Some(pos) = self.track_stack.compute_point(&host, &anchor) else {
-            return;
-        };
-        let top_y = self
+        let pos = self.track_stack.compute_point(host, &anchor)?;
+        let bar_top_y = self
             .readout_bar
             .borrow()
             .as_ref()
-            .and_then(|bar| bar.compute_point(&host, &gtk::graphene::Point::new(0.0, 0.0)))
-            .map(|pt| f64::from(pt.y()))
+            .and_then(|bar| bar.compute_bounds(host))
+            .map(|bounds| f64::from(bounds.y()))
             .unwrap_or_else(|| f64::from(pos.y()));
         let (_, pill_w, _, _) = self.readout_pill.measure(gtk::Orientation::Horizontal, -1);
         let (_, pill_h, _, _) = self
@@ -679,14 +701,26 @@ impl VolumeControl {
             .measure(gtk::Orientation::Vertical, pill_w);
         let pill_w = pill_w.max(46);
         let pill_h = pill_h.max(24);
-        let start =
-            (f64::from(pos.x()).round() as i32 - pill_w / 2).clamp(8, (host_w - pill_w - 8).max(8));
-        let bottom = (host_h - top_y.round() as i32 + 8).clamp(8, (host_h - pill_h - 4).max(8));
-        if self.readout_pill.margin_start() != start {
-            self.readout_pill.set_margin_start(start);
-        }
-        if self.readout_pill.margin_bottom() != bottom {
-            self.readout_pill.set_margin_bottom(bottom);
+        let (x, y) = floating_volume_readout_rect(
+            host_w,
+            host_h,
+            f64::from(pos.x()),
+            bar_top_y,
+            pill_w,
+            pill_h,
+        );
+        Some((x, y, pill_w, pill_h))
+    }
+
+    fn position_readout_pill(&self) {
+        let Some(host) = self.readout_host.borrow().clone() else {
+            return;
+        };
+        if let Some(rect) = self.compute_readout_rect(&host)
+            && self.readout_rect.get() != Some(rect)
+        {
+            self.readout_rect.set(Some(rect));
+            host.queue_allocate();
         }
     }
 
