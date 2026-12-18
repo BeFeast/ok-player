@@ -619,7 +619,13 @@ mod imp {
                 if *kind == VideoIIIKind::MediaInfo
                     && let Some(first) = child.first_child()
                 {
-                    first.set_child_visible(!layout.narrow);
+                    let has_poster = first.last_child().is_some_and(|pic| pic.is_visible());
+                    let want_visible = !layout.narrow && has_poster;
+                    first.set_child_visible(want_visible);
+                    if first.is_visible() != want_visible {
+                        let thumb = first.clone();
+                        glib::idle_add_local_once(move || thumb.set_visible(want_visible));
+                    }
                 }
             }
 

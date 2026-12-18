@@ -6012,6 +6012,50 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: #ffffff;
         }
 
+        .okp-root.is-light .okp-controls button.okp-control-button:active,
+        .okp-root.is-light .okp-controls menubutton.okp-control-button > button:active,
+        .okp-root.is-light .okp-controls button.okp-control-button:checked,
+        .okp-root.is-light .okp-controls menubutton.okp-control-button > button:checked {
+            background: @okp_light_selected;
+            border-color: alpha(@okp_light_accent, 0.30);
+            color: @okp_light_link;
+        }
+
+        .okp-root.is-light .okp-controls button.okp-control-button:focus-visible,
+        .okp-root.is-light .okp-controls menubutton.okp-control-button > button:focus-visible {
+            outline: none;
+            box-shadow: 0 0 0 2px alpha(@okp_light_focus, 0.55);
+        }
+
+        .okp-root.is-light .okp-controls .okp-volume-icon {
+            color: @okp_light_text;
+        }
+
+        .okp-root.is-light .okp-controls .okp-volume-control.is-boosted .okp-volume-icon {
+            color: @okp_light_warning;
+        }
+
+        .okp-root.is-light .okp-controls .okp-volume-control.is-muted .okp-volume-icon {
+            color: alpha(@okp_light_text, 0.44);
+        }
+
+        .okp-root.is-light .okp-controls button.okp-volume-button:focus-visible,
+        .okp-root.is-light .okp-controls button.okp-volume-readout:focus-visible {
+            background: alpha(@okp_light_text, 0.08);
+        }
+
+        .okp-root.is-dark .okp-controls .okp-volume-icon {
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark .okp-controls .okp-volume-control.is-boosted .okp-volume-icon {
+            color: @okp_dark_warning;
+        }
+
+        .okp-root.is-dark .okp-controls .okp-volume-control.is-muted .okp-volume-icon {
+            color: alpha(@okp_dark_text, 0.46);
+        }
+
         .okp-root.is-light .okp-controls menubutton.okp-speed-chip > button {
             min-height: 28px;
             padding: 0 9px;

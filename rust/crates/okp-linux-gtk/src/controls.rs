@@ -715,7 +715,7 @@ impl VolumeControl {
         ] {
             let focus = self.clone();
             widget.connect_has_focus_notify(move |widget| {
-                if widget.has_focus() {
+                if has_keyboard_focus(widget) {
                     focus.open();
                 } else {
                     focus.schedule_close();
@@ -1091,9 +1091,9 @@ impl VolumeControl {
                     || control.pointer_drag.get()
                     || control.exact_input_active.get()
                     || control.exact_input_focused.get()
-                    || control.button.has_focus()
-                    || control.scale.has_focus()
-                    || control.readout.has_focus()
+                    || has_keyboard_focus(&control.button)
+                    || has_keyboard_focus(&control.scale)
+                    || has_keyboard_focus(&control.readout)
                 {
                     return;
                 }
@@ -1125,6 +1125,10 @@ pub(crate) fn volume_key_delta(key: gdk::Key) -> Option<f64> {
         gdk::Key::Down | gdk::Key::Left => Some(-1.0),
         _ => None,
     }
+}
+
+fn has_keyboard_focus(widget: &impl IsA<gtk::Widget>) -> bool {
+    widget.has_visible_focus()
 }
 
 fn set_state_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
