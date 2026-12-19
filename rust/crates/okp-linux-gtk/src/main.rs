@@ -1642,6 +1642,9 @@ impl MediaStateOverlay {
         error.add_css_class("okp-error-card");
         error.set_halign(gtk::Align::Center);
         error.set_valign(gtk::Align::Center);
+        // The page gutter: a narrow window keeps 16 pixels of canvas either side.
+        error.set_margin_start(16);
+        error.set_margin_end(16);
         error.append(&error_icon);
         error.append(&error_title);
         error.append(&error_body);
