@@ -468,6 +468,7 @@ pub(crate) struct VolumeControl {
     readout_pill: gtk::Box,
     readout_host: Rc<RefCell<Option<gtk::Overlay>>>,
     readout_bar: Rc<RefCell<Option<gtk::Widget>>>,
+    #[allow(clippy::type_complexity)]
     readout_rect: Rc<Cell<Option<(i32, i32, i32, i32)>>>,
     readout_tick_active: Rc<Cell<bool>>,
     capsule: gtk::Box,

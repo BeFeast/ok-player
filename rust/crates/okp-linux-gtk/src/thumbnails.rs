@@ -822,6 +822,7 @@ fn write_poster_sentinel(sentinel: &Path) {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
@@ -1273,7 +1274,7 @@ fn resolve_audio_poster(dir: &Path, media_path: &Path, allow_generation: bool) -
                 if pixels.len() < POSTER_HEIGHT * stride {
                     return None;
                 }
-                for px in pixels[..POSTER_HEIGHT * stride].chunks_exact_mut(4) {
+                for px in pixels[..POSTER_HEIGHT * stride].as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
                 let bytes =

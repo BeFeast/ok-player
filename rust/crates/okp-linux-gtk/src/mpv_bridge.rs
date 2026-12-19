@@ -2265,18 +2265,16 @@ pub(crate) fn connect_state_poll(
             lyrics_surface.widget().set_visible(false);
         }
         // The browsing surface provides its own navigation.
-        if surface_owns_window {
-            if controls.side_panel_user_visible.get() {
-                set_side_panel_user_visible(
-                    &controls.up_next_revealer,
-                    &controls.side_panel_fade_revealer,
-                    &controls.chapters_button,
-                    &controls.side_panel_user_visible,
-                    &controls.side_panel_pinned,
-                    &chrome,
-                    false,
-                );
-            }
+        if surface_owns_window && controls.side_panel_user_visible.get() {
+            set_side_panel_user_visible(
+                &controls.up_next_revealer,
+                &controls.side_panel_fade_revealer,
+                &controls.chapters_button,
+                &controls.side_panel_user_visible,
+                &controls.side_panel_pinned,
+                &chrome,
+                false,
+            );
         }
         drain_thumbnail_events(&controls, &state);
         update_up_next_panel(&controls, &state, &chrome);

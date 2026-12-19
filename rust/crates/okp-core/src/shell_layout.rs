@@ -380,7 +380,9 @@ mod tests {
         assert_eq!(top_bar_command_width(440, false), 0);
         for width in (320..2600).step_by(20) {
             for chip in [false, true] {
-                assert!(top_bar_command_width(width, chip) <= top_bar_command_width(width + 20, chip));
+                assert!(
+                    top_bar_command_width(width, chip) <= top_bar_command_width(width + 20, chip)
+                );
                 assert!(top_bar_command_width(width, true) <= top_bar_command_width(width, false));
             }
         }

@@ -11465,7 +11465,13 @@ fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
             );
         }
         // Empty center space between tabs and command field must allow window drag.
-        let last_tab = top_bar.tab_buttons.last().unwrap().1.compute_bounds(&top_bar.bar).unwrap();
+        let last_tab = top_bar
+            .tab_buttons
+            .last()
+            .unwrap()
+            .1
+            .compute_bounds(&top_bar.bar)
+            .unwrap();
         let cmd = top_bar.command.slot.compute_bounds(&top_bar.bar).unwrap();
         let gap_start = last_tab.x() + last_tab.width();
         assert!(cmd.x() > gap_start);

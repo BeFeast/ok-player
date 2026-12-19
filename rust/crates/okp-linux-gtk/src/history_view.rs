@@ -544,7 +544,10 @@ impl EmptySurface {
                 paused: album.paused,
                 audio: true,
                 poster: None,
-                texture: album.texture.as_ref().map(|texture| (texture, album.key.as_str())),
+                texture: album
+                    .texture
+                    .as_ref()
+                    .map(|texture| (texture, album.key.as_str())),
                 tooltip: "Return to Now Playing",
             }));
         } else if let Some((title, position)) = self
@@ -588,9 +591,11 @@ fn welcome_page(
     scroller.set_vexpand(true);
     {
         let surface = surface.clone();
-        scroller.vadjustment().connect_value_changed(move |adjustment| {
-            surface.set_page_scrolled(IdlePage::Welcome, adjustment.value() > 0.5);
-        });
+        scroller
+            .vadjustment()
+            .connect_value_changed(move |adjustment| {
+                surface.set_page_scrolled(IdlePage::Welcome, adjustment.value() > 0.5);
+            });
     }
 
     *surface.home_movies_host.borrow_mut() = None;

@@ -1,5 +1,7 @@
 use super::*;
-use okp_core::branding::{CANONICAL_FULL_MARK, FullMarkGeometry, full_mark_for_icon_size};
+use okp_core::branding::full_mark_for_icon_size;
+#[cfg(test)]
+use okp_core::branding::{CANONICAL_FULL_MARK, FullMarkGeometry};
 
 #[cfg(test)]
 const MODERN_VIEWBOX_WIDTH: f64 = 124.0;

@@ -91,7 +91,10 @@ mod tests {
         assert_eq!(match_rank("space", "Space Odyssey"), Some(0));
         assert_eq!(match_rank("odyssey", "2001: A Space Odyssey"), Some(1));
         assert_eq!(match_rank("dyss", "2001: A Space Odyssey"), Some(2));
-        assert_eq!(match_rank("ODYSSEY space", "2001: A Space Odyssey"), Some(1));
+        assert_eq!(
+            match_rank("ODYSSEY space", "2001: A Space Odyssey"),
+            Some(1)
+        );
         assert_eq!(match_rank("space opera", "2001: A Space Odyssey"), None);
         assert_eq!(match_rank("", "anything"), None);
         assert_eq!(match_rank("  ", "anything"), None);

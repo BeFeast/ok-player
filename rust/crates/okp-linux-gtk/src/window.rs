@@ -379,35 +379,42 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         let pin_window = window.clone();
         let pin_toast = Rc::clone(&status_toast);
         let pin_surface = empty_surface.clone();
-        empty_surface.top_bar.more.set_checks(
-            state.borrow().private_session,
-            pin_state.get(),
-        );
-        empty_surface.top_bar.more.keep_on_top.connect_clicked(move |_| {
-            let next = !pin_state.get();
-            match set_window_always_on_top(&pin_window, next) {
-                AlwaysOnTopResult::Applied => {
-                    pin_state.set(next);
-                    pin_toast.show(if next {
-                        "Window pinned on top"
-                    } else {
-                        "Window unpinned"
-                    });
+        empty_surface
+            .top_bar
+            .more
+            .set_checks(state.borrow().private_session, pin_state.get());
+        empty_surface
+            .top_bar
+            .more
+            .keep_on_top
+            .connect_clicked(move |_| {
+                let next = !pin_state.get();
+                match set_window_always_on_top(&pin_window, next) {
+                    AlwaysOnTopResult::Applied => {
+                        pin_state.set(next);
+                        pin_toast.show(if next {
+                            "Window pinned on top"
+                        } else {
+                            "Window unpinned"
+                        });
+                    }
+                    AlwaysOnTopResult::Unavailable => {
+                        pin_toast.show("Keep on top is managed by your desktop compositor");
+                    }
                 }
-                AlwaysOnTopResult::Unavailable => {
-                    pin_toast.show("Keep on top is managed by your desktop compositor");
-                }
-            }
-            pin_surface.top_bar.more.set_checks(
-                pin_surface.private_session.get(),
-                pin_state.get(),
-            );
-        });
+                pin_surface
+                    .top_bar
+                    .more
+                    .set_checks(pin_surface.private_session.get(), pin_state.get());
+            });
         // Wire Up Next in the now-playing chip's context menu.
         let chip_surface = empty_surface.clone();
         let chip_up_next_btn = controls.up_next_button.clone();
-        empty_surface.top_bar.chip.up_next.connect_clicked(move |_| {
-            match chip_surface.chip_kind.get() {
+        empty_surface
+            .top_bar
+            .chip
+            .up_next
+            .connect_clicked(move |_| match chip_surface.chip_kind.get() {
                 ChipKind::Music => {
                     chip_surface.show_now_playing();
                     chip_surface.set_music_queue_open(true);
@@ -416,8 +423,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                     chip_surface.close_browse();
                     chip_up_next_btn.emit_clicked();
                 }
-            }
-        });
+            });
         // Ctrl+K focuses the top bar's command field from anywhere in the window.
         let cmd_keys = gtk::EventControllerKey::new();
         cmd_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -937,7 +943,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             }
         });
     }
-    if let Some(page) = env::var("OKP_OPEN_PAGE_ON_STARTUP").ok() {
+    if let Ok(page) = env::var("OKP_OPEN_PAGE_ON_STARTUP") {
         let surface = empty_surface.clone();
         let parent = window.clone();
         let state = Rc::clone(&state);
@@ -1821,6 +1827,7 @@ impl PlayerWindowChrome {
     /// gesture instead. While the surface owns the window the chrome shrinks to the window
     /// controls at the right edge; the surface's bar provides the drag area.
     pub(crate) fn set_surface_owns_top(&self, owns: bool) {
+        self.bar.set_visible(!owns);
         self.drag_zone.set_visible(!owns);
         if owns {
             self.browse_button.set_visible(false);
@@ -3403,7 +3410,7 @@ pub(crate) fn build_empty_surface(
     drop_card.set_halign(gtk::Align::Center);
     drop_card.set_valign(gtk::Align::Center);
     drop_card.set_vexpand(true);
-    let drop_icon = gtk::Image::from_icon_name("okp-folder-open-symbolic");
+    let drop_icon = gtk::Image::from_icon_name("okp-document-open-symbolic");
     drop_icon.set_pixel_size(28);
     drop_card.append(&drop_icon);
     let drop_label = gtk::Label::new(Some("Drop files or folders to play"));
@@ -3486,18 +3493,19 @@ pub(crate) fn build_empty_surface(
     }
 
     // Tabs and narrow fold dropdown.
-    for (page, button) in top_bar
-        .tab_buttons
-        .iter()
-        .chain(top_bar.fold_items.iter())
-    {
+    for (page, button) in top_bar.tab_buttons.iter().chain(top_bar.fold_items.iter()) {
         let page = *page;
         let tab_surface = surface.clone();
         let tab_parent = window.clone();
         let tab_state = Rc::clone(&state);
         let tab_toast = Rc::clone(&status_toast);
         button.connect_clicked(move |_| {
-            tab_surface.show_tab(page, &tab_parent, Rc::clone(&tab_state), Rc::clone(&tab_toast));
+            tab_surface.show_tab(
+                page,
+                &tab_parent,
+                Rc::clone(&tab_state),
+                Rc::clone(&tab_toast),
+            );
         });
     }
 
@@ -3521,7 +3529,9 @@ pub(crate) fn build_empty_surface(
     };
     {
         let end_priv = Rc::clone(&toggle_private);
-        top_bar.private_chip.connect_clicked(move |_| end_priv(false));
+        top_bar
+            .private_chip
+            .connect_clicked(move |_| end_priv(false));
     }
     {
         let flip_priv = Rc::clone(&toggle_private);
@@ -3588,8 +3598,10 @@ pub(crate) fn build_empty_surface(
     {
         let chip_surface = surface.clone();
         let chip_state = Rc::clone(&state);
-        top_bar.chip.body.connect_clicked(move |_| {
-            match chip_surface.chip_kind.get() {
+        top_bar
+            .chip
+            .body
+            .connect_clicked(move |_| match chip_surface.chip_kind.get() {
                 ChipKind::Video => chip_surface.close_browse(),
                 ChipKind::Music => chip_surface.show_now_playing(),
                 ChipKind::ParkedVideo => {
@@ -3599,14 +3611,15 @@ pub(crate) fn build_empty_surface(
                     }
                     chip_surface.close_browse();
                 }
-            }
-        });
+            });
     }
     {
         let play_surface = surface.clone();
         let play_state = Rc::clone(&state);
-        top_bar.chip.play.connect_clicked(move |_| {
-            match play_surface.chip_kind.get() {
+        top_bar
+            .chip
+            .play
+            .connect_clicked(move |_| match play_surface.chip_kind.get() {
                 ChipKind::Video => toggle_play_pause(&play_state),
                 ChipKind::Music => crate::music_lane::toggle_music(&play_state),
                 ChipKind::ParkedVideo => {
@@ -3616,8 +3629,7 @@ pub(crate) fn build_empty_surface(
                     }
                     play_surface.close_browse();
                 }
-            }
-        });
+            });
     }
 
     // Command field: search History/Library, open pasted URLs first, Open file… always available.
@@ -3670,7 +3682,9 @@ pub(crate) fn build_empty_surface(
                 }
                 for (id, title, detail) in cmd_surface.music.search_albums(trimmed, 4) {
                     rows.push(crate::top_bar::CommandRow {
-                        leading: crate::top_bar::CommandLeading::Icon("okp-audio-x-generic-symbolic"),
+                        leading: crate::top_bar::CommandLeading::Icon(
+                            "okp-audio-x-generic-symbolic",
+                        ),
                         title,
                         detail,
                         hint: "Music",
@@ -3682,7 +3696,9 @@ pub(crate) fn build_empty_surface(
                 for idx in okp_core::command_field::search(trimmed, movie_titles, 4) {
                     let m = &movies[idx];
                     rows.push(crate::top_bar::CommandRow {
-                        leading: crate::top_bar::CommandLeading::Icon("okp-video-x-generic-symbolic"),
+                        leading: crate::top_bar::CommandLeading::Icon(
+                            "okp-video-x-generic-symbolic",
+                        ),
                         title: m.title.clone(),
                         detail: "Jellyfin".to_owned(),
                         hint: "Library",
@@ -3694,7 +3710,7 @@ pub(crate) fn build_empty_surface(
                 }
             }
             rows.push(crate::top_bar::CommandRow {
-                leading: crate::top_bar::CommandLeading::Icon("okp-folder-open-symbolic"),
+                leading: crate::top_bar::CommandLeading::Icon("okp-document-open-symbolic"),
                 title: "Open file…".to_owned(),
                 detail: "Video, music or folder".to_owned(),
                 hint: "Ctrl+O",
@@ -3708,8 +3724,9 @@ pub(crate) fn build_empty_surface(
         let act_state = Rc::clone(&state);
         let act_toast = Rc::clone(&status_toast);
         let act_surface = surface.clone();
-        top_bar.command.set_activator(Rc::new(move |action| {
-            match action {
+        top_bar
+            .command
+            .set_activator(Rc::new(move |action| match action {
                 crate::top_bar::CommandAction::OpenLink(url) => {
                     if let Some(notice) = route_open_url_text(&act_state, url) {
                         act_toast.show(&notice);
@@ -3734,8 +3751,7 @@ pub(crate) fn build_empty_surface(
                 crate::top_bar::CommandAction::OpenFile => {
                     open_media_dialog(&act_parent, Rc::clone(&act_state), Rc::clone(&act_toast));
                 }
-            }
-        }));
+            }));
     }
 
     // Library & Music callbacks.

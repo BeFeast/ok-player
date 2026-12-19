@@ -214,12 +214,12 @@ fn label(text: &str, class: &str) -> gtk::Label {
     label
 }
 
-pub(crate) fn sleeve_palette(
-    title: &str,
-    artist: Option<&str>,
-) -> ((f64, f64, f64), (f64, f64, f64), (f64, f64, f64)) {
+pub(crate) type SleeveRgb = (f64, f64, f64);
+pub(crate) type SleevePalette = (SleeveRgb, SleeveRgb, SleeveRgb);
+
+pub(crate) fn sleeve_palette(title: &str, artist: Option<&str>) -> SleevePalette {
     // 8 curated editorial studio record sleeve tones: (base, secondary, accent_ink).
-    const PALETTES: [((f64, f64, f64), (f64, f64, f64), (f64, f64, f64)); 8] = [
+    const PALETTES: [SleevePalette; 8] = [
         ((0.14, 0.21, 0.32), (0.22, 0.33, 0.48), (0.76, 0.87, 0.99)), // Steel Indigo
         ((0.20, 0.27, 0.24), (0.31, 0.41, 0.36), (0.81, 0.92, 0.85)), // Forest Sage
         ((0.36, 0.19, 0.17), (0.50, 0.27, 0.23), (0.98, 0.84, 0.78)), // Terracotta
@@ -2145,13 +2145,7 @@ impl MusicSurface {
                     .is_some_and(|ts| ts.iter().any(|t| raw.contains(&t.id)))
             }),
         };
-        let (play_icon_name, play_label_text) = if album_is_current && playing {
-            ("okp-media-playback-pause-symbolic", "Pause")
-        } else if album_is_current {
-            ("okp-media-playback-start-symbolic", "Resume")
-        } else {
-            ("okp-media-playback-start-symbolic", "Play")
-        };
+        let (play_icon_name, play_label_text) = album_detail_cta(album_is_current, playing);
         let play = gtk::Button::new();
         play.add_css_class("okp-music-play-album");
         let play_box = gtk::Box::new(gtk::Orientation::Horizontal, 7);
@@ -2885,3 +2879,38 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-light button.okp-music-queue-row.is-current { background: @okp_light_selected; }
         .is-light button.okp-music-queue-row.is-current .okp-music-track-title { color: @okp_light_link; font-weight: 700; }
 ";
+
+fn album_detail_cta(album_is_current: bool, playing: bool) -> (&'static str, &'static str) {
+    if album_is_current && playing {
+        ("okp-media-playback-pause-symbolic", "Pause")
+    } else if album_is_current {
+        ("okp-media-playback-start-symbolic", "Resume")
+    } else {
+        ("okp-media-playback-start-symbolic", "Play")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn album_detail_cta_matches_live_playback_state() {
+        assert_eq!(
+            album_detail_cta(true, true),
+            ("okp-media-playback-pause-symbolic", "Pause")
+        );
+        assert_eq!(
+            album_detail_cta(true, false),
+            ("okp-media-playback-start-symbolic", "Resume")
+        );
+        assert_eq!(
+            album_detail_cta(false, true),
+            ("okp-media-playback-start-symbolic", "Play")
+        );
+        assert_eq!(
+            album_detail_cta(false, false),
+            ("okp-media-playback-start-symbolic", "Play")
+        );
+    }
+}

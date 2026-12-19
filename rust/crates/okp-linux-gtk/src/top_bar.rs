@@ -317,6 +317,7 @@ pub(crate) struct CommandRow {
 
 type CommandProvider = Rc<dyn Fn(&str) -> Vec<CommandRow>>;
 type CommandActivator = Rc<dyn Fn(CommandAction)>;
+type CommandActiveHandler = Rc<dyn Fn(bool)>;
 
 /// "Search or paste a link": one field for finding something already known to the player,
 /// opening a pasted link, and opening a file.
@@ -335,7 +336,7 @@ pub(crate) struct CommandField {
     provider: RefCell<Option<CommandProvider>>,
     activator: RefCell<Option<CommandActivator>>,
     /// Called when the field opens or closes, so a narrow bar can give it the whole row.
-    on_active: RefCell<Option<Rc<dyn Fn(bool)>>>,
+    on_active: RefCell<Option<CommandActiveHandler>>,
     active: Cell<bool>,
     weak_self: RefCell<std::rc::Weak<CommandField>>,
 }
@@ -590,6 +591,7 @@ impl CommandField {
     }
 
     /// What the results would do, in order.
+    #[allow(dead_code)]
     #[cfg(test)]
     pub(crate) fn result_actions(&self) -> Vec<CommandAction> {
         self.actions.borrow().clone()
@@ -951,8 +953,7 @@ impl TopBar {
         let takeover = commanding && field_width == 0;
         self.tabs.set_visible(!folded && !takeover);
         self.fold.set_visible(folded && !takeover);
-        self.private_chip
-            .set_visible(private_session && !takeover);
+        self.private_chip.set_visible(private_session && !takeover);
         self.centre.set_visible(!takeover);
         self.left.set_visible(!takeover);
         self.command.slot.set_visible(field_width > 0 || takeover);

@@ -329,7 +329,6 @@ impl ShellUrlResolver {
         };
         self.0.set_data_dir(Some(data_home.join("ok-player")));
         self.0.set_cache_dir(Some(thumbnails::cache_base()));
-        self.0.set_prewarm_managed_tools(true);
         self.0.set_release_source(source);
         self.0.configure_access(false, true);
     }
@@ -1262,6 +1261,7 @@ struct EmptySurface {
     /// The playing source the Home lead was last built for, so it rebuilds when that changes.
     lead_active: Rc<RefCell<Option<String>>>,
     /// Cached Jellyfin movies rail for Home.
+    #[allow(clippy::type_complexity)]
     home_movies: Rc<
         RefCell<(
             Vec<jellyfin_view::HomeMovieItem>,
