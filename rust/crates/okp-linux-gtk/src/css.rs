@@ -5416,6 +5416,12 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         button.okp-home-movie-card {
             min-width: 150px;
+            padding: 0;
+        }
+
+        /* The rail's heading and first poster start on the gutter, like the band above. */
+        .okp-home-movies-section .okp-home-section-title {
+            padding-left: 0;
         }
 
         button.okp-footer-pill-button {

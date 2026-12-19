@@ -1954,7 +1954,8 @@ impl LibrarySurface {
             progress.add_css_class("okp-library-row-progress");
             progress.set_fraction(frac);
             progress.set_valign(gtk::Align::Center);
-            progress.set_size_request(if self.narrow.get() { 40 } else { 64 }, -1);
+            progress.set_halign(gtk::Align::End);
+            progress.set_hexpand(false);
             row.append(&progress);
         }
 
@@ -2994,7 +2995,9 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-library-row-meta { font-size: 12.5px; font-feature-settings: 'tnum'; }
         .is-light .okp-library-row-meta { color: @okp_light_text_muted; }
         .is-dark .okp-library-row-meta { color: @okp_dark_text_muted; }
-        progressbar.okp-library-row-progress trough { min-height: 3px; border-radius: 2px; }
+        progressbar.okp-library-row-progress { min-width: 0; }
+        progressbar.okp-library-row-progress trough { min-width: 64px; min-height: 3px; border-radius: 2px; }
+        .okp-library-page.is-narrow progressbar.okp-library-row-progress trough { min-width: 40px; }
         progressbar.okp-library-row-progress progress { min-height: 3px; border-radius: 2px; }
         .is-light progressbar.okp-library-row-progress trough { background: alpha(@okp_light_text, 0.12); }
         .is-dark progressbar.okp-library-row-progress trough { background: alpha(@okp_dark_text, 0.16); }
