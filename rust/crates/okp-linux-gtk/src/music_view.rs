@@ -1866,8 +1866,8 @@ impl MusicSurface {
             SelectedAlbum::Local(a) => (
                 self.local_textures.borrow().get(&a.id).cloned(),
                 a.year,
-                Vec::<String>::new(),
-                None::<String>,
+                a.genres.clone(),
+                a.overview.clone(),
                 "Local",
                 a.tracks.len(),
                 a.total_duration(),

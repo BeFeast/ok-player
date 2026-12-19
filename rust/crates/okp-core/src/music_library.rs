@@ -1,9 +1,9 @@
 //! Local Music library: albums read from a music folder, one album per folder.
 //!
 //! The Linux shell's Music view browses this model. An album is a folder that
-//! directly holds audio files. Its name follows the common
+//! directly holds audio files. Embedded tags take priority. Untagged files use the
 //! `Artist - Album (Year)` layout (artist and year optional), or an
-//! `Artist/Album (Year)` two-level layout. Track numbers and titles come from
+//! `Artist/Album (Year)` two-level layout. Missing track numbers and titles come from
 //! `NN - Title.ext`, `NN. Title.ext` or `NN Title.ext` file names. A
 //! `cover`/`folder`/`front` image beside the tracks is the album artwork.
 //! Durations are read from WAV and FLAC headers without decoding; other formats
@@ -11,6 +11,8 @@
 //!
 //! Albums are ordered recently added first (folder modification time), the way
 //! a media server lists a fresh library, with the title breaking ties.
+
+mod tags;
 
 use std::fs;
 use std::io::Read;
@@ -44,6 +46,8 @@ pub struct MusicAlbum {
     pub title: String,
     pub artist: Option<String>,
     pub year: Option<u32>,
+    pub genres: Vec<String>,
+    pub overview: Option<String>,
     pub cover: Option<PathBuf>,
     pub tracks: Vec<MusicTrack>,
     added: Option<SystemTime>,
@@ -168,34 +172,59 @@ fn folder_name(dir: &Path) -> String {
 
 fn read_album(dir: &Path, parent_artist: Option<&str>, audio: Vec<PathBuf>) -> MusicAlbum {
     let (artist, title, year) = parse_album_folder(&folder_name(dir));
-    let mut tracks: Vec<MusicTrack> = audio
+    let mut entries: Vec<_> = audio
         .into_iter()
         .map(|path| {
-            let stem = path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             let (number, title) = parse_track_stem(&stem);
-            let duration = read_duration(&path);
-            MusicTrack {
-                number,
-                title,
+            let mut tags = tags::read(&path).unwrap_or_default();
+            let track = MusicTrack {
+                number: tags.number.or(number),
+                title: tags.title.take().unwrap_or(title),
+                duration: read_duration(&path),
                 path,
-                duration,
-            }
+            };
+            (track, tags)
         })
         .collect();
-    tracks.sort_by(|a, b| {
-        a.number
-            .unwrap_or(u32::MAX)
-            .cmp(&b.number.unwrap_or(u32::MAX))
+    entries.sort_by(|(a, ta), (b, tb)| {
+        ta.disc
+            .unwrap_or(1)
+            .cmp(&tb.disc.unwrap_or(1))
+            .then_with(|| {
+                a.number
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.number.unwrap_or(u32::MAX))
+            })
             .then_with(|| natural_cmp(&a.title, &b.title))
+            .then_with(|| a.path.cmp(&b.path))
     });
+    let (tracks, tags): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+    let mut genres = Vec::new();
+    for genre in tags.iter().flat_map(|tag| &tag.genres) {
+        if !genres
+            .iter()
+            .any(|g: &String| g.eq_ignore_ascii_case(genre))
+        {
+            genres.push(genre.clone());
+            if genres.len() == 8 {
+                break;
+            }
+        }
+    }
     MusicAlbum {
         id: dir.to_string_lossy().into_owned(),
-        title,
-        artist: artist.or_else(|| parent_artist.map(str::to_owned)),
-        year,
+        title: tags::shared(tags.iter().filter_map(|t| t.album.as_ref()))
+            .cloned()
+            .unwrap_or(title),
+        artist: tags::shared(tags.iter().filter_map(|t| t.album_artist.as_ref()))
+            .or_else(|| tags::shared(tags.iter().filter_map(|t| t.artist.as_ref())))
+            .cloned()
+            .or(artist)
+            .or_else(|| parent_artist.map(str::to_owned)),
+        year: tags::shared(tags.iter().filter_map(|t| t.year)).or(year),
+        overview: tags::shared(tags.into_iter().filter_map(|t| t.overview)),
+        genres,
         cover: find_cover(dir),
         tracks,
         added: fs::metadata(dir).and_then(|meta| meta.modified()).ok(),
@@ -266,6 +295,9 @@ fn find_cover(dir: &Path) -> Option<PathBuf> {
 /// Duration from the container header, for formats whose header states it.
 pub fn read_duration(path: &Path) -> Option<f64> {
     let ext = path.extension()?.to_string_lossy().to_lowercase();
+    if !matches!(ext.as_str(), "flac" | "wav") {
+        return None;
+    }
     let mut head = Vec::new();
     fs::File::open(path)
         .ok()?
@@ -437,6 +469,102 @@ mod tests {
         assert_eq!((album.title.as_str(), index), ("Alice In Hell", 1));
         assert!(alice_album.matches("annihil"));
         assert!(!alice_album.matches("theater"));
+    }
+
+    // A FLAC STREAMINFO block followed by standard, little-endian Vorbis comments.
+    fn tagged_flac(fields: &[&str]) -> Vec<u8> {
+        let mut data = b"fLaC\x00\x00\x00\x22".to_vec();
+        data.resize(42, 0);
+        data[18..26].copy_from_slice(&((44100_u64 << 44) | (15 << 36) | 88200).to_be_bytes());
+        let mut tags = vec![0; 4];
+        tags.extend((fields.len() as u32).to_le_bytes());
+        for field in fields {
+            tags.extend((field.len() as u32).to_le_bytes());
+            tags.extend(field.as_bytes());
+        }
+        data.extend((0x84000000_u32 | tags.len() as u32).to_be_bytes());
+        data.extend(tags);
+        data
+    }
+
+    #[test]
+    fn a_numbered_disc_uses_embedded_names_and_track_order() {
+        let root = tempfile::tempdir().unwrap();
+        let disc = root.path().join("Disc");
+        fs::create_dir(&disc).unwrap();
+        for (file, number, title) in [
+            ("01.flac", "TRACKNUMBER=02", "TITLE=After the Last Train"),
+            ("02.flac", "TRACKNUMBER=01", "TITLE=Between Signals"),
+        ] {
+            fs::write(
+                disc.join(file),
+                tagged_flac(&[
+                    "album=Evening Transit",
+                    "ALBUMARTIST=Night Harbour",
+                    "ARTIST=Guest",
+                    "DATE=2026-02-05",
+                    "GENRE=Ambient",
+                    "DESCRIPTION=Two field recordings.",
+                    number,
+                    title,
+                ]),
+            )
+            .unwrap();
+        }
+        let albums = scan_library(root.path());
+        let album = &albums[0];
+        assert_eq!(album.title, "Evening Transit");
+        assert_eq!(album.artist.as_deref(), Some("Night Harbour"));
+        assert_eq!(album.year, Some(2026));
+        assert_eq!(album.overview.as_deref(), Some("Two field recordings."));
+        assert_eq!(album.genres, ["Ambient"]);
+        assert_eq!(album.tracks[0].title, "Between Signals");
+        assert_eq!(album.tracks[0].number, Some(1));
+        assert_eq!(album.tracks[1].title, "After the Last Train");
+        assert_eq!(album.total_duration(), Some(4.0));
+    }
+
+    #[test]
+    fn conflicting_album_tags_do_not_mislabel_a_compilation() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Highlights (2024)");
+        fs::create_dir(&dir).unwrap();
+        for (disc, artist) in [("2", "Zed"), ("1", "Ana")] {
+            let data = tagged_flac(&[
+                &format!("ARTIST={artist}"),
+                &format!("ALBUM={artist} Live"),
+                &format!("DESCRIPTION=Track by {artist}"),
+                &format!("DISCNUMBER={disc}"),
+                "TRACKNUMBER=1",
+                "TITLE=   ",
+            ]);
+            let name = if disc == "1" { "Zulu" } else { "Alfa" };
+            fs::write(dir.join(format!("{name}.flac")), data).unwrap();
+        }
+        let albums = scan_library(root.path());
+        let album = &albums[0];
+        assert_eq!(album.title, "Highlights");
+        assert_eq!(album.year, Some(2024));
+        assert_eq!(album.artist, None);
+        assert_eq!(album.overview, None);
+        assert_eq!(album.tracks[0].title, "Zulu");
+        assert_eq!(album.tracks[1].title, "Alfa");
+    }
+
+    #[test]
+    fn malformed_tags_keep_the_file_playable_by_its_original_path() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Singer - Versions");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("03 - Encore.flac");
+        fs::write(&path, b"fLaC\x04\x00\x00\x10broken").unwrap();
+        let albums = scan_library(root.path());
+        let (album, index) = locate_track(&albums, &path).unwrap();
+        assert_eq!(album.title, "Versions");
+        assert_eq!(album.artist.as_deref(), Some("Singer"));
+        assert_eq!(album.tracks[index].number, Some(3));
+        assert_eq!(album.tracks[index].title, "Encore");
+        assert!(album.genres.is_empty());
     }
 
     #[test]
