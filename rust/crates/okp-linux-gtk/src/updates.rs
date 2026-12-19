@@ -1382,16 +1382,9 @@ pub(crate) fn settings_updates_section(
     auto_text.append(&auto_detail);
     auto_row.append(&auto_text);
 
-    let auto_state_label = gtk::Label::new(Some(if auto_check_enabled { "On" } else { "Off" }));
-    auto_state_label.add_css_class("okp-settings-state-pill");
-    auto_state_label.set_valign(gtk::Align::Center);
-    auto_state_label.set_visible(false);
-    auto_row.append(&auto_state_label);
-
     let auto_switch = settings_switch_button(auto_check_enabled, "Automatic checks");
     let auto_state = Rc::clone(&state);
     let auto_toast = Rc::clone(&status_toast);
-    let auto_state_text = auto_state_label.clone();
     auto_switch.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         set_settings_switch_active(button, enabled);
@@ -1403,7 +1396,6 @@ pub(crate) fn settings_updates_section(
                 auto_toast.show("Could not save update setting");
             }
         }
-        auto_state_text.set_text(if enabled { "On" } else { "Off" });
         refresh_linux_update_views(&auto_state);
         auto_toast.show(if enabled {
             "Automatic update checks on"
@@ -2764,8 +2756,9 @@ pub(crate) fn settings_appearance_section(
     theme_row.append(&theme_text);
 
     let current = state.borrow().settings.appearance_theme();
-    let choices = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    choices.add_css_class("okp-settings-segmented");
+    let choices = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    choices.add_css_class("okp-settings-choice-tabs");
+    choices.set_valign(gtk::Align::Center);
     let light = appearance_theme_button("Light", current == AppearanceTheme::Light);
     let dark = appearance_theme_button("Dark", current == AppearanceTheme::Dark);
     let auto = appearance_theme_button("System", current == AppearanceTheme::Auto);
@@ -3365,9 +3358,8 @@ fn appearance_palette_detail(settings: &settings::SettingsStore) -> String {
 
 fn appearance_theme_button(label: &str, selected: bool) -> gtk::Button {
     let button = gtk::Button::with_label(label);
-    button.add_css_class("okp-settings-segment-button");
+    button.add_css_class("okp-view-tab");
     button.set_has_frame(false);
-    button.set_size_request(68, 30);
     if selected {
         button.add_css_class("is-selected");
     }

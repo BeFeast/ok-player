@@ -266,6 +266,77 @@ struct Folder {
     next: Option<u64>,
 }
 
+/// How a collection is laid out: posters in a grid, or 56 px rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LibraryView {
+    Grid,
+    List,
+}
+
+/// Whether an entry has a poster the server can send.
+fn entry_has_artwork(entry: &Value) -> bool {
+    entry["artwork"] == true || entry["video"]["artwork"] == true
+}
+
+/// The view a collection opens in. A choice the user made for it wins; otherwise a
+/// collection where more than half of what has loaded has no poster is a list, because a
+/// grid of empty tiles shows nothing to choose between (GNOME HIG, grid views).
+pub(crate) fn library_view_for(entries: &[Value], chosen: Option<LibraryView>) -> LibraryView {
+    if let Some(view) = chosen {
+        return view;
+    }
+    let artless = entries
+        .iter()
+        .filter(|entry| !entry_has_artwork(entry))
+        .count();
+    if artless * 2 > entries.len() {
+        LibraryView::List
+    } else {
+        LibraryView::Grid
+    }
+}
+
+/// "2 h 29 min", "48 min": a runtime for a row's metadata line.
+pub(crate) fn library_runtime(seconds: f64) -> Option<String> {
+    if !seconds.is_finite() || seconds < 60.0 {
+        return None;
+    }
+    let minutes = (seconds / 60.0).round() as u64;
+    Some(match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    })
+}
+
+/// "1968 · 2 h 29 min", either part left out when the server does not know it.
+pub(crate) fn library_row_meta(entry: &Value) -> String {
+    let runtime = entry["video"]["duration"]
+        .as_f64()
+        .or_else(|| entry["duration"].as_f64())
+        .and_then(library_runtime);
+    [entry_year(entry).map(|year| year.to_string()), runtime]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The fraction watched, when it is worth a progress bar.
+fn entry_progress(entry: &Value) -> Option<f64> {
+    let pos = entry["video"]["position"]
+        .as_f64()
+        .or_else(|| entry["position"].as_f64())?;
+    let dur = entry["video"]["duration"]
+        .as_f64()
+        .or_else(|| entry["duration"].as_f64())?;
+    if dur <= 0.0 || pos <= 1.0 {
+        return None;
+    }
+    let frac = pos / dur;
+    (0.01..0.96).contains(&frac).then_some(frac)
+}
+
 #[derive(Default)]
 struct Model {
     user: Option<String>,
@@ -282,6 +353,8 @@ struct Model {
     sort: LibrarySort,
     filter: String,
     busy: bool,
+    /// Grid or List as the user chose it, per collection or folder, for this session.
+    chosen_views: HashMap<String, LibraryView>,
 }
 
 pub(crate) struct LibrarySurface {
@@ -618,6 +691,27 @@ impl LibrarySurface {
                 }
             });
         }
+        for (view, button) in [
+            (LibraryView::Grid, &surface.toolbar.grid_tab),
+            (LibraryView::List, &surface.toolbar.list_tab),
+        ] {
+            let me = Rc::downgrade(&surface);
+            button.connect_clicked(move |_| {
+                if let Some(me) = me.upgrade() {
+                    me.choose_view(view);
+                }
+            });
+        }
+        let me = Rc::downgrade(&surface);
+        surface.toolbar.view_toggle.connect_clicked(move |_| {
+            if let Some(me) = me.upgrade() {
+                let next = match me.toolbar.view.get() {
+                    Some(LibraryView::Grid) => LibraryView::List,
+                    _ => LibraryView::Grid,
+                };
+                me.choose_view(next);
+            }
+        });
         let me = Rc::downgrade(&surface);
         surface.toolbar.filter.connect_search_changed(move |entry| {
             if let Some(me) = me.upgrade() {
@@ -696,6 +790,9 @@ impl LibrarySurface {
         let depth = self.model.borrow().path.len();
         // "This computer" lists nothing to filter or sort: the two stay, inert.
         let computer = self.showing_computer.get();
+        if computer {
+            self.toolbar.show_view(None);
+        }
         self.toolbar.filter.set_sensitive(!computer);
         self.toolbar.filter_toggle.set_sensitive(!computer);
         self.toolbar.sort_button.set_sensitive(!computer);
@@ -1687,7 +1784,7 @@ impl LibrarySurface {
 
     fn render_grid(&self) {
         self.clear_grid();
-        let (entries, heading, in_album, in_folder, more) = {
+        let (entries, heading, in_album, in_folder, more, view) = {
             let model = self.model.borrow();
             let (source, heading, in_album, more) = match model.path.last() {
                 Some(folder) => (
@@ -1703,21 +1800,31 @@ impl LibrarySurface {
                     false,
                 ),
             };
+            let view = library_view_for(source, model.chosen_views.get(&self.view_key()).copied());
             (
                 arrange_entries(source, &model.filter, model.sort),
                 heading,
                 in_album,
                 !model.path.is_empty(),
                 more,
+                view,
             )
         };
+        let list = !in_album && view == LibraryView::List;
+        self.toolbar
+            .show_view(if in_album { None } else { Some(view) });
+        if list {
+            self.grid.add_css_class("is-list");
+        } else {
+            self.grid.remove_css_class("is-list");
+        }
         self.toolbar.crumb_title.set_text(&heading);
         self.toolbar.crumb_title.set_tooltip_text(Some(&heading));
         self.more_button.set_visible(more);
-        if in_album {
+        if in_album || list {
             self.grid.set_min_children_per_line(1);
             self.grid.set_max_children_per_line(1);
-            self.grid.set_row_spacing(4);
+            self.grid.set_row_spacing(if list { 2 } else { 4 });
         } else {
             self.grid.set_min_children_per_line(1);
             self.grid.set_max_children_per_line(12);
@@ -1739,7 +1846,11 @@ impl LibrarySurface {
         }
         let mut wanted = Vec::new();
         for entry in &entries {
-            let card = self.entry_card(entry, in_album);
+            let card = if list {
+                self.entry_row(entry)
+            } else {
+                self.entry_card(entry, in_album)
+            };
             self.grid.insert(&card, -1);
             if let Some(id) = entry["id"].as_str()
                 && (entry["artwork"] == true || entry["video"]["artwork"] == true)
@@ -1748,6 +1859,116 @@ impl LibrarySurface {
             }
         }
         self.fetch_artwork(wanted);
+    }
+
+    /// Which choice of Grid or List applies here: the open folder, or the overview.
+    fn view_key(&self) -> String {
+        self.model
+            .borrow()
+            .path
+            .last()
+            .map(|folder| folder.id.clone())
+            .unwrap_or_else(|| "overview".to_owned())
+    }
+
+    /// The user picked Grid or List: remember it for this collection and lay it out again.
+    fn choose_view(&self, view: LibraryView) {
+        let key = self.view_key();
+        self.model.borrow_mut().chosen_views.insert(key, view);
+        self.render_grid();
+    }
+
+    /// A 56 px row: a small poster or a quiet glyph tile, the title, "year · runtime",
+    /// and a slim progress bar when something is part watched.
+    fn entry_row(&self, entry: &Value) -> gtk::Widget {
+        let action = entry_action(entry, false);
+        let id = entry["id"].as_str().unwrap_or("").to_owned();
+        let (cover_w, cover_h, glyph) = card_cover_size(entry);
+        let (thumb_w, thumb_h) = match cover_w.cmp(&cover_h) {
+            std::cmp::Ordering::Greater => (56, 32),
+            std::cmp::Ordering::Equal => (42, 42),
+            std::cmp::Ordering::Less => (32, 48),
+        };
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.add_css_class("okp-library-row-content");
+
+        let thumb = gtk::Overlay::new();
+        thumb.add_css_class("okp-library-row-thumb");
+        thumb.set_size_request(thumb_w, thumb_h);
+        thumb.set_halign(gtk::Align::Center);
+        thumb.set_valign(gtk::Align::Center);
+        thumb.set_overflow(gtk::Overflow::Hidden);
+        let slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        slot.set_size_request(56, thumb_h);
+        slot.set_valign(gtk::Align::Center);
+        slot.append(&thumb);
+        let icon = gtk::Image::from_icon_name(glyph);
+        icon.add_css_class("okp-library-cover-glyph");
+        icon.set_pixel_size(18);
+        icon.set_halign(gtk::Align::Center);
+        icon.set_valign(gtk::Align::Center);
+        thumb.set_child(Some(&icon));
+        if entry_has_artwork(entry) {
+            let picture = gtk::Picture::new();
+            picture.set_size_request(thumb_w, thumb_h);
+            picture.set_content_fit(gtk::ContentFit::Cover);
+            picture.set_can_shrink(true);
+            picture.set_widget_name(&id);
+            if let Some(texture) = self.model.borrow().textures.get(&id) {
+                picture.set_paintable(Some(texture));
+            }
+            thumb.add_overlay(&picture);
+            thumb.set_measure_overlay(&picture, false);
+        }
+        row.append(&slot);
+
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        text.set_valign(gtk::Align::Center);
+        let title = gtk::Label::new(Some(entry_title(entry)));
+        title.add_css_class("okp-library-row-title");
+        title.set_xalign(0.0);
+        title.set_width_chars(1);
+        title.set_wrap(true);
+        title.set_wrap_mode(pango::WrapMode::WordChar);
+        title.set_lines(if self.narrow.get() { 2 } else { 1 });
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        crate::home_view::break_without_hyphens(&title);
+        text.append(&title);
+        let meta = match (&action, library_row_meta(entry)) {
+            (EntryAction::Open, meta) if meta.is_empty() => {
+                entry["kind"].as_str().unwrap_or("Folder").to_owned()
+            }
+            (_, meta) => meta,
+        };
+        if !meta.is_empty() {
+            let meta_label = gtk::Label::new(Some(&meta));
+            meta_label.add_css_class("okp-library-row-meta");
+            meta_label.set_xalign(0.0);
+            text.append(&meta_label);
+        }
+        row.append(&text);
+
+        if let Some(frac) = entry_progress(entry) {
+            let progress = gtk::ProgressBar::new();
+            progress.add_css_class("okp-library-row-progress");
+            progress.set_fraction(frac);
+            progress.set_valign(gtk::Align::Center);
+            progress.set_size_request(if self.narrow.get() { 40 } else { 64 }, -1);
+            row.append(&progress);
+        }
+
+        let button = gtk::Button::new();
+        button.add_css_class("okp-library-row");
+        button.set_has_frame(false);
+        button.set_hexpand(true);
+        button.set_child(Some(&row));
+        button.set_tooltip_text(Some(entry_title(entry)));
+        if action == EntryAction::None {
+            button.set_sensitive(false);
+        }
+        self.connect_entry(&button, entry.clone(), action);
+        button.upcast()
     }
 
     fn entry_card(&self, entry: &Value, in_album: bool) -> gtk::Widget {
@@ -2248,7 +2469,16 @@ pub(crate) struct LibraryToolbar {
     pub(crate) filter: gtk::SearchEntry,
     pub(crate) filter_toggle: gtk::ToggleButton,
     pub(crate) sort_button: gtk::MenuButton,
+    sort_face: gtk::Box,
     sort_label: gtk::Label,
+    /// Grid / List: two underlined tabs wide, one icon button narrow.
+    view_tabs: gtk::Box,
+    pub(crate) grid_tab: gtk::Button,
+    pub(crate) list_tab: gtk::Button,
+    pub(crate) view_toggle: gtk::Button,
+    /// The view on screen; `None` where there is no choice (an album's songs).
+    view: Cell<Option<LibraryView>>,
+    narrow: Cell<bool>,
     pub(crate) sort_rows: Vec<(LibrarySort, gtk::Button)>,
     sort_checks: Vec<(LibrarySort, gtk::Image)>,
     account_button: gtk::MenuButton,
@@ -2338,8 +2568,31 @@ impl LibraryToolbar {
         filter_toggle.set_tooltip_text(Some("Filter"));
         row.append(&filter_toggle);
 
+        let view_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        view_tabs.add_css_class("okp-library-view-tabs");
+        view_tabs.set_valign(gtk::Align::Center);
+        let grid_tab = gtk::Button::with_label("Grid");
+        let list_tab = gtk::Button::with_label("List");
+        for tab in [&grid_tab, &list_tab] {
+            tab.add_css_class("okp-view-tab");
+            tab.set_has_frame(false);
+            view_tabs.append(tab);
+        }
+        row.append(&view_tabs);
+        let view_toggle = gtk::Button::from_icon_name("okp-view-list-symbolic");
+        view_toggle.add_css_class("okp-library-icon-btn");
+        view_toggle.set_has_frame(false);
+        view_toggle.set_valign(gtk::Align::Center);
+        view_toggle.set_tooltip_text(Some("Show as list"));
+        row.append(&view_toggle);
+
+        // Centred in its button, so the icon alone sits in the middle of a narrow 32 px
+        // square once the word is hidden.
         let sort_face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        sort_face.set_halign(gtk::Align::Center);
+        sort_face.set_valign(gtk::Align::Center);
         let sort_icon = gtk::Image::from_icon_name("okp-arrow-down-up-symbolic");
+        sort_icon.add_css_class("okp-library-sort-icon");
         sort_icon.set_pixel_size(14);
         sort_face.append(&sort_icon);
         let sort_label = gtk::Label::new(Some("Sort"));
@@ -2407,7 +2660,14 @@ impl LibraryToolbar {
             filter,
             filter_toggle,
             sort_button,
+            sort_face,
             sort_label,
+            view_tabs,
+            grid_tab,
+            list_tab,
+            view_toggle,
+            view: Cell::new(None),
+            narrow: Cell::new(false),
             sort_rows,
             sort_checks,
             account_button,
@@ -2437,6 +2697,32 @@ impl LibraryToolbar {
         };
         self.account_label.set_text(&text);
         self.picker_account.set_text(&text);
+    }
+
+    /// Mark the view on screen; `None` hides the choice.
+    fn show_view(&self, view: Option<LibraryView>) {
+        self.view.set(view);
+        for (tab, this) in [
+            (&self.grid_tab, LibraryView::Grid),
+            (&self.list_tab, LibraryView::List),
+        ] {
+            if view == Some(this) {
+                tab.add_css_class("is-selected");
+            } else {
+                tab.remove_css_class("is-selected");
+            }
+        }
+        let (icon, tip) = match view {
+            Some(LibraryView::List) => ("okp-view-grid-symbolic", "Show as grid"),
+            _ => ("okp-view-list-symbolic", "Show as list"),
+        };
+        self.view_toggle.set_icon_name(icon);
+        self.view_toggle.set_tooltip_text(Some(tip));
+        self.view_toggle
+            .update_property(&[gtk::accessible::Property::Label(tip)]);
+        let narrow = self.narrow.get();
+        self.view_tabs.set_visible(view.is_some() && !narrow);
+        self.view_toggle.set_visible(view.is_some() && narrow);
     }
 
     fn show_sort(&self, current: LibrarySort) {
@@ -2504,6 +2790,13 @@ impl LibraryToolbar {
         self.filter_toggle.set_visible(parts.filter_toggle);
         self.sort_button.set_visible(parts.sort);
         self.sort_label.set_visible(parts.sort_label);
+        self.sort_face
+            .set_spacing(if parts.sort_label { 6 } else { 0 });
+        self.narrow.set(narrow);
+        let view = self.view.get();
+        self.view_tabs.set_visible(view.is_some() && !narrow);
+        self.view_toggle
+            .set_visible(view.is_some() && narrow && !parts.filter_wide);
         self.account_button.set_visible(parts.account);
     }
 }
@@ -2683,6 +2976,30 @@ pub(crate) const LIBRARY_CSS: &str = "
         .is-light .okp-library-cover-glyph { color: alpha(@okp_light_text_muted, 0.72); }
         .is-dark .okp-library-cover-glyph { color: alpha(@okp_dark_text_muted, 0.72); }
         .okp-library-card-title { margin-top: 8px; font-size: 13px; font-weight: 600; }
+        /* List view: 56 px rows on the grid's gutter, the History row's calm density. */
+        .okp-library-view-tabs { margin: 0 4px; }
+        .okp-library-view-tabs button.okp-view-tab { min-height: 42px; margin-bottom: -1px; font-size: 12.5px; }
+        flowbox.okp-library-grid.is-list { padding-top: 10px; }
+        button.okp-library-row { min-height: 56px; padding: 0 10px 0 0; border: none; border-radius: 8px; background: transparent; box-shadow: none; }
+        .is-light button.okp-library-row:hover { background: alpha(@okp_light_text, 0.05); }
+        .is-dark button.okp-library-row:hover { background: alpha(@okp_dark_text, 0.06); }
+        .is-light button.okp-library-row:focus-visible { outline: 2px solid alpha(@okp_light_focus, 0.85); outline-offset: -2px; }
+        .is-dark button.okp-library-row:focus-visible { outline: 2px solid alpha(@okp_dark_focus, 0.85); outline-offset: -2px; }
+        .okp-library-row-thumb { border-radius: 5px; }
+        .is-light .okp-library-row-thumb { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; }
+        .is-dark .okp-library-row-thumb { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; }
+        .okp-library-row-title { font-size: 13.5px; font-weight: 600; }
+        .is-light .okp-library-row-title { color: @okp_light_text; }
+        .is-dark .okp-library-row-title { color: @okp_dark_text; }
+        .okp-library-row-meta { font-size: 12.5px; font-feature-settings: 'tnum'; }
+        .is-light .okp-library-row-meta { color: @okp_light_text_muted; }
+        .is-dark .okp-library-row-meta { color: @okp_dark_text_muted; }
+        progressbar.okp-library-row-progress trough { min-height: 3px; border-radius: 2px; }
+        progressbar.okp-library-row-progress progress { min-height: 3px; border-radius: 2px; }
+        .is-light progressbar.okp-library-row-progress trough { background: alpha(@okp_light_text, 0.12); }
+        .is-dark progressbar.okp-library-row-progress trough { background: alpha(@okp_dark_text, 0.16); }
+        .is-light progressbar.okp-library-row-progress progress { background: @okp_light_accent; }
+        .is-dark progressbar.okp-library-row-progress progress { background: @okp_dark_accent; }
         button.okp-library-icon-btn { min-width: 32px; min-height: 32px; padding: 0; border: none; border-radius: 999px; background: transparent; box-shadow: none; }
         .okp-idle-canvas.is-light button.okp-library-icon-btn { color: @okp_light_text_muted; }
         .okp-idle-canvas.is-dark button.okp-library-icon-btn { color: @okp_dark_text_muted; }
@@ -2711,6 +3028,54 @@ pub(crate) const LIBRARY_CSS: &str = "
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn film(id: &str, artwork: bool) -> Value {
+        json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
+    }
+
+    #[test]
+    fn a_collection_mostly_without_posters_opens_as_a_list() {
+        // 12 of 14 without a poster, as on the real library R5 captured.
+        let sparse: Vec<Value> = (0..14).map(|i| film(&format!("m{i}"), i < 2)).collect();
+        assert_eq!(library_view_for(&sparse, None), LibraryView::List);
+        // Posters for most: a grid.
+        let rich: Vec<Value> = (0..14).map(|i| film(&format!("m{i}"), i != 3)).collect();
+        assert_eq!(library_view_for(&rich, None), LibraryView::Grid);
+        // Exactly half: still a grid; the rule is "more than half missing".
+        let half: Vec<Value> = (0..4).map(|i| film(&format!("m{i}"), i < 2)).collect();
+        assert_eq!(library_view_for(&half, None), LibraryView::Grid);
+        // A poster on the video object counts too.
+        let nested = vec![json!({"id": "e", "video": {"artwork": true}})];
+        assert_eq!(library_view_for(&nested, None), LibraryView::Grid);
+    }
+
+    #[test]
+    fn the_users_choice_of_grid_or_list_wins_over_the_default() {
+        let sparse: Vec<Value> = (0..5).map(|i| film(&format!("m{i}"), false)).collect();
+        assert_eq!(
+            library_view_for(&sparse, Some(LibraryView::Grid)),
+            LibraryView::Grid
+        );
+        let rich: Vec<Value> = (0..5).map(|i| film(&format!("m{i}"), true)).collect();
+        assert_eq!(
+            library_view_for(&rich, Some(LibraryView::List)),
+            LibraryView::List
+        );
+    }
+
+    #[test]
+    fn a_list_row_says_year_and_runtime_and_leaves_out_what_is_unknown() {
+        assert_eq!(library_runtime(8940.0).as_deref(), Some("2 h 29 min"));
+        assert_eq!(library_runtime(2880.0).as_deref(), Some("48 min"));
+        assert_eq!(library_runtime(7200.0).as_deref(), Some("2 h"));
+        assert_eq!(library_runtime(30.0), None);
+        assert_eq!(library_runtime(f64::NAN), None);
+        let both = json!({"id": "a", "year": 1968, "video": {"duration": 8940.0}});
+        assert_eq!(library_row_meta(&both), "1968 · 2 h 29 min");
+        let no_year = json!({"id": "b", "duration": 2880.0});
+        assert_eq!(library_row_meta(&no_year), "48 min");
+        assert_eq!(library_row_meta(&json!({"id": "c"})), "");
+    }
 
     fn rows() -> Vec<Value> {
         vec![

@@ -94,6 +94,10 @@ pub(crate) fn begin_companion_map_timing(
         }));
 }
 
+/// The narrowest a Settings window can be tiled: the 440 px column the shell is designed
+/// for, less the compositor's gaps.
+pub(crate) const SETTINGS_NARROW_MIN_WIDTH: i32 = 360;
+
 pub(crate) fn build_companion_window(
     parent: &gtk::ApplicationWindow,
     state: &Rc<RefCell<PlayerState>>,
@@ -104,15 +108,16 @@ pub(crate) fn build_companion_window(
     let restored_size = state.borrow().companion_windows.slot(kind).restored_size;
     let work_area = companion_window_work_area(parent);
     let mut size = companion_window_core::companion_window_size(kind, restored_size, work_area);
-    // Reserve the Audio page's measured width before its lazy construction. Otherwise
-    // the compositor grows and recenters the window on the first switch to Audio.
-    let min_width = if kind == CompanionWindowKind::Settings {
-        870
+    // Settings opens at the width the Audio page measures, so the first switch to Audio
+    // does not grow and recenter it, but may be tiled as narrow as a phone-width column:
+    // below 640 px its rail folds into a page picker.
+    let (open_width, min_width) = if kind == CompanionWindowKind::Settings {
+        (870, SETTINGS_NARROW_MIN_WIDTH)
     } else {
-        policy.minimum_size.width
-    }
-    .min(work_area.width);
-    size.width = size.width.max(min_width);
+        (policy.minimum_size.width, policy.minimum_size.width)
+    };
+    let min_width = min_width.min(work_area.width);
+    size.width = size.width.max(open_width.min(work_area.width));
     let application = parent
         .application()
         .expect("player window has an application");

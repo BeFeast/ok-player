@@ -1716,16 +1716,11 @@ fn history_row(
     let when = local_datetime(item.updated_at_unix)
         .map(|value| history_format::when_label(value, fallback_local_datetime()))
         .unwrap_or_else(|| "Opened previously".to_owned());
-    // Where it came from and how long it runs: what tells two similar titles apart.
-    let mut location_text = humanize_location(&item.path, &item.location);
-    if item.duration.is_finite() && item.duration >= 1.0 {
-        location_text.push_str("  ·  ");
-        location_text.push_str(&okp_core::recents_shelf::runtime_label(item.duration));
-    }
-    if narrow {
-        location_text.push_str("  ·  ");
-        location_text.push_str(&when);
-    }
+    let location_text = history_location_line(
+        &humanize_location(&item.path, &item.location),
+        item.duration,
+        narrow.then_some(when.as_str()),
+    );
     let location = gtk::Label::new(Some(&location_text));
     location.add_css_class("okp-history-row-location");
     location.set_xalign(0.0);
@@ -2313,9 +2308,44 @@ impl HistoryPage {
     }
 }
 
+/// A History row's second line. Wide: where it came from and how long it runs, which is
+/// what tells two similar titles apart. Narrow (`when` given, as the row has no column for
+/// it): where it came from and when, the runtime left out so the line fits a 440 px row.
+pub(crate) fn history_location_line(location: &str, duration: f64, when: Option<&str>) -> String {
+    let mut line = location.to_owned();
+    match when {
+        Some(when) => {
+            line.push_str("  ·  ");
+            line.push_str(when);
+        }
+        None if duration.is_finite() && duration >= 1.0 => {
+            line.push_str("  ·  ");
+            line.push_str(&okp_core::recents_shelf::runtime_label(duration));
+        }
+        None => {}
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_narrow_history_row_trades_the_runtime_for_the_time() {
+        // Wide: the time has its own column, the location line names the runtime.
+        assert_eq!(
+            history_location_line("Downloads", 61.0, None),
+            "Downloads  ·  1m"
+        );
+        // 440 px: the time joins the line and the runtime gives way, so the longest
+        // location line R5 clipped ("Downloads · 1m · Today 2…") fits.
+        assert_eq!(
+            history_location_line("Downloads", 61.0, Some("Today 21:04")),
+            "Downloads  ·  Today 21:04"
+        );
+        assert_eq!(history_location_line("Videos", f64::NAN, None), "Videos");
+    }
 
     #[test]
     fn a_history_row_prints_a_state_only_when_it_knows_one() {

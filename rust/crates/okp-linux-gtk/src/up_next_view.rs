@@ -112,12 +112,8 @@ const UP_NEXT_ROW_CLASSES: &[&str] = &[
 /// Marks a list view row whose drop target is already installed (rows are recycled).
 const WIRED_ROW_NAME: &str = "okp-up-next-row";
 
-/// Project the shared queue into Up Next rows: the pinned now-playing card, then the
-/// section heading and one row per item, or the "Add files" affordance of a short queue.
-/// Longest queue the drawer shows without scrolling. Up to this many rows the playing item
-/// is listed once, by its own row; past it the pinned card keeps it in view.
-pub(crate) const PINNED_CARD_MIN_ROWS: usize = 8;
-
+/// Project the shared queue into Up Next rows: the section heading and one row per item,
+/// or, for a single item with no list, the pinned now-playing card and "Add files".
 pub(crate) fn up_next_entries(snapshot: &SidePanelSnapshot) -> Vec<UpNextEntry> {
     let current_index = snapshot.queue_current.or_else(|| {
         snapshot.playlist.iter().position(|item| {
@@ -137,15 +133,15 @@ pub(crate) fn up_next_entries(snapshot: &SidePanelSnapshot) -> Vec<UpNextEntry> 
         )
     });
     let mut entries = Vec::with_capacity(queue.rows.len() + 2);
-    // The card says what is playing where the list cannot: a queue of one has no list, and
-    // a long one scrolls its playing row out of sight. A list short enough to be on screen
-    // whole already shows that row with its NOW badge, and a card above it would name the
-    // same item twice.
-    let listed_whole = queue.heading.is_some() && queue.rows.len() <= PINNED_CARD_MIN_ROWS;
-    let pinned = queue
-        .current_index
-        .or_else(|| (queue.heading.is_none() && !queue.rows.is_empty()).then_some(0))
-        .filter(|_| !listed_whole);
+    // The card says what is playing where there is no list to say it: a queue of one. A
+    // list names the playing item once, by its own row with the NOW badge, however long it
+    // is (a card above it would repeat the first row); the drawer scrolls that row into
+    // view when it opens, as a music queue does.
+    let pinned = if queue.heading.is_none() && !queue.rows.is_empty() {
+        Some(queue.current_index.unwrap_or(0))
+    } else {
+        None
+    };
     if let Some(index) = pinned {
         entries.push(UpNextEntry::Pinned {
             item: snapshot.playlist[index].clone(),

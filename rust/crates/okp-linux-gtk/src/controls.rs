@@ -106,7 +106,7 @@ impl TimelineRail {
         let draw_loading_phase = Rc::clone(&loading_phase);
         let draw_hovered = Rc::clone(&hovered);
         let draw_marks = Rc::clone(&marks);
-        area.set_draw_func(move |_, cr, width, height| {
+        area.set_draw_func(move |area, cr, width, height| {
             let marks = draw_marks.borrow();
             let snapshot = TimelineDrawSnapshot {
                 adjustment: &draw_adjustment,
@@ -114,6 +114,7 @@ impl TimelineRail {
                 loading: draw_loading.get(),
                 loading_phase: draw_loading_phase.get(),
                 hovered: draw_hovered.get(),
+                on_dark: on_dark_chrome(area),
                 marks: &marks,
             };
             draw_timeline_rail(cr, width, height, snapshot);
@@ -180,7 +181,35 @@ struct TimelineDrawSnapshot<'a> {
     loading: bool,
     loading_phase: f64,
     hovered: bool,
+    /// The rail sits on the dark stage glass (a video is showing, or a dark palette).
+    on_dark: bool,
     marks: &'a [TimelineMark],
+}
+
+/// Whether a widget is drawn on dark chrome: the nearest themed ancestor says so. Over a
+/// video the root is dark in every palette, so the rail's ink is the stage's and not the
+/// light palette's navy, which would vanish on the glass.
+pub(crate) fn on_dark_chrome(widget: &impl IsA<gtk::Widget>) -> bool {
+    let mut current = Some(widget.as_ref().clone());
+    while let Some(node) = current {
+        if node.has_css_class("is-dark") {
+            return true;
+        }
+        if node.has_css_class("is-light") {
+            return false;
+        }
+        current = node.parent();
+    }
+    palette::active_palette().is_dark()
+}
+
+/// Ink for a hand-drawn control: the stage's on dark chrome, the palette's text on light.
+fn chrome_ink(on_dark: bool) -> palette::Rgb {
+    if on_dark {
+        palette::active_stage_color("text")
+    } else {
+        palette::active_surface_color("text")
+    }
 }
 
 fn draw_timeline_rail(
@@ -222,8 +251,8 @@ fn draw_timeline_rail(
         ..geometry.played
     };
 
-    let is_dark = palette::active_palette().is_dark();
-    let (trough_r, trough_g, trough_b) = palette::active_surface_color("text").unit();
+    let is_dark = snapshot.on_dark;
+    let (trough_r, trough_g, trough_b) = chrome_ink(is_dark).unit();
     fill_timeline_layer(
         cr,
         trough,
@@ -269,7 +298,7 @@ fn draw_timeline_rail(
             ),
         );
     }
-    let accent = palette::active_surface_color("accent");
+    let accent = palette::active_stage_color("accent");
     let (red, green, blue) = accent.unit();
     fill_timeline_layer(cr, played, (red, green, blue, 1.0));
 
@@ -500,8 +529,8 @@ impl VolumeControl {
         wick.set_can_target(false);
         wick.set_visible(false);
         let wick_model = Rc::clone(&model);
-        wick.set_draw_func(move |_, cr, width, height| {
-            draw_volume_wick(cr, width, height, wick_model.get());
+        wick.set_draw_func(move |area, cr, width, height| {
+            draw_volume_wick(cr, width, height, wick_model.get(), on_dark_chrome(area));
         });
 
         let resting = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -530,8 +559,8 @@ impl VolumeControl {
         track.set_content_height(VOLUME_THUMB_SIZE);
         track.set_can_target(false);
         let track_model = Rc::clone(&model);
-        track.set_draw_func(move |_, cr, width, height| {
-            draw_volume_track(cr, width, height, track_model.get());
+        track.set_draw_func(move |area, cr, width, height| {
+            draw_volume_track(cr, width, height, track_model.get(), on_dark_chrome(area));
         });
 
         let scale = gtk::Scale::with_range(
@@ -1271,10 +1300,15 @@ fn set_state_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
     }
 }
 
-fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
+fn draw_volume_wick(
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    state: volume::VolumeState,
+    is_dark: bool,
+) {
     let y = f64::from(height) / 2.0;
-    let is_dark = palette::active_palette().is_dark();
-    let (ink_r, ink_g, ink_b) = palette::active_surface_color("text").unit();
+    let (ink_r, ink_g, ink_b) = chrome_ink(is_dark).unit();
     cr.set_line_width(f64::from(VOLUME_WICK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_source_rgba(ink_r, ink_g, ink_b, if is_dark { 0.22 } else { 0.16 });
@@ -1287,7 +1321,7 @@ fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume:
         let color = if state.is_boosted() {
             palette::active_surface_color("warning").unit()
         } else {
-            palette::active_surface_color("accent").unit()
+            palette::active_stage_color("accent").unit()
         };
         cr.set_source_rgb(color.0, color.1, color.2);
         cr.move_to(1.5, y);
@@ -1296,11 +1330,16 @@ fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume:
     }
 }
 
-fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
+fn draw_volume_track(
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    state: volume::VolumeState,
+    is_dark: bool,
+) {
     let width = f64::from(width);
     let y = f64::from(height) / 2.0;
-    let is_dark = palette::active_palette().is_dark();
-    let (ink_r, ink_g, ink_b) = palette::active_surface_color("text").unit();
+    let (ink_r, ink_g, ink_b) = chrome_ink(is_dark).unit();
     cr.set_line_width(f64::from(VOLUME_TRACK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_source_rgba(ink_r, ink_g, ink_b, if is_dark { 0.22 } else { 0.16 });

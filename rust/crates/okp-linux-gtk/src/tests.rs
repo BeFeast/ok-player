@@ -495,9 +495,69 @@ fn volume_wheel_and_arrow_events_map_to_the_canonical_steps() {
 #[test]
 fn about_channel_separates_linux_release_track_from_version() {
     assert_eq!(about_display_channel("0.1.0-linux-alpha.77"), "Linux alpha");
-    assert_eq!(about_hero_channel("Linux alpha"), "ALPHA");
+    // Sentence case, as every other heading of the About page.
+    assert_eq!(about_hero_channel("Linux alpha"), "Alpha");
     assert_eq!(about_display_channel("1.0.0-linux"), "Linux");
-    assert_eq!(about_hero_channel("Linux"), "LINUX");
+    assert_eq!(about_hero_channel("Linux"), "Linux");
+}
+
+#[test]
+fn about_states_hardware_decode_and_ffmpeg_in_words_without_tags() {
+    assert_eq!(about_hwdec_label("on"), "On");
+    assert_eq!(about_hwdec_label("auto-safe"), "On");
+    assert_eq!(about_hwdec_label("off"), "Off");
+    assert_eq!(about_hwdec_label("no"), "Off");
+    assert_eq!(about_ffmpeg_label("n9.1"), "n9.1 (system)");
+    assert_eq!(about_ffmpeg_label("system"), "System");
+}
+
+#[test]
+fn a_development_build_reports_the_0_11_release_line() {
+    // OKP_BUILD_VERSION, else the nearest v<semver> tag's release line, else the crate.
+    // Before R6 an untagged development build said 0.1.0.
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.11.0");
+    if APP_PACKAGE_KIND == "development" {
+        let line: Vec<u64> = APP_BUILD_VERSION
+            .split(['-', '+'])
+            .next()
+            .unwrap_or_default()
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect();
+        assert!(
+            line.as_slice() >= [0, 11, 0].as_slice(),
+            "development build reports {APP_BUILD_VERSION}"
+        );
+    }
+}
+
+#[test]
+fn a_settings_row_with_a_value_and_controls_stacks_in_a_narrow_window() {
+    // Delay · 0 ms · -50 / +50 / Reset: three parts, stacked.
+    assert!(settings_row_stacks_when_narrow(&["okp-settings-row"], 3));
+    // A label and a switch keep their row.
+    assert!(!settings_row_stacks_when_narrow(&["okp-settings-row"], 2));
+    // Copy Diagnostics · Refresh Database: buttons one above the other.
+    assert!(settings_row_stacks_when_narrow(
+        &["okp-settings-action-row"],
+        2
+    ));
+    assert!(!settings_row_stacks_when_narrow(
+        &["okp-settings-switch-row"],
+        3
+    ));
+    // A shortcut: its action, two key chips and Reset.
+    assert!(settings_row_stacks_when_narrow(&["okp-shortcut-row"], 4));
+}
+
+#[test]
+fn the_settings_rail_folds_into_a_page_picker_below_640_px() {
+    assert!(settings_rail_folds(440));
+    assert!(settings_rail_folds(639));
+    assert!(!settings_rail_folds(640));
+    assert!(!settings_rail_folds(870));
+    // An unmapped window reports no width yet: keep the rail.
+    assert!(!settings_rail_folds(0));
 }
 
 #[test]
@@ -4610,7 +4670,8 @@ fn subtitle_presentation_surfaces_stay_curated_and_width_safe() {
             "missing Settings choice {choice}"
         );
     }
-    assert!(settings.contains("okp-settings-segmented"));
+    assert!(settings.contains("okp-settings-choice-tabs"));
+    assert!(!settings.contains("okp-settings-segmented"));
     assert!(!settings.contains("sub-border-size"));
     assert!(!settings.contains("sub-back-color"));
 
@@ -10209,33 +10270,27 @@ fn queue_row_state(entry: &UpNextEntry) -> Option<okp_session::queue::QueueRowSt
 }
 
 #[test]
-fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
+fn up_next_projects_a_folder_queue_into_heading_and_one_entry_per_item() {
     use okp_session::queue::QueueRowState;
 
     let entries = up_next_entries(&folder_queue_snapshot(5000, 0));
 
-    assert_eq!(entries.len(), 5002, "card + heading + 5,000 items");
-    let UpNextEntry::Pinned { row: pinned, .. } = &entries[0] else {
-        panic!("the now-playing card leads the panel, got {:?}", entries[0]);
-    };
-    assert_eq!(pinned.title, "Clip 0000.mkv");
-    assert_eq!(pinned.state, QueueRowState::Current);
+    assert_eq!(entries.len(), 5001, "heading + 5,000 items, no card");
     assert_eq!(
-        entries[1],
+        entries[0],
         UpNextEntry::Heading("FROM THIS FOLDER · 5000".to_owned())
     );
-    assert_eq!(queue_row_state(&entries[2]), Some(QueueRowState::Current));
-    assert_eq!(queue_row_state(&entries[3]), Some(QueueRowState::Next));
-    assert_eq!(queue_row_state(&entries[4]), Some(QueueRowState::Upcoming));
-    assert_eq!(current_entry_position(&entries), Some(2));
+    assert_eq!(queue_row_state(&entries[1]), Some(QueueRowState::Current));
+    assert_eq!(queue_row_state(&entries[2]), Some(QueueRowState::Next));
+    assert_eq!(queue_row_state(&entries[3]), Some(QueueRowState::Upcoming));
+    assert_eq!(current_entry_position(&entries), Some(1));
 
-    // Activation: the playing row and the non-item rows do nothing, other rows jump.
+    // Activation: the playing row and the heading do nothing, other rows jump.
     assert!(!entries[0].is_activatable());
     assert!(!entries[1].is_activatable());
-    assert!(!entries[2].is_activatable());
-    assert!(matches!(entries[3].action(), SidePanelAction::Playlist(1)));
+    assert!(matches!(entries[2].action(), SidePanelAction::Playlist(1)));
     assert!(matches!(
-        entries[5001].action(),
+        entries[5000].action(),
         SidePanelAction::Playlist(4999)
     ));
 
@@ -10244,7 +10299,7 @@ fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
         can_move_down: first_moves_down,
         has_peers,
         ..
-    } = &entries[2]
+    } = &entries[1]
     else {
         unreachable!();
     };
@@ -10252,15 +10307,14 @@ fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
     let UpNextEntry::Item {
         can_move_down: last_moves_down,
         ..
-    } = &entries[5001]
+    } = &entries[5000]
     else {
         unreachable!();
     };
     assert!(!last_moves_down);
 
-    assert_eq!(entries[0].accessible_label(), "Clip 0000.mkv, now playing");
-    assert_eq!(entries[3].accessible_label(), "Clip 0001.mkv, next");
-    assert_eq!(entries[4].accessible_label(), "Clip 0002.mkv");
+    assert_eq!(entries[2].accessible_label(), "Clip 0001.mkv, next");
+    assert_eq!(entries[3].accessible_label(), "Clip 0002.mkv");
 }
 
 #[test]
@@ -10281,8 +10335,8 @@ fn up_next_marks_played_items_behind_the_current_one() {
         ]
         .concat()
     );
-    assert_eq!(current_entry_position(&entries), Some(6));
-    assert_eq!(entries[2].accessible_label(), "Clip 0000.mkv, played");
+    assert_eq!(current_entry_position(&entries), Some(5));
+    assert_eq!(entries[1].accessible_label(), "Clip 0000.mkv, played");
 }
 
 #[test]
@@ -10302,20 +10356,18 @@ fn up_next_lists_the_playing_item_once_while_the_whole_queue_is_on_screen() {
             .count()
     };
     assert_eq!(cards(&short), 0);
-    assert_eq!(
-        cards(&up_next_entries(&folder_queue_snapshot(
-            crate::up_next_view::PINNED_CARD_MIN_ROWS,
-            2
-        ))),
-        0
-    );
-    // One row more and the list can scroll the playing row away: the card keeps it in view.
-    let long = up_next_entries(&folder_queue_snapshot(
-        crate::up_next_view::PINNED_CARD_MIN_ROWS + 1,
-        2,
-    ));
-    assert_eq!(cards(&long), 1);
-    assert!(matches!(long[0], UpNextEntry::Pinned { .. }));
+    // Twelve items, the ninth playing: still one row for it and no card repeating it above
+    // the list. The drawer scrolls to that row instead.
+    let long = up_next_entries(&folder_queue_snapshot(12, 8));
+    assert_eq!(cards(&long), 0, "{long:?}");
+    assert!(matches!(long[0], UpNextEntry::Heading(_)));
+    assert_eq!(long.len(), 13);
+    assert_eq!(current_entry_position(&long), Some(9));
+    let playing = long
+        .iter()
+        .filter(|entry| queue_row_state(entry) == Some(QueueRowState::Current))
+        .count();
+    assert_eq!(playing, 1);
 }
 
 #[test]
@@ -10348,22 +10400,15 @@ fn up_next_splices_only_the_rows_a_playlist_change_touches() {
         "no change, no edit"
     );
 
-    // Moving on to the next item changes the card and the old/new NOW and NEXT rows.
+    // Moving on to the next item changes only the old/new NOW and NEXT rows.
     let advanced = up_next_entries(&folder_queue_snapshot(5000, 1));
     assert_eq!(
         entry_splices(&before, &advanced),
-        vec![
-            EntrySplice {
-                position: 0,
-                removed: 1,
-                added: 0..1,
-            },
-            EntrySplice {
-                position: 2,
-                removed: 3,
-                added: 2..5,
-            },
-        ]
+        vec![EntrySplice {
+            position: 1,
+            removed: 3,
+            added: 1..4,
+        }]
     );
 
     // A grown queue updates the heading and the former last row, then appends.
@@ -10372,14 +10417,14 @@ fn up_next_splices_only_the_rows_a_playlist_change_touches() {
         entry_splices(&before, &grown),
         vec![
             EntrySplice {
-                position: 1,
+                position: 0,
                 removed: 1,
-                added: 1..2,
+                added: 0..1,
             },
             EntrySplice {
-                position: 5001,
+                position: 5000,
                 removed: 1,
-                added: 5001..5003,
+                added: 5000..5002,
             },
         ]
     );
@@ -10532,13 +10577,13 @@ fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
             "UPNEXT 5000 items: model={model_len} rows={} widgets={widgets} splice={spliced:?}",
             rows.len()
         );
-        assert_eq!(model_len, 5002);
-        assert_eq!(list.len(), 5002);
-        assert_eq!(touched, 5002);
-        // A one-row-per-item list realizes 5,002 rows and ~60,000 widgets here.
+        assert_eq!(model_len, 5001);
+        assert_eq!(list.len(), 5001);
+        assert_eq!(touched, 5001);
+        // A one-row-per-item list realizes 5,001 rows and ~60,000 widgets here.
         assert!(
             !rows.is_empty() && rows.len() <= 250,
-            "the list realized {} rows for 5,002 entries",
+            "the list realized {} rows for 5,001 entries",
             rows.len()
         );
         assert!(widgets <= 4000, "the list holds {widgets} widgets");

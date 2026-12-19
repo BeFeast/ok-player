@@ -39,7 +39,7 @@ impl AboutDeferredFields {
             label.set_text(&self.libmpv);
         }
         if let Some(label) = labels.ffmpeg.as_ref() {
-            label.set_text(&self.ffmpeg);
+            label.set_text(&about_ffmpeg_label(&self.ffmpeg));
         }
         if let Some(label) = labels.os.as_ref() {
             label.set_text(&self.os);
@@ -261,12 +261,31 @@ pub(crate) fn about_display_channel(version: &str) -> String {
     .to_owned()
 }
 
+/// The hero chip names the release track in sentence case: "Linux", "Alpha", "Beta".
 pub(crate) fn about_hero_channel(channel: &str) -> String {
-    channel
-        .split_whitespace()
-        .last()
-        .unwrap_or(channel)
-        .to_uppercase()
+    let word = channel.split_whitespace().last().unwrap_or(channel);
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// Hardware decode is on or off; the mpv mode word ("auto-safe", "no") stays in the
+/// copied diagnostics.
+pub(crate) fn about_hwdec_label(hwdec: &str) -> &'static str {
+    match hwdec.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "no" | "false" => "Off",
+        _ => "On",
+    }
+}
+
+/// The FFmpeg row says where the libraries come from in words, after the version.
+pub(crate) fn about_ffmpeg_label(version: &str) -> String {
+    match version.trim() {
+        "" | "system" => "System".to_owned(),
+        version => format!("{version} (system)"),
+    }
 }
 
 pub(crate) fn about_app_card(
@@ -274,11 +293,11 @@ pub(crate) fn about_app_card(
     state: &Rc<RefCell<PlayerState>>,
 ) -> gtk::Box {
     let rows = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    rows.append(&about_spec_row("Version", &snapshot.version, true, None));
+    rows.append(&about_spec_row("Version", &snapshot.version, true));
     // The status is registered for refresh, not just snapshotted: this page is
     // cached, so a check that settles while it is open must reach it too.
     let (update_row, update_label) =
-        about_spec_row_with_label("Updates", &snapshot.update_status, false, None);
+        about_spec_row_with_label("Updates", &snapshot.update_status, false);
     let mut player = state.borrow_mut();
     if let Some(updates) = &player.signed_appimage {
         updates.register_about(&update_label);
@@ -286,10 +305,10 @@ pub(crate) fn about_app_card(
         player.about_update_labels.push(update_label.downgrade());
     }
     rows.append(&update_row);
-    rows.append(&about_spec_row("Channel", &snapshot.channel, false, None));
-    rows.append(&about_spec_row("Build", &snapshot.build, true, None));
-    rows.append(&about_spec_row("License", &snapshot.license, true, None));
-    about_card("APP", &rows)
+    rows.append(&about_spec_row("Channel", &snapshot.channel, false));
+    rows.append(&about_spec_row("Build", &snapshot.build, true));
+    rows.append(&about_spec_row("License", &snapshot.license, true));
+    about_card("App", &rows)
 }
 
 pub(crate) fn about_engine_card(
@@ -297,33 +316,21 @@ pub(crate) fn about_engine_card(
     deferred: &mut AboutDeferredLabels,
 ) -> gtk::Box {
     let rows = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    let hwdec_tag = if snapshot.hwdec == "off" {
-        ("OFF", false)
-    } else {
-        ("ON", true)
-    };
-    let (libmpv_row, libmpv_label) =
-        about_spec_row_with_label("libmpv", &snapshot.libmpv, true, None);
+    let (libmpv_row, libmpv_label) = about_spec_row_with_label("libmpv", &snapshot.libmpv, true);
     deferred.libmpv = Some(libmpv_label);
     rows.append(&libmpv_row);
     let (ffmpeg_row, ffmpeg_label) =
-        about_spec_row_with_label("FFmpeg", &snapshot.ffmpeg, true, Some(("SYSTEM", false)));
+        about_spec_row_with_label("FFmpeg", &about_ffmpeg_label(&snapshot.ffmpeg), true);
     deferred.ffmpeg = Some(ffmpeg_label);
     rows.append(&ffmpeg_row);
-    rows.append(&about_spec_row(
-        "Render API",
-        &snapshot.render_api,
-        true,
-        None,
-    ));
-    rows.append(&about_spec_row("Graphics", &snapshot.graphics, true, None));
+    rows.append(&about_spec_row("Render API", &snapshot.render_api, true));
+    rows.append(&about_spec_row("Graphics", &snapshot.graphics, true));
     rows.append(&about_spec_row(
         "Hardware decode",
-        &snapshot.hwdec,
+        about_hwdec_label(&snapshot.hwdec),
         false,
-        Some(hwdec_tag),
     ));
-    about_card("ENGINE", &rows)
+    about_card("Engine", &rows)
 }
 
 pub(crate) fn about_host_card(
@@ -336,29 +343,17 @@ pub(crate) fn about_host_card(
     grid.set_column_spacing(26);
     grid.set_row_spacing(10);
 
-    let (os_row, os_label) = about_spec_row_with_label("Linux", &snapshot.os, true, None);
+    let (os_row, os_label) = about_spec_row_with_label("Linux", &snapshot.os, true);
     deferred.os = Some(os_label);
     grid.attach(&os_row, 0, 0, 1, 1);
 
-    grid.attach(
-        &about_spec_row("GTK", &snapshot.gtk, true, None),
-        1,
-        0,
-        1,
-        1,
-    );
-    grid.attach(
-        &about_spec_row("CPU", &snapshot.cpu, true, None),
-        0,
-        1,
-        1,
-        1,
-    );
+    grid.attach(&about_spec_row("GTK", &snapshot.gtk, true), 1, 0, 1, 1);
+    grid.attach(&about_spec_row("CPU", &snapshot.cpu, true), 0, 1, 1, 1);
     let (install_row, install_label) =
-        about_spec_row_with_label("Install", &snapshot.install, false, None);
+        about_spec_row_with_label("Install", &snapshot.install, false);
     deferred.install = Some(install_label);
     grid.attach(&install_row, 1, 1, 1, 1);
-    about_card("HOST", &grid)
+    about_card("Host", &grid)
 }
 
 pub(crate) fn about_card<T: IsA<gtk::Widget>>(title: &str, content: &T) -> gtk::Box {
@@ -372,20 +367,16 @@ pub(crate) fn about_card<T: IsA<gtk::Widget>>(title: &str, content: &T) -> gtk::
     card
 }
 
-pub(crate) fn about_spec_row(
-    label: &str,
-    value: &str,
-    mono: bool,
-    tag: Option<(&str, bool)>,
-) -> gtk::Box {
-    about_spec_row_with_label(label, value, mono, tag).0
+pub(crate) fn about_spec_row(label: &str, value: &str, mono: bool) -> gtk::Box {
+    about_spec_row_with_label(label, value, mono).0
 }
 
+/// A key on the left and its value on the right. A long value (the Updates status, an
+/// OS name) wraps onto a second right-aligned line instead of losing its end to "…".
 pub(crate) fn about_spec_row_with_label(
     label: &str,
     value: &str,
     mono: bool,
-    tag: Option<(&str, bool)>,
 ) -> (gtk::Box, gtk::Label) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
     row.add_css_class("okp-about-row");
@@ -397,8 +388,7 @@ pub(crate) fn about_spec_row_with_label(
     key.set_hexpand(true);
     row.append(&key);
 
-    let value_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 7);
-    value_wrap.set_halign(gtk::Align::End);
+    key.set_valign(gtk::Align::Start);
 
     let val = gtk::Label::new(Some(value));
     val.add_css_class(if mono {
@@ -407,22 +397,16 @@ pub(crate) fn about_spec_row_with_label(
         "okp-about-row-value"
     });
     val.set_xalign(1.0);
+    val.set_justify(gtk::Justification::Right);
+    val.set_halign(gtk::Align::End);
+    val.set_valign(gtk::Align::Start);
+    val.set_wrap(true);
+    val.set_wrap_mode(pango::WrapMode::WordChar);
     val.set_width_chars(1);
-    val.set_max_width_chars(34);
-    val.set_ellipsize(pango::EllipsizeMode::End);
+    // Room for one long status line before it wraps; never an ellipsis.
+    val.set_max_width_chars(48);
     val.set_selectable(true);
-    value_wrap.append(&val);
-
-    if let Some((text, accent)) = tag {
-        let tag = gtk::Label::new(Some(text));
-        tag.add_css_class("okp-about-tag");
-        if accent {
-            tag.add_css_class("is-accent");
-        }
-        value_wrap.append(&tag);
-    }
-
-    row.append(&value_wrap);
+    row.append(&val);
     (row, val)
 }
 

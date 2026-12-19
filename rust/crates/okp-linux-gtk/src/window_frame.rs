@@ -53,6 +53,48 @@ pub(crate) fn command(window: &impl IsA<gtk::Window>) {
         custom_title(window);
     }
     window.add_css_class("okp-command-dialog");
+    sync_command_theme(window);
+    window.connect_map(sync_command_theme);
+}
+
+/// A command dialog (Open URL, Go to Time, Clear History, Export Clip) takes the look of
+/// what it was opened over: the stage's dark glass over a video, the palette's own light
+/// or dark surface over the browse pages.
+fn sync_command_theme(window: &gtk::Window) {
+    let dark = window
+        .transient_for()
+        .and_then(|parent| themed_root(parent.upcast_ref()))
+        .map_or_else(
+            || crate::palette::active_palette().is_dark(),
+            |root| root.has_css_class("is-dark"),
+        );
+    if dark {
+        window.add_css_class("is-dark");
+        window.remove_css_class("is-light");
+    } else {
+        window.add_css_class("is-light");
+        window.remove_css_class("is-dark");
+    }
+}
+
+/// The player's themed root overlay, a few levels under its window.
+fn themed_root(window: &gtk::Widget) -> Option<gtk::Widget> {
+    let mut level = vec![window.clone()];
+    for _ in 0..5 {
+        let mut next = Vec::new();
+        for widget in level {
+            if widget.has_css_class("okp-root") {
+                return Some(widget);
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                child = current.next_sibling();
+                next.push(current);
+            }
+        }
+        level = next;
+    }
+    None
 }
 
 /// Draw on top of opaque content. No layout space or input belongs to the line.

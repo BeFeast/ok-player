@@ -314,11 +314,19 @@ pub(crate) fn open_settings_window_at_page(
     let rail_frame = settings_nav_rail_frame(rail, max_body_height.get());
     body.append(&rail_frame);
 
-    stack.set_size_request(SETTINGS_CONTENT_WIDTH, -1);
+    // The page keeps no minimum width of its own: in a narrow tile the rail folds into the
+    // page picker above it and the page takes the window's width.
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.set_hexpand(true);
+    let picker = settings_page_picker(&stack, initial_page, Rc::clone(&page_builder));
+    picker.set_visible(false);
+    column.append(&picker);
     stack.set_hexpand(true);
     stack.set_vexpand(false);
-    body.append(&stack);
+    column.append(&stack);
+    body.append(&column);
     root.append(&body);
+    connect_settings_rail_fold(&window, &rail_frame, &picker, &stack);
 
     let window_overlay = gtk::Overlay::new();
     window_overlay.set_child(Some(&root));
@@ -910,7 +918,7 @@ pub(crate) fn settings_scroller<T: IsA<gtk::Widget>>(
     let scroller = gtk::ScrolledWindow::new();
     scroller.add_css_class("okp-settings-scroller");
     scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroller.set_min_content_width(SETTINGS_CONTENT_WIDTH);
+    scroller.set_min_content_width(0);
     scroller.set_max_content_width(-1);
     scroller.set_propagate_natural_width(false);
     scroller.set_max_content_height(max_content_height);
@@ -930,6 +938,9 @@ pub(crate) fn settings_nav_rail_frame(
     frame.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     frame.set_min_content_width(SETTINGS_RAIL_WIDTH);
     frame.set_max_content_width(SETTINGS_RAIL_WIDTH);
+    // The rail keeps its width; the page takes whatever the window has beyond it. (The
+    // search field inside asks to expand, which would otherwise split the extra width.)
+    frame.set_hexpand(false);
     frame.set_propagate_natural_width(false);
     frame.set_max_content_height(max_content_height);
     frame.set_propagate_natural_height(true);
@@ -1043,7 +1054,200 @@ pub(crate) fn settings_nav_rail(
         .push((SettingsPage::About, about.clone()));
     append_settings_footer_band(&rail, &about, SettingsFooterSite::Rail);
 
+    // The picker of a narrow window and a deep link change the page too; the rail marks
+    // the page that is showing, whoever opened it.
+    let follow_buttons = Rc::clone(&buttons);
+    stack.connect_visible_child_name_notify(move |stack| {
+        let Some(name) = stack.visible_child_name() else {
+            return;
+        };
+        for (row_page, row) in follow_buttons.borrow().iter() {
+            if row_page.id() == name.as_str() {
+                row.add_css_class("is-selected");
+            } else {
+                row.remove_css_class("is-selected");
+            }
+        }
+    });
+
     (rail, search)
+}
+
+/// Below this width the navigation rail folds into a page picker above the page, as an
+/// Adwaita preferences window folds below 600 px. 640 is the width the shell folds its own
+/// top-bar tabs and the Library's collections at.
+pub(crate) const SETTINGS_RAIL_FOLD_WIDTH: i32 = 640;
+
+pub(crate) fn settings_rail_folds(window_width: i32) -> bool {
+    window_width > 0 && window_width < SETTINGS_RAIL_FOLD_WIDTH
+}
+
+/// Show the rail or the picker for the width the compositor gives the window.
+fn connect_settings_rail_fold(
+    window: &gtk::Window,
+    rail_frame: &gtk::ScrolledWindow,
+    picker: &gtk::Box,
+    stack: &gtk::Stack,
+) {
+    let apply = {
+        let window = window.downgrade();
+        let rail_frame = rail_frame.downgrade();
+        let picker = picker.downgrade();
+        let stack = stack.downgrade();
+        move |width: i32| {
+            let (Some(window), Some(rail_frame), Some(picker), Some(stack)) = (
+                window.upgrade(),
+                rail_frame.upgrade(),
+                picker.upgrade(),
+                stack.upgrade(),
+            ) else {
+                return;
+            };
+            let folds = settings_rail_folds(width);
+            rail_frame.set_visible(!folds);
+            picker.set_visible(folds);
+            if folds {
+                window.add_css_class("is-narrow");
+            } else {
+                window.remove_css_class("is-narrow");
+            }
+            reflow_settings_rows(stack.upcast_ref(), folds);
+        }
+    };
+    apply(window.default_width());
+    // Pages are built when first opened: a page opened in a narrow window reflows too.
+    let page_window = window.downgrade();
+    stack.connect_visible_child_notify(move |stack| {
+        if let (Some(window), Some(page)) = (page_window.upgrade(), stack.visible_child()) {
+            reflow_settings_rows(&page, window.has_css_class("is-narrow"));
+        }
+    });
+    let on_width = apply.clone();
+    window.connect_default_width_notify(move |window| on_width(window.default_width()));
+    window.connect_realize(move |window| {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        let last = Cell::new(-1);
+        let apply = apply.clone();
+        surface.connect_layout(move |_, width, _| {
+            if last.replace(width) != width {
+                let apply = apply.clone();
+                glib::idle_add_local_once(move || apply(width));
+            }
+        });
+    });
+}
+
+/// Whether a row of a Settings page stacks its parts in a narrow window. A label with a
+/// value and its controls beside it (Delay · 0 ms · -50 / +50 / Reset), or a row of
+/// action buttons, needs more than a 440 px column has; one above the other it fits. A
+/// label with a single control beside it (a switch, a button) keeps its row.
+pub(crate) fn settings_row_stacks_when_narrow(classes: &[&str], children: usize) -> bool {
+    if classes.contains(&"okp-settings-action-row") {
+        return children >= 2;
+    }
+    (classes.contains(&"okp-settings-row") || classes.contains(&"okp-shortcut-row"))
+        && children >= 3
+}
+
+fn reflow_settings_rows(root: &gtk::Widget, narrow: bool) {
+    if let Some(row) = root.downcast_ref::<gtk::Box>() {
+        let classes = row.css_classes();
+        let classes: Vec<&str> = classes.iter().map(|class| class.as_str()).collect();
+        let mut children = 0;
+        let mut child = row.first_child();
+        while let Some(current) = child {
+            children += 1;
+            child = current.next_sibling();
+        }
+        let stacked = row.has_css_class("okp-settings-row-stacked");
+        if narrow && !stacked && settings_row_stacks_when_narrow(&classes, children) {
+            row.set_orientation(gtk::Orientation::Vertical);
+            row.add_css_class("okp-settings-row-stacked");
+        } else if !narrow && stacked {
+            row.set_orientation(gtk::Orientation::Horizontal);
+            row.remove_css_class("okp-settings-row-stacked");
+        }
+    }
+    let mut child = root.first_child();
+    while let Some(current) = child {
+        child = current.next_sibling();
+        reflow_settings_rows(&current, narrow);
+    }
+}
+
+/// The narrow window's navigation: one menu button naming the open page, its menu the
+/// rail's pages in the rail's order.
+pub(crate) fn settings_page_picker(
+    stack: &gtk::Stack,
+    selected_page: SettingsPage,
+    page_builder: Rc<SettingsPageBuilder>,
+) -> gtk::Box {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bar.add_css_class("okp-settings-picker-bar");
+
+    let label = gtk::Label::new(Some(selected_page.title()));
+    label.add_css_class("okp-settings-picker-label");
+    label.set_xalign(0.0);
+    let face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    face.append(&label);
+    let chevron = gtk::Image::from_icon_name("okp-pan-down-symbolic");
+    chevron.set_pixel_size(12);
+    face.append(&chevron);
+    let picker = gtk::MenuButton::new();
+    picker.add_css_class("okp-settings-picker");
+    picker.set_has_frame(false);
+    picker.set_child(Some(&face));
+    picker.set_tooltip_text(Some("Settings pages"));
+    picker.update_property(&[gtk::accessible::Property::Label("Settings pages")]);
+
+    let popover = gtk::Popover::new();
+    popover.add_css_class("okp-browse-popover");
+    popover.set_has_arrow(false);
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    list.add_css_class("okp-topbar-menu");
+    let checks = Rc::new(RefCell::new(Vec::<(SettingsPage, gtk::Image)>::new()));
+    let pages = SETTINGS_RAIL_ORDER
+        .into_iter()
+        .chain(std::iter::once(SettingsPage::About));
+    for page in pages {
+        if page == SettingsPage::About {
+            list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        let (row, check) = crate::top_bar::menu_row(page.title(), "", true);
+        check.set_opacity(if page == selected_page { 1.0 } else { 0.0 });
+        checks.borrow_mut().push((page, check));
+        let row_stack = stack.clone();
+        let row_builder = Rc::clone(&page_builder);
+        let row_picker = picker.downgrade();
+        row.connect_clicked(move |_| {
+            row_builder.ensure_page(&row_stack, page);
+            row_stack.set_visible_child_name(page.id());
+            if let Some(picker) = row_picker.upgrade() {
+                picker.popdown();
+            }
+        });
+        list.append(&row);
+    }
+    popover.set_child(Some(&list));
+    picker.set_popover(Some(&popover));
+    bar.append(&picker);
+
+    // Whatever opens a page (the rail, search, a deep link) renames the picker.
+    stack.connect_visible_child_name_notify(move |stack| {
+        let Some(page) = stack
+            .visible_child_name()
+            .and_then(|name| normalized_settings_page(name.as_str()))
+        else {
+            return;
+        };
+        label.set_text(page.title());
+        for (row_page, check) in checks.borrow().iter() {
+            check.set_opacity(if *row_page == page { 1.0 } else { 0.0 });
+        }
+    });
+    bar
 }
 
 pub(crate) fn connect_settings_search_shortcut(window: &gtk::Window, search: &gtk::SearchEntry) {

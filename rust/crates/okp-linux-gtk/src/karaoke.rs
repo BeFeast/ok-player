@@ -338,8 +338,10 @@ fn build_word_highlight_markup(
     active_word: Option<usize>,
 ) -> String {
     let mut out = String::new();
-    let accent = palette::active_surface_color("accent").hex();
-    let muted = palette::active_surface_color("textMuted").hex();
+    // Lyrics sit on the stage glass: the active palette's accent as the stage draws thin
+    // marks, and the stage's muted ink.
+    let accent = palette::active_stage_color("accentFg").hex();
+    let muted = palette::active_stage_color("textMuted").hex();
     for (idx, word) in words.iter().enumerate() {
         if idx > 0 {
             out.push(' ');

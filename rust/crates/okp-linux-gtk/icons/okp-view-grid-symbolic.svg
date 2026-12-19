@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg height="16px" viewBox="0 0 16 16" width="16px" xmlns="http://www.w3.org/2000/svg">
+    <!-- Drawn for OK Player: four rounded squares outlined at the Lucide set's line weight
+         (1.333 px on 16), drawn as fills so GTK's symbolic recolour reaches every pixel. -->
+    <path d="M3 2L6 2A1 1 0 0 1 7 3L7 6A1 1 0 0 1 6 7L3 7A1 1 0 0 1 2 6L2 3A1 1 0 0 1 3 2ZM3.333 3.333L3.333 5.667L5.667 5.667L5.667 3.333ZM10 2L13 2A1 1 0 0 1 14 3L14 6A1 1 0 0 1 13 7L10 7A1 1 0 0 1 9 6L9 3A1 1 0 0 1 10 2ZM10.333 3.333L10.333 5.667L12.667 5.667L12.667 3.333ZM3 9L6 9A1 1 0 0 1 7 10L7 13A1 1 0 0 1 6 14L3 14A1 1 0 0 1 2 13L2 10A1 1 0 0 1 3 9ZM3.333 10.333L3.333 12.667L5.667 12.667L5.667 10.333ZM10 9L13 9A1 1 0 0 1 14 10L14 13A1 1 0 0 1 13 14L10 14A1 1 0 0 1 9 13L9 10A1 1 0 0 1 10 9ZM10.333 10.333L10.333 12.667L12.667 12.667L12.667 10.333Z" fill="#2e3436" fill-rule="evenodd"/>
+</svg>

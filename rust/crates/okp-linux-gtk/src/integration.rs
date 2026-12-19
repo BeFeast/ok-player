@@ -637,12 +637,6 @@ fn uri_links_toggle_row(
     text.append(&detail);
     row.append(&text);
 
-    let state_label = gtk::Label::new(Some(if active { "On" } else { "Off" }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    state_label.set_visible(false);
-    row.append(&state_label);
-
     let toggle = settings_switch_button(active, &title);
     // Inside the sandbox `$XDG_CONFIG_HOME` is the app's own directory, which the desktop never
     // reads, so the switch could not change anything.
@@ -658,7 +652,6 @@ fn uri_links_toggle_row(
         match result {
             Ok(outcome) => {
                 set_settings_switch_active(button, enabled);
-                state_label.set_text(if enabled { "On" } else { "Off" });
                 let after = UriSchemeState::current();
                 status.set_text(&link_toggle_status(enabled, outcome.change, after));
                 if outcome.settings_saved {

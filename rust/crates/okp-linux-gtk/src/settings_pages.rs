@@ -213,9 +213,6 @@ pub(crate) fn settings_subtitle_presentation_section(
             ("High contrast", style.key == style_values[3]),
         ],
     );
-    for button in &style_buttons {
-        button.add_css_class("okp-subtitle-style-choice");
-    }
     let style_buttons = Rc::new(RefCell::new(style_buttons));
     for (button, key) in style_buttons.borrow().iter().cloned().zip(style_values) {
         let selected = button.clone();
@@ -260,13 +257,16 @@ pub(crate) fn settings_segmented_choice_row(
     label.set_hexpand(true);
     row.append(&label);
 
-    let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    group.add_css_class("okp-settings-segmented");
+    // Underlined tabs, the control History and the Library use for a choice of a few,
+    // not a segmented control.
+    let group = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    group.add_css_class("okp-settings-choice-tabs");
     group.set_halign(gtk::Align::End);
+    group.set_valign(gtk::Align::Center);
     let mut buttons = Vec::with_capacity(choices.len());
     for (label, selected) in choices {
         let button = gtk::Button::with_label(label);
-        button.add_css_class("okp-settings-segment-button");
+        button.add_css_class("okp-view-tab");
         button.set_has_frame(false);
         if *selected {
             button.add_css_class("is-selected");
@@ -372,7 +372,6 @@ pub(crate) fn settings_screenshot_section(
     let format_label = gtk::Label::new(Some("Format"));
     format_label.add_css_class("okp-info-label");
     format_label.set_xalign(0.0);
-    format_label.set_width_chars(14);
     format_label.set_hexpand(true);
     format_row.append(&format_label);
 
@@ -612,18 +611,12 @@ pub(crate) fn settings_gapless_row(
     text.append(&detail);
     row.append(&text);
 
-    let state_label = gtk::Label::new(Some(setting.state_label));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    row.append(&state_label);
-
     let button = gtk::Button::with_label(setting.action_label);
     button.add_css_class("okp-settings-button");
     button.set_valign(gtk::Align::Center);
     button.set_sensitive(setting.can_toggle);
     let button_state = Rc::clone(&state);
     let button_toast = Rc::clone(&status_toast);
-    let button_state_label = state_label.clone();
     button.connect_clicked(move |button| {
         let current = gapless_setting_state(
             button_state
@@ -646,7 +639,6 @@ pub(crate) fn settings_gapless_row(
             }
             save_settings_or_toast(&mut state, &button_toast);
         }
-        button_state_label.set_text(if enabled { "On" } else { "Off" });
         button.set_label(if enabled { "Turn off" } else { "Turn on" });
         button_toast.show(if enabled {
             "Gapless playback on"
@@ -689,16 +681,9 @@ where
     text.append(&detail);
     row.append(&text);
 
-    let state_label = gtk::Label::new(Some(if active { "On" } else { "Off" }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    state_label.set_visible(false);
-    row.append(&state_label);
-
     let toggle = settings_switch_button(active, title);
     let toggle_state = Rc::clone(&state);
     let toggle_toast = Rc::clone(&status_toast);
-    let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         set_settings_switch_active(button, enabled);
@@ -707,7 +692,6 @@ where
             apply(&mut state, enabled);
             save_settings_or_toast(&mut state, &toggle_toast);
         }
-        toggle_state_label.set_text(if enabled { "On" } else { "Off" });
         toggle_toast.show(&format!(
             "{toast_subject} {}",
             if enabled { "on" } else { "off" }
@@ -743,21 +727,12 @@ pub(crate) fn settings_repeat_row(
     row.append(&text);
 
     let current = state.borrow().playlist.list().repeat();
-    let state_label = gtk::Label::new(Some(match current {
-        RepeatMode::Off => "Off",
-        RepeatMode::One => "One",
-        RepeatMode::All => "All",
-    }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    row.append(&state_label);
 
     let button = gtk::Button::with_label(repeat_mode_label(current));
     button.add_css_class("okp-settings-button");
     button.set_valign(gtk::Align::Center);
     let repeat_state = Rc::clone(&state);
     let repeat_toast = Rc::clone(&status_toast);
-    let repeat_state_label = state_label.clone();
     button.connect_clicked(move |button| {
         let mode = {
             let mut state = repeat_state.borrow_mut();
@@ -768,11 +743,6 @@ pub(crate) fn settings_repeat_row(
             mode
         };
         button.set_label(repeat_mode_label(mode));
-        repeat_state_label.set_text(match mode {
-            RepeatMode::Off => "Off",
-            RepeatMode::One => "One",
-            RepeatMode::All => "All",
-        });
         repeat_toast.show(repeat_mode_label(mode));
     });
     row.append(&button);
@@ -1032,7 +1002,16 @@ pub(crate) fn mark_settings_track_selected(
 }
 
 pub(crate) fn settings_track_button(text: &str, selected: bool) -> gtk::Button {
-    let button = gtk::Button::with_label(text);
+    // A device or track name can be long ("HDA Intel PCH, ALC289 Analog/7.1 Surround output
+    // to Front, Center, Side, Rear and Woofer speakers"): it wraps instead of holding the
+    // window wider than the column it is tiled in.
+    let label = gtk::Label::new(Some(text));
+    label.set_wrap(true);
+    label.set_wrap_mode(pango::WrapMode::WordChar);
+    label.set_width_chars(1);
+    label.set_justify(gtk::Justification::Center);
+    let button = gtk::Button::new();
+    button.set_child(Some(&label));
     button.add_css_class("okp-settings-track-row");
     button.set_has_frame(false);
     if selected {
@@ -1217,22 +1196,14 @@ pub(crate) fn settings_audio_normalization_row(
     text.append(&detail);
     row.append(&text);
 
-    let state_label = gtk::Label::new(Some(if active { "On" } else { "Off" }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    state_label.set_visible(false);
-    row.append(&state_label);
-
     let toggle = settings_switch_button(active, "Loudness normalization");
     let toggle_state = Rc::clone(&state);
     let toggle_toast = Rc::clone(&status_toast);
-    let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         let action = AudioSettingsAction::SetNormalization { enabled };
         if edit_audio_settings(&mut toggle_state.borrow_mut(), &action, &toggle_toast) {
             set_settings_switch_active(button, enabled);
-            toggle_state_label.set_text(if enabled { "On" } else { "Off" });
             toggle_toast.show(if enabled {
                 "Loudness normalization on"
             } else {
@@ -1270,22 +1241,14 @@ pub(crate) fn settings_surround_downmix_row(
     text.append(&detail);
     row.append(&text);
 
-    let state_label = gtk::Label::new(Some(if active { "Stereo" } else { "Auto" }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    state_label.set_visible(false);
-    row.append(&state_label);
-
     let toggle = settings_switch_button(active, "Downmix surround to stereo");
     let toggle_state = Rc::clone(&state);
     let toggle_toast = Rc::clone(&status_toast);
-    let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         let action = AudioSettingsAction::SetDownmix { enabled };
         if edit_audio_settings(&mut toggle_state.borrow_mut(), &action, &toggle_toast) {
             set_settings_switch_active(button, enabled);
-            toggle_state_label.set_text(if enabled { "Stereo" } else { "Auto" });
             toggle_toast.show(if enabled {
                 "Surround downmix: stereo"
             } else {
@@ -1518,17 +1481,11 @@ pub(crate) fn settings_hwdec_row(
 
     let view = video_settings_view(&state.borrow());
     let enabled = view.hardware_decode_enabled;
-    let state_label = gtk::Label::new(Some(if enabled { "On" } else { "Off" }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    state_label.set_visible(false);
-    row.append(&state_label);
 
     let toggle = settings_switch_button(enabled, "Hardware decode");
     toggle.set_sensitive(view.hardware_decode_editable);
     let switch_state = Rc::clone(&state);
     let switch_toast = Rc::clone(&status_toast);
-    let switch_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         let edit = VideoSettingsEdit::SetHardwareDecode { enabled };
@@ -1539,7 +1496,6 @@ pub(crate) fn settings_hwdec_row(
         }
 
         set_settings_switch_active(button, enabled);
-        switch_label.set_text(if enabled { "On" } else { "Off" });
         switch_toast.show(if enabled {
             "Hardware decode on"
         } else {
@@ -1584,7 +1540,7 @@ pub(crate) fn settings_hdr_handling_row() -> gtk::Box {
     row.append(&text);
 
     let state_label = gtk::Label::new(Some(handling.settings_label()));
-    state_label.add_css_class("okp-settings-state-pill");
+    state_label.add_css_class("okp-settings-value");
     state_label.set_valign(gtk::Align::Center);
     row.append(&state_label);
 

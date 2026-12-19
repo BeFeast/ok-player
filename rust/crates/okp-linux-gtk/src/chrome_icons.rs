@@ -73,6 +73,7 @@ pub(crate) const CHROME_ICONS: &[&str] = &[
     "okp-user-bookmarks-symbolic",
     "okp-video-x-generic-symbolic",
     "okp-view-fullscreen-symbolic",
+    "okp-view-grid-symbolic",
     "okp-view-list-symbolic",
     "okp-view-more-symbolic",
     "okp-view-pin-symbolic",
