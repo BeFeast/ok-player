@@ -128,7 +128,7 @@ pub(crate) trait Engine: Send + Sync {
         private: bool,
         probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
     ) -> Result<(Option<i64>, String), String> {
-        self.start_resolved_url(resolved, resume_from, private, probed, false)
+        self.start_resolved_url(resolved, resume_from, private, probed, false, false)
             .map(|(entry, target, _)| (entry, target))
     }
 
@@ -140,6 +140,7 @@ pub(crate) trait Engine: Send + Sync {
         private: bool,
         _probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
         _check_guest: bool,
+        _audio_off: bool,
     ) -> Result<(Option<i64>, String, bool), String> {
         self.forward_resolved_url(resolved, resume_from, private)
             .map(|(entry, target)| (entry, target, false))
@@ -1299,13 +1300,14 @@ impl Engine for MpvEngine {
         private: bool,
         probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
         check_guest: bool,
+        audio_off: bool,
     ) -> Result<(Option<i64>, String, bool), String> {
         self.cancel_active_youtube_streams(true);
         let ResolvedLoad {
             target,
             uris: registered_uris,
             held,
-            options,
+            mut options,
         } = prepare_resolved_load_with_loopback(
             &self.mpv,
             resolved,
@@ -1318,6 +1320,9 @@ impl Engine for MpvEngine {
             &self.youtube_stream_options,
             self.allow_loopback_okpyt,
         );
+        if audio_off {
+            options.push(("aid", "no".to_owned()));
+        }
         self.set_tracked_media_source(None);
         if !registered_uris.is_empty() {
             let stream_urls = if registered_uris.len() == 2 {

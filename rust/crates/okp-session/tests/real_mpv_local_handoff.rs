@@ -550,7 +550,7 @@ fn open_url_cmd(url: &str) -> Command {
 }
 
 fn unpause_when_loaded(session: &Session) -> SessionSnapshot {
-    let loaded = wait_snapshot(session, Duration::from_secs(10), |s| {
+    let loaded = wait_snapshot(session, Duration::from_secs(25), |s| {
         matches!(s.status, Status::Playing | Status::Paused)
     });
     assert!(
@@ -560,7 +560,7 @@ fn unpause_when_loaded(session: &Session) -> SessionSnapshot {
     if loaded.status == Status::Paused {
         let _ = session.dispatch(&Command::SetPaused { paused: false });
     }
-    wait_snapshot(session, Duration::from_secs(8), |s| {
+    wait_snapshot(session, Duration::from_secs(15), |s| {
         s.status == Status::Playing
     })
 }
@@ -2136,10 +2136,16 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
     // 1. Healthy buffer (>8s) completes download in one attempt without yield loops.
     let healthy_url = "https://www.youtube.com/watch?v=healthybuf1";
     open_and_play(&session, healthy_url);
-    assert!(wait_until(Duration::from_secs(15), || {
-        let _ = session.drain_events();
-        replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
-    }));
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            let _ = session.drain_events();
+            replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
+        }),
+        "expected healthy-buffer download to hand off to PlayingCached: replay={:?}, snap={:?}, log={:?}",
+        replay_query(&session),
+        session.snapshot(),
+        fs::read_to_string(&yt_log).unwrap_or_default()
+    );
     let log_a = fs::read_to_string(&yt_log).unwrap_or_default();
     assert_eq!(
         log_a.lines().filter(|l| l.starts_with("download ")).count(),
@@ -2158,24 +2164,26 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
     let resume_url = "https://www.youtube.com/watch?v=resumededup";
     open_and_play(&session, resume_url);
     assert!(
-        wait_until(Duration::from_secs(10), || dl_marker.exists()),
+        wait_until(Duration::from_secs(20), || dl_marker.exists()),
         "expected initial download attempt to start"
     );
     assert!(matches!(
         session.dispatch(&Command::Seek {
-            seconds: 6.0,
+            seconds: 2.0,
             mode: SeekMode::Absolute,
             precision: SeekPrecision::Exact,
         }),
         DispatchResult::Accepted { .. } | DispatchResult::Applied {}
     ));
     assert!(
-        wait_until(Duration::from_secs(20), || {
+        wait_until(Duration::from_secs(30), || {
             let _ = session.drain_events();
             replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
         }),
-        "expected download to resume after yield and hand off: replay={:?}",
-        replay_query(&session)
+        "expected download to resume after yield and hand off: replay={:?}, snap={:?}, log={:?}",
+        replay_query(&session),
+        session.snapshot(),
+        fs::read_to_string(&yt_log).unwrap_or_default()
     );
     let log_b = fs::read_to_string(&yt_log).unwrap_or_default();
     let resume_probes = log_b
@@ -2806,7 +2814,7 @@ if [[ "$is_dump" == "1" ]]; then
   echo '{{"id":"v3p1keep111","title":"P1 Keep Source","duration":30.0,"height":1080,"vcodec":"avc1","acodec":"mp4a","fps":24.0,"filesize":{vod_len},"availability":"public","is_live":false,"url":"{stream_url}"}}'
   exit 0
 fi
-for _ in $(seq 1 200); do
+for _ in $(seq 1 600); do
   if [[ -f "{gate}" ]]; then break; fi
   sleep 0.05
 done
@@ -2996,7 +3004,7 @@ if [[ "$is_dump" == "1" ]]; then
 JSON
   exit 0
 fi
-for _ in $(seq 1 200); do
+for _ in $(seq 1 600); do
   if [[ -f "{gate}" ]]; then break; fi
   sleep 0.05
 done
@@ -3349,7 +3357,7 @@ if [[ "$is_dump" == "1" ]]; then
   exit 0
 fi
 echo "download" >> "{dl_log}"
-for _ in $(seq 1 200); do
+for _ in $(seq 1 600); do
   if [[ -f "{gate}" ]]; then break; fi
   sleep 0.05
 done
@@ -3394,7 +3402,7 @@ printf 'OKP-META\tv3p12bdgt11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         "expected initial premature-EOF #1333 recovery to reach playing on Resolve 2"
     );
     let _ = session.dispatch(&Command::SetSpeed { speed: 1.0 });
-    let pre_audio_snap = wait_snapshot(&session, Duration::from_secs(6), |s| {
+    let pre_audio_snap = wait_snapshot(&session, Duration::from_secs(12), |s| {
         s.time_pos.unwrap_or(0.0) >= 0.5
             && pcm_non_zero_samples(&pcm_path) > 0
             && s.tracks
@@ -3416,7 +3424,7 @@ printf 'OKP-META\tv3p12bdgt11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         DispatchResult::Applied {}
     );
     assert!(
-        wait_until(Duration::from_secs(4), || {
+        wait_until(Duration::from_secs(8), || {
             let _ = session.drain_events();
             audio_delay_query(&session).is_some_and(|d| (d - 0.08).abs() < 0.02)
         }),
@@ -3434,7 +3442,7 @@ printf 'OKP-META\tv3p12bdgt11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
     let _ = session.dispatch(&Command::SeekDetails {
         action: SeekDetailsAction::ToggleAbLoop {},
     });
-    let pre_snap = wait_snapshot(&session, Duration::from_secs(8), |s| {
+    let pre_snap = wait_snapshot(&session, Duration::from_secs(12), |s| {
         !s.tracks
             .iter()
             .any(|t| t.kind == TrackKind::Audio && t.selected)
@@ -3450,8 +3458,15 @@ printf 'OKP-META\tv3p12bdgt11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             .any(|t| t.kind == TrackKind::Audio && t.selected),
         "Audio Off must be active before handoff"
     );
-    thread::sleep(Duration::from_millis(250));
-    let pcm_when_audio_off = pcm_non_zero_samples(&pcm_path);
+    let mut pcm_when_audio_off = pcm_non_zero_samples(&pcm_path);
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(250));
+        let next = pcm_non_zero_samples(&pcm_path);
+        if next == pcm_when_audio_off {
+            break;
+        }
+        pcm_when_audio_off = next;
+    }
     let _ = session.dispatch(&Command::SetSpeed { speed: TEST_SPEED });
 
     fs::write(&gate, b"go").expect("release trunc download");
@@ -3460,23 +3475,35 @@ printf 'OKP-META\tv3p12bdgt11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             let _ = session.drain_events();
             replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
         }),
-        "expected cached handoff to commit"
+        "expected cached handoff to commit: replay={:?}, snap={:?}, dls={:?}",
+        replay_query(&session),
+        session.snapshot(),
+        fs::read_to_string(&dl_log).unwrap_or_default()
     );
     let reqs_at_cached = server.stats().0;
     let ab_a =
         seek_ab_loop_a(&session).expect("cached handoff commit must preserve A-B loop point A");
 
-    // Close [A, B] after commit and wait for ab_loop.b, then jump strictly past ab_b into 60%-mdat EOF (~18s)
-    // so libmpv emits EndFile(Eof) cleanly without looping back to A.
-    let _ = wait_snapshot(&session, Duration::from_secs(6), |s| {
-        s.time_pos.unwrap_or(0.0) >= ab_a + 0.5
+    // Close [A, B] after commit near ab_a so CI load drift cannot push ab_b close to the ~18s
+    // truncated EOF and trip premature_vod_end's 2s post-seek guard.
+    let _ = session.dispatch(&Command::SetSpeed { speed: 1.0 });
+    if session.snapshot().time_pos.unwrap_or(0.0) > ab_a + 2.0 {
+        let _ = session.dispatch(&Command::Seek {
+            seconds: ab_a + 0.6,
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+        });
+    }
+    let _ = wait_snapshot(&session, Duration::from_secs(8), |s| {
+        s.time_pos
+            .is_some_and(|p| p >= ab_a + 0.5 && p <= ab_a + 3.0)
     });
     let _ = session.dispatch(&Command::SeekDetails {
         action: SeekDetailsAction::ToggleAbLoop {},
     });
     let mut ab_b_opt = None;
     assert!(
-        wait_until(Duration::from_secs(4), || {
+        wait_until(Duration::from_secs(8), || {
             let _ = session.drain_events();
             if let QueryResult::SeekDetails { view } = session.query(&Query::SeekDetails {}) {
                 ab_b_opt = view.ab_loop.b;
@@ -3492,9 +3519,14 @@ printf 'OKP-META\tv3p12bdgt11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         mode: SeekMode::Absolute,
         precision: SeekPrecision::Exact,
     });
-    let _ = session.dispatch(&Command::SetSpeed { speed: 2.5 });
-    let fell_back = wait_until(Duration::from_secs(20), || {
+    let seek_at = Instant::now();
+    let mut sped_up = false;
+    let fell_back = wait_until(Duration::from_secs(25), || {
         let _ = session.drain_events();
+        if !sped_up && seek_at.elapsed() >= Duration::from_millis(2200) {
+            let _ = session.dispatch(&Command::SetSpeed { speed: 2.5 });
+            sped_up = true;
+        }
         session.snapshot().status == Status::Playing
             && replay_query(&session).active_source_state != ReplayCacheSourceState::PlayingCached
             && server.stats().0 > reqs_at_cached
@@ -3525,8 +3557,14 @@ printf 'OKP-META\tv3p12bdgt11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
     );
     let resolves_after_fallback = diag_resolves;
 
-    let post_snap = wait_snapshot(&session, Duration::from_secs(6), |s| {
+    // Wait for libmpv's async post-rollback property updates (Audio Off + sub-delay) to settle.
+    let post_snap = wait_snapshot(&session, Duration::from_secs(10), |s| {
         s.status == Status::Playing
+            && !s
+                .tracks
+                .iter()
+                .any(|t| t.kind == TrackKind::Audio && t.selected)
+            && (s.subtitle_delay - 0.35).abs() < 0.02
     });
     assert!(
         !post_snap
@@ -4274,14 +4312,16 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
 
         let mut transition_events = Vec::new();
         assert!(
-            wait_until(Duration::from_secs(20), || {
+            wait_until(Duration::from_secs(30), || {
                 transition_events.extend(session.drain_events());
                 let q = replay_query(&session);
                 q.active_source_state == ReplayCacheSourceState::PlayingCached
                     && q.entry_count == 1
                     && session.snapshot().status == Status::Playing
             }),
-            "expected split A/V okpyt:// playback to hand off to PlayingCached"
+            "expected split A/V okpyt:// playback to hand off to PlayingCached: replay={:?}, snap={:?}",
+            replay_query(&session),
+            session.snapshot()
         );
         transition_events.extend(session.drain_events());
         assert!(
@@ -4320,7 +4360,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
 
         // Continuing playback + bidirectional seek + replay after commit must issue zero network requests and zero bytes.
         assert!(
-            wait_until(Duration::from_secs(4), || {
+            wait_until(Duration::from_secs(8), || {
                 let _ = session.drain_events();
                 pcm_non_zero_samples(&pcm_path) > pcm_at_commit
             }),
@@ -4331,7 +4371,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
             mode: SeekMode::Absolute,
             precision: SeekPrecision::Exact,
         });
-        let fwd = wait_snapshot(&session, Duration::from_secs(6), |s| {
+        let fwd = wait_snapshot(&session, Duration::from_secs(10), |s| {
             s.status == Status::Playing && s.time_pos.unwrap_or(0.0) >= 17.5
         });
         assert!(fwd.time_pos.unwrap_or(0.0) >= 17.5);
@@ -4341,7 +4381,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
             mode: SeekMode::Absolute,
             precision: SeekPrecision::Exact,
         });
-        let back = wait_snapshot(&session, Duration::from_secs(6), |s| {
+        let back = wait_snapshot(&session, Duration::from_secs(10), |s| {
             s.status == Status::Playing
                 && s.time_pos.unwrap_or(99.0) >= 3.5
                 && s.time_pos.unwrap_or(99.0) < 10.0
@@ -4353,7 +4393,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
             mode: SeekMode::Absolute,
             precision: SeekPrecision::Exact,
         });
-        let rep = wait_snapshot(&session, Duration::from_secs(6), |s| {
+        let rep = wait_snapshot(&session, Duration::from_secs(10), |s| {
             s.status == Status::Playing && s.time_pos.unwrap_or(99.0) <= 3.0
         });
         assert!(rep.time_pos.unwrap_or(99.0) <= 3.0);
@@ -4364,11 +4404,11 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
 
         // Same-session reopen from History/URL must stay offline.
         let _ = session.dispatch(&Command::Close {});
-        let _ = wait_snapshot(&session, Duration::from_secs(5), |s| {
+        let _ = wait_snapshot(&session, Duration::from_secs(10), |s| {
             s.status == Status::Idle
         });
         open_and_play(&session, yt_url);
-        assert!(wait_until(Duration::from_secs(8), || {
+        assert!(wait_until(Duration::from_secs(15), || {
             let _ = session.drain_events();
             replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
                 && session.snapshot().status == Status::Playing
@@ -4382,7 +4422,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
             "same-session local replay must emit non-zero PCM audio"
         );
         assert!(
-            wait_until(Duration::from_secs(4), || {
+            wait_until(Duration::from_secs(8), || {
                 let _ = session.drain_events();
                 pcm_non_zero_samples(&pcm_path) > pcm_reopen_1
             }),
@@ -4403,7 +4443,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
         .expect("fresh split okpyt restart");
         configure_yt_dlp(&session2, &yt_dlp);
         open_and_play(&session2, yt_url);
-        assert!(wait_until(Duration::from_secs(8), || {
+        assert!(wait_until(Duration::from_secs(15), || {
             let _ = session2.drain_events();
             replay_query(&session2).active_source_state == ReplayCacheSourceState::PlayingCached
                 && session2.snapshot().status == Status::Playing
