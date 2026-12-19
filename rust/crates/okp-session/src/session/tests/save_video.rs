@@ -3,8 +3,8 @@
 use super::*;
 use crate::protocol::{
     Command, DispatchResult, Event, HistoryAction, HistoryQuery, HistoryQueryResult, Query,
-    QueryResult, SaveVideoAction, SaveVideoActionResult, SaveVideoEvent, SaveVideoPhase,
-    SaveVideoView, UrlResolverMode,
+    QueryResult, ReplayCacheAction, SaveVideoAction, SaveVideoActionResult, SaveVideoEvent,
+    SaveVideoPhase, SaveVideoView, UrlResolverMode,
 };
 use okp_core::media_download::{DownloadJobId, DownloadedMedia};
 use okp_core::replay_cache::ReplayCache;
@@ -953,4 +953,119 @@ print("OKP-OUTPUT\t" + json.dumps(out), flush=True)
         !root.join("data/saved-videos.json").exists(),
         "mid-job Private toggle must suppress saved-videos.json creation"
     );
+}
+
+#[test]
+fn replay_cache_disabled_skips_cache_export_but_still_records_saved_mapping() {
+    let temp = unique_temp_dir("okp-save-video-replay-disabled");
+    let root = temp.path();
+
+    // Seed an otherwise eligible replay-cache entry so the test proves replay-cache
+    // isolation still blocks cache export when the replay cache is disabled.
+    let cache_root = root.join("cache/replay-cache");
+    let cache = ReplayCache::open(&cache_root, 1024 * 1024).unwrap();
+    let url = "https://www.youtube.com/watch?v=oksave1";
+    let staging = cache
+        .begin_download_for_format(url, DownloadJobId(1), None)
+        .unwrap();
+    let staged_file = staging
+        .download_target()
+        .staging_directory
+        .join("media.webm");
+    fs::write(&staged_file, b"cached-webm-must-not-be-used").unwrap();
+    cache
+        .complete_download(
+            staging,
+            DownloadedMedia::new(staged_file, 28).unwrap(),
+            1_700_000_000,
+        )
+        .unwrap();
+    drop(cache);
+
+    let payload_path = root.join("source.mkv");
+    let payload = b"fresh-download-matroska-bytes".to_vec();
+    fs::write(&payload_path, &payload).unwrap();
+    let fake_yt_dlp = write_fake_yt_dlp(root, &payload_path, &root.join("gate"));
+
+    let (session, _engine) = session_with_profile(root);
+    assert!(matches!(
+        session.dispatch(&Command::ConfigureUrlResolver {
+            mode: UrlResolverMode::Executable,
+            executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
+            timeout_ms: Some(5_000),
+        }),
+        DispatchResult::Applied {}
+    ));
+    assert!(matches!(
+        session.dispatch(&Command::ReplayCache {
+            action: ReplayCacheAction::SetEnabled { enabled: false },
+        }),
+        DispatchResult::Applied {}
+    ));
+
+    let job_id = match session.dispatch(&Command::SaveVideo {
+        action: SaveVideoAction::Prepare {
+            source_url: Some(url.to_owned()),
+            title: Some("Loopback Save Fixture".to_owned()),
+        },
+    }) {
+        DispatchResult::SaveVideo {
+            result:
+                SaveVideoActionResult::Prepared {
+                    job_id,
+                    required_extension,
+                    from_cache,
+                    ..
+                },
+        } => {
+            assert!(
+                !from_cache,
+                "disabled replay cache must not export from replay cache"
+            );
+            assert_eq!(required_extension, "mkv");
+            job_id
+        }
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+
+    let dest = root.join("dest/Loopback Save Fixture.mkv");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    assert!(matches!(
+        session.dispatch(&Command::SaveVideo {
+            action: SaveVideoAction::ConfirmDestination {
+                job_id,
+                path: dest.to_string_lossy().into_owned(),
+            },
+        }),
+        DispatchResult::SaveVideo {
+            result: SaveVideoActionResult::Started { .. }
+        }
+    ));
+
+    let mut events = Vec::new();
+    assert!(
+        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
+            matches!(ev, SaveVideoEvent::Saved { .. })
+        }),
+        "expected Saved event, got {events:?}"
+    );
+    let recorded_mapping = events
+        .iter()
+        .find_map(|ev| match ev {
+            SaveVideoEvent::Saved {
+                recorded_mapping, ..
+            } => Some(*recorded_mapping),
+            _ => None,
+        })
+        .expect("saved event");
+    assert!(
+        recorded_mapping,
+        "disabling replay cache (not Private Session) must still record saved-videos.json mapping"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), payload);
+
+    let index_raw = fs::read_to_string(root.join("data/saved-videos.json"))
+        .expect("saved-videos.json must be written when Private Session is off");
+    let index = SavedVideoIndex::load(&index_raw).unwrap();
+    assert_eq!(index.saved_path(url), Some(dest.as_path()));
 }

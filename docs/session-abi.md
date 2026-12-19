@@ -783,7 +783,10 @@ handoff. They use the existing command envelope and playlist events.
   captures the primary queue, position, occurrence, repeat, auto-advance
   and actual shuffle order before unloading media. The reply is the close
   result, or `rejected` if save preparation fails or exceeds 500 ms. Media
-  still closes. Only the session can publish a completed save.
+  still closes. Only the session can publish a completed save. When
+  replacing a pending document, the previous one stays in place until
+  the replacement commits. A document already claimed on launch is never
+  recreated on failure.
 - Send `restore_queue {}` once after connecting the shell on an ordinary
   launch. `applied` means the profile document was claimed and validation
   started. `no_op` means there was no eligible restore. A valid current

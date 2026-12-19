@@ -390,12 +390,81 @@ fn relaunch_late_read_cannot_win_even_when_the_explicit_request_fails() {
     }
 }
 
+fn pending_replacement(root: &Path) -> (Session, ResumeQueue, Vec<u8>) {
+    let mut previous = fixture(root);
+    let (session, engine) = session_at(root);
+    open_queue(&session, &engine, &previous);
+    previous.index = 1;
+    previous.position = 12.0;
+    queue_resume::save(root, &previous).unwrap();
+    let bytes = fs::read(root.join("queue-resume.json")).unwrap();
+    (session, previous, bytes)
+}
+
+#[test]
+fn relaunch_failed_replacement_preserves_the_pending_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, previous, bytes) = pending_replacement(dir.path());
+    let result = session.close_preparing(|_, _| Err(std::io::Error::other("write failed")));
+    assert_eq!(result, rejected(RejectReason::Unavailable));
+    assert_eq!(session.snapshot().status, Status::Idle);
+    drop(session);
+    assert_eq!(
+        fs::read(dir.path().join("queue-resume.json")).unwrap(),
+        bytes
+    );
+    assert_eq!(queue_resume::take(dir.path()).unwrap(), Some(previous));
+    assert_eq!(queue_resume::take(dir.path()).unwrap(), None);
+}
+
+#[test]
+fn relaunch_replacement_commits_only_if_still_current() {
+    for clear in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (session, _, bytes) = pending_replacement(root);
+        let session = Arc::new(session);
+        let other = Arc::clone(&session);
+        // Complete the real disk sync before testing the publication boundary.
+        let expected =
+            ResumeQueue::capture(lock(&session.shared.state).playlist.list(), 77.0).unwrap();
+        let prepared = queue_resume::prepare(root, &expected).unwrap();
+        let result = session.close_preparing(move |profile, snapshot| {
+            assert_eq!(snapshot, &expected);
+            assert_eq!(fs::read(profile.join("queue-resume.json"))?, bytes);
+            if clear {
+                other.dispatch(&Command::DiscardQueueResume {});
+            }
+            Ok(prepared)
+        });
+        assert!(matches!(result, DispatchResult::Accepted { .. }));
+        drop(session);
+        let saved = queue_resume::take(root).unwrap();
+        if clear {
+            assert!(saved.is_none());
+        } else {
+            let saved = saved.unwrap();
+            assert_eq!((saved.index, saved.position), (2, 77.0));
+        }
+    }
+}
+
 #[test]
 fn relaunch_timeout_cannot_publish_a_late_save() {
+    check_late_save(false);
+    check_late_save(true);
+}
+
+fn check_late_save(has_previous: bool) {
     let dir = tempfile::tempdir().unwrap();
     let queue = fixture(dir.path());
     let (session, engine) = session_at(dir.path());
     open_queue(&session, &engine, &queue);
+    let pending = dir.path().join("queue-resume.json");
+    let before = has_previous.then(|| {
+        queue_resume::save(dir.path(), &queue).unwrap();
+        fs::read(&pending).unwrap()
+    });
     let (release, wait) = std::sync::mpsc::channel();
     let (finished, done) = std::sync::mpsc::channel();
     let began = Instant::now();
@@ -416,12 +485,18 @@ fn relaunch_timeout_cannot_publish_a_late_save() {
     assert!(began.elapsed() < Duration::from_secs(3));
     assert_eq!(session.snapshot().status, Status::Idle);
     drop(session);
+    let after = fs::read(pending);
     let mut newer = queue.clone();
     newer.index = 1;
     queue_resume::save(dir.path(), &newer).unwrap();
     release.send(()).unwrap();
     assert!(done.recv_timeout(Duration::from_secs(3)).unwrap());
     assert_eq!(queue_resume::take(dir.path()).unwrap(), Some(newer));
+    if let Some(before) = before {
+        assert_eq!(after.unwrap(), before);
+    } else {
+        assert_eq!(after.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
 }
 
 #[test]

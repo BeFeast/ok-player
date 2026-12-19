@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use okp_core::managed_tools::{DirectoryRelease, Packaging, ReleaseSource, ToolSpec};
+use okp_core::managed_tools::{DirectoryRelease, ManagedTool, Packaging, ReleaseSource, ToolSpec};
 use okp_core::sha256sums::sha256_hex;
 use okp_core::url_resolver::{OpenUrlPlan, UrlResolveError, UrlResolverMode};
 use okp_core::youtube_open;
@@ -267,6 +267,15 @@ fn the_first_open_waits_for_the_first_install_and_then_plays() {
 
 #[test]
 fn the_first_open_waits_for_the_yt_dlp_warm_up() {
+    check_first_warm_up(false);
+}
+
+#[test]
+fn an_open_queued_before_download_waits_for_the_yt_dlp_warm_up() {
+    check_first_warm_up(true);
+}
+
+fn check_first_warm_up(queued: bool) {
     // The first `--version` of a fresh copy takes seconds on macOS; the open
     // must not pay that wait on top of its own run (#1250).
     host_without_yt_dlp();
@@ -275,17 +284,55 @@ fn the_first_open_waits_for_the_yt_dlp_warm_up() {
     }
     let root = unique_temp_dir("okp-managed-warm-up-wait");
     let log = root.path().join("runs.log");
-    let version = format!("sleep 1; echo warmed >> '{}'", log.display());
+    let release = root.path().join("release-warm-up");
+    // PATH is deliberately empty. Bound the child even if the test panics.
+    let version = format!(
+        "n=0; while [ ! -f '{}' ]; do n=$((n+1)); [ $n -lt 1000 ] || exit 1; /bin/sleep 0.02 || exit 1; done; echo warmed >> '{}'",
+        release.display(),
+        log.display()
+    );
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let mut resolver = fresh_profile(
         &root.path().join("data"),
-        Arc::new(DirectoryRelease::new(release_folder_with(
-            root.path(),
-            &log,
-            &version,
-        ))),
+        Arc::new(GatedRelease {
+            inner: DirectoryRelease::new(release_folder_with(root.path(), &log, &version)),
+            gate: Arc::clone(&gate),
+        }),
     );
-    resolver.start_when_ready(YOUTUBE.to_owned(), None, 21);
-    let done = settle(&mut resolver, Duration::from_secs(20)).expect("the open finishes");
+    if queued {
+        resolver.start_when_ready(YOUTUBE.to_owned(), None, 21);
+    }
+    open_gate(&gate);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("--version")
+        || (ToolSpec::deno().is_some() && resolver.managed_js_runtime().is_none())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "warm-up did not reach the barrier"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Both files are discoverable. Exercise both the immediate start and
+    // the poll of an open that arrived before the download.
+    assert!(resolver.discover().is_some());
+    if !queued {
+        resolver.start_when_ready(YOUTUBE.to_owned(), None, 21);
+    }
+    let early = settle(&mut resolver, Duration::from_millis(200));
+    let step = resolver.open_progress_step();
+    let preparing = resolver.open_url_state().yt_dlp_hint;
+    let installing = resolver.installing_managed_tools();
+    resolver.prefetch(Some("https://youtu.be/fixture0002"));
+    let prefetched = resolver.dialog_prefetch_url().is_some();
+    fs::write(&release, b"go").unwrap();
+    resolver.wait_for_managed_update();
+    let premature = early.is_some();
+    let done = early
+        .or_else(|| settle(&mut resolver, Duration::from_secs(20)))
+        .expect("the open finishes");
     assert!(done.outcome.is_ok(), "{:?}", done.outcome.err());
     let runs = fs::read_to_string(&log).unwrap();
     let runs: Vec<&str> = runs.lines().collect();
@@ -297,6 +344,42 @@ fn the_first_open_waits_for_the_yt_dlp_warm_up() {
         warmed.is_some() && resolved.is_some() && warmed < resolved,
         "the open resolved before the warm-up finished: {runs:?}"
     );
+    assert!(installing && !premature && !prefetched, "{runs:?}");
+    assert_eq!(step, Some(UrlOpenStep::InstallingTools {}));
+    assert_eq!(preparing, youtube_open::youtube_support_preparing_hint());
+    assert_eq!(done.request_id, 21);
+    assert!(!resolver.installing_managed_tools());
+}
+
+#[test]
+fn an_update_of_installed_tools_does_not_delay_the_open() {
+    host_without_yt_dlp();
+    if !supported() {
+        return;
+    }
+    let root = unique_temp_dir("okp-managed-existing");
+    let log = root.path().join("runs.log");
+    let data = root.path().join("data");
+    let inner = DirectoryRelease::new(release_folder(root.path(), &log));
+    for spec in [ToolSpec::yt_dlp(), ToolSpec::deno()].into_iter().flatten() {
+        // A valid installation old enough to trigger a fresh update check.
+        ManagedTool::new(&data, spec).update(&inner, 1).unwrap();
+    }
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut resolver = fresh_profile(
+        &data,
+        Arc::new(GatedRelease {
+            inner,
+            gate: Arc::clone(&gate),
+        }),
+    );
+    resolver.start_when_ready(YOUTUBE.to_owned(), None, 22);
+    let done = settle(&mut resolver, Duration::from_secs(5));
+    open_gate(&gate);
+    resolver.wait_for_managed_update();
+    let done = done.expect("a ready installation must not wait for an update");
+    assert_eq!(done.request_id, 22);
+    assert!(done.outcome.is_ok());
 }
 
 #[test]
