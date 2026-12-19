@@ -307,6 +307,13 @@ pub(crate) struct LibrarySurface {
     quick_connect_code: gtk::Label,
     /// "4 albums in Music": what this computer holds, on the not-connected page.
     local_title: gtk::Label,
+    /// The connected browser's parts that a narrow window lays out differently.
+    browser: gtk::Box,
+    side: gtk::Box,
+    side_scroll: gtk::ScrolledWindow,
+    filter: gtk::SearchEntry,
+    sort: gtk::DropDown,
+    narrow: Cell<bool>,
     on_open_music: RefCell<Option<Rc<dyn Fn()>>>,
     on_open_file: RefCell<Option<Rc<dyn Fn()>>>,
     sidebar: gtk::ListBox,
@@ -473,7 +480,7 @@ impl LibrarySurface {
         browser.set_vexpand(true);
         let side = gtk::Box::new(gtk::Orientation::Vertical, 8);
         side.add_css_class("okp-library-sidebar");
-        side.set_size_request(204, -1);
+        side.set_size_request(LIBRARY_SIDEBAR_WIDTH, -1);
         side.set_hexpand(false);
         side.set_vexpand(true);
         let account_label = gtk::Label::new(None);
@@ -531,7 +538,7 @@ impl LibrarySurface {
         filter.set_placeholder_text(Some("Search this library"));
         filter.add_css_class("okp-library-search");
         filter.set_hexpand(false);
-        filter.set_size_request(248, -1);
+        filter.set_size_request(LIBRARY_SEARCH_WIDTH, -1);
         filter.set_valign(gtk::Align::Center);
         header.append(&filter);
         let sort_labels: Vec<&str> = LibrarySort::ALL.iter().map(|s| s.label()).collect();
@@ -605,6 +612,12 @@ impl LibrarySurface {
             quick_connect_button,
             quick_connect_code,
             local_title,
+            browser,
+            side,
+            side_scroll,
+            filter: filter.clone(),
+            sort: sort.clone(),
+            narrow: Cell::new(false),
             on_open_music: RefCell::new(None),
             on_open_file: RefCell::new(None),
             sidebar,
@@ -716,6 +729,38 @@ impl LibrarySurface {
     pub(crate) fn set_local_actions(&self, open_music: Rc<dyn Fn()>, open_file: Rc<dyn Fn()>) {
         *self.on_open_music.borrow_mut() = Some(open_music);
         *self.on_open_file.borrow_mut() = Some(open_file);
+    }
+
+    /// One column for a narrow window: the libraries list sits above the grid as a short
+    /// scrolling block instead of beside it, and the header's search field gives up its
+    /// fixed width, so nothing of the connected library is laid out past the window edge.
+    pub(crate) fn set_narrow(&self, narrow: bool) {
+        if self.narrow.replace(narrow) == narrow {
+            return;
+        }
+        self.browser.set_orientation(if narrow {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+        self.side
+            .set_size_request(if narrow { -1 } else { LIBRARY_SIDEBAR_WIDTH }, -1);
+        self.side.set_vexpand(!narrow);
+        self.side_scroll.set_vexpand(!narrow);
+        self.side_scroll.set_propagate_natural_height(narrow);
+        self.side_scroll
+            .set_max_content_height(if narrow { NARROW_LIBRARIES_HEIGHT } else { -1 });
+        self.sidebar_filter.set_visible(!narrow);
+        self.filter
+            .set_size_request(if narrow { -1 } else { LIBRARY_SEARCH_WIDTH }, -1);
+        self.filter.set_hexpand(narrow);
+        self.filter.set_width_chars(if narrow { 6 } else { -1 });
+        self.sort.set_visible(!narrow);
+        if narrow {
+            self.side.add_css_class("is-narrow");
+        } else {
+            self.side.remove_css_class("is-narrow");
+        }
     }
 
     /// How many albums the Music folder holds, for the not-connected page.
@@ -2209,6 +2254,13 @@ fn clear_box_children(list: &gtk::ListBox) {
     }
 }
 
+/// Width of the libraries list beside the grid.
+const LIBRARY_SIDEBAR_WIDTH: i32 = 204;
+/// Width of "Search this library" in a wide header.
+const LIBRARY_SEARCH_WIDTH: i32 = 248;
+/// Tallest the libraries list gets above the grid in a narrow window: four rows, scrolling.
+const NARROW_LIBRARIES_HEIGHT: i32 = 176;
+
 /// Width of one source card on the not-connected page: two fit side by side from 800 up.
 const SOURCE_CARD_WIDTH: i32 = 360;
 
@@ -2259,6 +2311,7 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-idle-canvas.is-dark .okp-library-notice { background: alpha(@okp_dark_accent, 0.18); color: @okp_dark_text; }
         .okp-library-quick-code { font-size: 15px; font-weight: 700; margin-top: 8px; }
         .okp-library-sidebar { padding: 50px 10px 12px 10px; }
+        .okp-library-sidebar.is-narrow { padding: 54px 10px 6px 10px; }
         .okp-idle-canvas.is-light .okp-library-sidebar { background: @okp_light_sidebar_top; border-right: 1px solid @okp_light_sidebar_border; color: @okp_light_sidebar_ink; }
         .okp-idle-canvas.is-dark .okp-library-sidebar { background: @okp_dark_sidebar_top; border-right: 1px solid @okp_dark_sidebar_border; color: @okp_dark_sidebar_ink; }
         .okp-library-account-label { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; padding: 0 8px 4px 8px; }

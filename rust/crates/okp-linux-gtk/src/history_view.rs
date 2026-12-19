@@ -558,6 +558,7 @@ impl EmptySurface {
         if self.layout_class.replace(Some(class)) == Some(class) {
             return;
         }
+        self.library.set_narrow(class.0);
         self.model.borrow_mut().take();
         self.history_model.borrow_mut().take();
         self.refresh(parent, state, status_toast);
