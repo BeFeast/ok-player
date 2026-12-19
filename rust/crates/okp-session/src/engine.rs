@@ -1,9 +1,13 @@
 //! The engine seam: what the session needs from libmpv, and the libmpv adapter.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use okp_core::playlist::PlaylistItem;
+use okp_core::replay_handoff::{
+    SelectedTrackIntent, match_preserved_track_excluding, open_regular_nofollow,
+};
 use okp_core::settings_store::{AudioSettingsEdit, PictureAdjustment};
 use okp_core::url_resolver::{ResolvedChapter, ResolvedUrlStream};
 use okp_core::video_geometry::VideoGeometry;
@@ -12,6 +16,8 @@ use okp_mpv::{
     VideoDimensions,
 };
 
+pub(crate) use crate::local_handoff::LocalHandoffLoad;
+use crate::local_handoff::{PreservedPlaybackState, track_descriptors};
 use crate::presentation::{LogContext, PresentationMeter};
 use crate::protocol::{
     Command, EngineDiagnostics, MediaSource, RenderApi, SeekMode, SeekPrecision, SessionConfig,
@@ -32,6 +38,8 @@ pub(crate) struct Observation {
     /// Active secondary subtitle track id (`secondary-sid`), if any.
     pub(crate) secondary_subtitle_id: Option<i64>,
     pub(crate) buffering: bool,
+    /// Whether libmpv currently reports an active demuxer/seek transition.
+    pub(crate) seeking: bool,
     /// Playback can be pending without a cache pause during a demuxer seek.
     pub(crate) waiting_for_playback: bool,
     /// How far the cache has refilled towards resuming, in percent, when the
@@ -41,12 +49,34 @@ pub(crate) struct Observation {
     pub(crate) chapters: Vec<Chapter>,
     pub(crate) title: Option<String>,
     pub(crate) video: Option<VideoDimensions>,
+    pub(crate) video_codec: Option<String>,
     pub(crate) video_decoder: Option<String>,
     pub(crate) video_transfer: Option<String>,
     pub(crate) audio_metadata: Option<okp_mpv::AudioMetadata>,
     pub(crate) audio_output: okp_mpv::AudioOutput,
     pub(crate) audio_delay: f64,
     pub(crate) ab_loop: AbLoopState,
+}
+
+/// Snapshot of an isolated headless staging engine loading a candidate local target.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StagedHandoffSnapshot {
+    pub(crate) entry_loaded: bool,
+    pub(crate) playback_restarted: bool,
+    pub(crate) ended: Option<Result<(), String>>,
+    pub(crate) duration: Option<f64>,
+    pub(crate) video_height: Option<i64>,
+    pub(crate) video_codec: Option<String>,
+    pub(crate) container_fps: Option<f64>,
+    pub(crate) tracks: Vec<Track>,
+}
+
+/// Non-blocking state machine result for staged target track and subtitle checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StagedSelectionPoll {
+    Pending,
+    Ready,
+    Failed(String),
 }
 
 pub(crate) trait Engine: Send + Sync {
@@ -147,6 +177,60 @@ pub(crate) trait Engine: Send + Sync {
         )
     }
 
+    fn supports_local_handoff(&self) -> bool {
+        false
+    }
+
+    fn supports_local_preprobe(&self) -> bool {
+        false
+    }
+
+    fn youtube_foreground_demand(&self) -> bool {
+        false
+    }
+
+    fn live_handoff_position(&self) -> Option<f64> {
+        None
+    }
+
+    fn forward_local_handoff(&self, _req: &LocalHandoffLoad) -> Result<Option<i64>, String> {
+        Err("local handoff is not supported by this engine".to_owned())
+    }
+
+    fn commit_local_handoff(&self) {}
+
+    fn abandon_retiring_handoff(&self) {}
+
+    fn active_okpyt_targets(&self) -> Vec<(String, Option<String>)> {
+        Vec::new()
+    }
+
+    fn commit_in_place_local_backings(
+        &self,
+        _backings: Vec<okp_core::youtube_stream::VerifiedLocalStreamBacking>,
+        _local_path: &Path,
+    ) -> okp_core::youtube_stream::CommitBackingsOutcome {
+        okp_core::youtube_stream::CommitBackingsOutcome::Ineligible
+    }
+
+    fn stage_local_handoff(&self, _req: &LocalHandoffLoad) -> Result<(), String> {
+        Err("staged local handoff is not supported by this engine".to_owned())
+    }
+
+    fn poll_staged_handoff(&self) -> Option<StagedHandoffSnapshot> {
+        None
+    }
+
+    fn poll_staged_selection(&self, _preserved: &PreservedPlaybackState) -> StagedSelectionPoll {
+        StagedSelectionPoll::Ready
+    }
+
+    fn abort_staged_handoff(&self) {}
+
+    fn commit_staged_cutover(&self, req: &LocalHandoffLoad) -> Result<Option<i64>, String> {
+        self.forward_local_handoff(req)
+    }
+
     /// Add `path` as an external audio track of the current file, titled `title`; select it
     /// when `select`, otherwise leave the current selection alone.
     fn add_external_audio(&self, _path: &str, _title: &str, _select: bool) -> Result<(), String> {
@@ -178,6 +262,14 @@ pub(crate) trait Engine: Send + Sync {
 
     fn set_ab_loop(&self, _start: f64, _end: f64) -> Result<(), String> {
         Err("A-B loop is unavailable on this engine".to_owned())
+    }
+
+    fn set_ab_loop_points(&self, a: Option<f64>, b: Option<f64>) -> Result<(), String> {
+        match (a, b) {
+            (Some(start), Some(end)) => self.set_ab_loop(start, end),
+            (None, None) => self.clear_ab_loop().map(|_| ()),
+            _ => Err("partial A-B loop is unavailable on this engine".to_owned()),
+        }
     }
 
     /// Clear both A–B loop endpoints and return the cleared state.
@@ -304,6 +396,165 @@ pub(crate) trait Engine: Send + Sync {
 
 const NO_RENDERING: &str = "this engine does not render";
 
+enum StagedVerifyStep {
+    NotStarted,
+    WaitingAudio {
+        target_audio: Option<i64>,
+        deadline: Instant,
+    },
+    WaitingExternalSubs {
+        added_paths: Vec<String>,
+        deadline: Instant,
+    },
+    WaitingSubtitleSelection {
+        primary_target: Option<Option<i64>>,
+        secondary_target: Option<Option<i64>>,
+        deadline: Instant,
+    },
+    Verified,
+}
+
+struct StagedLocalEngine {
+    mpv: Mpv,
+    entry_loaded: bool,
+    playback_restarted: bool,
+    ended: Option<Result<(), String>>,
+    loaded_video: Option<VideoDimensions>,
+    verify_step: StagedVerifyStep,
+}
+
+fn drain_staged_lifecycle_events(staged: &mut StagedLocalEngine) -> Result<(), String> {
+    for event in staged.mpv.take_lifecycle_events() {
+        match event {
+            okp_mpv::MpvEvent::FileLoaded { video_dimensions } => {
+                staged.entry_loaded = true;
+                if staged.loaded_video.is_none() {
+                    staged.loaded_video = video_dimensions;
+                }
+            }
+            okp_mpv::MpvEvent::VideoReconfig { video_dimensions } => {
+                if video_dimensions.is_some() {
+                    staged.loaded_video = video_dimensions;
+                }
+            }
+            okp_mpv::MpvEvent::PlaybackRestart { .. } => {
+                staged.playback_restarted = true;
+            }
+            okp_mpv::MpvEvent::DecoderWarning { .. } => {
+                if staged.ended.is_none() {
+                    staged.ended =
+                        Some(Err("staged local target emitted decoder warning".to_owned()));
+                }
+            }
+            okp_mpv::MpvEvent::EndFile {
+                reason,
+                diagnostic_messages,
+                ..
+            } => {
+                if !staged.entry_loaded
+                    || matches!(
+                        reason,
+                        okp_mpv::EndFileReason::Error(_) | okp_mpv::EndFileReason::Eof
+                    )
+                {
+                    let detail = crate::reconcile::endfile_error(reason, &diagnostic_messages)
+                        .unwrap_or_else(|| format!("staged local target ended ({reason:?})"));
+                    if staged.ended.is_none() {
+                        staged.ended = Some(Err(detail));
+                    }
+                }
+            }
+            okp_mpv::MpvEvent::Shutdown if staged.ended.is_none() => {
+                staged.ended = Some(Err("staged headless engine shut down".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(Err(err)) = staged.ended.as_ref() {
+        return Err(err.clone());
+    }
+    Ok(())
+}
+
+fn start_staged_external_subs(
+    mpv: &Mpv,
+    preserved: &PreservedPlaybackState,
+) -> Result<StagedVerifyStep, String> {
+    let mut added_paths = Vec::new();
+    for path in &preserved.external_subtitles {
+        let current = mpv.observed_tracks();
+        let already_present = current.iter().any(|t| {
+            t.kind == okp_mpv::TrackKind::Subtitle
+                && t.external
+                && t.external_filename.as_deref() == Some(path.as_str())
+        });
+        if !already_present {
+            mpv.add_subtitle_file(Path::new(path))
+                .map_err(|error| format!("staged add_subtitle failed for {path}: {error}"))?;
+            added_paths.push(path.clone());
+        }
+    }
+    if !added_paths.is_empty() {
+        Ok(StagedVerifyStep::WaitingExternalSubs {
+            added_paths,
+            deadline: Instant::now() + Duration::from_secs(2),
+        })
+    } else {
+        start_staged_subtitle_selection(mpv, preserved)
+    }
+}
+
+fn start_staged_subtitle_selection(
+    mpv: &Mpv,
+    preserved: &PreservedPlaybackState,
+) -> Result<StagedVerifyStep, String> {
+    let (sub_tracks, observed_sec) = mpv.observed_tracks_and_secondary_subtitle();
+    let sub_candidates = track_descriptors(&sub_tracks, okp_mpv::TrackKind::Subtitle);
+    let primary_target =
+        match match_preserved_track_excluding(&preserved.subtitle_intent, &sub_candidates, &[]) {
+            Some(target_sub) => {
+                mpv.select_subtitle(target_sub)
+                    .map_err(|error| format!("staged select_subtitle failed: {error}"))?;
+                Some(target_sub)
+            }
+            None if matches!(preserved.subtitle_intent, SelectedTrackIntent::Match(_)) => {
+                return Err("staged primary subtitle track missing".to_owned());
+            }
+            None => None,
+        };
+    let exclude_primary: Vec<i64> = primary_target.flatten().into_iter().collect();
+    let secondary_target = match match_preserved_track_excluding(
+        &preserved.secondary_subtitle_intent,
+        &sub_candidates,
+        &exclude_primary,
+    ) {
+        Some(target_sec) => {
+            if observed_sec != target_sec {
+                mpv.select_secondary_subtitle(target_sec)
+                    .map_err(|error| format!("staged select_secondary_subtitle failed: {error}"))?;
+            }
+            Some(target_sec)
+        }
+        None if matches!(
+            preserved.secondary_subtitle_intent,
+            SelectedTrackIntent::Match(_)
+        ) =>
+        {
+            return Err("staged secondary subtitle track missing".to_owned());
+        }
+        None => None,
+    };
+    if primary_target.is_some() || secondary_target.is_some() {
+        Ok(StagedVerifyStep::WaitingSubtitleSelection {
+            primary_target,
+            secondary_target,
+            deadline: Instant::now() + Duration::from_millis(400),
+        })
+    } else {
+        Ok(StagedVerifyStep::Verified)
+    }
+}
+
 /// libmpv through `okp-mpv`.
 pub(crate) struct MpvEngine {
     /// The render context, behind its own lock so render calls never overlap.
@@ -316,6 +567,7 @@ pub(crate) struct MpvEngine {
     mpv_version: Option<String>,
     ffmpeg_version: Option<String>,
     normalization_requires_tags: bool,
+    allow_loopback_okpyt: bool,
     base_subtitle_position: Mutex<f64>,
     last_clearance: Mutex<Option<(f64, f64)>>,
     base_subtitle_margin: i64,
@@ -325,11 +577,17 @@ pub(crate) struct MpvEngine {
     /// for a draw.
     presentation: Mutex<PresentationMeter>,
     cache_scope: String,
+    observation_listener: Mutex<Option<ChangeListener>>,
     active_youtube_uris: Mutex<Vec<String>>,
+    active_youtube_stream_urls: Mutex<Vec<String>>,
+    retiring_youtube_uris: Mutex<Vec<String>>,
+    last_media_source: Mutex<Option<PathBuf>>,
+    staged_handoff: Mutex<Option<StagedLocalEngine>>,
 }
 
 impl Drop for MpvEngine {
     fn drop(&mut self) {
+        self.abort_staged_handoff();
         self.cancel_active_youtube_streams(false);
     }
 }
@@ -350,6 +608,25 @@ impl MpvEngine {
         config: &SessionConfig,
         hwdec: &str,
         startup_options: &[(String, String)],
+    ) -> Result<Self, String> {
+        Self::new_inner(config, hwdec, startup_options, cfg!(test))
+    }
+
+    #[cfg(feature = "loopback-fixtures")]
+    #[doc(hidden)]
+    pub(crate) fn new_with_loopback_okpyt(
+        config: &SessionConfig,
+        hwdec: &str,
+        startup_options: &[(String, String)],
+    ) -> Result<Self, String> {
+        Self::new_inner(config, hwdec, startup_options, true)
+    }
+
+    fn new_inner(
+        config: &SessionConfig,
+        hwdec: &str,
+        startup_options: &[(String, String)],
+        allow_loopback_okpyt: bool,
     ) -> Result<Self, String> {
         let mut options = engine_options(config);
         options.extend_from_slice(startup_options);
@@ -383,13 +660,19 @@ impl MpvEngine {
             mpv_version,
             ffmpeg_version,
             normalization_requires_tags,
+            allow_loopback_okpyt,
             base_subtitle_position: Mutex::new(base_subtitle_position),
             last_clearance: Mutex::new(None),
             base_subtitle_margin,
             subtitle_margin: Mutex::new(base_subtitle_margin),
             presentation: Mutex::new(PresentationMeter::from_env(Instant::now())),
             cache_scope: okp_core::sha256sums::sha256_hex(cache_scope_seed.as_bytes()),
+            observation_listener: Mutex::new(None),
             active_youtube_uris: Mutex::new(Vec::new()),
+            active_youtube_stream_urls: Mutex::new(Vec::new()),
+            retiring_youtube_uris: Mutex::new(Vec::new()),
+            last_media_source: Mutex::new(None),
+            staged_handoff: Mutex::new(None),
         })
     }
 
@@ -438,11 +721,11 @@ impl MpvEngine {
         }
         let target = match source.to_item() {
             PlaylistItem::Local(path) => {
-                self.mpv.set_media_source(Some(path.clone()));
+                self.set_tracked_media_source(Some(path.clone()));
                 path.to_string_lossy().into_owned()
             }
             PlaylistItem::Url(url) => {
-                self.mpv.set_media_source(None);
+                self.set_tracked_media_source(None);
                 if okp_core::jellyfin::is_direct_play(&url) {
                     // A missing edition has no trusted title until the stream
                     // callback rechecks it. Only a live retry ticket may reach
@@ -464,6 +747,27 @@ impl MpvEngine {
             .map_err(|error| error.to_string())
     }
 
+    fn set_tracked_media_source(&self, source: Option<PathBuf>) {
+        *self
+            .last_media_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = source.clone();
+        self.mpv.set_media_source(source);
+    }
+
+    fn drain_retiring_youtube_streams(&self) {
+        let retiring = {
+            let mut guard = self
+                .retiring_youtube_uris
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        if !retiring.is_empty() {
+            okp_core::youtube_stream::cancel_handoffs(&retiring);
+        }
+    }
+
     fn current_playback_fraction(&self) -> Option<f64> {
         let playback = self.mpv.observed_playback_state();
         let pos = playback.time_pos?;
@@ -473,6 +777,10 @@ impl MpvEngine {
     }
 
     fn cancel_active_youtube_streams(&self, save_position: bool) {
+        self.active_youtube_stream_urls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let uris = {
             let mut guard = self
                 .active_youtube_uris
@@ -490,9 +798,14 @@ impl MpvEngine {
                 okp_core::youtube_stream::cancel_handoffs(&uris);
             }
         }
+        self.drain_retiring_youtube_streams();
     }
 
-    fn replace_active_youtube_streams(&self, uris: Vec<String>) {
+    fn replace_active_youtube_streams(&self, uris: Vec<String>, stream_urls: Vec<String>) {
+        *self
+            .active_youtube_stream_urls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = stream_urls;
         let previous = {
             let mut guard = self
                 .active_youtube_uris
@@ -503,6 +816,7 @@ impl MpvEngine {
         if !previous.is_empty() {
             okp_core::youtube_stream::cancel_handoffs(&previous);
         }
+        self.drain_retiring_youtube_streams();
     }
 
     fn presentation(&self) -> std::sync::MutexGuard<'_, PresentationMeter> {
@@ -575,9 +889,9 @@ pub(crate) fn youtube_stream_options(startup: &[(String, String)]) -> Vec<(&'sta
     .collect()
 }
 
-fn is_okpyt_allowed_url(url: &str) -> bool {
+fn is_okpyt_allowed_url(url: &str, allow_loopback_okpyt: bool) -> bool {
     okp_core::youtube_stream::is_eligible_stream_url(url)
-        || (cfg!(test) && okp_core::youtube_stream::is_test_loopback_stream_url(url))
+        || (allow_loopback_okpyt && okp_core::youtube_stream::is_test_loopback_stream_url(url))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -590,21 +904,21 @@ fn resolved_engine_target(
     cache_scope: Option<&str>,
     mpv_version: Option<&str>,
     probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+    allow_loopback_okpyt: bool,
 ) -> (String, Vec<String>) {
-    let eligible_video = resolved.is_youtube_vod() && is_okpyt_allowed_url(&resolved.media_url);
+    let eligible_video = resolved.is_youtube_vod()
+        && is_okpyt_allowed_url(&resolved.media_url, allow_loopback_okpyt);
     let eligible_audio = resolved
         .audio_url
         .as_deref()
-        .is_none_or(is_okpyt_allowed_url);
+        .is_none_or(|url| is_okpyt_allowed_url(url, allow_loopback_okpyt));
     if eligible_video && eligible_audio {
         options.extend_from_slice(youtube_options);
         options.extend_from_slice(youtube_stream_options);
         let private = cache_scope.is_none();
-        let (probed_video, probed_audio) = if !private {
-            probed.map_or((None, None), |tracks| (tracks.video, tracks.audio))
-        } else {
-            (None, None)
-        };
+        let (probed_video, probed_audio) = probed
+            .filter(|tracks| !private || tracks.is_isolated())
+            .map_or((None, None), |tracks| (tracks.video, tracks.audio));
         let spec_cache_scope = cache_scope.map(str::to_owned);
         let resume_fraction = cache_scope
             .and(resume_from)
@@ -624,11 +938,12 @@ fn resolved_engine_target(
                 ext_hint: resolved.media_ext.clone(),
                 cache_scope: spec_cache_scope.clone(),
                 resume_fraction,
-                allow_test_loopback: cfg!(test),
+                allow_test_loopback: allow_loopback_okpyt,
             },
             probed_video,
         );
         if let Some(audio) = &resolved.audio_url {
+            okp_core::open_trace::mark("route okpyt split");
             if resolved.title.is_none() {
                 options.push(("force-media-title", "YouTube".to_owned()));
             }
@@ -649,7 +964,7 @@ fn resolved_engine_target(
                     ext_hint: resolved.audio_ext.clone(),
                     cache_scope: spec_cache_scope,
                     resume_fraction,
-                    allow_test_loopback: cfg!(test),
+                    allow_test_loopback: allow_loopback_okpyt,
                 },
                 probed_audio,
             );
@@ -660,11 +975,13 @@ fn resolved_engine_target(
             );
             return (target, vec![video_uri, audio_uri]);
         }
+        okp_core::open_trace::mark("route okpyt single");
         if resolved.title.is_none() {
             options.push(("force-media-title", "YouTube".to_owned()));
         }
         return (video_uri.clone(), vec![video_uri]);
     }
+    okp_core::open_trace::mark("route direct");
     if resolved.is_youtube_vod() {
         options.extend_from_slice(youtube_stream_options);
     }
@@ -724,6 +1041,33 @@ pub(crate) fn prepare_resolved_load(
     youtube_options: &[(&'static str, String)],
     youtube_stream_options: &[(&'static str, String)],
 ) -> ResolvedLoad {
+    prepare_resolved_load_with_loopback(
+        mpv,
+        resolved,
+        resume_from,
+        cache_scope,
+        mpv_version,
+        probed,
+        check_guest,
+        youtube_options,
+        youtube_stream_options,
+        cfg!(test),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_resolved_load_with_loopback(
+    mpv: &Mpv,
+    resolved: &ResolvedUrlStream,
+    resume_from: Option<f64>,
+    cache_scope: Option<&str>,
+    mpv_version: Option<&str>,
+    probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+    check_guest: bool,
+    youtube_options: &[(&'static str, String)],
+    youtube_stream_options: &[(&'static str, String)],
+    allow_loopback_okpyt: bool,
+) -> ResolvedLoad {
     let mut options: Vec<(&str, String)> = Vec::new();
     let (target, registered_uris) = resolved_engine_target(
         resolved,
@@ -734,6 +1078,7 @@ pub(crate) fn prepare_resolved_load(
         cache_scope,
         mpv_version,
         probed,
+        allow_loopback_okpyt,
     );
     // Pause is an entry option. Queueing it after loadfile can already
     // have sent samples from a refused guest stream to the audio output.
@@ -814,6 +1159,7 @@ impl Engine for MpvEngine {
             // immediate reopen (for example reopening a cached replay after close).
             Command::Close {} => {
                 self.cancel_active_youtube_streams(true);
+                self.set_tracked_media_source(None);
                 engine.stop_sync()
             }
             Command::SetPaused { paused } => engine.command_async_with_userdata(
@@ -960,7 +1306,7 @@ impl Engine for MpvEngine {
             uris: registered_uris,
             held,
             options,
-        } = prepare_resolved_load(
+        } = prepare_resolved_load_with_loopback(
             &self.mpv,
             resolved,
             resume_from,
@@ -970,10 +1316,19 @@ impl Engine for MpvEngine {
             check_guest,
             &self.youtube_options,
             &self.youtube_stream_options,
+            self.allow_loopback_okpyt,
         );
-        self.mpv.set_media_source(None);
+        self.set_tracked_media_source(None);
         if !registered_uris.is_empty() {
-            self.replace_active_youtube_streams(registered_uris);
+            let stream_urls = if registered_uris.len() == 2 {
+                match resolved.audio_url.as_ref() {
+                    Some(audio_url) => vec![resolved.media_url.clone(), audio_url.clone()],
+                    None => vec![resolved.media_url.clone()],
+                }
+            } else {
+                vec![resolved.media_url.clone()]
+            };
+            self.replace_active_youtube_streams(registered_uris, stream_urls);
         }
         okp_core::open_trace::mark("mpv loadfile");
         match self.mpv.load_with_file_options(&target, &options) {
@@ -985,11 +1340,483 @@ impl Engine for MpvEngine {
         }
     }
 
+    fn supports_local_handoff(&self) -> bool {
+        true
+    }
+
+    fn supports_local_preprobe(&self) -> bool {
+        true
+    }
+
+    fn youtube_foreground_demand(&self) -> bool {
+        let mut uris = self
+            .active_youtube_uris
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let retiring = self
+            .retiring_youtube_uris
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        uris.extend(retiring.iter().cloned());
+        okp_core::youtube_stream::handoff_activity(&uris).foreground_in_flight
+    }
+
+    fn live_handoff_position(&self) -> Option<f64> {
+        self.mpv
+            .playback_state()
+            .ok()
+            .and_then(|state| state.time_pos)
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .or_else(|| {
+                self.mpv
+                    .observed_playback_state()
+                    .time_pos
+                    .filter(|t| t.is_finite() && *t >= 0.0)
+            })
+    }
+
+    fn forward_local_handoff(&self, req: &LocalHandoffLoad) -> Result<Option<i64>, String> {
+        self.commit_staged_cutover(req)
+    }
+
+    fn commit_local_handoff(&self) {
+        self.drain_retiring_youtube_streams();
+    }
+
+    fn abandon_retiring_handoff(&self) {
+        self.drain_retiring_youtube_streams();
+    }
+
+    fn active_okpyt_targets(&self) -> Vec<(String, Option<String>)> {
+        let uris = self
+            .active_youtube_uris
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let urls = self
+            .active_youtube_stream_urls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        uris.into_iter()
+            .enumerate()
+            .map(|(idx, uri)| (uri, urls.get(idx).cloned()))
+            .collect()
+    }
+
+    fn commit_in_place_local_backings(
+        &self,
+        backings: Vec<okp_core::youtube_stream::VerifiedLocalStreamBacking>,
+        local_path: &Path,
+    ) -> okp_core::youtube_stream::CommitBackingsOutcome {
+        if !matches!(backings.len(), 1 | 2)
+            || (backings.len() == 2 && backings[0].uri() == backings[1].uri())
+        {
+            return okp_core::youtube_stream::CommitBackingsOutcome::Ineligible;
+        }
+        let uris_match = {
+            let active = self
+                .active_youtube_uris
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            active.len() == backings.len()
+                && active
+                    .iter()
+                    .all(|uri| backings.iter().any(|backing| backing.uri() == uri))
+                && backings
+                    .iter()
+                    .all(|backing| active.iter().any(|uri| uri == backing.uri()))
+        };
+        if !uris_match {
+            return okp_core::youtube_stream::CommitBackingsOutcome::Ineligible;
+        }
+        let outcome = okp_core::youtube_stream::commit_verified_local_backings(backings);
+        if matches!(
+            outcome,
+            okp_core::youtube_stream::CommitBackingsOutcome::Committed
+        ) {
+            self.abort_staged_handoff();
+            self.set_tracked_media_source(Some(local_path.to_path_buf()));
+        }
+        outcome
+    }
+
+    fn stage_local_handoff(&self, req: &LocalHandoffLoad) -> Result<(), String> {
+        self.abort_staged_handoff();
+        let file = open_regular_nofollow(&req.local_path)
+            .map_err(|error| format!("local staged file unusable: {error}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("local staged metadata unreadable: {error}"))?;
+        if !meta.file_type().is_file() || meta.len() == 0 {
+            return Err("local staged target is empty or not a regular file".to_owned());
+        }
+        drop(file);
+
+        let init_options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+            ("mute".to_owned(), "yes".to_owned()),
+            ("hr-seek".to_owned(), "yes".to_owned()),
+            ("audio-display".to_owned(), "no".to_owned()),
+            ("idle".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_headless_with_options(&init_options)
+            .map_err(|error| format!("staged headless libmpv init failed: {error}"))?;
+        mpv.start_event_pump_without_audio_devices();
+        let listener = self
+            .observation_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        mpv.set_observation_listener(listener);
+        let file_options = crate::local_handoff::build_file_local_options(req);
+        mpv.load_with_file_options(&req.local_path.to_string_lossy(), &file_options)
+            .map_err(|error| format!("staged headless load failed: {error}"))?;
+        *self
+            .staged_handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(StagedLocalEngine {
+            mpv,
+            entry_loaded: false,
+            playback_restarted: false,
+            ended: None,
+            loaded_video: None,
+            verify_step: StagedVerifyStep::NotStarted,
+        });
+        Ok(())
+    }
+
+    fn poll_staged_handoff(&self) -> Option<StagedHandoffSnapshot> {
+        let mut guard = self
+            .staged_handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let staged = guard.as_mut()?;
+        let _ = drain_staged_lifecycle_events(staged);
+        let playback = staged.mpv.observed_playback_state();
+        let dims = staged
+            .mpv
+            .observed_video_dimensions()
+            .or(staged.loaded_video);
+        let tracks = staged.mpv.observed_tracks();
+        let media_info = staged.mpv.observed_media_info();
+        let video_codec = crate::local_handoff::extract_video_codec(media_info.as_ref());
+        Some(StagedHandoffSnapshot {
+            entry_loaded: staged.entry_loaded,
+            playback_restarted: staged.playback_restarted,
+            ended: staged.ended.clone(),
+            duration: playback.duration.filter(|d| d.is_finite() && *d > 0.0),
+            video_height: dims.map(|d| i64::from(d.height)).filter(|h| *h > 0),
+            video_codec,
+            container_fps: playback
+                .container_fps
+                .filter(|fps| fps.is_finite() && *fps > 0.0),
+            tracks,
+        })
+    }
+
+    fn poll_staged_selection(&self, preserved: &PreservedPlaybackState) -> StagedSelectionPoll {
+        let mut guard = self
+            .staged_handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(staged) = guard.as_mut() else {
+            return StagedSelectionPoll::Failed("no active staged handoff engine".to_owned());
+        };
+
+        loop {
+            if let Err(reason) = drain_staged_lifecycle_events(staged) {
+                return StagedSelectionPoll::Failed(reason);
+            }
+
+            let step = std::mem::replace(&mut staged.verify_step, StagedVerifyStep::Verified);
+            match step {
+                StagedVerifyStep::NotStarted => {
+                    let initial_tracks = staged.mpv.observed_tracks();
+                    let audio_candidates =
+                        track_descriptors(&initial_tracks, okp_mpv::TrackKind::Audio);
+                    if preserved.active_has_audio && audio_candidates.is_empty() {
+                        staged.verify_step = StagedVerifyStep::NotStarted;
+                        return StagedSelectionPoll::Failed(
+                            "staged target is missing audio tracks".to_owned(),
+                        );
+                    }
+                    if let Some(ref intent) = preserved.audio_intent {
+                        match match_preserved_track_excluding(intent, &audio_candidates, &[]) {
+                            Some(target_audio) => {
+                                if let Err(error) = staged.mpv.select_audio(target_audio) {
+                                    staged.verify_step = StagedVerifyStep::NotStarted;
+                                    return StagedSelectionPoll::Failed(format!(
+                                        "staged select_audio failed: {error}"
+                                    ));
+                                }
+                                staged.verify_step = StagedVerifyStep::WaitingAudio {
+                                    target_audio,
+                                    deadline: Instant::now() + Duration::from_millis(400),
+                                };
+                            }
+                            None if matches!(intent, SelectedTrackIntent::Match(_)) => {
+                                staged.verify_step = StagedVerifyStep::NotStarted;
+                                return StagedSelectionPoll::Failed(
+                                    "staged audio track selection mismatch".to_owned(),
+                                );
+                            }
+                            None => match start_staged_external_subs(&staged.mpv, preserved) {
+                                Ok(next) => staged.verify_step = next,
+                                Err(reason) => {
+                                    staged.verify_step = StagedVerifyStep::NotStarted;
+                                    return StagedSelectionPoll::Failed(reason);
+                                }
+                            },
+                        }
+                    } else {
+                        match start_staged_external_subs(&staged.mpv, preserved) {
+                            Ok(next) => staged.verify_step = next,
+                            Err(reason) => {
+                                staged.verify_step = StagedVerifyStep::NotStarted;
+                                return StagedSelectionPoll::Failed(reason);
+                            }
+                        }
+                    }
+                }
+                StagedVerifyStep::WaitingAudio {
+                    target_audio,
+                    deadline,
+                } => {
+                    let current = staged.mpv.observed_tracks();
+                    let matched = match target_audio {
+                        Some(id) => current.iter().any(|t| {
+                            t.kind == okp_mpv::TrackKind::Audio && t.id == id && t.selected
+                        }),
+                        None => !current
+                            .iter()
+                            .any(|t| t.kind == okp_mpv::TrackKind::Audio && t.selected),
+                    };
+                    if matched {
+                        match start_staged_external_subs(&staged.mpv, preserved) {
+                            Ok(next) => staged.verify_step = next,
+                            Err(reason) => {
+                                staged.verify_step = StagedVerifyStep::WaitingAudio {
+                                    target_audio,
+                                    deadline,
+                                };
+                                return StagedSelectionPoll::Failed(reason);
+                            }
+                        }
+                    } else if Instant::now() >= deadline {
+                        staged.verify_step = StagedVerifyStep::WaitingAudio {
+                            target_audio,
+                            deadline,
+                        };
+                        return StagedSelectionPoll::Failed(
+                            "staged audio selection did not take effect".to_owned(),
+                        );
+                    } else {
+                        staged.verify_step = StagedVerifyStep::WaitingAudio {
+                            target_audio,
+                            deadline,
+                        };
+                        return StagedSelectionPoll::Pending;
+                    }
+                }
+                StagedVerifyStep::WaitingExternalSubs {
+                    added_paths,
+                    deadline,
+                } => {
+                    let current = staged.mpv.observed_tracks();
+                    let all_present = added_paths.iter().all(|path| {
+                        current.iter().any(|t| {
+                            t.kind == okp_mpv::TrackKind::Subtitle
+                                && t.external
+                                && t.external_filename.as_deref() == Some(path.as_str())
+                        })
+                    });
+                    if all_present {
+                        match start_staged_subtitle_selection(&staged.mpv, preserved) {
+                            Ok(next) => staged.verify_step = next,
+                            Err(reason) => {
+                                staged.verify_step = StagedVerifyStep::WaitingExternalSubs {
+                                    added_paths,
+                                    deadline,
+                                };
+                                return StagedSelectionPoll::Failed(reason);
+                            }
+                        }
+                    } else if Instant::now() >= deadline {
+                        staged.verify_step = StagedVerifyStep::WaitingExternalSubs {
+                            added_paths,
+                            deadline,
+                        };
+                        return StagedSelectionPoll::Failed(
+                            "staged external subtitle failed to become ready".to_owned(),
+                        );
+                    } else {
+                        staged.verify_step = StagedVerifyStep::WaitingExternalSubs {
+                            added_paths,
+                            deadline,
+                        };
+                        return StagedSelectionPoll::Pending;
+                    }
+                }
+                StagedVerifyStep::WaitingSubtitleSelection {
+                    primary_target,
+                    secondary_target,
+                    deadline,
+                } => {
+                    let (current_tracks, current_sec) =
+                        staged.mpv.observed_tracks_and_secondary_subtitle();
+                    let primary_ok = match primary_target {
+                        None => true,
+                        Some(Some(id)) => current_tracks.iter().any(|t| {
+                            t.kind == okp_mpv::TrackKind::Subtitle
+                                && t.id == id
+                                && t.selected
+                                && current_sec != Some(id)
+                        }),
+                        Some(None) => !current_tracks.iter().any(|t| {
+                            t.kind == okp_mpv::TrackKind::Subtitle
+                                && t.selected
+                                && current_sec != Some(t.id)
+                        }),
+                    };
+                    let secondary_ok = match secondary_target {
+                        None => true,
+                        Some(target_sec) => current_sec == target_sec,
+                    };
+                    if primary_ok && secondary_ok {
+                        staged.verify_step = StagedVerifyStep::Verified;
+                        return StagedSelectionPoll::Ready;
+                    } else if Instant::now() >= deadline {
+                        staged.verify_step = StagedVerifyStep::WaitingSubtitleSelection {
+                            primary_target,
+                            secondary_target,
+                            deadline,
+                        };
+                        return StagedSelectionPoll::Failed(
+                            "staged subtitle selection did not take effect".to_owned(),
+                        );
+                    } else {
+                        staged.verify_step = StagedVerifyStep::WaitingSubtitleSelection {
+                            primary_target,
+                            secondary_target,
+                            deadline,
+                        };
+                        return StagedSelectionPoll::Pending;
+                    }
+                }
+                StagedVerifyStep::Verified => {
+                    staged.verify_step = StagedVerifyStep::Verified;
+                    return StagedSelectionPoll::Ready;
+                }
+            }
+        }
+    }
+
+    fn abort_staged_handoff(&self) {
+        let mut guard = self
+            .staged_handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.take();
+    }
+
+    fn commit_staged_cutover(&self, req: &LocalHandoffLoad) -> Result<Option<i64>, String> {
+        self.drain_retiring_youtube_streams();
+        let active_uris = self
+            .active_youtube_uris
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !active_uris.is_empty() {
+            okp_core::youtube_stream::snapshot_warm_handoffs(
+                &active_uris,
+                self.current_playback_fraction(),
+            );
+        }
+        // Drop the staged handle now so OS pagecache keeps local pages warm for cutover.
+        self.abort_staged_handoff();
+
+        let options = crate::local_handoff::build_file_local_options(req);
+        let moved_uris = {
+            let mut active = self
+                .active_youtube_uris
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *active)
+        };
+        let prev_stream_urls = std::mem::take(
+            &mut *self
+                .active_youtube_stream_urls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if !moved_uris.is_empty() {
+            *self
+                .retiring_youtube_uris
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = moved_uris;
+        }
+        let prev_source = self
+            .last_media_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+
+        let observed = self.mpv.observed_playback_state();
+        if observed.paused != req.paused {
+            let _ = self.mpv.set_paused(req.paused);
+        }
+        let target_speed = req.speed.clamp(0.25, 4.0);
+        if observed
+            .speed
+            .is_none_or(|current| (current - target_speed).abs() > 1e-4)
+        {
+            let _ = self.mpv.set_speed(target_speed);
+        }
+
+        self.set_tracked_media_source(Some(req.local_path.clone()));
+        match self
+            .mpv
+            .load_with_file_options(&req.local_path.to_string_lossy(), &options)
+        {
+            Ok(entry) => Ok(entry),
+            Err(error) => {
+                let restored = {
+                    let mut retiring = self
+                        .retiring_youtube_uris
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    std::mem::take(&mut *retiring)
+                };
+                if !restored.is_empty() {
+                    let mut active = self
+                        .active_youtube_uris
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if active.is_empty() {
+                        *active = restored;
+                        *self
+                            .active_youtube_stream_urls
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = prev_stream_urls;
+                    } else {
+                        okp_core::youtube_stream::cancel_handoffs(&restored);
+                    }
+                }
+                self.set_tracked_media_source(prev_source);
+                Err(error.to_string())
+            }
+        }
+    }
+
     fn youtube_handoff_refusal(&self) -> Option<u16> {
         let uris = self
             .active_youtube_uris
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         if uris.is_empty() {
             return None;
         }
@@ -1070,6 +1897,32 @@ impl Engine for MpvEngine {
         self.mpv
             .set_ab_loop(start, end)
             .map_err(|error| error.to_string())
+    }
+
+    fn set_ab_loop_points(&self, a: Option<f64>, b: Option<f64>) -> Result<(), String> {
+        match (a, b) {
+            (Some(start), Some(end)) => self
+                .mpv
+                .set_ab_loop(start, end)
+                .map_err(|error| error.to_string()),
+            (Some(start), None) => {
+                self.mpv
+                    .command_async_with_userdata(&["set", "ab-loop-b", "no"], 0)
+                    .map_err(|error| error.to_string())?;
+                self.mpv
+                    .command_async_with_userdata(&["set", "ab-loop-a", &format!("{start:.6}")], 0)
+                    .map_err(|error| error.to_string())
+            }
+            (None, Some(end)) => {
+                self.mpv
+                    .command_async_with_userdata(&["set", "ab-loop-a", "no"], 0)
+                    .map_err(|error| error.to_string())?;
+                self.mpv
+                    .command_async_with_userdata(&["set", "ab-loop-b", &format!("{end:.6}")], 0)
+                    .map_err(|error| error.to_string())
+            }
+            (None, None) => self.mpv.clear_ab_loop().map_err(|error| error.to_string()),
+        }
     }
 
     fn clear_ab_loop(&self) -> Result<AbLoopState, String> {
@@ -1171,6 +2024,7 @@ impl Engine for MpvEngine {
             audio_output.normalization = audio_output.replaygain;
         }
         let media = engine.observed_media_info();
+        let video_codec = crate::local_handoff::extract_video_codec(media.as_ref());
         let video_transfer = media
             .as_ref()
             .and_then(|info| {
@@ -1186,11 +2040,13 @@ impl Engine for MpvEngine {
             subtitle_scale: Some(engine.observed_subtitle_scale()),
             secondary_subtitle_id,
             buffering: diagnostics.paused_for_cache,
+            seeking: diagnostics.seeking,
             waiting_for_playback: diagnostics.seeking || diagnostics.core_idle,
             buffering_percent: diagnostics.cache_buffering_state,
             tracks,
             chapters: engine.observed_chapters(),
             title: media.map(|info| info.title),
+            video_codec,
             video_decoder: diagnostics.hwdec_current,
             video_transfer,
             video: engine.observed_video_dimensions(),
@@ -1236,6 +2092,10 @@ impl Engine for MpvEngine {
     }
 
     fn set_listener(&self, listener: Option<ChangeListener>) {
+        *self
+            .observation_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = listener.clone();
         self.mpv.set_observation_listener(listener);
     }
 
@@ -1496,6 +2356,7 @@ mod tests {
             None,
             Some("mpv 0.41.0"),
             None,
+            false,
         );
         assert!(target.starts_with("edl://"));
         assert!(target.contains("okpyt://"));
@@ -1518,6 +2379,7 @@ mod tests {
                 None,
                 version,
                 None,
+                false,
             );
             okp_core::youtube_stream::cancel_handoffs(&uris);
             assert!(!options.iter().any(|(k, _)| *k == "load-unsafe-playlists"));
@@ -1537,6 +2399,7 @@ mod tests {
             Some("scope-a"),
             Some("mpv 0.41.0"),
             None,
+            false,
         );
         assert_eq!(hls_target, hls.media_url);
         assert!(hls_uris.is_empty());
@@ -1562,11 +2425,53 @@ mod tests {
             Some("scope-a"),
             Some("mpv 0.41.0"),
             None,
+            false,
         );
         assert!(arb_uris.is_empty());
         assert!(!arb_target.contains("okpyt://"));
         assert!(!options.iter().any(|(k, _)| *k == "load-unsafe-playlists"));
         assert!(!options.iter().any(|(k, _)| *k == "demuxer-lavf-o"));
+    }
+
+    #[test]
+    fn loopback_okpyt_requires_explicit_allow_flag() {
+        let loopback = okp_core::url_resolver::parse_yt_dlp_json(
+            r#"{"duration":60,"url":"http://127.0.0.1:4567/vod.mp4"}"#,
+            "https://youtu.be/fixture0002",
+        )
+        .unwrap();
+        let cache = youtube_cache_options(&[]);
+        let stream = youtube_stream_options(&[]);
+        let mut options = Vec::new();
+        let (prod_target, prod_uris) = resolved_engine_target(
+            &loopback,
+            &cache,
+            &stream,
+            &mut options,
+            None,
+            Some("scope-a"),
+            Some("mpv 0.41.0"),
+            None,
+            false,
+        );
+        assert!(prod_uris.is_empty());
+        assert!(!prod_target.starts_with("okpyt://"));
+
+        options.clear();
+        let (test_target, test_uris) = resolved_engine_target(
+            &loopback,
+            &cache,
+            &stream,
+            &mut options,
+            None,
+            Some("scope-a"),
+            Some("mpv 0.41.0"),
+            None,
+            true,
+        );
+        assert_eq!(test_uris.len(), 1);
+        assert!(test_target.starts_with("okpyt://"));
+        okp_core::youtube_stream::cancel_handoffs(&test_uris);
     }
 }
 

@@ -416,14 +416,14 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
     })
 }
 
-fn parse_content_length(format: &Value) -> Option<u64> {
+pub(crate) fn parse_content_length(format: &Value) -> Option<u64> {
     format
         .get("contentLength")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter(|len| *len > 0)
 }
 
-fn mime_container_ext(mime: &str) -> Option<String> {
+pub(crate) fn mime_container_ext(mime: &str) -> Option<String> {
     match mime.split(';').next()?.trim() {
         "video/mp4" => Some("mp4".to_owned()),
         "video/webm" => Some("webm".to_owned()),
@@ -433,7 +433,7 @@ fn mime_container_ext(mime: &str) -> Option<String> {
     }
 }
 
-fn is_hdr_format(format: &Value) -> bool {
+pub(crate) fn is_hdr_format(format: &Value) -> bool {
     format
         .pointer("/colorInfo/transferCharacteristics")
         .and_then(Value::as_str)
@@ -445,7 +445,7 @@ fn is_hdr_format(format: &Value) -> bool {
         })
 }
 
-fn video_codec_tier(format: &Value, mime: &str) -> u8 {
+pub(crate) fn video_codec_tier(format: &Value, mime: &str) -> u8 {
     let codecs = mime
         .split(';')
         .find_map(|part| part.trim().strip_prefix("codecs="))
@@ -469,7 +469,7 @@ fn video_codec_tier(format: &Value, mime: &str) -> u8 {
     }
 }
 
-fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
+pub(crate) fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
     let rest = url.strip_prefix("https://")?;
     let (host, _) = rest.split_once('/')?;
     (host_matches_domain(host, domain)

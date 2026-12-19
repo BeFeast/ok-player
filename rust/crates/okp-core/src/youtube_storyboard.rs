@@ -67,6 +67,18 @@ pub struct Storyboard {
     sheets: Vec<Sheet>,
 }
 
+pub(crate) struct StoryboardFormat<'a> {
+    pub format_id: Option<&'a str>,
+    pub protocol: Option<&'a str>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub columns: Option<u64>,
+    pub rows: Option<u64>,
+    pub fps: Option<f64>,
+    pub fragments_len: usize,
+    pub fragment_url: Box<dyn Fn(usize) -> Option<&'a str> + 'a>,
+}
+
 #[derive(Clone, PartialEq)]
 struct Sheet {
     url: String,
@@ -113,45 +125,69 @@ impl Storyboard {
     }
 
     pub(crate) fn parse(page: &str, entry: &Value, chapters: &[ResolvedChapter]) -> Option<Self> {
+        let formats = entry.get("formats")?.as_array()?;
+        let duration = entry.get("duration").and_then(Value::as_f64);
+        Self::parse_iter(
+            page,
+            duration,
+            chapters,
+            formats.iter().filter_map(|format| {
+                let fragments = format.get("fragments")?.as_array()?;
+                Some(StoryboardFormat {
+                    format_id: format.get("format_id").and_then(Value::as_str),
+                    protocol: format.get("protocol").and_then(Value::as_str),
+                    width: format.get("width").and_then(Value::as_u64),
+                    height: format.get("height").and_then(Value::as_u64),
+                    columns: format.get("columns").and_then(Value::as_u64),
+                    rows: format.get("rows").and_then(Value::as_u64),
+                    fps: format.get("fps").and_then(Value::as_f64),
+                    fragments_len: fragments.len(),
+                    fragment_url: Box::new(move |idx| {
+                        fragments.get(idx).and_then(|f| f["url"].as_str())
+                    }),
+                })
+            }),
+        )
+    }
+
+    pub(crate) fn parse_iter<'a>(
+        page: &str,
+        duration: Option<f64>,
+        chapters: &[ResolvedChapter],
+        formats: impl Iterator<Item = StoryboardFormat<'a>>,
+    ) -> Option<Self> {
         if chapters.is_empty() {
             return None;
         }
         let id = youtube_video_id(page)?;
         let prefix = format!("https://i.ytimg.com/sb/{id}/");
-        let duration = entry.get("duration").and_then(Value::as_f64);
-        entry
-            .get("formats")?
-            .as_array()?
-            .iter()
-            .filter_map(|format| Self::rendition(format, &prefix, chapters, duration))
+        formats
+            .filter_map(|format| Self::rendition(&format, &prefix, chapters, duration))
             // Prefer 160 px (2x at 80 pt) over a large set of high-resolution sheets.
             .min_by_key(|s| (s.width.abs_diff(160), s.sheets.len()))
     }
 
     fn rendition(
-        format: &Value,
+        format: &StoryboardFormat<'_>,
         prefix: &str,
         chapters: &[ResolvedChapter],
         duration: Option<f64>,
     ) -> Option<Self> {
-        if !format.get("format_id")?.as_str()?.starts_with("sb")
-            || format.get("protocol")?.as_str()? != "mhtml"
-        {
+        if !format.format_id?.starts_with("sb") || format.protocol? != "mhtml" {
             return None;
         }
-        let dimension = |field: &str, max: u32| {
-            let n = u32::try_from(format.get(field)?.as_u64()?).ok()?;
+        let dimension = |raw: Option<u64>, max: u32| {
+            let n = u32::try_from(raw?).ok()?;
             (1..=max).contains(&n).then_some(n)
         };
-        let width = dimension("width", 320)?;
-        let height = dimension("height", 180)?;
-        let columns = dimension("columns", 32)?;
-        let rows = dimension("rows", 32)?;
-        let fps = format.get("fps")?.as_f64()?;
+        let width = dimension(format.width, 320)?;
+        let height = dimension(format.height, 180)?;
+        let columns = dimension(format.columns, 32)?;
+        let rows = dimension(format.rows, 32)?;
+        let fps = format.fps?;
         if !fps.is_finite() || fps <= 0.0 {
             return None;
         }
-        let fragments = format.get("fragments")?.as_array()?;
         let mut groups = BTreeMap::new();
         for (index, chapter) in chapters.iter().take(MAX_FRAMES).enumerate() {
             let end = chapters.get(index + 1).map(|next| next.start).or(duration);
@@ -159,10 +195,13 @@ impl Storyboard {
                 continue;
             };
             let sheet = frame / (columns * rows);
-            let Some(url) = fragments
-                .get(sheet as usize)
-                .and_then(|f| f["url"].as_str())
-            else {
+            let idx = sheet as usize;
+            let url = if idx < format.fragments_len {
+                (format.fragment_url)(idx)
+            } else {
+                None
+            };
+            let Some(url) = url else {
                 continue;
             };
             if !url.starts_with(prefix) || url.len() > 4096 || url.chars().any(char::is_whitespace)

@@ -1476,6 +1476,19 @@ impl Mpv {
         this.initialize()
     }
 
+    /// Create a headless libmpv handle (`vo=null`, `hwdec=no`) and disable
+    /// scripting hooks (`load-scripts`, `ytdl`) when the runtime exposes them.
+    /// Bundled no-Lua runtimes (such as macOS) omit those options, so a missing
+    /// option means the hook is already absent.
+    pub fn new_headless_with_options(options: &[(String, String)]) -> Result<Self, MpvError> {
+        let mut this = Self::new_uninitialized()?;
+        this.configure_before_initialize("no", "null", options)?;
+        for name in ["load-scripts", "ytdl"] {
+            this.set_option_if_supported(name, "no")?;
+        }
+        this.initialize()
+    }
+
     /// Ask this libmpv build to parse options on an isolated handle. The caller
     /// must screen the option names before passing them here.
     pub fn validate_advanced_options(
@@ -5815,5 +5828,37 @@ mod tests {
             "expected observed subtitle scale near 1.35, got {}",
             mpv.observed_subtitle_scale()
         );
+    }
+
+    #[test]
+    fn new_headless_with_options_uses_null_vo_and_disables_supported_scripting() {
+        let options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+            ("audio-display".to_owned(), "no".to_owned()),
+            ("idle".to_owned(), "yes".to_owned()),
+        ];
+        let mpv = Mpv::new_headless_with_options(&options)
+            .expect("headless handle must initialize even when scripting options are absent");
+        let reader = RawReader::new(mpv.handle);
+        assert_eq!(
+            reader.get_string("vo").ok().flatten().as_deref(),
+            Some("null")
+        );
+        assert_eq!(
+            reader.get_string("ao").ok().flatten().as_deref(),
+            Some("null")
+        );
+        assert_eq!(
+            reader.get_string("hwdec").ok().flatten().as_deref(),
+            Some("no")
+        );
+        // When this libmpv build includes Lua scripting, both hooks are turned off.
+        if let Ok(Some(ytdl)) = reader.get_string("ytdl") {
+            assert_eq!(ytdl, "no");
+        }
+        if let Ok(Some(load_scripts)) = reader.get_string("load-scripts") {
+            assert_eq!(load_scripts, "no");
+        }
     }
 }

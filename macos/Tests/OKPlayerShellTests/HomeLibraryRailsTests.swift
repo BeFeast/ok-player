@@ -234,6 +234,205 @@ final class HomeLibraryRailsTests: XCTestCase {
     }
 
     @MainActor
+    func testMusicKeepsPlayingCoverAndReusesRecentlyViewedAlbumsUnderPressure() throws {
+        _ = NSApplication.shared
+        let root = try node("music", "CollectionFolder", collection: "music")
+        let albums = try (0..<200).map { number in
+            try JSONDecoder().decode(JellyfinNode.self, from: Data("""
+            {"id":"a\(number)","kind":"MusicAlbum","title":"Album \(number)","folder":true,"artwork":true,"artworkTag":"v1"}
+            """.utf8))
+        }
+        let song = try node("track", "Audio")
+        let bytes = try XCTUnwrap(CatalogueSamples.data.posters.values.first?.tiffRepresentation)
+        var counts: [String: Int] = [:]
+        let catalogue = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(libraries: [root]))
+            case "resume", "history", "recent": reply(JellyfinReply(items: []))
+            case "children": reply(JellyfinReply(entries: request["parent"] as? String == root.id ? albums : [song]))
+            case "playmusic": reply(JellyfinReply(stream: "okpjellyfin://fixture/Track.flac"))
+            case "artworks":
+                var images: [String: Data] = [:]
+                for id in request["ids"] as? [String] ?? [] {
+                    counts[id, default: 0] += 1
+                    images[id] = bytes
+                }
+                reply(JellyfinReply(images: images))
+            case "logout": reply(JellyfinReply())
+            default: XCTFail("Unexpected request")
+            }
+        }
+        catalogue.musicSession.decoder = decoder
+        catalogue.connect(password: "fixture")
+        catalogue.openLibrary(root)
+        catalogue.albumAppeared(albums[0])
+        catalogue.playMusic(albums[0], from: nil)
+        try decoder.advance(to: 1)
+        XCTAssertTrue(catalogue.musicAlbum === albums[0])
+        let playing = try XCTUnwrap(catalogue.posters["a0"])
+        for album in albums[1...95] { catalogue.albumAppeared(album) }
+        let revisited = try XCTUnwrap(catalogue.posters["a1"])
+        catalogue.albumAppeared(albums[1])
+        for album in albums[96...98] { catalogue.albumAppeared(album) }
+        XCTAssertTrue(catalogue.posters["a0"] === playing)
+        XCTAssertTrue(catalogue.posters["a1"] === revisited)
+        XCTAssertNil(catalogue.posters["a2"])
+        XCTAssertEqual(counts["a1"], 1)
+        for album in albums[99...] { catalogue.albumAppeared(album) }
+        XCTAssertEqual(catalogue.posters.count, 96)
+        XCTAssertTrue(catalogue.posters["a0"] === playing)
+        XCTAssertEqual(counts["a0"], 1)
+        catalogue.musicSession.stop()
+        catalogue.albumAppeared(albums[1])
+        XCTAssertNil(catalogue.posters["a0"])
+        XCTAssertEqual(counts["a1"], 2)
+        catalogue.signOut()
+        catalogue.albumAppeared(albums[0])
+        XCTAssertTrue(catalogue.posters.isEmpty)
+        XCTAssertEqual(counts["a0"], 1)
+    }
+
+    @MainActor
+    func testMissingVisibleArtRetriesOnceButReleasedCardsDoNotReload() throws {
+        let root = try node("music", "CollectionFolder", collection: "music")
+        let data = try XCTUnwrap(CatalogueSamples.data.posters.values.first?.tiffRepresentation)
+        var counts: [String: Int] = [:]
+        let catalogue = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(libraries: [root]))
+            case "resume", "history", "recent": reply(JellyfinReply(items: []))
+            case "artworks":
+                var images: [String: Data] = [:]
+                for id in request["ids"] as? [String] ?? [] {
+                    counts[id, default: 0] += 1
+                    if id == "transient", counts[id] == 2 { images[id] = data }
+                }
+                reply(JellyfinReply(images: images))
+            default: XCTFail("Unexpected request")
+            }
+        }
+        catalogue.connect(password: "fixture")
+        for id in ["transient", "permanent", "gone"] {
+            let owner = UUID()
+            catalogue.setPresentedPoster(id, owner: owner)
+            catalogue.posterAppeared(movie(id, artwork: true))
+            if id == "gone" { catalogue.setPresentedPoster(nil, owner: owner) }
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(1.2))
+        XCTAssertEqual(counts, ["transient": 2, "permanent": 2, "gone": 1])
+        XCTAssertNotNil(catalogue.posters["transient"])
+        XCTAssertNil(catalogue.posters["permanent"])
+    }
+
+    @MainActor
+    func testHiddenHomeDoesNotThrashOnEvictionAndReloadsWhenShownAgain() throws {
+        _ = NSApplication.shared
+        let root = try node("cinema", "CollectionFolder", collection: "movies")
+        let continuing = (0..<6).map { movie("resume-\($0)") }
+        let sample = CatalogueSamples.data
+        let films = Array(sample.movies.prefix(6))
+        var images: [String: Data] = [:]
+        for film in films {
+            let tiff = try XCTUnwrap(sample.posters[film.id]?.tiffRepresentation)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+            images[film.id] = try XCTUnwrap(bitmap.representation(using: .jpeg, properties: [:]))
+        }
+        let fillerData = try XCTUnwrap(images[films[0].id])
+        let ids = films.map(\.id)
+        var requestCounts: [String: Int] = [:]
+        let catalogue = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(libraries: [root]))
+            case "history": reply(JellyfinReply(items: []))
+            case "resume": reply(JellyfinReply(items: continuing))
+            case "recent": reply(JellyfinReply(items: films))
+            case "artworks":
+                let batch = request["ids"] as? [String] ?? []
+                var result: [String: Data] = [:]
+                for id in batch {
+                    requestCounts[id, default: 0] += 1
+                    if let data = images[id] {
+                        result[id] = data
+                    } else if id.hasPrefix("evict-") {
+                        result[id] = fillerData
+                    }
+                }
+                let answer = JellyfinReply(images: result)
+                DispatchQueue.main.async { reply(answer) }
+            case "logout": reply(JellyfinReply())
+            default: XCTFail("Unexpected request")
+            }
+        }
+        catalogue.connect(password: "fixture")
+
+        var controls: [String: HistoryControl] = [:]
+        let frame = NSRect(x: 0, y: 0, width: 1178, height: 380)
+        func makeView(active: Bool) -> AnyView {
+            AnyView(
+                HomeLibraryRails(library: catalogue, width: frame.width,
+                                 openLibrary: { XCTFail("Loading a poster must not open the library") },
+                                 active: active)
+                    .coordinateSpace(name: "history-surface")
+                    .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 }
+            )
+        }
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let surface = PaletteSurface(fill: .canvas)
+        surface.frame = frame
+        window.contentView = surface
+        let host = NSHostingView(rootView: makeView(active: true))
+        host.sizingOptions = []
+        host.frame = frame
+        surface.addSubview(host)
+        func settle(_ ready: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(4)
+            repeat {
+                surface.layoutSubtreeIfNeeded()
+                surface.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while !ready() && Date() < deadline
+            return ready()
+        }
+
+        // Initial load while Home is visible.
+        XCTAssertTrue(settle { ids.allSatisfy { controls["home.poster:" + $0] != nil } })
+        XCTAssertTrue(ids.allSatisfy { requestCounts[$0] == 1 })
+
+        // Other surfaces can fill the cache while these cards stay on screen.
+        for index in 0..<110 {
+            catalogue.posterAppeared(movie("evict-live-\(index)", artwork: true))
+        }
+        XCTAssertTrue(settle { catalogue.posters["evict-live-109"] != nil })
+        XCTAssertEqual(catalogue.posters.count, 96)
+        XCTAssertTrue(ids.allSatisfy { catalogue.posters[$0] != nil && requestCounts[$0] == 1 })
+
+        // Hide Home (simulating HistoryIntegration.shelfView.isHidden = true while browsing Movies).
+        host.rootView = makeView(active: false)
+        surface.layoutSubtreeIfNeeded()
+        surface.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        // Evict all 6 Home movie posters past the 96-poster memory limit.
+        for index in 0..<97 {
+            catalogue.posterAppeared(movie("evict-\(index)", artwork: true))
+        }
+        XCTAssertTrue(settle { (requestCounts["evict-96"] ?? 0) == 1 && ids.allSatisfy { catalogue.posters[$0] == nil } })
+        // While Home is hidden, zero background re-fetches of Home movies should occur.
+        XCTAssertTrue(ids.allSatisfy { requestCounts[$0] == 1 })
+
+        // Return to Home without unmounting HomeLibraryRails.
+        host.rootView = makeView(active: true)
+        XCTAssertTrue(settle { ids.allSatisfy { controls["home.poster:" + $0] != nil && controls["home.movieFallback:" + $0] == nil } })
+        XCTAssertTrue(ids.allSatisfy { requestCounts[$0] == 2 })
+        XCTAssertTrue(ids.allSatisfy { catalogue.posters[$0] != nil })
+    }
+
+    @MainActor
     func testMountedHomeUsesOnlySeenPhotosAndOpensDetailsWithoutStartingPlayback() throws {
         _ = NSApplication.shared
         try connect()

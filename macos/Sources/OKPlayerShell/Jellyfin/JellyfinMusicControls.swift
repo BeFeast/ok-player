@@ -107,7 +107,6 @@ struct MusicTransport: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(PaletteRole.surface.swiftUI)
         .overlay(alignment: .top) { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 1) }
-        .onAppear { library.albumAppeared(album) }
     }
 
     private var current: some View {
