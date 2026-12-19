@@ -3273,6 +3273,7 @@ fn history_empty_page(
 ) -> gtk::Box {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     page.add_css_class("okp-history-empty-page");
+    page.set_valign(gtk::Align::Center);
     page.set_hexpand(true);
     let card = history_empty_state(cleared);
     card.add_css_class("is-roomy");
@@ -3315,6 +3316,9 @@ fn history_state_card(icon_name: &str, title: &str, body: &str) -> gtk::Box {
     card.set_halign(gtk::Align::Center);
     let icon_wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
     icon_wrap.add_css_class("okp-history-state-icon-wrap");
+    // Keep the centered glyph expanding inside the square, not into the whole viewport.
+    icon_wrap.set_vexpand(false);
+    icon_wrap.set_valign(gtk::Align::Center);
     icon_wrap.set_size_request(54, 54);
     icon_wrap.set_halign(gtk::Align::Center);
     let icon = gtk::Image::from_icon_name(icon_name);
@@ -3613,6 +3617,23 @@ impl HistoryPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn history_icon_stays_square_in_a_tall_viewport() {
+        crate::tests::on_gtk_thread(|| {
+            let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let card = history_empty_state(false);
+            card.add_css_class("is-roomy");
+            page.append(&card);
+            let tile = card.first_child().expect("empty history graphic");
+            for height in [480, 1000] {
+                page.allocate(900, height, -1, None);
+                assert!(tile.width() >= 54);
+                assert_eq!(tile.width(), tile.height());
+            }
+        });
+    }
 
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
