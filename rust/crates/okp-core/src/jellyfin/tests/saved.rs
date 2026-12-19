@@ -247,6 +247,65 @@ fn missing_row_keeps_its_place_and_retries_only_the_visible_pinned_edition() {
 }
 
 #[test]
+fn an_edition_removed_after_play_turns_into_a_retry_row_instead_of_a_dead_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let hidden = {
+        let mut row: Value = serde_json::from_slice(&page("original")).unwrap();
+        row["Items"][0]["Tags"] = json!(["Adult"]);
+        serde_json::to_vec(&row).unwrap()
+    };
+    let (address, calls) = serve_with_headers(vec![
+        (200, account(), ""),
+        (200, br#"{"Items":[]}"#.to_vec(), ""), // UserViews
+        (200, page("original"), ""),            // Play: the edition is still there
+        (200, playback_info("remastered"), ""), // automatic advance: only it is gone
+        (200, hidden, ""),                      // Retry while hidden: fail closed
+        (200, page("original"), ""),            // Retry once it is back
+        (200, playback_info("original"), ""),
+        (206, vec![3], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    let profile = request(&mut client, settings)["playlistProfile"].clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"original"});
+    let batch = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":[pin]}),
+    );
+    let stream = batch["playlistStreams"][0].as_str().unwrap();
+    assert!(!is_unavailable_playlist_stream(stream));
+    assert_eq!(direct_play_title(stream).as_deref(), Some("A Night at Sea"));
+    assert_eq!(
+        request(
+            &mut client,
+            json!({"action":"activateplaylist","batch":batch["playlistBatch"]})
+        ),
+        json!({})
+    );
+    // The decoder reaches the row after the server replaced its edition.
+    assert!(DirectStream::open(stream).is_none());
+    assert!(is_saved_playlist_stream(stream));
+    assert!(is_unavailable_playlist_stream(stream));
+    assert_eq!(direct_play_title(stream), None);
+    // Retry rechecks membership: a hidden row still grants nothing.
+    assert!(DirectStream::open(stream).is_none());
+    assert!(is_unavailable_playlist_stream(stream));
+    // Retry plays only the original edition once it is visible again.
+    let _reader = DirectStream::open(stream).unwrap();
+    assert!(!is_unavailable_playlist_stream(stream));
+    assert_eq!(direct_play_title(stream).as_deref(), Some("A Night at Sea"));
+    let log = calls.join().unwrap();
+    assert!(log[3].line.contains("PlaybackInfo"));
+    for index in [4, 5] {
+        assert!(log[index].line.contains(&format!("ids={ID}")));
+    }
+    assert!(log[6].line.contains("PlaybackInfo"));
+    assert!(log[7].line.contains("mediaSourceId=original"));
+}
+
+#[test]
 fn malformed_or_failed_lookup_never_issues_retry_tickets() {
     let dir = tempfile::tempdir().unwrap();
     let (address, calls) = serve(vec![

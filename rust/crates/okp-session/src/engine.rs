@@ -1455,16 +1455,14 @@ impl Engine for MpvEngine {
         drop(file);
 
         let init_options = [
-            ("vo".to_owned(), "null".to_owned()),
             ("ao".to_owned(), "null".to_owned()),
             ("pause".to_owned(), "yes".to_owned()),
             ("mute".to_owned(), "yes".to_owned()),
-            ("ytdl".to_owned(), "no".to_owned()),
             ("hr-seek".to_owned(), "yes".to_owned()),
             ("audio-display".to_owned(), "no".to_owned()),
             ("idle".to_owned(), "yes".to_owned()),
         ];
-        let mut mpv = Mpv::new_with_options("no", &init_options)
+        let mut mpv = Mpv::new_headless_with_options(&init_options)
             .map_err(|error| format!("staged headless libmpv init failed: {error}"))?;
         mpv.start_event_pump_without_audio_devices();
         let listener = self

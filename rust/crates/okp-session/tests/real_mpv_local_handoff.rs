@@ -205,10 +205,18 @@ fn fixtures() -> &'static MediaFixtures {
 }
 
 fn run_ffmpeg(args: &[&str]) {
-    let output = std::process::Command::new("ffmpeg")
+    let ffmpeg = std::env::var_os("OKP_VERIFY_FFMPEG")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("ffmpeg"));
+    let output = std::process::Command::new(&ffmpeg)
         .args(args)
         .output()
-        .expect("ffmpeg must be installed on the test host");
+        .unwrap_or_else(|err| {
+            panic!(
+                "ffmpeg ({}) must be installed on the test host: {err}",
+                ffmpeg.to_string_lossy()
+            )
+        });
     assert!(
         output.status.success(),
         "ffmpeg failed: {}",
@@ -609,17 +617,56 @@ where
 }
 
 fn has_open_fd_in(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        if let Ok(target) = fs::read_link(entry.path())
-            && target.starts_with(dir)
-        {
-            return true;
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            if let Ok(target) = fs::read_link(entry.path())
+                && (target.starts_with(dir) || target.starts_with(&canonical))
+            {
+                return true;
+            }
         }
+        false
     }
-    false
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CStr, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(entries) = fs::read_dir("/dev/fd") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<libc::c_int>().ok())
+            else {
+                continue;
+            };
+            let mut buf: [libc::c_char; libc::PATH_MAX as usize] = [0; libc::PATH_MAX as usize];
+            // SAFETY: F_GETPATH writes a NUL-terminated path of at most PATH_MAX bytes into buf.
+            if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != -1 {
+                *buf.last_mut().expect("non-empty path buffer") = 0;
+                // SAFETY: buf is NUL-terminated above.
+                let bytes = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_bytes();
+                let target = Path::new(OsStr::from_bytes(bytes));
+                if target.starts_with(dir) || target.starts_with(&canonical) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = canonical;
+        true
+    }
 }
 
 fn json_escape_chapters_22() -> &'static str {
@@ -662,7 +709,7 @@ echo "$url" >> "{log}"
 sleep 0.6
 out="$paths/media.mp4"
 cp "{vod}" "$out"
-size=$(wc -c < "$out")
+size=$(wc -c < "$out" | tr -d '[:space:]')
 printf 'OKP-PROGRESS\t%s\t%s\t%s\n' "$size" "$size" "$size"
 printf 'OKP-OUTPUT\t"%s"\n' "$out"
 printf 'OKP-META\tdQw4w9WgXcQ\t30.0\t1080\tavc1.640028\tmp4a.40.2\t24.0\tpublic\tfalse\tnot_live\tnone\n'
@@ -925,7 +972,7 @@ if [[ "$is_dump" == "1" ]]; then
 fi
 out="$paths/media.mp4"
 cp "{trunc}" "$out"
-size=$(wc -c < "$out")
+size=$(wc -c < "$out" | tr -d '[:space:]')
 printf 'OKP-OUTPUT\t"%s"\n' "$out"
 printf 'OKP-META\ttrun1111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnone\n'
 "#,
@@ -1183,11 +1230,11 @@ if [[ ! -f "$part" ]]; then
   touch "{part_ready}"
   exec sleep 30
 fi
-existing=$(wc -c < "$part")
+existing=$(wc -c < "$part" | tr -d '[:space:]')
 echo "resumed:continue=$has_continue:existing=$existing" >> "{log}"
 tail -c +$((existing + 1)) "{vod}" >> "$part"
 mv "$part" "$out"
-size=$(wc -c < "$out")
+size=$(wc -c < "$out" | tr -d '[:space:]')
 printf 'OKP-OUTPUT\t"%s"\n' "$out"
 printf 'OKP-META\tyiel1111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnone\n'
 "#,
@@ -2071,7 +2118,7 @@ if [[ ! -f "{marker}" ]]; then
 fi
 out="$paths/media.mp4"
 cp "{vod}" "$out"
-size=$(wc -c < "$out")
+size=$(wc -c < "$out" | tr -d '[:space:]')
 printf 'OKP-PROGRESS\t%s\t%s\t%s\n' "$size" "$size" "$size"
 printf 'OKP-OUTPUT\t"%s"\n' "$out"
 printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnone\n' "$vid"

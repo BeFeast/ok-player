@@ -429,7 +429,7 @@ fn validate_candidate_metadata_policy(
     let expected_youtube_id =
         youtube_video_id(entry_key).or_else(|| youtube_video_id(canonical_source_key));
     if let Some(expected_id) = expected_youtube_id {
-        if !content_fingerprint.is_some_and(|fp| !fp.is_empty()) {
+        if content_fingerprint.is_none_or(|fp| fp.is_empty()) {
             return Err("YouTube cached replay is missing content fingerprint");
         }
         let Some(meta) = metadata else {

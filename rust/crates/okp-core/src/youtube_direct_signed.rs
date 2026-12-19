@@ -28,19 +28,12 @@ use crate::youtube_stream::{self, ProbedVodTracks};
 
 const ORIGIN: &str = "https://www.youtube.com";
 const PLAYER_PATH: &str = "/youtubei/v1/player?prettyPrint=false";
-const NEXT_PATH: &str = "/youtubei/v1/next?prettyPrint=false";
 const IFRAME_API_PATH: &str = "/iframe_api";
 
 const TV_DOWNGRADED_CLIENT_NAME: &str = "TVHTML5";
 const TV_DOWNGRADED_CLIENT_VERSION: &str = "5.20260707";
 const TV_DOWNGRADED_CLIENT_ID: &str = "7";
 const TV_DOWNGRADED_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
-
-const NEXT_CLIENT_NAME: &str = "WEB";
-const NEXT_CLIENT_VERSION: &str = "2.20260114.00.00";
-const MAX_NEXT_DEPTH: usize = 32;
-const MAX_NEXT_NODES: usize = 25_000;
-const MAX_NEXT_CHAPTERS: usize = 200;
 
 const MAX_IFRAME_API_BYTES: usize = 256 * 1024;
 const MAX_PLAYER_JS_BYTES: usize = 10 * 1024 * 1024;
@@ -147,140 +140,6 @@ fn is_fresh_meta(meta: &CachedPlayerMeta, now_unix: u64) -> bool {
         && now_unix - meta.fetched_unix < PLAYER_CACHE_TTL_SECS
 }
 
-/// Parse HTTP `Set-Cookie` headers from a YouTube player response into account cookies
-/// so rotated session cookies (such as `*PSIDTS`) can be persisted back to disk.
-fn parse_set_cookie_headers<'a>(
-    headers: impl IntoIterator<Item = &'a str>,
-    now_unix: u64,
-) -> Vec<WebCookie> {
-    let mut out = Vec::new();
-    for raw in headers {
-        let mut parts = raw.split(';');
-        let Some(pair) = parts.next() else {
-            continue;
-        };
-        let Some((name, value)) = pair.split_once('=') else {
-            continue;
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if name.is_empty()
-            || value.is_empty()
-            || name.contains(['\t', '\n', '\r'])
-            || value.contains(['\t', '\n', '\r'])
-        {
-            continue;
-        }
-        let mut domain = ".youtube.com".to_owned();
-        let mut path = "/".to_owned();
-        let mut secure = false;
-        let mut http_only = false;
-        let mut expires: Option<i64> = None;
-        let mut saw_max_age = false;
-        for attr in parts {
-            let attr = attr.trim();
-            if attr.eq_ignore_ascii_case("secure") {
-                secure = true;
-            } else if attr.eq_ignore_ascii_case("httponly") {
-                http_only = true;
-            } else if let Some((k, v)) = attr.split_once('=') {
-                let k = k.trim();
-                let v = v.trim();
-                if k.eq_ignore_ascii_case("domain") && !v.is_empty() {
-                    domain = if v.starts_with('.') {
-                        v.to_owned()
-                    } else {
-                        format!(".{v}")
-                    };
-                } else if k.eq_ignore_ascii_case("path") && !v.is_empty() {
-                    path = v.to_owned();
-                } else if k.eq_ignore_ascii_case("max-age") {
-                    if let Ok(secs) = v.parse::<i64>() {
-                        saw_max_age = true;
-                        expires = if secs <= 0 {
-                            Some(1)
-                        } else {
-                            Some(now_unix.saturating_add(secs as u64) as i64)
-                        };
-                    }
-                } else if k.eq_ignore_ascii_case("expires")
-                    && !saw_max_age
-                    && let Some(ts) = parse_http_date(v)
-                {
-                    expires = Some(ts);
-                }
-            }
-        }
-        if !youtube_access::is_account_cookie_domain(&domain) {
-            continue;
-        }
-        out.push(WebCookie {
-            name: name.to_owned(),
-            value: value.to_owned(),
-            domain,
-            path,
-            secure,
-            http_only,
-            expires,
-        });
-    }
-    out
-}
-
-/// Minimal RFC 7231 / cookie-date parser (`DD Mon YYYY HH:MM:SS GMT` or `DD-Mon-YYYY ...`).
-fn parse_http_date(raw: &str) -> Option<i64> {
-    let trimmed = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
-    let tokens: Vec<&str> = trimmed
-        .split(|c: char| c.is_ascii_whitespace() || c == '-')
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.len() < 4 {
-        return None;
-    }
-    let day: i64 = tokens[0].parse().ok()?;
-    let month: i64 = match tokens[1].to_ascii_lowercase().as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
-    };
-    let mut year: i64 = tokens[2].parse().ok()?;
-    if year < 100 {
-        year += if year >= 70 { 1900 } else { 2000 };
-    }
-    let time_parts: Vec<&str> = tokens[3].split(':').collect();
-    if time_parts.len() != 3 {
-        return None;
-    }
-    let hour: i64 = time_parts[0].parse().ok()?;
-    let min: i64 = time_parts[1].parse().ok()?;
-    let sec: i64 = time_parts[2].parse().ok()?;
-    if !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-    {
-        return None;
-    }
-    // Howard Hinnant's days_from_civil algorithm.
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
-}
-
 fn is_valid_player_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -292,7 +151,6 @@ pub enum DirectSignedOutcome {
     Resolved {
         stream: Box<ResolvedUrlStream>,
         probed_tracks: Option<Box<ProbedVodTracks>>,
-        rotated_cookies: Vec<WebCookie>,
     },
     /// YouTube explicitly refused access (`LOGIN_REQUIRED`). Never fall back to guest.
     LoginRequired(String),
@@ -383,16 +241,15 @@ impl DirectSignedPlayer {
             return DirectSignedOutcome::Cancelled;
         }
 
-        let (reply, rotated_cookies) =
-            match self.fetch_player_reply(&video_id, sts, &auth_header, &cookie_header, now_unix) {
-                Ok(pair) => pair,
-                Err(reason) => {
-                    if used_cached_meta {
-                        cache.clear(cache_dir);
-                    }
-                    return DirectSignedOutcome::FallbackToYtDlp(reason);
+        let reply = match self.fetch_player_reply(&video_id, sts, &auth_header, &cookie_header) {
+            Ok(reply) => reply,
+            Err(reason) => {
+                if used_cached_meta {
+                    cache.clear(cache_dir);
                 }
-            };
+                return DirectSignedOutcome::FallbackToYtDlp(reason);
+            }
+        };
         if control.is_cancelled() {
             return DirectSignedOutcome::Cancelled;
         }
@@ -431,102 +288,77 @@ impl DirectSignedPlayer {
             Err(reason) => return DirectSignedOutcome::FallbackToYtDlp(reason),
         };
 
-        // TVHTML5 player replies often omit videoDetails.title and chapters; fetch them
-        // concurrently from the cookie-free WEB /youtubei/v1/next endpoint so playback
-        // latency is unaffected.
-        let needs_next = parsed.title.is_none() || parsed.chapters.is_empty();
-        let origin_ref = self.origin.as_str();
-        let video_id_ref = video_id.as_str();
+        let broker_key = format!("tvd-{player_id}");
+        let mut reqs = Vec::new();
+        if !parsed.n_challenges.is_empty() {
+            reqs.push(EjsDirectRequest {
+                kind: "n".to_owned(),
+                challenges: parsed.n_challenges.clone(),
+            });
+        }
+        if !parsed.sig_challenges.is_empty() {
+            reqs.push(EjsDirectRequest {
+                kind: "sig".to_owned(),
+                challenges: parsed.sig_challenges.clone(),
+            });
+        }
 
-        std::thread::scope(|scope| {
-            let next_task = needs_next
-                .then(|| scope.spawn(move || fetch_next_metadata(origin_ref, video_id_ref)));
-
-            let broker_key = format!("tvd-{player_id}");
-            let mut reqs = Vec::new();
-            if !parsed.n_challenges.is_empty() {
-                reqs.push(EjsDirectRequest {
-                    kind: "n".to_owned(),
-                    challenges: parsed.n_challenges.clone(),
-                });
-            }
-            if !parsed.sig_challenges.is_empty() {
-                reqs.push(EjsDirectRequest {
-                    kind: "sig".to_owned(),
-                    challenges: parsed.sig_challenges.clone(),
-                });
-            }
-
-            let solved = if reqs.is_empty() {
-                crate::youtube_ejs::EjsDirectResult::default()
-            } else {
-                match broker.solve_direct_by_key(
-                    &broker_key,
-                    player_js.as_deref(),
-                    &reqs,
-                    cache_dir.is_some(),
-                    WorkerPriority::Foreground,
-                ) {
-                    Ok(res) => res,
-                    Err(_) => {
-                        if used_cached_meta {
-                            cache.clear(cache_dir);
-                        }
-                        return DirectSignedOutcome::FallbackToYtDlp("ejs_solve_failed");
+        let solved = if reqs.is_empty() {
+            crate::youtube_ejs::EjsDirectResult::default()
+        } else {
+            match broker.solve_direct_by_key(
+                &broker_key,
+                player_js.as_deref(),
+                &reqs,
+                cache_dir.is_some(),
+                WorkerPriority::Foreground,
+            ) {
+                Ok(res) => res,
+                Err(_) => {
+                    if used_cached_meta {
+                        cache.clear(cache_dir);
                     }
-                }
-            };
-            if control.is_cancelled() {
-                return DirectSignedOutcome::Cancelled;
-            }
-
-            let Some(video_url) = parsed.video.finalize(&solved, self.allow_loopback_urls) else {
-                return DirectSignedOutcome::FallbackToYtDlp("video_url_rewrite_failed");
-            };
-            let Some(audio_url) = parsed.audio.finalize(&solved, self.allow_loopback_urls) else {
-                return DirectSignedOutcome::FallbackToYtDlp("audio_url_rewrite_failed");
-            };
-
-            if player_js.is_some() {
-                cache.store(cache_dir, &player_id, sts, now_unix);
-            }
-
-            let mut stream = build_resolved_stream(
-                original_url,
-                &video_id,
-                &reply,
-                parsed,
-                video_url,
-                audio_url,
-            );
-            let (check, probed_tracks) = self.probe_isolated_pair(&stream, control);
-            if control.is_cancelled() {
-                return DirectSignedOutcome::Cancelled;
-            }
-            match check {
-                youtube_access::StreamCheck::Served => {
-                    if let Some(handle) = next_task
-                        && let Ok((next_title, next_chapters)) = handle.join()
-                    {
-                        if stream.title.is_none() {
-                            stream.title = next_title;
-                        }
-                        if stream.chapters.is_empty() && !next_chapters.is_empty() {
-                            stream.chapters = next_chapters;
-                        }
-                    }
-                    DirectSignedOutcome::Resolved {
-                        stream: Box::new(stream),
-                        probed_tracks: probed_tracks.map(Box::new),
-                        rotated_cookies,
-                    }
-                }
-                youtube_access::StreamCheck::Refused(_) => {
-                    cache.clear(cache_dir);
-                    DirectSignedOutcome::FallbackToYtDlp("probe_refused")
+                    return DirectSignedOutcome::FallbackToYtDlp("ejs_solve_failed");
                 }
             }
-        })
+        };
+        if control.is_cancelled() {
+            return DirectSignedOutcome::Cancelled;
+        }
+
+        let Some(video_url) = parsed.video.finalize(&solved, self.allow_loopback_urls) else {
+            return DirectSignedOutcome::FallbackToYtDlp("video_url_rewrite_failed");
+        };
+        let Some(audio_url) = parsed.audio.finalize(&solved, self.allow_loopback_urls) else {
+            return DirectSignedOutcome::FallbackToYtDlp("audio_url_rewrite_failed");
+        };
+
+        if player_js.is_some() {
+            cache.store(cache_dir, &player_id, sts, now_unix);
+        }
+
+        let stream = build_resolved_stream(
+            original_url,
+            &video_id,
+            &reply,
+            parsed,
+            video_url,
+            audio_url,
+        );
+        let (check, probed_tracks) = self.probe_isolated_pair(&stream, control);
+        if control.is_cancelled() {
+            return DirectSignedOutcome::Cancelled;
+        }
+        match check {
+            youtube_access::StreamCheck::Served => DirectSignedOutcome::Resolved {
+                stream: Box::new(stream),
+                probed_tracks: probed_tracks.map(Box::new),
+            },
+            youtube_access::StreamCheck::Refused(_) => {
+                cache.clear(cache_dir);
+                DirectSignedOutcome::FallbackToYtDlp("probe_refused")
+            }
+        }
     }
 
     fn load_player_material(
@@ -587,8 +419,7 @@ impl DirectSignedPlayer {
         sts: u64,
         auth_header: &str,
         cookie_header: &str,
-        now_unix: u64,
-    ) -> Result<(Value, Vec<WebCookie>), &'static str> {
+    ) -> Result<Value, &'static str> {
         let payload = json!({
             "videoId": video_id,
             "context": {
@@ -628,13 +459,6 @@ impl DirectSignedPlayer {
             .send(payload.to_string().as_bytes())
             .map_err(|_| "player_request_failed")?;
         let status = resp.status().as_u16();
-        let rotated_cookies = parse_set_cookie_headers(
-            resp.headers()
-                .get_all("set-cookie")
-                .iter()
-                .filter_map(|value| value.to_str().ok()),
-            now_unix,
-        );
         let bytes = read_bounded(resp.into_body(), MAX_PLAYER_REPLY_BYTES)
             .ok_or("player_reply_too_large")?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
@@ -651,7 +475,7 @@ impl DirectSignedPlayer {
         if !(200..300).contains(&status) && playability != Some("LOGIN_REQUIRED") {
             return Err("player_http_error");
         }
-        Ok((value, rotated_cookies))
+        Ok(value)
     }
 
     fn probe_isolated_pair(
@@ -1393,118 +1217,6 @@ fn parse_hms_timestamp(token: &str) -> Option<f64> {
     Some(total as f64)
 }
 
-fn fetch_next_metadata(origin: &str, video_id: &str) -> (Option<String>, Vec<ResolvedChapter>) {
-    let payload = json!({
-        "videoId": video_id,
-        "context": {
-            "client": {
-                "clientName": NEXT_CLIENT_NAME,
-                "clientVersion": NEXT_CLIENT_VERSION,
-                "hl": "en",
-            }
-        }
-    });
-    let agent = cookie_free_agent(Duration::from_secs(3));
-    let Ok(resp) = agent
-        .post(format!("{origin}{NEXT_PATH}"))
-        .header("Content-Type", "application/json")
-        .header("Origin", ORIGIN)
-        .header("User-Agent", "Mozilla/5.0")
-        .send(payload.to_string().as_bytes())
-    else {
-        return (None, Vec::new());
-    };
-    if !(200..300).contains(&resp.status().as_u16()) {
-        return (None, Vec::new());
-    }
-    let Some(bytes) = read_bounded(resp.into_body(), MAX_PLAYER_REPLY_BYTES) else {
-        return (None, Vec::new());
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return (None, Vec::new());
-    };
-    extract_next_metadata(&value)
-}
-
-fn renderer_text(value: &Value) -> Option<String> {
-    if let Some(text) = value.get("simpleText").and_then(Value::as_str) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-    if let Some(runs) = value.get("runs").and_then(Value::as_array) {
-        let joined: String = runs
-            .iter()
-            .filter_map(|run| run.get("text").and_then(Value::as_str))
-            .collect();
-        let trimmed = joined.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-    None
-}
-
-fn extract_next_metadata(root: &Value) -> (Option<String>, Vec<ResolvedChapter>) {
-    let mut title: Option<String> = None;
-    let mut chapters: Vec<ResolvedChapter> = Vec::new();
-    let mut visited = 0usize;
-
-    fn walk(
-        node: &Value,
-        depth: usize,
-        visited: &mut usize,
-        title: &mut Option<String>,
-        chapters: &mut Vec<ResolvedChapter>,
-    ) {
-        if depth > MAX_NEXT_DEPTH || *visited >= MAX_NEXT_NODES {
-            return;
-        }
-        *visited += 1;
-        match node {
-            Value::Object(map) => {
-                if title.is_none()
-                    && let Some(primary) = map.get("videoPrimaryInfoRenderer")
-                    && let Some(text) = primary.get("title").and_then(renderer_text)
-                {
-                    *title = Some(text);
-                }
-                if chapters.len() < MAX_NEXT_CHAPTERS
-                    && let Some(ch) = map.get("chapterRenderer")
-                    && let Some(ms) = ch.get("timeRangeStartMillis").and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                    })
-                {
-                    let start = (ms as f64) / 1000.0;
-                    if start.is_finite() && start >= 0.0 {
-                        chapters.push(ResolvedChapter {
-                            start,
-                            title: ch.get("title").and_then(renderer_text),
-                        });
-                    }
-                }
-                for child in map.values() {
-                    walk(child, depth + 1, visited, title, chapters);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, depth + 1, visited, title, chapters);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    walk(root, 0, &mut visited, &mut title, &mut chapters);
-    chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
-    chapters.dedup_by(|later, earlier| (later.start - earlier.start).abs() < 0.001);
-    chapters.truncate(MAX_NEXT_CHAPTERS);
-    (title, chapters)
-}
-
 fn build_resolved_stream(
     original_url: &str,
     video_id: &str,
@@ -1936,7 +1648,6 @@ for line in sys.stdin:
             let DirectSignedOutcome::Resolved {
                 stream: s1,
                 probed_tracks: p1,
-                ..
             } = out1
             else {
                 panic!("expected Resolved on 1st open, got {out1:?}");
@@ -1963,7 +1674,6 @@ for line in sys.stdin:
             let DirectSignedOutcome::Resolved {
                 stream: s2,
                 probed_tracks: p2,
-                ..
             } = out2
             else {
                 panic!("expected Resolved on 2nd open, got {out2:?}");
@@ -2084,199 +1794,6 @@ for line in sys.stdin:
                 parse_signed_player_reply(&downgraded_reply, "aqz-KE-bpKQ", true).err(),
                 Some("possible_quality_downgrade")
             );
-        }
-
-        #[test]
-        fn direct_signed_fetches_title_and_chapters_from_next_without_cookies_when_player_omits_them()
-         {
-            let root = okp_test_fixtures::unique_temp_dir("okp-direct-signed-next");
-            let ejs_cache = root.path().join("yt-ejs-account");
-            let broker = setup_mock_broker(root.path(), &ejs_cache);
-            let player_cache = SignedPlayerCache::default();
-
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let origin = format!("http://127.0.0.1:{port}");
-            let origin_srv = origin.clone();
-            let next_hits = Arc::new(AtomicUsize::new(0));
-            let next_srv = Arc::clone(&next_hits);
-            let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_srv = Arc::clone(&stop_server);
-
-            let video_payload = vec![0x11u8; 4096];
-            let audio_payload = vec![0x22u8; 4096];
-
-            let srv = thread::spawn(move || {
-                listener.set_nonblocking(true).unwrap();
-                while !stop_srv.load(Ordering::Acquire) {
-                    let (mut sock, _) = match listener.accept() {
-                        Ok(pair) => pair,
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                            continue;
-                        }
-                        Err(_) => break,
-                    };
-                    sock.set_nonblocking(false).unwrap();
-                    let (first_line, headers, req_body) = read_http_request(&mut sock);
-                    let target = first_line.split_whitespace().nth(1).unwrap_or("");
-                    let lower_hdrs = headers.to_ascii_lowercase();
-
-                    if target == "/iframe_api" {
-                        let body = r#"var url='https:\/\/www.youtube.com\/s\/player\/1ba5f3ca\/www-widgetapi.js';"#;
-                        let _ = write!(
-                            sock,
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                    } else if target.starts_with("/s/player/1ba5f3ca/") {
-                        let body = "var _yt_player={signatureTimestamp:20438};";
-                        let _ = write!(
-                            sock,
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                    } else if target.starts_with("/youtubei/v1/player") {
-                        let req_json: Value = serde_json::from_str(&req_body).unwrap();
-                        let vid = req_json["videoId"].as_str().unwrap();
-                        let reply = json!({
-                            "playabilityStatus": { "status": "OK" },
-                            "videoDetails": {
-                                "videoId": vid,
-                                "lengthSeconds": "300"
-                            },
-                            "streamingData": {
-                                "adaptiveFormats": [
-                                    {
-                                        "itag": 299,
-                                        "mimeType": "video/mp4; codecs=\"avc1.64002a\"",
-                                        "height": 1080,
-                                        "fps": 60,
-                                        "bitrate": 4000000,
-                                        "contentLength": video_payload.len().to_string(),
-                                        "url": format!("{origin_srv}/videoplayback?id={vid}&n=NV1&mime=video")
-                                    },
-                                    {
-                                        "itag": 251,
-                                        "mimeType": "audio/webm; codecs=\"opus\"",
-                                        "bitrate": 160000,
-                                        "contentLength": audio_payload.len().to_string(),
-                                        "audioTrack": { "audioIsDefault": true },
-                                        "url": format!("{origin_srv}/videoplayback?id={vid}&n=NA1&mime=audio")
-                                    }
-                                ]
-                            }
-                        });
-                        let body = reply.to_string();
-                        let _ = write!(
-                            sock,
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                    } else if target.starts_with("/youtubei/v1/next") {
-                        next_srv.fetch_add(1, Ordering::AcqRel);
-                        assert!(
-                            !lower_hdrs.contains("cookie:"),
-                            "cookie leaked to /youtubei/v1/next: {headers}"
-                        );
-                        assert!(
-                            !lower_hdrs.contains("authorization:"),
-                            "auth leaked to /youtubei/v1/next: {headers}"
-                        );
-                        let body = json!({
-                            "contents": {
-                                "twoColumnWatchNextResults": {
-                                    "results": {
-                                        "results": {
-                                            "contents": [
-                                                {
-                                                    "videoPrimaryInfoRenderer": {
-                                                        "title": { "runs": [{ "text": "Real " }, { "text": "YouTube Title" }] }
-                                                    }
-                                                }
-                                            ]
-                                        }
-                                    }
-                                }
-                            },
-                            "playerOverlays": {
-                                "chapters": [
-                                    { "chapterRenderer": { "timeRangeStartMillis": "0", "title": { "simpleText": "Opening" } } },
-                                    { "chapterRenderer": { "timeRangeStartMillis": 95000, "title": { "runs": [{ "text": "Main Topic" }] } } }
-                                ]
-                            }
-                        })
-                        .to_string();
-                        let _ = write!(
-                            sock,
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                    } else if target.starts_with("/videoplayback") {
-                        let payload = if target.contains("mime=audio") {
-                            &audio_payload
-                        } else {
-                            &video_payload
-                        };
-                        let total = payload.len();
-                        let end = total.min(1024) - 1;
-                        let hdr = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            end + 1
-                        );
-                        let _ = sock.write_all(hdr.as_bytes());
-                        let _ = sock.write_all(&payload[..=end]);
-                    }
-                }
-            });
-
-            let direct = DirectSignedPlayer::for_loopback_test(origin);
-            let out = direct.resolve_vod(
-                "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
-                &auth_cookies(),
-                &broker,
-                &player_cache,
-                Some(&ejs_cache),
-                &ResolveControl::new(),
-            );
-            stop_server.store(true, Ordering::Release);
-            srv.join().unwrap();
-            let DirectSignedOutcome::Resolved { stream, .. } = out else {
-                panic!("expected Resolved, got {out:?}");
-            };
-            assert_eq!(stream.title.as_deref(), Some("Real YouTube Title"));
-            assert_eq!(stream.chapters.len(), 2);
-            assert_eq!(stream.chapters[0].start, 0.0);
-            assert_eq!(stream.chapters[0].title.as_deref(), Some("Opening"));
-            assert_eq!(stream.chapters[1].start, 95.0);
-            assert_eq!(stream.chapters[1].title.as_deref(), Some("Main Topic"));
-            assert_eq!(next_hits.load(Ordering::Acquire), 1);
-        }
-
-        #[test]
-        fn parse_set_cookie_headers_captures_rotated_account_cookies_and_filters_domains() {
-            let now = 1_800_000_000;
-            let parsed = parse_set_cookie_headers(
-                [
-                    "__Secure-1PSIDTS=rotated-val; Domain=.youtube.com; Path=/; Max-Age=3600; Secure; HttpOnly",
-                    "__Secure-3PSIDTS=rotated-3; expires=Sat, 18-Dec-2027 20:00:00 GMT; path=/; domain=google.com; Secure; HttpOnly",
-                    "OTHER=ignored; Domain=.example.com; Path=/; Max-Age=3600",
-                    "EMPTY=; Domain=.youtube.com; Path=/",
-                ],
-                now,
-            );
-            assert_eq!(parsed.len(), 2);
-            assert_eq!(parsed[0].name, "__Secure-1PSIDTS");
-            assert_eq!(parsed[0].value, "rotated-val");
-            assert_eq!(parsed[0].domain, ".youtube.com");
-            assert_eq!(parsed[0].expires, Some((now + 3600) as i64));
-            assert!(parsed[0].secure);
-            assert!(parsed[0].http_only);
-            assert_eq!(parsed[1].name, "__Secure-3PSIDTS");
-            assert_eq!(parsed[1].domain, ".google.com");
-            assert_eq!(parsed[1].expires, Some(1_829_160_000));
-            assert!(parsed[1].secure);
-            assert!(parsed[1].http_only);
         }
     }
 }

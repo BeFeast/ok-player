@@ -477,8 +477,9 @@ impl PlaybackReader {
         {
             match self.chunk(body, offset, end) {
                 Ok(bytes) => return Ok(bytes),
-                // A pause or a slow connection can outlive ureq's global
-                // timeout. Restart once at the first byte not yet delivered.
+                // A long pause can let the origin close the body, and a
+                // stall ends at the idle limit. Restart once at the first
+                // byte not yet delivered.
                 Err(Failure::Unavailable) => {}
                 Err(reason) => return Err(reason),
             }

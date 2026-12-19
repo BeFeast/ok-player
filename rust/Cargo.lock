@@ -2243,6 +2243,7 @@ dependencies = [
  "cc",
  "futures-lite",
  "gtk4",
+ "image",
  "libc",
  "okp-core",
  "okp-mpv",

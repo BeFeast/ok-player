@@ -3295,12 +3295,30 @@ impl State {
                 self.observed_ab_loop = observed_ab;
             }
         } else {
+            let ab_approx_eq = |lhs: Option<f64>, rhs: Option<f64>| match (lhs, rhs) {
+                (Some(a), Some(b)) => (a - b).abs() <= 1e-4,
+                (None, None) => true,
+                _ => false,
+            };
+            let mut force_ab_reconcile = false;
             let ignore_stale_ab_clear =
                 if let Some((expected, deadline)) = self.pending_ab_loop_restore {
-                    if observed_ab == expected || Instant::now() >= deadline {
+                    if Instant::now() >= deadline {
                         self.pending_ab_loop_restore = None;
+                        force_ab_reconcile = true;
                         false
-                    } else if !observed_ab.is_active() {
+                    } else if !observed_ab.is_active()
+                        || (expected.b.is_some()
+                            && observed_ab.b.is_none()
+                            && ab_approx_eq(observed_ab.a, expected.a))
+                        || (ab_approx_eq(observed_ab.a, expected.a)
+                            && ab_approx_eq(observed_ab.b, expected.b))
+                    {
+                        // Keep the restore guard armed until the short grace
+                        // window expires (or a user A-B action clears it):
+                        // libmpv can deliver a stale pre-reset (A, B) match on
+                        // the FileLoaded tick and emit reset-on-next-file's
+                        // (None, None) and half-written (A', None) moments later.
                         self.observed_ab_loop = observed_ab;
                         true
                     } else {
@@ -3310,7 +3328,9 @@ impl State {
                 } else {
                     false
                 };
-            if !ignore_stale_ab_clear && observed_ab != self.observed_ab_loop {
+            if !ignore_stale_ab_clear
+                && (force_ab_reconcile || observed_ab != self.observed_ab_loop)
+            {
                 self.observed_ab_loop = observed_ab;
                 if observed_ab != self.ab_loop {
                     self.ab_loop = observed_ab;
@@ -3857,6 +3877,7 @@ impl State {
             return result;
         }
         self.ab_loop = AbLoopPoints::new(Some(phrase.start), Some(phrase.end));
+        self.pending_ab_loop_restore = None;
         self.lyrics.practice.phrase = Some(phrase);
         self.queue.push_once(Event::SeekDetailsChanged {});
         self.queue.push_once(Event::LyricsChanged {});
@@ -3894,6 +3915,7 @@ impl State {
         }
         self.ab_loop = AbLoopPoints::default();
         self.pending_ab_loop = Some(self.ab_loop);
+        self.pending_ab_loop_restore = None;
         self.release_phrase(engine);
         self.queue.push_once(Event::SeekDetailsChanged {});
         DispatchResult::Applied {}
@@ -4899,9 +4921,9 @@ impl State {
                 let format_selector = url_resolver::needs_yt_dlp(&original_url)
                     .then(|| self.url_resolver.select_format_for(&original_url));
                 let private_at_start = self.history.is_private();
-                let policy_blocked =
+                let replay_cache_blocked =
                     private_at_start || self.is_replay_policy_isolated(Some(&original_url));
-                let pinned_replay = if policy_blocked {
+                let pinned_replay = if replay_cache_blocked {
                     None
                 } else {
                     self.replay_cache
@@ -4915,7 +4937,7 @@ impl State {
                         current_title,
                         history_title,
                         format_selector,
-                        private_at_start: policy_blocked,
+                        private_at_start,
                         is_live,
                         yt_dlp_available,
                         acquired_replay: None,
@@ -8710,6 +8732,20 @@ impl State {
                     okp_core::open_trace::mark("youtube premature eof");
                     error = Some("The YouTube stream ended before the video finished.".into());
                 }
+                // Automatic advance reached a saved Jellyfin row that the server
+                // withdrew after Play. Keep the row for Retry and move on.
+                let skipped = error.is_some()
+                    && self
+                        .machine
+                        .machine()
+                        .snapshot()
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| self.playlist.skips_failed_load(source));
+                if skipped {
+                    okp_core::open_trace::mark("skip withdrawn saved jellyfin row");
+                    error = None;
+                }
                 if (error.is_some() || interrupted_cached)
                     && self.replay_engine_path.is_some()
                     && let Some(PlaylistItem::Url(url)) =
@@ -8736,7 +8772,9 @@ impl State {
                 self.pending_subtitles = None;
                 self.pending_guest_resume = None;
                 self.end_failed = error.is_some();
-                if reason == EndFileReason::Eof && error.is_none() && !self.history.awaiting_play()
+                if (reason == EndFileReason::Eof || skipped)
+                    && error.is_none()
+                    && !self.history.awaiting_play()
                 {
                     self.playlist.end_of_file();
                 }
@@ -8762,6 +8800,8 @@ impl State {
                 }
                 self.machine.apply_event(PlayerEvent::Ended(if interrupted {
                     CoreEndReason::Error
+                } else if skipped {
+                    CoreEndReason::Eof
                 } else {
                     core_end_reason(reason)
                 }));
@@ -15455,6 +15495,128 @@ exit 1
             assert!(wait_for(|| {
                 lock(&session.shared.state).last_seek_completed_at.is_some()
             }));
+        }
+
+        #[test]
+        fn ab_loop_restore_survives_stale_pre_reset_match_and_delayed_reset_clear() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/abloop.mp4";
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                let res = state.forward_load_with_options(
+                    &*session.shared.engine,
+                    &open_url_cmd(url),
+                    HistoryOpenIntent::Automatic,
+                    None,
+                    ForwardLoadOptions {
+                        paused: false,
+                        bypass_replay_cache: true,
+                        disarm_replay_cache: true,
+                    },
+                    None,
+                );
+                assert!(matches!(res, DispatchResult::Accepted { .. }));
+            }
+            let expected = AbLoopPoints::new(Some(2.123_456_7), Some(4.987_654_3));
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(120.0);
+                    obs.playback.time_pos = Some(6.0);
+                    obs.playback.paused = false;
+                    // Stale pre-reset A-B loop from the previous file still sitting in the pump.
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: expected.a,
+                        b: expected.b,
+                    };
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+            // Simulate post-rollback A-B loop restore armed on FileLoaded while
+            // the stale pre-reset (A, B) observation is reconciled first, followed
+            // by delayed reset-on-next-file (None, None), half-written (A', None),
+            // and final 6-decimal-rounded (A', B').
+            {
+                let mut state = lock(&session.shared.state);
+                state.ab_loop = expected;
+                state.observed_ab_loop = AbLoopPoints::default();
+                state.pending_ab_loop = None;
+                state.pending_ab_loop_restore =
+                    Some((expected, Instant::now() + Duration::from_secs(2)));
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(state.ab_loop, expected);
+            }
+            handle.publish(
+                |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState { a: None, b: None };
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(
+                    state.ab_loop, expected,
+                    "delayed reset-on-next-file clear must not wipe restored A-B loop"
+                );
+            }
+            handle.publish(
+                |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: Some(2.123_457),
+                        b: None,
+                    };
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(
+                    state.ab_loop, expected,
+                    "intermediate half-written ab-loop-a must not drop point B"
+                );
+            }
+            handle.publish(
+                |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: Some(2.123_457),
+                        b: Some(4.987_654),
+                    };
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert!(state.ab_loop.a.is_some() && state.ab_loop.b.is_some());
+            }
+            // Explicit user ClearAbLoop still clears immediately during the grace window.
+            assert!(matches!(
+                session.dispatch(&Command::SeekDetails {
+                    action: SeekDetailsAction::ClearAbLoop {},
+                }),
+                DispatchResult::SeekDetails { .. }
+            ));
+            {
+                let state = lock(&session.shared.state);
+                assert!(!state.ab_loop.is_active());
+                assert!(state.pending_ab_loop_restore.is_none());
+            }
         }
     }
 }

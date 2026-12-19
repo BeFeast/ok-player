@@ -430,14 +430,12 @@ pub(crate) fn probe_local_media_with_mpv_detailed(
     drop(file);
 
     let options = [
-        ("vo".to_owned(), "null".to_owned()),
         ("ao".to_owned(), "null".to_owned()),
-        ("ytdl".to_owned(), "no".to_owned()),
         ("pause".to_owned(), "yes".to_owned()),
         ("audio-display".to_owned(), "no".to_owned()),
         ("idle".to_owned(), "yes".to_owned()),
     ];
-    let mut mpv = okp_mpv::Mpv::new_with_options("no", &options)
+    let mut mpv = okp_mpv::Mpv::new_headless_with_options(&options)
         .map_err(|err| LocalPreProbeError::Transient(format!("mpv preprobe init failed: {err}")))?;
     mpv.start_event_pump_without_audio_devices();
     mpv.load_file(path)

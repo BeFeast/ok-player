@@ -25,6 +25,7 @@ zbus.workspace = true
 
 [dev-dependencies]
 okp-test-fixtures = { path = "../okp-test-fixtures" }
+image.workspace = true
 zip.workspace = true
 
 [build-dependencies]

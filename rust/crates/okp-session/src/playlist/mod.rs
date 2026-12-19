@@ -412,6 +412,8 @@ pub struct SessionPlaylist {
     /// The current item reached its end; what plays next is decided as soon
     /// as no folder or playlist file is being read.
     advance_due: bool,
+    /// The current item was opened by automatic advance, not by the user.
+    automatic_open: bool,
     /// Bumped on every change a shell can see.
     revision: u64,
     published: u64,
@@ -468,6 +470,7 @@ impl SessionPlaylist {
             active: None,
             next_job: 0,
             advance_due: false,
+            automatic_open: false,
             revision: 0,
             published: 0,
             fs: reader,
@@ -1241,6 +1244,7 @@ impl SessionPlaylist {
             OpenOutcome::Refused => return,
         };
         self.advance_due = false;
+        self.automatic_open = accepted && open.automatic;
         match open.effect {
             Effect::Cursor(index) => {
                 // An item picked from the playlist an open is still being read
@@ -1316,6 +1320,15 @@ impl SessionPlaylist {
             }
         }
         self.touch();
+    }
+
+    /// Whether a failed load of `ended` is an automatic step onto a saved
+    /// Jellyfin row that the server withdrew after Play. Skip it like a row
+    /// that was missing from the start. A failed explicit Retry still reports.
+    pub fn skips_failed_load(&self, ended: &PlaylistItem) -> bool {
+        self.automatic_open
+            && self.list.current() == Some(ended)
+            && unavailable_reason(ended).is_some()
     }
 
     /// The current item reached its end of file. [`Self::poll`] decides what

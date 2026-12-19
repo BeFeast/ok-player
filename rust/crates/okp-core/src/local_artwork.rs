@@ -172,6 +172,37 @@ impl<'a> LocalPoster<'a> {
         self.media.open(&self.file)
     }
 
+    /// An audio file can carry an embedded picture; a video only reuses a
+    /// sidecar that belongs to it. Lets a shell skip work that cannot succeed.
+    pub fn may_have_artwork(&self) -> bool {
+        self.audio || !self.sidecars.is_empty()
+    }
+
+    /// Whether only artwork, never a sampled frame, can represent this file.
+    pub fn is_audio(&self) -> bool {
+        self.audio
+    }
+
+    /// [`Self::artwork`] as a JPEG for shells that keep posters as files in the
+    /// application cache. Never written next to the media.
+    pub fn artwork_jpeg(&self) -> Option<Vec<u8>> {
+        let pixels = self.artwork()?;
+        let mut rgb = Vec::with_capacity(POSTER_WIDTH * POSTER_HEIGHT * 3);
+        for pixel in pixels.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        }
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+            .encode(
+                &rgb,
+                POSTER_WIDTH as u32,
+                POSTER_HEIGHT as u32,
+                image::ExtendedColorType::Rgb8,
+            )
+            .ok()?;
+        Some(out)
+    }
+
     /// Decode a cover into the same BGRx buffer as the software video renderer.
     /// No audio file is handed to a video decoder to hunt for a picture.
     pub fn artwork(&self) -> Option<Vec<u8>> {

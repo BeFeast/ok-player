@@ -516,7 +516,7 @@ for arg in "$@"; do
 done
 if [ -n "$cookies" ]; then
   cp "$cookies" "$dir/seen-cookies.txt"
-  ls -l "$cookies" | cut -c1-10 > "$dir/seen-mode"
+  ls -ln "$cookies" | cut -c1-10 > "$dir/seen-mode"
   grep -v '__Secure-1PSIDTS' "$cookies" > "$cookies.next"
   printf '.youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSIDTS\trotated\n' >> "$cookies.next"
   cat "$cookies.next" > "$cookies"
@@ -567,6 +567,13 @@ fi
 wall
 "#;
 
+    /// Extractor budget for tests that never expect a timeout. It only stops
+    /// a genuinely hung run. A tight budget turned host stalls into failures:
+    /// on a loaded shared CI runner, both cookie tests saw their fake script
+    /// pass 10 s and failed together (#1362). Tests that exercise timeouts
+    /// pass their own short budget.
+    const HUNG_RUN_LIMIT: Duration = Duration::from_secs(120);
+
     struct Fake {
         root: tempfile::TempDir,
         executable: PathBuf,
@@ -585,8 +592,10 @@ wall
             fs::write(self.root.path().join(flag), "").expect("flag");
         }
 
+        /// Replaces the default script with a custom one. It logs each run to
+        /// `calls.log` next to the executable, like the default script.
         fn write_script(&self, script: &str) {
-            fs::write(&self.executable, script).expect("write fake");
+            fs::write(&self.executable, script).expect("write fake script");
             fs::set_permissions(&self.executable, fs::Permissions::from_mode(0o755))
                 .expect("chmod");
         }
@@ -635,7 +644,7 @@ wall
             start: AccessStep,
             material: AccessMaterial,
         ) -> RecoveryOutcome {
-            self.resolve_with_timeout(url, start, material, Duration::from_secs(10))
+            self.resolve_with_timeout(url, start, material, HUNG_RUN_LIMIT)
         }
     }
 
@@ -827,7 +836,7 @@ wall
             &fake.executable,
             URL,
             "best",
-            Duration::from_secs(10),
+            HUNG_RUN_LIMIT,
             &control,
             AccessStep::Default,
             &AccessMaterial {
@@ -942,7 +951,7 @@ wall
             &fake.executable,
             url,
             url_resolver::DEFAULT_YTDL_FORMAT,
-            Duration::from_secs(10),
+            HUNG_RUN_LIMIT,
             &Arc::new(ResolveControl::new()),
             AccessStep::Default,
             material,
@@ -989,7 +998,7 @@ wall
                 &fake.executable,
                 URL,
                 url_resolver::DEFAULT_YTDL_FORMAT,
-                Duration::from_secs(10),
+                HUNG_RUN_LIMIT,
                 &Arc::new(ResolveControl::new()),
                 AccessStep::Default,
                 &material,
@@ -1264,10 +1273,16 @@ wall
             out
         }
 
-        // 1. Split video + audio where body is delayed 300ms after headers: probe returns on headers (< 180ms).
+        // 1. Split video + audio whose bodies are held back after the headers
+        // until the assertion below releases them (at most 5 s, longer than the
+        // 3 s PROBE_TOTAL_TIMEOUT). A probe that waited for any body byte would
+        // either hit its budget or stall past the bound, so the bound only has
+        // to sit well under the budget, with headroom for scheduler stalls on
+        // loaded runners (#1364).
         let spawn_delayed = |mime: &'static str, total_len: usize| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
+            let (release, released) = std::sync::mpsc::channel::<()>();
             std::thread::spawn(move || {
                 let Ok((mut conn, _)) = listener.accept() else {
                     return;
@@ -1299,10 +1314,11 @@ wall
                     "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Range: bytes {s}-{end}/{total_len}\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
                 );
                 let _ = conn.flush();
-                std::thread::sleep(Duration::from_millis(300));
+                // Returns once the test drops `release`, or after 5 s.
+                let _ = released.recv_timeout(Duration::from_secs(5));
                 let _ = conn.write_all(&mp4_head_frame());
             });
-            format!("http://{addr}/videoplayback")
+            (format!("http://{addr}/videoplayback"), release)
         };
 
         let mut stream = crate::url_resolver::parse_yt_dlp_json(
@@ -1310,8 +1326,10 @@ wall
             "https://www.youtube.com/watch?v=fixture0001",
         )
         .unwrap();
-        stream.media_url = spawn_delayed("video/mp4", 600 * 1024);
-        stream.audio_url = Some(spawn_delayed("audio/mp4", 300 * 1024));
+        let (video_url, release_video) = spawn_delayed("video/mp4", 600 * 1024);
+        let (audio_url, release_audio) = spawn_delayed("audio/mp4", 300 * 1024);
+        stream.media_url = video_url;
+        stream.audio_url = Some(audio_url);
         stream.duration = Some(30.0);
         stream.media_content_length = Some(600 * 1024);
         stream.audio_content_length = Some(300 * 1024);
@@ -1319,11 +1337,12 @@ wall
         let control = ResolveControl::new();
         let started = Instant::now();
         let (check, probed) = probe_public_vod_for_open_with_control(&stream, &control);
+        let elapsed = started.elapsed();
+        drop((release_video, release_audio));
         assert_eq!(check, StreamCheck::Served);
         assert!(
-            started.elapsed() < Duration::from_millis(180),
-            "probe must return immediately on headers without waiting for full body: {:?}",
-            started.elapsed()
+            elapsed < Duration::from_millis(1500),
+            "probe must return on headers without waiting for the held body: {elapsed:?}"
         );
         let tracks = probed.expect("expected both open responses");
         assert_eq!(
@@ -1584,7 +1603,7 @@ wall
             &exe,
             watch_url,
             "bestvideo+bestaudio",
-            Duration::from_secs(10),
+            HUNG_RUN_LIMIT,
             &Arc::new(ResolveControl::new()),
             AccessStep::AlternativeClients,
             &AccessMaterial {
@@ -1604,7 +1623,7 @@ wall
             &exe,
             watch_url,
             url_resolver::DEFAULT_YTDL_FORMAT,
-            Duration::from_secs(10),
+            HUNG_RUN_LIMIT,
             &Arc::new(ResolveControl::new()),
             AccessStep::AlternativeClients,
             &AccessMaterial {
@@ -1621,7 +1640,7 @@ wall
                 &exe,
                 watch_url,
                 url_resolver::DEFAULT_YTDL_FORMAT,
-                Duration::from_secs(10),
+                HUNG_RUN_LIMIT,
                 &Arc::new(ResolveControl::new()),
                 AccessStep::AlternativeClients,
                 &AccessMaterial {
@@ -2558,8 +2577,7 @@ esac
         let fake = Fake::new();
         fake.write_script(
             r#"#!/bin/sh
-dir=$(dirname "$0")
-printf '%s\n' "$*" >> "$dir/calls.log"
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.log"
 case "$*" in
   *player_skip=configs*)
     echo "ERROR: [youtube] ysz5S6PUM-U: Requested format is not available." >&2
@@ -2600,101 +2618,6 @@ printf '{"id":"ysz5S6PUM-U","title":"Chilled Serenity #5","url":"https://example
         assert!(calls[1].contains("--cookies"), "{calls:?}");
         assert!(!calls[1].contains("player_skip=configs"), "{calls:?}");
     }
-
-    #[test]
-    fn recovery_first_fallback_clients_keep_embed_configs_without_player_skip() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let fake_yt = dir.path().join("yt-dlp");
-        fs::write(&fake_yt, "#!/bin/sh\n").expect("write yt-dlp");
-        let js_rt = vec![
-            "--js-runtimes".to_owned(),
-            format!("deno:{}", dir.path().join("deno").display()),
-        ];
-
-        let standby_recovery = public_vod_standby_key(
-            &fake_yt,
-            url_resolver::DEFAULT_YTDL_FORMAT,
-            Some(&dir.path().join("cache")),
-            Some(&dir.path().join("deno-cache")),
-            &js_rt,
-            &[],
-            true,
-        );
-        assert!(
-            standby_recovery.args.iter().any(|arg| arg
-                == &format!("youtube:player_client={FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS}")),
-            "{:?}",
-            standby_recovery.args
-        );
-        assert!(
-            !standby_recovery
-                .args
-                .iter()
-                .any(|arg| arg.contains("player_skip=configs")),
-            "{:?}",
-            standby_recovery.args
-        );
-
-        let standby_primary = public_vod_standby_key(
-            &fake_yt,
-            url_resolver::DEFAULT_YTDL_FORMAT,
-            Some(&dir.path().join("cache")),
-            Some(&dir.path().join("deno-cache")),
-            &js_rt,
-            &[],
-            false,
-        );
-        assert!(
-            standby_primary
-                .args
-                .iter()
-                .any(|arg| arg == "youtube:player_client=tv_samsung,tv;player_skip=configs"),
-            "{:?}",
-            standby_primary.args
-        );
-
-        let fake = Fake::new();
-        fake.write_script(
-            r#"#!/bin/sh
-dir=$(dirname "$0")
-printf '%s\n' "$*" >> "$dir/calls.log"
-case "$*" in
-  *player_skip=configs*)
-    printf "ERROR: [youtube] aqz-KE-bpKQ: Sign in to confirm you\342\200\231re not a bot.\n" >&2
-    exit 1
-    ;;
-  *web_embedded*)
-    printf '{"title":"Big Buck Bunny","duration":30,"url":"http://127.0.0.1:9/v.mp4","vcodec":"avc1","acodec":"mp4a","height":1080}\n'
-    exit 0
-    ;;
-esac
-exit 1
-"#,
-        );
-        let mut opts = managed(&fake);
-        opts.recovery_first = true;
-        let outcome = resolve_with_recovery(
-            &fake.executable,
-            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
-            url_resolver::DEFAULT_YTDL_FORMAT,
-            Duration::from_secs(5),
-            &Arc::new(ResolveControl::new()),
-            AccessStep::Default,
-            &opts,
-            |_| {},
-        );
-        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
-        assert_eq!(outcome.tried, [AccessStep::Default]);
-        let calls = fake.calls();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(
-            calls[0].contains(&format!(
-                "youtube:player_client={FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS}"
-            )),
-            "{calls:?}"
-        );
-        assert!(!calls[0].contains("player_skip=configs"), "{calls:?}");
-    }
 }
 
 #[test]
@@ -2718,24 +2641,4 @@ fn an_engine_refusal_resolves_again_from_the_next_step_the_shell_needs_nothing_f
             AccessStep::AlternativeClients
         );
     }
-}
-
-#[test]
-fn helium_cookie_spec_reads_its_chromium_user_data_dir() {
-    let config = std::path::Path::new("/home/user/.config");
-    assert_eq!(
-        expand_browser_spec("helium", Some(config)),
-        "chromium:/home/user/.config/net.imput.helium"
-    );
-    assert_eq!(
-        expand_browser_spec("Helium:Profile 1", Some(config)),
-        "chromium:/home/user/.config/net.imput.helium/Profile 1"
-    );
-    assert_eq!(expand_browser_spec("firefox", Some(config)), "firefox");
-    assert_eq!(expand_browser_spec("helium", None), "helium");
-    assert!(
-        SUPPORTED_COOKIE_BROWSERS
-            .iter()
-            .any(|(id, _)| *id == "helium")
-    );
 }

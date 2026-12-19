@@ -414,21 +414,40 @@ impl Playlists {
     }
 }
 
+impl Ticket {
+    /// Keep the row and its exact pin, but grant nothing and show no title
+    /// until an explicit Retry proves membership and the edition again.
+    fn withdraw(&mut self) {
+        self.state = State::Unavailable;
+        self.pin.title.clear();
+        self.artwork = None;
+        self.music = false;
+    }
+}
+
 /// Runs on the decoder worker. Reuse Direct Play's exact PlaybackInfo,
 /// stream and range checks, without creating viewing/reporting grants.
 pub(super) fn open(location: &str) -> Option<Pending> {
+    let opened = reopen(location);
+    if opened.is_none() {
+        // The server may drop an item or only its pinned edition after Play.
+        // Mark the row unavailable so automatic advance skips it instead of
+        // stopping the queue, and Retry rechecks access from scratch.
+        if let Some(entry) = registry().get_mut(location) {
+            entry.withdraw();
+        }
+    }
+    opened
+}
+
+fn reopen(location: &str) -> Option<Pending> {
     let mut ticket = ticket(location)?;
     let server = ticket.server.upgrade()?;
     if ticket.state != State::Ready {
         // The placeholder grants no access. Even after a successful retry,
         // prove membership and the exact edition again on the next open.
         if ticket.state == State::Restored {
-            let mut tickets = registry();
-            let previous = tickets.get_mut(location)?;
-            previous.state = State::Unavailable;
-            previous.pin.title.clear();
-            previous.artwork = None;
-            previous.music = false;
+            registry().get_mut(location)?.withdraw();
         }
         let item = ticket.pin.item;
         let rows = visible_rows(&server, &[item]).ok()?;

@@ -167,3 +167,47 @@ fn malformed_tags_and_linked_pictures_never_become_cover_data() {
         Some(picture.as_slice())
     );
 }
+
+#[test]
+fn cached_artwork_is_a_jpeg_poster_and_never_touches_the_media_folder() {
+    let root = unique_temp_dir("local-art");
+    let film = root.path().join("Film.mkv");
+    fs::write(&film, b"movie").unwrap();
+    // A video without its own sidecar has nothing to reuse: sample frames.
+    assert!(!lookup(&film).may_have_artwork());
+    assert!(lookup(&film).artwork_jpeg().is_none());
+    // Audio may always hold an embedded picture.
+    let song = root.path().join("song.opus");
+    fs::write(&song, b"song").unwrap();
+    assert!(lookup(&song).may_have_artwork() && lookup(&song).is_audio());
+
+    fs::write(
+        root.path().join("Film-poster.png"),
+        image(ImageFormat::Png, 8),
+    )
+    .unwrap();
+    let before: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let poster = lookup(&film);
+    assert!(poster.may_have_artwork() && !poster.is_audio());
+    let jpeg = poster.artwork_jpeg().unwrap();
+    assert_eq!(image::guess_format(&jpeg).unwrap(), ImageFormat::Jpeg);
+    let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+    assert_eq!(
+        (decoded.width(), decoded.height()),
+        (POSTER_WIDTH as u32, POSTER_HEIGHT as u32)
+    );
+    let center = decoded
+        .get_pixel(POSTER_WIDTH as u32 / 2, POSTER_HEIGHT as u32 / 2)
+        .0;
+    for (actual, expected) in center.iter().zip([19u8, 55, 181]) {
+        assert!(actual.abs_diff(expected) <= 6, "{center:?}");
+    }
+    let after: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(before, after, "no file appears next to the media");
+}
