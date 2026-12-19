@@ -1,16 +1,18 @@
 //! Adaptive Video III OSC control bar container (OK Player III, issue #1329).
 //!
-//! Wide windows (>= 680 px) use the two-row Video III transport layout:
-//! - Row 1: Elapsed + full-width Seek slider + Duration.
-//! - Row 2: Thumbnail + title and secondary actions (left), Play/Pause (plus
-//!   Previous/Next only when > 1 item) strictly centered on the window axis,
-//!   inline Mute + neutral Volume slider + editable 0-130% entry, vertical
-//!   divider, and separated Chapters / Up Next panel buttons (right).
+//! The bar holds controls only. What is playing, and its chapter, are named in the window's
+//! top strip, where a long title has the whole width instead of a corner of the transport.
 //!
-//! Narrow windows (< 680 px) adapt to the compact three-row Video III layout:
-//! - Row 1: Title (left) + Volume (right).
-//! - Row 2: Elapsed + full-width Seek slider + Duration.
-//! - Row 3: Chapters (left), centered Play/Pause, More + Up Next (right).
+//! Wide windows (>= 680 px) use two rows:
+//! - Row 1: Elapsed + full-width Seek slider + Duration.
+//! - Row 2: Speed, Subtitles, Audio, Screenshot and More flush left; Play/Pause (plus
+//!   Previous/Next only when > 1 item) strictly centered on the window axis; Volume, the
+//!   Chapters / Up Next panel buttons and Fullscreen on the right.
+//!
+//! Narrow windows (< 680 px) keep the same two rows with fewer controls:
+//! - Row 1: Elapsed + full-width Seek slider + Duration.
+//! - Row 2: Chapters, Subtitles and Audio (left), centered Play/Pause, Volume when it
+//!   fits, More + Up Next (right).
 
 use super::*;
 use gtk::graphene;
@@ -35,12 +37,11 @@ pub(crate) const NARROW_BREAKPOINT: i32 = 680;
 const WIDE_ROW1_HEIGHT: i32 = 24;
 const WIDE_ROW2_HEIGHT: i32 = 44;
 const WIDE_ROW_GAP: i32 = 6;
-const NARROW_ROW1_HEIGHT: i32 = 34;
-const NARROW_ROW2_HEIGHT: i32 = 24;
-const NARROW_ROW3_HEIGHT: i32 = 44;
+const NARROW_TIMELINE_HEIGHT: i32 = 24;
+const NARROW_CONTROLS_HEIGHT: i32 = 44;
 const NARROW_ROW_GAP: i32 = 6;
-const MEDIA_INFO_MAX_WIDTH: i32 = 340;
-const MEDIA_INFO_MIN_WIDTH: i32 = 96;
+/// Widest a Chapters / Up Next button gets in a narrow bar, where it shows its icon alone.
+const NARROW_PANEL_BUTTON_WIDTH: i32 = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VideoIIIKind {
@@ -117,42 +118,10 @@ pub(crate) fn plan_video_iii_layout(
 
     if narrow {
         let row1_y = PAD_VERTICAL;
-        let row2_y = row1_y + NARROW_ROW1_HEIGHT + NARROW_ROW_GAP;
-        let row3_y = row2_y + NARROW_ROW2_HEIGHT + NARROW_ROW_GAP;
+        let row2_y = row1_y + NARROW_TIMELINE_HEIGHT + NARROW_ROW_GAP;
         let content_right = (width - pad_h).max(pad_h);
 
-        // Row 1: Title (left) + Volume (right)
-        let vol_w = nat_w(VideoIIIKind::Core(OscControlId::Volume))
-            .min((width - pad_h * 2) / 2)
-            .max(0);
-        let vol_x = (content_right - vol_w).max(pad_h);
-        if vol_w > 0 {
-            set_rect(
-                &mut placements,
-                VideoIIIKind::Core(OscControlId::Volume),
-                VideoIIIRect {
-                    x: vol_x,
-                    y: row1_y,
-                    width: vol_w,
-                    height: NARROW_ROW1_HEIGHT,
-                },
-            );
-        }
-        let info_w = (vol_x - SPACING - pad_h).max(0);
-        if info_w >= 48 {
-            set_rect(
-                &mut placements,
-                VideoIIIKind::MediaInfo,
-                VideoIIIRect {
-                    x: pad_h,
-                    y: row1_y,
-                    width: info_w,
-                    height: NARROW_ROW1_HEIGHT,
-                },
-            );
-        }
-
-        // Row 2: Elapsed + Seek + Duration
+        // Row 1: Elapsed + Seek + Duration
         let seek_left = pad_h + elapsed_w + SPACING;
         let seek_right = content_right - duration_w - SPACING;
         if seek_right - seek_left >= 40 {
@@ -161,9 +130,9 @@ pub(crate) fn plan_video_iii_layout(
                 VideoIIIKind::Core(OscControlId::Elapsed),
                 VideoIIIRect {
                     x: pad_h,
-                    y: row2_y,
+                    y: row1_y,
                     width: elapsed_w,
-                    height: NARROW_ROW2_HEIGHT,
+                    height: NARROW_TIMELINE_HEIGHT,
                 },
             );
             set_rect(
@@ -171,9 +140,9 @@ pub(crate) fn plan_video_iii_layout(
                 VideoIIIKind::Core(OscControlId::Timeline),
                 VideoIIIRect {
                     x: seek_left,
-                    y: row2_y,
+                    y: row1_y,
                     width: seek_right - seek_left,
-                    height: NARROW_ROW2_HEIGHT,
+                    height: NARROW_TIMELINE_HEIGHT,
                 },
             );
             set_rect(
@@ -181,9 +150,9 @@ pub(crate) fn plan_video_iii_layout(
                 VideoIIIKind::Core(OscControlId::Duration),
                 VideoIIIRect {
                     x: content_right - duration_w,
-                    y: row2_y,
+                    y: row1_y,
                     width: duration_w,
-                    height: NARROW_ROW2_HEIGHT,
+                    height: NARROW_TIMELINE_HEIGHT,
                 },
             );
         } else {
@@ -192,30 +161,31 @@ pub(crate) fn plan_video_iii_layout(
                 VideoIIIKind::Core(OscControlId::Timeline),
                 VideoIIIRect {
                     x: pad_h,
-                    y: row2_y,
+                    y: row1_y,
                     width: (content_right - pad_h).max(1),
-                    height: NARROW_ROW2_HEIGHT,
+                    height: NARROW_TIMELINE_HEIGHT,
                 },
             );
         }
 
-        // Row 3: Chapters (left), Play/Pause strictly centered, More + Up Next (right)
+        // Row 2: Play/Pause strictly centered, panels and tracks around it.
         let play_x = (width - play_w) / 2;
         set_rect(
             &mut placements,
             VideoIIIKind::Core(OscControlId::Play),
             VideoIIIRect {
                 x: play_x,
-                y: row3_y,
+                y: row2_y,
                 width: play_w,
-                height: NARROW_ROW3_HEIGHT,
+                height: NARROW_CONTROLS_HEIGHT,
             },
         );
         let mut center_left = play_x;
         let mut center_right = play_x + play_w;
 
-        let chap_w = nat_w(VideoIIIKind::Core(OscControlId::Chapters)).min(110);
-        let up_next_w = nat_w(VideoIIIKind::UpNext).min(110);
+        let chap_w =
+            nat_w(VideoIIIKind::Core(OscControlId::Chapters)).min(NARROW_PANEL_BUTTON_WIDTH);
+        let up_next_w = nat_w(VideoIIIKind::UpNext).min(NARROW_PANEL_BUTTON_WIDTH);
         let more_w = nat_w(VideoIIIKind::Core(OscControlId::Overflow)).max(32);
 
         if show_prev_next
@@ -228,9 +198,9 @@ pub(crate) fn plan_video_iii_layout(
                 VideoIIIKind::Core(OscControlId::Previous),
                 VideoIIIRect {
                     x: play_x - SPACING - prev_w,
-                    y: row3_y,
+                    y: row2_y,
                     width: prev_w,
-                    height: NARROW_ROW3_HEIGHT,
+                    height: NARROW_CONTROLS_HEIGHT,
                 },
             );
             set_rect(
@@ -238,55 +208,67 @@ pub(crate) fn plan_video_iii_layout(
                 VideoIIIKind::Core(OscControlId::Next),
                 VideoIIIRect {
                     x: play_x + play_w + SPACING,
-                    y: row3_y,
+                    y: row2_y,
                     width: next_w,
-                    height: NARROW_ROW3_HEIGHT,
+                    height: NARROW_CONTROLS_HEIGHT,
                 },
             );
             center_left = play_x - SPACING - prev_w;
             center_right = play_x + play_w + SPACING + next_w;
         }
 
-        if chap_w > 0 && pad_h + chap_w + SPACING <= center_left {
-            set_rect(
-                &mut placements,
-                VideoIIIKind::Core(OscControlId::Chapters),
-                VideoIIIRect {
-                    x: pad_h,
-                    y: row3_y,
-                    width: chap_w,
-                    height: NARROW_ROW3_HEIGHT,
-                },
-            );
+        // Left of Play, in the order they are reached for: the chapter list, then tracks.
+        let mut left_cursor = pad_h;
+        for (kind, slot_w) in [
+            (VideoIIIKind::Core(OscControlId::Chapters), chap_w),
+            (
+                VideoIIIKind::Core(OscControlId::Subtitles),
+                nat_w(VideoIIIKind::Core(OscControlId::Subtitles)),
+            ),
+            (
+                VideoIIIKind::Core(OscControlId::Audio),
+                nat_w(VideoIIIKind::Core(OscControlId::Audio)),
+            ),
+        ] {
+            if slot_w > 0 && left_cursor + slot_w + SPACING <= center_left {
+                set_rect(
+                    &mut placements,
+                    kind,
+                    VideoIIIRect {
+                        x: left_cursor,
+                        y: row2_y,
+                        width: slot_w,
+                        height: NARROW_CONTROLS_HEIGHT,
+                    },
+                );
+                left_cursor += slot_w + 6;
+            }
         }
 
+        // Right of Play, from the edge inwards: Up Next, More, then Volume when it fits.
         let mut right_cursor = content_right;
-        if up_next_w > 0 && right_cursor - up_next_w >= center_right + SPACING {
-            right_cursor -= up_next_w;
-            set_rect(
-                &mut placements,
-                VideoIIIKind::UpNext,
-                VideoIIIRect {
-                    x: right_cursor,
-                    y: row3_y,
-                    width: up_next_w,
-                    height: NARROW_ROW3_HEIGHT,
-                },
-            );
-            right_cursor -= SPACING;
-        }
-        if more_w > 0 && right_cursor - more_w >= center_right + SPACING {
-            right_cursor -= more_w;
-            set_rect(
-                &mut placements,
-                VideoIIIKind::Core(OscControlId::Overflow),
-                VideoIIIRect {
-                    x: right_cursor,
-                    y: row3_y,
-                    width: more_w,
-                    height: NARROW_ROW3_HEIGHT,
-                },
-            );
+        for (kind, slot_w) in [
+            (VideoIIIKind::UpNext, up_next_w),
+            (VideoIIIKind::Core(OscControlId::Overflow), more_w),
+            (
+                VideoIIIKind::Core(OscControlId::Volume),
+                nat_w(VideoIIIKind::Core(OscControlId::Volume)),
+            ),
+        ] {
+            if slot_w > 0 && right_cursor - slot_w >= center_right + SPACING {
+                right_cursor -= slot_w;
+                set_rect(
+                    &mut placements,
+                    kind,
+                    VideoIIIRect {
+                        x: right_cursor,
+                        y: row2_y,
+                        width: slot_w,
+                        height: NARROW_CONTROLS_HEIGHT,
+                    },
+                );
+                right_cursor -= 6;
+            }
         }
     } else {
         let row1_y = PAD_VERTICAL;
@@ -437,13 +419,13 @@ pub(crate) fn plan_video_iii_layout(
             );
         }
 
-        // Row 2 Left: MediaInfo flush-left, secondary controls right-aligned toward Play
-        // so there is never an awkward empty canyon left of the center transport.
+        // Row 2 left: the secondary controls, flush left. The title and the chapter live in
+        // the window's top strip, so nothing here competes with them for width.
         let center_gap = if width >= 1060 { 20 } else { 14 };
         let left_limit = (center_left - center_gap).max(pad_h);
         let left_avail = (left_limit - pad_h).max(0);
 
-        // Keep More (`...`) always available when space allows, and fit secondary controls in priority order.
+        // More (`...`) stays reachable first; the rest fit in priority order.
         let secondary_priority = [
             OscControlId::Overflow,
             OscControlId::Subtitles,
@@ -451,7 +433,7 @@ pub(crate) fn plan_video_iii_layout(
             OscControlId::Speed,
             OscControlId::Screenshot,
         ];
-        // Display order (left-to-right toward Play): Speed, Subtitles, Audio, Screenshot, More
+        // Display order, left to right: Speed, Subtitles, Audio, Screenshot, More
         let secondary_order = [
             OscControlId::Speed,
             OscControlId::Subtitles,
@@ -462,61 +444,35 @@ pub(crate) fn plan_video_iii_layout(
 
         let mut chosen_secondary: Vec<OscControlId> = Vec::new();
         let mut secondary_total = 0;
-        let reserved_for_info = if left_avail >= 240 {
-            160
-        } else if left_avail >= MEDIA_INFO_MIN_WIDTH + 48 {
-            MEDIA_INFO_MIN_WIDTH
-        } else {
-            0
-        };
-        let budget_for_secondary = (left_avail - reserved_for_info).max(0);
         for id in secondary_priority {
             let w = nat_w(VideoIIIKind::Core(id));
             if w == 0 {
                 continue;
             }
             let gap = if chosen_secondary.is_empty() { 0 } else { 6 };
-            if secondary_total + gap + w <= budget_for_secondary {
+            if secondary_total + gap + w <= left_avail {
                 secondary_total += gap + w;
                 chosen_secondary.push(id);
             }
         }
 
-        let secondary_start = (left_limit - secondary_total).max(pad_h);
-        let info_budget =
-            (secondary_start - pad_h - if chosen_secondary.is_empty() { 0 } else { 16 })
-                .clamp(0, MEDIA_INFO_MAX_WIDTH);
-        if info_budget >= 64 {
-            set_rect(
-                &mut placements,
-                VideoIIIKind::MediaInfo,
-                VideoIIIRect {
-                    x: pad_h,
-                    y: row2_y,
-                    width: info_budget,
-                    height: row2_h,
-                },
-            );
-        }
-        let mut sec_cursor = secondary_start;
+        let mut sec_cursor = pad_h;
         for id in secondary_order {
             if !chosen_secondary.contains(&id) {
                 continue;
             }
             let w = nat_w(VideoIIIKind::Core(id));
-            if sec_cursor + w <= left_limit {
-                set_rect(
-                    &mut placements,
-                    VideoIIIKind::Core(id),
-                    VideoIIIRect {
-                        x: sec_cursor,
-                        y: row2_y,
-                        width: w,
-                        height: row2_h,
-                    },
-                );
-                sec_cursor += w + 6;
-            }
+            set_rect(
+                &mut placements,
+                VideoIIIKind::Core(id),
+                VideoIIIRect {
+                    x: sec_cursor,
+                    y: row2_y,
+                    width: w,
+                    height: row2_h,
+                },
+            );
+            sec_cursor += w + 6;
         }
     }
 
@@ -584,11 +540,9 @@ mod imp {
                     let narrow = for_size > 0 && for_size < NARROW_BREAKPOINT;
                     let total = if narrow {
                         PAD_VERTICAL * 2
-                            + NARROW_ROW1_HEIGHT
+                            + NARROW_TIMELINE_HEIGHT
                             + NARROW_ROW_GAP
-                            + NARROW_ROW2_HEIGHT
-                            + NARROW_ROW_GAP
-                            + NARROW_ROW3_HEIGHT
+                            + NARROW_CONTROLS_HEIGHT
                     } else {
                         PAD_VERTICAL * 2 + WIDE_ROW1_HEIGHT + WIDE_ROW_GAP + WIDE_ROW2_HEIGHT
                     };
@@ -611,24 +565,13 @@ mod imp {
             } else {
                 self.obj().remove_css_class("is-narrow");
             }
-            let compact_panels = !layout.narrow && width < 1040;
+            let compact_panels = width < 1040;
             if compact_panels {
                 self.obj().add_css_class("is-compact-panels");
             } else {
                 self.obj().remove_css_class("is-compact-panels");
             }
             for (child, kind) in children.iter() {
-                if *kind == VideoIIIKind::MediaInfo
-                    && let Some(first) = child.first_child()
-                {
-                    let has_poster = first.last_child().is_some_and(|pic| pic.is_visible());
-                    let want_visible = !layout.narrow && has_poster;
-                    first.set_child_visible(want_visible);
-                    if first.is_visible() != want_visible {
-                        let thumb = first.clone();
-                        glib::idle_add_local_once(move || thumb.set_visible(want_visible));
-                    }
-                }
                 if (*kind == VideoIIIKind::Core(OscControlId::Chapters)
                     || *kind == VideoIIIKind::UpNext)
                     && let Some(content) = child.first_child()
@@ -845,57 +788,87 @@ mod tests {
     }
 
     #[test]
-    fn narrow_video_iii_adapts_into_three_rows_with_centered_play() {
+    fn narrow_video_iii_keeps_two_rows_with_centered_play() {
         let width = 440;
-        let height = 124;
+        let height = 88;
         let layout = plan_video_iii_layout(width, height, &sample_slots(200, 52), false);
         assert!(layout.narrow);
 
-        let info = placement(&layout, VideoIIIKind::MediaInfo);
-        let vol = placement(&layout, VideoIIIKind::Core(OscControlId::Volume));
         let seek = placement(&layout, VideoIIIKind::Core(OscControlId::Timeline));
         let play = placement(&layout, VideoIIIKind::Core(OscControlId::Play));
         let chapters = placement(&layout, VideoIIIKind::Core(OscControlId::Chapters));
+        let subtitles = placement(&layout, VideoIIIKind::Core(OscControlId::Subtitles));
         let up_next = placement(&layout, VideoIIIKind::UpNext);
+        let more = placement(&layout, VideoIIIKind::Core(OscControlId::Overflow));
 
-        assert!(info.visible && vol.visible);
-        assert_eq!(info.rect.y, vol.rect.y);
-        assert!(seek.visible && seek.rect.y > info.rect.y);
+        assert_eq!(seek.rect.y, PAD_VERTICAL);
         assert!(play.visible && play.rect.y > seek.rect.y);
         assert_eq!(play.rect.x, (width - 40) / 2);
-        assert!(chapters.visible && up_next.visible);
+        assert!(chapters.visible && subtitles.visible && up_next.visible && more.visible);
         assert_eq!(chapters.rect.y, play.rect.y);
         assert_eq!(up_next.rect.y, play.rect.y);
+        assert!(chapters.rect.x + chapters.rect.width <= subtitles.rect.x);
+        assert!(subtitles.rect.x + subtitles.rect.width < play.rect.x);
+        assert!(more.rect.x + more.rect.width <= up_next.rect.x);
+        // Nothing reaches below the two rows.
+        for slot in &layout.placements {
+            assert!(
+                !slot.visible || slot.rect.y + slot.rect.height <= height - PAD_VERTICAL,
+                "{slot:?}"
+            );
+        }
     }
 
     #[test]
-    fn half_hd_tile_keeps_chapters_up_next_volume_and_readable_title_visible() {
+    fn the_transport_never_carries_the_title() {
+        for width in [360, 440, 679, 680, 928, 1160, 1248] {
+            let layout = plan_video_iii_layout(width, 88, &sample_slots(260, 48), true);
+            assert!(
+                !placement(&layout, VideoIIIKind::MediaInfo).visible,
+                "title in the transport at {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn half_hd_tile_keeps_tracks_panels_and_volume_visible() {
         let width = 928;
-        let height = 86;
+        let height = 88;
         let layout = plan_video_iii_layout(width, height, &sample_slots(260, 48), false);
         assert!(!layout.narrow);
-        let info = placement(&layout, VideoIIIKind::MediaInfo);
         let chapters = placement(&layout, VideoIIIKind::Core(OscControlId::Chapters));
         let up_next = placement(&layout, VideoIIIKind::UpNext);
         let vol = placement(&layout, VideoIIIKind::Core(OscControlId::Volume));
-        assert!(info.visible && info.rect.width >= 150, "{info:?}");
         assert!(chapters.visible, "Chapters toggle should fit at {width}px");
         assert!(up_next.visible, "Up Next toggle should fit at {width}px");
         assert!(vol.visible, "Volume should fit at {width}px");
+        for id in [
+            OscControlId::Speed,
+            OscControlId::Subtitles,
+            OscControlId::Audio,
+            OscControlId::Screenshot,
+            OscControlId::Overflow,
+        ] {
+            assert!(
+                placement(&layout, VideoIIIKind::Core(id)).visible,
+                "{id:?} should fit at {width}px"
+            );
+        }
     }
 
     #[test]
-    fn max_wide_pill_right_aligns_secondary_cluster_toward_play_without_canyon() {
+    fn the_secondary_cluster_starts_at_the_left_edge_in_reading_order() {
         let width = MAX_WIDE_WIDTH;
-        let height = 86;
+        let height = 88;
         let layout = plan_video_iii_layout(width, height, &sample_slots(220, 48), false);
         assert!(!layout.narrow);
-        let info = placement(&layout, VideoIIIKind::MediaInfo);
         let speed = placement(&layout, VideoIIIKind::Core(OscControlId::Speed));
+        let subtitles = placement(&layout, VideoIIIKind::Core(OscControlId::Subtitles));
         let overflow = placement(&layout, VideoIIIKind::Core(OscControlId::Overflow));
         let play = placement(&layout, VideoIIIKind::Core(OscControlId::Play));
-        assert_eq!(info.rect.x, PAD_HORIZONTAL);
-        assert!(info.rect.x + info.rect.width + 16 <= speed.rect.x);
-        assert_eq!(overflow.rect.x + overflow.rect.width, play.rect.x - 20);
+        assert_eq!(speed.rect.x, PAD_HORIZONTAL);
+        assert_eq!(subtitles.rect.x, speed.rect.x + speed.rect.width + 6);
+        assert!(subtitles.rect.x < overflow.rect.x);
+        assert!(overflow.rect.x + overflow.rect.width + 20 <= play.rect.x);
     }
 }

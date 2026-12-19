@@ -101,6 +101,7 @@ mod geometry_diagnostics;
 mod history;
 mod history_actions;
 mod history_view;
+mod home_view;
 mod integration;
 mod jellyfin_view;
 mod karaoke;
@@ -134,6 +135,7 @@ mod shell_css;
 mod signed_appimage;
 mod thumbnails;
 mod toast_text;
+mod top_bar;
 mod track_popovers;
 mod up_next_view;
 mod updates;
@@ -1101,12 +1103,16 @@ struct PlayerWindowChrome {
     persistent_widgets: Vec<gtk::Widget>,
     bar: gtk::Box,
     drag_zone: gtk::Box,
-    browse_nav: gtk::Box,
-    browse_home_button: gtk::Button,
-    browse_movies_button: gtk::Button,
-    browse_music_button: gtk::Button,
-    browse_history_button: gtk::Button,
-    browse_library_button: gtk::Button,
+    /// The pin and the window buttons the desktop leaves to the application.
+    controls: gtk::Box,
+    /// Leaves the video for the browse pages while it keeps playing.
+    browse_button: gtk::Button,
+    title_box: gtk::Box,
+    title_label: gtk::Label,
+    detail_label: gtk::Label,
+    minimize_button: gtk::Button,
+    maximize_button: gtk::Button,
+    close_button: gtk::Button,
     always_on_top: Rc<Cell<bool>>,
 }
 
@@ -1243,50 +1249,19 @@ struct UpdateStepFailure {
 struct EmptySurface {
     revealer: gtk::Revealer,
     canvas: gtk::Box,
-    sidebar_revealer: gtk::Revealer,
-    sidebar_open: Rc<Cell<bool>>,
     is_dark: Rc<Cell<bool>>,
-    top_left_nav: gtk::Box,
-    sidebar_toggle_button: gtk::Button,
-    top_back_button: gtk::Button,
-    nav_browse_label: gtk::Label,
-    nav_menu_destinations: Vec<gtk::Widget>,
-    nav_center_pills: gtk::Box,
-    top_search_button: gtk::Button,
-    top_settings_button: gtk::Button,
-    top_private_button: gtk::ToggleButton,
-    sidebar_home_button: gtk::Button,
-    sidebar_movies_button: gtk::Button,
-    sidebar_music_button: gtk::Button,
-    sidebar_history_button: gtk::Button,
-    sidebar_library_button: gtk::Button,
-    sidebar_jellyfin_dot: gtk::Label,
+    /// The browse top bar: tabs, the now-playing chip, the command field and the menu.
+    top_bar: Rc<top_bar::TopBar>,
     stack: gtk::Stack,
     welcome_host: gtk::Box,
     history_host: gtk::Box,
-    footer: gtk::Box,
-    footer_left: gtk::Button,
-    footer_left_icon: gtk::Image,
-    footer_left_label: gtk::Label,
-    footer_drop_hint: gtk::Label,
-    footer_hint_sep: gtk::Separator,
-    footer_status: gtk::Label,
-    footer_open_file: gtk::Button,
-    footer_open_url: gtk::Button,
-    nav_home_button: gtk::Button,
-    nav_movies_button: gtk::Button,
-    nav_history_button: gtk::Button,
-    nav_return_button: gtk::Button,
-    nav_return_label: gtk::Label,
-    nav_music_button: gtk::Button,
-    nav_library_button: gtk::Button,
     /// OK Player III Library: Jellyfin sign-in, libraries and Direct Play.
     library: Rc<jellyfin_view::LibrarySurface>,
-    nav_title: gtk::Label,
     /// Music and Now Playing, with the Music bar shown under them.
     music: Rc<music_view::MusicSurface>,
-    music_bar: gtk::Box,
-    /// Cached Jellyfin movies rail for Home (`Movies ›`).
+    /// The playing source the Home lead was last built for, so it rebuilds when that changes.
+    lead_active: Rc<RefCell<Option<String>>>,
+    /// Cached Jellyfin movies rail for Home.
     home_movies: Rc<
         RefCell<(
             Vec<jellyfin_view::HomeMovieItem>,
@@ -1296,21 +1271,42 @@ struct EmptySurface {
     home_movies_host: Rc<RefCell<Option<gtk::Box>>>,
     /// The Music lane is loaded: the surface owns the window instead of the video.
     music_owns: Rc<Cell<bool>>,
-    /// An album is loaded or parked: narrow navigation keeps the Music pill.
+    /// An album is loaded or parked.
     music_present: Rc<Cell<bool>>,
-    /// The return pill brings a parked film back instead of revealing the loaded one.
+    /// A song parked a film: the now-playing chip brings the film back.
     return_swaps_lanes: Rc<Cell<bool>>,
+    /// The film a song parked, by title and position.
+    parked_video: Rc<RefCell<Option<(String, f64)>>>,
+    /// What the now-playing chip stands for, so a click on it goes to the right place.
+    chip_kind: Rc<Cell<ChipKind>>,
     browsing_overlay: Rc<Cell<bool>>,
     has_active_media: Rc<Cell<bool>>,
     page: Rc<Cell<IdlePage>>,
+    private_session: Rc<Cell<bool>>,
+    /// Whether Home and History are scrolled away from their top: the bar draws its hairline.
+    welcome_scrolled: Rc<Cell<bool>>,
+    history_scrolled: Rc<Cell<bool>>,
     model: Rc<RefCell<Option<okp_core::recents_shelf::WelcomeShelf>>>,
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
-    welcome_history_button: Rc<RefCell<Option<gtk::Button>>>,
     is_preview_substrate: Rc<Cell<bool>>,
+    /// Shown across the whole window while a file is dragged over it.
+    drop_target: gtk::Box,
     /// Something Welcome and History show has changed since they were built.
     stale: Rc<Cell<bool>>,
     /// What else they were built from; see [`EmptySurface::refresh_when_stale`].
     inputs: Rc<Cell<Option<IdleInputs>>>,
+}
+
+/// What the now-playing chip in the top bar stands for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChipKind {
+    /// A film the browse pages cover.
+    #[default]
+    Video,
+    /// An album playing while another page is shown.
+    Music,
+    /// A film a song parked.
+    ParkedVideo,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1346,7 +1342,6 @@ impl EmptySurface {
         if self.is_preview_substrate.get() {
             self.revealer.set_reveal_child(true);
             self.revealer.set_can_target(false);
-            self.nav_return_button.set_visible(false);
             return;
         }
         if has_media && self.music_owns.get() {
@@ -1354,8 +1349,6 @@ impl EmptySurface {
         }
         let browsing = has_media && self.browsing_overlay.get();
         let show_surface = !has_media || browsing;
-        self.nav_return_button
-            .set_visible(browsing && !self.music_owns.get() || self.return_swaps_lanes.get());
         self.revealer.set_reveal_child(show_surface);
         self.revealer.set_can_target(show_surface);
         if show_surface {
@@ -1369,17 +1362,15 @@ impl EmptySurface {
         self.has_active_media.get() && self.browsing_overlay.get()
     }
 
-    fn set_active_media_title(&self, title: &str) {
-        if self.return_swaps_lanes.get() {
-            // The pill names the parked film (see `sync_music_lanes`), not the loaded song.
-            return;
+    /// The browse page a video returns to: the one it was opened from. Now Playing is a
+    /// music page; without an album it would be an empty stage, so Home stands in.
+    fn browse_return_page(&self) -> IdlePage {
+        match self.page.get() {
+            IdlePage::NowPlaying | IdlePage::Music if !self.music_present.get() => {
+                IdlePage::Welcome
+            }
+            page => page,
         }
-        let label = if title.trim().is_empty() {
-            "Back to Video"
-        } else {
-            title.trim()
-        };
-        self.nav_return_label.set_text(label);
     }
 
     fn open_browse(
@@ -1399,8 +1390,6 @@ impl EmptySurface {
             IdlePage::NowPlaying => self.show_now_playing(),
             IdlePage::Library => self.show_library(),
         }
-        self.nav_return_button
-            .set_visible(self.has_active_media.get());
         self.revealer.remove_css_class("has-media");
         self.revealer.set_reveal_child(true);
         self.revealer.set_can_target(true);
@@ -1410,7 +1399,6 @@ impl EmptySurface {
         if !self.browsing_overlay.replace(false) {
             return;
         }
-        self.nav_return_button.set_visible(false);
         if self.has_active_media.get() {
             self.revealer.set_reveal_child(false);
             self.revealer.set_can_target(false);
@@ -1419,9 +1407,7 @@ impl EmptySurface {
     }
 
     fn apply_theme_classes(&self, is_dark: bool) {
-        if self.is_dark.replace(is_dark) != is_dark {
-            self.sidebar_open.set(!is_dark);
-        }
+        self.is_dark.set(is_dark);
         if is_dark {
             self.canvas.add_css_class("is-dark");
             self.canvas.remove_css_class("is-light");
@@ -1436,8 +1422,7 @@ impl EmptySurface {
     fn set_preview_substrate(&self, bright: bool) {
         self.is_preview_substrate.set(true);
         self.stack.set_visible(false);
-        self.footer.set_visible(false);
-        self.sidebar_revealer.set_visible(false);
+        self.top_bar.bar.set_visible(false);
         self.revealer.add_css_class("is-preview-substrate");
         self.canvas.add_css_class("is-preview-substrate");
         if bright {
@@ -1457,15 +1442,13 @@ impl EmptySurface {
         self.canvas.remove_css_class("is-preview-bright");
         self.canvas.remove_css_class("is-preview-substrate");
         self.stack.set_visible(true);
+        self.top_bar.bar.set_visible(true);
         self.sync_shell_chrome();
     }
 
+    /// A file is over the window: the whole window says it can be dropped.
     fn set_drop_active(&self, active: bool) {
-        if active {
-            self.revealer.add_css_class("is-drop-target");
-        } else {
-            self.revealer.remove_css_class("is-drop-target");
-        }
+        self.drop_target.set_visible(active);
     }
 }
 

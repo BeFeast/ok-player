@@ -1712,18 +1712,22 @@ pub(crate) fn build_controls(
     up_next_list.add_css_class("okp-up-next-list");
     up_next_list.set_selection_mode(gtk::SelectionMode::None);
 
+    // The drawer is as tall as its rows, up to the space between the top strip and the
+    // transport: a queue of one is a short card, a long chapter list fills the side.
     let chapters_scroller = gtk::ScrolledWindow::new();
     chapters_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    up_next_list.set_margin_bottom(24);
+    up_next_list.set_margin_bottom(8);
     chapters_scroller.set_child(Some(&up_next_list));
-    chapters_scroller.set_vexpand(true);
+    chapters_scroller.set_propagate_natural_height(true);
 
     // Up Next lives on its own page: a list view must be the scrolled window's direct
     // child to create rows only for what is on screen (#1035).
     let up_next = UpNextList::new(&state);
+    up_next.scroller.set_vexpand(false);
+    up_next.scroller.set_propagate_natural_height(true);
     let side_panel_stack = gtk::Stack::new();
     side_panel_stack.set_transition_type(gtk::StackTransitionType::None);
-    side_panel_stack.set_vexpand(true);
+    side_panel_stack.set_vhomogeneous(false);
     side_panel_stack.add_named(&chapters_scroller, Some(SIDE_PANEL_PAGE_CHAPTERS));
     side_panel_stack.add_named(&up_next.scroller, Some(SIDE_PANEL_PAGE_UP_NEXT));
     side_panel_stack.set_visible_child_name(SIDE_PANEL_PAGE_CHAPTERS);
@@ -1734,18 +1738,36 @@ pub(crate) fn build_controls(
     up_next_header.append(&side_panel_close);
 
     use okp_core::shell_layout::side_panel_width;
-    fn side_panel_bottom(w: i32) -> i32 {
-        if w > 0 && w < 708 {
-            156
-        } else {
-            SIDE_PANEL_BOTTOM_INSET
-        }
-    }
     let initial_win_w = if window.width() > 0 {
         window.width()
     } else {
         window.default_width()
     };
+    let initial_win_h = if window.height() > 0 {
+        window.height()
+    } else {
+        window.default_height()
+    };
+    let fit_panel_lists = {
+        let chapters_scroller = chapters_scroller.clone();
+        let queue_scroller = up_next.scroller.clone();
+        let header = up_next_header.clone();
+        Rc::new(move |window_height: i32| {
+            let header_height = header.measure(gtk::Orientation::Vertical, -1).1;
+            let tallest = okp_core::shell_layout::side_panel_list_max_height(
+                window_height,
+                SIDE_PANEL_TOP_INSET + 10,
+                SIDE_PANEL_BOTTOM_INSET,
+                header_height + 2,
+            );
+            for scroller in [&chapters_scroller, &queue_scroller] {
+                if scroller.max_content_height() != tallest {
+                    scroller.set_max_content_height(tallest);
+                }
+            }
+        })
+    };
+    fit_panel_lists(initial_win_h);
 
     let up_next_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     up_next_panel.add_css_class("okp-up-next-panel");
@@ -1767,31 +1789,36 @@ pub(crate) fn build_controls(
 
     let up_next_revealer = gtk::Revealer::new();
     up_next_revealer.set_halign(gtk::Align::End);
-    up_next_revealer.set_valign(gtk::Align::Fill);
+    up_next_revealer.set_valign(gtk::Align::Start);
     up_next_revealer.set_margin_top(SIDE_PANEL_TOP_INSET + 10);
     up_next_revealer.set_margin_end(14);
-    up_next_revealer.set_margin_bottom(side_panel_bottom(initial_win_w));
+    up_next_revealer.set_margin_bottom(SIDE_PANEL_BOTTOM_INSET);
     {
-        let panel_rev = up_next_revealer.clone();
         let panel_box = up_next_panel.clone();
+        let fit_lists = Rc::clone(&fit_panel_lists);
         window.connect_default_width_notify(move |win| {
             let w = if win.width() > 0 {
                 win.width()
             } else {
                 win.default_width()
             };
-            panel_rev.set_margin_bottom(side_panel_bottom(w));
+            let h = if win.height() > 0 {
+                win.height()
+            } else {
+                win.default_height()
+            };
             panel_box.set_width_request(side_panel_width(w));
+            fit_lists(h);
         });
-        let panel_rev = up_next_revealer.clone();
         let panel_box = up_next_panel.clone();
+        let fit_lists = Rc::clone(&fit_panel_lists);
         window.connect_realize(move |win| {
             if let Some(surface) = win.surface() {
-                let panel_rev = panel_rev.clone();
                 let panel_box = panel_box.clone();
-                surface.connect_layout(move |_, width, _| {
-                    panel_rev.set_margin_bottom(side_panel_bottom(width));
+                let fit_lists = Rc::clone(&fit_lists);
+                surface.connect_layout(move |_, width, height| {
                     panel_box.set_width_request(side_panel_width(width));
+                    fit_lists(height);
                 });
             }
         });
@@ -2238,7 +2265,11 @@ pub(crate) fn connect_popover_chrome_pin(popover: &gtk::Popover, chrome: Rc<Chro
 }
 
 pub(crate) fn sync_popover_theme(popover: &gtk::Popover) {
-    if idle_theme_is_dark() {
+    // A menu opened over the picture belongs to the dark chrome there, whatever the palette.
+    let over_video = std::iter::successors(popover.parent(), gtk::Widget::parent)
+        .find(|widget| widget.has_css_class("okp-root"))
+        .is_some_and(|root| root.has_css_class("has-video-scrim"));
+    if over_video || idle_theme_is_dark() {
         popover.add_css_class("is-dark");
         popover.remove_css_class("is-light");
     } else {

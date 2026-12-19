@@ -807,6 +807,7 @@ impl LibrarySurface {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn connected_summary(&self) -> Option<(String, String)> {
         let user = self.model.borrow().user.clone()?;
         let server = load_saved_session()

@@ -2105,7 +2105,8 @@ pub(crate) fn connect_state_poll(
             (String::new(), None)
         };
         compact_mode.update(has_media, playback, &media_title);
-        window_chrome.set_title(&media_title);
+        let mut docked_chapter = String::new();
+        let mut docked_poster: Option<String> = None;
         {
             let state_ref = state.borrow();
             let playlist_len = state_ref.playlist.list().items().len();
@@ -2117,7 +2118,7 @@ pub(crate) fn connect_state_poll(
             };
             controls.media_title_label.set_text(&title_display);
             let meta_display = if let Some((number, ref chapter_title)) = active_chapter {
-                format!("Ch. {number} · {chapter_title}")
+                format!("Chapter {number} · {chapter_title}")
             } else if let Some(dims) = state_ref.current_video_dimensions {
                 if dims.height >= 2000 || dims.width >= 3800 {
                     "4K".to_owned()
@@ -2137,6 +2138,11 @@ pub(crate) fn connect_state_poll(
             controls
                 .media_meta_label
                 .set_visible(!meta_display.is_empty());
+            // The top strip names the media; the transport below keeps only controls.
+            window_chrome.set_media(&media_title, &meta_display);
+            if active_chapter.is_some() {
+                docked_chapter.clone_from(&meta_display);
+            }
 
             let poster = if has_media {
                 let mut rows = state_ref.history.welcome_shelf(16);
@@ -2157,6 +2163,7 @@ pub(crate) fn connect_state_poll(
             } else {
                 None
             };
+            docked_poster.clone_from(&poster);
             if *controls.media_thumb_path.borrow() != poster {
                 *controls.media_thumb_path.borrow_mut() = poster.clone();
                 if let Some(path) = poster.as_deref().map(Path::new).filter(|p| p.is_file()) {
@@ -2218,7 +2225,27 @@ pub(crate) fn connect_state_poll(
         } else {
             root_surface.remove_css_class("has-video-scrim");
         }
-        empty_surface.set_active_media_title(&media_title);
+        // A picture is the backdrop while it shows, whatever the palette: the chrome over
+        // it is always the dark glass, so it stays legible on any frame.
+        sync_root_theme_classes(&root_surface, showing_video, idle_theme_is_dark());
+        set_browse_action_enabled(&window, showing_video && !compact_mode.is_active());
+        let video_chip = (browsing_overlay && !music_owns && !media_title.is_empty()).then(|| {
+            crate::top_bar::ChipModel {
+                title: &media_title,
+                position: playback
+                    .and_then(|playback| playback.time_pos)
+                    .unwrap_or(0.0),
+                duration: playback
+                    .and_then(|playback| playback.duration)
+                    .unwrap_or(0.0),
+                paused: playback.is_some_and(|playback| playback.paused),
+                audio: false,
+                poster: docked_poster.as_deref(),
+                texture: None,
+                tooltip: "Return to video",
+            }
+        });
+        empty_surface.sync_now_chip(video_chip);
         // Welcome/History owns its poster controller only while it owns the window. Continuing
         // to refresh it behind loading or playback can leave ffmpeg work (and its pipes) alive
         // through a local open and the following EOF transition.
@@ -2239,7 +2266,6 @@ pub(crate) fn connect_state_poll(
         }
         // The browsing surface provides its own navigation.
         if surface_owns_window {
-            window_chrome.browse_nav.set_visible(false);
             if controls.side_panel_user_visible.get() {
                 set_side_panel_user_visible(
                     &controls.up_next_revealer,
@@ -2810,7 +2836,7 @@ mod window_drag_tests {
             assert!(!overlay_drag_blocked(&root, canvas.upcast_ref()));
             assert!(overlay_drag_blocked(
                 &root,
-                chrome.browse_music_button.upcast_ref()
+                chrome.browse_button.upcast_ref()
             ));
             // A non-interactive label keeps the context menu and delegates
             // movement to the title strip, never to both drag gestures.

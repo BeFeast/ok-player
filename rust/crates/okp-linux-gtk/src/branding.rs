@@ -1,7 +1,9 @@
 use super::*;
 use okp_core::branding::{CANONICAL_FULL_MARK, FullMarkGeometry, full_mark_for_icon_size};
 
+#[cfg(test)]
 const MODERN_VIEWBOX_WIDTH: f64 = 124.0;
+#[cfg(test)]
 const MODERN_VIEWBOX_HEIGHT: f64 = 96.0;
 const MODERN_FRAME_TICKS: [(f64, f64, f64, f64); 5] = [
     (14.0, 43.5, 5.5, 9.0),
@@ -11,6 +13,7 @@ const MODERN_FRAME_TICKS: [(f64, f64, f64, f64); 5] = [
     (51.0, 30.0, 5.5, 36.0),
 ];
 const MODERN_TILE_TICK_OPACITY: [f64; 5] = [0.10, 0.18, 0.30, 0.44, 0.62];
+#[cfg(test)]
 const MODERN_MARK_TICK_OPACITY: [f64; 5] = [0.20, 0.30, 0.44, 0.60, 0.78];
 
 pub(crate) fn launcher_brand_tile(size: i32, css_class: &str) -> gtk::Box {
@@ -120,6 +123,7 @@ fn draw_launcher_brand_tile(cr: &cairo::Context, width: i32, height: i32, icon_s
     let _ = cr.restore();
 }
 
+#[cfg(test)]
 pub(crate) fn canonical_brand_mark(width: i32, height: i32, css_class: &str) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.add_css_class(css_class);
@@ -147,6 +151,7 @@ pub(crate) fn canonical_brand_mark(width: i32, height: i32, css_class: &str) -> 
     area
 }
 
+#[cfg(test)]
 fn draw_full_mark(
     cr: &cairo::Context,
     area_width: i32,

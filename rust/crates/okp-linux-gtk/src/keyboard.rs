@@ -347,6 +347,11 @@ pub(crate) fn connect_keyboard(
             Some(ShortcutAction::EscapeFullscreen) if restore_compact_mode(&shortcut_window) => {
                 glib::Propagation::Stop
             }
+            // Windowed, Escape steps back to the browse page the video was opened from.
+            Some(ShortcutAction::EscapeFullscreen) if browse_from_video(&shortcut_window) => {
+                log_keyboard_interaction("browse");
+                glib::Propagation::Stop
+            }
             Some(ShortcutAction::OpenSettings) => {
                 open_settings_window(
                     &shortcut_window,

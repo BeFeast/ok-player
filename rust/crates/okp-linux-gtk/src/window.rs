@@ -322,53 +322,49 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     watch_system_settings_theme(window.upcast_ref(), Rc::clone(&state));
     crate::music_scene::install(&empty_surface, &state);
     {
+        // Back to browsing, on the page it was left on: a film opened from History goes
+        // back to History. The video keeps playing underneath and docks into the bar.
         let browse_surface = empty_surface.clone();
         let browse_window = window.clone();
         let browse_state = Rc::clone(&state);
         let browse_toast = Rc::clone(&status_toast);
-        window_chrome.browse_home_button.connect_clicked(move |_| {
+        window_chrome.browse_button.connect_clicked(move |_| {
             browse_surface.open_browse(
-                IdlePage::Welcome,
+                browse_surface.browse_return_page(),
                 &browse_window,
                 Rc::clone(&browse_state),
                 Rc::clone(&browse_toast),
             );
         });
-        {
-            let movies_surface = empty_surface.clone();
-            let movies_window = window.clone();
-            let movies_state = Rc::clone(&state);
-            let movies_toast = Rc::clone(&status_toast);
-            window_chrome
-                .browse_movies_button
-                .connect_clicked(move |_| {
-                    movies_surface.library.open_collection("movies");
-                    movies_surface.open_browse(
-                        IdlePage::Library,
-                        &movies_window,
-                        Rc::clone(&movies_state),
-                        Rc::clone(&movies_toast),
-                    );
-                });
-        }
-        for (button, page) in [
-            (&window_chrome.browse_music_button, IdlePage::Music),
-            (&window_chrome.browse_history_button, IdlePage::History),
-            (&window_chrome.browse_library_button, IdlePage::Library),
-        ] {
-            let page_surface = empty_surface.clone();
-            let page_window = window.clone();
-            let page_state = Rc::clone(&state);
-            let page_toast = Rc::clone(&status_toast);
-            button.connect_clicked(move |_| {
-                page_surface.open_browse(
-                    page,
-                    &page_window,
-                    Rc::clone(&page_state),
-                    Rc::clone(&page_toast),
+        // Escape takes the same way back while a video owns the window (see `keyboard.rs`).
+        let browse_action = gtk::gio::SimpleAction::new(BROWSE_ACTION, None);
+        browse_action.set_enabled(false);
+        let action_button = window_chrome.browse_button.clone();
+        let panel = controls.up_next_revealer.clone();
+        let panel_fade = controls.side_panel_fade_revealer.clone();
+        let panel_toggle = controls.chapters_button.clone();
+        let panel_peer = controls.up_next_button.clone();
+        let panel_visible = Rc::clone(&controls.side_panel_user_visible);
+        let panel_pinned = Rc::clone(&controls.side_panel_pinned);
+        let panel_chrome = Rc::clone(&chrome);
+        browse_action.connect_activate(move |_, _| {
+            // An open drawer is what Escape dismisses first.
+            if panel_visible.get() {
+                set_side_panel_user_visible(
+                    &panel,
+                    &panel_fade,
+                    &panel_toggle,
+                    &panel_visible,
+                    &panel_pinned,
+                    &panel_chrome,
+                    false,
                 );
-            });
-        }
+                panel_peer.remove_css_class("is-selected");
+                return;
+            }
+            action_button.emit_clicked();
+        });
+        window.add_action(&browse_action);
         // While Home/History/Music/Library is shown its own top bar owns the strip: the
         // window chrome keeps only the window controls (see `set_surface_owns_top`).
         let owns_chrome = window_chrome.clone();
@@ -378,6 +374,76 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             .connect_notify_local(Some("can-target"), move |revealer, _| {
                 owns_chrome.set_surface_owns_top(revealer.can_target());
             });
+        // Wire Keep on top in the top bar's More menu to the window's pin state.
+        let pin_state = window_chrome.always_on_top_state();
+        let pin_window = window.clone();
+        let pin_toast = Rc::clone(&status_toast);
+        let pin_surface = empty_surface.clone();
+        empty_surface.top_bar.more.set_checks(
+            state.borrow().private_session,
+            pin_state.get(),
+        );
+        empty_surface.top_bar.more.keep_on_top.connect_clicked(move |_| {
+            let next = !pin_state.get();
+            match set_window_always_on_top(&pin_window, next) {
+                AlwaysOnTopResult::Applied => {
+                    pin_state.set(next);
+                    pin_toast.show(if next {
+                        "Window pinned on top"
+                    } else {
+                        "Window unpinned"
+                    });
+                }
+                AlwaysOnTopResult::Unavailable => {
+                    pin_toast.show("Keep on top is managed by your desktop compositor");
+                }
+            }
+            pin_surface.top_bar.more.set_checks(
+                pin_surface.private_session.get(),
+                pin_state.get(),
+            );
+        });
+        // Wire Up Next in the now-playing chip's context menu.
+        let chip_surface = empty_surface.clone();
+        let chip_up_next_btn = controls.up_next_button.clone();
+        empty_surface.top_bar.chip.up_next.connect_clicked(move |_| {
+            match chip_surface.chip_kind.get() {
+                ChipKind::Music => {
+                    chip_surface.show_now_playing();
+                    chip_surface.set_music_queue_open(true);
+                }
+                ChipKind::Video | ChipKind::ParkedVideo => {
+                    chip_surface.close_browse();
+                    chip_up_next_btn.emit_clicked();
+                }
+            }
+        });
+        // Ctrl+K focuses the top bar's command field from anywhere in the window.
+        let cmd_keys = gtk::EventControllerKey::new();
+        cmd_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let cmd_surface = empty_surface.clone();
+        let cmd_window = window.clone();
+        let cmd_state = Rc::clone(&state);
+        let cmd_toast = Rc::clone(&status_toast);
+        cmd_keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let ctrl_only = modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                && !modifiers.contains(gdk::ModifierType::ALT_MASK)
+                && !modifiers.contains(gdk::ModifierType::SUPER_MASK);
+            if ctrl_only && matches!(key, gdk::Key::k | gdk::Key::K) {
+                if !cmd_surface.widget().can_target() {
+                    cmd_surface.open_browse(
+                        cmd_surface.browse_return_page(),
+                        &cmd_window,
+                        Rc::clone(&cmd_state),
+                        Rc::clone(&cmd_toast),
+                    );
+                }
+                cmd_surface.top_bar.command.focus();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(cmd_keys);
     }
     {
         let refresh_overlay = overlay.clone();
@@ -388,14 +454,15 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         state.borrow_mut().appearance_refresh = Some(Rc::new(move |resolved| {
             let is_dark = resolved.is_dark();
             refresh_surface.apply_theme_classes(is_dark);
+            sync_root_theme_classes(
+                &refresh_overlay,
+                refresh_overlay.has_css_class("has-video-scrim"),
+                is_dark,
+            );
             if is_dark {
-                refresh_overlay.add_css_class("is-dark");
-                refresh_overlay.remove_css_class("is-light");
                 refresh_window.add_css_class("is-dark");
                 refresh_window.remove_css_class("is-light");
             } else {
-                refresh_overlay.add_css_class("is-light");
-                refresh_overlay.remove_css_class("is-dark");
                 refresh_window.add_css_class("is-light");
                 refresh_window.remove_css_class("is-dark");
             }
@@ -1713,11 +1780,12 @@ pub(crate) fn sync_player_window_chrome_fullscreen(
     window_chrome: &PlayerWindowChrome,
     window: &gtk::ApplicationWindow,
 ) {
-    window_chrome.widget().set_visible(!window.is_fullscreen());
+    // A fullscreen window has no frame to manage; the title and the way back stay.
+    window_chrome.controls.set_visible(!window.is_fullscreen());
 
-    let fullscreen_chrome = window_chrome.widget().clone();
+    let fullscreen_controls = window_chrome.controls.clone();
     window.connect_notify_local(Some("fullscreened"), move |window, _| {
-        fullscreen_chrome.set_visible(!window.is_fullscreen());
+        fullscreen_controls.set_visible(!window.is_fullscreen());
     });
 }
 
@@ -1726,12 +1794,24 @@ impl PlayerWindowChrome {
         &self.revealer
     }
 
-    pub(crate) fn set_title(&self, title: &str) {
-        // The OSC already displays the title alongside the current chapter.
-        self.drag_zone
-            .set_tooltip_text((!title.is_empty()).then_some(title));
-        self.browse_nav
-            .set_visible(!title.is_empty() && self.drag_zone.is_visible());
+    /// Name what is playing in the top strip: the title and, under it, the chapter or the
+    /// picture quality. An empty title hides the text and the way back to browsing.
+    pub(crate) fn set_media(&self, title: &str, detail: &str) {
+        let title = okp_core::shell_layout::presentation_title(title);
+        if self.title_label.text() != title {
+            self.title_label.set_text(title);
+            self.title_label
+                .set_tooltip_text((!title.is_empty()).then_some(title));
+        }
+        if self.detail_label.text() != detail {
+            self.detail_label.set_text(detail);
+            self.detail_label
+                .set_tooltip_text((!detail.is_empty()).then_some(detail));
+        }
+        self.detail_label.set_visible(!detail.is_empty());
+        let shown = !title.is_empty() && self.drag_zone.is_visible();
+        self.browse_button.set_visible(shown);
+        self.title_box.set_visible(shown);
     }
 
     /// Hand the top strip to the Home/History/Music/Library surface while it is shown.
@@ -1743,7 +1823,8 @@ impl PlayerWindowChrome {
     pub(crate) fn set_surface_owns_top(&self, owns: bool) {
         self.drag_zone.set_visible(!owns);
         if owns {
-            self.browse_nav.set_visible(false);
+            self.browse_button.set_visible(false);
+            self.title_box.set_visible(false);
         }
         let align = if owns {
             gtk::Align::End
@@ -1752,6 +1833,18 @@ impl PlayerWindowChrome {
         };
         self.bar.set_halign(align);
         self.revealer.set_halign(align);
+    }
+
+    /// Draw only the window buttons the desktop leaves to the application.
+    pub(crate) fn set_window_buttons(&self, buttons: okp_core::shell_layout::WindowButtons) {
+        self.minimize_button.set_visible(buttons.minimize);
+        self.maximize_button.set_visible(buttons.maximize);
+        self.close_button.set_visible(buttons.close);
+        if buttons.count() == 0 {
+            self.controls.add_css_class("is-pin-only");
+        } else {
+            self.controls.remove_css_class("is-pin-only");
+        }
     }
 
     pub(crate) fn auto_hide_widgets(&self) -> &[gtk::Widget] {
@@ -1786,35 +1879,46 @@ pub(crate) fn build_player_window_chrome(
     bar.set_valign(gtk::Align::Start);
     bar.set_margin_top(0);
 
+    // Watching hides the browsing furniture: one way back, then what is playing. The button
+    // sits outside the drag zone, directly in the bar, so a click on it is never seen by the
+    // window-move gesture.
+    let browse_button = gtk::Button::new();
+    browse_button.add_css_class("okp-player-browse-button");
+    browse_button.set_has_frame(false);
+    browse_button.set_valign(gtk::Align::Center);
+    browse_button.set_margin_start(10);
+    browse_button.set_tooltip_text(Some("Browse while this keeps playing (Esc)"));
+    browse_button.update_property(&[gtk::accessible::Property::Label("Browse")]);
+    let browse_icon = gtk::Image::from_icon_name("okp-go-previous-symbolic");
+    browse_icon.set_pixel_size(16);
+    browse_button.set_child(Some(&browse_icon));
+    browse_button.set_visible(false);
+    bar.append(&browse_button);
+
     let drag_zone = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     drag_zone.add_css_class("okp-window-drag-zone");
     drag_zone.set_hexpand(true);
     drag_zone.set_can_target(true);
 
-    // The browse pills sit outside the drag zone, directly in the bar, so a click on them is
-    // never seen by the window-move gesture.
-    let browse_nav = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    browse_nav.add_css_class("okp-video-nav-group");
-    browse_nav.set_valign(gtk::Align::Center);
-    browse_nav.set_margin_start(14);
-    browse_nav.set_visible(false);
-    let video_nav_pill = |label: &str, tooltip: &str| {
-        let button = gtk::Button::with_label(label);
-        button.add_css_class("okp-video-nav-pill");
-        button.set_has_frame(false);
-        button.set_valign(gtk::Align::Center);
-        button.set_tooltip_text(Some(tooltip));
-        browse_nav.append(&button);
-        button
-    };
-    let browse_home_button = video_nav_pill("Home", "Browse Home while video stays active");
-    let browse_movies_button = video_nav_pill("Movies", "Browse Movies while video stays active");
-    let browse_music_button = video_nav_pill("Music", "Browse Music while video stays active");
-    let browse_history_button =
-        video_nav_pill("History", "Browse History while video stays active");
-    let browse_library_button =
-        video_nav_pill("Jellyfin", "Browse Jellyfin while video stays active");
-    bar.append(&browse_nav);
+    let title_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    title_box.add_css_class("okp-player-title");
+    title_box.set_valign(gtk::Align::Center);
+    title_box.set_hexpand(true);
+    title_box.set_visible(false);
+    let title_label = gtk::Label::new(None);
+    title_label.add_css_class("okp-player-title-text");
+    title_label.set_xalign(0.0);
+    title_label.set_width_chars(1);
+    title_label.set_ellipsize(pango::EllipsizeMode::End);
+    title_box.append(&title_label);
+    let detail_label = gtk::Label::new(None);
+    detail_label.add_css_class("okp-player-title-detail");
+    detail_label.set_xalign(0.0);
+    detail_label.set_width_chars(1);
+    detail_label.set_ellipsize(pango::EllipsizeMode::End);
+    detail_label.set_visible(false);
+    title_box.append(&detail_label);
+    drag_zone.append(&title_box);
     connect_player_window_drag(&drag_zone, window);
     bar.append(&drag_zone);
 
@@ -1875,24 +1979,29 @@ pub(crate) fn build_player_window_chrome(
     chrome_surface.set_child(Some(&scrim));
     chrome_surface.add_overlay(&bar);
     revealer.set_child(Some(&chrome_surface));
-    PlayerWindowChrome {
+    let chrome = PlayerWindowChrome {
         revealer,
         auto_hide_widgets: vec![
             scrim.upcast(),
             transient_controls.upcast(),
-            browse_nav.clone().upcast(),
+            browse_button.clone().upcast(),
+            title_box.clone().upcast(),
         ],
         persistent_widgets: Vec::new(),
         bar,
         drag_zone,
-        browse_nav,
-        browse_home_button,
-        browse_movies_button,
-        browse_music_button,
-        browse_history_button,
-        browse_library_button,
+        controls,
+        browse_button,
+        title_box,
+        title_label,
+        detail_label,
+        minimize_button: minimize,
+        maximize_button: maximize,
+        close_button: close,
         always_on_top: pinned,
-    }
+    };
+    chrome.set_window_buttons(window_frame::application_window_buttons());
+    chrome
 }
 
 #[repr(C)]
@@ -3217,26 +3326,18 @@ pub(crate) fn build_empty_surface(
     status_toast: Rc<StatusToast>,
 ) -> EmptySurface {
     let initial_dark = resolve_live_appearance(&state.borrow().settings).is_dark();
-    let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("okp-idle-canvas");
     root.add_css_class(if initial_dark { "is-dark" } else { "is-light" });
     if idle_theme_is_high_contrast() {
         root.add_css_class("is-high-contrast");
     }
 
-    let sidebar = build_studio_sidebar(window, Rc::clone(&state), Rc::clone(&status_toast));
-    connect_player_window_drag(&sidebar.top_bar, window);
-    root.append(&sidebar.revealer);
-
-    let content_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content_column.set_hexpand(true);
-    content_column.set_vexpand(true);
-
-    let nav = idle_navigation_bar(window, Rc::clone(&state), Rc::clone(&status_toast));
+    let top_bar = Rc::new(crate::top_bar::TopBar::new(window));
     // Empty bar space moves the window past a small threshold; its buttons never do.
-    connect_player_window_drag(&nav.bar, window);
-    nav.bar.set_halign(gtk::Align::Fill);
-    nav.bar.set_valign(gtk::Align::Start);
+    connect_player_window_drag(&top_bar.bar, window);
+    top_bar.bar.set_halign(gtk::Align::Fill);
+    top_bar.bar.set_valign(gtk::Align::Start);
 
     let stack = gtk::Stack::new();
     stack.add_css_class("okp-idle-stack");
@@ -3268,25 +3369,57 @@ pub(crate) fn build_empty_surface(
     stack.add_named(&library.page, Some("library"));
     stack.set_visible_child_name("welcome");
 
-    // Overlay nav.bar above the stack so Home's hero bleeds full-bleed to y = 0 behind
-    // the top-right utility controls while subpages carry their own top clearance.
+    // Overlay top_bar above the stack so Home's lead bleeds to y = 0 behind it while
+    // subpages sit cleanly underneath with a hairline on scroll.
     let content_overlay = gtk::Overlay::new();
     content_overlay.set_hexpand(true);
     content_overlay.set_vexpand(true);
     content_overlay.set_child(Some(&stack));
-    content_overlay.add_overlay(&nav.bar);
-    content_overlay.set_measure_overlay(&nav.bar, false);
+    content_overlay.add_overlay(&top_bar.bar);
+    content_overlay.set_measure_overlay(&top_bar.bar, false);
+    top_bar
+        .command
+        .results
+        .set_margin_top(okp_core::shell_layout::TOP_BAR_HEIGHT + 4);
+    top_bar.command.results.set_margin_end(12);
+    content_overlay.add_overlay(&top_bar.command.results);
+    content_overlay.set_measure_overlay(&top_bar.command.results, false);
+
+    let content_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content_column.set_hexpand(true);
+    content_column.set_vexpand(true);
     content_column.append(&content_overlay);
     let music_bar = music.bar.clone();
     content_column.append(&music_bar);
 
-    let fw = idle_footer_shell_widgets(window, Rc::clone(&state), Rc::clone(&status_toast));
-    content_column.append(&fw.footer);
+    let drop_target = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    drop_target.add_css_class("okp-drop-overlay");
+    drop_target.set_halign(gtk::Align::Fill);
+    drop_target.set_valign(gtk::Align::Fill);
+    drop_target.set_can_target(false);
+    drop_target.set_visible(false);
+    let drop_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    drop_card.add_css_class("okp-drop-overlay-card");
+    drop_card.set_halign(gtk::Align::Center);
+    drop_card.set_valign(gtk::Align::Center);
+    drop_card.set_vexpand(true);
+    let drop_icon = gtk::Image::from_icon_name("okp-folder-open-symbolic");
+    drop_icon.set_pixel_size(28);
+    drop_card.append(&drop_icon);
+    let drop_label = gtk::Label::new(Some("Drop files or folders to play"));
+    drop_label.add_css_class("okp-drop-overlay-title");
+    drop_card.append(&drop_label);
+    drop_target.append(&drop_card);
+
     let column_overlay = gtk::Overlay::new();
+    column_overlay.set_hexpand(true);
+    column_overlay.set_vexpand(true);
     column_overlay.set_child(Some(&content_column));
     music
         .volume
         .attach_readout_overlay(&column_overlay, &music_bar);
+    column_overlay.add_overlay(&drop_target);
+    column_overlay.set_measure_overlay(&drop_target, false);
     root.append(&column_overlay);
 
     let revealer = gtk::Revealer::new();
@@ -3298,262 +3431,332 @@ pub(crate) fn build_empty_surface(
     revealer.set_reveal_child(true);
     revealer.set_child(Some(&root));
 
+    let initial_private = state.borrow().private_session;
     let surface = EmptySurface {
         revealer,
         canvas: root,
-        sidebar_revealer: sidebar.revealer.clone(),
-        sidebar_open: Rc::new(Cell::new(true)),
         is_dark: Rc::new(Cell::new(initial_dark)),
-        top_left_nav: nav.top_left_nav.clone(),
-        sidebar_toggle_button: nav.sidebar_toggle_button.clone(),
-        top_back_button: nav.back_button.clone(),
-        nav_browse_label: nav.browse_label.clone(),
-        nav_menu_destinations: [
-            nav.menu_home.clone().upcast::<gtk::Widget>(),
-            nav.menu_movies.clone().upcast(),
-            nav.menu_music.clone().upcast(),
-            nav.menu_history.clone().upcast(),
-            nav.menu_library.clone().upcast(),
-            nav.menu_separator.clone().upcast(),
-        ]
-        .into(),
-        nav_center_pills: nav.center_pills.clone(),
-        top_search_button: nav.util_search_button.clone(),
-        top_settings_button: nav.settings_button.clone(),
-        top_private_button: nav.util_private_button.clone(),
-        sidebar_home_button: sidebar.home_button.clone(),
-        sidebar_movies_button: sidebar.movies_button.clone(),
-        sidebar_music_button: sidebar.music_button.clone(),
-        sidebar_history_button: sidebar.history_button.clone(),
-        sidebar_library_button: sidebar.library_button.clone(),
-        sidebar_jellyfin_dot: sidebar.jellyfin_dot.clone(),
+        top_bar: Rc::clone(&top_bar),
         stack,
         welcome_host,
         history_host,
-        footer: fw.footer.clone(),
-        footer_left_icon: fw.left_icon.clone(),
-        footer_left_label: fw.left_label.clone(),
-        footer_left: fw.left.clone(),
-        footer_drop_hint: fw.drop_hint.clone(),
-        footer_hint_sep: fw.hint_sep.clone(),
-        footer_status: fw.status.clone(),
-        footer_open_file: fw.open_file.clone(),
-        footer_open_url: fw.open_url.clone(),
-        nav_home_button: nav.home_button.clone(),
-        nav_movies_button: nav.movies_button.clone(),
-        nav_history_button: nav.history_button.clone(),
-        nav_return_button: nav.return_button.clone(),
-        nav_return_label: nav.return_label.clone(),
-        nav_music_button: nav.music_button.clone(),
-        nav_library_button: nav.library_button.clone(),
         library: Rc::clone(&library),
-        nav_title: nav.title.clone(),
         music: Rc::clone(&music),
-        music_bar,
+        lead_active: Rc::new(RefCell::new(None)),
         home_movies: Rc::new(RefCell::new((Vec::new(), std::collections::HashMap::new()))),
         home_movies_host: Rc::new(RefCell::new(None)),
         music_owns: Rc::new(Cell::new(false)),
         music_present: Rc::new(Cell::new(false)),
         return_swaps_lanes: Rc::new(Cell::new(false)),
+        parked_video: Rc::new(RefCell::new(None)),
+        chip_kind: Rc::new(Cell::new(ChipKind::Video)),
         browsing_overlay: Rc::new(Cell::new(false)),
         has_active_media: Rc::new(Cell::new(false)),
         page: Rc::new(Cell::new(IdlePage::Welcome)),
+        private_session: Rc::new(Cell::new(initial_private)),
+        welcome_scrolled: Rc::new(Cell::new(false)),
+        history_scrolled: Rc::new(Cell::new(false)),
         model: Rc::new(RefCell::new(None)),
         history_model: Rc::new(RefCell::new(None)),
-        welcome_history_button: Rc::new(RefCell::new(None)),
         is_preview_substrate: Rc::new(Cell::new(false)),
+        drop_target,
         stale: Rc::new(Cell::new(true)),
         inputs: Rc::new(Cell::new(None)),
     };
+
+    // Resize sync for the top bar (tab fold < 640px, command width, results width).
     {
-        for toggle in [&sidebar.toggle_button, &nav.sidebar_toggle_button] {
-            let toggle_surface = surface.clone();
-            toggle.connect_clicked(move |_| {
-                toggle_surface
-                    .sidebar_open
-                    .set(!toggle_surface.sidebar_open.get());
-                toggle_surface.sync_shell_chrome();
-            });
-        }
-        {
-            let back_surface = surface.clone();
-            nav.back_button.connect_clicked(move |_| {
-                back_surface.show_welcome();
-            });
-        }
-        {
-            let resize_surface = surface.clone();
-            window.connect_default_width_notify(move |_| {
-                resize_surface.sync_shell_chrome();
-            });
-            let resize_surface = surface.clone();
-            window.connect_realize(move |window| {
-                if let Some(surface) = window.surface() {
-                    let resize_surface = resize_surface.clone();
-                    let last_w = Cell::new(-1);
-                    surface.connect_layout(move |_, width, _| {
-                        if last_w.replace(width) != width {
-                            let s = resize_surface.clone();
-                            glib::idle_add_local_once(move || s.sync_shell_chrome());
-                        }
-                    });
-                }
-            });
-        }
-        for home_btn in [&nav.home_button, &sidebar.home_button, &nav.menu_home] {
-            let home_surface = surface.clone();
-            home_btn.connect_clicked(move |_| {
-                home_surface.show_welcome();
-            });
-        }
-        for movies_btn in [&nav.movies_button, &sidebar.movies_button, &nav.menu_movies] {
-            let movies_surface = surface.clone();
-            movies_btn.connect_clicked(move |_| {
-                movies_surface.library.open_collection("movies");
-                movies_surface.show_library();
-            });
-        }
-        for hist_btn in [
-            &nav.history_button,
-            &sidebar.history_button,
-            &nav.menu_history,
-            &nav.util_search_button,
-        ] {
-            let hist_surface = surface.clone();
-            let hist_parent = window.clone();
-            let hist_state = Rc::clone(&state);
-            let hist_toast = Rc::clone(&status_toast);
-            hist_btn.connect_clicked(move |_| {
-                hist_surface.show_history(
-                    &hist_parent,
-                    Rc::clone(&hist_state),
-                    Rc::clone(&hist_toast),
-                );
-            });
-        }
-        for music_btn in [
-            &nav.music_button,
-            &sidebar.music_button,
-            &nav.menu_music,
-            &nav.util_queue_button,
-        ] {
-            let music_surface = surface.clone();
-            music_btn.connect_clicked(move |_| {
-                music_surface.show_music();
-            });
-        }
-        for lib_btn in [
-            &nav.library_button,
-            &sidebar.library_button,
-            &nav.menu_library,
-            &nav.util_library_button,
-        ] {
-            let library_surface = surface.clone();
-            lib_btn.connect_clicked(move |_| {
-                library_surface.show_library();
-            });
-        }
-        {
-            let priv_surface = surface.clone();
-            let priv_state = Rc::clone(&state);
-            let priv_parent = window.clone();
-            let priv_toast = Rc::clone(&status_toast);
-            nav.util_private_button.connect_toggled(move |btn| {
-                let desired = btn.is_active();
-                if priv_state.borrow().private_session != desired {
-                    set_private_session(&mut priv_state.borrow_mut(), desired);
-                    priv_surface.mark_stale();
-                    priv_surface.refresh(&priv_parent, &priv_state, Rc::clone(&priv_toast));
-                    if !desired {
-                        priv_surface.library.auto_restore_and_fetch_home_movies();
+        let resize_surface = surface.clone();
+        window.connect_default_width_notify(move |_| {
+            resize_surface.sync_shell_chrome();
+        });
+        let resize_surface = surface.clone();
+        window.connect_realize(move |window| {
+            if let Some(surface) = window.surface() {
+                let resize_surface = resize_surface.clone();
+                let last_w = Cell::new(-1);
+                surface.connect_layout(move |_, width, _| {
+                    if last_w.replace(width) != width {
+                        let s = resize_surface.clone();
+                        glib::idle_add_local_once(move || s.sync_shell_chrome());
                     }
-                }
-            });
-        }
-        {
-            let movies_surface = surface.clone();
-            library.set_on_home_movies(Rc::new(move |movies, textures| {
-                movies_surface.set_home_movies(movies.to_vec(), textures.clone());
-            }));
-        }
-        {
-            music.set_library(&library);
-            let music_ref = Rc::clone(&music);
-            library.set_on_music_albums(Rc::new(move |albums, textures| {
-                music_ref.set_remote_albums(albums.to_vec(), textures.clone());
-            }));
-        }
-        // Direct Play hands the window to the stream: a film closes the browser, a song
-        // shows Now Playing over the Music lane.
-        let played_surface = surface.clone();
-        library.set_on_played(Rc::new(move |lane| match lane {
-            okp_core::media_lanes::MediaLane::Video => played_surface.close_browse(),
-            okp_core::media_lanes::MediaLane::Music => played_surface.show_now_playing(),
-        }));
-        let ret_surface = surface.clone();
-        let ret_state = Rc::clone(&state);
-        nav.return_button.connect_clicked(move |_| {
-            if ret_surface.return_swaps_lanes.get() {
-                // The film was parked by a song: bring it back where it stopped.
-                if crate::music_lane::swap_lanes(&ret_state).is_some() {
-                    ret_surface.music_owns.set(false);
-                    ret_surface.return_swaps_lanes.set(false);
-                }
+                });
             }
-            ret_surface.close_browse();
         });
     }
-    // FlowBox can paint the margin-sized arrow column beyond its pointer allocation. Keep the
-    // native button for keyboard/accessibility activation, and route pointer presses through the
-    // window using the button's live bounds so wrapped narrow layouts remain correct.
-    let history_arrow_click = gtk::GestureClick::new();
-    history_arrow_click.set_button(gdk::BUTTON_PRIMARY);
-    history_arrow_click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let history_arrow_surface = surface.clone();
-    let history_arrow_parent = window.clone();
-    let history_arrow_state = Rc::clone(&state);
-    let history_arrow_toast = Rc::clone(&status_toast);
-    history_arrow_click.connect_pressed(move |_, _, x, y| {
-        if history_arrow_surface.page.get() != IdlePage::Welcome
-            || !history_arrow_surface.revealer.can_target()
-        {
-            return;
-        }
-        let history_button = history_arrow_surface.welcome_history_button.borrow();
-        let Some(history_button) = history_button.as_ref() else {
-            return;
-        };
-        let Some(bounds) = history_button.compute_bounds(&history_arrow_parent) else {
-            return;
-        };
-        if x >= f64::from(bounds.x())
-            && x <= f64::from(bounds.x() + bounds.width())
-            && y >= f64::from(bounds.y())
-            && y <= f64::from(bounds.y() + bounds.height())
-        {
-            history_arrow_surface.show_history(
-                &history_arrow_parent,
-                Rc::clone(&history_arrow_state),
-                Rc::clone(&history_arrow_toast),
+
+    // Tabs and narrow fold dropdown.
+    for (page, button) in top_bar
+        .tab_buttons
+        .iter()
+        .chain(top_bar.fold_items.iter())
+    {
+        let page = *page;
+        let tab_surface = surface.clone();
+        let tab_parent = window.clone();
+        let tab_state = Rc::clone(&state);
+        let tab_toast = Rc::clone(&status_toast);
+        button.connect_clicked(move |_| {
+            tab_surface.show_tab(page, &tab_parent, Rc::clone(&tab_state), Rc::clone(&tab_toast));
+        });
+    }
+
+    // Private session chip (click ends private session) and More menu toggle.
+    let toggle_private = {
+        let priv_surface = surface.clone();
+        let priv_state = Rc::clone(&state);
+        let priv_parent = window.clone();
+        let priv_toast = Rc::clone(&status_toast);
+        Rc::new(move |desired: bool| {
+            if priv_state.borrow().private_session != desired {
+                set_private_session(&mut priv_state.borrow_mut(), desired);
+                priv_surface.sync_private(desired);
+                priv_surface.mark_stale();
+                priv_surface.refresh(&priv_parent, &priv_state, Rc::clone(&priv_toast));
+                if !desired {
+                    priv_surface.library.auto_restore_and_fetch_home_movies();
+                }
+            }
+        })
+    };
+    {
+        let end_priv = Rc::clone(&toggle_private);
+        top_bar.private_chip.connect_clicked(move |_| end_priv(false));
+    }
+    {
+        let flip_priv = Rc::clone(&toggle_private);
+        let priv_state = Rc::clone(&state);
+        top_bar.more.private.connect_clicked(move |_| {
+            let next = !priv_state.borrow().private_session;
+            flip_priv(next);
+        });
+    }
+
+    // More menu actions.
+    {
+        let open_parent = window.clone();
+        let open_state = Rc::clone(&state);
+        let open_toast = Rc::clone(&status_toast);
+        top_bar.more.open_file.connect_clicked(move |_| {
+            open_media_dialog(&open_parent, Rc::clone(&open_state), Rc::clone(&open_toast));
+        });
+    }
+    {
+        let url_parent = window.clone();
+        let url_state = Rc::clone(&state);
+        let url_toast = Rc::clone(&status_toast);
+        top_bar.more.open_url.connect_clicked(move |_| {
+            open_url_dialog(&url_parent, Rc::clone(&url_state), Rc::clone(&url_toast));
+        });
+    }
+    {
+        let set_parent = window.clone();
+        let set_state = Rc::clone(&state);
+        let set_toast = Rc::clone(&status_toast);
+        top_bar.more.settings.connect_clicked(move |_| {
+            open_settings_window(&set_parent, Rc::clone(&set_state), Rc::clone(&set_toast));
+        });
+    }
+    {
+        let key_parent = window.clone();
+        let key_state = Rc::clone(&state);
+        let key_toast = Rc::clone(&status_toast);
+        top_bar.more.shortcuts.connect_clicked(move |_| {
+            open_settings_window_at_page(
+                &key_parent,
+                Rc::clone(&key_state),
+                Rc::clone(&key_toast),
+                Some(SettingsPage::Shortcuts),
             );
-        }
-    });
-    window.add_controller(history_arrow_click);
-    let toggle_surface = surface.clone();
-    let toggle_parent = window.clone();
-    let toggle_state = Rc::clone(&state);
-    let toggle_toast = Rc::clone(&status_toast);
-    fw.left
-        .connect_clicked(move |_| match toggle_surface.page.get() {
-            IdlePage::Welcome => toggle_surface.show_history(
-                &toggle_parent,
-                Rc::clone(&toggle_state),
-                Rc::clone(&toggle_toast),
-            ),
-            IdlePage::History | IdlePage::Music | IdlePage::NowPlaying | IdlePage::Library => {
-                toggle_surface.show_welcome()
+        });
+    }
+    {
+        let about_parent = window.clone();
+        let about_state = Rc::clone(&state);
+        let about_toast = Rc::clone(&status_toast);
+        top_bar.more.about.connect_clicked(move |_| {
+            open_settings_window_at_page(
+                &about_parent,
+                Rc::clone(&about_state),
+                Rc::clone(&about_toast),
+                Some(SettingsPage::About),
+            );
+        });
+    }
+
+    // Parked now-playing chip: body returns to media, play toggles play/pause.
+    {
+        let chip_surface = surface.clone();
+        let chip_state = Rc::clone(&state);
+        top_bar.chip.body.connect_clicked(move |_| {
+            match chip_surface.chip_kind.get() {
+                ChipKind::Video => chip_surface.close_browse(),
+                ChipKind::Music => chip_surface.show_now_playing(),
+                ChipKind::ParkedVideo => {
+                    if crate::music_lane::swap_lanes(&chip_state).is_some() {
+                        chip_surface.music_owns.set(false);
+                        chip_surface.return_swaps_lanes.set(false);
+                    }
+                    chip_surface.close_browse();
+                }
             }
         });
+    }
+    {
+        let play_surface = surface.clone();
+        let play_state = Rc::clone(&state);
+        top_bar.chip.play.connect_clicked(move |_| {
+            match play_surface.chip_kind.get() {
+                ChipKind::Video => toggle_play_pause(&play_state),
+                ChipKind::Music => crate::music_lane::toggle_music(&play_state),
+                ChipKind::ParkedVideo => {
+                    if crate::music_lane::swap_lanes(&play_state).is_some() {
+                        play_surface.music_owns.set(false);
+                        play_surface.return_swaps_lanes.set(false);
+                    }
+                    play_surface.close_browse();
+                }
+            }
+        });
+    }
+
+    // Command field: search History/Library, open pasted URLs first, Open file… always available.
+    {
+        let on_active_surface = surface.clone();
+        top_bar.command.set_on_active(Rc::new(move |_| {
+            on_active_surface.sync_shell_chrome();
+        }));
+    }
+    {
+        let cmd_state = Rc::clone(&state);
+        let cmd_surface = surface.clone();
+        top_bar.command.set_provider(Rc::new(move |query| {
+            let mut rows = Vec::new();
+            if let Some(url) = okp_core::command_field::link(query) {
+                rows.push(crate::top_bar::CommandRow {
+                    leading: crate::top_bar::CommandLeading::Icon("okp-insert-link-symbolic"),
+                    title: "Open link".to_owned(),
+                    detail: url.to_owned(),
+                    hint: "Enter",
+                    action: crate::top_bar::CommandAction::OpenLink(url.to_owned()),
+                });
+            }
+            let trimmed = query.trim();
+            if !trimmed.is_empty() {
+                let history_items = cmd_state.borrow().history.welcome_shelf(60);
+                if let okp_core::recents_shelf::WelcomeShelf::Items(mut items) = history_items {
+                    crate::thumbnails::project_posters(
+                        &mut items,
+                        cmd_state.borrow().private_session,
+                    );
+                    let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
+                    for idx in okp_core::command_field::search(trimmed, titles, 5) {
+                        let item = &items[idx];
+                        let available = match item.source() {
+                            PlaylistItem::Local(path) => path.is_file(),
+                            PlaylistItem::Url(_) => true,
+                        };
+                        rows.push(crate::top_bar::CommandRow {
+                            leading: crate::top_bar::CommandLeading::Thumb(
+                                Box::new(item.clone()),
+                                available,
+                            ),
+                            title: item.title.clone(),
+                            detail: humanize_location(&item.path, &item.location),
+                            hint: "History",
+                            action: crate::top_bar::CommandAction::History(item.source()),
+                        });
+                    }
+                }
+                for (id, title, detail) in cmd_surface.music.search_albums(trimmed, 4) {
+                    rows.push(crate::top_bar::CommandRow {
+                        leading: crate::top_bar::CommandLeading::Icon("okp-audio-x-generic-symbolic"),
+                        title,
+                        detail,
+                        hint: "Music",
+                        action: crate::top_bar::CommandAction::Album(id),
+                    });
+                }
+                let (movies, _) = cmd_surface.home_movies.borrow().clone();
+                let movie_titles: Vec<&str> = movies.iter().map(|m| m.title.as_str()).collect();
+                for idx in okp_core::command_field::search(trimmed, movie_titles, 4) {
+                    let m = &movies[idx];
+                    rows.push(crate::top_bar::CommandRow {
+                        leading: crate::top_bar::CommandLeading::Icon("okp-video-x-generic-symbolic"),
+                        title: m.title.clone(),
+                        detail: "Jellyfin".to_owned(),
+                        hint: "Library",
+                        action: crate::top_bar::CommandAction::Movie {
+                            id: m.id.clone(),
+                            position: m.position.unwrap_or(0.0),
+                        },
+                    });
+                }
+            }
+            rows.push(crate::top_bar::CommandRow {
+                leading: crate::top_bar::CommandLeading::Icon("okp-folder-open-symbolic"),
+                title: "Open file…".to_owned(),
+                detail: "Video, music or folder".to_owned(),
+                hint: "Ctrl+O",
+                action: crate::top_bar::CommandAction::OpenFile,
+            });
+            rows
+        }));
+    }
+    {
+        let act_parent = window.clone();
+        let act_state = Rc::clone(&state);
+        let act_toast = Rc::clone(&status_toast);
+        let act_surface = surface.clone();
+        top_bar.command.set_activator(Rc::new(move |action| {
+            match action {
+                crate::top_bar::CommandAction::OpenLink(url) => {
+                    if let Some(notice) = route_open_url_text(&act_state, url) {
+                        act_toast.show(&notice);
+                    } else {
+                        act_surface.close_browse();
+                    }
+                }
+                crate::top_bar::CommandAction::History(source) => {
+                    if load_history_source(&act_state, source) {
+                        act_surface.close_browse();
+                    } else {
+                        act_toast.show(MISSING_HISTORY_FILE_NOTICE);
+                    }
+                }
+                crate::top_bar::CommandAction::Album(id) => {
+                    act_surface.music.open_album_by_id(&id);
+                    act_surface.show_music();
+                }
+                crate::top_bar::CommandAction::Movie { id, position } => {
+                    act_surface.library.play_home_movie(id, position);
+                }
+                crate::top_bar::CommandAction::OpenFile => {
+                    open_media_dialog(&act_parent, Rc::clone(&act_state), Rc::clone(&act_toast));
+                }
+            }
+        }));
+    }
+
+    // Library & Music callbacks.
+    {
+        let movies_surface = surface.clone();
+        library.set_on_home_movies(Rc::new(move |movies, textures| {
+            movies_surface.set_home_movies(movies.to_vec(), textures.clone());
+        }));
+    }
+    {
+        music.set_library(&library);
+        let music_ref = Rc::clone(&music);
+        library.set_on_music_albums(Rc::new(move |albums, textures| {
+            music_ref.set_remote_albums(albums.to_vec(), textures.clone());
+        }));
+    }
+    let played_surface = surface.clone();
+    library.set_on_played(Rc::new(move |lane| match lane {
+        okp_core::media_lanes::MediaLane::Video => played_surface.close_browse(),
+        okp_core::media_lanes::MediaLane::Music => played_surface.show_now_playing(),
+    }));
     {
         let nav_surface = surface.clone();
         music.set_nav(Rc::new(move |target| match target {
@@ -3561,6 +3764,7 @@ pub(crate) fn build_empty_surface(
             crate::music_view::MusicNav::NowPlaying => nav_surface.show_now_playing(),
         }));
     }
+
     surface.refresh(window, &state, Rc::clone(&status_toast));
     if !state.borrow().private_session
         && env::var("OKP_WELCOME_STATE").ok().as_deref() != Some("empty")
@@ -3568,6 +3772,49 @@ pub(crate) fn build_empty_surface(
         library.auto_restore_and_fetch_home_movies();
     }
     surface
+}
+
+/// Window action that leaves a playing video for the browse pages.
+pub(crate) const BROWSE_ACTION: &str = "browse";
+
+/// Enable the way back to browsing only while a video owns the window.
+pub(crate) fn set_browse_action_enabled(window: &gtk::ApplicationWindow, enabled: bool) {
+    if let Some(action) = window
+        .lookup_action(BROWSE_ACTION)
+        .and_downcast::<gtk::gio::SimpleAction>()
+        && action.is_enabled() != enabled
+    {
+        action.set_enabled(enabled);
+    }
+}
+
+/// Leave the video for the browse pages, if one owns the window. Playback continues.
+pub(crate) fn browse_from_video(window: &gtk::ApplicationWindow) -> bool {
+    let Some(action) = window.lookup_action(BROWSE_ACTION) else {
+        return false;
+    };
+    if !action.is_enabled() {
+        return false;
+    }
+    action.activate(None);
+    true
+}
+
+/// Theme the window root. Over a picture the chrome is always the dark glass, so the
+/// transport, the drawer and the title stay legible on any frame; the browse pages carry
+/// the palette's own light or dark class on their canvas.
+pub(crate) fn sync_root_theme_classes(root: &gtk::Overlay, showing_video: bool, theme_dark: bool) {
+    let dark = showing_video || theme_dark;
+    if dark == root.has_css_class("is-dark") && dark != root.has_css_class("is-light") {
+        return;
+    }
+    if dark {
+        root.add_css_class("is-dark");
+        root.remove_css_class("is-light");
+    } else {
+        root.add_css_class("is-light");
+        root.remove_css_class("is-dark");
+    }
 }
 
 pub(crate) fn playback_animations_enabled() -> bool {

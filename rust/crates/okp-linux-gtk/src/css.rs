@@ -5081,71 +5081,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
             -gtk-icon-source: -gtk-icontheme('okp-process-working-symbolic');
         }
 
-        /* OK Player III: unified top navigation, Home hero card, Video III transport, and opt-in palettes (#1329). */
-        /* Seamless transparent top navigation bar across sidebar + editorial hero. */
-        .okp-top-nav-bar {
-            min-height: 42px;
-            padding: 4px 14px;
-            border-bottom: none;
-            background: transparent;
-        }
-
-        .is-light .okp-top-nav-bar {
-            background: transparent;
-            border-bottom: none;
-        }
-
-        .is-dark .okp-top-nav-bar {
-            background: transparent;
-            border-bottom: none;
-        }
-
-        .okp-top-nav-pills {
-            padding: 2px;
-            border-radius: 999px;
-        }
-
-        .is-light .okp-top-nav-pills {
-            background: @okp_light_surface_raised;
-            border: 1px solid @okp_light_border_subtle;
-        }
-
-        .is-dark .okp-top-nav-pills {
-            background: @okp_dark_surface_raised;
-            border: 1px solid @okp_dark_border_subtle;
-        }
-
-        button.okp-top-nav-button,
-        menubutton.okp-top-nav-button > button {
-            min-height: 28px;
-            padding: 2px 10px;
-            border: none;
-            border-radius: 999px;
-            background: transparent;
-            box-shadow: none;
-            font-size: 12.5px;
-            font-weight: 600;
-        }
-
-        .is-light button.okp-top-nav-button,
-        .is-light menubutton.okp-top-nav-button > button {
-            color: @okp_light_text_muted;
-        }
-
-        .is-dark button.okp-top-nav-button,
-        .is-dark menubutton.okp-top-nav-button > button {
-            color: @okp_dark_text_muted;
-        }
-
-        .is-light button.okp-top-nav-button.is-selected {
-            background: @okp_light_accent;
-            color: @okp_light_on_accent;
-        }
-
-        .is-dark button.okp-top-nav-button.is-selected {
-            background: @okp_dark_accent;
-            color: @okp_dark_on_accent;
-        }
+        /* OK Player III: Home hero card, Video III transport, and opt-in palettes (#1329). */
+        /* Idle top bar styles live in shell_css.rs (single definition per selector). */
 
         button.okp-return-video-pill {
             min-height: 28px;
@@ -5289,11 +5226,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .is-light .okp-sidebar-live-dot { color: @okp_light_success; }
         .is-dark .okp-sidebar-live-dot { color: @okp_dark_success; }
 
-        .okp-top-nav-bar {
-            min-height: 42px;
-            padding: 0 0 0 14px;
-        }
-
         menubutton.okp-browse-menu-button > button {
             min-height: 28px;
             min-width: 0;
@@ -5313,71 +5245,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
         .is-dark menubutton.okp-browse-menu-button > button:hover {
             background: alpha(@okp_dark_text, 0.08);
-        }
-
-        .okp-top-nav-pills {
-            padding: 3px;
-            border-radius: 999px;
-        }
-
-        .is-light .okp-top-nav-pills {
-            background: @okp_light_capsule_bg;
-            border: 1px solid @okp_light_capsule_border;
-        }
-
-        .is-dark .okp-top-nav-pills {
-            background: @okp_dark_capsule_bg;
-            border: 1px solid @okp_dark_capsule_border;
-        }
-
-        button.okp-top-nav-button,
-        menubutton.okp-top-nav-button > button {
-            min-height: 26px;
-            min-width: 0;
-            padding: 0 14px;
-            margin: 0 1px;
-            border-radius: 999px;
-            transition: background 120ms ease, color 120ms ease;
-        }
-
-        .is-light button.okp-top-nav-button:hover,
-        .is-light menubutton.okp-top-nav-button > button:hover {
-            background: alpha(@okp_light_text, 0.06);
-            color: @okp_light_text;
-        }
-
-        .is-dark button.okp-top-nav-button:hover,
-        .is-dark menubutton.okp-top-nav-button > button:hover {
-            background: alpha(@okp_dark_text, 0.08);
-            color: @okp_dark_text;
-        }
-
-        .is-light button.okp-top-nav-button.is-selected,
-        .is-light button.okp-top-nav-button.is-selected:hover {
-            background: @okp_light_accent;
-            color: @okp_light_on_accent;
-        }
-
-        .is-dark button.okp-top-nav-button.is-selected,
-        .is-dark button.okp-top-nav-button.is-selected:hover {
-            background: @okp_dark_accent;
-            color: @okp_dark_on_accent;
-        }
-
-        .okp-top-utility-capsule {
-            padding: 0;
-            border-radius: 0;
-            margin-right: 0;
-            background: transparent;
-            border: none;
-            box-shadow: none;
-        }
-
-        .is-light .okp-top-utility-capsule,
-        .is-dark .okp-top-utility-capsule {
-            background: transparent;
-            border: none;
-            box-shadow: none;
         }
 
         button.okp-top-capsule-button,
@@ -5496,13 +5363,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
                 alpha(@okp_dark_canvas, 0.42) 44%,
                 alpha(@okp_dark_canvas, 0.0) 62%
             );
-        }
-
-        .is-light.is-home-hero .okp-top-nav-bar {
-            background: linear-gradient(180deg, alpha(@okp_light_canvas, 0.56) 0%, transparent 100%);
-        }
-        .is-dark.is-home-hero .okp-top-nav-bar {
-            background: linear-gradient(180deg, alpha(@okp_dark_canvas, 0.56) 0%, transparent 100%);
         }
 
         .is-light .okp-home-hero-bottom-fade {
@@ -8039,28 +7899,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_text;
         }
 
-        /* v9 unification: architectural idle utility buttons, narrow-hero face protection,
-           and Settings StudioSidebar / rounded controls / high-contrast typography & cards. */
-        .okp-top-utility-capsule {
-            border-radius: 10px;
-            padding: 2px;
-        }
-        .is-light .okp-top-utility-capsule {
-            background: alpha(@okp_light_canvas, 0.94);
-            border: 1px solid @okp_light_capsule_border;
-            box-shadow: 0 2px 8px rgba(16, 44, 76, 0.10);
-        }
-        .is-dark .okp-top-utility-capsule {
-            background: alpha(@okp_dark_canvas, 0.94);
-            border: 1px solid @okp_dark_cinema_glass_border;
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.20);
-        }
-
-        .okp-top-utility-capsule button.okp-top-capsule-button,
-        .okp-top-utility-capsule button.toggle.okp-top-capsule-button {
-            border-radius: 8px;
-        }
-
+        /* Narrow-hero face protection and Settings StudioSidebar / rounded controls. */
         .okp-home-hero.is-narrow-hero .okp-home-hero-title {
             font-size: 25px;
         }

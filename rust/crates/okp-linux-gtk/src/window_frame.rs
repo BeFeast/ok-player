@@ -27,6 +27,16 @@ pub(crate) fn desktop_draws_window_buttons() -> bool {
         })
 }
 
+/// The window buttons the player draws itself: the ones the desktop's decoration layout
+/// lists, or all of them where the toolkit publishes no layout.
+pub(crate) fn application_window_buttons() -> okp_core::shell_layout::WindowButtons {
+    gtk::Settings::default()
+        .and_then(|settings| settings.gtk_decoration_layout())
+        .map_or(okp_core::shell_layout::WindowButtons::ALL, |layout| {
+            okp_core::shell_layout::decoration_layout_window_buttons(&layout)
+        })
+}
+
 /// GTK can own the action buttons in the header, especially on file choosers.
 /// Never replace that header or move its response buttons into the content.
 pub(crate) fn native_title(window: &impl IsA<gtk::Window>) {

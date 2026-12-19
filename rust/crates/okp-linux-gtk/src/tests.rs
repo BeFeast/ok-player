@@ -10169,26 +10169,17 @@ fn idle_canvas_copy_stops_setting_a_floor_under_the_window() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn the_idle_footer_gives_up_its_status_text_before_its_buttons() {
+fn the_browse_top_bar_fits_narrow_windows_without_overflow() {
     on_gtk_thread(|| {
-        let (footer, _left, _icon, _label, status) = idle_footer_widgets();
-        let (min, natural, _, _) = footer.measure(gtk::Orientation::Horizontal, -1);
-
+        let window = gtk::ApplicationWindow::builder().build();
+        let top_bar = crate::top_bar::TopBar::new(&window);
+        top_bar.sync(IdlePage::Welcome, 440, false);
+        let (min, _, _, _) = top_bar.bar.measure(gtk::Orientation::Horizontal, -1);
         assert!(
-            natural > min,
-            "the footer must still prefer its full caption at a comfortable width"
+            min <= 440,
+            "narrow top bar asks for {min}px, exceeding 440px"
         );
-        // The settings button lives at the far right of this bar, so a footer whose minimum
-        // follows its own prose is a settings button pushed past the window edge.
-        assert!(
-            min < RECENT_CARD_WIDTH,
-            "the idle footer asks for {min}px before it will compress, more than the \
-             {RECENT_CARD_WIDTH}px card the canvas above it is sized by"
-        );
-
-        // The status is the part that gives way; it is compressed, never removed.
-        assert!(status.is_visible(), "the status text stays on the bar");
-        assert_eq!(status.ellipsize(), pango::EllipsizeMode::End);
+        window.close();
     });
 }
 
@@ -11437,33 +11428,34 @@ fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
     on_gtk_thread(|| {
         let window = gtk::ApplicationWindow::builder().build();
         window.set_default_size(960, 540);
-        let state = Rc::new(RefCell::new(PlayerState::default()));
-        let toast = Rc::new(StatusToast::new());
-        let nav = idle_navigation_bar(&window, state, toast);
-        nav.home_button.set_visible(true);
-        nav.center_pills.set_visible(true);
-        window.set_child(Some(&nav.bar));
+        let top_bar = crate::top_bar::TopBar::new(&window);
+        top_bar.sync(IdlePage::Welcome, 960, false);
+        window.set_child(Some(&top_bar.bar));
         window.present();
         settle_main_loop(40);
 
         let center_of = |w: &gtk::Widget| -> (f64, f64) {
             let point = w
                 .compute_point(
-                    &nav.bar,
+                    &top_bar.bar,
                     &gtk::graphene::Point::new(w.width() as f32 / 2.0, w.height() as f32 / 2.0),
                 )
-                .expect("point inside nav bar");
+                .expect("point inside top bar");
             (f64::from(point.x()), f64::from(point.y()))
         };
-        let bar_widget: gtk::Widget = nav.bar.clone().upcast();
+        let bar_widget: gtk::Widget = top_bar.bar.clone().upcast();
+        for (_, tab) in &top_bar.tab_buttons {
+            let w = tab.upcast_ref::<gtk::Widget>();
+            assert!(w.is_visible() && w.width() > 0 && w.height() > 0);
+            let (x, y) = center_of(w);
+            assert!(
+                window_drag_point_is_interactive(&bar_widget, x, y),
+                "interactive widget must not start window drag: {w:?}"
+            );
+        }
         for w in [
-            nav.home_button.upcast_ref::<gtk::Widget>(),
-            nav.music_button.upcast_ref::<gtk::Widget>(),
-            nav.history_button.upcast_ref::<gtk::Widget>(),
-            nav.library_button.upcast_ref::<gtk::Widget>(),
-            nav.settings_button.upcast_ref::<gtk::Widget>(),
-            nav.util_private_button.upcast_ref::<gtk::Widget>(),
-            nav.sidebar_toggle_button.upcast_ref::<gtk::Widget>(),
+            top_bar.command.entry.upcast_ref::<gtk::Widget>(),
+            top_bar.more.button.upcast_ref::<gtk::Widget>(),
         ] {
             assert!(w.is_visible() && w.width() > 0 && w.height() > 0);
             let (x, y) = center_of(w);
@@ -11472,14 +11464,15 @@ fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
                 "interactive widget must not start window drag: {w:?}"
             );
         }
-        let left = nav.top_left_nav.compute_bounds(&nav.bar).unwrap();
-        let center = nav.center_pills.compute_bounds(&nav.bar).unwrap();
-        let gap_start = left.x() + left.width();
-        assert!(center.x() > gap_start);
+        // Empty center space between tabs and command field must allow window drag.
+        let last_tab = top_bar.tab_buttons.last().unwrap().1.compute_bounds(&top_bar.bar).unwrap();
+        let cmd = top_bar.command.slot.compute_bounds(&top_bar.bar).unwrap();
+        let gap_start = last_tab.x() + last_tab.width();
+        assert!(cmd.x() > gap_start);
         assert!(!window_drag_point_is_interactive(
             &bar_widget,
-            f64::from((gap_start + center.x()) / 2.0),
-            f64::from(nav.bar.height()) * 0.5,
+            f64::from((gap_start + cmd.x()) / 2.0),
+            f64::from(top_bar.bar.height()) * 0.5,
         ));
 
         window.close();

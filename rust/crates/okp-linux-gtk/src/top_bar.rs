@@ -1,0 +1,1019 @@
+//! The browse top bar: one quiet row above the content, and nothing else around it.
+//!
+//! Left, the destinations as plain text tabs. In the centre, only while something is parked,
+//! a chip that names it and returns to it. Right, one command field that searches and opens
+//! links, and one menu for everything that is not a destination. There is no sidebar, no
+//! footer, no button that is really a state, and no window button the desktop already draws.
+
+use super::*;
+use okp_core::recents_shelf::HistoryItem;
+
+/// The destinations, in the order the tabs show them.
+pub(crate) const TABS: [(IdlePage, &str); 4] = [
+    (IdlePage::Welcome, "Home"),
+    (IdlePage::Library, "Library"),
+    (IdlePage::Music, "Music"),
+    (IdlePage::History, "History"),
+];
+
+/// The tab a page belongs to: Now Playing is part of Music.
+pub(crate) fn tab_of(page: IdlePage) -> IdlePage {
+    match page {
+        IdlePage::NowPlaying => IdlePage::Music,
+        page => page,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BarGlyph {
+    /// An eye with a stroke through it: the private session.
+    EyeSlash,
+    /// Three dots in a row: the menu.
+    More,
+}
+
+/// A small line glyph in the bar's own colour, for the two icons the shipped set lacks.
+fn bar_glyph(kind: BarGlyph, size: i32) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(size);
+    area.set_content_height(size);
+    area.set_can_target(false);
+    area.set_draw_func(move |area, cr, w, h| {
+        let color = area.color();
+        let s = f64::min(f64::from(w), f64::from(h)) / 16.0;
+        let _ = cr.save();
+        cr.translate(
+            (f64::from(w) - 16.0 * s) / 2.0,
+            (f64::from(h) - 16.0 * s) / 2.0,
+        );
+        cr.scale(s, s);
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        cr.set_line_width(1.4);
+        match kind {
+            BarGlyph::EyeSlash => {
+                cr.move_to(2.0, 8.0);
+                cr.curve_to(4.1, 4.6, 11.9, 4.6, 14.0, 8.0);
+                cr.curve_to(11.9, 11.4, 4.1, 11.4, 2.0, 8.0);
+                cr.close_path();
+                let _ = cr.stroke();
+                cr.arc(8.0, 8.0, 1.7, 0.0, std::f64::consts::TAU);
+                let _ = cr.stroke();
+                cr.move_to(3.2, 13.0);
+                cr.line_to(12.8, 3.0);
+                let _ = cr.stroke();
+            }
+            BarGlyph::More => {
+                for x in [3.4, 8.0, 12.6] {
+                    cr.arc(x, 8.0, 1.25, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
+                }
+            }
+        }
+        let _ = cr.restore();
+    });
+    area
+}
+
+/// What the now-playing chip shows.
+pub(crate) struct ChipModel<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) position: f64,
+    pub(crate) duration: f64,
+    pub(crate) paused: bool,
+    pub(crate) audio: bool,
+    /// A poster file on disk, for a film.
+    pub(crate) poster: Option<&'a str>,
+    /// Album artwork already in memory, with a key that changes when the artwork does.
+    pub(crate) texture: Option<(&'a gdk::Texture, &'a str)>,
+    pub(crate) tooltip: &'a str,
+}
+
+/// The time the chip shows: what is left, or the position where the length is unknown.
+pub(crate) fn chip_time(position: f64, duration: f64) -> String {
+    if duration > 0.0 {
+        format!(
+            "\u{2212}{}",
+            okp_core::music_library::format_clock((duration - position).max(0.0))
+        )
+    } else {
+        okp_core::music_library::format_clock(position)
+    }
+}
+
+/// The parked media, in the centre of the bar: artwork, title, time left, Play/Pause.
+/// Clicking it returns to the media; its context menu holds Up Next.
+pub(crate) struct NowChip {
+    pub(crate) root: gtk::Box,
+    pub(crate) body: gtk::Button,
+    pub(crate) play: gtk::Button,
+    pub(crate) up_next: gtk::Button,
+    art_frame: gtk::Overlay,
+    art_glyph: gtk::Image,
+    art: gtk::Picture,
+    art_key: RefCell<Option<String>>,
+    title: gtk::Label,
+    time: gtk::Label,
+    menu: gtk::Popover,
+    shown: Cell<bool>,
+}
+
+impl NowChip {
+    fn new() -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        root.add_css_class("okp-now-chip");
+        root.set_valign(gtk::Align::Center);
+        root.set_visible(false);
+
+        let body = gtk::Button::new();
+        body.add_css_class("okp-now-chip-body");
+        body.set_has_frame(false);
+        let body_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let art_frame = gtk::Overlay::new();
+        art_frame.add_css_class("okp-now-chip-art");
+        art_frame.set_overflow(gtk::Overflow::Hidden);
+        art_frame.set_size_request(24, 24);
+        art_frame.set_valign(gtk::Align::Center);
+        let art_glyph = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
+        art_glyph.set_pixel_size(13);
+        art_glyph.set_halign(gtk::Align::Center);
+        art_glyph.set_valign(gtk::Align::Center);
+        art_frame.set_child(Some(&art_glyph));
+        let art = gtk::Picture::new();
+        art.set_content_fit(gtk::ContentFit::Cover);
+        art.set_can_shrink(true);
+        art.set_visible(false);
+        art_frame.add_overlay(&art);
+        art_frame.set_measure_overlay(&art, false);
+        body_box.append(&art_frame);
+        let title = gtk::Label::new(None);
+        title.add_css_class("okp-now-chip-title");
+        title.set_xalign(0.0);
+        title.set_width_chars(4);
+        title.set_max_width_chars(22);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        body_box.append(&title);
+        let time = gtk::Label::new(None);
+        time.add_css_class("okp-now-chip-time");
+        body_box.append(&time);
+        body.set_child(Some(&body_box));
+        root.append(&body);
+
+        let play = gtk::Button::from_icon_name("okp-media-playback-pause-symbolic");
+        play.add_css_class("okp-now-chip-play");
+        play.set_has_frame(false);
+        play.set_valign(gtk::Align::Center);
+        play.set_tooltip_text(Some("Pause"));
+        root.append(&play);
+
+        // The context menu: what plays after this.
+        let menu = gtk::Popover::new();
+        menu.add_css_class("okp-browse-popover");
+        menu.set_has_arrow(false);
+        menu.set_position(gtk::PositionType::Bottom);
+        let menu_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        menu_list.add_css_class("okp-history-actions-popover");
+        let up_next = history_action_button("okp-view-list-symbolic", "Up Next");
+        {
+            let menu = menu.clone();
+            up_next.connect_clicked(move |_| menu.popdown());
+        }
+        menu_list.append(&up_next);
+        menu.set_child(Some(&menu_list));
+        menu.set_parent(&root);
+        {
+            let menu = menu.clone();
+            root.connect_destroy(move |_| menu.unparent());
+        }
+        let secondary = gtk::GestureClick::new();
+        secondary.set_button(gdk::BUTTON_SECONDARY);
+        {
+            let menu = menu.clone();
+            secondary.connect_pressed(move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                menu.popup();
+            });
+        }
+        root.add_controller(secondary);
+
+        Self {
+            root,
+            body,
+            play,
+            up_next,
+            art_frame,
+            art_glyph,
+            art,
+            art_key: RefCell::new(None),
+            title,
+            time,
+            menu,
+            shown: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn is_shown(&self) -> bool {
+        self.shown.get()
+    }
+
+    /// Show the chip for parked media, or hide it when nothing is parked.
+    pub(crate) fn update(&self, model: Option<ChipModel<'_>>) {
+        let Some(model) = model else {
+            if self.shown.replace(false) {
+                self.menu.popdown();
+                self.root.set_visible(false);
+            }
+            return;
+        };
+        if !self.shown.replace(true) {
+            self.root.set_visible(true);
+        }
+        let title = okp_core::shell_layout::presentation_title(model.title);
+        if self.title.text() != title {
+            self.title.set_text(title);
+        }
+        if self.body.tooltip_text().as_deref() != Some(model.tooltip) {
+            self.body.set_tooltip_text(Some(model.tooltip));
+        }
+        let time = chip_time(model.position, model.duration);
+        if self.time.text() != time {
+            self.time.set_text(&time);
+        }
+        let (icon, tooltip) = if model.paused {
+            ("okp-media-playback-start-symbolic", "Play")
+        } else {
+            ("okp-media-playback-pause-symbolic", "Pause")
+        };
+        if self.play.icon_name().as_deref() != Some(icon) {
+            self.play.set_icon_name(icon);
+            self.play.set_tooltip_text(Some(tooltip));
+        }
+        let key = match (model.texture, model.poster) {
+            (Some((_, key)), _) => format!("texture:{key}"),
+            (None, Some(path)) => format!("file:{path}"),
+            (None, None) => format!("glyph:{}", model.audio),
+        };
+        if self.art_key.borrow().as_deref() != Some(key.as_str()) {
+            *self.art_key.borrow_mut() = Some(key);
+            self.art_glyph.set_icon_name(Some(if model.audio {
+                "okp-audio-x-generic-symbolic"
+            } else {
+                "okp-video-x-generic-symbolic"
+            }));
+            match (model.texture, model.poster.map(Path::new)) {
+                (Some((texture, _)), _) => {
+                    self.art.set_paintable(Some(texture));
+                    self.art.set_visible(true);
+                }
+                (None, Some(path)) if path.is_file() => {
+                    self.art.set_filename(Some(path));
+                    self.art.set_visible(true);
+                }
+                _ => {
+                    self.art.set_paintable(gdk::Paintable::NONE);
+                    self.art.set_visible(false);
+                }
+            }
+            if self.art.is_visible() {
+                self.art_frame.add_css_class("has-art");
+            } else {
+                self.art_frame.remove_css_class("has-art");
+            }
+        }
+    }
+}
+
+/// What activating a command result does.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CommandAction {
+    OpenLink(String),
+    History(PlaylistItem),
+    Album(String),
+    Movie { id: String, position: f64 },
+    OpenFile,
+}
+
+/// What a result shows in front of its text.
+pub(crate) enum CommandLeading {
+    Icon(&'static str),
+    /// A history item's picture or glyph; `false` marks media that is gone.
+    Thumb(Box<HistoryItem>, bool),
+}
+
+/// One result of the command field.
+pub(crate) struct CommandRow {
+    pub(crate) leading: CommandLeading,
+    pub(crate) title: String,
+    pub(crate) detail: String,
+    pub(crate) hint: &'static str,
+    pub(crate) action: CommandAction,
+}
+
+type CommandProvider = Rc<dyn Fn(&str) -> Vec<CommandRow>>;
+type CommandActivator = Rc<dyn Fn(CommandAction)>;
+
+/// "Search or paste a link": one field for finding something already known to the player,
+/// opening a pasted link, and opening a file.
+pub(crate) struct CommandField {
+    /// The field and the key hint drawn inside it.
+    pub(crate) slot: gtk::Overlay,
+    pub(crate) entry: gtk::Entry,
+    hint: gtk::Label,
+    /// The field's stand-in where only an icon fits.
+    pub(crate) icon_button: gtk::Button,
+    /// The results, shown under the bar while the field is in use.
+    pub(crate) results: gtk::Box,
+    rows: RefCell<Vec<gtk::Button>>,
+    actions: RefCell<Vec<CommandAction>>,
+    selected: Cell<usize>,
+    provider: RefCell<Option<CommandProvider>>,
+    activator: RefCell<Option<CommandActivator>>,
+    /// Called when the field opens or closes, so a narrow bar can give it the whole row.
+    on_active: RefCell<Option<Rc<dyn Fn(bool)>>>,
+    active: Cell<bool>,
+    weak_self: RefCell<std::rc::Weak<CommandField>>,
+}
+
+impl CommandField {
+    fn new() -> Rc<Self> {
+        let entry = gtk::Entry::new();
+        entry.add_css_class("okp-command-field");
+        entry.set_placeholder_text(Some("Search or paste a link"));
+        entry.set_icon_from_icon_name(
+            gtk::EntryIconPosition::Primary,
+            Some("okp-system-search-symbolic"),
+        );
+        entry.set_valign(gtk::Align::Center);
+        entry.set_width_chars(8);
+        entry.set_max_width_chars(8);
+        entry.set_tooltip_text(Some("Search History and Library, or paste a link (Ctrl+K)"));
+        entry.update_property(&[gtk::accessible::Property::Label("Search or paste a link")]);
+
+        let hint = gtk::Label::new(Some("Ctrl K"));
+        hint.add_css_class("okp-command-hint");
+        hint.set_halign(gtk::Align::End);
+        hint.set_valign(gtk::Align::Center);
+        hint.set_margin_end(9);
+        hint.set_can_target(false);
+
+        let slot = gtk::Overlay::new();
+        slot.set_valign(gtk::Align::Center);
+        slot.set_child(Some(&entry));
+        slot.add_overlay(&hint);
+
+        let icon_button = gtk::Button::from_icon_name("okp-system-search-symbolic");
+        icon_button.add_css_class("okp-topbar-icon");
+        icon_button.set_has_frame(false);
+        icon_button.set_valign(gtk::Align::Center);
+        icon_button.set_tooltip_text(Some("Search or paste a link (Ctrl+K)"));
+        icon_button.set_visible(false);
+
+        let results = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        results.add_css_class("okp-command-results");
+        results.set_halign(gtk::Align::End);
+        results.set_valign(gtk::Align::Start);
+        results.set_visible(false);
+
+        let field = Rc::new(Self {
+            slot,
+            entry,
+            hint,
+            icon_button,
+            results,
+            rows: RefCell::new(Vec::new()),
+            actions: RefCell::new(Vec::new()),
+            selected: Cell::new(0),
+            provider: RefCell::new(None),
+            activator: RefCell::new(None),
+            on_active: RefCell::new(None),
+            active: Cell::new(false),
+            weak_self: RefCell::new(std::rc::Weak::new()),
+        });
+        *field.weak_self.borrow_mut() = Rc::downgrade(&field);
+
+        let weak = Rc::downgrade(&field);
+        field.entry.connect_changed(move |entry| {
+            let Some(field) = weak.upgrade() else {
+                return;
+            };
+            field.sync_hint();
+            if entry.has_focus() || !entry.text().is_empty() {
+                field.refresh();
+            }
+        });
+        let weak = Rc::downgrade(&field);
+        field.entry.connect_activate(move |_| {
+            if let Some(field) = weak.upgrade() {
+                field.activate_selected();
+            }
+        });
+        let focus = gtk::EventControllerFocus::new();
+        let weak = Rc::downgrade(&field);
+        focus.connect_enter(move |_| {
+            if let Some(field) = weak.upgrade() {
+                field.set_active(true);
+                field.refresh();
+            }
+        });
+        let weak = Rc::downgrade(&field);
+        focus.connect_leave(move |_| {
+            if let Some(field) = weak.upgrade() {
+                field.close();
+            }
+        });
+        field.entry.add_controller(focus);
+
+        let keys = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(&field);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let Some(field) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            match key {
+                gdk::Key::Down | gdk::Key::KP_Down => {
+                    field.move_selection(1);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Up | gdk::Key::KP_Up => {
+                    field.move_selection(-1);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Escape => {
+                    field.dismiss();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        field.entry.add_controller(keys);
+
+        let weak = Rc::downgrade(&field);
+        field.icon_button.connect_clicked(move |_| {
+            if let Some(field) = weak.upgrade() {
+                field.focus();
+            }
+        });
+        field
+    }
+
+    pub(crate) fn set_provider(&self, provider: CommandProvider) {
+        self.provider.replace(Some(provider));
+    }
+
+    pub(crate) fn set_activator(&self, activator: CommandActivator) {
+        self.activator.replace(Some(activator));
+    }
+
+    pub(crate) fn set_on_active(&self, handler: Rc<dyn Fn(bool)>) {
+        self.on_active.replace(Some(handler));
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
+    /// Put the caret in the field: Ctrl+K, or a click on the field's icon.
+    pub(crate) fn focus(&self) {
+        self.set_active(true);
+        self.entry.grab_focus();
+        self.entry.select_region(0, -1);
+    }
+
+    fn set_active(&self, active: bool) {
+        if self.active.replace(active) != active {
+            let handler = self.on_active.borrow().clone();
+            if let Some(handler) = handler {
+                handler(active);
+            }
+        }
+        self.sync_hint();
+    }
+
+    fn sync_hint(&self) {
+        self.hint
+            .set_visible(!self.active.get() && self.entry.text().is_empty());
+    }
+
+    /// Escape: clear the text, close the results and give the keyboard back to the player.
+    fn dismiss(&self) {
+        self.entry.set_text("");
+        self.close();
+        if let Some(root) = self.entry.root().and_downcast::<gtk::Window>() {
+            gtk::prelude::GtkWindowExt::set_focus(&root, gtk::Widget::NONE);
+        }
+    }
+
+    fn close(&self) {
+        self.results.set_visible(false);
+        self.set_active(false);
+    }
+
+    /// Rebuild the results for the text in the field.
+    fn refresh(&self) {
+        let provider = self.provider.borrow().clone();
+        let Some(provider) = provider else {
+            return;
+        };
+        let rows = provider(self.entry.text().as_str());
+        while let Some(child) = self.results.first_child() {
+            self.results.remove(&child);
+        }
+        let mut buttons = Vec::with_capacity(rows.len());
+        let mut actions = Vec::with_capacity(rows.len());
+        for (index, row) in rows.into_iter().enumerate() {
+            let button = command_row_button(&row);
+            let weak = self.weak_self.borrow().clone();
+            button.connect_clicked(move |_| {
+                if let Some(field) = weak.upgrade() {
+                    field.run(index);
+                }
+            });
+            self.results.append(&button);
+            buttons.push(button);
+            actions.push(row.action);
+        }
+        *self.rows.borrow_mut() = buttons;
+        *self.actions.borrow_mut() = actions;
+        self.select(0);
+        self.results
+            .set_visible(self.active.get() && !self.rows.borrow().is_empty());
+    }
+
+    fn select(&self, index: usize) {
+        let rows = self.rows.borrow();
+        let index = index.min(rows.len().saturating_sub(1));
+        self.selected.set(index);
+        for (position, row) in rows.iter().enumerate() {
+            if position == index {
+                row.add_css_class("is-selected");
+            } else {
+                row.remove_css_class("is-selected");
+            }
+        }
+    }
+
+    fn move_selection(&self, delta: i32) {
+        let count = self.rows.borrow().len() as i32;
+        if count == 0 {
+            return;
+        }
+        let next = (self.selected.get() as i32 + delta).rem_euclid(count);
+        self.select(next as usize);
+    }
+
+    /// Enter: run the selected result, which is the first one until an arrow key moves it.
+    fn activate_selected(&self) {
+        let row = self.rows.borrow().get(self.selected.get()).cloned();
+        if let Some(row) = row {
+            row.emit_clicked();
+        }
+    }
+
+    /// Run one result: the field empties, the keyboard goes back to the player.
+    fn run(&self, index: usize) {
+        let action = self.actions.borrow().get(index).cloned();
+        let activator = self.activator.borrow().clone();
+        self.entry.set_text("");
+        self.close();
+        if let Some(root) = self.entry.root().and_downcast::<gtk::Window>() {
+            gtk::prelude::GtkWindowExt::set_focus(&root, gtk::Widget::NONE);
+        }
+        if let (Some(action), Some(activator)) = (action, activator) {
+            activator(action);
+        }
+    }
+
+    /// What the results would do, in order.
+    #[cfg(test)]
+    pub(crate) fn result_actions(&self) -> Vec<CommandAction> {
+        self.actions.borrow().clone()
+    }
+}
+
+fn command_row_button(row: &CommandRow) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add_css_class("okp-command-row");
+    button.set_has_frame(false);
+    // The caret stays in the field while a result is clicked.
+    button.set_focus_on_click(false);
+    button.set_focusable(false);
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    match &row.leading {
+        CommandLeading::Icon(name) => {
+            let badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            badge.add_css_class("okp-command-row-icon");
+            badge.set_size_request(48, 27);
+            badge.set_valign(gtk::Align::Center);
+            let icon = gtk::Image::from_icon_name(name);
+            icon.set_pixel_size(15);
+            icon.set_hexpand(true);
+            icon.set_halign(gtk::Align::Center);
+            badge.append(&icon);
+            content.append(&badge);
+        }
+        CommandLeading::Thumb(item, available) => {
+            content.append(&crate::home_view::media_thumb(item, *available, 48, 27));
+        }
+    }
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
+    let title = gtk::Label::new(Some(&row.title));
+    title.add_css_class("okp-command-row-title");
+    title.set_xalign(0.0);
+    title.set_width_chars(1);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    text.append(&title);
+    if !row.detail.is_empty() {
+        let detail = gtk::Label::new(Some(&row.detail));
+        detail.add_css_class("okp-command-row-detail");
+        detail.set_xalign(0.0);
+        detail.set_width_chars(1);
+        detail.set_ellipsize(pango::EllipsizeMode::End);
+        text.append(&detail);
+    }
+    content.append(&text);
+    if !row.hint.is_empty() {
+        let hint = gtk::Label::new(Some(row.hint));
+        hint.add_css_class("okp-command-row-hint");
+        hint.set_valign(gtk::Align::Center);
+        content.append(&hint);
+    }
+    button.set_child(Some(&content));
+    button
+}
+
+/// One row of the bar's menu: a label, an optional check mark and an optional key hint.
+fn menu_row(label: &str, hint: &str, checkable: bool) -> (gtk::Button, gtk::Image) {
+    let button = gtk::Button::new();
+    button.add_css_class("okp-topbar-menu-row");
+    button.set_has_frame(false);
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let check = gtk::Image::from_icon_name("okp-object-select-symbolic");
+    check.add_css_class("okp-topbar-menu-check");
+    check.set_pixel_size(13);
+    check.set_opacity(0.0);
+    check.set_visible(checkable);
+    content.append(&check);
+    let text = gtk::Label::new(Some(label));
+    text.set_xalign(0.0);
+    text.set_hexpand(true);
+    content.append(&text);
+    if !hint.is_empty() {
+        let key = gtk::Label::new(Some(hint));
+        key.add_css_class("okp-topbar-menu-hint");
+        content.append(&key);
+    }
+    button.set_child(Some(&content));
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
+    (button, check)
+}
+
+/// Everything that is not a destination: opening, the private session, the pin, Settings.
+pub(crate) struct MoreMenu {
+    pub(crate) button: gtk::MenuButton,
+    pub(crate) open_file: gtk::Button,
+    pub(crate) open_url: gtk::Button,
+    pub(crate) private: gtk::Button,
+    private_check: gtk::Image,
+    pub(crate) keep_on_top: gtk::Button,
+    keep_on_top_check: gtk::Image,
+    pub(crate) settings: gtk::Button,
+    pub(crate) shortcuts: gtk::Button,
+    pub(crate) about: gtk::Button,
+}
+
+impl MoreMenu {
+    fn new() -> Self {
+        let button = gtk::MenuButton::new();
+        button.add_css_class("okp-topbar-more");
+        button.set_has_frame(false);
+        button.set_valign(gtk::Align::Center);
+        button.set_tooltip_text(Some("More"));
+        button.set_child(Some(&bar_glyph(BarGlyph::More, 16)));
+        button.update_property(&[gtk::accessible::Property::Label("More")]);
+
+        let popover = gtk::Popover::new();
+        popover.add_css_class("okp-browse-popover");
+        popover.set_has_arrow(false);
+        popover.set_position(gtk::PositionType::Bottom);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        list.add_css_class("okp-topbar-menu");
+
+        let (open_file, _) = menu_row("Open File…", "Ctrl+O", true);
+        let (open_url, _) = menu_row("Open URL…", "U", true);
+        let (private, private_check) = menu_row("Private session", "", true);
+        let (keep_on_top, keep_on_top_check) = menu_row("Keep on top", "", true);
+        let (settings, _) = menu_row("Settings…", "Ctrl+,", true);
+        let (shortcuts, _) = menu_row("Keyboard shortcuts", "", true);
+        let (about, _) = menu_row("About OK Player", "", true);
+        for (index, row) in [
+            &open_file,
+            &open_url,
+            &private,
+            &keep_on_top,
+            &settings,
+            &shortcuts,
+            &about,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 2 || index == 4 {
+                list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+            let popover = popover.clone();
+            row.connect_clicked(move |_| popover.popdown());
+            list.append(row);
+        }
+        popover.set_child(Some(&list));
+        button.set_popover(Some(&popover));
+
+        Self {
+            button,
+            open_file,
+            open_url,
+            private,
+            private_check,
+            keep_on_top,
+            keep_on_top_check,
+            settings,
+            shortcuts,
+            about,
+        }
+    }
+
+    /// The two states the menu shows with a check mark.
+    pub(crate) fn set_checks(&self, private_session: bool, keep_on_top: bool) {
+        self.private_check
+            .set_opacity(if private_session { 1.0 } else { 0.0 });
+        self.keep_on_top_check
+            .set_opacity(if keep_on_top { 1.0 } else { 0.0 });
+    }
+
+    pub(crate) fn set_private_check(&self, private_session: bool) {
+        self.private_check
+            .set_opacity(if private_session { 1.0 } else { 0.0 });
+    }
+}
+
+pub(crate) struct TopBar {
+    pub(crate) bar: gtk::Box,
+    tabs: gtk::Box,
+    pub(crate) tab_buttons: Vec<(IdlePage, gtk::Button)>,
+    fold: gtk::MenuButton,
+    fold_label: gtk::Label,
+    pub(crate) fold_items: Vec<(IdlePage, gtk::Button)>,
+    pub(crate) private_chip: gtk::Button,
+    pub(crate) chip: NowChip,
+    pub(crate) command: Rc<CommandField>,
+    pub(crate) more: MoreMenu,
+    left: gtk::Box,
+    centre: gtk::Box,
+}
+
+impl TopBar {
+    pub(crate) fn new(window: &gtk::ApplicationWindow) -> Self {
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        bar.add_css_class("okp-topbar");
+        bar.set_hexpand(true);
+        bar.set_halign(gtk::Align::Fill);
+        bar.set_valign(gtk::Align::Start);
+        bar.set_size_request(-1, okp_core::shell_layout::TOP_BAR_HEIGHT);
+
+        let layout = gtk::CenterBox::new();
+        layout.set_hexpand(true);
+        bar.append(&layout);
+
+        let left = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        left.set_valign(gtk::Align::Center);
+
+        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+        tabs.add_css_class("okp-topbar-tabs");
+        let mut tab_buttons = Vec::with_capacity(TABS.len());
+        for (page, label) in TABS {
+            let tab = gtk::Button::with_label(label);
+            tab.add_css_class("okp-topbar-tab");
+            tab.set_has_frame(false);
+            tab.set_valign(gtk::Align::Center);
+            tabs.append(&tab);
+            tab_buttons.push((page, tab));
+        }
+        left.append(&tabs);
+
+        // Narrow windows: the current tab's name with a chevron opens the same four.
+        let fold = gtk::MenuButton::new();
+        fold.add_css_class("okp-topbar-fold");
+        fold.set_has_frame(false);
+        fold.set_valign(gtk::Align::Center);
+        fold.set_visible(false);
+        let fold_inner = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        let fold_label = gtk::Label::new(Some("Home"));
+        fold_inner.append(&fold_label);
+        let chevron = gtk::Image::from_icon_name("okp-pan-down-symbolic");
+        chevron.set_pixel_size(12);
+        fold_inner.append(&chevron);
+        fold.set_child(Some(&fold_inner));
+        let fold_popover = gtk::Popover::new();
+        fold_popover.add_css_class("okp-browse-popover");
+        fold_popover.set_has_arrow(false);
+        let fold_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        fold_list.add_css_class("okp-topbar-menu");
+        let mut fold_items = Vec::with_capacity(TABS.len());
+        for (page, label) in TABS {
+            let (item, _) = menu_row(label, "", false);
+            let popover = fold_popover.clone();
+            item.connect_clicked(move |_| popover.popdown());
+            fold_list.append(&item);
+            fold_items.push((page, item));
+        }
+        fold_popover.set_child(Some(&fold_list));
+        fold.set_popover(Some(&fold_popover));
+        left.append(&fold);
+
+        // A state, shown as a state: present only while the session is private.
+        let private_chip = gtk::Button::new();
+        private_chip.add_css_class("okp-topbar-private");
+        private_chip.set_has_frame(false);
+        private_chip.set_valign(gtk::Align::Center);
+        private_chip.set_tooltip_text(Some(
+            "Private session: nothing new is added to History. Click to end it.",
+        ));
+        let private_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        private_inner.append(&bar_glyph(BarGlyph::EyeSlash, 15));
+        private_inner.append(&gtk::Label::new(Some("Private")));
+        private_chip.set_child(Some(&private_inner));
+        private_chip.set_visible(false);
+        left.append(&private_chip);
+        layout.set_start_widget(Some(&left));
+
+        let centre = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        centre.set_valign(gtk::Align::Center);
+        let chip = NowChip::new();
+        centre.append(&chip.root);
+        layout.set_center_widget(Some(&centre));
+
+        let right = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        right.set_valign(gtk::Align::Center);
+        let command = CommandField::new();
+        right.append(&command.slot);
+        right.append(&command.icon_button);
+        let more = MoreMenu::new();
+        right.append(&more.button);
+
+        // Window buttons only where the desktop leaves them to the application.
+        let window_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        window_buttons.add_css_class("okp-topbar-window-buttons");
+        window_buttons.set_valign(gtk::Align::Center);
+        let buttons = window_frame::application_window_buttons();
+        if buttons.minimize {
+            let minimize = player_window_control(WindowControlKind::Minimize, "Minimize");
+            let target = window.clone();
+            minimize.connect_clicked(move |_| target.minimize());
+            window_buttons.append(&minimize);
+        }
+        if buttons.maximize {
+            let maximize = player_window_control(WindowControlKind::Maximize, "Maximize");
+            sync_player_maximize_icon(&maximize, window);
+            let target = window.clone();
+            maximize.connect_clicked(move |_| {
+                if target.is_maximized() {
+                    target.unmaximize();
+                } else {
+                    target.maximize();
+                }
+            });
+            let icon_button = maximize.clone();
+            window.connect_maximized_notify(move |window| {
+                sync_player_maximize_icon(&icon_button, window);
+            });
+            window_buttons.append(&maximize);
+        }
+        if buttons.close {
+            let close = player_window_control(WindowControlKind::Close, "Close");
+            close.add_css_class("okp-player-window-close");
+            let target = window.clone();
+            close.connect_clicked(move |_| target.close());
+            window_buttons.append(&close);
+        }
+        window_buttons.set_visible(buttons.count() > 0 && !window.is_fullscreen());
+        if buttons.count() > 0 {
+            let group = window_buttons.clone();
+            window.connect_notify_local(Some("fullscreened"), move |window, _| {
+                group.set_visible(!window.is_fullscreen());
+            });
+            right.append(&window_buttons);
+        }
+        layout.set_end_widget(Some(&right));
+
+        Self {
+            bar,
+            tabs,
+            tab_buttons,
+            fold,
+            fold_label,
+            fold_items,
+            private_chip,
+            chip,
+            command,
+            more,
+            left,
+            centre,
+        }
+    }
+
+    /// Mark the tab of `page` and fold or unfold the bar for a window `width` wide.
+    pub(crate) fn sync(&self, page: IdlePage, width: i32, private_session: bool) {
+        let current = tab_of(page);
+        let mut current_label = "Home";
+        for ((tab_page, tab), (_, label)) in self.tab_buttons.iter().zip(TABS) {
+            if *tab_page == current {
+                tab.add_css_class("is-selected");
+                current_label = label;
+            } else {
+                tab.remove_css_class("is-selected");
+            }
+        }
+        if self.fold_label.text() != current_label {
+            self.fold_label.set_text(current_label);
+        }
+        let commanding = self.command.is_active();
+        let folded = okp_core::shell_layout::top_bar_tabs_fold(width);
+        let field_width =
+            okp_core::shell_layout::top_bar_command_width(width, self.chip.is_shown());
+        // A field with no room of its own takes the row while it is in use.
+        let takeover = commanding && field_width == 0;
+        self.tabs.set_visible(!folded && !takeover);
+        self.fold.set_visible(folded && !takeover);
+        self.private_chip
+            .set_visible(private_session && !takeover);
+        self.centre.set_visible(!takeover);
+        self.left.set_visible(!takeover);
+        self.command.slot.set_visible(field_width > 0 || takeover);
+        self.command
+            .icon_button
+            .set_visible(field_width == 0 && !takeover);
+        self.command.slot.set_hexpand(takeover);
+        let request = if takeover { -1 } else { field_width };
+        if self.command.slot.width_request() != request {
+            self.command.slot.set_size_request(request, -1);
+        }
+        if width < 700 {
+            self.bar.add_css_class("is-narrow");
+        } else {
+            self.bar.remove_css_class("is-narrow");
+        }
+        let results_width = (width - 24).min(420);
+        if self.command.results.width_request() != results_width {
+            self.command.results.set_size_request(results_width, -1);
+        }
+    }
+
+    /// Where the bar sits: transparent over the Home lead, on the surface elsewhere, with a
+    /// hairline only while content is scrolled under it.
+    pub(crate) fn set_backdrop(&self, over_lead: bool, scrolled: bool) {
+        for (class, on) in [
+            ("is-over-lead", over_lead && !scrolled),
+            ("is-scrolled", scrolled),
+        ] {
+            if on {
+                self.bar.add_css_class(class);
+            } else {
+                self.bar.remove_css_class(class);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chip_counts_down_and_falls_back_to_the_position() {
+        assert_eq!(chip_time(60.0, 180.0), "\u{2212}2:00");
+        assert_eq!(chip_time(0.0, 5400.0), "\u{2212}1:30:00");
+        // Past the end never shows a negative remainder.
+        assert_eq!(chip_time(200.0, 180.0), "\u{2212}0:00");
+        // A live stream has no length to count down from.
+        assert_eq!(chip_time(75.0, 0.0), "1:15");
+    }
+
+    #[test]
+    fn now_playing_belongs_to_the_music_tab() {
+        assert_eq!(tab_of(IdlePage::NowPlaying), IdlePage::Music);
+        for (page, _) in TABS {
+            assert_eq!(tab_of(page), page);
+        }
+        assert_eq!(
+            TABS.map(|(_, label)| label),
+            ["Home", "Library", "Music", "History"]
+        );
+    }
+}

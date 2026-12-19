@@ -12,6 +12,7 @@ pub mod candidate_channel;
 pub mod candidate_lock;
 pub mod chapter_math;
 pub mod clip_export;
+pub mod command_field;
 pub mod companion_window;
 pub mod extractor_error;
 pub mod fedora_acceptance;
