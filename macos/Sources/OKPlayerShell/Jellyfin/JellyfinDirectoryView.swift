@@ -191,6 +191,7 @@ struct JellyfinDirectoryView: View {
                 JellyfinFavoriteButton(navigator: library.navigator, item: page.node, prefix: "directory.favorite:")
             }
             Spacer(minLength: 0)
+            JellyfinLibrarySortPicker(library: library, page: page, compact: width < 665)
             if page.entries.count > 6 || !page.filter.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease").foregroundStyle(PaletteRole.textMuted.swiftUI)

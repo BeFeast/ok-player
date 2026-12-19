@@ -24,7 +24,9 @@ final class JellyfinDirectory {
     // The core supplies the grouping key. Preserve the first row's identity
     // and scroll position when another file arrives on a later page.
     func append(_ nodes: [JellyfinNode]) {
-        for node in nodes where seen.insert(node.id).inserted {
+        for fresh in nodes where seen.insert(fresh.id).inserted {
+            // A reordered list keeps the objects a queue or Home card holds.
+            let node = retained.removeValue(forKey: fresh.id) ?? fresh
             if let video = node.video, let key = video.movieKey {
                 files[key, default: []].append(video)
                 if files[key]?.count != 1 { continue }
@@ -39,6 +41,38 @@ final class JellyfinDirectory {
     var filter = ""
     var listMode = false
     var photo: JellyfinNode?
+    /// The server order of this list. Album tracks have none.
+    private(set) var sort: JellyfinSort?
+    /// Whether the core applies an order here. Unknown until the first page.
+    var sortable: Bool?
+    /// Replies from before the latest order change are discarded.
+    private(set) var generation = 0
+    /// Rows of the previous order that have not reappeared yet.
+    private var retained: [String: JellyfinNode] = [:]
 
-    init(_ node: JellyfinNode) { self.node = node }
+    init(_ node: JellyfinNode, sort: JellyfinSort? = nil) {
+        self.node = node
+        self.sort = sort
+    }
+
+    /// Whether a row is part of this list, including one of the previous
+    /// order that the reloading pages have not reached yet.
+    func holds(_ node: JellyfinNode) -> Bool {
+        entries.contains(where: { $0 === node }) || retained[node.id] === node
+    }
+
+    /// Start again from the first server page in another order. Pages already
+    /// requested for the old order are dropped when they arrive.
+    func restart(_ sort: JellyfinSort) {
+        for node in entries where retained[node.id] == nil { retained[node.id] = node }
+        self.sort = sort
+        generation += 1
+        entries = []
+        seen = []
+        files = [:]
+        nextOffset = 0
+        loading = false
+        error = nil
+        anchor = nil
+    }
 }
