@@ -52,9 +52,11 @@ pub(crate) fn settings_raw_mpv_section(
     scroller.set_child(Some(&editor));
     section.append(&scroller);
 
-    let status = gtk::Label::new(Some(
-        "Managed by OK Player: config, terminal, idle, force-window, vo.",
-    ));
+    let startup_problem = state.borrow().mpv_conf_startup_problem.clone();
+    let status =
+        gtk::Label::new(Some(startup_problem.as_deref().unwrap_or(
+            "Managed by OK Player: config, terminal, idle, force-window, vo.",
+        )));
     status.add_css_class("okp-update-status");
     status.set_xalign(0.0);
     status.set_width_chars(1);

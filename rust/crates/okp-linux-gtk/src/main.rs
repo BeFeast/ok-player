@@ -57,6 +57,7 @@ use okp_mpv::{
     NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
     current_render_target_size, resolve_render_target_size,
 };
+#[cfg(test)]
 use okp_session::advanced_settings::linux_startup_options as parse_raw_mpv_config;
 use okp_session::chapters::{
     BookmarkRow, ChapterDetector, ChapterRow, ChaptersInput, ChaptersView, DetectOutcome,
@@ -447,6 +448,11 @@ struct PlayerState {
     /// Latest optimistic UI/shortcut projection awaiting the matching mpv observation.
     /// This prevents the poll loop from rebasing rapid nudges on an older snapshot.
     pending_volume: Option<f64>,
+    /// What the last engine startup made of the saved mpv.conf, for the editor
+    /// status line. `None` when every line was applied (#770).
+    mpv_conf_startup_problem: Option<String>,
+    /// The toast for skipped mpv.conf lines, shown once by the poll loop.
+    pending_mpv_conf_notice: Option<String>,
     /// The source most recently handed to the engine, kept so the failure surface's
     /// Retry action can replay the same source. Cleared on close.
     retry_load_source: Option<network_media::LoadFailureSource>,
