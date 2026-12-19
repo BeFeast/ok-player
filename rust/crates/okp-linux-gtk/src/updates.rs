@@ -1452,7 +1452,9 @@ pub(crate) fn settings_updates_section(
     section
 }
 
-pub(crate) const PREVIEW_UPDATE_VERSION: &str = "0.11.0-beta.2";
+/// Newer than any version this shell runs as: a development build reports the 0.11.0
+/// release line, which sorts after every 0.11.0 prerelease.
+pub(crate) const PREVIEW_UPDATE_VERSION: &str = "0.12.0-beta.1";
 
 /// The visual-smoke hook: drives the shared lifecycle into one state so a
 /// screenshot can be taken of it. Every preview walks real transitions, so a
