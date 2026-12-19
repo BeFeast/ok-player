@@ -10286,6 +10286,39 @@ fn up_next_marks_played_items_behind_the_current_one() {
 }
 
 #[test]
+fn up_next_lists_the_playing_item_once_while_the_whole_queue_is_on_screen() {
+    use okp_session::queue::QueueRowState;
+
+    // Three films opened together: heading and three rows, the playing one by its badge.
+    let short = up_next_entries(&folder_queue_snapshot(3, 0));
+    assert_eq!(short.len(), 4, "heading + 3 items, no card: {short:?}");
+    assert!(matches!(short[0], UpNextEntry::Heading(_)));
+    assert_eq!(queue_row_state(&short[1]), Some(QueueRowState::Current));
+    assert_eq!(current_entry_position(&short), Some(1));
+    let cards = |entries: &[UpNextEntry]| {
+        entries
+            .iter()
+            .filter(|entry| matches!(entry, UpNextEntry::Pinned { .. }))
+            .count()
+    };
+    assert_eq!(cards(&short), 0);
+    assert_eq!(
+        cards(&up_next_entries(&folder_queue_snapshot(
+            crate::up_next_view::PINNED_CARD_MIN_ROWS,
+            2
+        ))),
+        0
+    );
+    // One row more and the list can scroll the playing row away: the card keeps it in view.
+    let long = up_next_entries(&folder_queue_snapshot(
+        crate::up_next_view::PINNED_CARD_MIN_ROWS + 1,
+        2,
+    ));
+    assert_eq!(cards(&long), 1);
+    assert!(matches!(long[0], UpNextEntry::Pinned { .. }));
+}
+
+#[test]
 fn up_next_short_queue_pins_the_item_and_offers_add_files() {
     let url = "https://stream.example.com/live/channel-one.m3u8".to_owned();
     let snapshot = SidePanelSnapshot {

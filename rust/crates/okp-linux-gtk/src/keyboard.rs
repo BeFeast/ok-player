@@ -65,6 +65,23 @@ pub(crate) fn resolved_shortcut_bindings(
     shortcuts::resolved_bindings_from_text(settings.raw_keybindings_config(), &GdkKeyNames)
 }
 
+/// The key bound to `action` right now, as the bar, the menu and Home print it: the
+/// user's own binding when they changed it, never a key that does nothing. Empty when the
+/// action has no binding.
+pub(crate) fn shortcut_hint(settings: &settings::SettingsStore, action: ShortcutAction) -> String {
+    let bindings =
+        resolved_shortcut_bindings(settings).unwrap_or_else(|_| shortcuts::default_bindings());
+    shortcut_hint_in(&bindings, action)
+}
+
+pub(crate) fn shortcut_hint_in(bindings: &[ShortcutBinding], action: ShortcutAction) -> String {
+    bindings
+        .iter()
+        .find(|binding| binding.action == action)
+        .map(|binding| binding.chord.label())
+        .unwrap_or_default()
+}
+
 pub(crate) fn keyboard_action_for_event(
     settings: &settings::SettingsStore,
     key: gdk::Key,
@@ -544,4 +561,34 @@ fn connect_termination_signals(window: &gtk::ApplicationWindow) {
         }
         glib::ControlFlow::Break
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shortcut_hint_names_the_key_that_is_bound_and_nothing_when_none_is() {
+        let defaults = shortcuts::default_bindings();
+        // Open File and Open URL are bare letters on Linux: a hint that said Ctrl+O would
+        // name a chord the bindings do not hold.
+        assert_eq!(shortcut_hint_in(&defaults, ShortcutAction::OpenFile), "O");
+        assert_eq!(shortcut_hint_in(&defaults, ShortcutAction::OpenUrl), "U");
+        assert_eq!(
+            shortcut_hint_in(&defaults, ShortcutAction::OpenSettings),
+            "Ctrl+,"
+        );
+        let without_open: Vec<ShortcutBinding> = defaults
+            .into_iter()
+            .filter(|binding| binding.action != ShortcutAction::OpenFile)
+            .collect();
+        assert_eq!(
+            shortcut_hint_in(&without_open, ShortcutAction::OpenFile),
+            ""
+        );
+        assert_eq!(
+            shortcut_hint_in(&without_open, ShortcutAction::OpenUrl),
+            "U"
+        );
+    }
 }

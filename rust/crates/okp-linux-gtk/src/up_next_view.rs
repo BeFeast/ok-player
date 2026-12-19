@@ -114,6 +114,10 @@ const WIRED_ROW_NAME: &str = "okp-up-next-row";
 
 /// Project the shared queue into Up Next rows: the pinned now-playing card, then the
 /// section heading and one row per item, or the "Add files" affordance of a short queue.
+/// Longest queue the drawer shows without scrolling. Up to this many rows the playing item
+/// is listed once, by its own row; past it the pinned card keeps it in view.
+pub(crate) const PINNED_CARD_MIN_ROWS: usize = 8;
+
 pub(crate) fn up_next_entries(snapshot: &SidePanelSnapshot) -> Vec<UpNextEntry> {
     let current_index = snapshot.queue_current.or_else(|| {
         snapshot.playlist.iter().position(|item| {
@@ -133,9 +137,15 @@ pub(crate) fn up_next_entries(snapshot: &SidePanelSnapshot) -> Vec<UpNextEntry> 
         )
     });
     let mut entries = Vec::with_capacity(queue.rows.len() + 2);
+    // The card says what is playing where the list cannot: a queue of one has no list, and
+    // a long one scrolls its playing row out of sight. A list short enough to be on screen
+    // whole already shows that row with its NOW badge, and a card above it would name the
+    // same item twice.
+    let listed_whole = queue.heading.is_some() && queue.rows.len() <= PINNED_CARD_MIN_ROWS;
     let pinned = queue
         .current_index
-        .or_else(|| (queue.heading.is_none() && !queue.rows.is_empty()).then_some(0));
+        .or_else(|| (queue.heading.is_none() && !queue.rows.is_empty()).then_some(0))
+        .filter(|_| !listed_whole);
     if let Some(index) = pinned {
         entries.push(UpNextEntry::Pinned {
             item: snapshot.playlist[index].clone(),
@@ -531,12 +541,14 @@ fn now_playing_pinned_content(item: &PlaylistItem, entry: &QueueRow) -> gtk::Box
     let labels = gtk::Box::new(gtk::Orientation::Vertical, 1);
     labels.set_hexpand(true);
     labels.set_valign(gtk::Align::Center);
-    let title = gtk::Label::new(Some(&entry.title));
+    let title = gtk::Label::new(Some(okp_core::shell_layout::presentation_title(
+        &entry.title,
+    )));
     title.add_css_class("okp-now-playing-title");
     title.set_xalign(0.0);
     title.set_hexpand(true);
     title.set_ellipsize(pango::EllipsizeMode::End);
-    let state = gtk::Label::new(Some("NOW PLAYING"));
+    let state = gtk::Label::new(Some("Now playing"));
     state.add_css_class("okp-now-playing-state");
     state.set_xalign(0.0);
     labels.append(&title);
@@ -622,7 +634,10 @@ fn playlist_row_content(
 
     let icon = playlist_row_icon(item);
 
-    let title = gtk::Label::new(Some(&entry.title));
+    // The title as the top strip names it: a file is not introduced by its extension.
+    let title = gtk::Label::new(Some(okp_core::shell_layout::presentation_title(
+        &entry.title,
+    )));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
     title.set_hexpand(true);

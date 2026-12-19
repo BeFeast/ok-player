@@ -447,6 +447,16 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                 cmd_surface.top_bar.command.focus();
                 return glib::Propagation::Stop;
             }
+            // Ctrl+O opens a file from anywhere, beside whatever key Open File is bound to:
+            // it is the chord the menu names when the binding is still the bare letter.
+            if ctrl_only
+                && !modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                && matches!(key, gdk::Key::o | gdk::Key::O)
+                && keyboard_action_for_event(&cmd_state.borrow().settings, key, modifiers).is_none()
+            {
+                open_media_dialog(&cmd_window, Rc::clone(&cmd_state), Rc::clone(&cmd_toast));
+                return glib::Propagation::Stop;
+            }
             glib::Propagation::Proceed
         });
         window.add_controller(cmd_keys);
@@ -3450,6 +3460,8 @@ pub(crate) fn build_empty_surface(
         library: Rc::clone(&library),
         music: Rc::clone(&music),
         lead_active: Rc::new(RefCell::new(None)),
+        lead_music: Rc::new(RefCell::new(None)),
+        layout_class: Rc::new(Cell::new(None)),
         home_movies: Rc::new(RefCell::new((Vec::new(), std::collections::HashMap::new()))),
         home_movies_host: Rc::new(RefCell::new(None)),
         music_owns: Rc::new(Cell::new(false)),
@@ -3471,21 +3483,35 @@ pub(crate) fn build_empty_surface(
         inputs: Rc::new(Cell::new(None)),
     };
 
-    // Resize sync for the top bar (tab fold < 640px, command width, results width).
+    // Resize sync for the top bar (tab fold < 640px, command width, results width) and for
+    // the pages that are one column in a narrow window.
     {
         let resize_surface = surface.clone();
         window.connect_default_width_notify(move |_| {
             resize_surface.sync_shell_chrome();
         });
         let resize_surface = surface.clone();
+        let resize_state = Rc::clone(&state);
+        let resize_toast = Rc::clone(&status_toast);
         window.connect_realize(move |window| {
             if let Some(surface) = window.surface() {
                 let resize_surface = resize_surface.clone();
+                let resize_state = Rc::clone(&resize_state);
+                let resize_toast = Rc::clone(&resize_toast);
+                let resize_window = window.downgrade();
                 let last_w = Cell::new(-1);
                 surface.connect_layout(move |_, width, _| {
                     if last_w.replace(width) != width {
                         let s = resize_surface.clone();
-                        glib::idle_add_local_once(move || s.sync_shell_chrome());
+                        let state = Rc::clone(&resize_state);
+                        let toast = Rc::clone(&resize_toast);
+                        let window = resize_window.clone();
+                        glib::idle_add_local_once(move || {
+                            s.sync_shell_chrome();
+                            if let Some(window) = window.upgrade() {
+                                s.sync_page_layout(width, &window, &state, toast);
+                            }
+                        });
                     }
                 });
             }
@@ -3540,6 +3566,31 @@ pub(crate) fn build_empty_surface(
             let next = !priv_state.borrow().private_session;
             flip_priv(next);
         });
+    }
+
+    // The menu names the keys that are bound now, read again each time it opens.
+    {
+        let hint_state = Rc::clone(&state);
+        let hint_bar = Rc::clone(&top_bar);
+        let sync_hints = move || {
+            let state = hint_state.borrow();
+            let open_file = shortcut_hint(&state.settings, ShortcutAction::OpenFile);
+            // Ctrl+O always opens a file; where Open File has its own key, that key is shown.
+            hint_bar.more.set_hints(
+                if open_file.is_empty() {
+                    "Ctrl+O"
+                } else {
+                    &open_file
+                },
+                &shortcut_hint(&state.settings, ShortcutAction::OpenUrl),
+                &shortcut_hint(&state.settings, ShortcutAction::OpenSettings),
+            );
+        };
+        sync_hints();
+        top_bar
+            .more
+            .button
+            .connect_notify_local(Some("active"), move |_, _| sync_hints());
     }
 
     // More menu actions.
@@ -3648,8 +3699,9 @@ pub(crate) fn build_empty_surface(
                 rows.push(crate::top_bar::CommandRow {
                     leading: crate::top_bar::CommandLeading::Icon("okp-insert-link-symbolic"),
                     title: "Open link".to_owned(),
-                    detail: url.to_owned(),
-                    hint: "Enter",
+                    detail: okp_core::command_field::link_display(url),
+                    group: "",
+                    hint: "Enter".to_owned(),
                     action: crate::top_bar::CommandAction::OpenLink(url.to_owned()),
                 });
             }
@@ -3674,21 +3726,25 @@ pub(crate) fn build_empty_surface(
                                 available,
                             ),
                             title: item.title.clone(),
-                            detail: humanize_location(&item.path, &item.location),
-                            hint: "History",
+                            detail: crate::home_view::item_meta(item),
+                            group: "History",
+                            hint: String::new(),
                             action: crate::top_bar::CommandAction::History(item.source()),
                         });
                     }
                 }
-                for (id, title, detail) in cmd_surface.music.search_albums(trimmed, 4) {
+                for album in cmd_surface.music.search_albums(trimmed, 4) {
                     rows.push(crate::top_bar::CommandRow {
-                        leading: crate::top_bar::CommandLeading::Icon(
-                            "okp-audio-x-generic-symbolic",
-                        ),
-                        title,
-                        detail,
-                        hint: "Music",
-                        action: crate::top_bar::CommandAction::Album(id),
+                        leading: crate::top_bar::CommandLeading::Cover {
+                            texture: album.texture,
+                            album: album.title.clone(),
+                            artist: album.artist,
+                        },
+                        title: album.title,
+                        detail: album.detail,
+                        group: "Music",
+                        hint: String::new(),
+                        action: crate::top_bar::CommandAction::Album(album.id),
                     });
                 }
                 let (movies, _) = cmd_surface.home_movies.borrow().clone();
@@ -3700,8 +3756,9 @@ pub(crate) fn build_empty_surface(
                             "okp-video-x-generic-symbolic",
                         ),
                         title: m.title.clone(),
-                        detail: "Jellyfin".to_owned(),
-                        hint: "Library",
+                        detail: "Jellyfin  ·  Movie".to_owned(),
+                        group: "Library",
+                        hint: String::new(),
                         action: crate::top_bar::CommandAction::Movie {
                             id: m.id.clone(),
                             position: m.position.unwrap_or(0.0),
@@ -3712,8 +3769,16 @@ pub(crate) fn build_empty_surface(
             rows.push(crate::top_bar::CommandRow {
                 leading: crate::top_bar::CommandLeading::Icon("okp-document-open-symbolic"),
                 title: "Open file…".to_owned(),
-                detail: "Video, music or folder".to_owned(),
-                hint: "Ctrl+O",
+                detail: "Video, music or a folder".to_owned(),
+                group: "",
+                hint: {
+                    let key = shortcut_hint(&cmd_state.borrow().settings, ShortcutAction::OpenFile);
+                    if key.is_empty() {
+                        "Ctrl+O".to_owned()
+                    } else {
+                        key
+                    }
+                },
                 action: crate::top_bar::CommandAction::OpenFile,
             });
             rows
@@ -3752,6 +3817,20 @@ pub(crate) fn build_empty_surface(
                     open_media_dialog(&act_parent, Rc::clone(&act_state), Rc::clone(&act_toast));
                 }
             }));
+    }
+
+    // Library: what "This computer" offers while no server is connected.
+    {
+        let music_surface = surface.clone();
+        let file_parent = window.clone();
+        let file_state = Rc::clone(&state);
+        let file_toast = Rc::clone(&status_toast);
+        library.set_local_actions(
+            Rc::new(move || music_surface.show_music()),
+            Rc::new(move || {
+                open_media_dialog(&file_parent, Rc::clone(&file_state), Rc::clone(&file_toast));
+            }),
+        );
     }
 
     // Library & Music callbacks.

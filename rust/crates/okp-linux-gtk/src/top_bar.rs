@@ -81,6 +81,11 @@ fn bar_glyph(kind: BarGlyph, size: i32) -> gtk::DrawingArea {
     area
 }
 
+/// Side of the chip's artwork and of a command result's leading cell.
+const CHIP_ART: i32 = 24;
+/// Every command result starts with a square of this size, so every title starts at one x.
+const COMMAND_LEADING: i32 = 32;
+
 /// What the now-playing chip shows.
 pub(crate) struct ChipModel<'a> {
     pub(crate) title: &'a str,
@@ -92,6 +97,9 @@ pub(crate) struct ChipModel<'a> {
     pub(crate) poster: Option<&'a str>,
     /// Album artwork already in memory, with a key that changes when the artwork does.
     pub(crate) texture: Option<(&'a gdk::Texture, &'a str)>,
+    /// The album's name and artist, for the sleeve Music draws where the files carry no
+    /// picture: the chip shows which album is playing, never a generic note.
+    pub(crate) sleeve: Option<(&'a str, Option<&'a str>)>,
     pub(crate) tooltip: &'a str,
 }
 
@@ -117,6 +125,7 @@ pub(crate) struct NowChip {
     art_frame: gtk::Overlay,
     art_glyph: gtk::Image,
     art: gtk::Picture,
+    art_sleeve: RefCell<Option<gtk::Widget>>,
     art_key: RefCell<Option<String>>,
     title: gtk::Label,
     time: gtk::Label,
@@ -138,7 +147,7 @@ impl NowChip {
         let art_frame = gtk::Overlay::new();
         art_frame.add_css_class("okp-now-chip-art");
         art_frame.set_overflow(gtk::Overflow::Hidden);
-        art_frame.set_size_request(24, 24);
+        art_frame.set_size_request(CHIP_ART, CHIP_ART);
         art_frame.set_valign(gtk::Align::Center);
         let art_glyph = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
         art_glyph.set_pixel_size(13);
@@ -210,11 +219,25 @@ impl NowChip {
             art_frame,
             art_glyph,
             art,
+            art_sleeve: RefCell::new(None),
             art_key: RefCell::new(None),
             title,
             time,
             menu,
             shown: Cell::new(false),
+        }
+    }
+
+    /// What a narrow bar keeps of the chip. The cover and Play/Pause always stay.
+    pub(crate) fn set_room(&self, room: okp_core::shell_layout::TopBarRoom) {
+        if self.title.is_visible() != room.chip_title {
+            self.title.set_visible(room.chip_title);
+        }
+        if self.title.max_width_chars() != room.chip_title_chars {
+            self.title.set_max_width_chars(room.chip_title_chars);
+        }
+        if self.time.is_visible() != room.chip_time {
+            self.time.set_visible(room.chip_time);
         }
     }
 
@@ -254,10 +277,13 @@ impl NowChip {
             self.play.set_icon_name(icon);
             self.play.set_tooltip_text(Some(tooltip));
         }
-        let key = match (model.texture, model.poster) {
-            (Some((_, key)), _) => format!("texture:{key}"),
-            (None, Some(path)) => format!("file:{path}"),
-            (None, None) => format!("glyph:{}", model.audio),
+        let key = match (model.texture, model.poster, model.sleeve) {
+            (Some((_, key)), _, _) => format!("texture:{key}"),
+            (None, Some(path), _) => format!("file:{path}"),
+            (None, None, Some((album, artist))) => {
+                format!("sleeve:{album}:{}", artist.unwrap_or_default())
+            }
+            (None, None, None) => format!("glyph:{}", model.audio),
         };
         if self.art_key.borrow().as_deref() != Some(key.as_str()) {
             *self.art_key.borrow_mut() = Some(key);
@@ -280,7 +306,25 @@ impl NowChip {
                     self.art.set_visible(false);
                 }
             }
-            if self.art.is_visible() {
+            if let Some(previous) = self.art_sleeve.borrow_mut().take() {
+                self.art_frame.remove_overlay(&previous);
+            }
+            if !self.art.is_visible()
+                && let Some((album, artist)) = model.sleeve
+            {
+                let sleeve = crate::music_view::rounded_artwork(
+                    None,
+                    album,
+                    artist,
+                    CHIP_ART,
+                    "okp-now-chip-sleeve",
+                );
+                sleeve.set_can_target(false);
+                self.art_frame.add_overlay(&sleeve);
+                self.art_frame.set_measure_overlay(&sleeve, false);
+                *self.art_sleeve.borrow_mut() = Some(sleeve.upcast());
+            }
+            if self.art.is_visible() || self.art_sleeve.borrow().is_some() {
                 self.art_frame.add_css_class("has-art");
             } else {
                 self.art_frame.remove_css_class("has-art");
@@ -299,11 +343,17 @@ pub(crate) enum CommandAction {
     OpenFile,
 }
 
-/// What a result shows in front of its text.
+/// What a result shows in front of its text. Each is drawn in the same square cell.
 pub(crate) enum CommandLeading {
     Icon(&'static str),
     /// A history item's picture or glyph; `false` marks media that is gone.
     Thumb(Box<HistoryItem>, bool),
+    /// An album: its cover, or its sleeve where the files carry none.
+    Cover {
+        texture: Option<gdk::Texture>,
+        album: String,
+        artist: Option<String>,
+    },
 }
 
 /// One result of the command field.
@@ -311,7 +361,11 @@ pub(crate) struct CommandRow {
     pub(crate) leading: CommandLeading,
     pub(crate) title: String,
     pub(crate) detail: String,
-    pub(crate) hint: &'static str,
+    /// Where the result comes from ("History", "Music", "Library"): results of one group
+    /// are listed under one quiet heading. Empty for the commands.
+    pub(crate) group: &'static str,
+    /// The key that runs the result, when it has one.
+    pub(crate) hint: String,
     pub(crate) action: CommandAction,
 }
 
@@ -356,7 +410,7 @@ impl CommandField {
         entry.set_tooltip_text(Some("Search History and Library, or paste a link (Ctrl+K)"));
         entry.update_property(&[gtk::accessible::Property::Label("Search or paste a link")]);
 
-        let hint = gtk::Label::new(Some("Ctrl K"));
+        let hint = gtk::Label::new(Some("Ctrl+K"));
         hint.add_css_class("okp-command-hint");
         hint.set_halign(gtk::Align::End);
         hint.set_valign(gtk::Align::Center);
@@ -376,7 +430,7 @@ impl CommandField {
         icon_button.set_visible(false);
 
         let results = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        results.add_css_class("okp-command-results");
+        results.add_css_class("okp-cmdk-results");
         results.set_halign(gtk::Align::End);
         results.set_valign(gtk::Align::Start);
         results.set_visible(false);
@@ -527,7 +581,17 @@ impl CommandField {
         }
         let mut buttons = Vec::with_capacity(rows.len());
         let mut actions = Vec::with_capacity(rows.len());
+        let mut group = "";
         for (index, row) in rows.into_iter().enumerate() {
+            if row.group != group {
+                group = row.group;
+                if !group.is_empty() {
+                    let heading = gtk::Label::new(Some(group));
+                    heading.add_css_class("okp-cmdk-group");
+                    heading.set_xalign(0.0);
+                    self.results.append(&heading);
+                }
+            }
             let button = command_row_button(&row);
             let weak = self.weak_self.borrow().clone();
             button.connect_clicked(move |_| {
@@ -600,41 +664,25 @@ impl CommandField {
 
 fn command_row_button(row: &CommandRow) -> gtk::Button {
     let button = gtk::Button::new();
-    button.add_css_class("okp-command-row");
+    button.add_css_class("okp-cmdk-row");
     button.set_has_frame(false);
     // The caret stays in the field while a result is clicked.
     button.set_focus_on_click(false);
     button.set_focusable(false);
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    match &row.leading {
-        CommandLeading::Icon(name) => {
-            let badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            badge.add_css_class("okp-command-row-icon");
-            badge.set_size_request(48, 27);
-            badge.set_valign(gtk::Align::Center);
-            let icon = gtk::Image::from_icon_name(name);
-            icon.set_pixel_size(15);
-            icon.set_hexpand(true);
-            icon.set_halign(gtk::Align::Center);
-            badge.append(&icon);
-            content.append(&badge);
-        }
-        CommandLeading::Thumb(item, available) => {
-            content.append(&crate::home_view::media_thumb(item, *available, 48, 27));
-        }
-    }
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    content.append(&command_leading(&row.leading));
     let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
     text.set_hexpand(true);
     text.set_valign(gtk::Align::Center);
     let title = gtk::Label::new(Some(&row.title));
-    title.add_css_class("okp-command-row-title");
+    title.add_css_class("okp-cmdk-row-title");
     title.set_xalign(0.0);
     title.set_width_chars(1);
     title.set_ellipsize(pango::EllipsizeMode::End);
     text.append(&title);
     if !row.detail.is_empty() {
         let detail = gtk::Label::new(Some(&row.detail));
-        detail.add_css_class("okp-command-row-detail");
+        detail.add_css_class("okp-cmdk-row-detail");
         detail.set_xalign(0.0);
         detail.set_width_chars(1);
         detail.set_ellipsize(pango::EllipsizeMode::End);
@@ -642,13 +690,53 @@ fn command_row_button(row: &CommandRow) -> gtk::Button {
     }
     content.append(&text);
     if !row.hint.is_empty() {
-        let hint = gtk::Label::new(Some(row.hint));
-        hint.add_css_class("okp-command-row-hint");
+        let hint = gtk::Label::new(Some(&row.hint));
+        hint.add_css_class("okp-cmdk-row-hint");
         hint.set_valign(gtk::Align::Center);
         content.append(&hint);
     }
     button.set_child(Some(&content));
     button
+}
+
+/// The square in front of a result: an icon on a tile, a picture cropped to the square, or
+/// an album cover. It never takes the row's free width, whatever the row holds.
+fn command_leading(leading: &CommandLeading) -> gtk::Widget {
+    let cell: gtk::Widget = match leading {
+        CommandLeading::Icon(name) => {
+            let tile = gtk::CenterBox::new();
+            tile.add_css_class("okp-cmdk-row-icon");
+            let icon = gtk::Image::from_icon_name(name);
+            icon.set_pixel_size(16);
+            tile.set_center_widget(Some(&icon));
+            tile.upcast()
+        }
+        CommandLeading::Thumb(item, available) => {
+            let thumb =
+                crate::home_view::media_thumb(item, *available, COMMAND_LEADING, COMMAND_LEADING);
+            thumb.add_css_class("okp-cmdk-row-thumb");
+            thumb.upcast()
+        }
+        CommandLeading::Cover {
+            texture,
+            album,
+            artist,
+        } => crate::music_view::rounded_artwork(
+            texture.as_ref(),
+            album,
+            artist.as_deref(),
+            COMMAND_LEADING,
+            "okp-cmdk-row-cover",
+        )
+        .upcast(),
+    };
+    cell.set_size_request(COMMAND_LEADING, COMMAND_LEADING);
+    cell.set_halign(gtk::Align::Start);
+    cell.set_valign(gtk::Align::Center);
+    cell.set_hexpand(false);
+    cell.set_vexpand(false);
+    cell.set_can_target(false);
+    cell
 }
 
 /// One row of the bar's menu: a label, an optional check mark and an optional key hint.
@@ -667,14 +755,25 @@ fn menu_row(label: &str, hint: &str, checkable: bool) -> (gtk::Button, gtk::Imag
     text.set_xalign(0.0);
     text.set_hexpand(true);
     content.append(&text);
-    if !hint.is_empty() {
-        let key = gtk::Label::new(Some(hint));
-        key.add_css_class("okp-topbar-menu-hint");
-        content.append(&key);
-    }
+    let key = gtk::Label::new(Some(hint));
+    key.add_css_class("okp-topbar-menu-hint");
+    key.set_visible(!hint.is_empty());
+    content.append(&key);
     button.set_child(Some(&content));
     button.update_property(&[gtk::accessible::Property::Label(label)]);
     (button, check)
+}
+
+/// The key hint of a menu row, replaced when the bindings are read.
+fn set_menu_row_hint(row: &gtk::Button, hint: &str) {
+    let key = row
+        .child()
+        .and_then(|content| content.last_child())
+        .and_downcast::<gtk::Label>();
+    if let Some(key) = key {
+        key.set_text(hint);
+        key.set_visible(!hint.is_empty());
+    }
 }
 
 /// Everything that is not a destination: opening, the private session, the pin, Settings.
@@ -708,11 +807,12 @@ impl MoreMenu {
         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
         list.add_css_class("okp-topbar-menu");
 
-        let (open_file, _) = menu_row("Open File…", "Ctrl+O", true);
-        let (open_url, _) = menu_row("Open URL…", "U", true);
+        // The keys are filled in from the live bindings: see `MoreMenu::set_hints`.
+        let (open_file, _) = menu_row("Open File…", "", true);
+        let (open_url, _) = menu_row("Open URL…", "", true);
         let (private, private_check) = menu_row("Private session", "", true);
         let (keep_on_top, keep_on_top_check) = menu_row("Keep on top", "", true);
-        let (settings, _) = menu_row("Settings…", "Ctrl+,", true);
+        let (settings, _) = menu_row("Settings…", "", true);
         let (shortcuts, _) = menu_row("Keyboard shortcuts", "", true);
         let (about, _) = menu_row("About OK Player", "", true);
         for (index, row) in [
@@ -751,6 +851,13 @@ impl MoreMenu {
         }
     }
 
+    /// The keys beside Open File, Open URL and Settings, as they are bound right now.
+    pub(crate) fn set_hints(&self, open_file: &str, open_url: &str, settings: &str) {
+        set_menu_row_hint(&self.open_file, open_file);
+        set_menu_row_hint(&self.open_url, open_url);
+        set_menu_row_hint(&self.settings, settings);
+    }
+
     /// The two states the menu shows with a check mark.
     pub(crate) fn set_checks(&self, private_session: bool, keep_on_top: bool) {
         self.private_check
@@ -773,6 +880,7 @@ pub(crate) struct TopBar {
     fold_label: gtk::Label,
     pub(crate) fold_items: Vec<(IdlePage, gtk::Button)>,
     pub(crate) private_chip: gtk::Button,
+    private_label: gtk::Label,
     pub(crate) chip: NowChip,
     pub(crate) command: Rc<CommandField>,
     pub(crate) more: MoreMenu,
@@ -793,7 +901,7 @@ impl TopBar {
         layout.set_hexpand(true);
         bar.append(&layout);
 
-        let left = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        let left = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         left.set_valign(gtk::Align::Center);
 
         let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 24);
@@ -849,14 +957,19 @@ impl TopBar {
         ));
         let private_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         private_inner.append(&bar_glyph(BarGlyph::EyeSlash, 15));
-        private_inner.append(&gtk::Label::new(Some("Private")));
+        let private_label = gtk::Label::new(Some("Private"));
+        private_inner.append(&private_label);
         private_chip.set_child(Some(&private_inner));
+        private_chip.update_property(&[gtk::accessible::Property::Label("Private session")]);
         private_chip.set_visible(false);
         left.append(&private_chip);
         layout.set_start_widget(Some(&left));
 
         let centre = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         centre.set_valign(gtk::Align::Center);
+        // The chip never touches the chips and buttons on either side of it.
+        centre.set_margin_start(8);
+        centre.set_margin_end(8);
         let chip = NowChip::new();
         centre.append(&chip.root);
         layout.set_center_widget(Some(&centre));
@@ -922,6 +1035,7 @@ impl TopBar {
             fold_label,
             fold_items,
             private_chip,
+            private_label,
             chip,
             command,
             more,
@@ -949,6 +1063,18 @@ impl TopBar {
         let folded = okp_core::shell_layout::top_bar_tabs_fold(width);
         let field_width =
             okp_core::shell_layout::top_bar_command_width(width, self.chip.is_shown());
+        // Who gives way when both state chips are up in a narrow window.
+        let room =
+            okp_core::shell_layout::top_bar_room(width, self.chip.is_shown(), private_session);
+        self.chip.set_room(room);
+        if self.private_label.is_visible() != room.private_label {
+            self.private_label.set_visible(room.private_label);
+        }
+        if room.private_label {
+            self.private_chip.remove_css_class("is-glyph");
+        } else {
+            self.private_chip.add_css_class("is-glyph");
+        }
         // A field with no room of its own takes the row while it is in use.
         let takeover = commanding && field_width == 0;
         self.tabs.set_visible(!folded && !takeover);

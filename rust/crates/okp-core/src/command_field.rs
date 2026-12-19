@@ -20,6 +20,16 @@ pub fn link(query: &str) -> Option<&str> {
     .then_some(text)
 }
 
+/// A link as its result row shows it: without the scheme and a leading `www.`, which tell
+/// the reader nothing, so the host and what follows it fit the row.
+pub fn link_display(link: &str) -> String {
+    let rest = link.split_once("://").map_or(link, |(_, rest)| rest);
+    rest.strip_prefix("www.")
+        .unwrap_or(rest)
+        .trim_end_matches('/')
+        .to_owned()
+}
+
 /// How well `text` answers `query`, lower is better, or `None` when it does not.
 ///
 /// Every word of the query has to appear, in any order and any case. A title that starts
@@ -67,6 +77,24 @@ pub fn search<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_is_shown_by_its_host_and_path() {
+        assert_eq!(
+            link_display("https://www.youtube.com/watch?v=aqz-KE-bpKQ"),
+            "youtube.com/watch?v=aqz-KE-bpKQ"
+        );
+        assert_eq!(link_display("http://example.test/"), "example.test");
+        assert_eq!(
+            link_display("https://media.example.test/a/b.mkv"),
+            "media.example.test/a/b.mkv"
+        );
+        // A link without a network scheme is shown as it is.
+        assert_eq!(
+            link_display("ok-player:open?url=https%3A%2F%2Fexample.test"),
+            "ok-player:open?url=https%3A%2F%2Fexample.test"
+        );
+    }
 
     #[test]
     fn a_pasted_link_is_a_link_and_a_sentence_is_a_search() {

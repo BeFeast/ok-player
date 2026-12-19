@@ -1260,6 +1260,11 @@ struct EmptySurface {
     music: Rc<music_view::MusicSurface>,
     /// The playing source the Home lead was last built for, so it rebuilds when that changes.
     lead_active: Rc<RefCell<Option<String>>>,
+    /// The album track the poll last saw loaded: a new one makes Home stale.
+    lead_music: Rc<RefCell<Option<String>>>,
+    /// Whether Home and History were last built as one column, so a resize across either
+    /// width rebuilds them.
+    layout_class: Rc<Cell<Option<(bool, bool)>>>,
     /// Cached Jellyfin movies rail for Home.
     #[allow(clippy::type_complexity)]
     home_movies: Rc<

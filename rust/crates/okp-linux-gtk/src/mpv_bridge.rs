@@ -2242,6 +2242,7 @@ pub(crate) fn connect_state_poll(
                 audio: false,
                 poster: docked_poster.as_deref(),
                 texture: None,
+                sleeve: None,
                 tooltip: "Return to video",
             }
         });

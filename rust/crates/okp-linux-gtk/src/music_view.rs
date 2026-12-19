@@ -74,6 +74,9 @@ struct DetailKey {
     selected: Option<String>,
     current: Option<PathBuf>,
     narrow: bool,
+    lone: bool,
+    /// Side margin that keeps a lone album to a readable measure.
+    side: i32,
     playing: bool,
     tracks_rev: u64,
 }
@@ -115,8 +118,22 @@ impl SelectedAlbum {
 }
 
 /// Summary of the playing/parked album track for the top bar's now-playing chip.
+/// An album the command field found.
+#[derive(Clone)]
+pub(crate) struct AlbumMatch {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) artist: Option<String>,
+    /// The artist and where the album lives.
+    pub(crate) detail: String,
+    pub(crate) texture: Option<gdk::Texture>,
+}
+
 pub(crate) struct MusicChip {
     pub(crate) title: String,
+    /// The album's artist and name, empty for a loose file.
+    pub(crate) artist: String,
+    pub(crate) album: String,
     pub(crate) position: f64,
     pub(crate) duration: f64,
     pub(crate) paused: bool,
@@ -177,6 +194,9 @@ pub(crate) struct MusicSurface {
     scanned: Cell<bool>,
     selected: RefCell<Option<String>>,
     narrow_shows_grid: Cell<bool>,
+    /// The library is one album and nothing else: the page is that album, without a grid.
+    lone_album: Cell<bool>,
+    lone_side: Cell<i32>,
     showing_now: Cell<bool>,
     page_shown: Cell<bool>,
     grid_key: RefCell<Option<GridKey>>,
@@ -345,7 +365,7 @@ fn editorial_sleeve(title: &str, artist: Option<&str>, size: i32) -> gtk::Drawin
     area
 }
 
-fn rounded_artwork(
+pub(crate) fn rounded_artwork(
     texture: Option<&gdk::Texture>,
     title: &str,
     artist: Option<&str>,
@@ -516,6 +536,17 @@ fn shuffle_glyph(size: i32) -> gtk::DrawingArea {
     area
 }
 
+/// Side of the cover in the Music bar.
+const BAR_THUMB: i32 = 44;
+/// Widest an album page gets when it is the whole Music page.
+const LONE_ALBUM_MEASURE: i32 = 1040;
+
+/// Whether Music is one album and nothing else: one local album, no Jellyfin source, and
+/// no search in progress.
+pub(crate) fn lone_album(local_albums: usize, has_remote: bool, query: &str) -> bool {
+    local_albums == 1 && !has_remote && query.trim().is_empty()
+}
+
 fn clear_box(host: &gtk::Box) {
     while let Some(child) = host.first_child() {
         host.remove(&child);
@@ -544,17 +575,12 @@ impl MusicSurface {
         let grid_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
         grid_pane.add_css_class("okp-music-grid-pane");
         grid_pane.set_vexpand(true);
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        header.add_css_class("okp-music-header");
-        let heading = label("Music", "okp-music-heading");
-        heading.set_hexpand(true);
-        header.append(&heading);
-
-        // Source segmented switch (hidden until Jellyfin music albums load).
+        // The selected Music tab already names the page: the pane opens with its controls.
+        // Which source the grid lists (hidden until Jellyfin music albums load).
         let source_switch = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         source_switch.add_css_class("okp-settings-segmented");
         source_switch.add_css_class("okp-music-source-switch");
-        source_switch.set_valign(gtk::Align::Center);
+        source_switch.set_halign(gtk::Align::Start);
         let source_jellyfin_btn = gtk::Button::with_label("Jellyfin");
         source_jellyfin_btn.add_css_class("okp-settings-segment-button");
         source_jellyfin_btn.set_has_frame(false);
@@ -565,11 +591,12 @@ impl MusicSurface {
         source_switch.append(&source_jellyfin_btn);
         source_switch.append(&source_local_btn);
         source_switch.set_visible(false);
-        header.append(&source_switch);
-        grid_pane.append(&header);
+        grid_pane.append(&source_switch);
 
         let search = crate::chrome_icons::chrome_search_entry();
-        search.set_placeholder_text(Some("Search albums and artists"));
+        // Short enough for the narrowest pane; the tooltip says what it matches.
+        search.set_placeholder_text(Some("Search music"));
+        search.set_tooltip_text(Some("Search albums and artists"));
         search.add_css_class("okp-music-search");
         grid_pane.append(&search);
         let grid_scroller = gtk::ScrolledWindow::new();
@@ -643,16 +670,21 @@ impl MusicSurface {
         let bar_thumb_frame = gtk::Overlay::new();
         bar_thumb_frame.add_css_class("okp-music-bar-thumb");
         bar_thumb_frame.set_overflow(gtk::Overflow::Hidden);
-        bar_thumb_frame.set_size_request(44, 44);
+        bar_thumb_frame.set_size_request(BAR_THUMB, BAR_THUMB);
         bar_thumb_frame.set_valign(gtk::Align::Center);
         let bar_thumb = gtk::Picture::new();
         bar_thumb.set_content_fit(gtk::ContentFit::Cover);
+        bar_thumb.set_can_shrink(true);
         bar_thumb_frame.add_overlay(&bar_thumb);
+        bar_thumb_frame.set_measure_overlay(&bar_thumb, false);
         info_box.append(&bar_thumb_frame);
         let info_text = gtk::Box::new(gtk::Orientation::Vertical, 1);
         info_text.set_valign(gtk::Align::Center);
         let bar_title = label("", "okp-music-bar-title");
         bar_title.set_max_width_chars(24);
+        // A narrow bar gives the title a second line before it gives up letters.
+        bar_title.set_wrap_mode(pango::WrapMode::WordChar);
+        bar_title.set_lines(2);
         let bar_artist = label("", "okp-music-bar-artist");
         bar_artist.set_max_width_chars(24);
         info_text.append(&bar_title);
@@ -806,6 +838,8 @@ impl MusicSurface {
             scanned: Cell::new(false),
             selected: RefCell::new(None),
             narrow_shows_grid: Cell::new(false),
+            lone_album: Cell::new(false),
+            lone_side: Cell::new(0),
             showing_now: Cell::new(false),
             page_shown: Cell::new(false),
             grid_key: RefCell::new(None),
@@ -1089,6 +1123,11 @@ impl MusicSurface {
             .cloned()
     }
 
+    /// Albums found in the Music folder so far.
+    pub(crate) fn local_album_count(&self) -> usize {
+        self.albums.borrow().len()
+    }
+
     pub(crate) fn first_album(&self) -> Option<MusicAlbum> {
         self.albums.borrow().first().cloned()
     }
@@ -1228,19 +1267,22 @@ impl MusicSurface {
         let now = self.now_playing.borrow().clone()?;
         let located = music_library::locate_track(&self.albums.borrow(), &now.path)
             .map(|(album, index)| (album.clone(), index));
-        let (title, texture, key) = match &located {
+        let (title, artist, album_name, texture, key) = match &located {
             Some((album, index)) => (
                 album.tracks[*index].title.clone(),
+                album.artist.clone().unwrap_or_default(),
+                album.title.clone(),
                 self.local_textures.borrow().get(&album.id).cloned(),
                 format!("local:{}", album.id),
             ),
             None => {
                 let raw = now.path.to_string_lossy().into_owned();
-                if let Some((title, _, tex)) = self.remote_meta(&raw)
+                if let Some((title, artist, tex)) = self.remote_meta(&raw)
                     && raw.starts_with("okpjellyfin://")
                 {
-                    let dp_title = okp_core::jellyfin::direct_play_title(&raw).unwrap_or(title);
-                    (dp_title, tex, format!("remote:{raw}"))
+                    let dp_title = okp_core::jellyfin::direct_play_title(&raw)
+                        .unwrap_or_else(|| title.clone());
+                    (dp_title, artist, title, tex, format!("remote:{raw}"))
                 } else {
                     (
                         crate::music_lane::display_title(
@@ -1249,6 +1291,8 @@ impl MusicSurface {
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_default(),
                         ),
+                        String::new(),
+                        String::new(),
                         None,
                         format!("file:{raw}"),
                     )
@@ -1265,6 +1309,8 @@ impl MusicSurface {
         };
         Some(MusicChip {
             title,
+            artist,
+            album: album_name,
             position: now.position,
             duration,
             paused: !now.live || now.paused,
@@ -1273,37 +1319,48 @@ impl MusicSurface {
         })
     }
 
-    /// Matching local and Jellyfin albums for the top-bar command field: `(id, title, detail)`.
-    pub(crate) fn search_albums(&self, query: &str, limit: usize) -> Vec<(String, String, String)> {
+    /// Matching local and Jellyfin albums for the top-bar command field.
+    pub(crate) fn search_albums(&self, query: &str, limit: usize) -> Vec<AlbumMatch> {
         let local = self.albums.borrow();
         let remote = self.remote_albums.borrow();
-        let mut entries: Vec<(String, String, String, String)> =
-            Vec::with_capacity(local.len() + remote.len());
-        for a in local.iter() {
-            let artist = a.artist.as_deref().unwrap_or("Local album");
-            entries.push((
-                a.id.clone(),
-                a.title.clone(),
-                format!("{artist}  ·  Local"),
-                format!("{} {}", a.title, artist),
-            ));
+        let local_textures = self.local_textures.borrow();
+        let remote_textures = self.remote_textures.borrow();
+        let mut entries: Vec<(AlbumMatch, String)> = Vec::with_capacity(local.len() + remote.len());
+        for (albums, source) in [(true, "On this computer"), (false, "Jellyfin")] {
+            let listed: Vec<(&str, &str, Option<&str>)> = if albums {
+                local
+                    .iter()
+                    .map(|a| (a.id.as_str(), a.title.as_str(), a.artist.as_deref()))
+                    .collect()
+            } else {
+                remote
+                    .iter()
+                    .map(|a| (a.id.as_str(), a.title.as_str(), a.artist.as_deref()))
+                    .collect()
+            };
+            for (id, title, artist) in listed {
+                let texture = if albums {
+                    local_textures.get(id).cloned()
+                } else {
+                    remote_textures.get(id).cloned()
+                };
+                let by = artist.unwrap_or("Album");
+                entries.push((
+                    AlbumMatch {
+                        id: id.to_owned(),
+                        title: title.to_owned(),
+                        artist: artist.map(str::to_owned),
+                        detail: format!("{by}  ·  {source}"),
+                        texture,
+                    },
+                    format!("{title} {}", artist.unwrap_or_default()),
+                ));
+            }
         }
-        for a in remote.iter() {
-            let artist = a.artist.as_deref().unwrap_or("Jellyfin album");
-            entries.push((
-                a.id.clone(),
-                a.title.clone(),
-                format!("{artist}  ·  Jellyfin"),
-                format!("{} {}", a.title, artist),
-            ));
-        }
-        let haystack: Vec<&str> = entries.iter().map(|(_, _, _, h)| h.as_str()).collect();
+        let haystack: Vec<&str> = entries.iter().map(|(_, text)| text.as_str()).collect();
         okp_core::command_field::search(query, haystack, limit)
             .into_iter()
-            .map(|idx| {
-                let (id, title, detail, _) = &entries[idx];
-                (id.clone(), title.clone(), detail.clone())
-            })
+            .map(|index| entries[index].0.clone())
             .collect()
     }
 
@@ -1331,10 +1388,11 @@ impl MusicSurface {
         let showing_now = self.showing_now.get();
         let located = music_library::locate_track(&self.albums.borrow(), &now.path)
             .map(|(album, index)| (album.clone(), index));
-        let (title, artist, texture, key) = match &located {
+        let (title, artist, album_name, texture, key) = match &located {
             Some((album, index)) => (
                 album.tracks[*index].title.clone(),
                 album.artist.clone().unwrap_or_default(),
+                album.title.clone(),
                 self.local_textures.borrow().get(&album.id).cloned(),
                 format!("local:{}", album.id),
             ),
@@ -1343,8 +1401,9 @@ impl MusicSurface {
                 if let Some((title, artist, tex)) = self.remote_meta(&raw)
                     && raw.starts_with("okpjellyfin://")
                 {
-                    let dp_title = okp_core::jellyfin::direct_play_title(&raw).unwrap_or(title);
-                    (dp_title, artist, tex, format!("remote:{raw}"))
+                    let dp_title = okp_core::jellyfin::direct_play_title(&raw)
+                        .unwrap_or_else(|| title.clone());
+                    (dp_title, artist, title, tex, format!("remote:{raw}"))
                 } else {
                     (
                         crate::music_lane::display_title(
@@ -1353,6 +1412,7 @@ impl MusicSurface {
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_default(),
                         ),
+                        String::new(),
                         String::new(),
                         None,
                         format!("file:{raw}"),
@@ -1363,19 +1423,34 @@ impl MusicSurface {
         self.bar_title.set_text(&title);
         self.bar_artist.set_text(&artist);
         self.bar_artist.set_visible(!artist.is_empty());
+        // The cover, or the sleeve Music draws for an album whose files carry none: the
+        // bar never names a track without showing which album it is from.
+        let has_art = texture.is_some() || !album_name.is_empty();
         if self.bar_thumb_key.borrow().as_deref() != Some(key.as_str()) {
             self.bar_thumb.set_paintable(texture.as_ref());
+            self.bar_thumb.set_visible(texture.is_some());
+            let sleeve = (texture.is_none() && !album_name.is_empty()).then(|| {
+                editorial_sleeve(
+                    &album_name,
+                    (!artist.is_empty()).then_some(artist.as_str()),
+                    BAR_THUMB,
+                )
+            });
+            self.bar_thumb_frame.set_child(sleeve.as_ref());
             *self.bar_thumb_key.borrow_mut() = Some(key);
         }
         self.bar_info.set_visible(!showing_now);
         self.bar_show_album.set_visible(showing_now);
-        self.bar_thumb_frame
-            .set_visible(!narrow && texture.is_some());
+        self.bar_thumb_frame.set_visible(has_art);
+        // Narrow: the title wraps onto a second line instead of losing letters, and the
+        // volume slider and the "Up Next" label make room for it.
+        self.bar_title.set_wrap(narrow);
         self.bar_title
-            .set_max_width_chars(if narrow { 13 } else { 24 });
+            .set_max_width_chars(if narrow { 16 } else { 24 });
         self.bar_artist
-            .set_max_width_chars(if narrow { 13 } else { 24 });
+            .set_max_width_chars(if narrow { 16 } else { 24 });
         self.bar_queue_label.set_visible(!narrow);
+        self.volume.set_slider_visible(!narrow);
         if narrow {
             self.bar.add_css_class("is-narrow");
         } else {
@@ -1603,21 +1678,40 @@ impl MusicSurface {
 
         let queue_open = self.queue_drawer_revealer.reveals_child();
         let hide_grid_for_queue = !narrow && queue_open && width < 1160;
-        let show_grid =
-            !hide_grid_for_queue && (!narrow || self.narrow_shows_grid.get() || selected.is_none());
+        let has_remote = !self.remote_albums.borrow().is_empty();
+        // One album and no other source: the page is that album. A grid of one would show
+        // the same cover and title twice and a search field over a list of one.
+        let lone = lone_album(
+            self.albums.borrow().len(),
+            has_remote,
+            self.search.text().as_str(),
+        ) && selected.is_some();
+        self.lone_album.set(lone);
+        // Nothing to list at all: one message for the page, not one per pane.
+        let empty_library =
+            self.albums.borrow().is_empty() && !has_remote && self.search.text().is_empty();
+        let show_grid = !lone
+            && !empty_library
+            && !hide_grid_for_queue
+            && (!narrow || self.narrow_shows_grid.get() || selected.is_none());
         let show_detail = !narrow || !show_grid;
-        let visible_album_count = match self.source.get() {
-            MusicSource::Local => self.albums.borrow().len(),
-            MusicSource::Jellyfin => self.remote_albums.borrow().len(),
-        };
-        let single_album = !narrow && visible_album_count == 1;
-        let grid_w = if single_album {
-            248.min(music_grid_pane_width(width))
-        } else {
-            music_grid_pane_width(width)
-        };
+        let grid_w = music_grid_pane_width(width);
         self.grid_pane.set_visible(show_grid);
         self.detail_pane.set_visible(show_detail);
+        // Alone, the album keeps a readable measure in the middle of a wide window; its
+        // backdrop still runs the full width.
+        let side = if lone {
+            ((width - LONE_ALBUM_MEASURE) / 2).max(0)
+        } else {
+            0
+        };
+        self.lone_side.set(side);
+        // No grid beside it: no divider on its left edge.
+        if show_grid {
+            self.detail_pane.remove_css_class("is-alone");
+        } else {
+            self.detail_pane.add_css_class("is-alone");
+        }
         let pane_width = if narrow { width } else { grid_w };
         self.grid_pane
             .set_size_request(if narrow { -1 } else { grid_w }, -1);
@@ -1625,13 +1719,10 @@ impl MusicSurface {
         let pad = if narrow { 20 } else { GRID_PAD };
         let columns = if narrow {
             (pane_width / 198).max(1)
-        } else if single_album {
-            1
         } else {
             music_grid_columns(pane_width, pad, GRID_GAP)
         };
         let card = ((pane_width - 2 * pad - GRID_GAP * (columns - 1) - 16) / columns).max(116);
-        let has_remote = !self.remote_albums.borrow().is_empty();
 
         let grid_key = GridKey {
             source: self.source.get(),
@@ -1655,6 +1746,8 @@ impl MusicSurface {
             selected: selected_id,
             current: current.clone(),
             narrow,
+            lone,
+            side,
             playing,
             tracks_rev: self.tracks_rev.get(),
         };
@@ -1970,16 +2063,19 @@ impl MusicSurface {
             icon.set_valign(gtk::Align::Center);
             badge.append(&icon);
             empty.append(&badge);
-            let title = label("Your Music library is ready", "okp-music-empty-title");
+            let title = label("No albums yet", "okp-music-empty-title");
             title.set_halign(gtk::Align::Center);
             empty.append(&title);
-            let body = label(
-                "Connect Jellyfin in Library or add audio albums to your Music folder.",
-                "okp-music-empty-text",
-            );
+            // Wrapped, never cut: the folder is the one thing the reader needs from it.
+            let body = gtk::Label::new(Some(&format!(
+                "Add album folders to {}, or connect Jellyfin in Library.",
+                crate::jellyfin_view::local_music_folder_label()
+            )));
+            body.add_css_class("okp-music-empty-text");
             body.set_wrap(true);
+            body.set_wrap_mode(pango::WrapMode::WordChar);
             body.set_justify(gtk::Justification::Center);
-            body.set_max_width_chars(42);
+            body.set_max_width_chars(44);
             body.set_halign(gtk::Align::Center);
             empty.append(&body);
             self.detail_host.set_vexpand(true);
@@ -1993,7 +2089,7 @@ impl MusicSurface {
                 a.year,
                 a.genres.clone(),
                 a.overview.clone(),
-                "Local",
+                "On this computer",
                 a.tracks.len(),
                 a.total_duration(),
             ),
@@ -2032,9 +2128,13 @@ impl MusicSurface {
         );
         hero.set_child(Some(&backdrop));
 
+        let side = self.lone_side.get();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.set_valign(gtk::Align::Center);
-        if narrow {
+        content.set_margin_start(side);
+        content.set_margin_end(side);
+        // "Albums" leads back to the grid; a library of one album has no grid to go back to.
+        if narrow && !self.lone_album.get() {
             let back = gtk::Button::new();
             back.set_has_frame(false);
             back.add_css_class("okp-music-back");
@@ -2085,7 +2185,7 @@ impl MusicSurface {
             info.append(&label(artist, "okp-music-album-artist"));
         }
 
-        let mut summary_parts = vec![source_tag.to_owned()];
+        let mut summary_parts = Vec::new();
         if let Some(y) = year {
             summary_parts.push(y.to_string());
         }
@@ -2100,10 +2200,13 @@ impl MusicSurface {
         {
             summary_parts.push(format_total_minutes(dur));
         }
-        info.append(&label(
-            &summary_parts.join("  ·  "),
-            "okp-music-album-summary",
-        ));
+        summary_parts.push(source_tag.to_owned());
+        let summary = label(&summary_parts.join("  ·  "), "okp-music-album-summary");
+        // Beside a cover in a narrow window the line wraps instead of widening the page.
+        summary.set_wrap(true);
+        summary.set_wrap_mode(pango::WrapMode::WordChar);
+        summary.set_lines(2);
+        info.append(&summary);
 
         if !genres.is_empty() {
             let chip_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -2234,9 +2337,18 @@ impl MusicSurface {
         cta_row.append(&play);
         cta_row.append(&shuffle);
         cta_row.append(&up_next);
-        info.append(&cta_row);
-        row.append(&info);
-        content.append(&row);
+        // Beside the cover while there is room; under it in a narrow window, where three
+        // buttons next to a cover would push the page wider than the window.
+        if narrow {
+            row.append(&info);
+            content.append(&row);
+            cta_row.add_css_class("is-below");
+            content.append(&cta_row);
+        } else {
+            info.append(&cta_row);
+            row.append(&info);
+            content.append(&row);
+        }
         hero.add_overlay(&content);
         hero.set_measure_overlay(&content, true);
         self.detail_host.append(&hero);
@@ -2248,6 +2360,8 @@ impl MusicSurface {
         }
         list_wrap.set_halign(gtk::Align::Fill);
         list_wrap.set_size_request(-1, -1);
+        list_wrap.set_margin_start(side);
+        list_wrap.set_margin_end(side);
 
         match album {
             SelectedAlbum::Local(local) => {
@@ -2684,8 +2798,8 @@ fn wash_texture(texture: &gdk::Texture) -> Option<gdk::Texture> {
 
 pub(crate) const MUSIC_CSS: &str = "
         /* OK Player III Music, Now Playing and the Music bar (music_view.rs). */
-        .okp-music-grid-pane { padding: 50px 0 0 0; }
-        .okp-music-header { padding: 2px 16px 12px 16px; }
+        .okp-music-grid-pane { padding: 60px 0 0 0; }
+        .okp-music-source-switch { margin: 0 16px 12px 16px; }
         .okp-music-heading { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
         .okp-music-source-switch button.okp-settings-segment-button { min-height: 26px; padding: 0 11px; font-size: 12px; font-weight: 600; }
         entry.okp-music-search, .okp-music-search { margin: 0 16px 14px 16px; min-height: 34px; border-radius: 8px; }
@@ -2713,6 +2827,7 @@ pub(crate) const MUSIC_CSS: &str = "
         button.okp-music-card-badge:focus-visible,
         button.okp-music-card-badge.is-playing { opacity: 1; }
         .okp-music-detail-pane { padding-top: 44px; }
+        .okp-idle-canvas .okp-music-detail-pane.is-alone { border-left: none; }
         .okp-music-hero-backdrop { opacity: 0.26; }
         .okp-music-hero-row { margin: 24px 32px 22px 28px; }
         .okp-music-hero-cover { border-radius: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); }
@@ -2724,6 +2839,7 @@ pub(crate) const MUSIC_CSS: &str = "
         .okp-music-genre-chip { padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; }
         .okp-music-album-overview { font-size: 13px; margin-top: 8px; }
         .okp-music-cta-row { margin-top: 14px; }
+        .okp-music-cta-row.is-below { margin: -6px 20px 18px 28px; }
         button.okp-music-play-album { min-height: 36px; min-width: 96px; padding: 0 18px; border-radius: 999px; font-weight: 650; font-size: 13.5px; border: none; box-shadow: none; transition: background-color 140ms ease; }
         button.okp-music-secondary-pill { min-height: 36px; padding: 0 14px; border-radius: 999px; font-weight: 600; font-size: 13px; border: none; box-shadow: none; transition: background-color 140ms ease; }
         button.okp-music-back { padding: 4px 10px; margin: 12px 0 0 16px; border: none; border-radius: 8px; font-weight: 600; font-size: 13.5px; background: transparent; box-shadow: none; }
@@ -2912,5 +3028,16 @@ mod tests {
             album_detail_cta(false, false),
             ("okp-media-playback-start-symbolic", "Play")
         );
+    }
+
+    #[test]
+    fn one_album_alone_is_shown_without_a_grid_of_one() {
+        assert!(lone_album(1, false, ""));
+        assert!(lone_album(1, false, "  "));
+        // A second album, a second source or a search in progress brings the grid back.
+        assert!(!lone_album(2, false, ""));
+        assert!(!lone_album(1, true, ""));
+        assert!(!lone_album(1, false, "eve"));
+        assert!(!lone_album(0, false, ""));
     }
 }

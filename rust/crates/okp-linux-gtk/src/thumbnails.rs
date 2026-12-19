@@ -23,6 +23,13 @@ use okp_mpv::Chapter;
 
 const THUMB_WIDTH: u32 = 144;
 const THUMB_HEIGHT: u32 = 81;
+/// A history poster is shown as wide as the Home lead, so it is kept at a size that
+/// survives that: a 144 pixel frame stretched across the band is a smear.
+const POSTER_WIDTH: u32 = 960;
+const POSTER_HEIGHT: u32 = 540;
+/// File name suffix of a poster at [`POSTER_WIDTH`]. A poster without it is one of the
+/// small ones written before: it is shown until its replacement has been generated.
+const POSTER_SUFFIX: &str = ".p960";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThumbnailEvent {
@@ -496,7 +503,7 @@ impl PosterShelf {
         }
         let (modified_secs, modified_nanos) = modified_parts(&metadata);
         let key = poster_cache_key(&item.path, metadata.len(), modified_secs, modified_nanos);
-        let poster = self.dir.join(format!("{key}.jpg"));
+        let poster = self.dir.join(format!("{key}{POSTER_SUFFIX}.jpg"));
         if is_nonempty_file(&poster) {
             return Some(poster.to_string_lossy().into_owned());
         }
@@ -518,7 +525,9 @@ impl PosterShelf {
                 sentinel,
             });
         }
-        None
+        // A small poster from before stands in until the sharp one above is written.
+        let small = self.dir.join(format!("{key}.jpg"));
+        is_nonempty_file(&small).then(|| small.to_string_lossy().into_owned())
     }
 
     fn enqueue(&self, job: PosterJob) {
@@ -690,6 +699,15 @@ fn decode_frame_luma(media_path: &Path, seconds: f64, cancel: &PosterCancel) -> 
     Some(image_luma::mean_bgra(&output, image_luma::DEFAULT_STRIDE))
 }
 
+/// The ffmpeg filter that fits a frame to the poster's 16:9, cropping what overflows.
+/// A frame smaller than the poster is not blown up beyond its own pixels by more than the
+/// crop needs: the scale is by aspect, to the poster's size.
+fn poster_scale_filter() -> String {
+    format!(
+        "scale={POSTER_WIDTH}:{POSTER_HEIGHT}:force_original_aspect_ratio=increase,crop={POSTER_WIDTH}:{POSTER_HEIGHT}"
+    )
+}
+
 fn generate_poster_thumbnail(
     media_path: &Path,
     seconds: f64,
@@ -702,9 +720,7 @@ fn generate_poster_thumbnail(
 
     let tmp = output.with_extension("tmp.jpg");
     let timestamp = format!("{:.3}", seconds.max(0.0));
-    let filter = format!(
-        "scale={THUMB_WIDTH}:{THUMB_HEIGHT}:force_original_aspect_ratio=increase,crop={THUMB_WIDTH}:{THUMB_HEIGHT}"
-    );
+    let filter = poster_scale_filter();
     let mut command = Command::new("ffmpeg");
     command
         .arg("-hide_banner")
@@ -889,7 +905,7 @@ mod tests {
         let dir = unique_dir("cached");
         let media = dir.join("movie.mkv");
         touch(&media, b"fake video bytes");
-        let poster = dir.join(format!("{}.jpg", key_for(&media)));
+        let poster = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
         touch(&poster, b"jpeg");
 
         let (shelf, processed) = recording_shelf(dir.clone());
@@ -904,6 +920,37 @@ mod tests {
             processed.recv_timeout(Duration::from_millis(100)).is_err(),
             "a cache hit must not enqueue generation"
         );
+    }
+
+    #[test]
+    fn a_small_poster_from_before_is_shown_while_its_sharp_replacement_is_made() {
+        let dir = unique_dir("upgrade");
+        let media = dir.join("movie.mkv");
+        touch(&media, b"fake video bytes");
+        // What earlier builds wrote: a 144 pixel frame under the bare key.
+        let small = dir.join(format!("{}.jpg", key_for(&media)));
+        touch(&small, b"small jpeg");
+
+        let (shelf, processed) = recording_shelf(dir.clone());
+        let mut items = vec![video_item(&media.to_string_lossy(), 600.0)];
+        shelf.project(&mut items, false);
+        // The row is never blank while the replacement is generated...
+        assert_eq!(items[0].poster_path.as_deref(), small.to_str());
+        // ...and the replacement is asked for, under the sharp name.
+        assert_eq!(
+            processed.recv_timeout(Duration::from_secs(1)),
+            Ok(media.clone())
+        );
+
+        // Once the sharp poster exists it is the one served, and nothing more is generated.
+        let sharp = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
+        touch(&sharp, b"sharp jpeg");
+        let (shelf, processed) = recording_shelf(dir);
+        let mut items = vec![video_item(&media.to_string_lossy(), 600.0)];
+        shelf.project(&mut items, false);
+        assert_eq!(items[0].poster_path.as_deref(), sharp.to_str());
+        assert!(processed.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(poster_scale_filter().starts_with("scale=960:540:"));
     }
 
     #[test]
@@ -1095,7 +1142,7 @@ mod tests {
         let dir = unique_dir("corrupt");
         let media = dir.join("movie.mkv");
         touch(&media, b"fake video bytes");
-        let poster = dir.join(format!("{}.jpg", key_for(&media)));
+        let poster = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
         touch(&poster, b""); // interrupted write left a 0-byte file at the final name
 
         let (shelf, processed) = recording_shelf(dir.clone());
@@ -1112,7 +1159,7 @@ mod tests {
         let dir = unique_dir("invalidate");
         let media = dir.join("movie.mkv");
         touch(&media, b"original bytes");
-        let old_poster = dir.join(format!("{}.jpg", key_for(&media)));
+        let old_poster = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
         touch(&old_poster, b"jpeg");
 
         // The unchanged file serves the cached poster.

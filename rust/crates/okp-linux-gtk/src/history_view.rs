@@ -4,7 +4,8 @@ use okp_core::recents_shelf::{HistoryItem, WelcomeShelf};
 use okp_session::history::HistoryPageRow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const WELCOME_ITEM_LIMIT: usize = 7;
+/// The lead, up to five items to continue and six recent rows.
+const WELCOME_ITEM_LIMIT: usize = 12;
 const HISTORY_LOADING_MILLIS: u64 = 180;
 const HOME_CARD_WIDTH: i32 = 216;
 const HOME_CARD_HEIGHT: i32 = 122;
@@ -64,6 +65,26 @@ pub(crate) fn humanize_location(path: &str, raw: &str) -> String {
     } else {
         normalized.to_owned()
     }
+}
+
+/// Below this window width History is one column with its search above its filters.
+pub(crate) fn history_is_narrow(window_width: i32) -> bool {
+    window_width < 560
+}
+
+/// How far along a History row is, when that is known: the time left, or how far in a
+/// barely started item got. Never "Duration unknown" or a bare "0%".
+pub(crate) fn history_state_note(item: &HistoryItem) -> Option<String> {
+    let label = item.state_label.trim();
+    let label = label.strip_suffix("0%").map_or(label, |head| {
+        // "1m in · 0%" keeps "1m in"; "40%" is left whole.
+        if head.is_empty() || head.trim_end().ends_with('·') {
+            head.trim_end().trim_end_matches('·').trim_end()
+        } else {
+            label
+        }
+    });
+    (!label.is_empty() && !label.eq_ignore_ascii_case("duration unknown")).then(|| label.to_owned())
 }
 
 fn clean_state_label(item: &HistoryItem) -> String {
@@ -226,11 +247,7 @@ impl EmptySurface {
         if let WelcomeShelf::Items(items) = &mut welcome_model {
             crate::thumbnails::project_posters(items, state.borrow().private_session);
         }
-        let lead_active = self
-            .has_active_media
-            .get()
-            .then(|| crate::home_view::active_source_key(&state.borrow()))
-            .flatten();
+        let lead_active = crate::home_view::loaded_lead_key(self, &state.borrow());
         let lead_changed = *self.lead_active.borrow() != lead_active;
         if lead_changed || self.model.borrow().as_ref() != Some(&welcome_model) {
             *self.lead_active.borrow_mut() = lead_active;
@@ -339,6 +356,8 @@ impl EmptySurface {
         self.stack.set_visible_child_name("library");
         self.leave_music_pages();
         self.sync_shell_chrome();
+        self.library
+            .set_local_albums(self.music.local_album_count());
         self.library.shown();
     }
 
@@ -509,6 +528,39 @@ impl EmptySurface {
         self.return_swaps_lanes.set(parked_video.is_some());
         *self.parked_video.borrow_mut() = parked_video;
         self.music.update();
+        // Home leads with the album that is loaded: a new track is a new lead.
+        let music_key = self
+            .music_present
+            .get()
+            .then(|| self.music.chip())
+            .flatten()
+            .map(|chip| format!("{}:{}", chip.key, chip.title));
+        if *self.lead_music.borrow() != music_key {
+            *self.lead_music.borrow_mut() = music_key;
+            self.mark_stale();
+        }
+    }
+
+    /// The window crossed a width at which Home or History is laid out differently: one
+    /// column instead of several. Both pages are rebuilt for the width they now have, the
+    /// moment it changes and without waiting for a tab switch.
+    pub(crate) fn sync_page_layout(
+        &self,
+        width: i32,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+    ) {
+        let class = (
+            crate::home_view::home_is_narrow(width),
+            history_is_narrow(width),
+        );
+        if self.layout_class.replace(Some(class)) == Some(class) {
+            return;
+        }
+        self.model.borrow_mut().take();
+        self.history_model.borrow_mut().take();
+        self.refresh(parent, state, status_toast);
     }
 
     /// The private session, as the bar shows it: a chip while on, nothing while off.
@@ -548,6 +600,12 @@ impl EmptySurface {
                     .texture
                     .as_ref()
                     .map(|texture| (texture, album.key.as_str())),
+                sleeve: (!album.album.is_empty()).then(|| {
+                    (
+                        album.album.as_str(),
+                        (!album.artist.is_empty()).then_some(album.artist.as_str()),
+                    )
+                }),
                 tooltip: "Return to Now Playing",
             }));
         } else if let Some((title, position)) = self
@@ -565,6 +623,7 @@ impl EmptySurface {
                 audio: false,
                 poster: None,
                 texture: None,
+                sleeve: None,
                 tooltip: "Return to the video where it stopped",
             }));
         } else {
@@ -750,6 +809,7 @@ fn home_movie_poster_card(
 
 fn home_continuation_card(
     item: &HistoryItem,
+    available: bool,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
@@ -778,7 +838,10 @@ fn home_continuation_card(
     placeholder.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
     let is_audio = okp_core::poster_frame::classify_source(&item.path)
         == okp_core::poster_frame::PosterSource::Audio;
-    let icon = gtk::Image::from_icon_name(if is_audio {
+    // Media that is gone says so, in the same glyph and word as its row in the list.
+    let icon = gtk::Image::from_icon_name(if !available {
+        "okp-dialog-warning-symbolic"
+    } else if is_audio {
         "okp-audio-x-generic-symbolic"
     } else {
         "okp-video-x-generic-symbolic"
@@ -795,7 +858,7 @@ fn home_continuation_card(
         .poster_path
         .as_deref()
         .map(Path::new)
-        .filter(|path| path.is_file())
+        .filter(|path| available && path.is_file())
     {
         let picture = gtk::Picture::for_filename(path);
         picture.add_css_class("okp-history-thumbnail-picture");
@@ -806,8 +869,13 @@ fn home_continuation_card(
         thumb_wrap.set_measure_overlay(&picture, false);
     }
 
-    let badge_text = clean_state_label(item);
-    let show_progress = item.state_kind == HistoryStateKind::Progress
+    let badge_text = if available {
+        clean_state_label(item)
+    } else {
+        "Missing".to_owned()
+    };
+    let show_progress = available
+        && item.state_kind == HistoryStateKind::Progress
         && item.progress >= 0.01
         && item.progress < 0.96;
     if show_progress {
@@ -1129,88 +1197,20 @@ fn history_page(
         });
     }
 
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    header.add_css_class("okp-history-header");
-    let back = gtk::Button::from_icon_name("okp-go-previous-symbolic");
-    back.add_css_class("okp-history-back-button");
-    back.set_has_frame(false);
-    back.set_tooltip_text(Some("Back to Home"));
-    back.set_visible(false);
-    let back_surface = surface.clone();
-    back.connect_clicked(move |_| back_surface.show_welcome());
-    header.append(&back);
-
     let win_w = if parent.width() > 0 {
         parent.width()
     } else {
         parent.default_width()
     };
-    let narrow_history = win_w < 560;
-    let title_stack = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    title_stack.set_hexpand(!narrow_history);
-    title_stack.set_valign(gtk::Align::Center);
-    title_stack.set_visible(!narrow_history);
-    let heading = gtk::Label::new(Some("History"));
-    heading.add_css_class("okp-library-heading");
-    heading.set_xalign(0.0);
-    title_stack.append(&heading);
-    header.append(&title_stack);
+    let narrow_history = history_is_narrow(win_w);
 
-    let search = chrome_search_entry();
-    search.add_css_class("okp-history-search");
-    search.set_valign(gtk::Align::Center);
-    search.set_placeholder_text(Some("Search history"));
-    if narrow_history {
-        header.set_spacing(6);
-        search.set_hexpand(true);
-        search.set_width_chars(4);
-        search.add_css_class("is-narrow");
-    } else if win_w < 1160 {
-        header.set_spacing(8);
-        search.set_hexpand(false);
-        search.set_size_request(196, -1);
-    } else {
-        search.set_hexpand(false);
-        search.set_size_request(260, -1);
-    }
-    header.append(&search);
-    let startup_list = env::var("OKP_OPEN_HISTORY_ON_STARTUP")
-        .ok()
-        .is_some_and(|v| v.eq_ignore_ascii_case("list"));
-    // Rows first: a history is mostly titles and positions, and a row stays honest about
-    // an item that has no picture. Covers remain one click away.
-    let startup_covers = env::var("OKP_OPEN_HISTORY_ON_STARTUP")
-        .ok()
-        .is_some_and(|v| v.eq_ignore_ascii_case("covers"));
-    let initial_covers = !narrow_history && !startup_list && startup_covers;
-    let view_mode = Rc::new(Cell::new(initial_covers)); // true = Covers grid, false = List
-    let view_toggle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    view_toggle.add_css_class("okp-settings-segmented");
-    view_toggle.set_valign(gtk::Align::Center);
-    let covers_btn = gtk::Button::with_label("Covers");
-    covers_btn.add_css_class("okp-settings-segment-button");
-    if initial_covers {
-        covers_btn.add_css_class("is-selected");
-    }
-    covers_btn.set_has_frame(false);
-    let list_btn = gtk::Button::with_label("List");
-    list_btn.add_css_class("okp-settings-segment-button");
-    if !initial_covers {
-        list_btn.add_css_class("is-selected");
-    }
-    list_btn.set_has_frame(false);
-    view_toggle.append(&covers_btn);
-    view_toggle.append(&list_btn);
-    view_toggle.set_visible(!narrow_history);
-    header.append(&view_toggle);
-    content.append(&header);
-
+    // One toolbar under the bar: what to show, then how to find and view it. The selected
+    // History tab already names the page.
     let filter_kind = Rc::new(Cell::new(HistoryFilterKind::All));
-    let filter_bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    filter_bar.add_css_class("okp-history-filter-bar");
     let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     filter_row.add_css_class("okp-history-filter-row");
     filter_row.set_hexpand(true);
+    filter_row.set_valign(gtk::Align::Center);
     let mut filter_buttons = Vec::new();
     for (kind, label_text) in [
         (HistoryFilterKind::All, "All"),
@@ -1228,16 +1228,69 @@ fn history_page(
         filter_row.append(&chip);
         filter_buttons.push((kind, chip));
     }
-    filter_bar.append(&filter_row);
-    // How long history is kept, said once and quietly beside the filters.
-    let retention = gtk::Label::new(Some(&history_format::retention_summary(model.retention)));
-    retention.add_css_class("okp-history-subtitle");
-    retention.set_xalign(1.0);
-    retention.set_valign(gtk::Align::Center);
-    retention.set_ellipsize(pango::EllipsizeMode::End);
-    retention.set_visible(win_w >= 720);
-    filter_bar.append(&retention);
-    content.append(&filter_bar);
+
+    let search = chrome_search_entry();
+    search.add_css_class("okp-history-search");
+    search.set_valign(gtk::Align::Center);
+    search.set_placeholder_text(Some("Search history"));
+    search.set_tooltip_text(Some(&history_format::retention_summary(model.retention)));
+    if narrow_history {
+        search.set_hexpand(true);
+        search.set_width_chars(4);
+        search.add_css_class("is-narrow");
+    } else {
+        search.set_hexpand(false);
+        search.set_size_request(if win_w < 1160 { 196 } else { 240 }, -1);
+    }
+    let startup_list = env::var("OKP_OPEN_HISTORY_ON_STARTUP")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("list"));
+    // Rows first: a history is mostly titles and positions, and a row stays honest about
+    // an item that has no picture. Covers remain one click away.
+    let startup_covers = env::var("OKP_OPEN_HISTORY_ON_STARTUP")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("covers"));
+    let initial_covers = !narrow_history && !startup_list && startup_covers;
+    let view_mode = Rc::new(Cell::new(initial_covers)); // true = Covers grid, false = List
+    // Two words with the bar's underline on the one in use, like the tabs above them: a
+    // view is a place, not a switch.
+    let view_toggle = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    view_toggle.add_css_class("okp-view-tabs");
+    view_toggle.set_valign(gtk::Align::Center);
+    let covers_btn = gtk::Button::with_label("Covers");
+    covers_btn.add_css_class("okp-view-tab");
+    if initial_covers {
+        covers_btn.add_css_class("is-selected");
+    }
+    covers_btn.set_has_frame(false);
+    let list_btn = gtk::Button::with_label("List");
+    list_btn.add_css_class("okp-view-tab");
+    if !initial_covers {
+        list_btn.add_css_class("is-selected");
+    }
+    list_btn.set_has_frame(false);
+    view_toggle.append(&covers_btn);
+    view_toggle.append(&list_btn);
+    view_toggle.set_visible(!narrow_history);
+
+    let toolbar = gtk::Box::new(
+        if narrow_history {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        },
+        10,
+    );
+    toolbar.add_css_class("okp-history-toolbar");
+    if narrow_history {
+        toolbar.append(&search);
+        toolbar.append(&filter_row);
+    } else {
+        toolbar.append(&filter_row);
+        toolbar.append(&search);
+        toolbar.append(&view_toggle);
+    }
+    content.append(&toolbar);
     let divider = gtk::Separator::new(gtk::Orientation::Horizontal);
     divider.add_css_class("okp-history-divider");
     content.append(&divider);
@@ -1258,9 +1311,7 @@ fn history_page(
     }
     if model.items.is_empty() {
         // Search, view and filter controls promise results that do not exist yet.
-        search.set_visible(false);
-        view_toggle.set_visible(false);
-        filter_bar.set_visible(false);
+        toolbar.set_visible(false);
         divider.set_visible(false);
         content.append(&history_empty_page(
             model.cleared,
@@ -1460,6 +1511,7 @@ fn render_history_rows(
             for (idx, row) in group.iter().enumerate() {
                 let card = home_continuation_card(
                     &row.item,
+                    row.available,
                     surface.clone(),
                     Rc::clone(&state),
                     Rc::clone(&status_toast),
@@ -1555,7 +1607,7 @@ fn render_history_rows(
         host.append(&header);
         append_group(host, &bucket_items);
     }
-    // The header already states how long history is kept.
+    // How long history is kept is the search field's tooltip and a Settings page.
     let end = gtk::Label::new(Some("End of history"));
     end.add_css_class("okp-history-end-cap");
     host.append(&end);
@@ -1646,19 +1698,20 @@ fn history_row(
             state_label.set_halign(gtk::Align::End);
             right.append(&state_label);
         }
-        HistoryStateKind::Progress => {
-            let state_label = gtk::Label::new(Some(&item.state_label));
-            state_label.add_css_class("okp-history-progress-label");
-            state_label.set_hexpand(true);
-            state_label.set_xalign(1.0);
-            right.append(&state_label);
-        }
-        HistoryStateKind::Barely => {
-            let state_label = gtk::Label::new(Some(&item.state_label));
-            state_label.add_css_class("okp-history-barely-label");
-            state_label.set_hexpand(true);
-            state_label.set_xalign(1.0);
-            right.append(&state_label);
+        // A row prints how far along an item is only when that is known: "Duration
+        // unknown" and "0%" are bookkeeping, not something to read.
+        HistoryStateKind::Progress | HistoryStateKind::Barely => {
+            if let Some(note) = history_state_note(item) {
+                let state_label = gtk::Label::new(Some(&note));
+                state_label.add_css_class(if item.state_kind == HistoryStateKind::Progress {
+                    "okp-history-progress-label"
+                } else {
+                    "okp-history-barely-label"
+                });
+                state_label.set_hexpand(true);
+                state_label.set_xalign(1.0);
+                right.append(&state_label);
+            }
         }
     }
     content.append(&right);
@@ -2200,6 +2253,34 @@ impl HistoryPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_history_row_prints_a_state_only_when_it_knows_one() {
+        let note = |kind, label: &str| {
+            let mut item = crate::tests::recents_fixture_item("Episode", "Videos");
+            item.state_kind = kind;
+            item.state_label = label.to_owned();
+            history_state_note(&item)
+        };
+        assert_eq!(
+            note(HistoryStateKind::Progress, "59m left").as_deref(),
+            Some("59m left")
+        );
+        assert_eq!(
+            note(HistoryStateKind::Progress, "40%").as_deref(),
+            Some("40%")
+        );
+        // What the history files an unmeasured or just-started item as is not shown.
+        assert_eq!(note(HistoryStateKind::Progress, "Duration unknown"), None);
+        assert_eq!(note(HistoryStateKind::Progress, "0%"), None);
+        assert_eq!(
+            note(HistoryStateKind::Barely, "1m in · 0%").as_deref(),
+            Some("1m in")
+        );
+        assert_eq!(note(HistoryStateKind::Barely, "  "), None);
+        assert!(history_is_narrow(440));
+        assert!(!history_is_narrow(560));
+    }
 
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]

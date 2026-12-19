@@ -305,6 +305,10 @@ pub(crate) struct LibrarySurface {
     sign_in_button: gtk::Button,
     quick_connect_button: gtk::Button,
     quick_connect_code: gtk::Label,
+    /// "4 albums in Music": what this computer holds, on the not-connected page.
+    local_title: gtk::Label,
+    on_open_music: RefCell<Option<Rc<dyn Fn()>>>,
+    on_open_file: RefCell<Option<Rc<dyn Fn()>>>,
     sidebar: gtk::ListBox,
     sidebar_filter: gtk::SearchEntry,
     account_label: gtk::Label,
@@ -347,21 +351,62 @@ impl LibrarySurface {
         content.set_vexpand(true);
         page.append(&content);
 
-        // Sign-in.
+        // Not connected: the two sources, named. What is on this computer is already
+        // playable; Jellyfin says it is not connected and holds the form that connects it.
+        let local = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        local.add_css_class("okp-library-source");
+        local.set_width_request(SOURCE_CARD_WIDTH);
+        local.set_valign(gtk::Align::Start);
+        let local_eyebrow = gtk::Label::new(Some("This computer"));
+        local_eyebrow.add_css_class("okp-library-source-eyebrow");
+        local_eyebrow.set_xalign(0.0);
+        local.append(&local_eyebrow);
+        let local_title = gtk::Label::new(Some(&local_albums_title(0)));
+        local_title.add_css_class("okp-library-source-title");
+        local_title.set_xalign(0.0);
+        local_title.set_wrap(true);
+        local.append(&local_title);
+        let local_detail = gtk::Label::new(Some(&format!(
+            "{}  ·  films and other files open from anywhere",
+            local_music_folder_label()
+        )));
+        local_detail.add_css_class("okp-library-source-detail");
+        local_detail.set_xalign(0.0);
+        local_detail.set_wrap(true);
+        local_detail.set_wrap_mode(pango::WrapMode::WordChar);
+        local_detail.set_max_width_chars(36);
+        local.append(&local_detail);
+        let local_actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        local_actions.add_css_class("okp-library-source-actions");
+        let open_music_button = gtk::Button::with_label("Open Music");
+        open_music_button.add_css_class("okp-library-secondary-btn");
+        open_music_button.set_has_frame(false);
+        local_actions.append(&open_music_button);
+        let open_file_button = gtk::Button::with_label("Open file or folder…");
+        open_file_button.add_css_class("okp-library-secondary-btn");
+        open_file_button.set_has_frame(false);
+        local_actions.append(&open_file_button);
+        local.append(&local_actions);
+
         let sign_in = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        sign_in.add_css_class("okp-library-signin");
-        sign_in.add_css_class("okp-library-signin-card");
-        sign_in.set_halign(gtk::Align::Center);
-        sign_in.set_valign(gtk::Align::Center);
-        sign_in.set_width_request(360);
-        let title = gtk::Label::new(Some("Connect to Jellyfin"));
-        title.add_css_class("okp-music-heading");
+        sign_in.add_css_class("okp-library-source");
+        sign_in.set_valign(gtk::Align::Start);
+        sign_in.set_width_request(SOURCE_CARD_WIDTH);
+        let eyebrow = gtk::Label::new(Some("Jellyfin  ·  not connected"));
+        eyebrow.add_css_class("okp-library-source-eyebrow");
+        eyebrow.set_xalign(0.0);
+        sign_in.append(&eyebrow);
+        let title = gtk::Label::new(Some("Connect your server"));
+        title.add_css_class("okp-library-source-title");
+        title.set_xalign(0.0);
         sign_in.append(&title);
         let intro = gtk::Label::new(Some(
-            "Browse your Jellyfin libraries and Direct Play the original files.",
+            "Browse your libraries and Direct Play the original files.",
         ));
-        intro.add_css_class("okp-music-empty-text");
+        intro.add_css_class("okp-library-source-detail");
+        intro.set_xalign(0.0);
         intro.set_wrap(true);
+        intro.set_max_width_chars(36);
         sign_in.append(&intro);
         let server_entry = gtk::Entry::new();
         server_entry.set_placeholder_text(Some("Server address (https://…)"));
@@ -394,7 +439,33 @@ impl LibrarySurface {
         quick_connect_code.set_wrap(true);
         quick_connect_code.set_visible(false);
         sign_in.append(&quick_connect_code);
-        content.add_named(&sign_in, Some("signin"));
+
+        // Side by side while both fit, one under the other in a narrow window.
+        let sources = gtk::FlowBox::new();
+        sources.add_css_class("okp-library-sources");
+        sources.set_selection_mode(gtk::SelectionMode::None);
+        sources.set_homogeneous(false);
+        sources.set_min_children_per_line(1);
+        sources.set_max_children_per_line(2);
+        sources.set_column_spacing(20);
+        sources.set_row_spacing(16);
+        sources.set_halign(gtk::Align::Center);
+        sources.set_valign(gtk::Align::Start);
+        sources.append(&local);
+        sources.append(&sign_in);
+        let mut child = sources.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            widget.set_focusable(false);
+            widget.set_valign(gtk::Align::Start);
+        }
+        let sources_scroller = gtk::ScrolledWindow::new();
+        sources_scroller.add_css_class("okp-music-scroller");
+        sources_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        sources_scroller.set_hexpand(true);
+        sources_scroller.set_vexpand(true);
+        sources_scroller.set_child(Some(&sources));
+        content.add_named(&sources_scroller, Some("signin"));
 
         // Browser: compact fixed-width libraries sidebar beside the fluid content grid.
         let browser = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -533,6 +604,9 @@ impl LibrarySurface {
             sign_in_button,
             quick_connect_button,
             quick_connect_code,
+            local_title,
+            on_open_music: RefCell::new(None),
+            on_open_file: RefCell::new(None),
             sidebar,
             sidebar_filter,
             account_label,
@@ -553,6 +627,23 @@ impl LibrarySurface {
             me: RefCell::new(Weak::new()),
         });
         *surface.me.borrow_mut() = Rc::downgrade(&surface);
+
+        let me = Rc::downgrade(&surface);
+        open_music_button.connect_clicked(move |_| {
+            let handler = me
+                .upgrade()
+                .and_then(|me| me.on_open_music.borrow().clone());
+            if let Some(handler) = handler {
+                handler();
+            }
+        });
+        let me = Rc::downgrade(&surface);
+        open_file_button.connect_clicked(move |_| {
+            let handler = me.upgrade().and_then(|me| me.on_open_file.borrow().clone());
+            if let Some(handler) = handler {
+                handler();
+            }
+        });
 
         let me = Rc::downgrade(&surface);
         surface.sign_in_button.connect_clicked(move |_| {
@@ -619,6 +710,20 @@ impl LibrarySurface {
             }
         });
         surface
+    }
+
+    /// What the two buttons of "This computer" do: open the Music page, open a file.
+    pub(crate) fn set_local_actions(&self, open_music: Rc<dyn Fn()>, open_file: Rc<dyn Fn()>) {
+        *self.on_open_music.borrow_mut() = Some(open_music);
+        *self.on_open_file.borrow_mut() = Some(open_file);
+    }
+
+    /// How many albums the Music folder holds, for the not-connected page.
+    pub(crate) fn set_local_albums(&self, albums: usize) {
+        let title = local_albums_title(albums);
+        if self.local_title.text() != title {
+            self.local_title.set_text(&title);
+        }
     }
 
     pub(crate) fn set_on_played(&self, handler: PlayedHandler) {
@@ -2104,13 +2209,54 @@ fn clear_box_children(list: &gtk::ListBox) {
     }
 }
 
+/// Width of one source card on the not-connected page: two fit side by side from 800 up.
+const SOURCE_CARD_WIDTH: i32 = 360;
+
+/// What this computer holds, in the words of the not-connected page.
+pub(crate) fn local_albums_title(albums: usize) -> String {
+    match albums {
+        0 => "No albums in Music yet".to_owned(),
+        1 => "1 album in Music".to_owned(),
+        albums => format!("{albums} albums in Music"),
+    }
+}
+
+/// The Music folder as the page names it: under the home folder it starts with `~`.
+pub(crate) fn local_music_folder_label() -> String {
+    let Some(root) = crate::music_view::music_library_root() else {
+        return "Music folder".to_owned();
+    };
+    let home = env::var_os("HOME").map(PathBuf::from);
+    match home
+        .as_deref()
+        .and_then(|home| root.strip_prefix(home).ok())
+    {
+        Some(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => root.display().to_string(),
+    }
+}
+
 pub(crate) const LIBRARY_CSS: &str = "
         /* OK Player III Library and Jellyfin (jellyfin_view.rs). */
         .okp-library-page { padding: 0; }
+        /* Not connected: the two sources as two quiet cards under the bar. */
+        flowbox.okp-library-sources { padding: 72px 20px 32px 20px; background: transparent; }
+        flowbox.okp-library-sources > flowboxchild { padding: 0; background: transparent; border: none; outline: none; }
+        .okp-library-source { padding: 24px 24px 22px 24px; border-radius: 16px; }
+        .okp-idle-canvas.is-light .okp-library-source { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; }
+        .okp-idle-canvas.is-dark .okp-library-source { background: alpha(@okp_dark_text, 0.045); border: 1px solid alpha(@okp_dark_text, 0.09); }
+        .okp-library-source entry { min-height: 34px; }
+        .okp-library-source-eyebrow { font-size: 12px; font-weight: 650; }
+        .okp-library-source-title { font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+        .okp-library-source-detail { font-size: 13px; margin-bottom: 6px; }
+        .okp-library-source-actions { margin-top: 8px; }
+        .okp-idle-canvas.is-light .okp-library-source-title { color: @okp_light_text; }
+        .okp-idle-canvas.is-dark .okp-library-source-title { color: @okp_dark_text; }
+        .okp-idle-canvas.is-light .okp-library-source-eyebrow, .okp-idle-canvas.is-light .okp-library-source-detail { color: @okp_light_text_muted; }
+        .okp-idle-canvas.is-dark .okp-library-source-eyebrow, .okp-idle-canvas.is-dark .okp-library-source-detail { color: @okp_dark_text_muted; }
         .okp-library-notice { margin: 12px 24px 0 24px; padding: 10px 14px; border-radius: 10px; font-size: 13px; }
         .okp-idle-canvas.is-light .okp-library-notice { background: alpha(@okp_light_accent, 0.12); color: @okp_light_text; }
         .okp-idle-canvas.is-dark .okp-library-notice { background: alpha(@okp_dark_accent, 0.18); color: @okp_dark_text; }
-        .okp-library-signin { padding: 28px; }
         .okp-library-quick-code { font-size: 15px; font-weight: 700; margin-top: 8px; }
         .okp-library-sidebar { padding: 50px 10px 12px 10px; }
         .okp-idle-canvas.is-light .okp-library-sidebar { background: @okp_light_sidebar_top; border-right: 1px solid @okp_light_sidebar_border; color: @okp_light_sidebar_ink; }

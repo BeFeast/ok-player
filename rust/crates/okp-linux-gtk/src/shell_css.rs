@@ -52,7 +52,28 @@ pub(crate) const SHELL_CSS: &str = "
         }
 
         /* Chapters and Up Next drawer: a card as tall as its rows. */
-        .okp-chapter-row .okp-up-next-file { font-size: 13.5px; }
+        /* The padding keeps a leading T or W inside the label: without it the left arm
+           of the first letter is cut off. */
+        .okp-chapter-row .okp-up-next-file { font-size: 13.5px; padding: 0 2px; }
+        /* The drawer's two pages as two words, the one shown underlined like a bar tab. */
+        .okp-side-panel-tabs { margin: 0 0 0 6px; padding: 0; background: transparent; }
+        button.okp-side-panel-tab {
+            min-height: 34px; min-width: 0; padding: 2px 0 0 0; margin: 0;
+            border: none; border-bottom: 2px solid transparent; border-radius: 0;
+            background: transparent; box-shadow: none; font-size: 13.5px; font-weight: 600;
+            transition: color 120ms ease, border-color 120ms ease;
+        }
+        .okp-root.is-light .okp-up-next-panel button.okp-side-panel-tab { color: @okp_light_text_muted; }
+        .okp-root.is-dark .okp-up-next-panel button.okp-side-panel-tab { color: rgba(255, 255, 255, 0.62); }
+        .okp-root.is-light .okp-up-next-panel button.okp-side-panel-tab:hover { color: @okp_light_text; }
+        .okp-root.is-dark .okp-up-next-panel button.okp-side-panel-tab:hover { color: #ffffff; }
+        .okp-root.is-light .okp-up-next-panel button.okp-side-panel-tab.is-selected {
+            color: @okp_light_text; border-bottom-color: @okp_light_accent;
+        }
+        .okp-root.is-dark .okp-up-next-panel button.okp-side-panel-tab.is-selected {
+            color: #ffffff; border-bottom-color: @okp_dark_accent;
+        }
+        button.okp-side-panel-tab:focus-visible { outline: none; box-shadow: inset 0 -2px 0 0 alpha(@okp_dark_focus, 0.9); }
         .okp-up-next-list row.okp-add-files-row { min-height: 42px; margin: 6px 8px 8px 8px; font-weight: 600; }
         .okp-root .okp-up-next-panel .okp-up-next-list row.okp-add-files-row,
         .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row {
@@ -114,49 +135,58 @@ pub(crate) const SHELL_CSS: &str = "
         .is-dark button.okp-video-dock-return:hover { background: alpha(@okp_dark_text, 0.09); }
 
         /* ---- Home ------------------------------------------------------------------ */
-        .okp-home-page { padding: 48px 24px 28px 24px; }
+        .okp-home-page { padding: 60px 24px 32px 24px; }
+        .okp-home-page.is-narrow { padding: 56px 16px 28px 16px; }
 
-        /* The lead: one thing to go back to, as a card under the navigation strip. */
+        /* The lead: the film or album to go back to. A still fills the band behind its
+           text; a cover is a card beside it; nothing to show is a glyph on a tile. */
         .okp-lead { border-radius: 16px; }
-        .is-light .okp-lead { border: 1px solid @okp_light_border_subtle; }
-        .is-dark .okp-lead { border: 1px solid alpha(@okp_dark_text, 0.09); }
-        .is-light .okp-lead-backdrop {
-            background: linear-gradient(115deg, @okp_light_hero_art_a 0%, @okp_light_hero_art_c 72%);
-        }
-        .is-dark .okp-lead-backdrop {
-            background: linear-gradient(115deg, @okp_dark_hero_art_b 0%, @okp_dark_hero_art_a 72%);
-        }
-        picture.okp-lead-ambient { filter: blur(34px) saturate(1.25); opacity: 0.50; }
+        .is-light .okp-lead { background: @okp_light_surface; border: 1px solid @okp_light_border_subtle; }
+        .is-dark .okp-lead { background: alpha(@okp_dark_text, 0.045); border: 1px solid alpha(@okp_dark_text, 0.09); }
+        picture.okp-lead-ambient { filter: blur(42px) saturate(1.2); opacity: 0.50; }
+        .is-light picture.okp-lead-ambient { opacity: 0.34; }
         .is-light .okp-lead.has-art .okp-lead-scrim {
-            background: linear-gradient(90deg, alpha(@okp_light_canvas, 0.93) 0%, alpha(@okp_light_canvas, 0.78) 46%, alpha(@okp_light_canvas, 0.30) 100%);
+            background: linear-gradient(90deg, alpha(@okp_light_canvas, 0.95) 0%, alpha(@okp_light_canvas, 0.82) 30%, alpha(@okp_light_canvas, 0.0) 68%);
         }
         .is-dark .okp-lead.has-art .okp-lead-scrim {
-            background: linear-gradient(90deg, alpha(@okp_dark_canvas, 0.92) 0%, alpha(@okp_dark_canvas, 0.72) 46%, alpha(@okp_dark_canvas, 0.28) 100%);
+            background: linear-gradient(90deg, alpha(@okp_dark_canvas, 0.94) 0%, alpha(@okp_dark_canvas, 0.74) 30%, alpha(@okp_dark_canvas, 0.0) 68%);
         }
-        .okp-lead-row { padding: 18px 24px 18px 26px; }
-        .okp-lead-eyebrow { font-size: 11px; font-weight: 750; letter-spacing: 0.08em; }
-        .is-light .okp-lead-eyebrow { color: @okp_light_link; }
-        .is-dark .okp-lead-eyebrow { color: @okp_dark_accent; }
+        .is-light .okp-lead.has-art.is-narrow .okp-lead-scrim {
+            background: linear-gradient(0deg, alpha(@okp_light_canvas, 0.98) 0%, alpha(@okp_light_canvas, 0.94) 56%, alpha(@okp_light_canvas, 0.0) 100%);
+        }
+        .is-dark .okp-lead.has-art.is-narrow .okp-lead-scrim {
+            background: linear-gradient(0deg, alpha(@okp_dark_canvas, 0.97) 0%, alpha(@okp_dark_canvas, 0.92) 56%, alpha(@okp_dark_canvas, 0.0) 100%);
+        }
+        .okp-lead-row { padding: 28px 32px 28px 32px; }
+        .okp-lead.is-narrow .okp-lead-row { padding: 18px; }
+        .okp-lead-cover-art { border-radius: 12px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.30); }
+        .okp-lead-glyph { border-radius: 16px; }
+        .is-light .okp-lead-glyph { background: alpha(@okp_light_accent, 0.10); color: alpha(@okp_light_link, 0.80); }
+        .is-dark .okp-lead-glyph { background: alpha(@okp_dark_text, 0.08); color: alpha(@okp_dark_text, 0.66); }
+        .okp-lead-eyebrow { font-size: 12.5px; font-weight: 650; }
+        .is-light .okp-lead-eyebrow { color: @okp_light_text_muted; }
+        .is-dark .okp-lead-eyebrow { color: @okp_dark_text_muted; }
         .is-light .okp-lead.is-active .okp-lead-eyebrow { color: @okp_light_success; }
         .is-dark .okp-lead.is-active .okp-lead-eyebrow { color: @okp_dark_success; }
-        .okp-lead-title { font-size: 24px; font-weight: 750; letter-spacing: -0.01em; }
-        .okp-lead-meta { font-size: 13px; }
-        .okp-lead-state { font-size: 12.5px; font-weight: 650; font-feature-settings: 'tnum'; }
+        .okp-lead-title { font-size: 34px; font-weight: 750; letter-spacing: -0.015em; }
+        .okp-lead.is-narrow .okp-lead-title { font-size: 24px; }
+        .okp-lead-meta { font-size: 13.5px; }
+        .okp-lead-state { font-size: 12px; font-weight: 650; font-feature-settings: 'tnum'; }
         .is-light .okp-lead-title { color: @okp_light_text; }
         .is-dark .okp-lead-title { color: @okp_dark_text; }
         .is-light .okp-lead-meta, .is-light .okp-lead-state { color: @okp_light_text_muted; }
         .is-dark .okp-lead-meta, .is-dark .okp-lead-state { color: @okp_dark_text_muted; }
         progressbar.okp-lead-progress trough {
-            min-height: 4px; border: none; border-radius: 999px; box-shadow: none;
+            min-height: 3px; border: none; border-radius: 999px; box-shadow: none;
         }
         progressbar.okp-lead-progress progress {
-            min-height: 4px; min-width: 0; margin: 0; border: none; border-radius: 999px; box-shadow: none;
+            min-height: 3px; min-width: 0; margin: 0; border: none; border-radius: 999px; box-shadow: none;
         }
-        .is-light progressbar.okp-lead-progress trough { background: alpha(@okp_light_text, 0.14); }
-        .is-dark progressbar.okp-lead-progress trough { background: alpha(@okp_dark_text, 0.18); }
+        .is-light progressbar.okp-lead-progress trough { background: alpha(@okp_light_text, 0.16); }
+        .is-dark progressbar.okp-lead-progress trough { background: alpha(@okp_dark_text, 0.22); }
         .is-light progressbar.okp-lead-progress progress { background: @okp_light_accent; }
         .is-dark progressbar.okp-lead-progress progress { background: @okp_dark_accent; }
-        .okp-lead-actions { margin-top: 6px; }
+        .okp-lead-actions { margin-top: 12px; }
         button.okp-lead-primary {
             min-height: 36px; padding: 0 18px 0 14px; border: none; border-radius: 999px;
             box-shadow: none; font-size: 13.5px; font-weight: 650;
@@ -172,16 +202,16 @@ pub(crate) const SHELL_CSS: &str = "
             min-width: 36px; min-height: 36px; padding: 0; border: none; border-radius: 999px;
             box-shadow: none; transition: background-color 140ms ease;
         }
-        .is-light menubutton.okp-lead-more > button { background: alpha(@okp_light_text, 0.07); color: @okp_light_text; }
-        .is-dark menubutton.okp-lead-more > button { background: alpha(@okp_dark_text, 0.10); color: @okp_dark_text; }
-        .is-light menubutton.okp-lead-more > button:hover { background: alpha(@okp_light_text, 0.13); }
-        .is-dark menubutton.okp-lead-more > button:hover { background: alpha(@okp_dark_text, 0.17); }
-        .okp-lead-art { border-radius: 12px; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.30); }
+        .is-light menubutton.okp-lead-more > button { background: alpha(@okp_light_text, 0.08); color: @okp_light_text; }
+        .is-dark menubutton.okp-lead-more > button { background: alpha(@okp_dark_text, 0.12); color: @okp_dark_text; }
+        .is-light menubutton.okp-lead-more > button:hover { background: alpha(@okp_light_text, 0.14); }
+        .is-dark menubutton.okp-lead-more > button:hover { background: alpha(@okp_dark_text, 0.19); }
         .okp-lead-detail-title { font-size: 13px; font-weight: 650; padding: 4px 10px 0 10px; }
         .okp-lead-detail-path { font-size: 12px; padding: 0 10px 6px 10px; opacity: 0.72; }
 
-        /* Recently played: compact rows, so an item without a picture costs a glyph. */
-        .okp-home-section { margin-top: 20px; }
+        /* Under the lead: what can be continued, with its picture; then compact rows, so
+           an item without a picture costs a glyph. Both start on the lead's left edge. */
+        .okp-home-section { margin: 24px -6px 0 -6px; }
         .okp-home-section-title { font-size: 15px; font-weight: 700; padding-left: 6px; }
         .is-light .okp-home-section-title { color: @okp_light_text; }
         .is-dark .okp-home-section-title { color: @okp_dark_text; }
@@ -194,9 +224,27 @@ pub(crate) const SHELL_CSS: &str = "
         .is-light button.okp-home-section-link:hover { background: alpha(@okp_light_text, 0.06); }
         .is-dark button.okp-home-section-link:hover { background: alpha(@okp_dark_text, 0.08); }
         flowbox.okp-recent-tiles, flowbox.okp-recent-tiles > flowboxchild,
+        flowbox.okp-continue-cards, flowbox.okp-continue-cards > flowboxchild,
+        flowbox.okp-start-libraries, flowbox.okp-start-libraries > flowboxchild,
+        flowbox.okp-start-keys, flowbox.okp-start-keys > flowboxchild,
         flowbox.okp-history-rows, flowbox.okp-history-rows > flowboxchild {
             background: transparent; padding: 0; border: none; outline: none;
         }
+        button.okp-continue-card {
+            min-height: 0; padding: 6px; border: none; border-radius: 14px;
+            background: transparent; box-shadow: none; transition: background-color 140ms ease;
+        }
+        .is-light button.okp-continue-card:hover { background: alpha(@okp_light_text, 0.05); }
+        .is-dark button.okp-continue-card:hover { background: alpha(@okp_dark_text, 0.07); }
+        .is-light button.okp-continue-card:focus-visible { outline: none; box-shadow: inset 0 0 0 2px alpha(@okp_light_focus, 0.70); }
+        .is-dark button.okp-continue-card:focus-visible { outline: none; box-shadow: inset 0 0 0 2px alpha(@okp_dark_focus, 0.80); }
+        .okp-continue-card-picture { border-radius: 10px; }
+        .okp-continue-card-title { font-size: 13.5px; font-weight: 600; margin-top: 8px; }
+        .okp-continue-card-meta { font-size: 12px; margin-top: 2px; font-feature-settings: 'tnum'; }
+        .is-light .okp-continue-card-title { color: @okp_light_text; }
+        .is-dark .okp-continue-card-title { color: @okp_dark_text; }
+        .is-light .okp-continue-card-meta { color: @okp_light_text_muted; }
+        .is-dark .okp-continue-card-meta { color: @okp_dark_text_muted; }
         button.okp-recent-tile {
             min-height: 0; padding: 6px 10px 6px 6px; border: none; border-radius: 12px;
             background: transparent; box-shadow: none; transition: background-color 140ms ease;
@@ -217,6 +265,8 @@ pub(crate) const SHELL_CSS: &str = "
         .is-light .okp-media-thumb { background: alpha(@okp_light_accent, 0.10); }
         .is-dark .okp-media-thumb { background: alpha(@okp_dark_text, 0.08); }
         .okp-media-thumb.has-art { background: #000000; }
+        /* The glyph is what an item without a picture shows: never through a dimmed one. */
+        .okp-media-thumb.has-art .okp-media-thumb-glyph { opacity: 0; }
         .is-light .okp-media-thumb-glyph { color: alpha(@okp_light_link, 0.78); }
         .is-dark .okp-media-thumb-glyph { color: alpha(@okp_dark_text, 0.62); }
         .is-light .okp-media-thumb.is-missing { background: alpha(@okp_light_warning, 0.12); }
@@ -243,19 +293,15 @@ pub(crate) const SHELL_CSS: &str = "
         .is-light .okp-history-cover-grid .okp-history-thumbnail-icon { color: alpha(@okp_light_link, 0.78); }
         .is-dark .okp-history-cover-grid .okp-history-thumbnail-icon { color: alpha(@okp_dark_text, 0.62); }
 
-        /* ---- First run: one place to drop or open something ------------------------- */
-        .okp-start { padding: 56px 0 32px 0; }
-        .okp-start-drop { padding: 26px 28px 26px 28px; border-radius: 18px; border-width: 1.5px; border-style: dashed; }
-        .is-light .okp-start-drop { background: @okp_light_surface; border-color: alpha(@okp_light_accent, 0.38); }
-        .is-dark .okp-start-drop { background: alpha(@okp_dark_text, 0.04); border-color: alpha(@okp_dark_accent, 0.38); }
-        .is-light .okp-empty-surface.is-drop-target .okp-start-drop {
-            border-style: solid; border-color: @okp_light_accent; background: alpha(@okp_light_accent, 0.10);
-        }
-        .is-dark .okp-empty-surface.is-drop-target .okp-start-drop {
-            border-style: solid; border-color: @okp_dark_accent; background: alpha(@okp_dark_accent, 0.14);
-        }
+        /* ---- First run: one place to open something, from the page's top-left -------- */
+        .okp-start-band { padding: 30px 32px 28px 32px; border-radius: 16px; }
+        .okp-home-page.is-narrow .okp-start-band { padding: 22px 20px 20px 20px; }
+        .okp-start-band.is-secondary { margin-top: 16px; padding: 22px 24px 20px 24px; }
+        .is-light .okp-start-band { background: @okp_light_surface; border: 1px solid @okp_light_border_subtle; }
+        .is-dark .okp-start-band { background: alpha(@okp_dark_text, 0.045); border: 1px solid alpha(@okp_dark_text, 0.09); }
         .okp-start-mark { margin-bottom: 16px; }
-        .okp-start-title { font-size: 24px; font-weight: 750; letter-spacing: -0.01em; }
+        .okp-start-title { font-size: 26px; font-weight: 750; letter-spacing: -0.01em; }
+        .okp-start-band.is-secondary .okp-start-title { font-size: 18px; }
         .okp-start-copy { font-size: 14px; margin-top: 4px; }
         .is-light .okp-start-title { color: @okp_light_text; }
         .is-dark .okp-start-title { color: @okp_dark_text; }
@@ -263,26 +309,30 @@ pub(crate) const SHELL_CSS: &str = "
         .is-dark .okp-start-copy { color: @okp_dark_text_muted; }
         .okp-start-buttons { margin-top: 20px; }
         button.okp-start-primary, button.okp-start-secondary {
-            min-height: 38px; padding: 0 18px 0 14px; border-radius: 999px; box-shadow: none;
-            font-size: 13.5px; font-weight: 650; transition: background-color 140ms ease, border-color 140ms ease;
+            min-height: 38px; padding: 0 18px 0 14px; border: none; border-radius: 999px; box-shadow: none;
+            font-size: 13.5px; font-weight: 650; transition: background-color 140ms ease;
         }
-        button.okp-start-primary { border: none; }
         .is-light button.okp-start-primary { background: @okp_light_accent; color: @okp_light_on_accent; }
         .is-dark button.okp-start-primary { background: @okp_dark_accent; color: @okp_dark_on_accent; }
         .is-light button.okp-start-primary:hover { background: @okp_light_accent_hover; }
         .is-dark button.okp-start-primary:hover { background: @okp_dark_accent_hover; }
-        .is-light button.okp-start-secondary { background: transparent; border: 1px solid alpha(@okp_light_accent, 0.42); color: @okp_light_link; }
-        .is-dark button.okp-start-secondary { background: transparent; border: 1px solid alpha(@okp_dark_accent, 0.46); color: @okp_dark_accent; }
-        .is-light button.okp-start-secondary:hover { background: alpha(@okp_light_accent, 0.08); }
-        .is-dark button.okp-start-secondary:hover { background: alpha(@okp_dark_accent, 0.12); }
+        /* One filled button on the page: the second way in is a quiet tonal one. */
+        .is-light button.okp-start-secondary { background: alpha(@okp_light_text, 0.07); color: @okp_light_text; }
+        .is-dark button.okp-start-secondary { background: alpha(@okp_dark_text, 0.10); color: @okp_dark_text; }
+        .is-light button.okp-start-secondary:hover { background: alpha(@okp_light_text, 0.12); }
+        .is-dark button.okp-start-secondary:hover { background: alpha(@okp_dark_text, 0.16); }
         .is-light button.okp-start-primary:focus-visible, .is-light button.okp-start-secondary:focus-visible,
         .is-light button.okp-start-library:focus-visible { outline: none; box-shadow: 0 0 0 2px alpha(@okp_light_focus, 0.70); }
         .is-dark button.okp-start-primary:focus-visible, .is-dark button.okp-start-secondary:focus-visible,
         .is-dark button.okp-start-library:focus-visible { outline: none; box-shadow: 0 0 0 2px alpha(@okp_dark_focus, 0.80); }
-        .okp-start-libraries { min-width: 288px; }
-        .okp-start-caption { font-size: 11px; font-weight: 750; letter-spacing: 0.08em; padding: 0 0 4px 6px; }
-        .is-light .okp-start-caption { color: @okp_light_text_muted; }
-        .is-dark .okp-start-caption { color: @okp_dark_text_muted; }
+        .okp-start-key {
+            min-width: 10px; padding: 1px 7px; border-radius: 6px; font-size: 11.5px; font-weight: 650;
+        }
+        .is-light .okp-start-key { background: @okp_light_canvas; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
+        .is-dark .okp-start-key { background: alpha(@okp_dark_text, 0.06); border: 1px solid alpha(@okp_dark_text, 0.14); color: @okp_dark_text; }
+        .okp-start-key-action { font-size: 12px; }
+        .is-light .okp-start-key-action { color: @okp_light_text_muted; }
+        .is-dark .okp-start-key-action { color: @okp_dark_text_muted; }
         button.okp-start-library {
             padding: 10px 12px; border-radius: 14px; box-shadow: none;
             transition: background-color 140ms ease, border-color 140ms ease;
@@ -290,26 +340,16 @@ pub(crate) const SHELL_CSS: &str = "
         .is-light button.okp-start-library { background: @okp_light_surface; border: 1px solid @okp_light_border_subtle; }
         .is-dark button.okp-start-library { background: alpha(@okp_dark_text, 0.045); border: 1px solid alpha(@okp_dark_text, 0.09); }
         .is-light button.okp-start-library:hover { background: alpha(@okp_light_accent, 0.06); border-color: alpha(@okp_light_accent, 0.42); }
-        .is-dark button.okp-start-library:hover { background: alpha(@okp_dark_accent, 0.10); border-color: alpha(@okp_dark_accent, 0.42); }
+        .is-dark button.okp-start-library:hover { background: alpha(@okp_dark_text, 0.09); border-color: alpha(@okp_dark_text, 0.22); }
         .okp-start-library-icon { border-radius: 10px; }
         .is-light .okp-start-library-icon { background: alpha(@okp_light_accent, 0.12); color: @okp_light_link; }
-        .is-dark .okp-start-library-icon { background: alpha(@okp_dark_accent, 0.16); color: @okp_dark_accent; }
+        .is-dark .okp-start-library-icon { background: alpha(@okp_dark_text, 0.09); color: alpha(@okp_dark_text, 0.82); }
         .okp-start-library-title { font-size: 14px; font-weight: 650; }
         .okp-start-library-detail { font-size: 12.5px; }
         .is-light .okp-start-library-title { color: @okp_light_text; }
         .is-dark .okp-start-library-title { color: @okp_dark_text; }
         .is-light .okp-start-library-detail, .is-light .okp-start-library-chevron { color: @okp_light_text_muted; }
         .is-dark .okp-start-library-detail, .is-dark .okp-start-library-chevron { color: @okp_dark_text_muted; }
-        .okp-start-keys { padding-left: 6px; }
-        .okp-start-key {
-            min-width: 10px; padding: 1px 7px; border-radius: 6px; font-size: 11.5px; font-weight: 650;
-        }
-        .is-light .okp-start-key { background: @okp_light_surface; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
-        .is-dark .okp-start-key { background: alpha(@okp_dark_text, 0.06); border: 1px solid alpha(@okp_dark_text, 0.14); color: @okp_dark_text; }
-        .okp-start-key-action { font-size: 12px; }
-        .is-light .okp-start-key-action { color: @okp_light_text_muted; }
-        .is-dark .okp-start-key-action { color: @okp_dark_text_muted; }
-        .okp-start-movies { margin-top: 8px; }
 
         /* ---- Navigation: the two ways in lead it ------------------------------------ */
         button.okp-studio-sidebar-row.okp-studio-sidebar-open { font-weight: 650; }
@@ -334,6 +374,21 @@ pub(crate) const SHELL_CSS: &str = "
 
         /* ---- History ---------------------------------------------------------------- */
         .okp-history-page { padding: 50px 26px 32px; }
+        /* One toolbar: what to show, then how to find and view it. */
+        .okp-history-toolbar { margin: 10px 0 12px 0; }
+        .okp-view-tabs { margin: 0 2px 0 10px; }
+        button.okp-view-tab {
+            min-height: 30px; min-width: 0; padding: 2px 0 0 0; margin: 0;
+            border: none; border-bottom: 2px solid transparent; border-radius: 0;
+            background: transparent; box-shadow: none; font-size: 13px; font-weight: 500;
+            transition: color 120ms ease, border-color 120ms ease;
+        }
+        .is-light button.okp-view-tab { color: @okp_light_text_muted; }
+        .is-dark button.okp-view-tab { color: @okp_dark_text_muted; }
+        .is-light button.okp-view-tab:hover { color: @okp_light_text; }
+        .is-dark button.okp-view-tab:hover { color: @okp_dark_text; }
+        .is-light button.okp-view-tab.is-selected { color: @okp_light_text; font-weight: 600; border-bottom-color: @okp_light_accent; }
+        .is-dark button.okp-view-tab.is-selected { color: @okp_dark_text; font-weight: 600; border-bottom-color: @okp_dark_accent; }
         .okp-history-subtitle { margin-top: 0; font-size: 12px; }
         button.okp-history-row { padding: 6px 8px 6px 6px; border-radius: 12px; }
         .okp-history-row-title { font-size: 13.5px; font-weight: 600; }
@@ -488,6 +543,8 @@ pub(crate) const SHELL_CSS: &str = "
         }
         .is-light button.okp-topbar-private:hover { background: alpha(@okp_light_accent, 0.18); }
         .is-dark button.okp-topbar-private:hover { background: alpha(@okp_dark_accent, 0.26); }
+        /* Only its glyph, where the word has no room: a round button of the same height. */
+        button.okp-topbar-private.is-glyph { min-width: 26px; padding: 0 5px; }
 
         .okp-now-chip {
             min-height: 32px;
@@ -512,6 +569,7 @@ pub(crate) const SHELL_CSS: &str = "
             box-shadow: none;
         }
         .okp-now-chip-art { border-radius: 6px; }
+        .okp-now-chip-sleeve { border-radius: 6px; }
         .is-light .okp-now-chip-art { background: alpha(@okp_light_text, 0.08); color: @okp_light_text_muted; }
         .is-dark .okp-now-chip-art { background: alpha(@okp_dark_text, 0.10); color: @okp_dark_text_muted; }
         .okp-now-chip-title { font-size: 12.5px; font-weight: 600; }
@@ -577,44 +635,48 @@ pub(crate) const SHELL_CSS: &str = "
             border-color: @okp_dark_border_subtle;
         }
 
-        .okp-command-results {
+        .okp-cmdk-results {
             padding: 6px;
             border-radius: 12px;
             border: 1px solid transparent;
             box-shadow: 0 14px 36px rgba(0, 0, 0, 0.24);
         }
-        .is-light .okp-command-results {
+        .is-light .okp-cmdk-results {
             background: @okp_light_surface;
             border-color: @okp_light_border_subtle;
         }
-        .is-dark .okp-command-results {
+        .is-dark .okp-cmdk-results {
             background: @okp_dark_surface_raised;
             border-color: @okp_dark_border_subtle;
         }
-        button.okp-command-row {
-            min-height: 40px;
+        button.okp-cmdk-row {
+            min-height: 44px;
             padding: 6px 10px;
             border: none;
             border-radius: 8px;
             background: transparent;
             box-shadow: none;
         }
-        .is-light button.okp-command-row:hover,
-        .is-light button.okp-command-row.is-selected { background: alpha(@okp_light_accent, 0.10); }
-        .is-dark button.okp-command-row:hover,
-        .is-dark button.okp-command-row.is-selected { background: alpha(@okp_dark_accent, 0.18); }
-        .okp-command-row-icon { border-radius: 6px; }
-        .is-light .okp-command-row-icon { background: alpha(@okp_light_text, 0.06); color: @okp_light_text_muted; }
-        .is-dark .okp-command-row-icon { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_text_muted; }
-        .okp-command-row-title { font-size: 13px; font-weight: 600; }
-        .okp-command-row-detail { font-size: 11.5px; }
-        .okp-command-row-hint { font-size: 11px; font-weight: 500; }
-        .is-light .okp-command-row-title { color: @okp_light_text; }
-        .is-dark .okp-command-row-title { color: @okp_dark_text; }
-        .is-light .okp-command-row-detail,
-        .is-light .okp-command-row-hint { color: @okp_light_text_muted; }
-        .is-dark .okp-command-row-detail,
-        .is-dark .okp-command-row-hint { color: @okp_dark_text_muted; }
+        .is-light button.okp-cmdk-row:hover,
+        .is-light button.okp-cmdk-row.is-selected { background: alpha(@okp_light_text, 0.06); }
+        .is-dark button.okp-cmdk-row:hover,
+        .is-dark button.okp-cmdk-row.is-selected { background: alpha(@okp_dark_text, 0.09); }
+        /* Every result starts with the same square, so every title starts at one x. */
+        .okp-cmdk-row-icon, .okp-cmdk-row-thumb, .okp-cmdk-row-cover { border-radius: 7px; }
+        .is-light .okp-cmdk-row-icon { background: alpha(@okp_light_text, 0.06); color: @okp_light_text_muted; }
+        .is-dark .okp-cmdk-row-icon { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_text_muted; }
+        .okp-cmdk-group { font-size: 11px; font-weight: 650; padding: 8px 10px 3px 10px; }
+        .is-light .okp-cmdk-group { color: @okp_light_text_muted; }
+        .is-dark .okp-cmdk-group { color: @okp_dark_text_muted; }
+        .okp-cmdk-row-title { font-size: 13px; font-weight: 600; }
+        .okp-cmdk-row-detail { font-size: 11.5px; }
+        .okp-cmdk-row-hint { font-size: 11px; font-weight: 500; }
+        .is-light .okp-cmdk-row-title { color: @okp_light_text; }
+        .is-dark .okp-cmdk-row-title { color: @okp_dark_text; }
+        .is-light .okp-cmdk-row-detail,
+        .is-light .okp-cmdk-row-hint { color: @okp_light_text_muted; }
+        .is-dark .okp-cmdk-row-detail,
+        .is-dark .okp-cmdk-row-hint { color: @okp_dark_text_muted; }
 
         button.okp-topbar-icon,
         menubutton.okp-topbar-more > button {

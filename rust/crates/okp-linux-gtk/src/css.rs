@@ -2280,40 +2280,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             padding: 14px 8px 6px 14px;
         }
 
-        .okp-side-panel-tabs {
-            padding: 3px;
-            border-radius: 8px;
-            background: rgba(0, 0, 0, 0.08);
-        }
-
-        button.okp-side-panel-tab {
-            min-height: 28px;
-            padding: 0 16px;
-            border-radius: 6px;
-            border: none;
-            background: transparent;
-            box-shadow: none;
-            color: rgba(0, 0, 0, 0.50);
-            font-size: 12.5px;
-            font-weight: 650;
-        }
-
-        button.okp-side-panel-tab:hover {
-            background: rgba(255, 255, 255, 0.55);
-            color: rgba(0, 0, 0, 0.74);
-        }
-
-        button.okp-side-panel-tab.is-selected {
-            background: rgba(255, 255, 255, 0.96);
-            color: @okp_light_link;
-            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
-        }
-
-        button.okp-side-panel-tab:focus-visible {
-            outline: none;
-            box-shadow: inset 0 0 0 1px alpha(@okp_light_focus, 0.6);
-        }
-
         button.okp-side-panel-close {
             min-width: 30px;
             min-height: 30px;
@@ -5774,28 +5740,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             min-width: 0;
         }
 
-        /* Jellyfin sign-in as a centred card, like Player III on macOS. */
-        .okp-library-signin-card {
-            padding: 28px 28px 24px 28px;
-            border-radius: 16px;
-        }
-
-        .is-light .okp-library-signin-card {
-            background: @okp_light_surface_raised;
-            border: 1px solid @okp_light_border_subtle;
-            box-shadow: 0 12px 34px alpha(@okp_light_text, 0.10);
-        }
-
-        .is-dark .okp-library-signin-card {
-            background: @okp_dark_surface_raised;
-            border: 1px solid @okp_dark_border_subtle;
-            box-shadow: 0 16px 40px rgba(0, 0, 0, 0.42);
-        }
-
-        .okp-library-signin-card entry {
-            min-height: 34px;
-        }
-
         /* Light Home/History top chrome: no dark gradient scrim, crisp dark window control icons. */
         .okp-root.is-light:not(.has-video-scrim) .okp-window-title-scrim {
             background: transparent;
@@ -6662,58 +6606,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-root.is-dark .okp-up-next-panel .okp-side-panel-header {
             border-bottom: 1px solid rgba(255, 255, 255, 0.10);
-        }
-
-        .okp-root.is-light .okp-up-next-panel .okp-side-panel-tabs {
-            padding: 3px;
-            border-radius: 10px;
-            background: alpha(@okp_light_text, 0.07);
-        }
-
-        .okp-root.is-dark .okp-up-next-panel .okp-side-panel-tabs {
-            padding: 3px;
-            border-radius: 10px;
-            background: rgba(255, 255, 255, 0.08);
-        }
-
-        .okp-root.is-light .okp-up-next-panel button.okp-side-panel-tab {
-            min-height: 30px;
-            padding: 0 10px;
-            border-radius: 7px;
-            color: @okp_light_text_muted;
-            font-size: 12.5px;
-            font-weight: 600;
-        }
-
-        .okp-root.is-dark .okp-up-next-panel button.okp-side-panel-tab {
-            min-height: 30px;
-            padding: 0 10px;
-            border-radius: 7px;
-            color: rgba(255, 255, 255, 0.68);
-            font-size: 12.5px;
-            font-weight: 600;
-        }
-
-        .okp-root.is-light .okp-up-next-panel button.okp-side-panel-tab:hover {
-            background: alpha(@okp_light_text, 0.06);
-            color: @okp_light_text;
-        }
-
-        .okp-root.is-dark .okp-up-next-panel button.okp-side-panel-tab:hover {
-            background: rgba(255, 255, 255, 0.10);
-            color: #ffffff;
-        }
-
-        .okp-root.is-light .okp-up-next-panel button.okp-side-panel-tab.is-selected {
-            background: #ffffff;
-            color: @okp_light_text;
-            box-shadow: 0 1px 4px rgba(16, 44, 76, 0.14);
-        }
-
-        .okp-root.is-dark .okp-up-next-panel button.okp-side-panel-tab.is-selected {
-            background: rgba(255, 255, 255, 0.17);
-            color: #ffffff;
-            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.30);
         }
 
         .okp-up-next-panel button.okp-side-panel-close {

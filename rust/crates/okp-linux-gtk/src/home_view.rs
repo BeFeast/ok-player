@@ -1,19 +1,26 @@
-//! Home: the item to continue, what was played recently, and the first-run start page.
+//! Home: what is loaded or worth going back to, what was played recently, and the
+//! first-run start page.
 //!
-//! The media is the subject. The lead names one thing to go back to - the video playing
-//! right now, else the most recent item that can be resumed - and the rows under it list
-//! the rest as compact tiles, so an item without artwork costs a small glyph, not a
-//! poster-sized blank. Opening a file or a link is the job of the top strip and the sidebar;
-//! Home repeats it only when there is nothing else to show.
+//! The media is the subject. The lead is one thing: the film or album loaded in this window,
+//! else the most recent item that can be resumed. Its artwork is the band, not a card inside
+//! it. Under it, what can be continued is shown with its picture and everything else as a
+//! compact row, so an item without artwork costs a small glyph, not a poster-sized blank.
+//! Opening a file or a link belongs to the top bar; Home repeats it only while it has
+//! nothing else to show.
 
 use super::*;
 use okp_core::history_format::HistoryStateKind;
 use okp_core::recents_shelf::HistoryItem;
+use okp_core::shortcuts::ShortcutAction;
 
-/// Recent items listed under the lead.
+/// Items that can be resumed, shown with their pictures under the lead.
+const HOME_CONTINUE_LIMIT: usize = 5;
+/// Everything else, shown as compact rows.
 const HOME_RECENT_LIMIT: usize = 6;
 pub(crate) const MEDIA_THUMB_WIDTH: i32 = 96;
 pub(crate) const MEDIA_THUMB_HEIGHT: i32 = 54;
+const CONTINUE_CARD_WIDTH: i32 = 224;
+const CONTINUE_CARD_HEIGHT: i32 = 126;
 
 /// The 16:9 picture of a history item, or an honest small glyph where there is none: a
 /// film strip, a note, or a warning for media that is gone.
@@ -94,7 +101,11 @@ pub(crate) fn media_state_text(item: &HistoryItem, available: bool) -> String {
         HistoryStateKind::Barely => String::new(),
         HistoryStateKind::Progress => {
             let label = item.state_label.trim();
-            if label.eq_ignore_ascii_case("duration unknown") || label == "0%" {
+            // "0%" and "1m in · 0%" are what a finished or unmeasured item is filed as.
+            if label.eq_ignore_ascii_case("duration unknown")
+                || label == "0%"
+                || label.ends_with("· 0%")
+            {
                 String::new()
             } else {
                 label.to_owned()
@@ -117,7 +128,260 @@ fn is_active_item(item: &HistoryItem, state: &PlayerState) -> bool {
         .is_current(state.current_file.as_deref(), state.current_url.as_deref())
 }
 
-/// Home with something to go back to: the lead, the recent rows, and the Jellyfin rail.
+/// What the lead shows beside or behind its text.
+pub(crate) enum LeadArt {
+    /// A still of the film: it fills the band.
+    Poster(PathBuf),
+    /// An album cover: a square card beside the text, its colours washed behind it.
+    Cover(gdk::Texture),
+    /// An album whose files carry no picture: the generated sleeve every music surface uses.
+    Sleeve {
+        album: String,
+        artist: Option<String>,
+    },
+    /// Nothing to show: a glyph for the kind of media.
+    Glyph { audio: bool },
+}
+
+/// What the lead's button does.
+#[derive(Clone)]
+pub(crate) enum LeadAction {
+    /// Load the item from history.
+    Play(PlaylistItem),
+    /// The film is loaded in this window: show it where it is.
+    ReturnToVideo,
+    /// The album is loaded or parked: open Now Playing.
+    OpenNowPlaying,
+}
+
+/// The one thing Home leads with.
+pub(crate) struct LeadModel {
+    pub(crate) eyebrow: &'static str,
+    /// The media is loaded in this window right now.
+    pub(crate) live: bool,
+    pub(crate) title: String,
+    pub(crate) meta: String,
+    pub(crate) state_text: String,
+    pub(crate) progress: Option<f64>,
+    pub(crate) art: LeadArt,
+    pub(crate) action: LeadAction,
+    pub(crate) button: &'static str,
+    /// The history entry behind it, for "Show in History" and "Remove from history".
+    pub(crate) history: Option<HistoryItem>,
+}
+
+impl LeadModel {
+    /// The most recent item that can be resumed, or the film loaded in this window when
+    /// `active` says the item is that film.
+    pub(crate) fn from_history(item: &HistoryItem, active: bool) -> Self {
+        let is_audio = okp_core::poster_frame::classify_source(&item.path)
+            == okp_core::poster_frame::PosterSource::Audio;
+        let poster = item
+            .poster_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let art = match poster {
+            Some(path) if is_audio => gdk::Texture::from_filename(&path)
+                .map(LeadArt::Cover)
+                .unwrap_or(LeadArt::Glyph { audio: true }),
+            Some(path) => LeadArt::Poster(path),
+            None => LeadArt::Glyph { audio: is_audio },
+        };
+        let source_label = humanize_location(&item.path, &item.location);
+        let meta = if item.duration.is_finite() && item.duration > 0.0 {
+            format!(
+                "{source_label}  ·  {}",
+                okp_core::recents_shelf::runtime_label(item.duration)
+            )
+        } else {
+            source_label
+        };
+        // A loaded film moves on while Home is shown: its position belongs to the chip in
+        // the bar, which follows it, not to a label that would go stale.
+        let resumable = !active
+            && item.state_kind == HistoryStateKind::Progress
+            && (0.01..0.96).contains(&item.progress);
+        Self {
+            eyebrow: if active {
+                "Now playing"
+            } else {
+                match (item.state_kind, is_audio) {
+                    (HistoryStateKind::Progress, true) => "Continue listening",
+                    (HistoryStateKind::Progress, false) => "Continue watching",
+                    _ => "Recently played",
+                }
+            },
+            live: active,
+            title: item.title.clone(),
+            meta,
+            state_text: if active {
+                String::new()
+            } else {
+                media_state_text(item, true)
+            },
+            progress: resumable.then_some(item.progress),
+            art,
+            action: if active {
+                LeadAction::ReturnToVideo
+            } else {
+                LeadAction::Play(item.source())
+            },
+            button: if active {
+                "Return to video"
+            } else {
+                home_hero_action_label(item.state_kind)
+            },
+            history: Some(item.clone()),
+        }
+    }
+
+    /// The album that is loaded or parked, as Music names it.
+    pub(crate) fn from_album(chip: &crate::music_view::MusicChip) -> Self {
+        let meta = [chip.artist.as_str(), chip.album.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let art = match &chip.texture {
+            Some(texture) => LeadArt::Cover(texture.clone()),
+            None if !chip.album.is_empty() => LeadArt::Sleeve {
+                album: chip.album.clone(),
+                artist: (!chip.artist.is_empty()).then(|| chip.artist.clone()),
+            },
+            None => LeadArt::Glyph { audio: true },
+        };
+        Self {
+            eyebrow: "Now playing",
+            live: true,
+            title: chip.title.clone(),
+            meta,
+            state_text: String::new(),
+            progress: None,
+            art,
+            action: LeadAction::OpenNowPlaying,
+            button: "Open Now Playing",
+            history: None,
+        }
+    }
+
+    /// A film loaded in this window that history does not list: a private session, or an
+    /// item opened a moment ago.
+    pub(crate) fn from_loaded_video(title: String, source: &str) -> Self {
+        Self {
+            eyebrow: "Now playing",
+            live: true,
+            title,
+            meta: humanize_location(source, ""),
+            state_text: String::new(),
+            progress: None,
+            art: LeadArt::Glyph { audio: false },
+            action: LeadAction::ReturnToVideo,
+            button: "Return to video",
+            history: None,
+        }
+    }
+}
+
+/// The media loaded in this window, as a lead, and the history item it is when it has one.
+///
+/// Loaded media leads Home whether or not history lists it: a private session and an empty
+/// history still have something playing, and the page must not act as if they had not.
+fn loaded_lead(
+    surface: &EmptySurface,
+    state: &PlayerState,
+    items: &[HistoryItem],
+) -> Option<(LeadModel, Option<usize>)> {
+    let active = items.iter().position(|item| is_active_item(item, state));
+    if surface.music_present.get()
+        && let Some(chip) = surface.music.chip()
+    {
+        return Some((LeadModel::from_album(&chip), active));
+    }
+    if !surface.has_active_media.get() {
+        return None;
+    }
+    if let Some(index) = active {
+        return Some((LeadModel::from_history(&items[index], true), active));
+    }
+    let item = state
+        .current_file
+        .clone()
+        .map(PlaylistItem::Local)
+        .or_else(|| state.current_url.clone().map(PlaylistItem::Url))?;
+    let title = state.playlist.entry_title(&item).unwrap_or_else(|| {
+        okp_core::shell_layout::presentation_title(&item.display_name()).to_owned()
+    });
+    let source = active_source_key(state).unwrap_or_default();
+    Some((LeadModel::from_loaded_video(title, &source), None))
+}
+
+/// What identifies the lead Home would build now, so the page is rebuilt when it changes.
+pub(crate) fn loaded_lead_key(surface: &EmptySurface, state: &PlayerState) -> Option<String> {
+    if surface.music_present.get()
+        && let Some(chip) = surface.music.chip()
+    {
+        return Some(format!("music:{}:{}", chip.key, chip.title));
+    }
+    surface
+        .has_active_media
+        .get()
+        .then(|| active_source_key(state))
+        .flatten()
+}
+
+fn page_width(parent: &gtk::ApplicationWindow) -> i32 {
+    if parent.width() > 0 {
+        parent.width()
+    } else {
+        parent.default_width()
+    }
+}
+
+/// Whether Home is one column in a window `width` wide.
+pub(crate) fn home_is_narrow(width: i32) -> bool {
+    width < okp_core::shell_layout::HOME_NARROW_WIDTH
+}
+
+fn section_heading(title: &str, link: Option<&gtk::Button>) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.add_css_class("okp-home-section-heading");
+    let heading = gtk::Label::new(Some(title));
+    heading.add_css_class("okp-home-section-title");
+    heading.set_xalign(0.0);
+    heading.set_hexpand(true);
+    row.append(&heading);
+    if let Some(link) = link {
+        link.add_css_class("okp-home-section-link");
+        link.set_has_frame(false);
+        link.set_valign(gtk::Align::Center);
+        row.append(link);
+    }
+    row
+}
+
+/// A FlowBox whose children are buttons: focus and activation stay with the buttons.
+fn button_flow(class: &str, min: u32, max: u32, homogeneous: bool) -> gtk::FlowBox {
+    let flow = gtk::FlowBox::new();
+    flow.add_css_class(class);
+    flow.set_selection_mode(gtk::SelectionMode::None);
+    flow.set_homogeneous(homogeneous);
+    flow.set_min_children_per_line(min);
+    flow.set_max_children_per_line(max);
+    flow.set_valign(gtk::Align::Start);
+    flow
+}
+
+fn release_flow_focus(flow: &gtk::FlowBox) {
+    let mut child = flow.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        widget.set_focusable(false);
+    }
+}
+
+/// Home with something to go back to: the lead, what can be continued, the recent rows,
+/// and the Jellyfin rail.
 pub(crate) fn home_page(
     surface: EmptySurface,
     parent: &gtk::ApplicationWindow,
@@ -130,25 +394,31 @@ pub(crate) fn home_page(
     content.set_hexpand(true);
     content.set_halign(gtk::Align::Fill);
     content.set_valign(gtk::Align::Start);
+    let narrow = home_is_narrow(page_width(parent));
+    if narrow {
+        content.add_css_class("is-narrow");
+    }
 
-    let playing = surface.has_active_media.get();
-    let (active, resumable): (Option<usize>, Vec<bool>) = {
-        let state = state.borrow();
-        (
-            playing
-                .then(|| items.iter().position(|item| is_active_item(item, &state)))
-                .flatten(),
-            items
-                .iter()
-                .map(|item| item.state_kind == HistoryStateKind::Progress)
-                .collect(),
-        )
+    let resumable: Vec<bool> = items
+        .iter()
+        .map(|item| item.state_kind == HistoryStateKind::Progress)
+        .collect();
+    let loaded = loaded_lead(&surface, &state.borrow(), items);
+    let (lead, lead_index) = match loaded {
+        Some((lead, index)) => (Some(lead), index),
+        None => {
+            let index = okp_core::shell_layout::home_lead_index(None, &resumable);
+            (
+                items
+                    .get(index)
+                    .map(|item| LeadModel::from_history(item, false)),
+                Some(index),
+            )
+        }
     };
-    let lead_index = okp_core::shell_layout::home_lead_index(active, &resumable);
-    if let Some(lead) = items.get(lead_index) {
+    if let Some(lead) = lead {
         content.append(&home_lead(
             lead,
-            active == Some(lead_index),
             surface.clone(),
             parent,
             Rc::clone(&state),
@@ -156,23 +426,13 @@ pub(crate) fn home_page(
         ));
     }
 
-    let recent =
-        okp_core::shell_layout::home_recent_indices(items.len(), lead_index, HOME_RECENT_LIMIT);
-    let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    section.add_css_class("okp-home-section");
-    section.set_hexpand(true);
-    section.set_visible(!recent.is_empty());
-
-    let heading_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let heading = gtk::Label::new(Some("Recently played"));
-    heading.add_css_class("okp-home-section-title");
-    heading.set_xalign(0.0);
-    heading.set_hexpand(true);
-    heading_row.append(&heading);
+    let (to_continue, recent) = okp_core::shell_layout::home_shelves(
+        &resumable,
+        lead_index,
+        HOME_CONTINUE_LIMIT,
+        HOME_RECENT_LIMIT,
+    );
     let see_all = gtk::Button::with_label("All history");
-    see_all.add_css_class("okp-home-section-link");
-    see_all.set_has_frame(false);
-    see_all.set_valign(gtk::Align::Center);
     {
         let surface = surface.clone();
         let parent = parent.clone();
@@ -182,34 +442,68 @@ pub(crate) fn home_page(
             surface.show_history(&parent, Rc::clone(&state), Rc::clone(&status_toast));
         });
     }
-    heading_row.append(&see_all);
-    section.append(&heading_row);
 
-    let tiles = gtk::FlowBox::new();
-    tiles.add_css_class("okp-recent-tiles");
-    tiles.set_selection_mode(gtk::SelectionMode::None);
-    tiles.set_homogeneous(true);
-    tiles.set_min_children_per_line(1);
-    tiles.set_max_children_per_line(3);
-    tiles.set_column_spacing(10);
-    tiles.set_row_spacing(6);
-    tiles.set_valign(gtk::Align::Start);
-    for index in recent {
-        tiles.append(&recent_tile(
-            &items[index],
-            surface.clone(),
-            Rc::clone(&state),
-            Rc::clone(&status_toast),
+    if !to_continue.is_empty() {
+        let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        section.add_css_class("okp-home-section");
+        section.append(&section_heading("Continue", Some(&see_all)));
+        // Pictures while there is room for them side by side; rows in one column.
+        let flow = if narrow {
+            button_flow("okp-recent-tiles", 1, 1, true)
+        } else {
+            let flow = button_flow("okp-continue-cards", 1, HOME_CONTINUE_LIMIT as u32, false);
+            flow.set_halign(gtk::Align::Start);
+            // Each card carries 6 pixels of its own padding for its hover tint.
+            flow.set_column_spacing(2);
+            flow.set_row_spacing(6);
+            flow
+        };
+        for index in &to_continue {
+            let item = &items[*index];
+            let button = if narrow {
+                recent_tile(
+                    item,
+                    surface.clone(),
+                    Rc::clone(&state),
+                    Rc::clone(&status_toast),
+                )
+            } else {
+                continue_card(
+                    item,
+                    surface.clone(),
+                    Rc::clone(&state),
+                    Rc::clone(&status_toast),
+                )
+            };
+            flow.append(&button);
+        }
+        release_flow_focus(&flow);
+        section.append(&flow);
+        content.append(&section);
+    }
+
+    if !recent.is_empty() {
+        let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        section.add_css_class("okp-home-section");
+        section.append(&section_heading(
+            "Recently played",
+            to_continue.is_empty().then_some(&see_all),
         ));
+        let tiles = button_flow("okp-recent-tiles", 1, 3, true);
+        tiles.set_column_spacing(10);
+        tiles.set_row_spacing(4);
+        for index in recent {
+            tiles.append(&recent_tile(
+                &items[index],
+                surface.clone(),
+                Rc::clone(&state),
+                Rc::clone(&status_toast),
+            ));
+        }
+        release_flow_focus(&tiles);
+        section.append(&tiles);
+        content.append(&section);
     }
-    // A FlowBox child is focusable on its own; leave focus and activation to the buttons.
-    let mut child = tiles.first_child();
-    while let Some(widget) = child {
-        child = widget.next_sibling();
-        widget.set_focusable(false);
-    }
-    section.append(&tiles);
-    content.append(&section);
 
     let movies_section = gtk::Box::new(gtk::Orientation::Vertical, 12);
     movies_section.add_css_class("okp-home-movies-section");
@@ -219,6 +513,74 @@ pub(crate) fn home_page(
     *surface.home_movies_host.borrow_mut() = Some(movies_section.clone());
     content.append(&movies_section);
     content
+}
+
+/// Where an item came from and how far along it is, on one line.
+pub(crate) fn item_meta(item: &HistoryItem) -> String {
+    let mut meta = humanize_location(&item.path, &item.location);
+    let state_text = media_state_text(item, true);
+    if !state_text.is_empty() {
+        meta.push_str("  ·  ");
+        meta.push_str(&state_text);
+    }
+    meta
+}
+
+fn connect_item_open(
+    button: &gtk::Button,
+    item: &HistoryItem,
+    surface: EmptySurface,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) {
+    let source = item.source();
+    button.connect_clicked(move |_| {
+        if load_history_source(&state, source.clone()) {
+            surface.close_browse();
+        } else {
+            status_toast.show(MISSING_HISTORY_FILE_NOTICE);
+        }
+    });
+}
+
+/// One item to continue, with its picture: the progress runs along the picture's lower
+/// edge, the time left is the second line.
+fn continue_card(
+    item: &HistoryItem,
+    surface: EmptySurface,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add_css_class("okp-continue-card");
+    button.set_has_frame(false);
+    button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
+
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.set_size_request(CONTINUE_CARD_WIDTH, -1);
+    let thumb = media_thumb(item, true, CONTINUE_CARD_WIDTH, CONTINUE_CARD_HEIGHT);
+    thumb.add_css_class("okp-continue-card-picture");
+    column.append(&thumb);
+    let title = gtk::Label::new(Some(&item.title));
+    title.add_css_class("okp-continue-card-title");
+    title.set_xalign(0.0);
+    title.set_width_chars(1);
+    title.set_max_width_chars(1);
+    title.set_wrap(true);
+    title.set_wrap_mode(pango::WrapMode::WordChar);
+    title.set_lines(2);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    column.append(&title);
+    let meta = gtk::Label::new(Some(&item_meta(item)));
+    meta.add_css_class("okp-continue-card-meta");
+    meta.set_xalign(0.0);
+    meta.set_width_chars(1);
+    meta.set_max_width_chars(1);
+    meta.set_ellipsize(pango::EllipsizeMode::End);
+    column.append(&meta);
+    button.set_child(Some(&column));
+    connect_item_open(&button, item, surface, state, status_toast);
+    button
 }
 
 /// One recent item as a compact row: its picture or glyph, its title on up to two lines,
@@ -254,13 +616,7 @@ fn recent_tile(
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
     text.append(&title);
-    let mut meta_text = humanize_location(&item.path, &item.location);
-    let state_text = media_state_text(item, true);
-    if !state_text.is_empty() {
-        meta_text.push_str("  ·  ");
-        meta_text.push_str(&state_text);
-    }
-    let meta = gtk::Label::new(Some(&meta_text));
+    let meta = gtk::Label::new(Some(&item_meta(item)));
     meta.add_css_class("okp-recent-tile-meta");
     meta.set_xalign(0.0);
     meta.set_width_chars(1);
@@ -268,23 +624,15 @@ fn recent_tile(
     text.append(&meta);
     row.append(&text);
     button.set_child(Some(&row));
-
-    let source = item.source();
-    button.connect_clicked(move |_| {
-        if load_history_source(&state, source.clone()) {
-            surface.close_browse();
-        } else {
-            status_toast.show(MISSING_HISTORY_FILE_NOTICE);
-        }
-    });
+    connect_item_open(&button, item, surface, state, status_toast);
     button
 }
 
-/// The one thing Home offers to go back to. When it is the video playing in this window
-/// the lead says so and returns to it instead of loading it again.
+/// The one thing Home offers to go back to. A film's still fills the band behind the text;
+/// an album shows its cover as a card. Loaded media says so and returns to where it is
+/// instead of loading again.
 pub(crate) fn home_lead(
-    item: &HistoryItem,
-    active: bool,
+    model: LeadModel,
     surface: EmptySurface,
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
@@ -292,35 +640,51 @@ pub(crate) fn home_lead(
 ) -> gtk::Overlay {
     let lead = gtk::Overlay::new();
     lead.add_css_class("okp-lead");
-    if active {
+    if model.live {
         lead.add_css_class("is-active");
     }
     lead.set_hexpand(true);
     lead.set_halign(gtk::Align::Fill);
     lead.set_overflow(gtk::Overflow::Hidden);
 
-    let is_audio = okp_core::poster_frame::classify_source(&item.path)
-        == okp_core::poster_frame::PosterSource::Audio;
-    let poster = item
-        .poster_path
-        .as_deref()
-        .map(Path::new)
-        .filter(|path| path.is_file());
-
     let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
     backdrop.add_css_class("okp-lead-backdrop");
     backdrop.set_hexpand(true);
     lead.set_child(Some(&backdrop));
-    if let Some(path) = poster {
-        // The same picture, out of focus, tints the band behind the sharp card.
-        let ambient = gtk::Picture::for_filename(path);
-        ambient.add_css_class("okp-lead-ambient");
-        ambient.set_can_target(false);
-        ambient.set_can_shrink(true);
-        ambient.set_content_fit(gtk::ContentFit::Cover);
-        lead.add_overlay(&ambient);
-        lead.set_measure_overlay(&ambient, false);
-        lead.add_css_class("has-art");
+
+    let cover_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    cover_frame.add_css_class("okp-lead-cover");
+    cover_frame.set_valign(gtk::Align::Center);
+    cover_frame.set_hexpand(false);
+    cover_frame.set_visible(false);
+    match &model.art {
+        LeadArt::Poster(path) => {
+            let picture = gtk::Picture::for_filename(path);
+            picture.add_css_class("okp-lead-picture");
+            picture.set_can_target(false);
+            picture.set_can_shrink(true);
+            picture.set_content_fit(gtk::ContentFit::Cover);
+            lead.add_overlay(&picture);
+            lead.set_measure_overlay(&picture, false);
+            lead.add_css_class("has-art");
+        }
+        LeadArt::Cover(texture) => {
+            // The cover's own colours, out of focus, tint the band behind the sharp card.
+            let ambient = gtk::Picture::for_paintable(texture);
+            ambient.add_css_class("okp-lead-ambient");
+            ambient.set_can_target(false);
+            ambient.set_can_shrink(true);
+            ambient.set_content_fit(gtk::ContentFit::Cover);
+            lead.add_overlay(&ambient);
+            lead.set_measure_overlay(&ambient, false);
+            lead.add_css_class("has-cover");
+            cover_frame.set_visible(true);
+        }
+        LeadArt::Sleeve { .. } => {
+            lead.add_css_class("has-cover");
+            cover_frame.set_visible(true);
+        }
+        LeadArt::Glyph { .. } => lead.add_css_class("is-plain"),
     }
     let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
     scrim.add_css_class("okp-lead-scrim");
@@ -330,109 +694,209 @@ pub(crate) fn home_lead(
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 28);
     row.add_css_class("okp-lead-row");
-    row.set_valign(gtk::Align::Center);
+    // A still is read from its lower-left corner, like a title card; a cover and its text
+    // sit on one centre line.
+    row.set_valign(if matches!(model.art, LeadArt::Poster(_)) {
+        gtk::Align::End
+    } else {
+        gtk::Align::Center
+    });
+    row.append(&cover_frame);
 
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 7);
+    if let LeadArt::Glyph { audio } = model.art {
+        let tile = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tile.add_css_class("okp-lead-glyph");
+        tile.set_size_request(64, 64);
+        tile.set_valign(gtk::Align::Center);
+        tile.set_hexpand(false);
+        let glyph = gtk::Image::from_icon_name(if audio {
+            "okp-audio-x-generic-symbolic"
+        } else {
+            "okp-video-x-generic-symbolic"
+        });
+        glyph.set_pixel_size(26);
+        glyph.set_hexpand(true);
+        glyph.set_halign(gtk::Align::Center);
+        glyph.set_valign(gtk::Align::Center);
+        tile.append(&glyph);
+        row.append(&tile);
+    }
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
     body.add_css_class("okp-lead-text");
     body.set_hexpand(true);
     body.set_valign(gtk::Align::Center);
 
-    let eyebrow_text = if active {
-        "NOW PLAYING"
-    } else {
-        match (item.state_kind, is_audio) {
-            (HistoryStateKind::Progress, true) => "CONTINUE LISTENING",
-            (HistoryStateKind::Progress, false) => "CONTINUE WATCHING",
-            _ => "RECENTLY PLAYED",
-        }
-    };
-    let eyebrow = gtk::Label::new(Some(eyebrow_text));
+    let eyebrow = gtk::Label::new(Some(model.eyebrow));
     eyebrow.add_css_class("okp-lead-eyebrow");
     eyebrow.set_xalign(0.0);
     body.append(&eyebrow);
 
-    let title = gtk::Label::new(Some(&item.title));
+    let title = gtk::Label::new(Some(&model.title));
     title.add_css_class("okp-lead-title");
-    title.set_tooltip_text(Some(&item.title));
+    title.set_tooltip_text(Some(&model.title));
     title.set_xalign(0.0);
-    title.set_width_chars(10);
-    title.set_max_width_chars(36);
+    title.set_width_chars(8);
+    title.set_max_width_chars(30);
     title.set_wrap(true);
     title.set_wrap_mode(pango::WrapMode::WordChar);
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
     body.append(&title);
 
-    let source_label = humanize_location(&item.path, &item.location);
-    let meta_text = if item.duration.is_finite() && item.duration > 0.0 {
-        format!(
-            "{source_label}  ·  {}",
-            okp_core::recents_shelf::runtime_label(item.duration)
-        )
-    } else {
-        source_label
-    };
-    let meta = gtk::Label::new(Some(&meta_text));
+    let meta = gtk::Label::new(Some(&model.meta));
     meta.add_css_class("okp-lead-meta");
     meta.set_xalign(0.0);
     meta.set_width_chars(1);
     meta.set_ellipsize(pango::EllipsizeMode::End);
+    meta.set_visible(!model.meta.is_empty());
     body.append(&meta);
 
-    let state_text = media_state_text(item, true);
-    let show_progress = item.state_kind == HistoryStateKind::Progress
-        && item.progress > 0.01
-        && item.progress < 0.96;
-    if show_progress || !state_text.is_empty() {
-        let progress_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        progress_row.add_css_class("okp-lead-progress-row");
-        if show_progress {
-            let progress = gtk::ProgressBar::new();
-            progress.add_css_class("okp-lead-progress");
-            progress.set_size_request(200, -1);
-            progress.set_fraction(item.progress);
-            progress.set_valign(gtk::Align::Center);
-            progress_row.append(&progress);
-        }
-        if !state_text.is_empty() {
-            let state_label = gtk::Label::new(Some(&state_text));
-            state_label.add_css_class("okp-lead-state");
-            state_label.set_xalign(0.0);
-            progress_row.append(&state_label);
-        }
-        body.append(&progress_row);
-    }
-
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 14);
     actions.add_css_class("okp-lead-actions");
-    let primary = if active {
-        icon_text_button("okp-view-fullscreen-symbolic", "Return to video")
-    } else {
-        icon_text_button(
-            "okp-media-playback-start-symbolic",
-            home_hero_action_label(item.state_kind),
-        )
-    };
+    let primary = icon_text_button(
+        match model.action {
+            LeadAction::Play(_) => "okp-media-playback-start-symbolic",
+            LeadAction::ReturnToVideo => "okp-view-fullscreen-symbolic",
+            LeadAction::OpenNowPlaying => "okp-audio-x-generic-symbolic",
+        },
+        model.button,
+    );
     primary.add_css_class("okp-lead-primary");
-    primary.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
+    primary.set_valign(gtk::Align::Center);
     {
-        let source = item.source();
+        let action = model.action.clone();
         let state = Rc::clone(&state);
         let status_toast = Rc::clone(&status_toast);
         let surface = surface.clone();
-        primary.connect_clicked(move |_| {
-            if active {
-                // It is already loaded: show it, where it is, without a reload.
-                surface.close_browse();
-            } else if load_history_source(&state, source.clone()) {
-                surface.close_browse();
-            } else {
-                status_toast.show(MISSING_HISTORY_FILE_NOTICE);
+        primary.connect_clicked(move |_| match &action {
+            // It is already loaded: show it, where it is, without a reload.
+            LeadAction::ReturnToVideo => surface.close_browse(),
+            LeadAction::OpenNowPlaying => surface.show_now_playing(),
+            LeadAction::Play(source) => {
+                if load_history_source(&state, source.clone()) {
+                    surface.close_browse();
+                } else {
+                    status_toast.show(MISSING_HISTORY_FILE_NOTICE);
+                }
             }
         });
     }
     actions.append(&primary);
 
+    // How far along, beside the button: a thin bar with the time left under it.
+    if model.progress.is_some() || !model.state_text.is_empty() {
+        let progress_column = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        progress_column.add_css_class("okp-lead-progress-column");
+        progress_column.set_valign(gtk::Align::Center);
+        if let Some(fraction) = model.progress {
+            let progress = gtk::ProgressBar::new();
+            progress.add_css_class("okp-lead-progress");
+            progress.set_size_request(132, -1);
+            progress.set_fraction(fraction);
+            progress_column.append(&progress);
+        }
+        if !model.state_text.is_empty() {
+            let state_label = gtk::Label::new(Some(&model.state_text));
+            state_label.add_css_class("okp-lead-state");
+            state_label.set_xalign(0.0);
+            progress_column.append(&state_label);
+        }
+        actions.append(&progress_column);
+    }
+
+    if let Some(item) = model.history.as_ref() {
+        actions.append(&lead_more_button(
+            item,
+            surface.clone(),
+            parent,
+            Rc::clone(&state),
+            Rc::clone(&status_toast),
+        ));
+    }
+    body.append(&actions);
+    row.append(&body);
+    lead.add_overlay(&row);
+    lead.set_measure_overlay(&row, true);
+
+    // The band's height follows the window, never the artwork.
+    let cover_art = match &model.art {
+        LeadArt::Cover(texture) => Some((Some(texture.clone()), String::new(), None)),
+        LeadArt::Sleeve { album, artist } => Some((None, album.clone(), artist.clone())),
+        _ => None,
+    };
+    let fit = {
+        let lead = lead.downgrade();
+        let backdrop = backdrop.clone();
+        let cover_frame = cover_frame.clone();
+        let parent = parent.downgrade();
+        let cover_size = Cell::new(0);
+        move |content_width: i32| {
+            let window_height = parent.upgrade().map_or(0, |window| {
+                if window.height() > 0 {
+                    window.height()
+                } else {
+                    window.default_height()
+                }
+            });
+            let height = okp_core::shell_layout::home_band_height(content_width, window_height);
+            if backdrop.height_request() != height {
+                backdrop.set_size_request(-1, height);
+            }
+            if let Some(lead) = lead.upgrade() {
+                if home_is_narrow(content_width) {
+                    lead.add_css_class("is-narrow");
+                } else {
+                    lead.remove_css_class("is-narrow");
+                }
+            }
+            if let Some((texture, album, artist)) = &cover_art {
+                let size = okp_core::shell_layout::home_cover_size(content_width, height);
+                if cover_size.replace(size) != size {
+                    while let Some(child) = cover_frame.first_child() {
+                        cover_frame.remove(&child);
+                    }
+                    cover_frame.append(&crate::music_view::rounded_artwork(
+                        texture.as_ref(),
+                        album,
+                        artist.as_deref(),
+                        size,
+                        "okp-lead-cover-art",
+                    ));
+                }
+            }
+        }
+    };
+    fit(page_width(parent));
+    lead.connect_map(move |lead| {
+        let Some(page) = lead
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        else {
+            return;
+        };
+        if page.width() > 0 {
+            fit(page.width());
+        }
+        let fit = fit.clone();
+        page.hadjustment()
+            .connect_page_size_notify(move |adjustment| {
+                let width = adjustment.page_size() as i32;
+                if width > 0 {
+                    fit(width);
+                }
+            });
+    });
+    lead
+}
+
+fn lead_more_button(
+    item: &HistoryItem,
+    surface: EmptySurface,
+    parent: &gtk::ApplicationWindow,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::MenuButton {
     let more_button = gtk::MenuButton::builder()
         .icon_name("okp-view-more-symbolic")
         .build();
@@ -474,9 +938,6 @@ pub(crate) fn home_lead(
     more_list.append(&show_in_history);
     let remove = history_action_button("okp-list-remove-symbolic", "Remove from history");
     {
-        let surface = surface.clone();
-        let state = Rc::clone(&state);
-        let status_toast = Rc::clone(&status_toast);
         let source = item.source();
         let popover = more_popover.clone();
         remove.connect_clicked(move |_| {
@@ -487,127 +948,89 @@ pub(crate) fn home_lead(
     more_list.append(&remove);
     more_popover.set_child(Some(&more_list));
     more_button.set_popover(Some(&more_popover));
-    actions.append(&more_button);
-    body.append(&actions);
-    row.append(&body);
-
-    let art = gtk::Overlay::new();
-    art.add_css_class("okp-lead-art");
-    art.set_overflow(gtk::Overflow::Hidden);
-    art.set_halign(gtk::Align::End);
-    art.set_valign(gtk::Align::Center);
-    art.set_hexpand(false);
-    art.set_visible(false);
-    if let Some(path) = poster {
-        let picture = gtk::Picture::for_filename(path);
-        picture.add_css_class("okp-lead-art-picture");
-        picture.set_can_target(false);
-        picture.set_can_shrink(true);
-        picture.set_content_fit(gtk::ContentFit::Cover);
-        art.set_child(Some(&picture));
-    }
-    row.append(&art);
-    lead.add_overlay(&row);
-    lead.set_measure_overlay(&row, true);
-
-    // The band's height follows the window, never the artwork: a poster that arrives late
-    // appears in its place without moving the rows below it.
-    let has_art = poster.is_some();
-    let fit = {
-        let backdrop = backdrop.clone();
-        let art = art.clone();
-        let parent = parent.downgrade();
-        move |content_width: i32| {
-            let window_height = parent.upgrade().map_or(0, |window| {
-                if window.height() > 0 {
-                    window.height()
-                } else {
-                    window.default_height()
-                }
-            });
-            let layout = okp_core::shell_layout::home_hero_layout(content_width, window_height);
-            if backdrop.height_request() != layout.height {
-                backdrop.set_size_request(-1, layout.height);
-            }
-            let show_art = has_art && layout.art_width > 0;
-            if show_art
-                && (art.width_request() != layout.art_width
-                    || art.height_request() != layout.art_height)
-            {
-                art.set_size_request(layout.art_width, layout.art_height);
-            }
-            if art.is_visible() != show_art {
-                art.set_visible(show_art);
-            }
-        }
-    };
-    let initial_width = if parent.width() > 0 {
-        parent.width()
-    } else {
-        parent.default_width()
-    };
-    fit(initial_width);
-    lead.connect_map(move |lead| {
-        let Some(page) = lead
-            .ancestor(gtk::ScrolledWindow::static_type())
-            .and_downcast::<gtk::ScrolledWindow>()
-        else {
-            return;
-        };
-        if page.width() > 0 {
-            fit(page.width());
-        }
-        let fit = fit.clone();
-        page.hadjustment()
-            .connect_page_size_notify(move |adjustment| {
-                let width = adjustment.page_size() as i32;
-                if width > 0 {
-                    fit(width);
-                }
-            });
-    });
-    lead
+    more_button
 }
 
-/// An empty Home: one place to drop or open something, and the libraries beside it.
+/// An empty Home: whatever is loaded right now, one place to open something, and the
+/// libraries. Everything flows from the page's top-left corner and wraps by itself, so a
+/// window that is resized needs nothing recomputed.
 pub(crate) fn start_page(
     surface: EmptySurface,
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 22);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.add_css_class("okp-home-page");
     page.add_css_class("okp-start");
     page.set_hexpand(true);
-    page.set_valign(gtk::Align::Center);
+    page.set_halign(gtk::Align::Fill);
+    page.set_valign(gtk::Align::Start);
+    if home_is_narrow(page_width(parent)) {
+        page.add_css_class("is-narrow");
+    }
 
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 18);
-    row.add_css_class("okp-start-row");
+    let loaded = loaded_lead(&surface, &state.borrow(), &[]);
+    let has_lead = loaded.is_some();
+    if let Some((lead, _)) = loaded {
+        page.append(&home_lead(
+            lead,
+            surface.clone(),
+            parent,
+            Rc::clone(&state),
+            Rc::clone(&status_toast),
+        ));
+    }
 
-    let drop = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    drop.add_css_class("okp-start-drop");
-    drop.set_hexpand(true);
-    let mark = launcher_brand_tile(44, "okp-start-mark");
-    mark.set_halign(gtk::Align::Start);
-    drop.append(&mark);
-    let title = gtk::Label::new(Some("Play something"));
+    let band = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    band.add_css_class("okp-start-band");
+    if has_lead {
+        band.add_css_class("is-secondary");
+    } else {
+        let mark = launcher_brand_tile(44, "okp-start-mark");
+        mark.set_halign(gtk::Align::Start);
+        band.append(&mark);
+    }
+    let title = gtk::Label::new(Some(if has_lead {
+        "Play something else"
+    } else {
+        "Play something"
+    }));
     title.add_css_class("okp-start-title");
     title.set_xalign(0.0);
     reflowing_copy(&title);
-    drop.append(&title);
+    band.append(&title);
     let copy = gtk::Label::new(Some(
-        "Drop a video, a song or a folder anywhere in this window, or open one.",
+        "Drop a video, a song or a folder anywhere in this window.",
     ));
     copy.add_css_class("okp-start-copy");
     copy.set_xalign(0.0);
     reflowing_copy(&copy);
-    drop.append(&copy);
+    band.append(&copy);
+
+    let (open_file_key, open_link_key) = {
+        let state = state.borrow();
+        (
+            crate::keyboard::shortcut_hint(&state.settings, ShortcutAction::OpenFile),
+            crate::keyboard::shortcut_hint(&state.settings, ShortcutAction::OpenUrl),
+        )
+    };
+    let with_key = |text: &str, key: &str| {
+        if key.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{text} ({key})")
+        }
+    };
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     buttons.add_css_class("okp-start-buttons");
     let open_file = icon_text_button("okp-document-open-symbolic", "Open file…");
     open_file.add_css_class("okp-start-primary");
-    open_file.set_tooltip_text(Some("Open a video, music or a folder (O)"));
+    open_file.set_tooltip_text(Some(&with_key(
+        "Open a video, music or a folder",
+        &open_file_key,
+    )));
     {
         let parent = parent.clone();
         let state = Rc::clone(&state);
@@ -619,7 +1042,10 @@ pub(crate) fn start_page(
     buttons.append(&open_file);
     let open_link = icon_text_button("okp-insert-link-symbolic", "Open link…");
     open_link.add_css_class("okp-start-secondary");
-    open_link.set_tooltip_text(Some("Play a YouTube link or any stream URL (U)"));
+    open_link.set_tooltip_text(Some(&with_key(
+        "Play a YouTube link or any stream URL",
+        &open_link_key,
+    )));
     {
         let parent = parent.clone();
         let state = Rc::clone(&state);
@@ -629,27 +1055,61 @@ pub(crate) fn start_page(
         });
     }
     buttons.append(&open_link);
-    drop.append(&buttons);
-    row.append(&drop);
+    band.append(&buttons);
 
-    let libraries = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    libraries.add_css_class("okp-start-libraries");
-    libraries.set_valign(gtk::Align::Center);
-    let caption = gtk::Label::new(Some("LIBRARIES"));
-    caption.add_css_class("okp-start-caption");
-    caption.set_xalign(0.0);
-    libraries.append(&caption);
+    // The keys that do these things, read from the bindings in use.
+    let keys = gtk::FlowBox::new();
+    keys.add_css_class("okp-start-keys");
+    keys.set_selection_mode(gtk::SelectionMode::None);
+    keys.set_homogeneous(false);
+    keys.set_halign(gtk::Align::Start);
+    keys.set_min_children_per_line(1);
+    keys.set_max_children_per_line(3);
+    keys.set_column_spacing(18);
+    keys.set_row_spacing(6);
+    keys.set_margin_top(18);
+    keys.set_can_target(false);
+    for (key, action) in [
+        (open_file_key.as_str(), "Open file"),
+        (open_link_key.as_str(), "Open link"),
+        ("Ctrl+K", "Search or paste a link"),
+    ] {
+        if key.is_empty() {
+            continue;
+        }
+        let hint = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let cap = gtk::Label::new(Some(key));
+        cap.add_css_class("okp-start-key");
+        hint.append(&cap);
+        let what = gtk::Label::new(Some(action));
+        what.add_css_class("okp-start-key-action");
+        hint.append(&what);
+        keys.append(&hint);
+    }
+    release_flow_focus(&keys);
+    band.append(&keys);
+    page.append(&band);
+
+    let libraries = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    libraries.add_css_class("okp-home-section");
+    libraries.append(&section_heading("Libraries", None));
+    let rows = button_flow("okp-start-libraries", 1, 2, true);
+    rows.set_column_spacing(10);
+    rows.set_row_spacing(8);
+    // Back onto the lead's left edge: the section sits 6 pixels outside it for the tiles.
+    rows.set_margin_start(6);
+    rows.set_margin_end(6);
     let has_jellyfin = crate::jellyfin_view::LibrarySurface::has_saved_session();
     let music_row = start_library_row(
         "okp-audio-x-generic-symbolic",
         "Music",
-        "Albums on this device and Jellyfin",
+        "Albums on this computer and Jellyfin",
     );
     {
         let surface = surface.clone();
         music_row.connect_clicked(move |_| surface.show_music());
     }
-    libraries.append(&music_row);
+    rows.append(&music_row);
     let jellyfin_row = start_library_row(
         "okp-network-server-symbolic",
         "Jellyfin",
@@ -663,92 +1123,18 @@ pub(crate) fn start_page(
         let surface = surface.clone();
         jellyfin_row.connect_clicked(move |_| surface.show_library());
     }
-    libraries.append(&jellyfin_row);
-    row.append(&libraries);
-    page.append(&row);
-
-    let keys = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-    keys.add_css_class("okp-start-keys");
-    keys.set_halign(gtk::Align::Start);
-    for (key, action) in [
-        ("O", "Open file"),
-        ("U", "Open link"),
-        ("Space", "Play or pause"),
-        ("F", "Fullscreen"),
-    ] {
-        let hint = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let cap = gtk::Label::new(Some(key));
-        cap.add_css_class("okp-start-key");
-        hint.append(&cap);
-        let what = gtk::Label::new(Some(action));
-        what.add_css_class("okp-start-key-action");
-        hint.append(&what);
-        keys.append(&hint);
-    }
-    page.append(&keys);
+    rows.append(&jellyfin_row);
+    release_flow_focus(&rows);
+    libraries.append(&rows);
+    page.append(&libraries);
 
     // Films from a connected library are worth more than white space on a first run.
     let movies_section = gtk::Box::new(gtk::Orientation::Vertical, 12);
     movies_section.add_css_class("okp-home-movies-section");
-    movies_section.add_css_class("okp-start-movies");
     movies_section.set_hexpand(true);
     movies_section.set_visible(false);
     *surface.home_movies_host.borrow_mut() = Some(movies_section.clone());
     page.append(&movies_section);
-
-    // The libraries sit beside the drop target while both fit, below it when they do not;
-    // a wide page keeps the block to a readable measure.
-    let fit = {
-        let page = page.clone();
-        let row = row.clone();
-        let keys = keys.clone();
-        move |content_width: i32| {
-            let side_by_side = okp_core::shell_layout::start_page_side_by_side(content_width);
-            let orientation = if side_by_side {
-                gtk::Orientation::Horizontal
-            } else {
-                gtk::Orientation::Vertical
-            };
-            if row.orientation() != orientation {
-                row.set_orientation(orientation);
-            }
-            let margin = okp_core::shell_layout::start_page_margin(content_width);
-            if page.margin_start() != margin {
-                page.set_margin_start(margin);
-                page.set_margin_end(margin);
-            }
-            let show_keys = content_width >= 560;
-            if keys.is_visible() != show_keys {
-                keys.set_visible(show_keys);
-            }
-        }
-    };
-    let initial_width = if parent.width() > 0 {
-        parent.width()
-    } else {
-        parent.default_width()
-    };
-    fit(initial_width);
-    page.connect_map(move |page| {
-        let Some(scroller) = page
-            .ancestor(gtk::ScrolledWindow::static_type())
-            .and_downcast::<gtk::ScrolledWindow>()
-        else {
-            return;
-        };
-        if scroller.width() > 0 {
-            fit(scroller.width());
-        }
-        let fit = fit.clone();
-        scroller
-            .hadjustment()
-            .connect_page_size_notify(move |adjustment| {
-                let width = adjustment.page_size() as i32;
-                if width > 0 {
-                    fit(width);
-                }
-            });
-    });
     page
 }
 
@@ -816,16 +1202,103 @@ mod tests {
             "Finished"
         );
         // A row never prints a state it does not know.
-        for unknown in ["Duration unknown", "0%"] {
+        for unknown in ["Duration unknown", "0%", "1m in · 0%"] {
             assert_eq!(
                 media_state_text(&item(HistoryStateKind::Progress, unknown), true),
-                ""
+                "",
+                "{unknown}"
             );
         }
+        assert_eq!(
+            media_state_text(&item(HistoryStateKind::Progress, "40%"), true),
+            "40%"
+        );
         assert_eq!(
             media_state_text(&item(HistoryStateKind::Barely, "1m in"), true),
             ""
         );
+    }
+
+    #[test]
+    fn a_lead_from_history_resumes_and_a_loaded_one_returns() {
+        let mut resumable = item(HistoryStateKind::Progress, "59m left");
+        resumable.progress = 0.4;
+        let lead = LeadModel::from_history(&resumable, false);
+        assert_eq!(lead.eyebrow, "Continue watching");
+        assert_eq!(lead.button, "Resume");
+        assert_eq!(lead.state_text, "59m left");
+        assert_eq!(lead.progress, Some(0.4));
+        assert!(!lead.live);
+        assert!(matches!(lead.action, LeadAction::Play(_)));
+        // No poster on disk: a glyph, never an invented picture.
+        assert!(matches!(lead.art, LeadArt::Glyph { audio: false }));
+
+        // The same item while it is loaded in this window: it is returned to, not reloaded,
+        // and it prints no position that would go stale under the reader.
+        let loaded = LeadModel::from_history(&resumable, true);
+        assert_eq!(loaded.eyebrow, "Now playing");
+        assert_eq!(loaded.button, "Return to video");
+        assert!(loaded.live);
+        assert!(loaded.state_text.is_empty());
+        assert_eq!(loaded.progress, None);
+        assert!(matches!(loaded.action, LeadAction::ReturnToVideo));
+
+        let finished =
+            LeadModel::from_history(&item(HistoryStateKind::Finished, "Finished"), false);
+        assert_eq!(finished.eyebrow, "Recently played");
+        assert_eq!(finished.button, "Play");
+        assert_eq!(finished.progress, None);
+    }
+
+    #[test]
+    fn a_loaded_album_leads_with_its_own_names_and_opens_now_playing() {
+        let chip = crate::music_view::MusicChip {
+            title: "Between Signals".to_owned(),
+            artist: "Night Harbour".to_owned(),
+            album: "Evening Transit".to_owned(),
+            position: 12.0,
+            duration: 180.0,
+            paused: false,
+            texture: None,
+            key: "local:evening-transit".to_owned(),
+        };
+        let lead = LeadModel::from_album(&chip);
+        assert_eq!(lead.title, "Between Signals");
+        assert_eq!(lead.meta, "Night Harbour  ·  Evening Transit");
+        assert_eq!(lead.button, "Open Now Playing");
+        assert!(lead.live);
+        assert!(matches!(lead.action, LeadAction::OpenNowPlaying));
+        // No embedded picture: the sleeve Music draws for the album, not a film glyph.
+        assert!(matches!(
+            &lead.art,
+            LeadArt::Sleeve { album, artist }
+                if album == "Evening Transit" && artist.as_deref() == Some("Night Harbour")
+        ));
+        assert!(lead.history.is_none());
+
+        // A loose audio file has no album to draw a sleeve for.
+        let loose = crate::music_view::MusicChip {
+            artist: String::new(),
+            album: String::new(),
+            ..chip
+        };
+        let lead = LeadModel::from_album(&loose);
+        assert_eq!(lead.meta, "");
+        assert!(matches!(lead.art, LeadArt::Glyph { audio: true }));
+    }
+
+    #[test]
+    fn a_film_history_does_not_list_still_leads_while_it_is_loaded() {
+        let lead = LeadModel::from_loaded_video(
+            "Field Study".to_owned(),
+            "/home/user/Videos/Field Study.mkv",
+        );
+        assert_eq!(lead.eyebrow, "Now playing");
+        assert_eq!(lead.title, "Field Study");
+        assert_eq!(lead.meta, "Videos");
+        assert_eq!(lead.button, "Return to video");
+        assert!(matches!(lead.action, LeadAction::ReturnToVideo));
+        assert!(lead.history.is_none());
     }
 
     #[test]
@@ -861,40 +1334,49 @@ mod tests {
 
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
-    fn a_late_poster_does_not_move_the_rows_under_the_lead() {
+    fn a_late_poster_does_not_move_the_rows_under_the_lead_and_the_lead_fits_440() {
         crate::tests::on_gtk_thread(|| {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("frame.png");
             let pixels =
-                gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 640, 360)
+                gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 960, 540)
                     .unwrap();
             pixels.fill(0x4488aaff);
             pixels.savev(&path, "png", &[]).unwrap();
             let state = Rc::new(RefCell::new(PlayerState::default()));
             let toast = Rc::new(StatusToast::new());
-            for (width, height) in [(1716, 1080), (960, 540)] {
+            for (width, height) in [(1716, 1080), (960, 540), (440, 800)] {
                 let window = gtk::ApplicationWindow::builder()
                     .default_width(width)
                     .default_height(height)
                     .build();
                 let surface = build_empty_surface(&window, state.clone(), toast.clone());
-                let measure = |poster_path: Option<String>| {
+                let build = |poster_path: Option<String>| {
                     let mut subject = item(HistoryStateKind::Progress, "5m left");
                     subject.poster_path = poster_path;
-                    let lead = home_lead(
-                        &subject,
-                        false,
+                    subject.progress = 0.3;
+                    home_lead(
+                        LeadModel::from_history(&subject, false),
                         surface.clone(),
                         &window,
                         state.clone(),
                         toast.clone(),
-                    );
-                    lead.measure(gtk::Orientation::Vertical, width).1
+                    )
                 };
-                let band = okp_core::shell_layout::home_hero_layout(width, height).height;
-                let plain = measure(None);
-                assert_eq!(plain, band, "at {width}x{height}");
-                assert_eq!(measure(Some(path.to_string_lossy().into_owned())), plain);
+                let band = okp_core::shell_layout::home_band_height(width, height);
+                let plain = build(None);
+                let with_art = build(Some(path.to_string_lossy().into_owned()));
+                assert_eq!(
+                    plain.measure(gtk::Orientation::Vertical, width).1,
+                    band,
+                    "at {width}x{height}"
+                );
+                assert_eq!(with_art.measure(gtk::Orientation::Vertical, width).1, band);
+                // The picture is the band's background: it adds nothing to the least width
+                // the page can take, so a 440 pixel window is never laid out wider.
+                let least = with_art.measure(gtk::Orientation::Horizontal, -1).0;
+                assert!(least <= 440 - 32, "least width {least} at {width}x{height}");
+                assert_eq!(least, plain.measure(gtk::Orientation::Horizontal, -1).0);
                 window.close();
             }
         });

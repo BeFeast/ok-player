@@ -636,6 +636,14 @@ impl VolumeControl {
         &self.root
     }
 
+    /// A bar too narrow for the slider keeps the mute button; the keys and the scroll
+    /// wheel still set the level.
+    pub(crate) fn set_slider_visible(&self, visible: bool) {
+        if self.capsule.is_visible() != visible {
+            self.capsule.set_visible(visible);
+        }
+    }
+
     pub(crate) fn attach_readout_overlay(
         &self,
         host: &gtk::Overlay,
@@ -1695,11 +1703,11 @@ pub(crate) fn build_controls(
     let chapters_tab = side_panel_segment_button("Chapters", true);
     let up_next_tab = side_panel_segment_button("Up Next", false);
     let side_panel_mode = Rc::new(Cell::new(SidePanelMode::Chapters));
-    let side_panel_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    // Two words with an underline on the one shown, like the browse bar's tabs.
+    let side_panel_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 20);
     side_panel_tabs.add_css_class("okp-side-panel-tabs");
-    side_panel_tabs.set_halign(gtk::Align::Fill);
+    side_panel_tabs.set_halign(gtk::Align::Start);
     side_panel_tabs.set_hexpand(true);
-    side_panel_tabs.set_homogeneous(true);
     side_panel_tabs.append(&chapters_tab);
     side_panel_tabs.append(&up_next_tab);
 

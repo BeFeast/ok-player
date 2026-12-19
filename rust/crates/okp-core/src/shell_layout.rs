@@ -9,11 +9,18 @@ use std::ops::Range;
 /// Narrowest Chapters / Up Next drawer.
 pub const SIDE_PANEL_MIN_WIDTH: i32 = 316;
 
+/// Below this window width the drawer spans the window: the picture is a letterboxed strip
+/// there, and a 316 pixel drawer would cut titles to keep a sliver of it visible.
+pub const SIDE_PANEL_SPAN_BELOW: i32 = 560;
+
 /// The Chapters / Up Next drawer width for a window `window_width` logical pixels wide.
 /// The drawer takes 30% of a landscape window, between 340 and 520 pixels, so long
-/// chapter titles get real width without covering most of the picture.
+/// chapter titles get real width without covering most of the picture. A window too
+/// narrow for a drawer beside the picture gives the drawer its whole width instead.
 pub fn side_panel_width(window_width: i32) -> i32 {
-    if window_width < 708 {
+    if window_width < SIDE_PANEL_SPAN_BELOW {
+        (window_width - 28).max(240)
+    } else if window_width < 708 {
         (window_width - 28).clamp(240, SIDE_PANEL_MIN_WIDTH)
     } else {
         let share = ((f64::from(window_width) * 0.30).round() as i32).clamp(340, 520);
@@ -171,43 +178,36 @@ pub fn side_panel_list_max_height(
     (window_height - top_inset - bottom_inset - header_height).max(96)
 }
 
-/// How the Home lead frames the item it offers to continue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HomeHeroLayout {
-    /// Height of the band.
-    pub height: i32,
-    /// The 16:9 artwork card beside the text; 0 by 0 when the page is too narrow for one.
-    pub art_width: i32,
-    pub art_height: i32,
+/// Height of the Home lead in a window `window_height` tall whose page is `content_width`
+/// wide.
+///
+/// The artwork is the band, so the band is the tallest thing on the page: 42% of the
+/// window between 240 and 400 pixels. A narrow page stacks its text over the picture and
+/// keeps the band shorter, so the first rows under it stay on the first screen. The height
+/// never depends on whether the item has artwork: a poster that arrives a second after
+/// the page is shown appears in its place and moves nothing below it.
+pub fn home_band_height(content_width: i32, window_height: i32) -> i32 {
+    let window_height = f64::from(window_height.max(0));
+    if content_width < HOME_NARROW_WIDTH {
+        ((window_height * 0.32).round() as i32).clamp(208, 280)
+    } else {
+        ((window_height * 0.42).round() as i32).clamp(240, 400)
+    }
 }
 
-/// The Home lead for a content area `content_width` wide in a window `window_height` tall.
-///
-/// The band takes 30% of the window's height, between 196 and 280 pixels, whether or not
-/// the item has artwork: a poster that arrives a second after the page is shown appears
-/// in its place and moves nothing below it. The artwork is a sharp 16:9 card beside the
-/// text, never wider than 44% of the page; an item without artwork simply has no card.
-pub fn home_hero_layout(content_width: i32, window_height: i32) -> HomeHeroLayout {
-    let height = ((f64::from(window_height) * 0.30).round() as i32).clamp(196, 280);
-    if content_width < 520 {
-        return HomeHeroLayout {
-            height,
-            art_width: 0,
-            art_height: 0,
-        };
-    }
-    let mut art_height = height - 48;
-    let mut art_width = art_height * 16 / 9;
-    let cap = content_width * 44 / 100;
-    if art_width > cap {
-        art_width = cap;
-        art_height = art_width * 9 / 16;
-    }
-    HomeHeroLayout {
-        height,
-        art_width,
-        art_height,
-    }
+/// Below this page width Home is one column: the lead's scrim runs bottom-up and the
+/// items to continue are rows instead of cards.
+pub const HOME_NARROW_WIDTH: i32 = 640;
+
+/// Side of the square cover a music lead shows beside its text.
+pub fn home_cover_size(content_width: i32, band_height: i32) -> i32 {
+    let by_height = band_height - 56;
+    let by_width = if content_width < HOME_NARROW_WIDTH {
+        content_width * 26 / 100
+    } else {
+        content_width * 22 / 100
+    };
+    by_height.min(by_width).clamp(72, 240)
 }
 
 /// Which recent item leads Home: the one playing in this window, else the most recent one
@@ -219,17 +219,29 @@ pub fn home_lead_index(active: Option<usize>, resumable: &[bool]) -> usize {
         .unwrap_or(0)
 }
 
-/// The recent items listed under the lead, in recency order, without the lead itself.
-pub fn home_recent_indices(total: usize, lead: usize, limit: usize) -> Vec<usize> {
-    (0..total)
-        .filter(|index| *index != lead)
-        .take(limit)
-        .collect()
-}
-
-/// Side margin of the first-run start page: a wide window keeps the block to 960 pixels.
-pub fn start_page_margin(content_width: i32) -> i32 {
-    ((content_width - 960) / 2).max(if content_width < 640 { 20 } else { 40 })
+/// The items listed under the lead, in recency order and without the lead itself: first
+/// the ones that can be resumed (at most `continue_limit`, shown with their pictures),
+/// then everything else (at most `recent_limit`, shown as compact rows). An item beyond
+/// the first limit is not dropped: it joins the rows.
+pub fn home_shelves(
+    resumable: &[bool],
+    lead: Option<usize>,
+    continue_limit: usize,
+    recent_limit: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut to_continue = Vec::new();
+    let mut recent = Vec::new();
+    for (index, resumable) in resumable.iter().enumerate() {
+        if Some(index) == lead {
+            continue;
+        }
+        if *resumable && to_continue.len() < continue_limit {
+            to_continue.push(index);
+        } else if recent.len() < recent_limit {
+            recent.push(index);
+        }
+    }
+    (to_continue, recent)
 }
 
 /// Height of the browse top bar: one quiet row above the content.
@@ -255,15 +267,47 @@ pub fn top_bar_command_width(window_width: i32, chip_shown: bool) -> i32 {
     }
 }
 
+/// What the bar's state chips keep in a window too narrow for all of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopBarRoom {
+    /// The now-playing chip names its title; without it the chip is its cover and Play/Pause.
+    pub chip_title: bool,
+    /// Longest title the chip shows before it ellipsizes, in characters.
+    pub chip_title_chars: i32,
+    /// The chip shows the time left.
+    pub chip_time: bool,
+    /// The private-session chip spells "Private"; without it the chip is its glyph.
+    pub private_label: bool,
+}
+
+/// Who gives way in the bar, and in which order, as the window narrows.
+///
+/// The tab menu, the command field's icon and the menu never move. Of the two state
+/// chips, the time left goes first (the page shows it), then the word "Private" (its
+/// glyph and tooltip say the same), then the chip's title. Play/Pause and the cover stay.
+pub fn top_bar_room(window_width: i32, chip_shown: bool, private_session: bool) -> TopBarRoom {
+    let crowded = chip_shown && private_session;
+    TopBarRoom {
+        chip_title: window_width >= if crowded { 400 } else { 340 },
+        // What the centre of a 440 pixel bar holds beside the fixed parts: 22 characters
+        // next to the tab menu alone, 16 when the private chip is there too. A longer
+        // title ellipsizes inside that.
+        chip_title_chars: if window_width >= 1000 {
+            24
+        } else if crowded {
+            16
+        } else {
+            22
+        },
+        chip_time: window_width >= if crowded { 860 } else { 760 },
+        private_label: window_width >= if chip_shown { 760 } else { 380 },
+    }
+}
+
 /// Columns of History rows in a page `content_width` wide. One long row across a wide
 /// window puts the title and its state a screen apart; two columns keep them together.
 pub fn history_row_columns(content_width: i32) -> i32 {
     if content_width >= 1180 { 2 } else { 1 }
-}
-
-/// Whether the empty Home puts its libraries beside the drop target instead of below it.
-pub fn start_page_side_by_side(content_width: i32) -> bool {
-    content_width >= 760
 }
 
 #[cfg(test)]
@@ -314,31 +358,26 @@ mod tests {
     }
 
     #[test]
-    fn the_home_lead_keeps_one_height_with_or_without_artwork() {
-        let wide = home_hero_layout(1716, 1080);
-        assert_eq!(wide.height, 280);
-        assert_eq!((wide.art_width, wide.art_height), (412, 232));
-        let compact = home_hero_layout(960, 540);
-        assert_eq!(compact.height, 196);
-        assert_eq!((compact.art_width, compact.art_height), (263, 148));
-        // The card never takes more than 44% of the page from the text.
-        let narrow = home_hero_layout(560, 900);
-        assert_eq!(narrow.height, 270);
-        assert_eq!((narrow.art_width, narrow.art_height), (246, 138));
-        for width in 520..2600 {
-            let layout = home_hero_layout(width, 720);
-            assert!(
-                layout.art_width * 100 <= width * 44,
-                "{layout:?} at {width}"
-            );
-            assert!(
-                layout.art_height + 48 <= layout.height,
-                "{layout:?} at {width}"
-            );
+    fn the_home_lead_is_the_tallest_thing_on_the_page_and_fits_a_narrow_one() {
+        assert_eq!(home_band_height(1280, 800), 336);
+        assert_eq!(home_band_height(1716, 1080), 400);
+        assert_eq!(home_band_height(960, 540), 240);
+        // One column: the band leaves the first rows on the first screen.
+        assert_eq!(home_band_height(440, 800), 256);
+        assert_eq!(home_band_height(440, 400), 208);
+        for height in (300..2200).step_by(20) {
+            assert!(home_band_height(440, height) <= home_band_height(1280, height));
+            assert!(home_band_height(1280, height) * 2 <= height.max(480) + 400);
         }
-        // Too narrow for a card: the band stays, the card goes.
-        let tiny = home_hero_layout(400, 900);
-        assert_eq!((tiny.height, tiny.art_width), (270, 0));
+        // The square cover of a music lead always fits inside the band and beside the text.
+        for width in (360..2600).step_by(20) {
+            let band = home_band_height(width, 800);
+            let cover = home_cover_size(width, band);
+            assert!(cover + 56 <= band.max(128), "{cover} in {band} at {width}");
+            assert!(cover * 100 <= width * 30, "{cover} at {width}");
+        }
+        assert_eq!(home_cover_size(1280, 336), 240);
+        assert_eq!(home_cover_size(440, 256), 114);
     }
 
     #[test]
@@ -349,19 +388,66 @@ mod tests {
         assert_eq!(home_lead_index(None, &[]), 0);
         // A stale index never points past the list.
         assert_eq!(home_lead_index(Some(9), &[true]), 0);
-        assert_eq!(home_recent_indices(5, 1, 6), vec![0, 2, 3, 4]);
-        assert_eq!(home_recent_indices(9, 0, 6), vec![1, 2, 3, 4, 5, 6]);
-        assert!(home_recent_indices(1, 0, 6).is_empty());
-        assert!(home_recent_indices(0, 0, 6).is_empty());
     }
 
     #[test]
-    fn the_start_page_keeps_a_readable_measure_on_a_wide_window() {
-        assert_eq!(start_page_margin(1716), 378);
-        assert_eq!(start_page_margin(960), 40);
-        assert_eq!(start_page_margin(600), 20);
-        for width in [600, 960, 1280, 1716, 2560] {
-            assert!(width - 2 * start_page_margin(width) <= 960.max(width - 80));
+    fn home_lists_every_item_once_with_what_can_be_resumed_first() {
+        let resumable = [true, false, true, true, false, true];
+        assert_eq!(
+            home_shelves(&resumable, Some(0), 5, 6),
+            (vec![2, 3, 5], vec![1, 4])
+        );
+        // Nothing leads from history (loaded media does): the first item is listed too.
+        assert_eq!(
+            home_shelves(&resumable, None, 5, 6),
+            (vec![0, 2, 3, 5], vec![1, 4])
+        );
+        // Past the picture limit an item is a row, not a missing item.
+        assert_eq!(
+            home_shelves(&resumable, Some(0), 2, 6),
+            (vec![2, 3], vec![1, 4, 5])
+        );
+        assert_eq!(
+            home_shelves(&resumable, Some(0), 2, 1),
+            (vec![2, 3], vec![1])
+        );
+        assert_eq!(home_shelves(&[true], Some(0), 5, 6), (vec![], vec![]));
+        assert_eq!(home_shelves(&[], None, 5, 6), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_bar_chips_give_way_in_order_and_never_come_back_narrower() {
+        let wide = top_bar_room(1280, true, true);
+        assert!(wide.chip_title && wide.chip_time && wide.private_label);
+        assert_eq!(wide.chip_title_chars, 24);
+        // 440 with both chips: the time and the word go, the title stays readable.
+        let both = top_bar_room(440, true, true);
+        assert!(both.chip_title && !both.chip_time && !both.private_label);
+        assert_eq!(both.chip_title_chars, 16);
+        // 440 with one chip: each keeps its words.
+        assert!(top_bar_room(440, false, true).private_label);
+        let chip_only = top_bar_room(440, true, false);
+        assert!(chip_only.chip_title && !chip_only.chip_time);
+        assert_eq!(chip_only.chip_title_chars, 22);
+        // Narrower than anything shown: the chip is its cover and Play/Pause.
+        assert!(!top_bar_room(360, true, true).chip_title);
+        for chip in [false, true] {
+            for private in [false, true] {
+                for width in (300..2000).step_by(10) {
+                    let narrow = top_bar_room(width, chip, private);
+                    let wider = top_bar_room(width + 10, chip, private);
+                    assert!(narrow.chip_title <= wider.chip_title, "title at {width}");
+                    assert!(narrow.chip_time <= wider.chip_time, "time at {width}");
+                    assert!(
+                        narrow.private_label <= wider.private_label,
+                        "label at {width}"
+                    );
+                    assert!(narrow.chip_title_chars <= wider.chip_title_chars);
+                    // The time never outlives the word, the word never outlives the title.
+                    assert!(narrow.chip_time <= narrow.private_label || !private || !chip);
+                    assert!(narrow.private_label <= narrow.chip_title || !chip);
+                }
+            }
         }
     }
 
@@ -394,8 +480,6 @@ mod tests {
         assert_eq!(history_row_columns(1179), 1);
         assert_eq!(history_row_columns(1180), 2);
         assert_eq!(history_row_columns(1716), 2);
-        assert!(!start_page_side_by_side(640));
-        assert!(start_page_side_by_side(960));
     }
 
     #[test]
@@ -418,6 +502,13 @@ mod tests {
         assert_eq!(side_panel_width(600), 316);
         assert!(side_panel_width(300) <= 300 - 28);
         assert!(side_panel_width(300) >= 240);
+        // A 440 pixel window has no room beside the drawer worth keeping: the drawer takes
+        // the row, so a queue title is not cut to show a 110 pixel sliver of the picture.
+        assert_eq!(side_panel_width(440), 412);
+        assert_eq!(side_panel_width(559), 531);
+        for width in 268..SIDE_PANEL_SPAN_BELOW {
+            assert_eq!(side_panel_width(width), width - 28, "at {width}");
+        }
     }
 
     #[test]
