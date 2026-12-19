@@ -734,8 +734,13 @@ impl LibrarySurface {
     fn notify_music_albums(&self) {
         let handler = self.on_music_albums.borrow().clone();
         if let Some(handler) = handler {
-            let model = self.model.borrow();
-            handler(&model.music_albums, &model.textures);
+            // The handler may ask this surface for more (artwork, a backdrop): it runs with
+            // no borrow of the model held.
+            let (albums, textures) = {
+                let model = self.model.borrow();
+                (model.music_albums.clone(), model.textures.clone())
+            };
+            handler(&albums, &textures);
         }
     }
 
@@ -1567,8 +1572,13 @@ impl LibrarySurface {
     fn notify_home_movies(&self) {
         let handler = self.on_home_movies.borrow().clone();
         if let Some(handler) = handler {
-            let model = self.model.borrow();
-            handler(&model.home_movies, &model.textures);
+            // Home asks for a backdrop from inside this call: no borrow of the model may be
+            // held across it, or that request panics and the Movies rail is never built.
+            let (movies, textures) = {
+                let model = self.model.borrow();
+                (model.home_movies.clone(), model.textures.clone())
+            };
+            handler(&movies, &textures);
         }
     }
 
