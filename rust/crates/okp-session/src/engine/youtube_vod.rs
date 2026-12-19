@@ -888,7 +888,7 @@ fn youtube_guest_refusal_emits_no_pcm_and_the_replacement_can_play() {
         .unwrap()
     };
     let (_, _, held) = engine
-        .start_resolved_url(&page(true), None, false, None, true)
+        .start_resolved_url(&page(true), None, false, None, true, false)
         .unwrap();
     assert!(held);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -906,7 +906,7 @@ fn youtube_guest_refusal_emits_no_pcm_and_the_replacement_can_play() {
         "no samples from a rejected guest may reach the output"
     );
     let (_, _, held) = engine
-        .start_resolved_url(&page(false), None, false, None, false)
+        .start_resolved_url(&page(false), None, false, None, false, false)
         .unwrap();
     assert!(!held);
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -1461,6 +1461,22 @@ pub(crate) fn embedded_pre_init_options(
     ]
 }
 
+/// See [`Mpv::option_screener`]. Options written here never reach a playing
+/// engine: the handle is dropped without `mpv_initialize`.
+pub struct MpvOptionScreener(Mpv);
+
+impl MpvOptionScreener {
+    pub fn check(&self, name: &str, value: &str) -> Result<(), String> {
+        self.0.set_option(name, value).map_err(|error| {
+            let detail = match error {
+                MpvError::LibMpv(code) => error_description(code),
+                other => other.to_string(),
+            };
+            format!("libmpv rejected {name} ({detail}).")
+        })
+    }
+}
+
 impl Mpv {
     pub fn new() -> Result<Self, MpvError> {
         Self::new_with_options("no", &[])
@@ -1516,6 +1532,13 @@ impl Mpv {
                 })?;
         }
         Ok(())
+    }
+
+    /// An isolated, never-initialized handle that asks this libmpv build to
+    /// parse one option at a time, so a startup snippet can drop exactly the
+    /// lines libmpv refuses instead of failing engine creation as a whole (#770).
+    pub fn option_screener() -> Result<MpvOptionScreener, MpvError> {
+        Self::new_uninitialized().map(MpvOptionScreener)
     }
 
     pub fn deband_option(&self) -> Result<Option<String>, MpvError> {
@@ -3987,6 +4010,27 @@ mod tests {
             .unwrap();
         wait_loaded(&mpv);
         assert_eq!(selector(&mpv).as_deref(), Some(edited));
+    }
+
+    #[test]
+    fn option_screener_reports_each_rejected_option_and_accepts_the_rest() {
+        let screener = Mpv::option_screener().expect("libmpv must be loadable for okp-mpv tests");
+        assert_eq!(screener.check("cache", "yes"), Ok(()));
+        assert_eq!(screener.check("msg-level", "all=v"), Ok(()));
+        let invalid = screener
+            .check("cache", "not-a-bool")
+            .expect_err("an unparsable value is refused");
+        assert!(invalid.starts_with("libmpv rejected cache ("), "{invalid}");
+        assert!(
+            !invalid.contains("not-a-bool"),
+            "values stay out: {invalid}"
+        );
+        let unknown = screener
+            .check("okp-no-such-option", "1")
+            .expect_err("an unknown option is refused");
+        assert!(unknown.starts_with("libmpv rejected okp-no-such-option ("));
+        // A refusal does not poison the handle for the lines after it.
+        assert_eq!(screener.check("cache", "no"), Ok(()));
     }
 
     fn enter_real_mpv_case(case: &str, test_name: &str) -> bool {

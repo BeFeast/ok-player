@@ -4627,6 +4627,7 @@ impl State {
                     engine_private,
                     probed_tracks,
                     check_guest,
+                    self.explicit_audio_off,
                 ) {
                     Ok((entry, target, held)) => {
                         self.guest_start = held.then_some(GuestStart::Loading);

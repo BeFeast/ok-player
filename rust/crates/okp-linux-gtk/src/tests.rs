@@ -2459,6 +2459,24 @@ fn raw_mpv_config_parser_rejects_nul_values() {
 }
 
 #[test]
+fn configured_mpv_conf_skips_only_the_refused_line() {
+    // #770: one line the shell refuses used to drop the whole block, the
+    // unrelated log-file included, without telling anyone.
+    let mut state = PlayerState::default();
+    state.settings.set_raw_mpv_config(
+        "log-file=/var/log/okp-mpv.log\nvo=gpu-next\nbad line\nmsg-level=all=v",
+    );
+
+    assert_eq!(
+        crate::mpv_bridge::configured_raw_mpv_options(&state.settings),
+        vec![
+            ("log-file".to_owned(), "/var/log/okp-mpv.log".to_owned()),
+            ("msg-level".to_owned(), "all=v".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn configured_x_load_yields_to_advanced_ytdl_format() {
     let mut state = PlayerState::default();
     state

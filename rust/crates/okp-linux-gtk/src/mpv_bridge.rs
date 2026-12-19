@@ -1644,11 +1644,38 @@ fn mpv_creation_plan(
     state: &Rc<RefCell<PlayerState>>,
     gtk_renderer: Option<&str>,
 ) -> MpvCreationPlan {
+    let screener = Mpv::option_screener()
+        .inspect_err(|error| {
+            eprintln!("Could not screen custom mpv.conf options: {error}; passing them unchecked")
+        })
+        .ok();
+    mpv_creation_plan_with(state, gtk_renderer, |option| {
+        screener.as_ref().map_or(Ok(()), |screener| {
+            screener.check(&option.name, &option.value)
+        })
+    })
+}
+
+/// [`mpv_creation_plan`] with the per-option engine check supplied by the caller.
+fn mpv_creation_plan_with(
+    state: &Rc<RefCell<PlayerState>>,
+    gtk_renderer: Option<&str>,
+    engine_check: impl FnMut(&okp_core::raw_mpv_config::RawMpvOption) -> Result<(), String>,
+) -> MpvCreationPlan {
     let gtk_software_gl =
         gtk_renderer.is_some_and(okp_core::linux_renderer::is_software_gl_renderer);
     let plan = {
-        let state = state.borrow();
-        let user_options = configured_raw_mpv_options(&state.settings);
+        let mut state = state.borrow_mut();
+        let report = okp_core::raw_mpv_config::screen_raw_mpv_config(
+            state.settings.raw_mpv_config(),
+            engine_check,
+        );
+        for line in report.log_lines() {
+            eprintln!("{line}");
+        }
+        state.mpv_conf_startup_problem = report.status_text();
+        state.pending_mpv_conf_notice = report.user_notice();
+        let user_options = report.options();
         let raw_options =
             okp_core::linux_renderer::merge_software_gl_mpv_options(&user_options, gtk_software_gl);
         let fallback_options =
@@ -1672,22 +1699,19 @@ fn mpv_creation_plan(
     plan
 }
 
-/// The escape-hatch options this install hands the engine. A malformed line
-/// drops the whole file, exactly as the engine's own loader does, so the plan
-/// and the engine always see the same set.
+/// The escape-hatch options this install hands the engine, line by line: a
+/// line the policy refuses is skipped and the rest still apply, exactly as the
+/// startup screen does. Engine-level refusals are reported once, at startup,
+/// by [`mpv_creation_plan`].
 pub(crate) fn configured_raw_mpv_options(
     settings: &settings::SettingsStore,
 ) -> Vec<(String, String)> {
-    match parse_raw_mpv_config(settings.raw_mpv_config()) {
-        Ok(options) => options,
-        Err(error) => {
-            eprintln!(
-                "Ignoring custom mpv.conf option at line {}: {}",
-                error.line, error.message
-            );
-            Vec::new()
-        }
-    }
+    okp_core::raw_mpv_config::screen_raw_mpv_config(settings.raw_mpv_config(), |_| Ok(())).options()
+}
+
+/// Show the mpv.conf startup notice once.
+pub(crate) fn take_mpv_conf_notice(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
+    state.borrow_mut().pending_mpv_conf_notice.take()
 }
 
 /// Give hardware decoding back when the running engine shows the issue #675
@@ -1968,6 +1992,9 @@ pub(crate) fn connect_state_poll(
             status_toast.show(&message);
         }
         poll_replay_cache(&state, &status_toast);
+        if let Some(message) = take_mpv_conf_notice(&state) {
+            status_toast.show(&message);
+        }
         refresh_history(&state);
         let poster_changed = poll_url_posters(&state);
         if history::report_history_events(state.borrow_mut().history.poll_events())
@@ -2942,6 +2969,123 @@ mod gtk_gl_tests {
     use super::*;
 
     const LLVMPIPE: Option<&str> = Some("llvmpipe (LLVM 20.1.2)");
+
+    /// The retry-ladder tests below fake engine creation, so they also accept
+    /// every mpv.conf line up front instead of asking the host's libmpv.
+    fn mpv_creation_plan(
+        state: &Rc<RefCell<PlayerState>>,
+        gtk_renderer: Option<&str>,
+    ) -> MpvCreationPlan {
+        mpv_creation_plan_with(state, gtk_renderer, |_| Ok(()))
+    }
+
+    /// Stands in for libmpv: refuses the named options, accepts the rest.
+    fn libmpv_refusing(
+        names: &'static [&'static str],
+    ) -> impl FnMut(&okp_core::raw_mpv_config::RawMpvOption) -> Result<(), String> {
+        move |option| {
+            if names.contains(&option.name.as_str()) {
+                Err(format!("libmpv rejected {} (invalid value).", option.name))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    type MpvOptions = Vec<(String, String)>;
+
+    /// Engine creation that fails, like `Mpv::apply_options`, when any option
+    /// it is handed is one libmpv refuses.
+    fn engine_refusing(
+        names: &'static [&'static str],
+    ) -> impl Fn(&str, &[(String, String)]) -> Result<MpvOptions, String> {
+        move |_hwdec, options| match options
+            .iter()
+            .find(|(name, _)| names.contains(&name.as_str()))
+        {
+            Some((name, _)) => Err(format!("libmpv rejected {name}")),
+            None => Ok(options.to_vec()),
+        }
+    }
+
+    fn started_options(
+        root: &tempfile::TempDir,
+        mpv_conf: &str,
+        refused: &'static [&'static str],
+    ) -> (MpvOptions, PlayerState) {
+        let mut player = test_player(root);
+        player.settings.set_hardware_decode_enabled(false);
+        player.settings.set_raw_mpv_config(mpv_conf);
+        let state = Rc::new(RefCell::new(player));
+        let plan = mpv_creation_plan_with(&state, None, libmpv_refusing(refused));
+        let (options, _) =
+            create_regular_mpv_with(&plan, engine_refusing(refused)).expect("an engine starts");
+        let player = Rc::try_unwrap(state).ok().unwrap().into_inner();
+        (options, player)
+    }
+
+    #[test]
+    fn mpv_conf_all_valid_block_starts_with_every_option_and_no_notice() {
+        let root = tempfile::tempdir().unwrap();
+        let (options, player) = started_options(
+            &root,
+            "log-file=/var/log/okp-mpv.log\nmsg-level=all=v",
+            &["vf"],
+        );
+        assert_eq!(
+            options,
+            [
+                ("log-file".into(), "/var/log/okp-mpv.log".into()),
+                ("msg-level".into(), "all=v".into()),
+            ]
+        );
+        assert_eq!(player.pending_mpv_conf_notice, None);
+        assert_eq!(player.mpv_conf_startup_problem, None);
+    }
+
+    #[test]
+    fn mpv_conf_mixed_block_keeps_valid_options_and_reports_the_refused_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (options, mut player) = started_options(
+            &root,
+            "log-file=/var/log/okp-mpv.log\nmsg-level=all=v\nvf=format=colormatrix=bt601",
+            &["vf"],
+        );
+        assert_eq!(
+            options,
+            [
+                ("log-file".into(), "/var/log/okp-mpv.log".into()),
+                ("msg-level".into(), "all=v".into()),
+            ],
+            "the unrelated log-file must survive the refused vf line"
+        );
+        let problem = player.mpv_conf_startup_problem.clone().expect("reported");
+        assert!(problem.contains("Line 3: libmpv rejected vf"), "{problem}");
+        let state = Rc::new(RefCell::new(std::mem::take(&mut player)));
+        assert_eq!(
+            take_mpv_conf_notice(&state).as_deref(),
+            Some("mpv.conf: skipped line 3; other options applied")
+        );
+        assert_eq!(take_mpv_conf_notice(&state), None, "the toast shows once");
+    }
+
+    #[test]
+    fn mpv_conf_all_invalid_block_starts_bare_and_says_nothing_applied() {
+        let root = tempfile::tempdir().unwrap();
+        let (options, player) =
+            started_options(&root, "vf=format=colormatrix=bt601\nvo=gpu", &["vf"]);
+        assert!(options.is_empty());
+        assert_eq!(
+            player.pending_mpv_conf_notice.as_deref(),
+            Some("mpv.conf: no option could be applied")
+        );
+        assert!(
+            player
+                .mpv_conf_startup_problem
+                .unwrap()
+                .contains("Line 2: vo is managed by OK Player.")
+        );
+    }
 
     fn test_player(root: &tempfile::TempDir) -> PlayerState {
         PlayerState {
