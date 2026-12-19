@@ -2460,6 +2460,7 @@ fn history_page(
 
     let search = chrome_search_entry();
     search.add_css_class("okp-history-search");
+    search.set_valign(gtk::Align::Center);
     search.set_placeholder_text(Some("Search history"));
     if narrow_history {
         header.set_spacing(6);
@@ -2482,6 +2483,7 @@ fn history_page(
     let view_mode = Rc::new(Cell::new(initial_covers)); // true = Covers grid, false = List
     let view_toggle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     view_toggle.add_css_class("okp-settings-segmented");
+    view_toggle.set_valign(gtk::Align::Center);
     let covers_btn = gtk::Button::with_label("Covers");
     covers_btn.add_css_class("okp-settings-segment-button");
     if initial_covers {

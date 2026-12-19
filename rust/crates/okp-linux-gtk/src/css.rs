@@ -1095,7 +1095,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-idle-footer-status:not(.is-private) { color: @okp_light_text_muted; }
 
         .okp-history-page {
-            padding: 30px 26px 40px;
+            padding: 52px 26px 40px;
         }
 
         .okp-history-header { min-height: 44px; }
