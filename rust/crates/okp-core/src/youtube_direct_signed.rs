@@ -432,101 +432,106 @@ impl DirectSignedPlayer {
         };
 
         // TVHTML5 player replies often omit videoDetails.title and chapters; fetch them
-        // concurrently from the cookie-free WEB /youtubei/v1/next endpoint so playback
-        // latency is unaffected.
+        // Run the background /youtubei/v1/next fetch on a detached thread so early
+        // cancellation or fallback returns immediately without blocking on its timeout.
         let needs_next = parsed.title.is_none() || parsed.chapters.is_empty();
-        let origin_ref = self.origin.as_str();
-        let video_id_ref = video_id.as_str();
-
-        std::thread::scope(|scope| {
-            let next_task = needs_next
-                .then(|| scope.spawn(move || fetch_next_metadata(origin_ref, video_id_ref)));
-
-            let broker_key = format!("tvd-{player_id}");
-            let mut reqs = Vec::new();
-            if !parsed.n_challenges.is_empty() {
-                reqs.push(EjsDirectRequest {
-                    kind: "n".to_owned(),
-                    challenges: parsed.n_challenges.clone(),
+        let next_rx = needs_next.then(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let origin_owned = self.origin.clone();
+            let video_id_owned = video_id.clone();
+            let _ = std::thread::Builder::new()
+                .name("okp-yt-next".to_owned())
+                .spawn(move || {
+                    let meta = fetch_next_metadata(&origin_owned, &video_id_owned);
+                    let _ = tx.send(meta);
                 });
-            }
-            if !parsed.sig_challenges.is_empty() {
-                reqs.push(EjsDirectRequest {
-                    kind: "sig".to_owned(),
-                    challenges: parsed.sig_challenges.clone(),
-                });
-            }
+            rx
+        });
 
-            let solved = if reqs.is_empty() {
-                crate::youtube_ejs::EjsDirectResult::default()
-            } else {
-                match broker.solve_direct_by_key(
-                    &broker_key,
-                    player_js.as_deref(),
-                    &reqs,
-                    cache_dir.is_some(),
-                    WorkerPriority::Foreground,
-                ) {
-                    Ok(res) => res,
-                    Err(_) => {
-                        if used_cached_meta {
-                            cache.clear(cache_dir);
-                        }
-                        return DirectSignedOutcome::FallbackToYtDlp("ejs_solve_failed");
+        let broker_key = format!("tvd-{player_id}");
+        let mut reqs = Vec::new();
+        if !parsed.n_challenges.is_empty() {
+            reqs.push(EjsDirectRequest {
+                kind: "n".to_owned(),
+                challenges: parsed.n_challenges.clone(),
+            });
+        }
+        if !parsed.sig_challenges.is_empty() {
+            reqs.push(EjsDirectRequest {
+                kind: "sig".to_owned(),
+                challenges: parsed.sig_challenges.clone(),
+            });
+        }
+
+        let solved = if reqs.is_empty() {
+            crate::youtube_ejs::EjsDirectResult::default()
+        } else {
+            match broker.solve_direct_by_key(
+                &broker_key,
+                player_js.as_deref(),
+                &reqs,
+                cache_dir.is_some(),
+                WorkerPriority::Foreground,
+            ) {
+                Ok(res) => res,
+                Err(_) => {
+                    if used_cached_meta {
+                        cache.clear(cache_dir);
                     }
-                }
-            };
-            if control.is_cancelled() {
-                return DirectSignedOutcome::Cancelled;
-            }
-
-            let Some(video_url) = parsed.video.finalize(&solved, self.allow_loopback_urls) else {
-                return DirectSignedOutcome::FallbackToYtDlp("video_url_rewrite_failed");
-            };
-            let Some(audio_url) = parsed.audio.finalize(&solved, self.allow_loopback_urls) else {
-                return DirectSignedOutcome::FallbackToYtDlp("audio_url_rewrite_failed");
-            };
-
-            if player_js.is_some() {
-                cache.store(cache_dir, &player_id, sts, now_unix);
-            }
-
-            let mut stream = build_resolved_stream(
-                original_url,
-                &video_id,
-                &reply,
-                parsed,
-                video_url,
-                audio_url,
-            );
-            let (check, probed_tracks) = self.probe_isolated_pair(&stream, control);
-            if control.is_cancelled() {
-                return DirectSignedOutcome::Cancelled;
-            }
-            match check {
-                youtube_access::StreamCheck::Served => {
-                    if let Some(handle) = next_task
-                        && let Ok((next_title, next_chapters)) = handle.join()
-                    {
-                        if stream.title.is_none() {
-                            stream.title = next_title;
-                        }
-                        if stream.chapters.is_empty() && !next_chapters.is_empty() {
-                            stream.chapters = next_chapters;
-                        }
-                    }
-                    DirectSignedOutcome::Resolved {
-                        stream: Box::new(stream),
-                        probed_tracks: probed_tracks.map(Box::new),
-                        rotated_cookies,
-                    }
-                }
-                youtube_access::StreamCheck::Refused(_) => {
-                    cache.clear(cache_dir);
-                    DirectSignedOutcome::FallbackToYtDlp("probe_refused")
+                    return DirectSignedOutcome::FallbackToYtDlp("ejs_solve_failed");
                 }
             }
-        })
+        };
+        if control.is_cancelled() {
+            return DirectSignedOutcome::Cancelled;
+        }
+
+        let Some(video_url) = parsed.video.finalize(&solved, self.allow_loopback_urls) else {
+            return DirectSignedOutcome::FallbackToYtDlp("video_url_rewrite_failed");
+        };
+        let Some(audio_url) = parsed.audio.finalize(&solved, self.allow_loopback_urls) else {
+            return DirectSignedOutcome::FallbackToYtDlp("audio_url_rewrite_failed");
+        };
+
+        if player_js.is_some() {
+            cache.store(cache_dir, &player_id, sts, now_unix);
+        }
+
+        let mut stream = build_resolved_stream(
+            original_url,
+            &video_id,
+            &reply,
+            parsed,
+            video_url,
+            audio_url,
+        );
+        let (check, probed_tracks) = self.probe_isolated_pair(&stream, control);
+        if control.is_cancelled() {
+            return DirectSignedOutcome::Cancelled;
+        }
+        match check {
+            youtube_access::StreamCheck::Served => {
+                if let Some(rx) = next_rx
+                    && let Ok((next_title, next_chapters)) = rx.recv_timeout(Duration::from_secs(3))
+                {
+                    if stream.title.is_none() {
+                        stream.title = next_title;
+                    }
+                    if stream.chapters.is_empty() && !next_chapters.is_empty() {
+                        stream.chapters = next_chapters;
+                    }
+                }
+                DirectSignedOutcome::Resolved {
+                    stream: Box::new(stream),
+                    probed_tracks: probed_tracks.map(Box::new),
+                    rotated_cookies,
+                }
+            }
+            youtube_access::StreamCheck::Refused(_) => {
+                cache.clear(cache_dir);
+                DirectSignedOutcome::FallbackToYtDlp("probe_refused")
+            }
+        }
     }
 
     fn load_player_material(

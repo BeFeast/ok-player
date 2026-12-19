@@ -95,6 +95,20 @@ pub(crate) fn managed_cookies_file_path() -> PathBuf {
     PathBuf::from(".config/ok-player/youtube-cookies.txt")
 }
 
+pub(crate) fn is_managed_cookies_file(path: &Path) -> bool {
+    is_managed_cookies_file_against(path, &managed_cookies_file_path())
+}
+
+fn is_managed_cookies_file_against(path: &Path, managed: &Path) -> bool {
+    if path == managed {
+        return true;
+    }
+    match (fs::canonicalize(path), fs::canonicalize(managed)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub(crate) fn file_has_live_youtube_sign_in(path: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(path) else {
         return false;
@@ -465,5 +479,17 @@ mod tests {
             "must not use --app=: {args:?}"
         );
         assert_eq!(args.last().map(String::as_str), Some(SIGN_IN_URL));
+    }
+
+    #[test]
+    fn managed_cookies_file_predicate_distinguishes_external_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("youtube-cookies.txt");
+        let external = dir.path().join("browser-export-cookies.txt");
+        fs::write(&managed, "# Netscape HTTP Cookie File\n").unwrap();
+        fs::write(&external, "# Netscape HTTP Cookie File\n").unwrap();
+
+        assert!(is_managed_cookies_file_against(&managed, &managed));
+        assert!(!is_managed_cookies_file_against(&external, &managed));
     }
 }

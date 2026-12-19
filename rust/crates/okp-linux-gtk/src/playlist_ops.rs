@@ -786,7 +786,10 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
 }
 
 fn persist_rotated_cookies_file(path: &Path, rotated: &[okp_core::youtube_access::WebCookie]) {
-    if rotated.is_empty() || !path.is_file() {
+    if rotated.is_empty()
+        || !path.is_file()
+        || !crate::youtube_signin::is_managed_cookies_file(path)
+    {
         return;
     }
     let Ok(existing_raw) = std::fs::read_to_string(path) else {

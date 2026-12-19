@@ -2239,13 +2239,22 @@ pub(crate) fn settings_youtube_access_section(
     yt_status_name.set_xalign(0.0);
     yt_status_name.set_hexpand(true);
     yt_status_row.append(&yt_status_name);
+    let sign_out_button = gtk::Button::with_label("Sign out");
+    sign_out_button.add_css_class("okp-settings-button");
     let yt_status_pill = gtk::Label::new(None);
     yt_status_pill.set_valign(gtk::Align::Center);
     let refresh_yt_status = {
         let st = Rc::clone(&state);
         let pill = yt_status_pill.clone();
+        let sign_out = sign_out_button.clone();
         Rc::new(move || {
             let st = st.borrow();
+            let signed_in_file = st.settings.youtube_cookies_source() == YoutubeCookiesSource::File
+                && st
+                    .settings
+                    .youtube_cookies_file()
+                    .as_deref()
+                    .is_some_and(crate::youtube_signin::file_has_live_youtube_sign_in);
             let (text, level) = if st.private_session {
                 ("Private session".to_owned(), IntegrationStatus::Warning)
             } else {
@@ -2278,6 +2287,7 @@ pub(crate) fn settings_youtube_access_section(
                 }
             };
             crate::integration::set_integration_state_pill(&pill, &text, level);
+            sign_out.set_sensitive(signed_in_file);
         })
     };
     refresh_yt_status();
@@ -2306,14 +2316,6 @@ pub(crate) fn settings_youtube_access_section(
     let sign_in_button = gtk::Button::with_label("Sign in to YouTube…");
     sign_in_button.add_css_class("okp-settings-button");
     sign_in_button.add_css_class("okp-settings-primary-button");
-    let sign_out_button = gtk::Button::with_label("Sign out");
-    sign_out_button.add_css_class("okp-settings-button");
-    sign_out_button.set_sensitive(
-        initial_source == YoutubeCookiesSource::File
-            && initial_file
-                .as_deref()
-                .is_some_and(crate::youtube_signin::file_has_live_youtube_sign_in),
-    );
     account_row.append(&sign_in_button);
     account_row.append(&sign_out_button);
     section.append(&account_row);
@@ -2579,7 +2581,9 @@ pub(crate) fn settings_youtube_access_section(
                 save_settings_or_toast(&mut st, &so_toast);
                 path
             };
-            if let Some(path) = cookies_path {
+            if let Some(path) = cookies_path
+                && crate::youtube_signin::is_managed_cookies_file(&path)
+            {
                 let _ = fs::remove_file(path);
             }
             crate::youtube_signin::clear_dedicated_profile();
