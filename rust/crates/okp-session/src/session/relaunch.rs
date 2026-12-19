@@ -6,6 +6,12 @@ use okp_core::queue_resume::{self, ResumeQueue};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
+/// Upper bound on preparing `queue-resume.json` during quit. Long enough to
+/// survive local `sync_all()` / journal flush contention on busy disks, while
+/// still bounding shutdown if the current media file sits on a sleeping or
+/// disconnected volume.
+const QUIT_SAVE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 #[derive(Default)]
 pub(super) struct Relaunch {
     profile: Option<PathBuf>,
@@ -228,7 +234,7 @@ impl Session {
             .spawn(move || {
                 let _ = send.send(prepare(&profile, &queue));
             });
-        if let Ok(Ok(prepared)) = receive.recv_timeout(Duration::from_millis(500)) {
+        if let Ok(Ok(prepared)) = receive.recv_timeout(QUIT_SAVE_TIMEOUT) {
             let state = lock(&self.shared.state);
             if state.relaunch.generation == generation && prepared.commit().is_err() {
                 return rejected(RejectReason::Unavailable);
