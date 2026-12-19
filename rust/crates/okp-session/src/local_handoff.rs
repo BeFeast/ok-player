@@ -815,10 +815,12 @@ pub(crate) fn restore_after_handoff_loaded(
         }
     }
 
-    if (preserved.ab_loop.a.is_some() || preserved.ab_loop.b.is_some())
-        && (observation.ab_loop.a != preserved.ab_loop.a
-            || observation.ab_loop.b != preserved.ab_loop.b)
-    {
+    // Always re-apply preserved A-B loop points unconditionally after FileLoaded:
+    // libmpv's pump can still carry the stale pre-reset observation matching
+    // `preserved.ab_loop` right before `reset-on-next-file` clears `ab-loop-a`/`b`
+    // to `no`, so skipping the write on equality drops the loop once the grace
+    // window expires.
+    if preserved.ab_loop.a.is_some() || preserved.ab_loop.b.is_some() {
         let _ = engine.set_ab_loop_points(preserved.ab_loop.a, preserved.ab_loop.b);
     }
 

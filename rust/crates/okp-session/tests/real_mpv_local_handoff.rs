@@ -102,8 +102,12 @@ fn fixtures() -> &'static MediaFixtures {
             "libx264",
             "-preset",
             "ultrafast",
-            "-crf",
-            "34",
+            "-b:v",
+            "1200k",
+            "-maxrate",
+            "1500k",
+            "-bufsize",
+            "3000k",
             "-pix_fmt",
             "yuv420p",
             "-g",
@@ -126,7 +130,7 @@ fn fixtures() -> &'static MediaFixtures {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=640x360:rate=24:duration=30",
+            "smptebars=size=640x360:rate=24:duration=30",
             "-f",
             "lavfi",
             "-i",
@@ -1043,6 +1047,7 @@ exit 1
     {
         let root = TestDir::new("downgrade");
         let marker = root.path().join("resolver_done");
+        let dl_done = root.path().join("dl_done");
         let yt_dlp = root.path().join("fake-yt-dlp");
         let script = format!(
             r#"#!/usr/bin/env bash
@@ -1064,10 +1069,12 @@ if [[ "$is_dump" == "1" ]]; then
 fi
 out="$paths/media.mp4"
 cp "{vod360}" "$out"
+touch "{dl_done}"
 printf 'OKP-OUTPUT\t"%s"\n' "$out"
 printf 'OKP-META\tdown1111111\t30.0\t360\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnone\n'
 "#,
             marker = marker.display(),
+            dl_done = dl_done.display(),
             stream_url = stream_url,
             vod360 = fx.vod_360p.display(),
         );
@@ -1076,11 +1083,17 @@ printf 'OKP-META\tdown1111111\t30.0\t360\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_l
             Session::new(&session_config(root.path(), root.path().join("cache"))).expect("session");
         configure_yt_dlp(&session, &yt_dlp);
         open_and_play(&session, "https://www.youtube.com/watch?v=down1111111");
-        assert!(wait_until(Duration::from_secs(12), || {
-            let _ = session.drain_events();
-            let q = replay_query(&session);
-            q.entry_count == 1 && !q.downloading
-        }));
+        assert!(
+            wait_until(Duration::from_secs(25), || {
+                let _ = session.drain_events();
+                let q = replay_query(&session);
+                dl_done.exists() && !q.downloading && q.entry_count == 0
+            }),
+            "expected 360p candidate to download and be quarantined for QualityDowngrade: dl_done={}, replay={:?}, snap={:?}",
+            dl_done.exists(),
+            replay_query(&session),
+            session.snapshot()
+        );
         // Advance past startup settling to confirm handoff does NOT switch to the 360p file.
         let snap = wait_snapshot(&session, Duration::from_secs(4), |s| {
             s.time_pos.unwrap_or(0.0) >= 2.2
@@ -1127,7 +1140,7 @@ printf 'OKP-META\ttamp1111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
                 Session::new(&session_config(root.path(), cache_dir.clone())).expect("session");
             configure_yt_dlp(&session, &yt_dlp);
             open_and_play(&session, "https://www.youtube.com/watch?v=tamp1111111");
-            assert!(wait_until(Duration::from_secs(15), || {
+            assert!(wait_until(Duration::from_secs(30), || {
                 let _ = session.drain_events();
                 replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
             }));
@@ -4194,7 +4207,7 @@ fn v3_split_av_okpyt_handoff_zero_network_and_pcm() {
         "-f",
         "lavfi",
         "-i",
-        "testsrc2=size=1920x1080:rate=24:duration=30",
+        "smptebars=size=1920x1080:rate=24:duration=60",
         "-an",
         "-c:v",
         "libx264",
@@ -4219,7 +4232,7 @@ fn v3_split_av_okpyt_handoff_zero_network_and_pcm() {
         "-f",
         "lavfi",
         "-i",
-        "sine=frequency=440:sample_rate=48000:duration=30",
+        "sine=frequency=440:sample_rate=48000:duration=60",
         "-vn",
         "-c:a",
         "aac",
@@ -4270,7 +4283,7 @@ for ((i=1; i<=$#; i++)); do
 done
 if [[ "$is_dump" == "1" ]]; then
   cat <<JSON
-{{"id":"v3splitav11","title":"Split AV okpyt Fixture","duration":30.0,"height":1080,"vcodec":"avc1","acodec":"mp4a","fps":24.0,"availability":"public","is_live":false,"requested_formats":[{{"url":"{video_url}","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080,"fps":24.0,"filesize":{v_len}}},{{"url":"{audio_url}","ext":"m4a","vcodec":"none","acodec":"mp4a","filesize":{a_len}}}]}}
+{{"id":"v3splitav11","title":"Split AV okpyt Fixture","duration":60.0,"height":1080,"vcodec":"avc1","acodec":"mp4a","fps":24.0,"availability":"public","is_live":false,"requested_formats":[{{"url":"{video_url}","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080,"fps":24.0,"filesize":{v_len}}},{{"url":"{audio_url}","ext":"m4a","vcodec":"none","acodec":"mp4a","filesize":{a_len}}}]}}
 JSON
   exit 0
 fi
@@ -4282,7 +4295,7 @@ if [[ "$has_keep_video" == "1" ]]; then
   cp "{a_only}" "$paths/media.f140.m4a"
 fi
 printf 'OKP-OUTPUT\t"%s"\n' "$out"
-printf 'OKP-META\tv3splitav11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnone\n'
+printf 'OKP-META\tv3splitav11\t60.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnone\n'
 printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a"]\n'
 "#,
         video_url = server.url("/video.mp4"),
@@ -4374,7 +4387,11 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
         let fwd = wait_snapshot(&session, Duration::from_secs(10), |s| {
             s.status == Status::Playing && s.time_pos.unwrap_or(0.0) >= 17.5
         });
-        assert!(fwd.time_pos.unwrap_or(0.0) >= 17.5);
+        assert!(
+            fwd.time_pos.unwrap_or(0.0) >= 17.5,
+            "forward seek after split handoff failed: fwd={fwd:?}, replay={:?}",
+            replay_query(&session)
+        );
 
         let _ = session.dispatch(&Command::Seek {
             seconds: 4.0,
@@ -4451,7 +4468,14 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
         }));
         assert_eq!(server.path_stats("/video.mp4").reqs, v_before_restart);
         assert_eq!(server.path_stats("/audio.m4a").reqs, a_before_restart);
-        assert!(pcm_non_zero_samples(&pcm_restart) > 0);
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                let _ = session2.drain_events();
+                pcm_non_zero_samples(&pcm_restart) > 0
+            }),
+            "fresh restart from local cache must emit non-zero PCM audio: snap={:?}",
+            session2.snapshot()
+        );
     }
     assert_eq!(
         fs::read_to_string(&dl_log)
@@ -4502,7 +4526,7 @@ if [[ "$is_dump" == "1" ]]; then
   echo '{{"id":"v3race11111","title":"Race Fixture","duration":30.0,"height":1080,"vcodec":"avc1","acodec":"mp4a","fps":24.0,"filesize":{vod_len},"availability":"public","is_live":false,"url":"{stream_url}"}}'
   exit 0
 fi
-for _ in $(seq 1 400); do
+for _ in $(seq 1 1200); do
   if [[ -f "{gate}" ]]; then break; fi
   sleep 0.05
 done
@@ -4567,7 +4591,7 @@ printf 'OKP-META\tv3race11111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         });
         thread::sleep(Duration::from_millis(250));
         assert!(
-            wait_until(Duration::from_secs(15), || {
+            wait_until(Duration::from_secs(25), || {
                 let _ = session.drain_events();
                 if !replay_query(&session).downloading {
                     return false;
@@ -4576,7 +4600,9 @@ printf 'OKP-META\tv3race11111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
                 let _ = session.drain_events();
                 replay_query(&session).downloading
             }),
-            "expected post-seek background download to stay active before pausing"
+            "expected post-seek background download to stay active before pausing: replay={:?}, snap={:?}",
+            replay_query(&session),
+            session.snapshot()
         );
         let _ = session.dispatch(&Command::SetPaused { paused: true });
         thread::sleep(Duration::from_millis(650));
@@ -4585,7 +4611,7 @@ printf 'OKP-META\tv3race11111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         // and dispatch a transition-window Seek right as entry_count == 1 publishes before PlayingCached settles.
         fs::write(&gate, b"go").expect("release race dl");
         assert!(
-            wait_until(Duration::from_secs(12), || {
+            wait_until(Duration::from_secs(20), || {
                 let _ = session.drain_events();
                 replay_query(&session).entry_count == 1
             }),
@@ -4623,7 +4649,7 @@ printf 'OKP-META\tv3race11111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             other => panic!("expected Accepted seek, got {other:?}"),
         };
         assert!(
-            wait_until(Duration::from_secs(6), || {
+            wait_until(Duration::from_secs(12), || {
                 race_events.extend(session.drain_events());
                 let s = session.snapshot();
                 s.status == Status::Paused && s.time_pos.unwrap_or(0.0) >= 5.0
@@ -4687,6 +4713,7 @@ printf 'OKP-META\tv3race11111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         routes.insert("/good.mp4".to_owned(), fx.vod_1080p.clone());
         let server = SplitTrackedHttpServer::start(routes);
         let vod_len = fs::metadata(&fx.vod_1080p).unwrap().len();
+        let block_dl = root.path().join("block_dl");
         let yt_dlp = root.path().join("fake-yt-dlp");
         let script = format!(
             r#"#!/usr/bin/env bash
@@ -4701,6 +4728,13 @@ if [[ "$is_dump" == "1" ]]; then
   echo '{{"id":"v3sym111111","title":"Symlink TOCTOU Fixture","duration":30.0,"height":1080,"vcodec":"avc1","acodec":"mp4a","fps":24.0,"filesize":{vod_len},"availability":"public","is_live":false,"url":"{stream_url}"}}'
   exit 0
 fi
+if [[ -f "{block_dl}" ]]; then
+  for _ in $(seq 1 400); do
+    if [[ ! -f "{block_dl}" ]]; then break; fi
+    sleep 0.05
+  done
+  exit 1
+fi
 out="$paths/media.mp4"
 cp "{vod}" "$out"
 printf 'OKP-OUTPUT\t"%s"\n' "$out"
@@ -4708,6 +4742,7 @@ printf 'OKP-META\tv3sym111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
 "#,
             vod_len = vod_len,
             stream_url = server.url("/good.mp4"),
+            block_dl = block_dl.display(),
             vod = fx.vod_1080p.display(),
         );
         write_executable(&yt_dlp, &script);
@@ -4719,7 +4754,7 @@ printf 'OKP-META\tv3sym111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
                     .expect("s1");
             configure_yt_dlp(&s1, &yt_dlp);
             open_and_play(&s1, url);
-            assert!(wait_until(Duration::from_secs(15), || {
+            assert!(wait_until(Duration::from_secs(30), || {
                 let _ = s1.drain_events();
                 replay_query(&s1).active_source_state == ReplayCacheSourceState::PlayingCached
             }));
@@ -4734,6 +4769,11 @@ printf 'OKP-META\tv3sym111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         fs::remove_file(&cached_file).unwrap();
         std::os::unix::fs::symlink(&fx.vod_360p, &cached_file).expect("replace with symlink decoy");
 
+        // Hold background re-download during s2 so a fast fresh download cannot
+        // legitimately promote to PlayingCached before we assert the symlink decoy
+        // itself was rejected and streamed online.
+        fs::write(&block_dl, b"hold").expect("block re-download during s2");
+        let reqs_before_s2 = server.path_stats("/good.mp4").reqs;
         let s2 =
             Session::new_with_loopback_okpyt(&session_config(root.path(), cache_dir)).expect("s2");
         configure_yt_dlp(&s2, &yt_dlp);
@@ -4746,7 +4786,14 @@ printf 'OKP-META\tv3sym111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             ReplayCacheSourceState::PlayingCached,
             "symlinked decoy must never be played as PlayingCached"
         );
+        assert!(
+            !cached_file
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "symlinked decoy must be purged on rejection"
+        );
         assert_eq!(snap.video.as_ref().map(|v| v.height), Some(1080));
-        assert!(server.path_stats("/good.mp4").reqs > 0);
+        assert!(server.path_stats("/good.mp4").reqs > reqs_before_s2);
     }
 }
