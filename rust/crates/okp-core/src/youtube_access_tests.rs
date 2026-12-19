@@ -1051,6 +1051,83 @@ wall
         }
     }
 
+    /// The YouTube answers seen on the Linux Beta gate (#1377): every client
+    /// hits the bot wall except `web_embedded`, which answers only when its
+    /// client config is fetched (`player_skip=configs` makes it reply ERROR).
+    const WEB_EMBEDDED_NEEDS_CONFIGS: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/calls.log"
+case "$*" in
+  *"player_skip=configs"*) ;;
+  *"web_embedded"*)
+    printf '{"title":"Recovered","duration":5,"url":"http://127.0.0.1:9/v.mp4"}\n'
+    exit 0 ;;
+esac
+printf "ERROR: [youtube] k7RM-ot2NWY: Sign in to confirm you\342\200\231re not a bot. Use --cookies-from-browser or --cookies for the authentication.\n" >&2
+exit 1
+"#;
+
+    #[test]
+    fn a_recent_recovery_starts_with_web_embedded_and_its_client_configs() {
+        for refused in [None, Some(true), Some(false)] {
+            let fake = Fake::new();
+            fake.write_script(WEB_EMBEDDED_NEEDS_CONFIGS);
+            let mut settings = managed(&fake);
+            settings.recovery_first = true;
+            settings.guest_visionos_replied = refused.map(|r| Arc::new(AtomicBool::new(r)));
+            let result = open_managed(&fake, URL, &settings);
+            let calls = fake.calls();
+            assert!(
+                result.result.is_ok(),
+                "{refused:?} {:?} {calls:?}",
+                result.result
+            );
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].contains("player_client=android_vr,web_embedded,"));
+            assert!(!calls[0].contains("player_skip=configs"), "{calls:?}");
+        }
+        // The primary clients keep the faster configs skip.
+        let fake = Fake::new();
+        fake.write_script(WEB_EMBEDDED_NEEDS_CONFIGS);
+        let result = open_managed(&fake, URL, &managed(&fake));
+        assert!(result.result.is_ok(), "{:?}", result.result);
+        let calls = fake.calls();
+        assert!(calls[0].contains("player_client=tv_samsung,tv;player_skip=configs"));
+        assert!(!calls[1].contains("player_skip=configs"), "{calls:?}");
+    }
+
+    #[test]
+    fn standby_key_follows_the_recovery_clients_without_configs_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_yt = dir.path().join("yt-dlp");
+        let js_rt = js_runtime_args(Path::new("/opt/okp/deno"));
+        let key = |recovery_first| {
+            public_vod_standby_key(
+                &fake_yt,
+                url_resolver::DEFAULT_YTDL_FORMAT,
+                Some(&dir.path().join("cache")),
+                Some(&dir.path().join("deno-cache")),
+                &js_rt,
+                &[],
+                recovery_first,
+            )
+            .args
+        };
+        assert!(
+            key(true)
+                .iter()
+                .any(|arg| arg == "youtube:player_client=android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless"),
+            "{:?}",
+            key(true)
+        );
+        assert!(key(true).iter().all(|arg| !arg.contains("player_skip")));
+        assert!(
+            key(false)
+                .iter()
+                .any(|arg| arg == "youtube:player_client=tv_samsung,tv;player_skip=configs")
+        );
+    }
+
     #[test]
     fn reduced_formats_do_not_hide_hd_or_discard_a_working_vod() {
         for flag in ["tv-360p", "tv-272p", "tv-720p", "tv-format-miss"] {
