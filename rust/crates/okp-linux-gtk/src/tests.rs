@@ -905,28 +905,28 @@ fn real_velopack_pack_resolves_candidate_channel_artifact_identities() {
 }
 
 #[test]
+#[ignore = "requires GTK on Wayland or X11"]
 fn gtk_identity_uses_vector_widgets_instead_of_host_font_marks() {
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let history = fs::read_to_string(source.join("history_view.rs"))
-        .expect("history view source should be readable");
-    let window =
-        fs::read_to_string(source.join("window.rs")).expect("window source should be readable");
-    let branding =
-        fs::read_to_string(source.join("branding.rs")).expect("branding source should be readable");
+    on_gtk_thread(|| {
+        let tile = launcher_brand_tile(48, "test-brand");
+        let picture = tile
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Picture>()
+            .unwrap();
+        let texture = picture
+            .paintable()
+            .unwrap()
+            .downcast::<gdk::MemoryTexture>()
+            .unwrap();
+        assert_eq!((texture.width(), texture.height()), (48, 48));
+        assert!(!picture.can_target());
+        assert!(find_descendant::<gtk::Label>(tile.upcast_ref()).is_none());
 
-    assert!(history.contains("launcher_brand_tile(48"));
-    assert!(history.contains("canonical_brand_mark(20, 11"));
-    assert!(!history.contains("gtk::Label::new(Some(\"▶\"))"));
-    assert!(!history.contains("gtk::Label::new(Some(\"OK\"))"));
-    assert!(window.contains("canonical_brand_mark(20, 11"));
-    assert!(!window.contains("okp-media-playback-start-symbolic"));
-    assert!(branding.contains("full_mark_for_icon_size"));
-    assert!(branding.contains("CANONICAL_FULL_MARK"));
-    assert!(branding.contains("draw_launcher_brand_tile"));
-    assert!(branding.contains("cairo::LinearGradient::new"));
-    assert!(branding.contains("gdk::MemoryTexture::new"));
-    assert!(branding.contains("gtk::Picture::for_paintable"));
-    assert!(window.contains("apply_gtk_theme_preview();"));
+        let mark = canonical_brand_mark(20, 11, "test-mark");
+        assert_eq!((mark.content_width(), mark.content_height()), (20, 11));
+        assert!(!mark.can_target());
+    });
 }
 
 #[test]
@@ -1680,32 +1680,39 @@ fn media_info_command_uses_the_companion_window_entry_point() {
 }
 
 #[test]
+#[ignore = "requires GTK on Wayland or X11"]
 fn long_lived_surfaces_share_non_modal_single_instance_window_semantics() {
-    let helper = include_str!("companion_window.rs");
-    let settings = include_str!("settings_window.rs");
-    let media_info = include_str!("media_info.rs");
-
-    assert!(helper.contains(".modal(policy.modal)"));
-    assert!(helper.contains(".resizable(policy.resizable)"));
-    assert!(!helper.contains(".transient_for("));
-    assert!(helper.contains("present_existing_companion_window"));
-    assert!(helper.contains("add_companion_window_resize_zones"));
-    assert!(helper.contains("policy.retain_on_close"));
-    assert!(helper.contains("glib::Propagation::Stop"));
-    assert!(helper.contains("shutting_down"));
-    assert!(helper.contains("settings.window.take()"));
-    let slot = helper
-        .split_once("struct CompanionWindowSlot {")
-        .expect("companion window slot")
-        .1
-        .split_once("struct CompanionMapTiming")
-        .expect("map timing follows companion window slot")
-        .0;
-    assert!(slot.contains("window: Option<gtk::Window>"));
-    assert!(settings.contains("CompanionWindowKind::Settings"));
-    assert!(media_info.contains("CompanionWindowKind::MediaInfo"));
-    assert!(settings.contains("existing_companion_window"));
-    assert!(media_info.contains("present_existing_companion_window"));
+    on_gtk_thread(|| {
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        for kind in [
+            CompanionWindowKind::Settings,
+            CompanionWindowKind::MediaInfo,
+        ] {
+            assert!(existing_companion_window(&state, kind).is_none());
+            let window = build_companion_window(&parent, &state, kind, "Companion");
+            assert!(!window.is_modal());
+            assert!(window.is_resizable());
+            assert_eq!(window.transient_for().as_ref(), Some(parent.upcast_ref()));
+            assert_eq!(
+                existing_companion_window(&state, kind).as_ref(),
+                Some(&window)
+            );
+            window.emit_by_name::<bool>("close-request", &[]);
+            assert_eq!(
+                existing_companion_window(&state, kind).is_some(),
+                kind == CompanionWindowKind::Settings
+            );
+            assert!(!window.is_visible());
+        }
+        close_companion_windows(&state);
+        assert!(existing_companion_window(&state, CompanionWindowKind::Settings).is_none());
+        parent.close();
+    });
 }
 
 #[test]
@@ -9466,8 +9473,7 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
         let user_visible = Rc::new(Cell::new(false));
         let pinned = Rc::new(Cell::new(false));
         let chrome = ChromeVisibility::new();
-        // The window links the outer revealer to playback chrome. Showing
-        // controls can reveal that outer layer while the user panel stays closed.
+        // Showing playback controls must respect the closed panel's sensitivity.
         chrome.add_linked_revealer(&panel_revealer);
         set_side_panel_user_visible(
             &panel_revealer,
@@ -9503,7 +9509,8 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
 
         chrome.show_persistently();
         settle();
-        assert!(panel_revealer.reveals_child());
+        assert!(!panel_revealer.reveals_child());
+        assert!(!panel_revealer.can_target());
         assert!(!fade_revealer.reveals_child());
         assert!(!user_visible.get());
 
@@ -11343,6 +11350,17 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
         surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
         settle_main_loop(60);
 
+        let list = descendants_with_class(
+            surface.history_host.upcast_ref(),
+            "okp-settings-segment-button",
+        )
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.label().as_deref() == Some("List"))
+        .expect("History view selector");
+        list.emit_clicked();
+        settle_main_loop(40);
+        assert!(list.has_css_class("is-selected"));
         let rows = descendants_with_class(surface.history_host.upcast_ref(), "okp-history-row");
         let described: Vec<_> = rows
             .iter()
@@ -11414,6 +11432,7 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
 }
 
 #[test]
+#[ignore = "requires GTK on Wayland or X11"]
 fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
     on_gtk_thread(|| {
         let window = gtk::ApplicationWindow::builder().build();
@@ -11439,33 +11458,29 @@ fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
         let bar_widget: gtk::Widget = nav.bar.clone().upcast();
         for w in [
             nav.home_button.upcast_ref::<gtk::Widget>(),
+            nav.music_button.upcast_ref::<gtk::Widget>(),
+            nav.history_button.upcast_ref::<gtk::Widget>(),
+            nav.library_button.upcast_ref::<gtk::Widget>(),
+            nav.settings_button.upcast_ref::<gtk::Widget>(),
             nav.util_private_button.upcast_ref::<gtk::Widget>(),
             nav.sidebar_toggle_button.upcast_ref::<gtk::Widget>(),
         ] {
-            if w.is_visible() && w.width() > 0 && w.height() > 0 {
-                let (x, y) = center_of(w);
-                assert!(
-                    window_drag_point_is_interactive(&bar_widget, x, y),
-                    "interactive widget must not start window drag"
-                );
-            }
+            assert!(w.is_visible() && w.width() > 0 && w.height() > 0);
+            let (x, y) = center_of(w);
+            assert!(
+                window_drag_point_is_interactive(&bar_widget, x, y),
+                "interactive widget must not start window drag: {w:?}"
+            );
         }
-        // Check a point inside empty spacer space (middle of bar height near left gap if unused).
-        let spacer_pick = nav.bar.pick(
-            f64::from(nav.bar.width()) * 0.62,
+        let left = nav.top_left_nav.compute_bounds(&nav.bar).unwrap();
+        let center = nav.center_pills.compute_bounds(&nav.bar).unwrap();
+        let gap_start = left.x() + left.width();
+        assert!(center.x() > gap_start);
+        assert!(!window_drag_point_is_interactive(
+            &bar_widget,
+            f64::from((gap_start + center.x()) / 2.0),
             f64::from(nav.bar.height()) * 0.5,
-            gtk::PickFlags::DEFAULT,
-        );
-        if spacer_pick
-            .as_ref()
-            .is_some_and(|picked| picked == bar_widget.upcast_ref::<gtk::Widget>())
-        {
-            assert!(!window_drag_point_is_interactive(
-                &bar_widget,
-                f64::from(nav.bar.width()) * 0.62,
-                f64::from(nav.bar.height()) * 0.5,
-            ));
-        }
+        ));
 
         window.close();
     });

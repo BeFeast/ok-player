@@ -2218,6 +2218,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tungstenite",
  "ureq",
  "velopack",
  "zbus",

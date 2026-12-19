@@ -2499,6 +2499,8 @@ pub(crate) fn connect_player_window_drag(
     window: &gtk::ApplicationWindow,
 ) {
     let root: gtk::Widget = widget.as_ref().clone();
+    // Mark the whole strip, including its children, for the canvas gesture.
+    root.add_css_class("okp-native-drag-owner");
 
     let drag = gtk::GestureDrag::new();
     drag.set_button(gdk::BUTTON_PRIMARY);

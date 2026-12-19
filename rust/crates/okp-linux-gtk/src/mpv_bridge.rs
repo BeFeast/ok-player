@@ -2677,7 +2677,7 @@ pub(crate) fn connect_player_context_menu(
 
 /// Restore #281's whole-surface behavior: a left-drag that clears the movement
 /// threshold anywhere on a non-interactive, non-OSC surface (video, letterbox,
-/// empty/title background, idle canvas) begins a compositor-native window move.
+/// empty background, idle canvas) begins a compositor-native window move.
 /// A click that stays under the threshold falls through to the play/pause and
 /// double-click-fullscreen gestures untouched, and interactive surfaces keep
 /// their own input.
@@ -2696,7 +2696,16 @@ pub(crate) fn connect_player_window_move(
     let drag_sequence = Rc::new(Cell::new(0_u64));
     let begin_moving = Rc::clone(&already_moving);
     let begin_sequence = Rc::clone(&drag_sequence);
-    drag.connect_drag_begin(move |_, _, _| {
+    let blocked = Rc::new(Cell::new(true));
+    let begin_blocked = Rc::clone(&blocked);
+    drag.connect_drag_begin(move |_, x, y| {
+        // The title bar can hide before the first movement event. Capture
+        // ownership at the press, while the original target is still present.
+        let blocked = move_root
+            .pick(x, y, gtk::PickFlags::INSENSITIVE)
+            .map(|target| overlay_drag_blocked(&move_root, &target))
+            .unwrap_or(true);
+        begin_blocked.set(blocked);
         // Some compositors consume the release while owning the native move.
         // A new GTK sequence is therefore also a recovery boundary for stale
         // shell state, independent of whether end/cancel was delivered.
@@ -2719,19 +2728,10 @@ pub(crate) fn connect_player_window_move(
             return;
         }
 
-        // The press target decides interactivity, so classify the drag's start
-        // point with the same rules the right-click menu uses. A missing pick is
-        // treated as interactive to fail safe and preserve the click.
-        let over_interactive = gesture
-            .start_point()
-            .and_then(|(x, y)| move_root.pick(x, y, gtk::PickFlags::INSENSITIVE))
-            .map(|target| player_context_menu_target_is_interactive(&move_root, &target))
-            .unwrap_or(true);
-
         let context = video_click::WindowDragContext {
             fullscreen: move_window.is_fullscreen(),
             maximized: move_window.is_maximized(),
-            over_interactive,
+            over_interactive: blocked.get(),
             already_moving: update_moving.get(),
         };
         match video_click::window_drag_action(context, offset_x, offset_y) {
@@ -2778,6 +2778,51 @@ pub(crate) fn connect_player_window_move(
 
     player_root.add_controller(drag);
     suppress_video_click
+}
+
+fn overlay_drag_blocked(root: &gtk::Overlay, target: &gtk::Widget) -> bool {
+    // A title strip handles its own thresholded drag. Its events bubble to the
+    // overlay, but a second native move would reuse the same Wayland seat serial.
+    std::iter::successors(Some(target.clone()), gtk::Widget::parent)
+        .take_while(|widget| widget != root)
+        .any(|widget| widget.has_css_class("okp-native-drag-owner"))
+        || player_context_menu_target_is_interactive(root, target)
+}
+
+#[cfg(test)]
+mod window_drag_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_title_bar_and_canvas_never_both_own_one_drag() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            let root = gtk::Overlay::new();
+            let canvas = gtk::DrawingArea::new();
+            root.set_child(Some(&canvas));
+            let chrome = build_player_window_chrome(&window, Rc::new(StatusToast::new()));
+            let title = gtk::Label::new(Some("Title"));
+            chrome.drag_zone.append(&title);
+            root.add_overlay(chrome.widget());
+            window.set_child(Some(&root));
+
+            assert!(!overlay_drag_blocked(&root, canvas.upcast_ref()));
+            assert!(overlay_drag_blocked(
+                &root,
+                chrome.browse_music_button.upcast_ref()
+            ));
+            // A non-interactive label keeps the context menu and delegates
+            // movement to the title strip, never to both drag gestures.
+            assert!(!player_context_menu_target_is_interactive(
+                &root,
+                title.upcast_ref()
+            ));
+            assert!(overlay_drag_blocked(&root, title.upcast_ref()));
+            assert!(overlay_drag_blocked(&root, chrome.drag_zone.upcast_ref()));
+            window.close();
+        });
+    }
 }
 
 pub(crate) fn player_context_menu_target_is_interactive(

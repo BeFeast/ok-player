@@ -71,7 +71,6 @@ rust/crates/okp-linux-gtk/src/tests.rs::settings_updates_has_one_dedicated_conte
 rust/crates/okp-linux-gtk/src/tests.rs::update_decision_surfaces_are_shared_persistent_and_accessible
 rust/crates/okp-linux-gtk/src/tests.rs::hdr_settings_reservation_has_no_toggle_or_action
 rust/crates/okp-linux-gtk/src/tests.rs::media_info_window_classes_have_scoped_css
-rust/crates/okp-linux-gtk/src/tests.rs::long_lived_surfaces_share_non_modal_single_instance_window_semantics
 rust/crates/okp-linux-gtk/src/tests.rs::command_confirmations_and_file_pickers_remain_modal
 rust/crates/okp-linux-gtk/src/tests.rs::more_and_context_menu_share_one_registry_renderer_and_dispatcher
 rust/crates/okp-linux-gtk/src/tests.rs::shared_command_renderer_uses_the_curated_two_level_core_model
