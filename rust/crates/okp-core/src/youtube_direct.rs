@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::url_resolver::{ResolveControl, ResolvedUrlStream};
 use crate::youtube_access::youtube_video_id;
 use crate::youtube_open::host_matches_domain;
+use crate::youtube_storyboard::Storyboard;
 
 const ORIGIN: &str = "https://www.youtube.com";
 const PLAYER_PATH: &str = "/youtubei/v1/player?prettyPrint=false";
@@ -377,6 +378,15 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
                 direct_url(image.get("url")?.as_str()?, "ytimg.com").map(str::to_owned)
             })
         });
+    let duration = details
+        .get("lengthSeconds")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse().ok());
+    // The same validated sheets as the extractor's `sb` formats, for hover.
+    let storyboard = reply
+        .pointer("/storyboards/playerStoryboardSpecRenderer/spec")
+        .and_then(Value::as_str)
+        .and_then(|spec| Storyboard::parse_innertube_spec(original, spec, duration));
     Some(ResolvedUrlStream {
         original_url: original.to_owned(),
         media_url: video.to_owned(),
@@ -390,15 +400,12 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             Some(id),
             details.get("shortDescription").and_then(Value::as_str),
         ),
-        duration: details
-            .get("lengthSeconds")
-            .and_then(Value::as_str)
-            .and_then(|value| value.parse().ok()),
+        duration,
         is_live: false,
         user_agent: Some(VISION_AGENT.to_owned()),
         referrer: None,
         chapters: Vec::new(),
-        storyboard: None,
+        storyboard,
         thumbnail_url,
         media_content_length: parse_content_length(video_fmt),
         audio_content_length: parse_content_length(audio_fmt),
@@ -599,6 +606,41 @@ mod tests {
         assert!(parse_player_reply(&response, "wrong", url).is_none());
         response["streamingData"]["adaptiveFormats"][3]["drmFamilies"] = json!(["DRM"]);
         assert!(parse_player_reply(&response, id, url).is_none());
+    }
+
+    /// #1357: a direct guest start carries the page's storyboard for timeline
+    /// hover previews instead of leaving every YouTube stream time-only.
+    #[test]
+    fn guest_reply_keeps_the_validated_storyboard_for_hover_previews() {
+        let id = "fixture0001";
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let base = "https://i.ytimg.com/sb/fixture0001/storyboard3_L$L/$N.jpg?sqp=fixture";
+        let mut response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": id, "title": "Fixture", "lengthSeconds": "60" },
+            "streamingData": { "adaptiveFormats": [
+                { "mimeType": "video/mp4", "url": "https://v1.googlevideo.com/videoplayback?itag=137", "height": 1080 },
+                { "mimeType": "audio/webm", "url": "https://v2.googlevideo.com/videoplayback?itag=251" }
+            ] },
+            "storyboards": { "playerStoryboardSpecRenderer": {
+                "spec": format!("{base}|48#27#100#10#10#0#default#rs$a0|160#90#30#5#5#2000#M$M#rs$a1")
+            } }
+        });
+        let stream = parse_player_reply(&response, id, url).unwrap();
+        let hover = stream
+            .storyboard
+            .as_ref()
+            .and_then(Storyboard::hover)
+            .unwrap();
+        assert_eq!(hover.tile_time(5.5), Some(4.0));
+        assert!(!stream.storyboard.unwrap().has_chapter_frames());
+
+        // A spec on another host never reaches the worker; playback is unaffected.
+        response["storyboards"]["playerStoryboardSpecRenderer"]["spec"] =
+            json!("https://evil.example/sb/fixture0001/L$L/$N.jpg?x|160#90#30#5#5#2000#M$M#rs$x");
+        let stream = parse_player_reply(&response, id, url).unwrap();
+        assert!(stream.storyboard.is_none());
+        assert_eq!(stream.duration, Some(60.0));
     }
 
     #[test]

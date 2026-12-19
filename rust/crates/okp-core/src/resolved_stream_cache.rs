@@ -227,6 +227,29 @@ mod tests {
         assert!(cache.youtube_page(watch, "best", NOW + 60).is_none());
     }
 
+    /// #1357: a page opened again from the cache keeps its hover storyboard.
+    #[test]
+    fn a_cached_stream_keeps_its_storyboard() {
+        let mut cache = ResolvedStreamCache::default();
+        let mut kept = stream(&googlevideo(NOW + 6 * 3600), None);
+        let page = "https://youtu.be/Tai4Dh1suDY";
+        kept.storyboard = crate::youtube_storyboard::Storyboard::parse_innertube_spec(
+            page,
+            "https://i.ytimg.com/sb/Tai4Dh1suDY/storyboard3_L$L/$N.jpg?sqp=x|160#90#25#5#5#2000#M$M#rs$s",
+            Some(50.0),
+        );
+        assert!(kept.storyboard.is_some());
+        cache.insert(page, "best", kept.clone(), NOW);
+        let again = cache
+            .get(
+                "https://www.youtube.com/watch?v=Tai4Dh1suDY",
+                "best",
+                NOW + 1,
+            )
+            .unwrap();
+        assert_eq!(again.storyboard, kept.storyboard);
+    }
+
     #[test]
     fn every_url_shape_of_one_youtube_video_shares_an_entry() {
         let mut cache = ResolvedStreamCache::default();
