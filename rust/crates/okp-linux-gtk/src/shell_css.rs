@@ -18,7 +18,7 @@ pub(crate) const SHELL_CSS: &str = "
         flowbox.okp-start-tiles > flowboxchild { min-width: 220px; }
         flowbox.okp-start-tiles.is-compact > flowboxchild { min-width: 200px; }
         button.okp-start-tile {
-            min-height: 132px; padding: 20px 20px 18px 20px; border-radius: 14px;
+            min-height: 120px; padding: 20px 20px 18px 20px; border-radius: 14px;
             border: 1px solid transparent; box-shadow: none;
             transition: background-color 140ms ease, border-color 140ms ease;
         }
@@ -118,15 +118,17 @@ pub(crate) const SHELL_CSS: &str = "
         /* The album hero keeps its cover as a soft field instead of a faint copy of the art. */
         .okp-music-hero-backdrop { filter: blur(40px); opacity: 0.34; }
 
+        /* Two-line queue titles get room above and below. */
+        button.okp-music-queue-row { padding-top: 5px; padding-bottom: 5px; }
+
         /* Chapters and Up Next drawer. */
         .okp-chapter-row .okp-up-next-file { font-size: 13.5px; }
-        .okp-up-next-list row.okp-add-files-row {
-            min-height: 40px; margin: 8px 6px; border-style: solid; border-width: 1px;
-            background: transparent; font-weight: 600;
+        .okp-up-next-list row.okp-add-files-row { min-height: 40px; margin: 8px 6px; font-weight: 600; }
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-add-files-row {
+            background: transparent; border-color: @okp_light_border_subtle;
         }
-        .is-light .okp-up-next-list row.okp-add-files-row { border-color: @okp_light_border_subtle; }
-        .okp-root.is-dark .okp-up-next-list row.okp-add-files-row {
-            border-color: alpha(@okp_dark_text, 0.12); color: @okp_dark_text;
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row {
+            background: transparent; border-color: alpha(@okp_dark_text, 0.12);
         }
 
         /* Settings framed by the desktop: the rail opens with its own heading. */

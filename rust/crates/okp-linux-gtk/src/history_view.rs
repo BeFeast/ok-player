@@ -763,12 +763,17 @@ pub(crate) fn start_action_tiles(
             },
             if compact { 12 } else { 14 },
         );
+        body.set_valign(gtk::Align::Center);
         let badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         badge.add_css_class("okp-start-tile-icon");
         badge.set_halign(gtk::Align::Start);
         badge.set_valign(gtk::Align::Center);
         let edge = if compact { 36 } else { 44 };
         badge.set_size_request(edge, edge);
+        // The glyph expands inside the badge; the badge itself must not take the tile's
+        // spare room, or the text drifts away from its icon.
+        badge.set_hexpand(false);
+        badge.set_vexpand(false);
         let icon = gtk::Image::from_icon_name(icon_name);
         icon.set_pixel_size(if compact { 17 } else { 20 });
         icon.set_hexpand(true);
@@ -807,6 +812,48 @@ pub(crate) fn start_action_tiles(
         });
         tiles.append(&button);
     }
+    // Four tiles in a row or two rows of two: never three and an orphan. The choice follows
+    // the scrolled page around the tiles, whose width does not depend on the tiles.
+    let min_tile = if compact { 200 } else { 220 };
+    let spacing = tiles.column_spacing();
+    let fit = move |tiles: &gtk::FlowBox, page_width: i32| {
+        let columns =
+            okp_core::shell_layout::start_tile_columns(page_width - 112, min_tile, spacing);
+        if tiles.max_children_per_line() != columns {
+            tiles.set_min_children_per_line(columns);
+            tiles.set_max_children_per_line(columns);
+        }
+        if !compact {
+            // A wide page gives the tiles its width, up to a readable size.
+            let width =
+                okp_core::shell_layout::start_tile_width(page_width - 112, columns, spacing);
+            let mut child = tiles.first_child();
+            while let Some(slot) = child {
+                child = slot.next_sibling();
+                if let Some(tile) = slot.first_child()
+                    && tile.width_request() != width
+                {
+                    tile.set_width_request(width);
+                }
+            }
+        }
+    };
+    tiles.connect_map(move |tiles| {
+        let Some(page) = tiles
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        else {
+            return;
+        };
+        fit(tiles, page.width());
+        let weak = tiles.downgrade();
+        page.hadjustment()
+            .connect_page_size_notify(move |adjustment| {
+                if let Some(tiles) = weak.upgrade() {
+                    fit(&tiles, adjustment.page_size() as i32);
+                }
+            });
+    });
     // A FlowBox child is focusable on its own; leave focus and activation to the buttons.
     let mut child = tiles.first_child();
     while let Some(widget) = child {
@@ -3230,8 +3277,10 @@ fn history_empty_page(
     let card = history_empty_state(cleared);
     card.add_css_class("is-roomy");
     page.append(&card);
-    let tiles = start_action_tiles(surface, parent, state, status_toast, false);
-    tiles.set_halign(gtk::Align::Center);
+    let tiles = start_action_tiles(surface, parent, state, status_toast, true);
+    tiles.set_halign(gtk::Align::Fill);
+    tiles.set_margin_start(24);
+    tiles.set_margin_end(24);
     page.append(&tiles);
     page
 }

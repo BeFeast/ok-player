@@ -1099,15 +1099,97 @@ pub(crate) fn settings_volume_row(state: Rc<RefCell<PlayerState>>) -> gtk::Box {
     scale.set_value(current_volume);
     scale.add_css_class("okp-settings-scale");
 
+    // Like the player's own volume control, the number appears only while the row is
+    // pointed at, the slider has keyboard focus or the level is changing.
+    value.set_opacity(0.0);
+    let readout = VolumeReadoutVisibility::new(&value);
+    let motion = gtk::EventControllerMotion::new();
+    {
+        let readout = Rc::clone(&readout);
+        motion.connect_enter(move |_, _, _| readout.set_hovered(true));
+    }
+    {
+        let readout = Rc::clone(&readout);
+        motion.connect_leave(move |_| readout.set_hovered(false));
+    }
+    row.add_controller(motion);
+    let focus = gtk::EventControllerFocus::new();
+    {
+        let readout = Rc::clone(&readout);
+        focus.connect_enter(move |_| readout.set_focused(true));
+    }
+    {
+        let readout = Rc::clone(&readout);
+        focus.connect_leave(move |_| readout.set_focused(false));
+    }
+    scale.add_controller(focus);
+
     let value_label = value.clone();
     scale.connect_change_value(move |_, _, volume| {
         value_label.set_text(&format!("{volume:.0}%"));
+        readout.pulse();
         set_volume_from_ui(&state, volume);
         glib::Propagation::Proceed
     });
     row.append(&scale);
 
     row
+}
+
+/// When the Settings volume number shows: hover, focus, or for a moment after a change.
+struct VolumeReadoutVisibility {
+    value: gtk::Label,
+    hovered: Cell<bool>,
+    focused: Cell<bool>,
+    hide: RefCell<Option<glib::SourceId>>,
+}
+
+impl VolumeReadoutVisibility {
+    fn new(value: &gtk::Label) -> Rc<Self> {
+        Rc::new(Self {
+            value: value.clone(),
+            hovered: Cell::new(false),
+            focused: Cell::new(false),
+            hide: RefCell::new(None),
+        })
+    }
+
+    fn set_hovered(self: &Rc<Self>, hovered: bool) {
+        self.hovered.set(hovered);
+        self.sync(false);
+    }
+
+    fn set_focused(self: &Rc<Self>, focused: bool) {
+        self.focused.set(focused);
+        self.sync(false);
+    }
+
+    fn pulse(self: &Rc<Self>) {
+        self.sync(true);
+    }
+
+    fn sync(self: &Rc<Self>, changed: bool) {
+        if let Some(source) = self.hide.borrow_mut().take() {
+            source.remove();
+        }
+        let held = self.hovered.get() || self.focused.get();
+        self.value
+            .set_opacity(if held || changed { 1.0 } else { 0.0 });
+        if changed && !held {
+            let me = Rc::downgrade(self);
+            *self.hide.borrow_mut() = Some(glib::timeout_add_local_once(
+                Duration::from_millis(1200),
+                move || {
+                    if let Some(me) = me.upgrade() {
+                        me.hide.borrow_mut().take();
+                        if !me.hovered.get() && !me.focused.get() {
+                            me.value.set_opacity(0.0);
+                        }
+                    }
+                },
+            ));
+        }
+    }
 }
 
 pub(crate) fn settings_audio_normalization_row(
@@ -2859,4 +2941,98 @@ pub(crate) fn settings_value_row_with_label(label: &str, value: &str) -> (gtk::B
     row.append(&value);
 
     (row, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_label(root: &gtk::Widget, class: &str) -> Option<gtk::Label> {
+        let mut stack = vec![root.clone()];
+        while let Some(widget) = stack.pop() {
+            if widget.has_css_class(class)
+                && let Ok(label) = widget.clone().downcast::<gtk::Label>()
+            {
+                return Some(label);
+            }
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                child = next.next_sibling();
+                stack.push(next);
+            }
+        }
+        None
+    }
+
+    fn emit_motion(row: &gtk::Box, signal: &str) {
+        let controllers = row.observe_controllers();
+        for index in 0..controllers.n_items() {
+            if let Some(motion) = controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerMotion>()
+            {
+                if signal == "enter" {
+                    motion.emit_by_name::<()>("enter", &[&2.0f64, &2.0f64]);
+                } else {
+                    motion.emit_by_name::<()>("leave", &[]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_settings_volume_number_shows_only_while_pointed_at() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+                ..PlayerState::default()
+            }));
+            let row = settings_volume_row(state);
+            let value = find_label(row.upcast_ref(), "okp-info-value").expect("volume number");
+            assert_eq!(
+                value.opacity(),
+                0.0,
+                "a number at rest on the Settings page"
+            );
+            emit_motion(&row, "enter");
+            assert_eq!(value.opacity(), 1.0);
+            emit_motion(&row, "leave");
+            assert_eq!(
+                value.opacity(),
+                0.0,
+                "no number left behind after the pointer"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_settings_volume_number_follows_focus_and_fades_after_a_change() {
+        crate::tests::on_gtk_thread(|| {
+            let value = gtk::Label::new(Some("40%"));
+            value.set_opacity(0.0);
+            let readout = VolumeReadoutVisibility::new(&value);
+            readout.set_focused(true);
+            assert_eq!(value.opacity(), 1.0);
+            readout.set_focused(false);
+            assert_eq!(value.opacity(), 0.0);
+            readout.pulse();
+            assert_eq!(value.opacity(), 1.0, "a change shows the new level");
+            let context = glib::MainContext::default();
+            let until = std::time::Instant::now() + Duration::from_millis(1600);
+            while std::time::Instant::now() < until {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                value.opacity(),
+                0.0,
+                "the number fades once the change settles"
+            );
+        });
+    }
 }
