@@ -22,6 +22,14 @@ pub(crate) const MEDIA_THUMB_HEIGHT: i32 = 54;
 const CONTINUE_CARD_WIDTH: i32 = 224;
 const CONTINUE_CARD_HEIGHT: i32 = 126;
 
+/// A title that may be a file name breaks between characters without a hyphen: an inserted
+/// hyphen reads as part of the name ("Filenam-e").
+pub(crate) fn break_without_hyphens(label: &gtk::Label) {
+    let attributes = pango::AttrList::new();
+    attributes.insert(pango::AttrInt::new_insert_hyphens(false));
+    label.set_attributes(Some(&attributes));
+}
+
 /// A song's cover, without the black bars it was fitted into 16:9 with, or `None` when the
 /// poster is a full frame (a film still, or a cover that already was 16:9).
 fn fitted_cover(poster: &Path) -> Option<gdk::Texture> {
@@ -689,6 +697,7 @@ fn continue_card(
     title.set_wrap_mode(pango::WrapMode::WordChar);
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
+    break_without_hyphens(&title);
     column.append(&title);
     let meta = gtk::Label::new(Some(&item_meta(item)));
     meta.add_css_class("okp-continue-card-meta");
@@ -734,6 +743,7 @@ fn recent_tile(
     title.set_wrap_mode(pango::WrapMode::WordChar);
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
+    break_without_hyphens(&title);
     text.append(&title);
     let meta = gtk::Label::new(Some(&item_meta(item)));
     meta.add_css_class("okp-recent-tile-meta");

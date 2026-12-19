@@ -1679,6 +1679,13 @@ fn history_row(
     button.set_size_request(-1, HISTORY_ROW_MIN_HEIGHT);
     button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
 
+    // One column: the title gets the row, the time joins the line under it and only the
+    // state stays on the right. Two columns of 104 pixels left a title 112 pixels at 440.
+    let narrow = history_is_narrow(if parent.width() > 0 {
+        parent.width()
+    } else {
+        parent.default_width()
+    });
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 14);
     let thumb = crate::home_view::media_thumb(
         item,
@@ -1704,12 +1711,20 @@ fn history_row(
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
     title.set_tooltip_text(Some(&item.title));
+    crate::home_view::break_without_hyphens(&title);
     text.append(&title);
+    let when = local_datetime(item.updated_at_unix)
+        .map(|value| history_format::when_label(value, fallback_local_datetime()))
+        .unwrap_or_else(|| "Opened previously".to_owned());
     // Where it came from and how long it runs: what tells two similar titles apart.
     let mut location_text = humanize_location(&item.path, &item.location);
     if item.duration.is_finite() && item.duration >= 1.0 {
         location_text.push_str("  ·  ");
         location_text.push_str(&okp_core::recents_shelf::runtime_label(item.duration));
+    }
+    if narrow {
+        location_text.push_str("  ·  ");
+        location_text.push_str(&when);
     }
     let location = gtk::Label::new(Some(&location_text));
     location.add_css_class("okp-history-row-location");
@@ -1723,16 +1738,15 @@ fn history_row(
     let right = gtk::Box::new(gtk::Orientation::Vertical, 5);
     right.set_halign(gtk::Align::End);
     right.set_valign(gtk::Align::Center);
-    right.set_size_request(HISTORY_METADATA_WIDTH, -1);
+    right.set_size_request(if narrow { -1 } else { HISTORY_METADATA_WIDTH }, -1);
     right.set_margin_end(36);
-    let when = local_datetime(item.updated_at_unix)
-        .map(|value| history_format::when_label(value, fallback_local_datetime()))
-        .unwrap_or_else(|| "Opened previously".to_owned());
-    let when = gtk::Label::new(Some(&when));
-    when.add_css_class("okp-history-row-when");
-    when.set_hexpand(true);
-    when.set_xalign(1.0);
-    right.append(&when);
+    if !narrow {
+        let when = gtk::Label::new(Some(&when));
+        when.add_css_class("okp-history-row-when");
+        when.set_hexpand(true);
+        when.set_xalign(1.0);
+        right.append(&when);
+    }
     match item.state_kind {
         // The media is gone: it cannot be resumed, only removed from History.
         _ if !row.available => {

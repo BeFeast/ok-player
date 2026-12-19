@@ -1859,6 +1859,7 @@ impl LibrarySurface {
         title.set_wrap_mode(pango::WrapMode::WordChar);
         title.set_lines(2);
         title.set_ellipsize(pango::EllipsizeMode::End);
+        crate::home_view::break_without_hyphens(&title);
         column.append(&title);
         let byline = match (&action, entry_year(entry)) {
             (_, _) if entry["artists"].is_array() => entry["artists"]
