@@ -130,14 +130,18 @@ impl UrlOpenStep {
     /// Human-readable label for this open stage, shared across shells (#1250).
     #[must_use]
     pub fn progress_label(self, attempt: Option<usize>, max_attempts: Option<usize>) -> String {
-        let (label, recovery) = self.label_and_recovery();
+        let (label, recovery) = self.label_and_recovery(attempt, max_attempts);
         match (recovery, attempt, max_attempts) {
             (true, Some(attempt), Some(max)) => format!("{label} (attempt {attempt} of {max})…"),
             _ => format!("{label}…"),
         }
     }
 
-    fn label_and_recovery(self) -> (&'static str, bool) {
+    fn label_and_recovery(
+        self,
+        attempt: Option<usize>,
+        max_attempts: Option<usize>,
+    ) -> (&'static str, bool) {
         match self {
             UrlOpenStep::Resolve {
                 access: AccessStep::Default,
@@ -157,6 +161,12 @@ impl UrlOpenStep {
             UrlOpenStep::Resolve {
                 access: AccessStep::PoToken,
             } => ("Trying with YouTube verification", true),
+            // A connected account uses its saved session on the first and only
+            // attempt. Only a later fallback is a recovery step.
+            UrlOpenStep::CheckingSignIn {}
+            | UrlOpenStep::Resolve {
+                access: AccessStep::SignedIn,
+            } if (attempt, max_attempts) == (Some(1), Some(1)) => ("Opening video", false),
             UrlOpenStep::CheckingSignIn {} => ("Checking your YouTube sign-in", true),
             UrlOpenStep::Resolve {
                 access: AccessStep::SignedIn,
@@ -169,7 +179,9 @@ impl UrlOpenStep {
 impl UrlOpenStatus {
     fn view(&self) -> UrlOpenView {
         let progress = &self.step.progress;
-        let (_, recovery) = progress.step.label_and_recovery();
+        let (_, recovery) = progress
+            .step
+            .label_and_recovery(progress.attempt, progress.max_attempts);
         let label = progress
             .step
             .progress_label(progress.attempt, progress.max_attempts);
@@ -593,6 +605,35 @@ mod tests {
                 path_bytes: None,
             }),
             ..SessionSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn connected_account_open_is_normal_progress_but_fallback_remains_visible() {
+        for step in [
+            UrlOpenStep::CheckingSignIn {},
+            UrlOpenStep::Resolve {
+                access: AccessStep::SignedIn,
+            },
+        ] {
+            let view_after_delay = |attempts| {
+                let mut timed = TimedUrlStep::new(42, step, Some(attempts));
+                timed.started -= std::time::Duration::from_secs(4);
+                UrlOpenStatus {
+                    step: timed,
+                    title: None,
+                    thumbnail_url: None,
+                }
+                .view()
+            };
+            let normal = view_after_delay((1, 1));
+            assert_eq!(normal.label, "Opening video…");
+            assert!(!normal.highlight);
+            assert_eq!(normal.progress.step, step);
+
+            let recovery = view_after_delay((4, 4));
+            assert!(recovery.label.contains("YouTube sign-in (attempt 4 of 4)"));
+            assert!(recovery.highlight);
         }
     }
 

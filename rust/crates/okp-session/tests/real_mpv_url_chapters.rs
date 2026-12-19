@@ -175,7 +175,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --dump-single-json)
             cat <<'JSON'
-{{"id":"fixture01","title":"Talk","is_live":false,"duration":4,"url":"http://127.0.0.1:{port}/talk.y4m",
+{{"id":"fixture01","title":"Talk","availability":"public","is_live":false,"duration":4,"url":"http://127.0.0.1:{port}/talk.y4m",
  "chapters":[{{"start_time":0,"title":"Night"}},{{"start_time":2,"title":"Day"}}]}}
 JSON
             exit 0 ;;

@@ -2,12 +2,14 @@
 //!
 //! Only a successful native download can be promoted. Pins protect files used by
 //! playback or export; filenames and partial directories remain cache-owned.
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,11 +17,20 @@ use sha2::{Digest, Sha256};
 use crate::media_download::{
     DownloadJobId, DownloadTarget, DownloadedMedia, validate_public_http_url,
 };
+use crate::replay_handoff::{
+    CachedMediaMetadata, ContainerVerifyError, FileRevision,
+    compute_content_fingerprint_and_revision_cancellable, durations_compatible,
+    file_revision_from_metadata, is_transient_verify_io_error, open_regular_nofollow,
+    verify_media_container_detailed,
+};
 use crate::url_resolver;
+use crate::youtube_access::youtube_video_id;
 
 pub const DEFAULT_REPLAY_CACHE_CAPACITY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const MIN_REPLAY_CACHE_CAPACITY_BYTES: u64 = 1;
 pub const MAX_REPLAY_CACHE_CAPACITY_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+
+const MAX_QUARANTINED_RECORDS: usize = 256;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
@@ -82,6 +93,60 @@ pub struct ReplayCacheStats {
     pub capacity_bytes: u64,
 }
 
+/// Monotonic version identity of one committed replay file, used to scope
+/// persistent quarantine tombstones without blocking newer re-downloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct QuarantineVersion {
+    pub generation: u64,
+    pub bytes: u64,
+    pub modified_ns: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionTrackRecord {
+    pub file: String,
+    pub extension: String,
+    pub byte_len: u64,
+    pub modified_ns: u64,
+    pub content_fingerprint: String,
+    pub file_revision: FileRevision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionTracks {
+    pub video: CompanionTrackRecord,
+    pub audio: CompanionTrackRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedCompanionTrack {
+    pub path: PathBuf,
+    pub extension: String,
+    pub byte_len: u64,
+    pub content_fingerprint: String,
+    pub file_revision: FileRevision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedCompanionTracks {
+    pub video: StagedCompanionTrack,
+    pub audio: StagedCompanionTrack,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedCompanionTrack {
+    pub path: PathBuf,
+    pub byte_len: u64,
+    pub content_fingerprint: String,
+    pub file_revision: FileRevision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedCompanionTracks {
+    pub video: PinnedCompanionTrack,
+    pub audio: PinnedCompanionTrack,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
     file: String,
@@ -90,13 +155,84 @@ struct Entry {
     modified_ns: u64,
     last_used: i64,
     #[serde(default)]
+    generation: u64,
+    #[serde(default)]
     format_selector: Option<String>,
+    #[serde(default)]
+    content_fingerprint: Option<String>,
+    #[serde(default)]
+    media_meta: Option<CachedMediaMetadata>,
+    #[serde(default)]
+    quarantined: bool,
+    #[serde(default)]
+    file_revision: Option<FileRevision>,
+    #[serde(default)]
+    companion_tracks: Option<CompanionTracks>,
+}
+
+impl Entry {
+    fn version(&self) -> QuarantineVersion {
+        QuarantineVersion {
+            generation: self.generation,
+            bytes: self.byte_len,
+            modified_ns: self.modified_ns,
+        }
+    }
+
+    fn total_bytes(&self) -> u64 {
+        let companion_bytes = self
+            .companion_tracks
+            .as_ref()
+            .map_or(0, |c| c.video.byte_len.saturating_add(c.audio.byte_len));
+        self.byte_len.saturating_add(companion_bytes)
+    }
+
+    fn all_files(&self) -> Vec<&str> {
+        let mut files = Vec::with_capacity(if self.companion_tracks.is_some() {
+            3
+        } else {
+            1
+        });
+        files.push(self.file.as_str());
+        if let Some(companions) = &self.companion_tracks {
+            files.push(companions.video.file.as_str());
+            files.push(companions.audio.file.as_str());
+        }
+        files
+    }
+
+    fn has_valid_file_names(&self) -> bool {
+        valid_name(&self.file)
+            && self.companion_tracks.as_ref().is_none_or(|c| {
+                valid_name(&c.video.file)
+                    && valid_name(&c.audio.file)
+                    && c.video.file != self.file
+                    && c.audio.file != self.file
+                    && c.video.file != c.audio.file
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QuarantinedRecord {
+    canonical_source_key: String,
+    #[serde(default)]
+    format_selector: Option<String>,
+    version: QuarantineVersion,
+    #[serde(default)]
+    quarantined_at_unix: i64,
+    #[serde(default)]
+    reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Index {
     version: u32,
     entries: BTreeMap<String, Entry>,
+    #[serde(default)]
+    next_generation: u64,
+    #[serde(default)]
+    quarantined: Vec<QuarantinedRecord>,
 }
 
 impl Default for Index {
@@ -104,6 +240,8 @@ impl Default for Index {
         Self {
             version: 1,
             entries: BTreeMap::new(),
+            next_generation: 0,
+            quarantined: Vec::new(),
         }
     }
 }
@@ -113,6 +251,7 @@ struct Inner {
     capacity: u64,
     index: Index,
     pins: BTreeMap<String, usize>,
+    retired_quarantined_files: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -123,17 +262,94 @@ pub struct ReplayCache {
 pub struct ReplayCachePin {
     inner: Arc<Mutex<Inner>>,
     file: String,
+    extra_files: Vec<String>,
+    released: bool,
+}
+
+impl ReplayCachePin {
+    fn release_under_lock(&mut self, inner: &mut Inner) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut zeroed_files = Vec::new();
+        for name in std::iter::once(&self.file).chain(self.extra_files.iter()) {
+            if let Some(count) = inner.pins.get_mut(name) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    inner.pins.remove(name);
+                    zeroed_files.push(name.clone());
+                }
+            }
+        }
+        if zeroed_files.is_empty() {
+            return;
+        }
+        let doomed_keys: Vec<String> = inner
+            .index
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.quarantined
+                    && !is_entry_pinned(inner, e)
+                    && e.all_files()
+                        .into_iter()
+                        .any(|f| zeroed_files.iter().any(|z| z == f))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let retired_files: Vec<String> = zeroed_files
+            .iter()
+            .filter(|f| inner.retired_quarantined_files.contains(f.as_str()))
+            .cloned()
+            .collect();
+        if !doomed_keys.is_empty() || !retired_files.is_empty() {
+            let previous_index = inner.index.clone();
+            let mut files_to_remove = Vec::new();
+            for key in &doomed_keys {
+                if let Some(removed) = inner.index.entries.remove(key) {
+                    for f in removed.all_files() {
+                        if !files_to_remove.iter().any(|existing| existing == f) {
+                            files_to_remove.push(f.to_owned());
+                        }
+                    }
+                }
+            }
+            if !doomed_keys.is_empty() && persist(inner).is_err() {
+                inner.index = previous_index;
+                return;
+            }
+            for retired in retired_files {
+                inner.retired_quarantined_files.remove(&retired);
+                if !files_to_remove.iter().any(|existing| existing == &retired) {
+                    files_to_remove.push(retired);
+                }
+            }
+            for file in files_to_remove {
+                let _ = fs::remove_file(inner.root.join("files").join(file));
+            }
+        }
+    }
+}
+
+impl fmt::Debug for ReplayCachePin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplayCachePin")
+            .field("file", &self.file)
+            .field("extra_files", &self.extra_files)
+            .field("released", &self.released)
+            .finish()
+    }
 }
 
 impl Drop for ReplayCachePin {
     fn drop(&mut self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = inner.pins.get_mut(&self.file) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                inner.pins.remove(&self.file);
-            }
+        if self.released {
+            return;
         }
+        let inner_arc = Arc::clone(&self.inner);
+        let mut inner = inner_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.release_under_lock(&mut inner);
     }
 }
 
@@ -143,6 +359,309 @@ pub struct AcquiredReplay {
     pub extension: String,
     pub byte_len: u64,
     pub pin: ReplayCachePin,
+}
+
+pub struct VerifiedReplay {
+    pub acquired: AcquiredReplay,
+    pub metadata: Option<CachedMediaMetadata>,
+    pub content_fingerprint: Option<String>,
+}
+
+/// O(1) pinned replay cache candidate ready for off-lock full-file integrity
+/// verification and player pre-probing without holding the cache mutex.
+#[derive(Debug)]
+pub struct PinnedReplayCandidate {
+    pub entry_key: String,
+    pub canonical_source_key: String,
+    pub path: PathBuf,
+    pub extension: String,
+    pub format_selector: Option<String>,
+    pub bytes: u64,
+    pub modified_ns: u64,
+    pub file_revision: FileRevision,
+    pub version: QuarantineVersion,
+    pub content_fingerprint: Option<String>,
+    pub metadata: Option<CachedMediaMetadata>,
+    pub companion_tracks: Option<PinnedCompanionTracks>,
+    pub pin: ReplayCachePin,
+}
+
+impl PinnedReplayCandidate {
+    /// Return the version key identifying this committed cache entry.
+    #[must_use]
+    pub fn version(&self) -> QuarantineVersion {
+        self.version
+    }
+
+    /// Convert an already-verified candidate into [`VerifiedReplay`] while
+    /// retaining its active [`ReplayCachePin`].
+    #[must_use]
+    pub fn into_verified(self) -> VerifiedReplay {
+        VerifiedReplay {
+            acquired: AcquiredReplay {
+                source_url: self.entry_key,
+                path: self.path,
+                extension: self.extension,
+                byte_len: self.bytes,
+                pin: self.pin,
+            },
+            metadata: self.metadata,
+            content_fingerprint: self.content_fingerprint,
+        }
+    }
+}
+
+/// Outcome of verifying a pinned replay candidate outside the cache mutex.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayIntegrityVerdict {
+    Verified,
+    Cancelled,
+    CorruptOrInvalid(String),
+    TransientIo(String),
+}
+
+fn validate_candidate_metadata_policy(
+    entry_key: &str,
+    canonical_source_key: &str,
+    content_fingerprint: Option<&str>,
+    metadata: Option<&CachedMediaMetadata>,
+) -> Result<(), &'static str> {
+    let expected_youtube_id =
+        youtube_video_id(entry_key).or_else(|| youtube_video_id(canonical_source_key));
+    if let Some(expected_id) = expected_youtube_id {
+        if content_fingerprint.is_none_or(|fp| fp.is_empty()) {
+            return Err("YouTube cached replay is missing content fingerprint");
+        }
+        let Some(meta) = metadata else {
+            return Err("YouTube cached replay is missing metadata");
+        };
+        if !meta.container_verified {
+            return Err("YouTube cached replay container is not verified");
+        }
+        if meta.video_id.as_deref() != Some(expected_id.as_str()) {
+            return Err("YouTube cached replay video_id mismatch");
+        }
+        if meta.availability.as_deref() != Some("public") {
+            return Err("YouTube cached replay availability is not public");
+        }
+        let Some(verified_ms) = meta.verified_duration_ms.filter(|&ms| ms > 0) else {
+            return Err("YouTube cached replay is missing verified duration");
+        };
+        if let Some(declared_ms) = meta.duration_ms.filter(|&ms| ms > 0)
+            && !durations_compatible(declared_ms as f64 / 1000.0, verified_ms as f64 / 1000.0)
+        {
+            return Err("YouTube cached replay verified duration mismatches declared duration");
+        }
+        if meta.has_video != Some(true) && meta.has_audio != Some(true) {
+            return Err("YouTube cached replay has no verified audio or video streams");
+        }
+        if meta.has_audio != Some(false) && meta.audio_tracks.is_empty() {
+            return Err("YouTube cached replay is missing verified audio track descriptors");
+        }
+        return Ok(());
+    }
+
+    if let Some(meta) = metadata {
+        if let Some(avail) = meta.availability.as_deref()
+            && avail != "public"
+        {
+            return Err("cached replay availability is not public");
+        }
+        if let (Some(declared_ms), Some(verified_ms)) = (
+            meta.duration_ms.filter(|&ms| ms > 0),
+            meta.verified_duration_ms.filter(|&ms| ms > 0),
+        ) && !durations_compatible(declared_ms as f64 / 1000.0, verified_ms as f64 / 1000.0)
+        {
+            return Err("cached replay verified duration mismatches declared duration");
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_track_file_integrity(
+    path: &Path,
+    expected_revision: FileRevision,
+    expected_bytes: u64,
+    expected_modified_ns: u64,
+    expected_fingerprint: Option<&str>,
+    require_container_verification: bool,
+    label: &str,
+    cancelled: &AtomicBool,
+) -> Option<ReplayIntegrityVerdict> {
+    if cancelled.load(Ordering::Acquire) {
+        return Some(ReplayIntegrityVerdict::Cancelled);
+    }
+
+    let file = match open_regular_nofollow(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Some(ReplayIntegrityVerdict::CorruptOrInvalid(format!(
+                "{label} file is missing"
+            )));
+        }
+        Err(err) if is_transient_verify_io_error(&err) => {
+            return Some(ReplayIntegrityVerdict::TransientIo(err.to_string()));
+        }
+        Err(err) => {
+            return Some(ReplayIntegrityVerdict::CorruptOrInvalid(err.to_string()));
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) if is_transient_verify_io_error(&err) => {
+            return Some(ReplayIntegrityVerdict::TransientIo(err.to_string()));
+        }
+        Err(err) => {
+            return Some(ReplayIntegrityVerdict::CorruptOrInvalid(err.to_string()));
+        }
+    };
+
+    if !meta.file_type().is_file() {
+        return Some(ReplayIntegrityVerdict::CorruptOrInvalid(format!(
+            "{label} target is not a regular file"
+        )));
+    }
+    if file_revision_from_metadata(&meta) != expected_revision
+        || meta.len() != expected_bytes
+        || modified_ns(&meta) != expected_modified_ns
+    {
+        return Some(ReplayIntegrityVerdict::CorruptOrInvalid(format!(
+            "{label} file revision changed"
+        )));
+    }
+    drop(file);
+
+    if let Some(expected_fp) = expected_fingerprint {
+        if expected_fp.is_empty() {
+            return Some(ReplayIntegrityVerdict::CorruptOrInvalid(format!(
+                "{label} is missing content fingerprint"
+            )));
+        }
+        match compute_content_fingerprint_and_revision_cancellable(path, cancelled) {
+            Ok((actual_fp, read_rev)) => {
+                if actual_fp != expected_fp || read_rev != expected_revision {
+                    return Some(ReplayIntegrityVerdict::CorruptOrInvalid(format!(
+                        "{label} content fingerprint or revision mismatch"
+                    )));
+                }
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::Interrupted
+                    && cancelled.load(Ordering::Acquire) =>
+            {
+                return Some(ReplayIntegrityVerdict::Cancelled);
+            }
+            Err(err) if is_transient_verify_io_error(&err) => {
+                return Some(ReplayIntegrityVerdict::TransientIo(err.to_string()));
+            }
+            Err(err) => {
+                return Some(ReplayIntegrityVerdict::CorruptOrInvalid(err.to_string()));
+            }
+        }
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        return Some(ReplayIntegrityVerdict::Cancelled);
+    }
+
+    if require_container_verification {
+        match verify_media_container_detailed(path) {
+            Ok(kind) => {
+                if !kind.supports_mid_session_handoff() {
+                    return Some(ReplayIntegrityVerdict::CorruptOrInvalid(format!(
+                        "{label} container does not support mid-session handoff"
+                    )));
+                }
+            }
+            Err(ContainerVerifyError::Io(err))
+                if err.kind() == io::ErrorKind::Interrupted
+                    && cancelled.load(Ordering::Acquire) =>
+            {
+                return Some(ReplayIntegrityVerdict::Cancelled);
+            }
+            Err(ContainerVerifyError::Io(err)) if is_transient_verify_io_error(&err) => {
+                return Some(ReplayIntegrityVerdict::TransientIo(err.to_string()));
+            }
+            Err(ContainerVerifyError::Io(err)) => {
+                return Some(ReplayIntegrityVerdict::CorruptOrInvalid(err.to_string()));
+            }
+            Err(ContainerVerifyError::Structural(err)) => {
+                return Some(ReplayIntegrityVerdict::CorruptOrInvalid(err.to_string()));
+            }
+        }
+    }
+
+    None
+}
+
+/// Verify a [`PinnedReplayCandidate`] off-lock using non-following open, live
+/// descriptor [`FileRevision`], metadata policy checks, full-file streaming
+/// SHA-256 (when `content_fingerprint` is present), and structural container
+/// parsing (when `metadata.container_verified` is true).
+///
+/// Distinguishes genuine missing/tampered/corrupt media from cancellation and
+/// transient OS/I/O errors so valid entries are never evicted on transient
+/// resource or filesystem hiccups.
+#[must_use]
+pub fn verify_pinned_candidate(
+    candidate: &PinnedReplayCandidate,
+    cancelled: &AtomicBool,
+) -> ReplayIntegrityVerdict {
+    if cancelled.load(Ordering::Acquire) {
+        return ReplayIntegrityVerdict::Cancelled;
+    }
+
+    if let Err(reason) = validate_candidate_metadata_policy(
+        &candidate.entry_key,
+        &candidate.canonical_source_key,
+        candidate.content_fingerprint.as_deref(),
+        candidate.metadata.as_ref(),
+    ) {
+        return ReplayIntegrityVerdict::CorruptOrInvalid(reason.to_owned());
+    }
+
+    if let Some(err_verdict) = verify_track_file_integrity(
+        &candidate.path,
+        candidate.file_revision,
+        candidate.bytes,
+        candidate.modified_ns,
+        candidate.content_fingerprint.as_deref(),
+        candidate
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m.container_verified),
+        "cached replay",
+        cancelled,
+    ) {
+        return err_verdict;
+    }
+
+    if let Some(companions) = &candidate.companion_tracks {
+        for (label, track) in [
+            ("cached companion video", &companions.video),
+            ("cached companion audio", &companions.audio),
+        ] {
+            if let Some(err_verdict) = verify_track_file_integrity(
+                &track.path,
+                track.file_revision,
+                track.byte_len,
+                track.file_revision.modified_ns,
+                Some(track.content_fingerprint.as_str()),
+                true,
+                label,
+                cancelled,
+            ) {
+                return err_verdict;
+            }
+        }
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        return ReplayIntegrityVerdict::Cancelled;
+    }
+
+    ReplayIntegrityVerdict::Verified
 }
 
 pub struct ReplayCacheStaging {
@@ -193,13 +712,22 @@ impl ReplayCache {
         let root = root.into();
         fs::create_dir_all(&root)?;
         let root = fs::canonicalize(root)?;
-        fs::create_dir_all(root.join("files"))?;
-        fs::create_dir_all(root.join("staging"))?;
-        let index = match fs::read(root.join("index.json")) {
-            Ok(bytes) => serde_json::from_slice::<Index>(&bytes)
-                .ok()
-                .filter(|i| i.version == 1)
-                .unwrap_or_default(),
+        set_unix_mode(&root, 0o700)?;
+        let files_dir = root.join("files");
+        fs::create_dir_all(&files_dir)?;
+        set_unix_mode(&files_dir, 0o700)?;
+        let staging_dir = root.join("staging");
+        fs::create_dir_all(&staging_dir)?;
+        set_unix_mode(&staging_dir, 0o700)?;
+        let index_path = root.join("index.json");
+        let index = match fs::read(&index_path) {
+            Ok(bytes) => {
+                set_unix_mode(&index_path, 0o600)?;
+                serde_json::from_slice::<Index>(&bytes)
+                    .ok()
+                    .filter(|i| i.version == 1)
+                    .unwrap_or_default()
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Index::default(),
             Err(e) => return Err(e),
         };
@@ -208,11 +736,16 @@ impl ReplayCache {
             capacity: capacity_bytes,
             index,
             pins: BTreeMap::new(),
+            retired_quarantined_files: BTreeSet::new(),
         };
         inner
             .index
             .entries
-            .retain(|_, entry| valid_name(&entry.file));
+            .retain(|_, entry| entry.has_valid_file_names());
+        let max_gen = max_known_generation(&inner.index);
+        if inner.index.next_generation < max_gen {
+            inner.index.next_generation = max_gen;
+        }
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
         })
@@ -239,8 +772,8 @@ impl ReplayCache {
             .index
             .entries
             .values()
-            .filter(|e| inner.pins.contains_key(&e.file))
-            .map(|e| e.byte_len)
+            .filter(|e| is_entry_pinned(&inner, e))
+            .map(Entry::total_bytes)
             .sum::<u64>();
         let staged = owned_bytes(&inner.root.join("staging"))?;
         let available = inner.capacity.saturating_sub(pinned).saturating_sub(staged);
@@ -260,6 +793,10 @@ impl ReplayCache {
             &key[..16]
         ));
         fs::create_dir(&directory)?;
+        if let Err(err) = set_unix_mode(&directory, 0o700) {
+            let _ = fs::remove_dir_all(&directory);
+            return Err(err);
+        }
         Ok(ReplayCacheStaging {
             root: inner.root.clone(),
             directory,
@@ -274,6 +811,54 @@ impl ReplayCache {
         staging: ReplayCacheStaging,
         media: DownloadedMedia,
         now_unix: i64,
+    ) -> io::Result<ReplayCacheCommit> {
+        self.complete_download_with_metadata(staging, media, now_unix, None, None)
+    }
+
+    pub fn complete_download_with_metadata(
+        &self,
+        staging: ReplayCacheStaging,
+        media: DownloadedMedia,
+        now_unix: i64,
+        content_fingerprint: Option<String>,
+        media_meta: Option<CachedMediaMetadata>,
+    ) -> io::Result<ReplayCacheCommit> {
+        self.commit_with_metadata_and_companions(
+            staging,
+            media,
+            now_unix,
+            content_fingerprint,
+            media_meta,
+            None,
+        )
+    }
+
+    pub fn commit_with_metadata(
+        &self,
+        staging: ReplayCacheStaging,
+        media: DownloadedMedia,
+        now_unix: i64,
+        content_fingerprint: Option<String>,
+        media_meta: Option<CachedMediaMetadata>,
+    ) -> io::Result<ReplayCacheCommit> {
+        self.commit_with_metadata_and_companions(
+            staging,
+            media,
+            now_unix,
+            content_fingerprint,
+            media_meta,
+            None,
+        )
+    }
+
+    pub fn commit_with_metadata_and_companions(
+        &self,
+        staging: ReplayCacheStaging,
+        media: DownloadedMedia,
+        now_unix: i64,
+        content_fingerprint: Option<String>,
+        media_meta: Option<CachedMediaMetadata>,
+        companions: Option<StagedCompanionTracks>,
     ) -> io::Result<ReplayCacheCommit> {
         media.validate().map_err(|e| invalid(&e.to_string()))?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,6 +876,25 @@ impl ReplayCache {
         if source.parent() != Some(staging.directory.as_path()) {
             return Err(invalid("completed media is outside staging"));
         }
+
+        let validated_companions = if let Some(staged) = companions {
+            let v_source = validate_staged_companion(&staged.video, &staging.directory)?;
+            let a_source = validate_staged_companion(&staged.audio, &staging.directory)?;
+            if v_source == source || a_source == source || v_source == a_source {
+                return Err(invalid("staged companion paths must be distinct"));
+            }
+            let combined_len = media
+                .byte_len
+                .saturating_add(staged.video.byte_len)
+                .saturating_add(staged.audio.byte_len);
+            if combined_len > staging.max_bytes {
+                return Err(invalid("completed media size is invalid"));
+            }
+            Some((staged, v_source, a_source))
+        } else {
+            None
+        };
+
         let mut eviction_urls = Vec::new();
         let total = owned_bytes(&inner.root.join("files"))?
             .saturating_add(owned_bytes(&inner.root.join("staging"))?);
@@ -299,7 +903,7 @@ impl ReplayCache {
             if required == 0 {
                 break;
             }
-            let bytes = inner.index.entries.get(&url).map_or(0, |e| e.byte_len);
+            let bytes = inner.index.entries.get(&url).map_or(0, Entry::total_bytes);
             eviction_urls.push(url);
             required = required.saturating_sub(bytes);
         }
@@ -307,34 +911,144 @@ impl ReplayCache {
             return Err(io::Error::other("cache capacity is exhausted"));
         }
         if let Some(old) = inner.index.entries.get(&staging.source_url)
-            && inner.pins.contains_key(&old.file)
+            && !is_entry_quarantined(&inner, &staging.source_url, old)
+            && is_entry_pinned(&inner, old)
         {
             return Err(io::Error::other("existing replay is in use"));
         }
-        let name = format!(
-            "{}.{}",
-            staging.directory.file_name().unwrap().to_string_lossy(),
-            media.extension
-        );
-        let destination = inner.root.join("files").join(&name);
+
+        let stem = staging
+            .directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let files_dir = inner.root.join("files");
+        let name = format!("{stem}.{}", media.extension);
+        if !valid_name(&name) {
+            return Err(invalid("cache output filename is invalid"));
+        }
+        let destination = files_dir.join(&name);
         if destination.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "cache output exists",
             ));
         }
-        fs::rename(&source, &destination)?;
+
+        let companion_plan = if let Some((staged, v_source, a_source)) = validated_companions {
+            let v_name = format!("{stem}.video.{}", staged.video.extension);
+            let a_name = format!("{stem}.audio.{}", staged.audio.extension);
+            if !valid_name(&v_name)
+                || !valid_name(&a_name)
+                || v_name == name
+                || a_name == name
+                || v_name == a_name
+            {
+                return Err(invalid("companion output filename is invalid"));
+            }
+            let v_dest = files_dir.join(&v_name);
+            let a_dest = files_dir.join(&a_name);
+            if v_dest.exists() || a_dest.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "companion cache output exists",
+                ));
+            }
+            Some((staged, v_source, v_name, v_dest, a_source, a_name, a_dest))
+        } else {
+            None
+        };
+
+        let mut promoted_paths = Vec::new();
+        let committed_rev = match promote_staged_file(&source, &destination, &mut promoted_paths) {
+            Ok(rev) => rev,
+            Err(err) => {
+                rollback_promoted_files(promoted_paths);
+                return Err(err);
+            }
+        };
+
+        let companion_records =
+            if let Some((staged, v_source, v_name, v_dest, a_source, a_name, a_dest)) =
+                companion_plan
+            {
+                let v_rev = match promote_staged_file(&v_source, &v_dest, &mut promoted_paths) {
+                    Ok(rev) if rev == staged.video.file_revision => rev,
+                    Ok(_) => {
+                        rollback_promoted_files(promoted_paths);
+                        return Err(invalid("video companion revision changed during commit"));
+                    }
+                    Err(err) => {
+                        rollback_promoted_files(promoted_paths);
+                        return Err(err);
+                    }
+                };
+                let a_rev = match promote_staged_file(&a_source, &a_dest, &mut promoted_paths) {
+                    Ok(rev) if rev == staged.audio.file_revision => rev,
+                    Ok(_) => {
+                        rollback_promoted_files(promoted_paths);
+                        return Err(invalid("audio companion revision changed during commit"));
+                    }
+                    Err(err) => {
+                        rollback_promoted_files(promoted_paths);
+                        return Err(err);
+                    }
+                };
+                Some(CompanionTracks {
+                    video: CompanionTrackRecord {
+                        file: v_name,
+                        extension: staged.video.extension,
+                        byte_len: v_rev.len,
+                        modified_ns: v_rev.modified_ns,
+                        content_fingerprint: staged.video.content_fingerprint,
+                        file_revision: v_rev,
+                    },
+                    audio: CompanionTrackRecord {
+                        file: a_name,
+                        extension: staged.audio.extension,
+                        byte_len: a_rev.len,
+                        modified_ns: a_rev.modified_ns,
+                        content_fingerprint: staged.audio.content_fingerprint,
+                        file_revision: a_rev,
+                    },
+                })
+            } else {
+                None
+            };
+
+        let next_gen = inner
+            .index
+            .next_generation
+            .max(max_known_generation(&inner.index))
+            .saturating_add(1);
         let entry = Entry {
             file: name,
             extension: media.extension,
-            byte_len: media.byte_len,
-            modified_ns: modified_ns(&metadata),
+            byte_len: committed_rev.len,
+            modified_ns: committed_rev.modified_ns,
             last_used: now_unix,
+            generation: next_gen,
             format_selector: staging.format_selector.clone(),
+            content_fingerprint,
+            media_meta,
+            quarantined: false,
+            file_revision: Some(committed_rev),
+            companion_tracks: companion_records,
         };
+        let new_version = entry.version();
+        let canonical_key = replay_source_key(&staging.source_url);
         // Persist the complete replacement index before reclaiming old media.
         // A failed promotion must leave previously usable replays intact.
         let previous_index = inner.index.clone();
+        inner.index.next_generation = next_gen;
+        inner.index.quarantined.retain(|rec| {
+            !(rec.canonical_source_key == canonical_key
+                && (staging.format_selector.is_none()
+                    || rec.format_selector.is_none()
+                    || rec.format_selector.as_deref() == staging.format_selector.as_deref())
+                && rec.version != new_version)
+        });
         let evicted = eviction_urls.len();
         let mut retired = eviction_urls
             .into_iter()
@@ -349,11 +1063,17 @@ impl ReplayCache {
         }
         if let Err(error) = persist(&inner) {
             inner.index = previous_index;
-            let _ = fs::remove_file(&destination);
+            rollback_promoted_files(promoted_paths);
             return Err(error);
         }
         for old in retired {
-            let _ = fs::remove_file(inner.root.join("files").join(old.file));
+            for old_file in old.all_files() {
+                if inner.pins.contains_key(old_file) {
+                    inner.retired_quarantined_files.insert(old_file.to_owned());
+                } else {
+                    let _ = fs::remove_file(inner.root.join("files").join(old_file));
+                }
+            }
         }
         Ok(ReplayCacheCommit {
             path: destination,
@@ -370,6 +1090,326 @@ impl ReplayCache {
         Ok(())
     }
 
+    /// Acquire an O(1) active [`ReplayCachePin`] for `(source_url, format_selector)`
+    /// after verifying entry presence, quarantine status, metadata policy,
+    /// format selector, regular-file `lstat`, and [`FileRevision`], without reading
+    /// file contents or computing SHA-256 under lock.
+    ///
+    /// Transient `lstat` I/O errors return `Err` without removing the cache entry.
+    pub fn pin_for_verification(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+    ) -> io::Result<Option<PinnedReplayCandidate>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry_key) = lookup_entry_key(&inner, source_url) else {
+            return Ok(None);
+        };
+        let Some(entry) = inner.index.entries.get(&entry_key).cloned() else {
+            return Ok(None);
+        };
+        if entry.format_selector.as_deref() != format_selector {
+            return Ok(None);
+        }
+        if is_entry_quarantined(&inner, &entry_key, &entry) {
+            return Ok(None);
+        }
+        let canonical_source_key = replay_source_key(&entry_key);
+        if validate_candidate_metadata_policy(
+            &entry_key,
+            &canonical_source_key,
+            entry.content_fingerprint.as_deref(),
+            entry.media_meta.as_ref(),
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let files_dir = inner.root.join("files");
+        let Some((path, live_rev)) = entry_file_matches_lstat(
+            &files_dir,
+            &entry.file,
+            entry.byte_len,
+            entry.modified_ns,
+            entry.file_revision,
+        )?
+        else {
+            if !is_entry_pinned(&inner, &entry) {
+                remove_entry(&mut inner, &entry_key)?;
+                persist(&inner)?;
+            }
+            return Ok(None);
+        };
+
+        let mut extra_files = Vec::new();
+        let companion_tracks = if let Some(companions) = &entry.companion_tracks {
+            if !entry.has_valid_file_names()
+                || companions.video.content_fingerprint.is_empty()
+                || companions.audio.content_fingerprint.is_empty()
+            {
+                if !is_entry_pinned(&inner, &entry) {
+                    remove_entry(&mut inner, &entry_key)?;
+                    persist(&inner)?;
+                }
+                return Ok(None);
+            }
+            let Some((v_path, v_rev)) = entry_file_matches_lstat(
+                &files_dir,
+                &companions.video.file,
+                companions.video.byte_len,
+                companions.video.modified_ns,
+                Some(companions.video.file_revision),
+            )?
+            else {
+                if !is_entry_pinned(&inner, &entry) {
+                    remove_entry(&mut inner, &entry_key)?;
+                    persist(&inner)?;
+                }
+                return Ok(None);
+            };
+            let Some((a_path, a_rev)) = entry_file_matches_lstat(
+                &files_dir,
+                &companions.audio.file,
+                companions.audio.byte_len,
+                companions.audio.modified_ns,
+                Some(companions.audio.file_revision),
+            )?
+            else {
+                if !is_entry_pinned(&inner, &entry) {
+                    remove_entry(&mut inner, &entry_key)?;
+                    persist(&inner)?;
+                }
+                return Ok(None);
+            };
+            extra_files.push(companions.video.file.clone());
+            extra_files.push(companions.audio.file.clone());
+            Some(PinnedCompanionTracks {
+                video: PinnedCompanionTrack {
+                    path: v_path,
+                    byte_len: companions.video.byte_len,
+                    content_fingerprint: companions.video.content_fingerprint.clone(),
+                    file_revision: v_rev,
+                },
+                audio: PinnedCompanionTrack {
+                    path: a_path,
+                    byte_len: companions.audio.byte_len,
+                    content_fingerprint: companions.audio.content_fingerprint.clone(),
+                    file_revision: a_rev,
+                },
+            })
+        } else {
+            None
+        };
+
+        let version = entry.version();
+        for pinned_file in std::iter::once(&entry.file).chain(extra_files.iter()) {
+            *inner.pins.entry(pinned_file.clone()).or_default() += 1;
+        }
+        Ok(Some(PinnedReplayCandidate {
+            entry_key,
+            canonical_source_key,
+            path,
+            extension: entry.extension,
+            format_selector: entry.format_selector,
+            bytes: entry.byte_len,
+            modified_ns: entry.modified_ns,
+            file_revision: live_rev,
+            version,
+            content_fingerprint: entry.content_fingerprint,
+            metadata: entry.media_meta,
+            companion_tracks,
+            pin: ReplayCachePin {
+                inner: Arc::clone(&self.inner),
+                file: entry.file,
+                extra_files,
+                released: false,
+            },
+        }))
+    }
+
+    /// Open a pinned candidate's backing file without following symlinks and
+    /// validate its live descriptor [`FileRevision`] against `candidate.file_revision`.
+    pub fn open_pinned_for_read(&self, candidate: &PinnedReplayCandidate) -> io::Result<File> {
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if candidate.pin.released
+                || !inner.pins.contains_key(&candidate.pin.file)
+                || candidate
+                    .pin
+                    .extra_files
+                    .iter()
+                    .any(|f| !inner.pins.contains_key(f))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "replay candidate is not pinned",
+                ));
+            }
+            if let Some(entry) = inner.index.entries.get(&candidate.entry_key)
+                && is_entry_quarantined(&inner, &candidate.entry_key, entry)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pinned replay candidate is quarantined",
+                ));
+            }
+        }
+        let file = open_regular_nofollow(&candidate.path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file()
+            || file_revision_from_metadata(&meta) != candidate.file_revision
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pinned replay file revision mismatch",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// O(1) convenience wrapper for [`Self::pin_for_verification`] with `None` format selector.
+    pub fn acquire_pinned(&self, source_url: &str) -> io::Result<Option<PinnedReplayCandidate>> {
+        self.pin_for_verification(source_url, None)
+    }
+
+    /// O(1) convenience wrapper for [`Self::pin_for_verification`].
+    pub fn acquire_pinned_for_format(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+    ) -> io::Result<Option<PinnedReplayCandidate>> {
+        self.pin_for_verification(source_url, format_selector)
+    }
+
+    /// Record LRU `last_used` for a verified [`PinnedReplayCandidate`] and convert
+    /// it into [`VerifiedReplay`] while keeping its active cache pin.
+    pub fn confirm_verified(
+        &self,
+        candidate: PinnedReplayCandidate,
+        now_unix: i64,
+    ) -> io::Result<VerifiedReplay> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let Some(entry) = inner.index.entries.get(&candidate.entry_key) else {
+                return Err(invalid("pinned replay entry is missing from index"));
+            };
+            if entry.file != candidate.pin.file
+                || entry.byte_len != candidate.bytes
+                || entry.modified_ns != candidate.modified_ns
+                || entry.content_fingerprint != candidate.content_fingerprint
+                || entry.version() != candidate.version
+                || !companions_match_entry(&entry.companion_tracks, &candidate.companion_tracks)
+            {
+                return Err(invalid("pinned replay entry changed before confirmation"));
+            }
+            if entry.quarantined
+                || is_quarantined_version_in_index(
+                    &inner.index,
+                    &candidate.entry_key,
+                    entry.format_selector.as_deref(),
+                    &entry.version(),
+                )
+            {
+                return Err(invalid("pinned replay entry was quarantined"));
+            }
+        }
+        if let Some(entry) = inner.index.entries.get_mut(&candidate.entry_key) {
+            entry.last_used = now_unix;
+            if entry.file_revision.is_none() {
+                entry.file_revision = Some(candidate.file_revision);
+            }
+        }
+        persist(&inner)?;
+        Ok(candidate.into_verified())
+    }
+
+    /// Persist a versioned quarantine tombstone (when `permanently_unusable`)
+    /// and invalidate only matching `version` entries, deferring file unlink
+    /// when another pin still holds the file.
+    pub fn quarantine_versioned(
+        &self,
+        canonical_source_key: &str,
+        format_selector: Option<&str>,
+        version: QuarantineVersion,
+        permanently_unusable: bool,
+        reason: &str,
+    ) -> io::Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = quarantine_versioned_locked(
+            &mut inner,
+            canonical_source_key,
+            format_selector,
+            Some(version),
+            permanently_unusable,
+            reason,
+            unix_now_i64(),
+        )?;
+        Ok(())
+    }
+
+    /// Check whether `(source_url, format_selector, version)` has a persisted
+    /// quarantine tombstone.
+    #[must_use]
+    pub fn is_quarantined_version(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+        version: &QuarantineVersion,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        is_quarantined_version_in_index(&inner.index, source_url, format_selector, version)
+    }
+
+    /// Release `candidate`'s pin, persistently quarantine `candidate.version()`,
+    /// and remove the entry from disk and `index.json` once the final pin drops.
+    pub fn invalidate_corrupt_candidate(
+        &self,
+        mut candidate: PinnedReplayCandidate,
+    ) -> io::Result<bool> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let version = candidate.version;
+        candidate.pin.release_under_lock(&mut inner);
+        quarantine_versioned_locked(
+            &mut inner,
+            &candidate.entry_key,
+            candidate.format_selector.as_deref(),
+            Some(version),
+            true,
+            "corrupt or invalid cached replay",
+            unix_now_i64(),
+        )
+    }
+
+    /// Remove the cached entry for `source_url` only if it is unpinned and still
+    /// matches `(expected_fingerprint, expected_bytes, expected_modified_ns)`,
+    /// preventing stale off-thread verification from deleting a newer entry.
+    pub fn invalidate_entry_if_unchanged(
+        &self,
+        source_url: &str,
+        expected_fingerprint: Option<&str>,
+        expected_bytes: u64,
+        expected_modified_ns: u64,
+    ) -> io::Result<bool> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry_key) = lookup_entry_key(&inner, source_url) else {
+            return Ok(false);
+        };
+        let matches = inner.index.entries.get(&entry_key).is_some_and(|e| {
+            e.byte_len == expected_bytes
+                && e.modified_ns == expected_modified_ns
+                && e.content_fingerprint.as_deref() == expected_fingerprint
+                && !is_entry_pinned(&inner, e)
+        });
+        if !matches {
+            return Ok(false);
+        }
+        let changed = remove_entry(&mut inner, &entry_key)?;
+        if changed {
+            persist(&inner)?;
+        }
+        Ok(changed)
+    }
+
     pub fn acquire(&self, source_url: &str, now_unix: i64) -> io::Result<Option<AcquiredReplay>> {
         self.acquire_for_format(source_url, None, now_unix)
     }
@@ -380,39 +1420,46 @@ impl ReplayCache {
         format_selector: Option<&str>,
         now_unix: i64,
     ) -> io::Result<Option<AcquiredReplay>> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = inner.index.entries.get(source_url).cloned() else {
+        Ok(self
+            .acquire_verified_for_format(source_url, format_selector, now_unix)?
+            .map(|verified| verified.acquired))
+    }
+
+    pub fn acquire_verified_for_format(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+        now_unix: i64,
+    ) -> io::Result<Option<VerifiedReplay>> {
+        self.acquire_verified_with(source_url, format_selector, now_unix, |candidate| {
+            verify_pinned_candidate(candidate, &AtomicBool::new(false))
+        })
+    }
+
+    fn acquire_verified_with(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+        now_unix: i64,
+        verify: impl FnOnce(&PinnedReplayCandidate) -> ReplayIntegrityVerdict,
+    ) -> io::Result<Option<VerifiedReplay>> {
+        let Some(candidate) = self.pin_for_verification(source_url, format_selector)? else {
             return Ok(None);
         };
-        if entry.format_selector.as_deref() != format_selector {
-            return Ok(None);
-        }
-        let path = inner.root.join("files").join(&entry.file);
-        let valid = fs::symlink_metadata(&path).is_ok_and(|m| {
-            m.file_type().is_file()
-                && m.len() == entry.byte_len
-                && modified_ns(&m) == entry.modified_ns
-        });
-        if !valid {
-            if !inner.pins.contains_key(&entry.file) {
-                remove_entry(&mut inner, source_url)?;
-                persist(&inner)?;
+        match verify(&candidate) {
+            ReplayIntegrityVerdict::Verified => {
+                self.confirm_verified(candidate, now_unix).map(Some)
             }
-            return Ok(None);
+            ReplayIntegrityVerdict::CorruptOrInvalid(_) => {
+                let _ = self.invalidate_corrupt_candidate(candidate);
+                Ok(None)
+            }
+            ReplayIntegrityVerdict::Cancelled => Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "replay verification cancelled",
+            )),
+            ReplayIntegrityVerdict::TransientIo(msg) => Err(io::Error::other(msg)),
         }
-        inner.index.entries.get_mut(source_url).unwrap().last_used = now_unix;
-        persist(&inner)?;
-        *inner.pins.entry(entry.file.clone()).or_default() += 1;
-        Ok(Some(AcquiredReplay {
-            source_url: source_url.into(),
-            path,
-            extension: entry.extension,
-            byte_len: entry.byte_len,
-            pin: ReplayCachePin {
-                inner: Arc::clone(&self.inner),
-                file: entry.file,
-            },
-        }))
     }
 
     pub fn invalidate(&self, source_url: &str) -> io::Result<bool> {
@@ -421,7 +1468,7 @@ impl ReplayCache {
             .index
             .entries
             .get(source_url)
-            .is_some_and(|e| inner.pins.contains_key(&e.file))
+            .is_some_and(|e| is_entry_pinned(&inner, e))
         {
             return Ok(false);
         }
@@ -449,7 +1496,13 @@ impl ReplayCache {
                 };
                 if owner_alive(owner)
                     || (directory == "files"
-                        && inner.index.entries.values().any(|entry| entry.file == name))
+                        && (inner
+                            .index
+                            .entries
+                            .values()
+                            .any(|entry| entry.all_files().contains(&name))
+                            || inner.pins.contains_key(name)
+                            || inner.retired_quarantined_files.contains(name)))
                 {
                     continue;
                 }
@@ -501,7 +1554,7 @@ impl ReplayCache {
             .index
             .entries
             .values()
-            .fold(0_u64, |acc, e| acc.saturating_add(e.byte_len));
+            .fold(0_u64, |acc, e| acc.saturating_add(e.total_bytes()));
         let mut required = used.saturating_sub(inner.capacity);
         if required == 0 {
             return Ok(0);
@@ -511,7 +1564,7 @@ impl ReplayCache {
             if required == 0 {
                 break;
             }
-            let bytes = inner.index.entries.get(&url).map_or(0, |e| e.byte_len);
+            let bytes = inner.index.entries.get(&url).map_or(0, Entry::total_bytes);
             eviction_urls.push(url);
             required = required.saturating_sub(bytes);
         }
@@ -529,7 +1582,9 @@ impl ReplayCache {
             return Err(error);
         }
         for old in retired {
-            let _ = fs::remove_file(inner.root.join("files").join(old.file));
+            for old_file in old.all_files() {
+                let _ = fs::remove_file(inner.root.join("files").join(old_file));
+            }
         }
         Ok(evicted)
     }
@@ -547,42 +1602,37 @@ impl ReplayCache {
     #[must_use]
     pub fn preview_path(&self, source_url: &str, format_selector: Option<&str>) -> Option<PathBuf> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = inner.index.entries.get(source_url)?;
+        let entry_key = lookup_entry_key(&inner, source_url)?;
+        let entry = inner.index.entries.get(&entry_key)?;
         if entry.format_selector.as_deref() != format_selector {
             return None;
         }
-        let path = inner.root.join("files").join(&entry.file);
-        fs::symlink_metadata(&path)
-            .is_ok_and(|m| {
-                m.file_type().is_file()
-                    && m.len() == entry.byte_len
-                    && modified_ns(&m) == entry.modified_ns
-            })
-            .then_some(path)
+        if is_entry_quarantined(&inner, &entry_key, entry) {
+            return None;
+        }
+        let files_dir = inner.root.join("files");
+        entry_files_present_on_disk(&files_dir, entry).then(|| files_dir.join(&entry.file))
     }
 
     /// Current entry counts, pin count, owned bytes on disk, and capacity.
     pub fn stats(&self) -> io::Result<ReplayCacheStats> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let files_dir = inner.root.join("files");
         let mut entry_count = 0_u64;
         let mut used_bytes = 0_u64;
-        for entry in inner.index.entries.values() {
-            let path = inner.root.join("files").join(&entry.file);
-            if fs::symlink_metadata(&path).is_ok_and(|m| {
-                m.file_type().is_file()
-                    && m.len() == entry.byte_len
-                    && modified_ns(&m) == entry.modified_ns
-            }) {
+        let mut pinned_count = 0_u64;
+        for (entry_key, entry) in &inner.index.entries {
+            if is_entry_quarantined(&inner, entry_key, entry) {
+                continue;
+            }
+            if entry_files_present_on_disk(&files_dir, entry) {
                 entry_count += 1;
-                used_bytes = used_bytes.saturating_add(entry.byte_len);
+                used_bytes = used_bytes.saturating_add(entry.total_bytes());
+                if is_entry_pinned(&inner, entry) {
+                    pinned_count += 1;
+                }
             }
         }
-        let pinned_count = inner
-            .index
-            .entries
-            .values()
-            .filter(|entry| inner.pins.contains_key(&entry.file))
-            .count() as u64;
         let staged_bytes = owned_bytes(&inner.root.join("staging"))?;
         Ok(ReplayCacheStats {
             entry_count,
@@ -617,16 +1667,20 @@ impl ReplayCache {
         let staging_dir = root.join("staging");
         let mut entry_count = 0_u64;
         let mut used_bytes = 0_u64;
-        for entry in index.entries.values() {
-            if valid_name(&entry.file)
-                && fs::symlink_metadata(files_dir.join(&entry.file)).is_ok_and(|m| {
-                    m.file_type().is_file()
-                        && m.len() == entry.byte_len
-                        && modified_ns(&m) == entry.modified_ns
-                })
+        for (entry_key, entry) in &index.entries {
+            if entry.quarantined
+                || is_quarantined_version_in_index(
+                    &index,
+                    entry_key,
+                    entry.format_selector.as_deref(),
+                    &entry.version(),
+                )
             {
+                continue;
+            }
+            if entry_files_present_on_disk(&files_dir, entry) {
                 entry_count += 1;
-                used_bytes = used_bytes.saturating_add(entry.byte_len);
+                used_bytes = used_bytes.saturating_add(entry.total_bytes());
             }
         }
         let staged_bytes = if staging_dir.is_dir() {
@@ -736,33 +1790,373 @@ fn owned_bytes(root: &Path) -> io::Result<u64> {
     }
     Ok(sum)
 }
+fn is_safe_companion_extension(ext: &str) -> bool {
+    !ext.is_empty()
+        && ext.len() <= 16
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn validate_staged_companion(
+    track: &StagedCompanionTrack,
+    staging_dir: &Path,
+) -> io::Result<PathBuf> {
+    if !is_safe_companion_extension(&track.extension) {
+        return Err(invalid("companion track extension is invalid"));
+    }
+    if track.content_fingerprint.is_empty() || track.byte_len == 0 {
+        return Err(invalid("companion track metadata is incomplete"));
+    }
+    if track.file_revision.len != track.byte_len {
+        return Err(invalid("companion track revision size mismatch"));
+    }
+    let meta = fs::symlink_metadata(&track.path)?;
+    if !meta.file_type().is_file()
+        || meta.len() != track.byte_len
+        || file_revision_from_metadata(&meta) != track.file_revision
+    {
+        return Err(invalid("staged companion track is invalid"));
+    }
+    let canon = fs::canonicalize(&track.path)?;
+    if canon.parent() != Some(staging_dir) {
+        return Err(invalid("staged companion track is outside staging"));
+    }
+    Ok(canon)
+}
+fn promote_staged_file(
+    src: &Path,
+    dst: &Path,
+    promoted: &mut Vec<PathBuf>,
+) -> io::Result<FileRevision> {
+    fs::rename(src, dst)?;
+    promoted.push(dst.to_path_buf());
+    set_unix_mode(dst, 0o600)?;
+    let meta = fs::symlink_metadata(dst)?;
+    if !meta.file_type().is_file() {
+        return Err(invalid("promoted cache file is not a regular file"));
+    }
+    Ok(file_revision_from_metadata(&meta))
+}
+fn rollback_promoted_files(promoted: Vec<PathBuf>) {
+    for path in promoted {
+        let _ = fs::remove_file(path);
+    }
+}
+fn is_entry_pinned(inner: &Inner, entry: &Entry) -> bool {
+    entry
+        .all_files()
+        .into_iter()
+        .any(|f| inner.pins.contains_key(f))
+}
+fn entry_file_matches_lstat(
+    files_dir: &Path,
+    file: &str,
+    expected_len: u64,
+    expected_modified_ns: u64,
+    expected_rev: Option<FileRevision>,
+) -> io::Result<Option<(PathBuf, FileRevision)>> {
+    if !valid_name(file) {
+        return Ok(None);
+    }
+    let path = files_dir.join(file);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let rev = file_revision_from_metadata(&meta);
+    if meta.file_type().is_file()
+        && rev.len == expected_len
+        && rev.modified_ns == expected_modified_ns
+        && expected_rev.is_none_or(|exp| exp == rev)
+    {
+        Ok(Some((path, rev)))
+    } else {
+        Ok(None)
+    }
+}
+fn entry_files_present_on_disk(files_dir: &Path, entry: &Entry) -> bool {
+    if !entry.has_valid_file_names() {
+        return false;
+    }
+    if !matches!(
+        entry_file_matches_lstat(
+            files_dir,
+            &entry.file,
+            entry.byte_len,
+            entry.modified_ns,
+            entry.file_revision,
+        ),
+        Ok(Some(_))
+    ) {
+        return false;
+    }
+    if let Some(companions) = &entry.companion_tracks {
+        if companions.video.content_fingerprint.is_empty()
+            || companions.audio.content_fingerprint.is_empty()
+        {
+            return false;
+        }
+        for track in [&companions.video, &companions.audio] {
+            if !matches!(
+                entry_file_matches_lstat(
+                    files_dir,
+                    &track.file,
+                    track.byte_len,
+                    track.modified_ns,
+                    Some(track.file_revision),
+                ),
+                Ok(Some(_))
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+fn companions_match_entry(
+    entry_companions: &Option<CompanionTracks>,
+    cand_companions: &Option<PinnedCompanionTracks>,
+) -> bool {
+    match (entry_companions, cand_companions) {
+        (None, None) => true,
+        (Some(rec), Some(cand)) => {
+            cand.video.path.file_name().and_then(|s| s.to_str()) == Some(rec.video.file.as_str())
+                && cand.audio.path.file_name().and_then(|s| s.to_str())
+                    == Some(rec.audio.file.as_str())
+                && rec.video.byte_len == cand.video.byte_len
+                && rec.audio.byte_len == cand.audio.byte_len
+                && rec.video.content_fingerprint == cand.video.content_fingerprint
+                && rec.audio.content_fingerprint == cand.audio.content_fingerprint
+                && rec.video.file_revision == cand.video.file_revision
+                && rec.audio.file_revision == cand.audio.file_revision
+        }
+        _ => false,
+    }
+}
 fn eviction_order(inner: &Inner) -> Vec<String> {
     let mut entries = inner
         .index
         .entries
         .iter()
-        .filter(|(_, e)| !inner.pins.contains_key(&e.file))
+        .filter(|(k, e)| !is_entry_pinned(inner, e) && !is_entry_quarantined(inner, k, e))
         .map(|(url, e)| (e.last_used, url.clone()))
         .collect::<Vec<_>>();
     entries.sort();
     entries.into_iter().map(|(_, url)| url).collect()
 }
+fn lookup_entry_key(inner: &Inner, source_url: &str) -> Option<String> {
+    let canonical = replay_source_key(source_url);
+    if inner.index.entries.contains_key(&canonical) {
+        Some(canonical)
+    } else if canonical != source_url && inner.index.entries.contains_key(source_url) {
+        Some(source_url.to_owned())
+    } else {
+        None
+    }
+}
+fn unix_now_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+fn max_known_generation(index: &Index) -> u64 {
+    let entry_max = index
+        .entries
+        .values()
+        .map(|e| e.generation)
+        .max()
+        .unwrap_or(0);
+    let quar_max = index
+        .quarantined
+        .iter()
+        .map(|q| q.version.generation)
+        .max()
+        .unwrap_or(0);
+    entry_max.max(quar_max)
+}
+fn is_quarantined_version_in_index(
+    index: &Index,
+    source_url: &str,
+    format_selector: Option<&str>,
+    version: &QuarantineVersion,
+) -> bool {
+    let canonical_key = replay_source_key(source_url);
+    index.quarantined.iter().any(|rec| {
+        rec.canonical_source_key == canonical_key
+            && &rec.version == version
+            && (format_selector.is_none()
+                || rec.format_selector.is_none()
+                || rec.format_selector.as_deref() == format_selector)
+    })
+}
+fn is_entry_quarantined(inner: &Inner, entry_key: &str, entry: &Entry) -> bool {
+    entry.quarantined
+        || is_quarantined_version_in_index(
+            &inner.index,
+            entry_key,
+            entry.format_selector.as_deref(),
+            &entry.version(),
+        )
+}
+fn record_quarantine_tombstone(
+    index: &mut Index,
+    canonical_source_key: String,
+    format_selector: Option<String>,
+    version: QuarantineVersion,
+    quarantined_at_unix: i64,
+    reason: &str,
+) {
+    index.quarantined.retain(|rec| {
+        !(rec.canonical_source_key == canonical_source_key
+            && rec.format_selector == format_selector
+            && rec.version == version)
+    });
+    index.quarantined.push(QuarantinedRecord {
+        canonical_source_key,
+        format_selector,
+        version,
+        quarantined_at_unix,
+        reason: reason.to_owned(),
+    });
+    if index.quarantined.len() > MAX_QUARANTINED_RECORDS {
+        let excess = index.quarantined.len() - MAX_QUARANTINED_RECORDS;
+        index.quarantined.drain(..excess);
+    }
+}
+fn quarantine_versioned_locked(
+    inner: &mut Inner,
+    source_url: &str,
+    format_selector: Option<&str>,
+    expected_version: Option<QuarantineVersion>,
+    permanently_unusable: bool,
+    reason: &str,
+    now_unix: i64,
+) -> io::Result<bool> {
+    let canonical_key = replay_source_key(source_url);
+    let matching_keys: Vec<String> = inner
+        .index
+        .entries
+        .iter()
+        .filter(|(k, e)| {
+            (replay_source_key(k) == canonical_key || k.as_str() == source_url)
+                && format_selector.is_none_or(|fs| e.format_selector.as_deref() == Some(fs))
+                && expected_version.is_none_or(|v| e.version() == v)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    if matching_keys.is_empty() && !permanently_unusable {
+        return Ok(false);
+    }
+
+    let previous_index = inner.index.clone();
+    let mut files_to_unlink = Vec::new();
+    for key in &matching_keys {
+        let (entry_fmt, entry_ver, entry_pinned, entry_files) = {
+            let entry = inner
+                .index
+                .entries
+                .get(key)
+                .expect("matching key exists in entries");
+            (
+                entry.format_selector.clone(),
+                entry.version(),
+                is_entry_pinned(inner, entry),
+                entry
+                    .all_files()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if permanently_unusable {
+            record_quarantine_tombstone(
+                &mut inner.index,
+                canonical_key.clone(),
+                entry_fmt,
+                entry_ver,
+                now_unix,
+                reason,
+            );
+        }
+        if entry_pinned {
+            if let Some(entry) = inner.index.entries.get_mut(key) {
+                entry.quarantined = true;
+            }
+        } else {
+            inner.index.entries.remove(key);
+            files_to_unlink.extend(entry_files);
+        }
+    }
+
+    if matching_keys.is_empty()
+        && permanently_unusable
+        && let Some(version) = expected_version
+    {
+        record_quarantine_tombstone(
+            &mut inner.index,
+            canonical_key,
+            format_selector.map(str::to_owned),
+            version,
+            now_unix,
+            reason,
+        );
+    }
+
+    if let Err(err) = persist(inner) {
+        inner.index = previous_index;
+        return Err(err);
+    }
+
+    for file in files_to_unlink {
+        let _ = fs::remove_file(inner.root.join("files").join(file));
+    }
+    Ok(!matching_keys.is_empty())
+}
 fn remove_entry(inner: &mut Inner, url: &str) -> io::Result<bool> {
     let Some(entry) = inner.index.entries.get(url) else {
         return Ok(false);
     };
-    match fs::remove_file(inner.root.join("files").join(&entry.file)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    for file_name in entry.all_files() {
+        match fs::remove_file(inner.root.join("files").join(file_name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
     inner.index.entries.remove(url);
     Ok(true)
 }
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+#[cfg(not(unix))]
+fn set_unix_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
 fn persist(inner: &Inner) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(&inner.index)?;
     let temporary = inner.root.join(format!("index-{}.tmp", std::process::id()));
-    fs::write(&temporary, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&temporary, bytes)?;
+    }
     if let Err(error) = fs::rename(&temporary, inner.root.join("index.json")) {
         let _ = fs::remove_file(temporary);
         return Err(error);
@@ -773,6 +2167,16 @@ fn persist(inner: &Inner) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replay_handoff::{TrackDescriptor, compute_content_fingerprint, read_file_revision};
+
+    fn test_audio_track() -> Vec<TrackDescriptor> {
+        vec![TrackDescriptor {
+            id: 1,
+            lang: Some("en".to_owned()),
+            default: true,
+            ..TrackDescriptor::default()
+        }]
+    }
 
     #[test]
     fn every_url_shape_of_one_youtube_video_files_its_replay_under_one_key() {
@@ -1042,5 +2446,1054 @@ mod tests {
         assert!(!is_direct_replay_eligible(
             "https://user:pass@cdn.example.test/clip.mp4"
         ));
+    }
+
+    fn minimal_mp4_bytes(mdat_size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let ftyp_payload = b"isom\x00\x00\x02\x00isommp41";
+        out.extend_from_slice(&((8 + ftyp_payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(b"ftyp");
+        out.extend_from_slice(ftyp_payload);
+        let mvhd_payload = [0u8; 16];
+        out.extend_from_slice(&((8 + 8 + mvhd_payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(b"moov");
+        out.extend_from_slice(&((8 + mvhd_payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(b"mvhd");
+        out.extend_from_slice(&mvhd_payload);
+        out.extend_from_slice(&((8 + mdat_size) as u32).to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.extend(std::iter::repeat_n(0xAA_u8, mdat_size));
+        out
+    }
+
+    #[test]
+    fn tamper_with_preserved_mtime_is_rejected_and_purged() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 1024 * 1024).unwrap();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let payload = minimal_mp4_bytes(256 * 1024);
+
+        let staging = cache.begin_download(url, DownloadJobId(1)).unwrap();
+        let staged_path = staging
+            .download_target()
+            .staging_directory
+            .join("media.mp4");
+        fs::write(&staged_path, &payload).unwrap();
+        let fp = compute_content_fingerprint(&staged_path).unwrap();
+        let meta = CachedMediaMetadata {
+            video_id: Some("dQw4w9WgXcQ".to_owned()),
+            duration_ms: Some(120_000),
+            verified_duration_ms: Some(120_000),
+            video_height: Some(1080),
+            has_video: Some(true),
+            has_audio: Some(true),
+            container_verified: true,
+            video_codec: Some("h264".to_owned()),
+            fps_milli: Some(60_000),
+            audio_tracks: test_audio_track(),
+            subtitle_tracks: Vec::new(),
+            availability: Some("public".to_owned()),
+        };
+        let committed = cache
+            .complete_download_with_metadata(
+                staging,
+                DownloadedMedia::new(staged_path, payload.len() as u64).unwrap(),
+                10,
+                Some(fp.clone()),
+                Some(meta.clone()),
+            )
+            .unwrap();
+
+        let verified = cache
+            .acquire_verified_for_format(url, None, 11)
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.content_fingerprint.as_deref(), Some(fp.as_str()));
+        assert_eq!(verified.metadata.as_ref(), Some(&meta));
+        drop(verified);
+
+        // Tamper a byte at 25% offset (outside head/mid/tail 64 KiB windows)
+        // while keeping exact file size and original mtime.
+        let orig_mtime = fs::symlink_metadata(&committed.path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mut tampered = payload;
+        let offset_quarter = tampered.len() / 4;
+        tampered[offset_quarter] ^= 0x55;
+        {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .truncate(false)
+                .open(&committed.path)
+                .unwrap();
+            use std::io::Write;
+            let mut f = file;
+            f.write_all(&tampered).unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+
+        assert!(
+            cache
+                .acquire_verified_for_format(url, None, 12)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!committed.path.exists());
+        assert_eq!(cache.stats().unwrap().entry_count, 0);
+    }
+
+    #[test]
+    fn verified_metadata_and_fingerprint_roundtrip_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        let payload = minimal_mp4_bytes(1024);
+        let meta = CachedMediaMetadata {
+            video_id: Some("Tai4Dh1suDY".to_owned()),
+            duration_ms: Some(95_500),
+            verified_duration_ms: Some(95_500),
+            video_height: Some(720),
+            has_video: Some(true),
+            has_audio: Some(true),
+            container_verified: true,
+            video_codec: Some("vp9".to_owned()),
+            fps_milli: Some(30_000),
+            audio_tracks: test_audio_track(),
+            subtitle_tracks: Vec::new(),
+            availability: Some("public".to_owned()),
+        };
+        let fp = {
+            let cache = ReplayCache::open(dir.path(), 1024 * 1024).unwrap();
+            let staging = cache
+                .begin_download_for_format(url, DownloadJobId(7), Some("best[height<=720]"))
+                .unwrap();
+            let staged_path = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            fs::write(&staged_path, &payload).unwrap();
+            let fp = compute_content_fingerprint(&staged_path).unwrap();
+            cache
+                .complete_download_with_metadata(
+                    staging,
+                    DownloadedMedia::new(staged_path, payload.len() as u64).unwrap(),
+                    20,
+                    Some(fp.clone()),
+                    Some(meta.clone()),
+                )
+                .unwrap();
+            fp
+        };
+
+        let reopened = ReplayCache::open(dir.path(), 1024 * 1024).unwrap();
+        let verified = reopened
+            .acquire_verified_for_format(url, Some("best[height<=720]"), 21)
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.content_fingerprint.as_deref(), Some(fp.as_str()));
+        assert_eq!(verified.metadata.as_ref(), Some(&meta));
+        assert_eq!(verified.acquired.byte_len, payload.len() as u64);
+    }
+
+    #[test]
+    fn pin_for_verification_splits_pinning_from_off_lock_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 1024 * 1024).unwrap();
+        let url = "https://youtu.be/dQw4w9WgXcQ";
+        let canonical = replay_source_key(url);
+        let payload = minimal_mp4_bytes(200 * 1024);
+
+        let staging = cache
+            .begin_download_for_format(&canonical, DownloadJobId(11), Some("best[height<=1080]"))
+            .unwrap();
+        let staged_path = staging
+            .download_target()
+            .staging_directory
+            .join("media.mp4");
+        fs::write(&staged_path, &payload).unwrap();
+        let fp = compute_content_fingerprint(&staged_path).unwrap();
+        let meta = CachedMediaMetadata {
+            video_id: Some("dQw4w9WgXcQ".to_owned()),
+            duration_ms: Some(120_000),
+            verified_duration_ms: Some(120_000),
+            video_height: Some(1080),
+            has_video: Some(true),
+            has_audio: Some(true),
+            container_verified: true,
+            video_codec: Some("h264".to_owned()),
+            fps_milli: Some(24_000),
+            audio_tracks: test_audio_track(),
+            subtitle_tracks: Vec::new(),
+            availability: Some("public".to_owned()),
+        };
+        let committed = cache
+            .complete_download_with_metadata(
+                staging,
+                DownloadedMedia::new(staged_path, payload.len() as u64).unwrap(),
+                50,
+                Some(fp.clone()),
+                Some(meta),
+            )
+            .unwrap();
+
+        // Tamper a byte while preserving size & mtime BEFORE calling pin_for_verification:
+        // pin_for_verification must succeed in O(1) without hashing file bytes, and must hold
+        // an active pin protecting the file from clear_unpinned until verification finishes.
+        let orig_mtime = fs::symlink_metadata(&committed.path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mut tampered = payload;
+        tampered[50 * 1024] ^= 0x3C;
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(false)
+                .open(&committed.path)
+                .unwrap();
+            f.write_all(&tampered).unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+
+        let candidate = cache
+            .pin_for_verification(url, Some("best[height<=1080]"))
+            .unwrap()
+            .expect("O(1) pin should not inspect file contents");
+        assert_eq!(candidate.canonical_source_key, canonical);
+        assert_eq!(cache.stats().unwrap().pinned_count, 1);
+        assert_eq!(cache.clear_unpinned().unwrap().retained_pinned, 1);
+        assert!(committed.path.exists());
+
+        // Cancellation preserves the entry without evicting it.
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            verify_pinned_candidate(&candidate, &cancelled),
+            ReplayIntegrityVerdict::Cancelled
+        );
+        assert!(committed.path.exists());
+
+        // Off-lock verification catches the mid-file tamper, and corruption-only invalidation
+        // purges the entry after releasing its pin.
+        let active = AtomicBool::new(false);
+        assert!(matches!(
+            verify_pinned_candidate(&candidate, &active),
+            ReplayIntegrityVerdict::CorruptOrInvalid(_)
+        ));
+        assert!(cache.invalidate_corrupt_candidate(candidate).unwrap());
+        assert!(!committed.path.exists());
+        assert_eq!(cache.stats().unwrap().entry_count, 0);
+    }
+
+    #[test]
+    fn transient_io_error_never_evicts_cached_entry_and_stale_invalidation_skips_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 1024 * 1024).unwrap();
+        let url = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        let payload = minimal_mp4_bytes(4096);
+
+        let staging = cache.begin_download(url, DownloadJobId(1)).unwrap();
+        let staged_path = staging
+            .download_target()
+            .staging_directory
+            .join("media.mp4");
+        fs::write(&staged_path, &payload).unwrap();
+        let fp = compute_content_fingerprint(&staged_path).unwrap();
+        let meta = CachedMediaMetadata {
+            video_id: Some("Tai4Dh1suDY".to_owned()),
+            duration_ms: Some(90_000),
+            verified_duration_ms: Some(90_000),
+            video_height: Some(720),
+            has_video: Some(true),
+            has_audio: Some(true),
+            container_verified: true,
+            video_codec: Some("vp9".to_owned()),
+            fps_milli: Some(60_000),
+            audio_tracks: test_audio_track(),
+            subtitle_tracks: Vec::new(),
+            availability: Some("public".to_owned()),
+        };
+        let committed = cache
+            .complete_download_with_metadata(
+                staging,
+                DownloadedMedia::new(staged_path, payload.len() as u64).unwrap(),
+                10,
+                Some(fp.clone()),
+                Some(meta.clone()),
+            )
+            .unwrap();
+        let orig_mtime_ns = modified_ns(&fs::symlink_metadata(&committed.path).unwrap());
+
+        // Simulated transient I/O error returns Err but leaves file + index entry intact.
+        let err = cache
+            .acquire_verified_with(url, None, 11, |_| {
+                ReplayIntegrityVerdict::TransientIo("simulated EMFILE".to_owned())
+            })
+            .err()
+            .expect("transient error should surface Err");
+        assert!(err.to_string().contains("simulated EMFILE"));
+        assert!(committed.path.exists());
+        assert_eq!(cache.stats().unwrap().entry_count, 1);
+
+        // Subsequent acquisition succeeds.
+        let verified = cache
+            .acquire_verified_for_format(url, None, 12)
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.content_fingerprint.as_deref(), Some(fp.as_str()));
+        drop(verified);
+
+        // Stale invalidation with mismatched fingerprint/bytes/mtime does not touch the entry.
+        assert!(
+            !cache
+                .invalidate_entry_if_unchanged(
+                    url,
+                    Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                    payload.len() as u64,
+                    orig_mtime_ns,
+                )
+                .unwrap()
+        );
+        assert!(committed.path.exists());
+        assert_eq!(cache.stats().unwrap().entry_count, 1);
+
+        // Exact-match invalidation removes the unpinned entry.
+        assert!(
+            cache
+                .invalidate_entry_if_unchanged(
+                    url,
+                    Some(fp.as_str()),
+                    payload.len() as u64,
+                    orig_mtime_ns,
+                )
+                .unwrap()
+        );
+        assert!(!committed.path.exists());
+        assert_eq!(cache.stats().unwrap().entry_count, 0);
+
+        #[cfg(unix)]
+        {
+            assert!(is_transient_verify_io_error(&io::Error::from_raw_os_error(
+                libc::EMFILE
+            )));
+            assert!(is_transient_verify_io_error(&io::Error::from_raw_os_error(
+                libc::ENFILE
+            )));
+            assert!(is_transient_verify_io_error(&io::Error::from_raw_os_error(
+                libc::EIO
+            )));
+            assert!(is_transient_verify_io_error(&io::Error::from_raw_os_error(
+                libc::EAGAIN
+            )));
+            assert!(is_transient_verify_io_error(&io::Error::from_raw_os_error(
+                libc::EBUSY
+            )));
+        }
+    }
+
+    #[test]
+    fn legacy_v1_index_without_metadata_fields_loads_and_acquires() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("files")).unwrap();
+        fs::create_dir_all(dir.path().join("staging")).unwrap();
+        let file_name = "job-1-1-0123456789abcdef.mp4";
+        let file_path = dir.path().join("files").join(file_name);
+        fs::write(&file_path, b"legacy12").unwrap();
+        let mtime_ns = modified_ns(&fs::symlink_metadata(&file_path).unwrap());
+
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "https://example.com/legacy": {
+                    "file": file_name,
+                    "extension": "mp4",
+                    "byte_len": 8,
+                    "modified_ns": mtime_ns,
+                    "last_used": 100,
+                    "format_selector": null
+                }
+            }
+        });
+        fs::write(
+            dir.path().join("index.json"),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let cache = ReplayCache::open(dir.path(), 1024).unwrap();
+        let verified = cache
+            .acquire_verified_for_format("https://example.com/legacy", None, 200)
+            .unwrap()
+            .unwrap();
+        assert!(verified.metadata.is_none());
+        assert!(verified.content_fingerprint.is_none());
+        assert_eq!(verified.acquired.byte_len, 8);
+    }
+
+    fn commit_valid_youtube(
+        cache: &ReplayCache,
+        url: &str,
+        video_id: &str,
+        job_id: u64,
+        format: Option<&str>,
+        mdat_bytes: usize,
+    ) -> ReplayCacheCommit {
+        let payload = minimal_mp4_bytes(mdat_bytes);
+        let staging = cache
+            .begin_download_for_format(url, DownloadJobId(job_id), format)
+            .unwrap();
+        let staged_path = staging
+            .download_target()
+            .staging_directory
+            .join("media.mp4");
+        fs::write(&staged_path, &payload).unwrap();
+        let fp = compute_content_fingerprint(&staged_path).unwrap();
+        let meta = CachedMediaMetadata {
+            video_id: Some(video_id.to_owned()),
+            duration_ms: Some(120_000),
+            verified_duration_ms: Some(120_000),
+            video_height: Some(1080),
+            has_video: Some(true),
+            has_audio: Some(true),
+            container_verified: true,
+            video_codec: Some("h264".to_owned()),
+            fps_milli: Some(24_000),
+            audio_tracks: test_audio_track(),
+            subtitle_tracks: Vec::new(),
+            availability: Some("public".to_owned()),
+        };
+        cache
+            .complete_download_with_metadata(
+                staging,
+                DownloadedMedia::new(staged_path, payload.len() as u64).unwrap(),
+                job_id as i64 * 10,
+                Some(fp),
+                Some(meta),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn second_pin_holds_file_while_quarantine_blocks_aliases_and_reopen_until_last_pin_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 4 * 1024 * 1024).unwrap();
+        let canonical = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let alias_youtu_be = "https://youtu.be/dQw4w9WgXcQ?si=abc";
+        let alias_mobile = "https://m.youtube.com/watch?v=dQw4w9WgXcQ";
+        let selector = Some("best[height<=1080]");
+
+        let committed = commit_valid_youtube(&cache, canonical, "dQw4w9WgXcQ", 1, selector, 4096);
+
+        // Simulate Save Video holding a 2nd pin on the cached file.
+        let export_pin = cache
+            .pin_for_verification(canonical, selector)
+            .unwrap()
+            .expect("initial pin");
+        let v1 = export_pin.version();
+
+        // Quarantine the version while export_pin is still held.
+        cache
+            .quarantine_versioned(canonical, selector, v1, true, "broken mdat tail")
+            .unwrap();
+        assert!(committed.path.exists(), "held 2nd pin must keep file alive");
+        assert!(cache.is_quarantined_version(canonical, selector, &v1));
+        assert!(cache.is_quarantined_version(alias_youtu_be, selector, &v1));
+
+        // Subsequent lookups across all aliases must be blocked and stats must ignore it.
+        for alias in [canonical, alias_youtu_be, alias_mobile] {
+            assert!(
+                cache
+                    .pin_for_verification(alias, selector)
+                    .unwrap()
+                    .is_none(),
+                "{alias}"
+            );
+            assert!(
+                cache
+                    .acquire_verified_for_format(alias, selector, 99)
+                    .unwrap()
+                    .is_none(),
+                "{alias}"
+            );
+            assert!(cache.preview_path(alias, selector).is_none(), "{alias}");
+        }
+        let stats = cache.stats().unwrap();
+        assert_eq!(stats.entry_count, 0);
+        assert_eq!(stats.pinned_count, 0);
+        assert_eq!(stats.used_bytes, 0);
+
+        // Reopening cache while 2nd pin is held must still refuse quarantined entry and preserve file.
+        let reopened = ReplayCache::open(dir.path(), 4 * 1024 * 1024).unwrap();
+        assert!(reopened.is_quarantined_version(alias_youtu_be, selector, &v1));
+        assert!(
+            reopened
+                .pin_for_verification(alias_youtu_be, selector)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reopened
+                .acquire_verified_for_format(canonical, selector, 100)
+                .unwrap()
+                .is_none()
+        );
+        assert!(reopened.preview_path(alias_mobile, selector).is_none());
+        assert!(committed.path.exists());
+        drop(reopened);
+
+        // Dropping the last pin unlinks the quarantined file and removes the entry.
+        drop(export_pin);
+        assert!(
+            !committed.path.exists(),
+            "dropping last pin must delete quarantined file"
+        );
+        let reopened2 = ReplayCache::open(dir.path(), 4 * 1024 * 1024).unwrap();
+        assert!(reopened2.is_quarantined_version(canonical, selector, &v1));
+        assert_eq!(reopened2.stats().unwrap().entry_count, 0);
+    }
+
+    #[test]
+    fn file_revision_rejects_symlink_and_swapped_inode_and_toctou() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 4 * 1024 * 1024).unwrap();
+        let url = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        let committed = commit_valid_youtube(&cache, url, "Tai4Dh1suDY", 1, None, 8192);
+
+        let candidate = cache.pin_for_verification(url, None).unwrap().unwrap();
+        let orig_bytes = fs::read(&committed.path).unwrap();
+        let orig_mtime = fs::symlink_metadata(&committed.path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(cache.open_pinned_for_read(&candidate).is_ok());
+
+        // Replace committed file atomically with a different inode having identical bytes & mtime.
+        let replacement = dir.path().join("replacement.mp4");
+        fs::write(&replacement, &orig_bytes).unwrap();
+        {
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(&replacement)
+                .unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            fs::rename(&replacement, &committed.path).unwrap();
+            let live_rev = read_file_revision(&committed.path).unwrap();
+            assert_ne!(live_rev, candidate.file_revision);
+            assert!(matches!(
+                verify_pinned_candidate(&candidate, &AtomicBool::new(false)),
+                ReplayIntegrityVerdict::CorruptOrInvalid(_)
+            ));
+            assert!(cache.open_pinned_for_read(&candidate).is_err());
+
+            // Also verify symlink swap rejection.
+            let target = dir.path().join("sym_target.mp4");
+            fs::write(&target, &orig_bytes).unwrap();
+            fs::remove_file(&committed.path).unwrap();
+            std::os::unix::fs::symlink(&target, &committed.path).unwrap();
+            assert!(matches!(
+                verify_pinned_candidate(&candidate, &AtomicBool::new(false)),
+                ReplayIntegrityVerdict::CorruptOrInvalid(_)
+            ));
+            assert!(cache.open_pinned_for_read(&candidate).is_err());
+        }
+        drop(candidate);
+    }
+
+    #[test]
+    fn newer_download_publishes_cleanly_despite_old_quarantine_and_stale_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 4 * 1024 * 1024).unwrap();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let selector = Some("best");
+
+        let c1 = commit_valid_youtube(&cache, url, "dQw4w9WgXcQ", 1, selector, 4096);
+        let p1 = cache.pin_for_verification(url, selector).unwrap().unwrap();
+        let v1 = p1.version();
+        assert!(cache.invalidate_corrupt_candidate(p1).unwrap());
+        assert!(!c1.path.exists());
+        assert!(cache.is_quarantined_version(url, selector, &v1));
+        assert!(
+            cache
+                .acquire_verified_for_format(url, selector, 20)
+                .unwrap()
+                .is_none()
+        );
+
+        // Fresh download with new generation & fingerprint clears the old tombstone and succeeds.
+        let c2 = commit_valid_youtube(&cache, url, "dQw4w9WgXcQ", 2, selector, 8192);
+        assert!(c2.path.exists());
+        let verified = cache
+            .acquire_verified_for_format(url, selector, 30)
+            .unwrap()
+            .expect("fresh valid download must succeed");
+        assert_eq!(verified.acquired.path, c2.path);
+        drop(verified);
+
+        // Stale quarantine targeting v1 must NOT touch v2.
+        cache
+            .quarantine_versioned(url, selector, v1, true, "stale worker")
+            .unwrap();
+        assert!(c2.path.exists());
+        assert!(cache.is_quarantined_version(url, selector, &v1));
+        assert!(
+            cache
+                .acquire_verified_for_format(url, selector, 31)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn enforces_strict_youtube_metadata_policy_in_pin_and_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 4 * 1024 * 1024).unwrap();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let payload = minimal_mp4_bytes(4096);
+
+        // Non-public availability must be rejected by pin_for_verification.
+        let staging = cache.begin_download(url, DownloadJobId(1)).unwrap();
+        let staged = staging
+            .download_target()
+            .staging_directory
+            .join("media.mp4");
+        fs::write(&staged, &payload).unwrap();
+        let fp = compute_content_fingerprint(&staged).unwrap();
+        let unlisted_meta = CachedMediaMetadata {
+            video_id: Some("dQw4w9WgXcQ".to_owned()),
+            duration_ms: Some(120_000),
+            verified_duration_ms: Some(120_000),
+            video_height: Some(1080),
+            has_video: Some(true),
+            has_audio: Some(true),
+            container_verified: true,
+            video_codec: Some("h264".to_owned()),
+            fps_milli: Some(24_000),
+            audio_tracks: test_audio_track(),
+            subtitle_tracks: Vec::new(),
+            availability: Some("unlisted".to_owned()),
+        };
+        cache
+            .complete_download_with_metadata(
+                staging,
+                DownloadedMedia::new(staged, payload.len() as u64).unwrap(),
+                10,
+                Some(fp),
+                Some(unlisted_meta),
+            )
+            .unwrap();
+        assert!(cache.pin_for_verification(url, None).unwrap().is_none());
+
+        // Also test verify_pinned_candidate fail-closed behavior across YouTube policy checks.
+        let _ = commit_valid_youtube(&cache, url, "dQw4w9WgXcQ", 2, None, 4096);
+        let base = cache.pin_for_verification(url, None).unwrap().unwrap();
+        let active = AtomicBool::new(false);
+        assert_eq!(
+            verify_pinned_candidate(&base, &active),
+            ReplayIntegrityVerdict::Verified
+        );
+
+        let mut no_fp = cache.pin_for_verification(url, None).unwrap().unwrap();
+        no_fp.content_fingerprint = None;
+        assert!(matches!(
+            verify_pinned_candidate(&no_fp, &active),
+            ReplayIntegrityVerdict::CorruptOrInvalid(_)
+        ));
+        drop(no_fp);
+
+        let mut bad_vid = cache.pin_for_verification(url, None).unwrap().unwrap();
+        bad_vid.metadata.as_mut().unwrap().video_id = Some("otherVideo1".to_owned());
+        assert!(matches!(
+            verify_pinned_candidate(&bad_vid, &active),
+            ReplayIntegrityVerdict::CorruptOrInvalid(_)
+        ));
+        drop(bad_vid);
+
+        let mut no_tracks = cache.pin_for_verification(url, None).unwrap().unwrap();
+        no_tracks.metadata.as_mut().unwrap().audio_tracks.clear();
+        assert!(matches!(
+            verify_pinned_candidate(&no_tracks, &active),
+            ReplayIntegrityVerdict::CorruptOrInvalid(_)
+        ));
+        drop(no_tracks);
+
+        let mut bad_dur = cache.pin_for_verification(url, None).unwrap().unwrap();
+        bad_dur.metadata.as_mut().unwrap().verified_duration_ms = Some(10_000);
+        assert!(matches!(
+            verify_pinned_candidate(&bad_dur, &active),
+            ReplayIntegrityVerdict::CorruptOrInvalid(_)
+        ));
+        drop(bad_dur);
+        drop(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_permissions_enforce_owner_only_access_on_dirs_index_and_media() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = ReplayCache::open(&root, 4 * 1024 * 1024).unwrap();
+        let staging = cache
+            .begin_download("https://example.com/clip", DownloadJobId(1))
+            .unwrap();
+        let stage_dir = staging.download_target().staging_directory.clone();
+        assert_eq!(
+            fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("files"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("staging"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&stage_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let staged = stage_dir.join("media.mp4");
+        fs::write(&staged, b"owner-only").unwrap();
+        let committed = cache
+            .complete_download(staging, DownloadedMedia::new(staged, 10).unwrap(), 1)
+            .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&committed.path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("index.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    fn sha256_hex_bytes(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn stage_companion_mp4(
+        stage_dir: &Path,
+        name: &str,
+        extension: &str,
+        payload: &[u8],
+    ) -> StagedCompanionTrack {
+        let path = stage_dir.join(name);
+        fs::write(&path, payload).unwrap();
+        let file_revision = crate::replay_handoff::read_file_revision(&path).unwrap();
+        StagedCompanionTrack {
+            path,
+            extension: extension.to_owned(),
+            byte_len: payload.len() as u64,
+            content_fingerprint: sha256_hex_bytes(payload),
+            file_revision,
+        }
+    }
+
+    fn valid_youtube_meta(video_id: &str) -> CachedMediaMetadata {
+        use crate::replay_handoff::TrackDescriptor;
+
+        CachedMediaMetadata {
+            video_id: Some(video_id.to_owned()),
+            duration_ms: Some(120_000),
+            verified_duration_ms: Some(120_000),
+            video_height: Some(1080),
+            container_verified: true,
+            has_video: Some(true),
+            has_audio: Some(true),
+            video_codec: Some("h264".to_owned()),
+            fps_milli: Some(24_000),
+            audio_tracks: vec![TrackDescriptor {
+                id: 1,
+                lang: Some("en".to_owned()),
+                title: Some("Original".to_owned()),
+                codec: Some("mp4a".to_owned()),
+                default: true,
+                external: false,
+                external_filename: None,
+            }],
+            subtitle_tracks: Vec::new(),
+            availability: Some("public".to_owned()),
+        }
+    }
+
+    #[test]
+    fn companion_tracks_commit_reopen_stats_eviction_and_pin_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let main_bytes = minimal_mp4_bytes(4096);
+        let video_bytes = minimal_mp4_bytes(2048);
+        let audio_bytes = minimal_mp4_bytes(1024);
+        let total_entry1 = (main_bytes.len() + video_bytes.len() + audio_bytes.len()) as u64;
+
+        let url1 = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        let url2 = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let other_bytes = minimal_mp4_bytes(4096);
+        let cap = total_entry1 + other_bytes.len() as u64 - 1;
+
+        let cache = ReplayCache::open(&root, cap).unwrap();
+        let staging1 = cache
+            .begin_download_for_format(url1, DownloadJobId(1), Some("bestvideo+bestaudio"))
+            .unwrap();
+        let stage_dir1 = staging1.download_target().staging_directory.clone();
+        let main_path1 = stage_dir1.join("media.mp4");
+        fs::write(&main_path1, &main_bytes).unwrap();
+        let companions1 = StagedCompanionTracks {
+            video: stage_companion_mp4(&stage_dir1, "video.mp4", "mp4", &video_bytes),
+            audio: stage_companion_mp4(&stage_dir1, "audio.m4a", "m4a", &audio_bytes),
+        };
+        let commit1 = cache
+            .commit_with_metadata_and_companions(
+                staging1,
+                DownloadedMedia::new(main_path1, main_bytes.len() as u64).unwrap(),
+                100,
+                Some(sha256_hex_bytes(&main_bytes)),
+                Some(valid_youtube_meta("Tai4Dh1suDY")),
+                Some(companions1),
+            )
+            .unwrap();
+        assert_eq!(commit1.evicted, 0);
+
+        let stats = cache.stats().unwrap();
+        assert_eq!(stats.entry_count, 1);
+        assert_eq!(stats.used_bytes, total_entry1);
+
+        // Reopen preserves companions, accounts all 3 bytes, and recover_abandoned keeps them.
+        drop(cache);
+        assert_eq!(ReplayCache::inspect(&root, cap).used_bytes, total_entry1);
+        let cache = ReplayCache::open(&root, cap).unwrap();
+        assert_eq!(cache.recover_abandoned(|_| false).unwrap(), 0);
+
+        // Pin protects all 3 files from clear_unpinned.
+        let cand = cache
+            .pin_for_verification(url1, Some("bestvideo+bestaudio"))
+            .unwrap()
+            .unwrap();
+        let comps = cand.companion_tracks.as_ref().unwrap().clone();
+        assert!(comps.video.path.is_file());
+        assert!(comps.audio.path.is_file());
+        assert_eq!(
+            verify_pinned_candidate(&cand, &AtomicBool::new(false)),
+            ReplayIntegrityVerdict::Verified
+        );
+        let clear = cache.clear_unpinned().unwrap();
+        assert_eq!(clear.removed, 0);
+        assert_eq!(clear.retained_pinned, 1);
+        assert!(cand.path.is_file());
+        assert!(comps.video.path.is_file());
+        assert!(comps.audio.path.is_file());
+        drop(cand);
+
+        // Quarantine + 2nd pin retains all 3 files until final pin drops, then unlinks all 3.
+        let cand1 = cache
+            .pin_for_verification(url1, Some("bestvideo+bestaudio"))
+            .unwrap()
+            .unwrap();
+        let cand2 = cache
+            .pin_for_verification(url1, Some("bestvideo+bestaudio"))
+            .unwrap()
+            .unwrap();
+        let v_file = comps.video.path.clone();
+        let a_file = comps.audio.path.clone();
+        let m_file = cand1.path.clone();
+        let ver = cand1.version();
+        cache
+            .quarantine_versioned(url1, Some("bestvideo+bestaudio"), ver, true, "test")
+            .unwrap();
+        drop(cand1);
+        assert!(m_file.is_file());
+        assert!(v_file.is_file());
+        assert!(a_file.is_file());
+        drop(cand2);
+        assert!(!m_file.exists());
+        assert!(!v_file.exists());
+        assert!(!a_file.exists());
+
+        // Re-commit url1 (now different mtime/generation), then insert url2 to evict all 3 files.
+        let staging1b = cache
+            .begin_download_for_format(url1, DownloadJobId(2), Some("bestvideo+bestaudio"))
+            .unwrap();
+        let stage_dir1b = staging1b.download_target().staging_directory.clone();
+        let main_path1b = stage_dir1b.join("media.mp4");
+        fs::write(&main_path1b, &main_bytes).unwrap();
+        let companions1b = StagedCompanionTracks {
+            video: stage_companion_mp4(&stage_dir1b, "video.mp4", "mp4", &video_bytes),
+            audio: stage_companion_mp4(&stage_dir1b, "audio.m4a", "m4a", &audio_bytes),
+        };
+        let commit1b = cache
+            .commit_with_metadata_and_companions(
+                staging1b,
+                DownloadedMedia::new(main_path1b, main_bytes.len() as u64).unwrap(),
+                101,
+                Some(sha256_hex_bytes(&main_bytes)),
+                Some(valid_youtube_meta("Tai4Dh1suDY")),
+                Some(companions1b),
+            )
+            .unwrap();
+        let cand1b = cache
+            .pin_for_verification(url1, Some("bestvideo+bestaudio"))
+            .unwrap()
+            .unwrap();
+        let c_paths = cand1b.companion_tracks.as_ref().unwrap().clone();
+        drop(cand1b);
+
+        let staging2 = cache.begin_download(url2, DownloadJobId(3)).unwrap();
+        let main_path2 = staging2
+            .download_target()
+            .staging_directory
+            .join("media.mp4");
+        fs::write(&main_path2, &other_bytes).unwrap();
+        let commit2 = cache
+            .commit_with_metadata(
+                staging2,
+                DownloadedMedia::new(main_path2, other_bytes.len() as u64).unwrap(),
+                200,
+                Some(sha256_hex_bytes(&other_bytes)),
+                Some(valid_youtube_meta("dQw4w9WgXcQ")),
+            )
+            .unwrap();
+        assert_eq!(commit2.evicted, 1);
+        assert!(!commit1b.path.exists());
+        assert!(!c_paths.video.path.exists());
+        assert!(!c_paths.audio.path.exists());
+    }
+
+    #[test]
+    fn companion_tracks_fail_closed_on_tampered_symlink_missing_or_unsafe_ext() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = ReplayCache::open(&root, 4 * 1024 * 1024).unwrap();
+        let url = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+
+        let main_bytes = minimal_mp4_bytes(4096);
+        let video_bytes = minimal_mp4_bytes(2048);
+        let audio_bytes = minimal_mp4_bytes(1024);
+
+        // Reject unsafe companion extensions cleanly without polluting cache.
+        let bad_staging = cache.begin_download(url, DownloadJobId(1)).unwrap();
+        let bad_dir = bad_staging.download_target().staging_directory.clone();
+        let bad_main = bad_dir.join("media.mp4");
+        fs::write(&bad_main, &main_bytes).unwrap();
+        let bad_comps = StagedCompanionTracks {
+            video: stage_companion_mp4(&bad_dir, "video.mp4", "../evil", &video_bytes),
+            audio: stage_companion_mp4(&bad_dir, "audio.m4a", "m4a", &audio_bytes),
+        };
+        assert!(
+            cache
+                .commit_with_metadata_and_companions(
+                    bad_staging,
+                    DownloadedMedia::new(bad_main, main_bytes.len() as u64).unwrap(),
+                    10,
+                    Some(sha256_hex_bytes(&main_bytes)),
+                    Some(valid_youtube_meta("Tai4Dh1suDY")),
+                    Some(bad_comps),
+                )
+                .is_err()
+        );
+        assert_eq!(cache.stats().unwrap().entry_count, 0);
+
+        // Commit valid companions and verify corruption / missing / symlink fails closed.
+        let staging = cache.begin_download(url, DownloadJobId(2)).unwrap();
+        let stage_dir = staging.download_target().staging_directory.clone();
+        let main_path = stage_dir.join("media.mp4");
+        fs::write(&main_path, &main_bytes).unwrap();
+        let comps = StagedCompanionTracks {
+            video: stage_companion_mp4(&stage_dir, "video.mp4", "mp4", &video_bytes),
+            audio: stage_companion_mp4(&stage_dir, "audio.m4a", "m4a", &audio_bytes),
+        };
+        cache
+            .commit_with_metadata_and_companions(
+                staging,
+                DownloadedMedia::new(main_path, main_bytes.len() as u64).unwrap(),
+                20,
+                Some(sha256_hex_bytes(&main_bytes)),
+                Some(valid_youtube_meta("Tai4Dh1suDY")),
+                Some(comps),
+            )
+            .unwrap();
+
+        let cand = cache.pin_for_verification(url, None).unwrap().unwrap();
+        let audio_path = cand.companion_tracks.as_ref().unwrap().audio.path.clone();
+        let mut tampered_audio = audio_bytes.clone();
+        tampered_audio[0] ^= 0xFF;
+        fs::write(&audio_path, &tampered_audio).unwrap();
+        assert!(matches!(
+            verify_pinned_candidate(&cand, &AtomicBool::new(false)),
+            ReplayIntegrityVerdict::CorruptOrInvalid(_)
+        ));
+        drop(cand);
+
+        // Missing companion invalidates unpinned entry cleanly.
+        fs::remove_file(&audio_path).unwrap();
+        assert!(cache.pin_for_verification(url, None).unwrap().is_none());
+        assert_eq!(cache.stats().unwrap().entry_count, 0);
+
+        #[cfg(unix)]
+        {
+            let staging2 = cache.begin_download(url, DownloadJobId(3)).unwrap();
+            let stage_dir2 = staging2.download_target().staging_directory.clone();
+            let main_path2 = stage_dir2.join("media.mp4");
+            fs::write(&main_path2, &main_bytes).unwrap();
+            let comps2 = StagedCompanionTracks {
+                video: stage_companion_mp4(&stage_dir2, "video.mp4", "mp4", &video_bytes),
+                audio: stage_companion_mp4(&stage_dir2, "audio.m4a", "m4a", &audio_bytes),
+            };
+            cache
+                .commit_with_metadata_and_companions(
+                    staging2,
+                    DownloadedMedia::new(main_path2, main_bytes.len() as u64).unwrap(),
+                    30,
+                    Some(sha256_hex_bytes(&main_bytes)),
+                    Some(valid_youtube_meta("Tai4Dh1suDY")),
+                    Some(comps2),
+                )
+                .unwrap();
+
+            let cand2 = cache.pin_for_verification(url, None).unwrap().unwrap();
+            let video_path2 = cand2.companion_tracks.as_ref().unwrap().video.path.clone();
+            let decoy = dir.path().join("decoy.mp4");
+            fs::write(&decoy, &video_bytes).unwrap();
+            fs::remove_file(&video_path2).unwrap();
+            std::os::unix::fs::symlink(&decoy, &video_path2).unwrap();
+            assert!(matches!(
+                verify_pinned_candidate(&cand2, &AtomicBool::new(false)),
+                ReplayIntegrityVerdict::CorruptOrInvalid(_)
+            ));
+            drop(cand2);
+            assert!(cache.pin_for_verification(url, None).unwrap().is_none());
+        }
     }
 }

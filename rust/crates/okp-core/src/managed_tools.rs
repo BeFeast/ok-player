@@ -590,13 +590,54 @@ fn unzip_dir(archive: &[u8], into: &Path) -> io::Result<()> {
 /// 7.5 s against 1.8 s for the next runs) while the system checks its files;
 /// a warm-up after install keeps that wait off the first open.
 pub fn warm_up(executable: &Path, timeout: Duration) {
-    let Ok(mut child) = crate::process_spawn::spawn(
-        std::process::Command::new(executable)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()),
-    ) else {
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    run_warm_up(command, timeout);
+}
+
+/// Warm Deno offline (`--cached-only --no-npm` when an allowed public `deno_dir`
+/// is supplied, or `--version` when persistent caching is off) so binary
+/// launch, V8 snapshot loading, and analysis cache creation move off the first
+/// YouTube open without network calls.
+pub fn warm_up_deno(executable: &Path, deno_dir: Option<&Path>, timeout: Duration) {
+    let mut command = std::process::Command::new(executable);
+    command
+        .env("DENO_NO_UPDATE_CHECK", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match deno_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => {
+            let _ = fs::create_dir_all(dir);
+            command
+                .args([
+                    "run",
+                    "--ext=js",
+                    "--no-code-cache",
+                    "--no-prompt",
+                    "--no-remote",
+                    "--no-lock",
+                    "--node-modules-dir=none",
+                    "--no-config",
+                    "--no-npm",
+                    "--cached-only",
+                    "-",
+                ])
+                .env("DENO_DIR", dir);
+        }
+        None => {
+            command.arg("--version");
+        }
+    }
+    run_warm_up(command, timeout);
+}
+
+fn run_warm_up(mut command: std::process::Command, timeout: Duration) {
+    let Ok(mut child) = crate::process_spawn::spawn(&mut command) else {
         return;
     };
     let deadline = std::time::Instant::now() + timeout;
@@ -608,7 +649,7 @@ pub fn warm_up(executable: &Path, timeout: Duration) {
                 let _ = child.wait();
                 return;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
 }
@@ -1091,5 +1132,41 @@ mod tests {
             assert_eq!(yt_dlp.checksum_file(), "SHA2-256SUMS");
             assert_eq!(deno.checksum_file(), format!("{}.sha256sum", deno.asset));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_up_deno_populates_allowed_cache_dir_offline_or_runs_version_when_disabled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let exe = root.path().join("deno");
+        let log = root.path().join("deno.log");
+        let script = format!(
+            "#!/bin/sh\nprintf 'args=%s|dir=%s|noupdate=%s\\n' \"$*\" \"${{DENO_DIR:-}}\" \"${{DENO_NO_UPDATE_CHECK:-}}\" >> '{}'\n",
+            log.display()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let deno_dir = root.path().join("cache/deno");
+        warm_up_deno(&exe, Some(&deno_dir), Duration::from_secs(5));
+        assert!(deno_dir.is_dir());
+
+        warm_up_deno(&exe, None, Duration::from_secs(5));
+        let recorded = fs::read_to_string(&log).unwrap();
+        let lines: Vec<_> = recorded.lines().collect();
+        assert_eq!(lines.len(), 2, "{recorded}");
+        assert!(lines[0].contains("--cached-only"), "{lines:?}");
+        assert!(lines[0].contains("--no-npm"), "{lines:?}");
+        assert!(
+            lines[0].contains(&format!("|dir={}|", deno_dir.display())),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("|noupdate=1"), "{lines:?}");
+        assert!(
+            lines[1].starts_with("args=--version|dir=|noupdate=1"),
+            "{lines:?}"
+        );
     }
 }
