@@ -920,33 +920,26 @@ fn home_hero_card(
     backdrop.set_hexpand(true);
     backdrop.set_vexpand(true);
     backdrop.set_size_request(-1, hero_h);
+    hero.set_child(Some(&backdrop));
     if let Some(path) = item
         .poster_path
         .as_deref()
         .map(Path::new)
         .filter(|path| path.is_file())
     {
-        let art_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        art_wrap.add_css_class("okp-home-hero-art-wrap");
-        art_wrap.set_hexpand(true);
-        art_wrap.set_vexpand(true);
-        art_wrap.set_halign(gtk::Align::End);
         let picture = gtk::Picture::for_filename(path);
         picture.add_css_class("okp-home-hero-picture");
+        picture.set_can_target(false);
         picture.set_hexpand(true);
         picture.set_vexpand(true);
         picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::Cover);
-        // Occupy right ~80% on wide windows so subjects sit right of the text wash.
-        let art_w = if narrow_hero { -1 } else { 960 };
-        picture.set_size_request(art_w, hero_h);
-        art_wrap.append(&picture);
-        backdrop.append(&art_wrap);
+        // A late poster must fill the existing hero without moving History down.
+        hero.add_overlay(&picture);
+        hero.set_measure_overlay(&picture, false);
     } else {
         backdrop.append(&home_hero_fallback_art(is_audio, surface.is_dark.get()));
     }
-    hero.set_child(Some(&backdrop));
-
     let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
     scrim.add_css_class("okp-home-hero-scrim");
     scrim.set_hexpand(true);
@@ -3410,6 +3403,46 @@ impl HistoryPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn home_poster_keeps_the_history_shelf_in_place() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("frame.png");
+            let pixels =
+                gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 640, 360)
+                    .unwrap();
+            pixels.fill(0x4488aaff);
+            pixels.savev(&path, "png", &[]).unwrap();
+            let window = gtk::ApplicationWindow::builder().build();
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let toast = Rc::new(StatusToast::new());
+            let surface = build_empty_surface(&window, state.clone(), toast.clone());
+            for (width, height, narrow) in [(1716, 408, false), (960, 276, true)] {
+                let measure = |poster_path| {
+                    let mut item = crate::tests::recents_fixture_item("Episode", "Videos");
+                    item.poster_path = poster_path;
+                    let hero = home_hero_card(
+                        &item,
+                        height,
+                        narrow,
+                        &gtk::Button::new(),
+                        surface.clone(),
+                        state.clone(),
+                        toast.clone(),
+                    );
+                    hero.measure(gtk::Orientation::Vertical, width).1
+                };
+                let placeholder = measure(None);
+                assert_eq!(placeholder, height);
+                assert_eq!(
+                    measure(Some(path.to_string_lossy().into_owned())),
+                    placeholder
+                );
+            }
+        });
+    }
 
     #[test]
     fn gtk_continue_watching_geometry_matches_the_design_artifact() {

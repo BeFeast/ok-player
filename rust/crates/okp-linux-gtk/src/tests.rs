@@ -9560,7 +9560,7 @@ fn a_long_saved_path_cannot_widen_the_toast_labels() {
 }
 
 /// A Continue-watching row with caller-chosen text and nothing else remarkable about it.
-fn recents_fixture_item(title: &str, location: &str) -> HistoryItem {
+pub(crate) fn recents_fixture_item(title: &str, location: &str) -> HistoryItem {
     HistoryItem {
         path: format!("/media/{title}.mkv"),
         title: title.to_owned(),
