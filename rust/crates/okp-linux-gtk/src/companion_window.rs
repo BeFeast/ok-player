@@ -104,9 +104,10 @@ pub(crate) fn build_companion_window(
     let restored_size = state.borrow().companion_windows.slot(kind).restored_size;
     let work_area = companion_window_work_area(parent);
     let mut size = companion_window_core::companion_window_size(kind, restored_size, work_area);
-    // Leave room for GTK dropdowns, rail and page margins on first presentation.
+    // Reserve the Audio page's measured width before its lazy construction. Otherwise
+    // the compositor grows and recenters the window on the first switch to Audio.
     let min_width = if kind == CompanionWindowKind::Settings {
-        840
+        870
     } else {
         policy.minimum_size.width
     }

@@ -6020,7 +6020,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-root.is-light .okp-controls button.okp-control-button:hover,
         .okp-root.is-light .okp-controls menubutton.okp-control-button > button:hover,
-        .okp-root.is-light .okp-controls button.okp-volume-button:hover,
+        .okp-root.is-light button.okp-volume-button:hover,
         .okp-root.is-light .okp-controls button.okp-volume-readout:hover {
             background: alpha(@okp_light_text, 0.08);
             color: @okp_light_text;
@@ -6028,7 +6028,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-root.is-dark .okp-controls button.okp-control-button:hover,
         .okp-root.is-dark .okp-controls menubutton.okp-control-button > button:hover,
-        .okp-root.is-dark .okp-controls button.okp-volume-button:hover,
+        .okp-root.is-dark button.okp-volume-button:hover,
         .okp-root.is-dark .okp-controls button.okp-volume-readout:hover {
             background: rgba(255, 255, 255, 0.11);
             color: #ffffff;
@@ -6049,33 +6049,26 @@ pub(crate) const OKP_STYLESHEET: &str = "
             box-shadow: 0 0 0 2px alpha(@okp_light_focus, 0.55);
         }
 
-        .okp-root.is-light .okp-controls .okp-volume-icon {
+        /* Music and Video share the control, but only Video has an OSC ancestor. */
+        .okp-root.is-light .okp-volume-control .okp-volume-icon {
             color: @okp_light_text;
         }
 
-        .okp-root.is-light .okp-controls .okp-volume-control.is-boosted .okp-volume-icon {
-            color: @okp_light_text;
+        .okp-root.is-light .okp-volume-control.is-muted .okp-volume-icon {
+            color: @okp_light_text_muted;
         }
 
-        .okp-root.is-light .okp-controls .okp-volume-control.is-muted .okp-volume-icon {
-            color: alpha(@okp_light_text, 0.44);
-        }
-
-        .okp-root.is-light .okp-controls button.okp-volume-button:focus-visible,
+        .okp-root.is-light button.okp-volume-button:focus-visible,
         .okp-root.is-light .okp-controls button.okp-volume-readout:focus-visible {
             background: alpha(@okp_light_text, 0.08);
         }
 
-        .okp-root.is-dark .okp-controls .okp-volume-icon {
+        .okp-root.is-dark .okp-volume-control .okp-volume-icon {
             color: @okp_dark_text;
         }
 
-        .okp-root.is-dark .okp-controls .okp-volume-control.is-boosted .okp-volume-icon {
-            color: @okp_dark_text;
-        }
-
-        .okp-root.is-dark .okp-controls .okp-volume-control.is-muted .okp-volume-icon {
-            color: alpha(@okp_dark_text, 0.46);
+        .okp-root.is-dark .okp-volume-control.is-muted .okp-volume-icon {
+            color: @okp_dark_text_muted;
         }
 
         /* Circular 32px utility, mute, prev/next buttons inside the floating OSC. */
@@ -6168,11 +6161,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-root.is-light .okp-volume-readout-pill.is-muted button.okp-volume-readout {
-            color: alpha(@okp_light_text, 0.50);
+            color: @okp_light_text_muted;
         }
 
         .okp-root.is-dark .okp-volume-readout-pill.is-muted button.okp-volume-readout {
-            color: alpha(@okp_dark_text, 0.50);
+            color: @okp_dark_text_muted;
         }
 
         .okp-root.is-light .okp-controls button.okp-volume-readout,
@@ -6251,7 +6244,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_text_muted;
         }
 
-        .okp-root.is-light .okp-controls scale.okp-volume-slider slider {
+        .okp-root.is-light scale.okp-volume-slider slider {
             min-width: 12px;
             min-height: 12px;
             background: #ffffff;
@@ -6259,7 +6252,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             box-shadow: 0 1px 3px rgba(16, 44, 76, 0.22);
         }
 
-        .okp-root.is-dark .okp-controls scale.okp-volume-slider slider {
+        .okp-root.is-dark scale.okp-volume-slider slider {
             min-width: 12px;
             min-height: 12px;
             background: rgba(255, 255, 255, 0.96);
