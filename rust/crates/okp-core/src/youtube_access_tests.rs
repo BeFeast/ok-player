@@ -726,11 +726,21 @@ wall
             AccessStep::Default,
             AccessMaterial::default(),
         );
-        assert!(matches!(
+        // Print the actual result and runs on failure: a bare `matches!` hid
+        // them when this test failed under parallel load (#1161).
+        let calls = fake.calls();
+        assert!(
+            matches!(
+                outcome.result,
+                Err(UrlResolveError::NotPlayableMedia { .. })
+            ),
+            "expected the private-video error, got {:?} after {} run(s) {calls:?}, tried {:?}",
             outcome.result,
-            Err(UrlResolveError::NotPlayableMedia { .. })
-        ));
-        assert_eq!(fake.calls().len(), 1);
+            calls.len(),
+            outcome.tried,
+        );
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(outcome.tried, [AccessStep::Default]);
     }
 
     #[test]
