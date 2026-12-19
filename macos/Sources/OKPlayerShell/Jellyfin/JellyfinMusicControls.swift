@@ -5,6 +5,8 @@ struct MusicTrackRow: View {
     let album: JellyfinNode
     let track: JellyfinNode
     var queued = false
+    /// A playlist position differs from the album track number.
+    var numbered = true
     @State private var hovering = false
 
     var body: some View {
@@ -23,7 +25,7 @@ struct MusicTrackRow: View {
                         Image(systemName: active ? "pause.fill" : "play.fill")
                     } else if current {
                         Image(systemName: active ? "waveform" : "pause.fill")
-                    } else if let number = track.number {
+                    } else if numbered, let number = track.number {
                         Text(String(number)).monospacedDigit()
                     } else {
                         Image(systemName: "music.note")

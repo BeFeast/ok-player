@@ -316,6 +316,7 @@ impl Libraries {
         )?;
         let mut entries = Vec::new();
         let mut catalogue_rows = Vec::new();
+        let mut tracks = Vec::new();
         let mut grants = Vec::new();
         let mut seen = HashSet::new();
         for row in rows {
@@ -354,6 +355,10 @@ impl Libraries {
                 if node["artwork"] == true {
                     catalogue_rows.push(node.clone());
                 }
+            } else if !music && matches!(node["kind"].as_str(), Some("Audio" | "AudioBook")) {
+                // A playlist or folder lists songs outside a Music library.
+                // They can start the audio handoff, never a video command.
+                tracks.push(node.clone());
             } else if let Some(video) = discover::project(row, true) {
                 let mut reply = json!({"items":[video]});
                 viewing.redact(&mut reply);
@@ -381,6 +386,11 @@ impl Libraries {
             catalogue.update(
                 Shelf::Children(root, parent, offset),
                 json!({"items":catalogue_rows}),
+                viewing,
+            )?;
+            catalogue.update(
+                Shelf::Tracks(root, parent, offset),
+                json!({"items":tracks, "nextOffset":next}),
                 viewing,
             )?;
         }

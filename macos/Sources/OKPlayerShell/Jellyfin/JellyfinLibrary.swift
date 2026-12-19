@@ -867,6 +867,9 @@ final class JellyfinLibrary {
     }
     let musicSession = JellyfinMusicSession()
     @ObservationIgnored private var albumPages: [ObjectIdentifier: JellyfinDirectory] = [:]
+    /// The folder path of each playlist or folder whose songs were started,
+    /// keyed by its node. Its last page is the complete list the core granted.
+    @ObservationIgnored private var trackLists: [ObjectIdentifier: [JellyfinDirectory]] = [:]
 
     /// A Home card holds this profile's exact route, never a reusable server ID.
     final class HomeItem: Identifiable {
@@ -947,6 +950,11 @@ final class JellyfinLibrary {
     }
 
     func openAlbum(_ album: JellyfinNode) {
+        if album === musicAlbum || album === parkedMusicAlbum,
+           let path = trackLists[ObjectIdentifier(album)], path.first === musicSession.root {
+            restoreList(path)
+            return
+        }
         if album === musicAlbum, let root = musicSession.root, root !== musicGrid {
             openLibrary(root.node)
             guard musicGrid === root else { return }
@@ -963,12 +971,40 @@ final class JellyfinLibrary {
         drainImages()
     }
 
+    /// Start the songs of the open playlist or folder outside a Music library.
+    /// The rest of the list loads first, so Next and Up Next see every song.
+    func playTracks(in page: JellyfinDirectory, from song: JellyfinNode?) {
+        guard user != nil, !applyingVisibility, selection == nil, directory === page,
+              let root = folders.first, musicGrid == nil,
+              song?.playableTrack ?? page.entries.contains(where: \.playableTrack) else { return }
+        trackLists[ObjectIdentifier(page.node)] = folders
+        musicSession.start(page, from: song, in: root, library: self)
+    }
+
+    private func grantedSong(root: JellyfinDirectory, album: JellyfinNode, track: JellyfinNode) -> Bool {
+        if root.entries.contains(where: { $0 === album }), let page = albumPages[ObjectIdentifier(album)] {
+            return page.nextOffset == nil && page.entries.contains(where: { $0 === track })
+        }
+        guard let path = trackLists[ObjectIdentifier(album)], path.first === root,
+              let page = path.last, page.nextOffset == nil else { return false }
+        return track.playableTrack && page.entries.contains(where: { $0 === track })
+    }
+
+    /// Reopen the playing list where it was started, not a fresh first page.
+    private func restoreList(_ path: [JellyfinDirectory]) {
+        guard user != nil, !applyingVisibility, let root = path.first,
+              libraries.contains(where: { $0 === root.node }) else { return }
+        selection = nil
+        if shelf != .home || !searchTerm.isEmpty { show(.home) } else { query = "" }
+        if let current = folders.first, current !== root { savePath() }
+        savedPaths[ObjectIdentifier(root.node)] = nil
+        folders = path
+    }
+
     func requestSong(root: JellyfinDirectory, album: JellyfinNode, track: JellyfinNode,
                      completion: @escaping (JellyfinReply) -> Void) {
         guard user != nil, !applyingVisibility, libraries.contains(where: { $0 === root.node }),
-              root.entries.contains(where: { $0 === album }),
-              let page = albumPages[ObjectIdentifier(album)], page.nextOffset == nil,
-              page.entries.contains(where: { $0 === track }) else {
+              grantedSong(root: root, album: album, track: track) else {
             completion(JellyfinReply(error: "This song is no longer available."))
             return
         }
@@ -1007,6 +1043,13 @@ final class JellyfinLibrary {
               !folders.contains(where: { $0.node.id == node.id }) else { return }
         if folders.isEmpty, let path = savedPaths.removeValue(forKey: ObjectIdentifier(node)) {
             folders = path
+            return
+        }
+        // Reloading the playing list's first page would retire the core's
+        // grants for its later songs while they are still queued.
+        let playing = musicSession.playing?.node === node ? trackLists[ObjectIdentifier(node)] : nil
+        if let playing, playing.dropLast().elementsEqual(folders, by: { $0 === $1 }), let list = playing.last {
+            folders.append(list)
             return
         }
         let page = JellyfinDirectory(node)
@@ -1056,6 +1099,7 @@ final class JellyfinLibrary {
             let path = folders.first === root ? folders : savedPaths[ObjectIdentifier(root.node)]
             guard path?.first === root,
                   path?.contains(where: { $0 === page }) == true || albumPages[ObjectIdentifier(page.node)] === page
+                  || trackLists[ObjectIdentifier(page.node)]?.last === page
             else { return }
             page.loading = false
             guard reply.error == nil, let entries = reply.entries, reply.nextOffset.map({ $0 > offset }) ?? true else {
@@ -1065,9 +1109,11 @@ final class JellyfinLibrary {
             }
             page.append(entries)
             page.nextOffset = reply.nextOffset
-            if album, page.nextOffset != nil {
+            // Starting a playlist reads its remaining pages without scrolling.
+            let chained = album || musicSession.awaits(page)
+            if chained, page.nextOffset != nil {
                 fetchChildren(page, in: root)
-            } else if album {
+            } else if chained {
                 finishAlbumPage(page)
             }
         }
@@ -1593,6 +1639,7 @@ final class JellyfinLibrary {
         musicSession.clearRecentAlbums()
         seenPhotos = []
         albumPages = [:]
+        trackLists = [:]
         savedPaths = [:]
         folders = []
         libraries = []

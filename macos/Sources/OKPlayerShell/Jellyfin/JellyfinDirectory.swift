@@ -12,6 +12,9 @@ final class JellyfinNode: Decodable, Identifiable {
     let artworkTag: String?
     let duration: Double?
     let video: JellyfinTitle?
+
+    /// A song or audiobook chapter that the core can hand to the music player.
+    var playableTrack: Bool { !folder && video == nil && (kind == "Audio" || kind == "AudioBook") }
 }
 
 @Observable
