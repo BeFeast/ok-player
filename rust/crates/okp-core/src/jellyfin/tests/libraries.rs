@@ -222,7 +222,7 @@ fn music_grid_pages_are_scoped_to_the_selected_library_and_reuse_versioned_artwo
     for fragment in [
         "recursive=true",
         "includeItemTypes=MusicAlbum",
-        "sortBy=SortName",
+        "sortBy=AlbumArtist%2CProductionYear%2CSortName",
         "enableUserData=false",
     ] {
         assert!(requests[2].line.contains(fragment), "{fragment}");
