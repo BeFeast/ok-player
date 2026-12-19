@@ -392,6 +392,8 @@ pub(crate) struct CommandField {
     /// Called when the field opens or closes, so a narrow bar can give it the whole row.
     on_active: RefCell<Option<CommandActiveHandler>>,
     active: Cell<bool>,
+    /// What had the keyboard when Ctrl+K took it, given back on Escape.
+    previous_focus: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
     weak_self: RefCell<std::rc::Weak<CommandField>>,
 }
 
@@ -448,6 +450,7 @@ impl CommandField {
             activator: RefCell::new(None),
             on_active: RefCell::new(None),
             active: Cell::new(false),
+            previous_focus: RefCell::new(None),
             weak_self: RefCell::new(std::rc::Weak::new()),
         });
         *field.weak_self.borrow_mut() = Rc::downgrade(&field);
@@ -535,6 +538,18 @@ impl CommandField {
 
     /// Put the caret in the field: Ctrl+K, or a click on the field's icon.
     pub(crate) fn focus(&self) {
+        let previous = self
+            .entry
+            .root()
+            .and_then(|root| gtk::prelude::RootExt::focus(&root))
+            .filter(|widget| {
+                widget != self.entry.upcast_ref::<gtk::Widget>()
+                    && !widget.is_ancestor(&self.entry)
+                    && !widget.is_ancestor(&self.results)
+            });
+        if let Some(previous) = previous {
+            self.previous_focus.replace(Some(previous.downgrade()));
+        }
         self.set_active(true);
         self.entry.grab_focus();
         self.entry.select_region(0, -1);
@@ -555,10 +570,21 @@ impl CommandField {
             .set_visible(!self.active.get() && self.entry.text().is_empty());
     }
 
-    /// Escape: clear the text, close the results and give the keyboard back to the player.
+    /// Escape: clear the text, close the results and give the keyboard back to what had it
+    /// before Ctrl+K, or to the window when that is gone.
     fn dismiss(&self) {
         self.entry.set_text("");
         self.close();
+        let previous = self
+            .previous_focus
+            .take()
+            .and_then(|weak| weak.upgrade())
+            .filter(|widget| widget.is_mapped() && widget.is_sensitive() && widget.is_focusable());
+        if let Some(previous) = previous
+            && previous.grab_focus()
+        {
+            return;
+        }
         if let Some(root) = self.entry.root().and_downcast::<gtk::Window>() {
             gtk::prelude::GtkWindowExt::set_focus(&root, gtk::Widget::NONE);
         }
@@ -644,6 +670,7 @@ impl CommandField {
     fn run(&self, index: usize) {
         let action = self.actions.borrow().get(index).cloned();
         let activator = self.activator.borrow().clone();
+        self.previous_focus.take();
         self.entry.set_text("");
         self.close();
         if let Some(root) = self.entry.root().and_downcast::<gtk::Window>() {
@@ -740,7 +767,7 @@ fn command_leading(leading: &CommandLeading) -> gtk::Widget {
 }
 
 /// One row of the bar's menu: a label, an optional check mark and an optional key hint.
-fn menu_row(label: &str, hint: &str, checkable: bool) -> (gtk::Button, gtk::Image) {
+pub(crate) fn menu_row(label: &str, hint: &str, checkable: bool) -> (gtk::Button, gtk::Image) {
     let button = gtk::Button::new();
     button.add_css_class("okp-topbar-menu-row");
     button.set_has_frame(false);

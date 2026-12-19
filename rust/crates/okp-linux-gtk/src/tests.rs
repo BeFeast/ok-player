@@ -10563,10 +10563,10 @@ fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
                 &["okp-now-playing-pinned-row", "is-current"]
             } else if labels
                 .iter()
-                .any(|label| label.starts_with("FROM THIS FOLDER"))
+                .any(|label| label.starts_with("From this folder"))
             {
                 &["okp-panel-heading-row"]
-            } else if shows("NOW") {
+            } else if shows("Now") {
                 &["okp-up-next-row", "is-current"]
             } else {
                 queue_rows += 1;
@@ -10613,7 +10613,7 @@ fn up_next_rows_carry_the_list_box_classes_badges_and_tooltips() {
         assert!(card.has_css_class("is-current"));
         assert!(!card.has_css_class("okp-up-next-row"));
 
-        let heading = row_with("FROM THIS FOLDER · 20");
+        let heading = row_with("From this folder · 20");
         assert!(heading.has_css_class("okp-panel-heading-row"));
         assert!(!heading.has_css_class("okp-up-next-row"));
 
@@ -10628,13 +10628,13 @@ fn up_next_rows_carry_the_list_box_classes_badges_and_tooltips() {
         let now = rows
             .iter()
             .find(|row| {
-                row.has_css_class("okp-up-next-row") && row_labels(row).contains(&"NOW".to_owned())
+                row.has_css_class("okp-up-next-row") && row_labels(row).contains(&"Now".to_owned())
             })
             .expect("the playing item's row");
         assert!(now.has_css_class("is-current"));
         assert!(row_labels(now).contains(&"Clip 0003.mkv".to_owned()));
 
-        let next = row_with("NEXT");
+        let next = row_with("Next");
         assert!(row_labels(&next).contains(&"Clip 0004.mkv".to_owned()));
         assert!(!next.has_css_class("is-current") && !next.has_css_class("is-behind"));
         let upcoming = row_with("Clip 0005.mkv");
@@ -10862,7 +10862,7 @@ fn up_next_opened_on_a_playing_row_deep_in_the_queue_shows_rows_around_it() {
             shown.len()
         );
         assert!(
-            shown.iter().any(|labels| labels.contains(&"NOW".to_owned())
+            shown.iter().any(|labels| labels.contains(&"Now".to_owned())
                 && labels.contains(&"Clip 2500.mkv".to_owned())),
             "the playing queue row is on screen: {shown:?}"
         );
@@ -10902,11 +10902,11 @@ fn up_next_enter_activates_queue_rows_but_not_the_playing_row_card_or_heading() 
         };
 
         press_enter(&shows("NOW PLAYING"));
-        press_enter(&shows("FROM THIS FOLDER · 20"));
-        press_enter(&shows("NOW"));
+        press_enter(&shows("From this folder · 20"));
+        press_enter(&shows("Now"));
         assert!(activated.borrow().is_empty(), "{:?}", activated.borrow());
 
-        press_enter(&shows("NEXT"));
+        press_enter(&shows("Next"));
         press_enter(&shows("Clip 0000.mkv"));
         // Card, heading, then items: Clip 0004 (next) sits at 6, Clip 0000 (played) at 2.
         assert_eq!(*activated.borrow(), vec![6, 2]);
@@ -11038,7 +11038,7 @@ fn up_next_rows_keep_icon_and_title_in_one_column_whatever_the_lane_shows() {
 
         let lane_shows = |text: &str| columns.iter().any(|(labels, ..)| labels[0] == text);
         assert!(
-            lane_shows("NOW") && lane_shows("NEXT") && lane_shows("6"),
+            lane_shows("Now") && lane_shows("Next") && lane_shows("6"),
             "{columns:?}"
         );
         assert!(
@@ -11374,14 +11374,11 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
         surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
         settle_main_loop(60);
 
-        let list = descendants_with_class(
-            surface.history_host.upcast_ref(),
-            "okp-settings-segment-button",
-        )
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
-        .find(|button| button.label().as_deref() == Some("List"))
-        .expect("History view selector");
+        let list = descendants_with_class(surface.history_host.upcast_ref(), "okp-view-tab")
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("List"))
+            .expect("History view selector");
         list.emit_clicked();
         settle_main_loop(40);
         assert!(list.has_css_class("is-selected"));

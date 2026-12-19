@@ -145,17 +145,15 @@ pub(crate) const SHELL_CSS: &str = "
         .is-dark .okp-lead { background: alpha(@okp_dark_text, 0.045); border: 1px solid alpha(@okp_dark_text, 0.09); }
         picture.okp-lead-ambient { filter: blur(42px) saturate(1.2); opacity: 0.50; }
         .is-light picture.okp-lead-ambient { opacity: 0.34; }
-        .is-light .okp-lead.has-art .okp-lead-scrim {
-            background: linear-gradient(90deg, alpha(@okp_light_canvas, 0.95) 0%, alpha(@okp_light_canvas, 0.82) 30%, alpha(@okp_light_canvas, 0.0) 68%);
+        /* A still is photography in every theme: one dark eased scrim under light text, so
+           a bright frame never washes out the title or the button (a light-theme scrim did). */
+        .okp-lead.has-art .okp-lead-scrim {
+            background-image:
+                linear-gradient(180deg, rgba(0, 0, 0, 0.08) 0%, rgba(0, 0, 0, 0.34) 45%, rgba(0, 0, 0, 0.72) 78%, rgba(0, 0, 0, 0.88) 100%),
+                linear-gradient(90deg, rgba(0, 0, 0, 0.40) 0%, rgba(0, 0, 0, 0.0) 62%);
         }
-        .is-dark .okp-lead.has-art .okp-lead-scrim {
-            background: linear-gradient(90deg, alpha(@okp_dark_canvas, 0.94) 0%, alpha(@okp_dark_canvas, 0.74) 30%, alpha(@okp_dark_canvas, 0.0) 68%);
-        }
-        .is-light .okp-lead.has-art.is-narrow .okp-lead-scrim {
-            background: linear-gradient(0deg, alpha(@okp_light_canvas, 0.98) 0%, alpha(@okp_light_canvas, 0.94) 56%, alpha(@okp_light_canvas, 0.0) 100%);
-        }
-        .is-dark .okp-lead.has-art.is-narrow .okp-lead-scrim {
-            background: linear-gradient(0deg, alpha(@okp_dark_canvas, 0.97) 0%, alpha(@okp_dark_canvas, 0.92) 56%, alpha(@okp_dark_canvas, 0.0) 100%);
+        .okp-lead.has-art.is-narrow .okp-lead-scrim {
+            background-image: linear-gradient(180deg, rgba(0, 0, 0, 0.10) 0%, rgba(0, 0, 0, 0.42) 40%, rgba(0, 0, 0, 0.80) 72%, rgba(0, 0, 0, 0.90) 100%);
         }
         .okp-lead-row { padding: 28px 32px 28px 32px; }
         .okp-lead.is-narrow .okp-lead-row { padding: 18px; }
@@ -176,6 +174,12 @@ pub(crate) const SHELL_CSS: &str = "
         .is-dark .okp-lead-title { color: @okp_dark_text; }
         .is-light .okp-lead-meta, .is-light .okp-lead-state { color: @okp_light_text_muted; }
         .is-dark .okp-lead-meta, .is-dark .okp-lead-state { color: @okp_dark_text_muted; }
+        .okp-lead.has-art .okp-lead-title { color: @okp_dark_text; text-shadow: 0 1px 12px rgba(0, 0, 0, 0.35); }
+        .okp-lead.has-art .okp-lead-eyebrow, .okp-lead.has-art .okp-lead-meta { color: alpha(@okp_dark_text, 0.80); }
+        .okp-lead.has-art .okp-lead-state { color: alpha(@okp_dark_text, 0.88); }
+        .okp-lead.has-art progressbar.okp-lead-progress trough { background: alpha(@okp_dark_text, 0.28); }
+        .okp-lead.has-art menubutton.okp-lead-more > button { background: alpha(@okp_dark_text, 0.14); color: @okp_dark_text; }
+        .okp-lead.has-art menubutton.okp-lead-more > button:hover { background: alpha(@okp_dark_text, 0.24); }
         progressbar.okp-lead-progress trough {
             min-height: 3px; border: none; border-radius: 999px; box-shadow: none;
         }
@@ -264,7 +268,7 @@ pub(crate) const SHELL_CSS: &str = "
         .okp-media-thumb { border-radius: 8px; }
         .is-light .okp-media-thumb { background: alpha(@okp_light_accent, 0.10); }
         .is-dark .okp-media-thumb { background: alpha(@okp_dark_text, 0.08); }
-        .okp-media-thumb.has-art { background: #000000; }
+        .okp-media-thumb.has-art { background: @okp_dark_canvas; }
         /* The glyph is what an item without a picture shows: never through a dimmed one. */
         .okp-media-thumb.has-art .okp-media-thumb-glyph { opacity: 0; }
         .is-light .okp-media-thumb-glyph { color: alpha(@okp_light_link, 0.78); }
@@ -274,6 +278,9 @@ pub(crate) const SHELL_CSS: &str = "
         .is-light .okp-media-thumb.is-missing .okp-media-thumb-glyph { color: @okp_light_warning; }
         .is-dark .okp-media-thumb.is-missing .okp-media-thumb-glyph { color: @okp_dark_warning; }
         .okp-media-thumb.is-finished picture { opacity: 0.62; }
+        /* A song: its square cover on a wash of its own colours, never between black bars. */
+        picture.okp-media-thumb-wash { filter: blur(14px) saturate(1.25); opacity: 0.85; }
+        picture.okp-media-thumb-cover { box-shadow: 0 2px 8px rgba(0, 0, 0, 0.30); }
         progressbar.okp-media-thumb-progress { min-height: 3px; margin: 0; padding: 0; }
         progressbar.okp-media-thumb-progress trough {
             min-height: 3px; border: none; border-radius: 0; box-shadow: none; background: rgba(0, 0, 0, 0.42);
@@ -297,6 +304,13 @@ pub(crate) const SHELL_CSS: &str = "
         .okp-start-band { padding: 30px 32px 28px 32px; border-radius: 16px; }
         .okp-home-page.is-narrow .okp-start-band { padding: 22px 20px 20px 20px; }
         .okp-start-band.is-secondary { margin-top: 16px; padding: 22px 24px 20px 24px; }
+        /* Connected and nothing played yet: opening is one row above the library's films. */
+        .okp-home-page .okp-start-band.is-compact { padding: 0; border: none; background: transparent; margin: 18px 0 6px 0; }
+        .okp-home-page .okp-start-band.is-compact .okp-start-buttons { margin-top: 0; }
+        .okp-start-strip-hint { font-size: 12.5px; margin-left: 4px; }
+        .is-light .okp-start-strip-hint { color: @okp_light_text_muted; }
+        .is-dark .okp-start-strip-hint { color: @okp_dark_text_muted; }
+        .okp-home-jellyfin-lead { margin-bottom: 4px; }
         .is-light .okp-start-band { background: @okp_light_surface; border: 1px solid @okp_light_border_subtle; }
         .is-dark .okp-start-band { background: alpha(@okp_dark_text, 0.045); border: 1px solid alpha(@okp_dark_text, 0.09); }
         .okp-start-mark { margin-bottom: 16px; }
@@ -722,6 +736,62 @@ pub(crate) const SHELL_CSS: &str = "
         .okp-topbar-menu-hint { font-size: 11.5px; }
         .is-light .okp-topbar-menu-hint { color: @okp_light_text_muted; }
         .is-dark .okp-topbar-menu-hint { color: @okp_dark_text_muted; }
+
+        /* Check buttons take the palette's accent, never the toolkit's own blue. */
+        checkbutton > check { min-width: 16px; min-height: 16px; margin-right: 8px; border-radius: 5px; box-shadow: none; -gtk-icon-source: none; transition: background-color 120ms ease, border-color 120ms ease; }
+        .is-light checkbutton > check { background: @okp_light_surface_raised; border: 1px solid @okp_light_border; }
+        .is-dark checkbutton > check { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border; }
+        .is-light checkbutton:hover > check { border-color: @okp_light_focus; }
+        .is-dark checkbutton:hover > check { border-color: @okp_dark_focus; }
+        .is-light checkbutton > check:checked { background: @okp_light_accent; border-color: @okp_light_accent; color: @okp_light_on_accent; -gtk-icon-source: -gtk-icontheme('okp-object-select-symbolic'); }
+        .is-dark checkbutton > check:checked { background: @okp_dark_accent; border-color: @okp_dark_accent; color: @okp_dark_on_accent; -gtk-icon-source: -gtk-icontheme('okp-object-select-symbolic'); }
+        .is-light checkbutton:focus-visible > check { outline: 2px solid alpha(@okp_light_focus, 0.85); outline-offset: 2px; }
+        .is-dark checkbutton:focus-visible > check { outline: 2px solid alpha(@okp_dark_focus, 0.85); outline-offset: 2px; }
+        .is-light checkbutton { color: @okp_light_text; }
+        .is-dark checkbutton { color: @okp_dark_text; }
+
+        /* Playback failed: one calm card over the canvas. Retry is the only accent; the
+           technical reason folds away with a copy button. */
+        .okp-error-card { padding: 32px; border-radius: 16px; }
+        .okp-root.is-light .okp-error-card { background: @okp_light_surface; border: 1px solid @okp_light_border_subtle; box-shadow: 0 20px 52px rgba(0, 0, 0, 0.22); color: @okp_light_text; }
+        .okp-root.is-dark .okp-error-card { background: @okp_dark_surface; border: 1px solid @okp_dark_border_subtle; box-shadow: 0 20px 52px rgba(0, 0, 0, 0.50); color: @okp_dark_text; }
+        .okp-error-icon { margin-bottom: 4px; }
+        .okp-root.is-light .okp-error-icon { color: @okp_light_danger; }
+        .okp-root.is-dark .okp-error-icon { color: @okp_dark_danger; }
+        .okp-error-title { font-size: 18px; font-weight: 650; }
+        .okp-error-body { font-size: 13px; margin-bottom: 10px; }
+        .okp-root.is-light .okp-error-body { color: @okp_light_text_muted; }
+        .okp-root.is-dark .okp-error-body { color: @okp_dark_text_muted; }
+        button.okp-error-primary, button.okp-error-secondary {
+            min-height: 34px; padding: 0 18px; border: none; border-radius: 9px; box-shadow: none;
+            font-size: 13px; font-weight: 650; transition: background-color 140ms ease;
+        }
+        .okp-root.is-light button.okp-error-primary { background: @okp_light_accent; color: @okp_light_on_accent; }
+        .okp-root.is-dark button.okp-error-primary { background: @okp_dark_accent; color: @okp_dark_on_accent; }
+        .okp-root.is-light button.okp-error-primary:hover { background: @okp_light_accent_hover; }
+        .okp-root.is-dark button.okp-error-primary:hover { background: @okp_dark_accent_hover; }
+        .okp-root.is-light button.okp-error-primary:disabled { background: alpha(@okp_light_text, 0.08); color: alpha(@okp_light_text, 0.40); }
+        .okp-root.is-dark button.okp-error-primary:disabled { background: alpha(@okp_dark_text, 0.08); color: alpha(@okp_dark_text, 0.40); }
+        .okp-root.is-light button.okp-error-secondary { background: alpha(@okp_light_text, 0.07); color: @okp_light_text; }
+        .okp-root.is-dark button.okp-error-secondary { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_text; }
+        .okp-root.is-light button.okp-error-secondary:hover { background: alpha(@okp_light_text, 0.12); }
+        .okp-root.is-dark button.okp-error-secondary:hover { background: alpha(@okp_dark_text, 0.14); }
+        .okp-root.is-light button.okp-error-primary:focus-visible, .okp-root.is-light button.okp-error-secondary:focus-visible { outline: 2px solid alpha(@okp_light_focus, 0.85); outline-offset: 2px; }
+        .okp-root.is-dark button.okp-error-primary:focus-visible, .okp-root.is-dark button.okp-error-secondary:focus-visible { outline: 2px solid alpha(@okp_dark_focus, 0.85); outline-offset: 2px; }
+        expander.okp-error-expander { margin-top: 10px; font-size: 12.5px; }
+        .okp-root.is-light expander.okp-error-expander title { color: @okp_light_text_muted; }
+        .okp-root.is-dark expander.okp-error-expander title { color: @okp_dark_text_muted; }
+        .okp-error-details-box { margin-top: 8px; padding: 10px 8px 10px 12px; border-radius: 8px; }
+        .okp-root.is-light .okp-error-details-box { background: @okp_light_canvas; border: 1px solid @okp_light_border_subtle; }
+        .okp-root.is-dark .okp-error-details-box { background: @okp_dark_canvas; border: 1px solid @okp_dark_border_subtle; }
+        .okp-error-details { font-family: monospace; font-size: 11.5px; }
+        .okp-root.is-light .okp-error-details { color: @okp_light_text_muted; }
+        .okp-root.is-dark .okp-error-details { color: @okp_dark_text_muted; }
+        button.okp-error-copy { min-width: 28px; min-height: 28px; padding: 0; border-radius: 7px; background: transparent; box-shadow: none; }
+        .okp-root.is-light button.okp-error-copy { color: @okp_light_link; }
+        .okp-root.is-dark button.okp-error-copy { color: @okp_dark_link; }
+        .okp-root.is-light button.okp-error-copy:hover { background: alpha(@okp_light_text, 0.07); }
+        .okp-root.is-dark button.okp-error-copy:hover { background: alpha(@okp_dark_text, 0.09); }
 
         .okp-drop-overlay { padding: 24px; }
         .is-light .okp-drop-overlay { background: alpha(@okp_light_canvas, 0.88); }

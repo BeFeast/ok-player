@@ -256,6 +256,11 @@ pub fn parse_album_folder(name: &str) -> (Option<String>, String, Option<u32>) {
     }
 }
 
+/// The title tag of one song, read without its artwork; `None` when it carries none.
+pub fn track_title(path: &Path) -> Option<String> {
+    tags::read(path)?.title
+}
+
 /// `02 - Alison Hell` → (2, "Alison Hell"). A name without a leading number keeps it all.
 pub fn parse_track_stem(stem: &str) -> (Option<u32>, String) {
     let trimmed = stem.trim();

@@ -24,12 +24,15 @@ use okp_mpv::Chapter;
 const THUMB_WIDTH: u32 = 144;
 const THUMB_HEIGHT: u32 = 81;
 /// A history poster is shown as wide as the Home lead, so it is kept at a size that
-/// survives that: a 144 pixel frame stretched across the band is a smear.
-const POSTER_WIDTH: u32 = 960;
-const POSTER_HEIGHT: u32 = 540;
-/// File name suffix of a poster at [`POSTER_WIDTH`]. A poster without it is one of the
-/// small ones written before: it is shown until its replacement has been generated.
-const POSTER_SUFFIX: &str = ".p960";
+/// survives that on a 2x panel: the band is about 1230 logical pixels wide there, and a
+/// 960 pixel frame was upscaled 2.6 times.
+const POSTER_WIDTH: u32 = 1600;
+const POSTER_HEIGHT: u32 = 900;
+/// File name suffix of a poster at [`POSTER_WIDTH`].
+const POSTER_SUFFIX: &str = ".p1600";
+/// Posters written before, newest first: one of them is shown until its replacement at
+/// [`POSTER_WIDTH`] has been generated, so a row is never blank meanwhile.
+const EARLIER_POSTER_SUFFIXES: [&str; 2] = [".p960", ""];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThumbnailEvent {
@@ -525,9 +528,12 @@ impl PosterShelf {
                 sentinel,
             });
         }
-        // A small poster from before stands in until the sharp one above is written.
-        let small = self.dir.join(format!("{key}.jpg"));
-        is_nonempty_file(&small).then(|| small.to_string_lossy().into_owned())
+        // A poster from before stands in until the sharp one above is written.
+        EARLIER_POSTER_SUFFIXES
+            .iter()
+            .map(|suffix| self.dir.join(format!("{key}{suffix}.jpg")))
+            .find(|earlier| is_nonempty_file(earlier))
+            .map(|earlier| earlier.to_string_lossy().into_owned())
     }
 
     fn enqueue(&self, job: PosterJob) {
@@ -588,6 +594,48 @@ pub(crate) fn project_posters(items: &mut [HistoryItem], private_session: bool) 
     let shelf = poster_shelf();
     shelf.resume();
     shelf.project(items, private_session);
+    for item in items.iter_mut() {
+        if let Some(title) = tag_title(item) {
+            item.title = title;
+        }
+    }
+}
+
+/// A song that History names after its file is named by its title tag instead, as Music
+/// and Home name it. Read once per file revision: History is rebuilt often.
+fn tag_title(item: &HistoryItem) -> Option<String> {
+    use std::collections::HashMap;
+    /// Title tags by history key, file size and modification time.
+    type TitleCache = Mutex<HashMap<(String, u64, u64), Option<String>>>;
+    static TITLES: OnceLock<TitleCache> = OnceLock::new();
+    let PlaylistItem::Local(path) = item.source() else {
+        return None;
+    };
+    if !okp_core::media_formats::is_audio(&path) {
+        return None;
+    }
+    let shown = okp_core::playlist::history_key_display(&item.path);
+    let from_file_name = okp_core::recents_shelf::file_title(&shown);
+    if item.title != okp_core::recents_shelf::audio_track_title(&shown, &from_file_name) {
+        return None; // a title of its own, kept as it is
+    }
+    let metadata = fs::metadata(&path).ok()?;
+    let (modified, _) = modified_parts(&metadata);
+    let key = (item.path.clone(), metadata.len(), modified);
+    let titles = TITLES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(known) = titles
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+    {
+        return known.clone();
+    }
+    let title = okp_core::music_library::track_title(&path).filter(|title| !title.is_empty());
+    titles
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, title.clone());
+    title
 }
 
 /// Stop idle-only poster work as soon as loading/playback/error content replaces Welcome.
@@ -950,7 +998,29 @@ mod tests {
         shelf.project(&mut items, false);
         assert_eq!(items[0].poster_path.as_deref(), sharp.to_str());
         assert!(processed.recv_timeout(Duration::from_millis(100)).is_err());
-        assert!(poster_scale_filter().starts_with("scale=960:540:"));
+        assert!(poster_scale_filter().starts_with("scale=1600:900:"));
+    }
+
+    #[test]
+    fn the_960_poster_of_the_last_build_stands_in_for_the_sharper_one() {
+        let dir = unique_dir("upgrade-960");
+        let media = dir.join("movie.mkv");
+        touch(&media, b"fake video bytes");
+        let small = dir.join(format!("{}.jpg", key_for(&media)));
+        touch(&small, b"small jpeg");
+        let previous = dir.join(format!("{}.p960.jpg", key_for(&media)));
+        touch(&previous, b"960 jpeg");
+
+        let (shelf, processed) = recording_shelf(dir.clone());
+        let mut items = vec![video_item(&media.to_string_lossy(), 600.0)];
+        shelf.project(&mut items, false);
+        // The sharper of the two earlier posters is shown, and the 1600 one is asked for.
+        assert_eq!(items[0].poster_path.as_deref(), previous.to_str());
+        assert_eq!(
+            processed.recv_timeout(Duration::from_secs(1)),
+            Ok(media.clone())
+        );
+        assert_eq!(POSTER_SUFFIX, ".p1600");
     }
 
     #[test]

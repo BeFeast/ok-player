@@ -702,7 +702,9 @@ pub(crate) fn panel_heading_row(text: &str) -> gtk::ListBoxRow {
     row.set_activatable(false);
     row.set_selectable(false);
 
-    let label = gtk::Label::new(Some(text));
+    // The session names sections in capitals for every shell; this one reads them in
+    // sentence case, like the rest of its words.
+    let label = gtk::Label::new(Some(&okp_core::shell_layout::sentence_case(text)));
     label.add_css_class("okp-panel-heading");
     label.set_xalign(0.0);
     row.set_child(Some(&label));

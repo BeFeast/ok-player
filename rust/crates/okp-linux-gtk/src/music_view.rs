@@ -576,20 +576,21 @@ impl MusicSurface {
         grid_pane.add_css_class("okp-music-grid-pane");
         grid_pane.set_vexpand(true);
         // The selected Music tab already names the page: the pane opens with its controls.
-        // Which source the grid lists (hidden until Jellyfin music albums load).
-        let source_switch = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        source_switch.add_css_class("okp-settings-segmented");
+        // Which source the grid lists (hidden until Jellyfin music albums load): two
+        // places, named like the Library names them, with the bar's underline on the one
+        // in use. Not a segmented switch.
+        let source_switch = gtk::Box::new(gtk::Orientation::Horizontal, 18);
         source_switch.add_css_class("okp-music-source-switch");
         source_switch.set_halign(gtk::Align::Start);
-        let source_jellyfin_btn = gtk::Button::with_label("Jellyfin");
-        source_jellyfin_btn.add_css_class("okp-settings-segment-button");
-        source_jellyfin_btn.set_has_frame(false);
-        let source_local_btn = gtk::Button::with_label("Local");
-        source_local_btn.add_css_class("okp-settings-segment-button");
+        let source_local_btn = gtk::Button::with_label("This computer");
+        source_local_btn.add_css_class("okp-view-tab");
         source_local_btn.add_css_class("is-selected");
         source_local_btn.set_has_frame(false);
-        source_switch.append(&source_jellyfin_btn);
+        let source_jellyfin_btn = gtk::Button::with_label("Jellyfin");
+        source_jellyfin_btn.add_css_class("okp-view-tab");
+        source_jellyfin_btn.set_has_frame(false);
         source_switch.append(&source_local_btn);
+        source_switch.append(&source_jellyfin_btn);
         source_switch.set_visible(false);
         grid_pane.append(&source_switch);
 
@@ -2801,7 +2802,6 @@ pub(crate) const MUSIC_CSS: &str = "
         .okp-music-grid-pane { padding: 60px 0 0 0; }
         .okp-music-source-switch { margin: 0 16px 12px 16px; }
         .okp-music-heading { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
-        .okp-music-source-switch button.okp-settings-segment-button { min-height: 26px; padding: 0 11px; font-size: 12px; font-weight: 600; }
         entry.okp-music-search, .okp-music-search { margin: 0 16px 14px 16px; min-height: 34px; border-radius: 8px; }
         .okp-music-grid-host { padding: 4px 16px 24px 16px; }
         .okp-music-scroller, .okp-music-scroller > viewport { background: transparent; }

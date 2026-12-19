@@ -1244,6 +1244,9 @@ struct UpdateStepFailure {
     staged: bool,
 }
 
+/// The box an empty Home leaves for a Jellyfin lead, and the session it plays in.
+type JellyfinLeadHost = (gtk::Box, Rc<RefCell<PlayerState>>, Rc<StatusToast>);
+
 #[derive(Clone)]
 struct EmptySurface {
     revealer: gtk::Revealer,
@@ -1274,6 +1277,9 @@ struct EmptySurface {
         )>,
     >,
     home_movies_host: Rc<RefCell<Option<gtk::Box>>>,
+    /// Where an empty Home puts a Jellyfin film to continue, on its backdrop, with what the
+    /// lead's button needs to play it.
+    home_jellyfin_lead_host: Rc<RefCell<Option<JellyfinLeadHost>>>,
     /// The Music lane is loaded: the surface owns the window instead of the video.
     music_owns: Rc<Cell<bool>>,
     /// An album is loaded or parked.
@@ -1469,6 +1475,35 @@ struct MediaStateOverlay {
     youtube_settings_button: gtk::Button,
     error_title: gtk::Label,
     error_body: gtk::Label,
+    error_details: gtk::Label,
+    details_expander: gtk::Expander,
+    /// A load shows its spinner only after [`LOADING_REVEAL_DELAY`]: a local file that
+    /// opens at once never flashes one.
+    loading_reveal: Rc<RefCell<Option<glib::SourceId>>>,
+}
+
+/// How long a load runs before its spinner appears.
+const LOADING_REVEAL_DELAY: Duration = Duration::from_millis(150);
+
+/// What "Technical details" shows and copies for the failed load: the source and the
+/// short reason the core kept. Raw engine logs are never part of it.
+fn failure_details(state: &PlayerState) -> String {
+    let reason = state
+        .last_load_diagnostic
+        .as_ref()
+        .map(|diagnostic| diagnostic.detail.as_str())
+        .unwrap_or("");
+    state
+        .retry_load_source
+        .as_ref()
+        .map(|source| network_media::failure_detail(source, reason))
+        .unwrap_or_else(|| {
+            if reason.trim().is_empty() {
+                "OK Player could not open the media.".to_owned()
+            } else {
+                format!("OK Player could not open the media.\nReason: {reason}")
+            }
+        })
 }
 
 impl MediaStateOverlay {
@@ -1496,16 +1531,23 @@ impl MediaStateOverlay {
         loading.append(&spinner);
         loading.append(&loading_label);
 
+        // A calm card: what happened in words, one accented way forward, the rest neutral,
+        // and the technical reason folded away with a copy button.
         let error_icon = gtk::Image::from_icon_name("okp-dialog-error-symbolic");
         error_icon.add_css_class("okp-error-icon");
+        error_icon.set_pixel_size(40);
         let error_title = gtk::Label::new(Some("Playback failed"));
         error_title.add_css_class("okp-error-title");
+        error_title.set_wrap(true);
+        error_title.set_justify(gtk::Justification::Center);
         let error_body = gtk::Label::new(Some(
             "OK Player could not open this source. You can retry or choose another.",
         ));
         error_body.add_css_class("okp-error-body");
         error_body.set_wrap(true);
-        error_body.set_max_width_chars(46);
+        // About 480 pixels wide at most; narrower windows wrap it.
+        error_body.set_width_chars(34);
+        error_body.set_max_width_chars(52);
         error_body.set_justify(gtk::Justification::Center);
 
         let retry_button = gtk::Button::with_label("Retry");
@@ -1524,7 +1566,7 @@ impl MediaStateOverlay {
             }
         });
 
-        let open_button = gtk::Button::with_label("Open another");
+        let open_button = gtk::Button::with_label("Open another…");
         open_button.add_css_class("okp-error-secondary");
         let open_parent = parent.clone();
         let open_state = Rc::clone(&state);
@@ -1539,36 +1581,6 @@ impl MediaStateOverlay {
                 open_url_dialog(&open_parent, Rc::clone(&open_state), Rc::clone(&open_toast));
             } else {
                 open_media_dialog(&open_parent, Rc::clone(&open_state), Rc::clone(&open_toast));
-            }
-        });
-
-        let copy_button = gtk::Button::with_label("Copy details");
-        copy_button.add_css_class("okp-error-secondary");
-        let copy_state = Rc::clone(&state);
-        let copy_toast = Rc::clone(&status_toast);
-        copy_button.connect_clicked(move |_| {
-            let detail = {
-                let state = copy_state.borrow();
-                let reason = state
-                    .last_load_diagnostic
-                    .as_ref()
-                    .map(|diagnostic| diagnostic.detail.as_str())
-                    .unwrap_or("");
-                state
-                    .retry_load_source
-                    .as_ref()
-                    .map(|source| network_media::failure_detail(source, reason))
-                    .unwrap_or_else(|| {
-                        if reason.trim().is_empty() {
-                            "OK Player could not open the media.".to_owned()
-                        } else {
-                            format!("OK Player could not open the media.\nReason: {reason}")
-                        }
-                    })
-            };
-            if let Some(display) = gdk::Display::default() {
-                display.clipboard().set_text(&detail);
-                copy_toast.show("Copied details");
             }
         });
 
@@ -1587,12 +1599,44 @@ impl MediaStateOverlay {
             );
         });
 
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        actions.add_css_class("okp-error-actions");
         actions.set_halign(gtk::Align::Center);
         actions.append(&retry_button);
         actions.append(&youtube_settings_button);
         actions.append(&open_button);
-        actions.append(&copy_button);
+
+        let error_details = gtk::Label::new(None);
+        error_details.add_css_class("okp-error-details");
+        error_details.set_xalign(0.0);
+        error_details.set_hexpand(true);
+        error_details.set_wrap(true);
+        error_details.set_wrap_mode(pango::WrapMode::WordChar);
+        error_details.set_selectable(true);
+        error_details.set_width_chars(30);
+        error_details.set_max_width_chars(52);
+        let copy_button = gtk::Button::from_icon_name("okp-edit-copy-symbolic");
+        copy_button.add_css_class("okp-error-copy");
+        copy_button.set_has_frame(false);
+        copy_button.set_valign(gtk::Align::Start);
+        copy_button.set_tooltip_text(Some("Copy details"));
+        copy_button.update_property(&[gtk::accessible::Property::Label("Copy details")]);
+        let copy_state = Rc::clone(&state);
+        let copy_toast = Rc::clone(&status_toast);
+        copy_button.connect_clicked(move |_| {
+            let detail = failure_details(&copy_state.borrow());
+            if let Some(display) = gdk::Display::default() {
+                display.clipboard().set_text(&detail);
+                copy_toast.show("Copied details");
+            }
+        });
+        let details_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        details_box.add_css_class("okp-error-details-box");
+        details_box.append(&error_details);
+        details_box.append(&copy_button);
+        let details_expander = gtk::Expander::new(Some("Technical details"));
+        details_expander.add_css_class("okp-error-expander");
+        details_expander.set_child(Some(&details_box));
 
         let error = gtk::Box::new(gtk::Orientation::Vertical, 8);
         error.add_css_class("okp-error-card");
@@ -1602,6 +1646,7 @@ impl MediaStateOverlay {
         error.append(&error_title);
         error.append(&error_body);
         error.append(&actions);
+        error.append(&details_expander);
 
         let stack = gtk::Stack::new();
         stack.set_halign(gtk::Align::Center);
@@ -1615,7 +1660,7 @@ impl MediaStateOverlay {
         revealer.set_halign(gtk::Align::Fill);
         revealer.set_valign(gtk::Align::Fill);
         revealer.set_transition_duration(if playback_animations_enabled() {
-            180
+            120
         } else {
             0
         });
@@ -1634,6 +1679,9 @@ impl MediaStateOverlay {
             youtube_settings_button,
             error_title,
             error_body,
+            error_details,
+            details_expander,
+            loading_reveal: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -1641,6 +1689,7 @@ impl MediaStateOverlay {
         &self.revealer
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &self,
         load_state: network_media::MediaLoadState,
@@ -1649,6 +1698,7 @@ impl MediaStateOverlay {
         can_retry: bool,
         loading_text: Option<&str>,
         failure: Option<&okp_core::playback_failure::PlaybackFailureDiagnostic>,
+        details: Option<&str>,
     ) {
         let state = match load_state {
             network_media::MediaLoadState::Failed => Some("error"),
@@ -1657,12 +1707,40 @@ impl MediaStateOverlay {
             _ => None,
         };
 
+        if state != Some("loading")
+            && let Some(pending) = self.loading_reveal.borrow_mut().take()
+        {
+            pending.remove();
+        }
         if let Some(state) = state {
+            let was = self.stack.visible_child_name();
             self.stack.set_visible_child_name(state);
             let is_error = state == "error";
             self.revealer.set_sensitive(is_error);
             self.revealer.set_can_target(is_error);
-            self.revealer.set_reveal_child(true);
+            if state == "loading" && !self.revealer.reveals_child() {
+                // Reveal after the delay unless the load is over by then.
+                if self.loading_reveal.borrow().is_none() {
+                    let revealer = self.revealer.clone();
+                    let stack = self.stack.clone();
+                    let pending = Rc::clone(&self.loading_reveal);
+                    let source = glib::timeout_add_local_once(LOADING_REVEAL_DELAY, move || {
+                        pending.borrow_mut().take();
+                        if stack.visible_child_name().as_deref() == Some("loading") {
+                            revealer.set_reveal_child(true);
+                        }
+                    });
+                    *self.loading_reveal.borrow_mut() = Some(source);
+                }
+            } else {
+                self.revealer.set_reveal_child(true);
+            }
+            if is_error && was.as_deref() != Some("error") {
+                self.details_expander.set_expanded(false);
+            }
+            if let Some(details) = details {
+                self.error_details.set_text(details);
+            }
             self.retry_button.set_sensitive(can_retry);
             self.youtube_settings_button
                 .set_visible(failure.is_some_and(|f| {

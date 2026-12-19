@@ -455,6 +455,7 @@ impl EmptySurface {
     }
 
     fn render_home_movies(&self) {
+        self.render_home_jellyfin_lead();
         let Some(host) = self.home_movies_host.borrow().clone() else {
             return;
         };
@@ -506,6 +507,55 @@ impl EmptySurface {
         }
         rail.set_child(Some(&row));
         host.append(&rail);
+    }
+
+    /// An empty Home with a connected library leads with a film from it: the first one to
+    /// continue, else the first one listed, once its backdrop has arrived. Nothing is shown
+    /// in its place before then: a portrait poster stretched across the band is worse.
+    fn render_home_jellyfin_lead(&self) {
+        let Some((host, state, status_toast)) = self.home_jellyfin_lead_host.borrow().clone()
+        else {
+            return;
+        };
+        let (movies, textures) = self.home_movies.borrow().clone();
+        let resumable = |movie: &&crate::jellyfin_view::HomeMovieItem| matches!((movie.position, movie.duration), (Some(p), Some(d)) if d > 0.0 && p > 1.0 && p / d < 0.96);
+        let pick = movies
+            .iter()
+            .filter(|movie| movie.backdrop)
+            .find(resumable)
+            .or_else(|| movies.iter().find(|movie| movie.backdrop));
+        let Some(movie) = pick else {
+            while let Some(child) = host.first_child() {
+                host.remove(&child);
+            }
+            host.set_visible(false);
+            return;
+        };
+        let Some(texture) = textures
+            .get(&crate::jellyfin_view::backdrop_key(&movie.id))
+            .cloned()
+        else {
+            self.library.request_backdrop(&movie.id);
+            return;
+        };
+        if host.widget_name() == movie.id.as_str() && host.first_child().is_some() {
+            return;
+        }
+        while let Some(child) = host.first_child() {
+            host.remove(&child);
+        }
+        let Some(parent) = host.root().and_downcast::<gtk::ApplicationWindow>() else {
+            return;
+        };
+        host.set_widget_name(&movie.id);
+        host.append(&crate::home_view::home_lead(
+            crate::home_view::LeadModel::from_jellyfin(movie, texture),
+            self.clone(),
+            &parent,
+            state,
+            status_toast,
+        ));
+        host.set_visible(true);
     }
 
     /// The poll's view of the lanes: whether Music owns the window, and the film a song
@@ -659,6 +709,7 @@ fn welcome_page(
     }
 
     *surface.home_movies_host.borrow_mut() = None;
+    *surface.home_jellyfin_lead_host.borrow_mut() = None;
     match model {
         WelcomeShelf::Empty => {
             scroller.set_child(Some(&crate::home_view::start_page(
@@ -688,24 +739,19 @@ pub(crate) fn home_hero_action_label(state_kind: HistoryStateKind) -> &'static s
     }
 }
 
-/// A title-only poster for films with no permitted image. Use a Pango label
-/// so initials outside the Latin alphabet get the system's font fallback.
-pub(crate) fn movie_placeholder(title: &str) -> gtk::Overlay {
-    let (base, top, _) = crate::music_view::sleeve_palette(title, None);
-    let frame = gtk::Overlay::new();
-    let art = gtk::DrawingArea::new();
-    art.set_draw_func(move |_, cr, w, h| {
-        let gradient = gtk::cairo::LinearGradient::new(0., 0., f64::from(w), f64::from(h));
-        gradient.add_color_stop_rgb(0., top.0, top.1, top.2);
-        gradient.add_color_stop_rgb(1., base.0, base.1, base.2);
-        let _ = cr.set_source(&gradient);
-        let _ = cr.paint();
-    });
-    frame.set_child(Some(&art));
-    let initials = gtk::Label::new(Some(&crate::music_view::sleeve_monogram(title)));
-    initials.add_css_class("okp-movie-initials");
-    frame.add_overlay(&initials);
-    frame
+/// A film with no permitted image: a quiet tile of the poster's size with a film glyph.
+/// Initials on a colour field read as a picture that is not there.
+pub(crate) fn movie_placeholder() -> gtk::Box {
+    let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tile.add_css_class("okp-library-cover-placeholder");
+    let glyph = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
+    glyph.add_css_class("okp-library-cover-glyph");
+    glyph.set_pixel_size(28);
+    glyph.set_halign(gtk::Align::Center);
+    glyph.set_valign(gtk::Align::Center);
+    glyph.set_vexpand(true);
+    tile.append(&glyph);
+    tile
 }
 
 fn home_movie_poster_card(
@@ -727,13 +773,13 @@ fn home_movie_poster_card(
     content.set_halign(gtk::Align::Start);
 
     let frame = gtk::Overlay::new();
-    frame.add_css_class("okp-home-movie-poster");
     frame.set_size_request(HOME_MOVIE_WIDTH, HOME_MOVIE_HEIGHT);
     frame.set_halign(gtk::Align::Start);
     frame.set_hexpand(false);
     frame.set_overflow(gtk::Overflow::Hidden);
 
-    frame.set_child(Some(&movie_placeholder(&movie.title)));
+    frame.add_css_class("okp-library-cover");
+    frame.set_child(Some(&movie_placeholder()));
 
     if let Some(tex) = texture {
         let pic = gtk::Picture::for_paintable(tex);
@@ -778,6 +824,9 @@ fn home_movie_poster_card(
     title.set_xalign(0.0);
     title.set_width_chars(1);
     title.set_max_width_chars(1);
+    title.set_wrap(true);
+    title.set_wrap_mode(pango::WrapMode::WordChar);
+    title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
     content.append(&title);
 
@@ -861,11 +910,10 @@ fn home_continuation_card(
         .map(Path::new)
         .filter(|path| available && path.is_file())
     {
-        let picture = gtk::Picture::for_filename(path);
+        let picture =
+            crate::home_view::slot_picture(&item.path, path, HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
         picture.add_css_class("okp-history-thumbnail-picture");
         picture.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
-        picture.set_can_shrink(true);
-        picture.set_content_fit(gtk::ContentFit::Cover);
         thumb_wrap.add_overlay(&picture);
         thumb_wrap.set_measure_overlay(&picture, false);
     }
@@ -1602,7 +1650,9 @@ fn render_history_rows(
         if bucket_items.is_empty() {
             continue;
         }
-        let header = gtk::Label::new(Some(history_format::bucket_header(bucket)));
+        let header = gtk::Label::new(Some(&okp_core::shell_layout::sentence_case(
+            history_format::bucket_header(bucket),
+        )));
         header.add_css_class("okp-history-bucket");
         header.set_xalign(0.0);
         host.append(&header);
@@ -1860,13 +1910,11 @@ fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool
         .map(Path::new)
         .filter(|path| path.is_file())
     {
-        let picture = gtk::Picture::for_filename(path);
+        // Both the welcome card and the History row fill their (16:9) frame the same way,
+        // so a poster reads identically on either surface.
+        let picture = crate::home_view::slot_picture(&item.path, path, width, height);
         picture.add_css_class("okp-history-thumbnail-picture");
         picture.set_size_request(width, height);
-        picture.set_can_shrink(true);
-        // Both the welcome card and the History row fill their (16:9) frame with the same
-        // cover crop, so a poster reads identically on either surface.
-        picture.set_content_fit(gtk::ContentFit::Cover);
         overlay.add_overlay(&picture);
     }
     if item.state_kind == HistoryStateKind::Progress {

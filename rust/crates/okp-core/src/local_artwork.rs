@@ -222,6 +222,34 @@ impl<'a> LocalPoster<'a> {
     }
 }
 
+/// The part of a fitted poster that is the artwork: [`LocalPoster::artwork`] fits a square
+/// cover or a portrait poster into 16:9 and leaves the rest of the frame black. Returns
+/// `(x, y, width, height)` of what is not that black padding, or `None` for a frame with
+/// nothing in it. `bgra` holds `width * height` pixels of four bytes, rows packed.
+///
+/// A shell that shows a song's cover in a square slot crops to this instead of showing the
+/// bars, and a 16:9 frame without bars comes back whole.
+pub fn fitted_art_bounds(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if width == 0 || height == 0 || bgra.len() < width * height * 4 {
+        return None;
+    }
+    let lit = |x: usize, y: usize| {
+        let at = (y * width + x) * 4;
+        bgra[at] != 0 || bgra[at + 1] != 0 || bgra[at + 2] != 0
+    };
+    let column_lit = |x: usize| (0..height).any(|y| lit(x, y));
+    let row_lit = |y: usize| (0..width).any(|x| lit(x, y));
+    let left = (0..width).find(|&x| column_lit(x))?;
+    let right = (0..width).rev().find(|&x| column_lit(x))?;
+    let top = (0..height).find(|&y| row_lit(y))?;
+    let bottom = (0..height).rev().find(|&y| row_lit(y))?;
+    Some((left, top, right - left + 1, bottom - top + 1))
+}
+
 /// Extract raw embedded cover art bytes from a local audio file (ID3v2 APIC,
 /// FLAC METADATA_BLOCK_PICTURE, or MP4/M4A covr) without invoking a decoder.
 pub fn embedded_picture_bytes(path: &Path) -> Option<Vec<u8>> {

@@ -57,6 +57,13 @@ pub(crate) struct HomeMovieItem {
     pub(crate) year: Option<u64>,
     pub(crate) duration: Option<f64>,
     pub(crate) position: Option<f64>,
+    /// The server holds a backdrop for it: a still composed for a wide crop.
+    pub(crate) backdrop: bool,
+}
+
+/// Where a film's backdrop is kept among the textures the Home handler receives.
+pub(crate) fn backdrop_key(id: &str) -> String {
+    format!("backdrop:{id}")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,21 +166,6 @@ fn entry_year(entry: &Value) -> Option<u64> {
     entry["year"]
         .as_u64()
         .or_else(|| entry["video"]["year"].as_u64())
-}
-
-/// Libraries whose name matches the sidebar filter, in server order.
-pub(crate) fn filter_libraries(roots: &[Value], filter: &str) -> Vec<Value> {
-    let needle = filter.trim().to_lowercase();
-    roots
-        .iter()
-        .filter(|root| {
-            needle.is_empty()
-                || root["title"]
-                    .as_str()
-                    .is_some_and(|title| title.to_lowercase().contains(&needle))
-        })
-        .cloned()
-        .collect()
 }
 
 /// How a Library entry plays, or opens.
@@ -307,20 +299,16 @@ pub(crate) struct LibrarySurface {
     quick_connect_code: gtk::Label,
     /// "4 albums in Music": what this computer holds, on the not-connected page.
     local_title: gtk::Label,
-    /// The connected browser's parts that a narrow window lays out differently.
-    browser: gtk::Box,
-    side: gtk::Box,
-    side_scroll: gtk::ScrolledWindow,
-    filter: gtk::SearchEntry,
-    sort: gtk::DropDown,
+    /// "4 albums in Music" again, on the connected page's "This computer".
+    computer_title: gtk::Label,
+    /// The connected browser: one toolbar on the page gutter above the grid.
+    toolbar: LibraryToolbar,
+    browse_stack: gtk::Stack,
     narrow: Cell<bool>,
+    /// "This computer" is the page shown instead of a collection.
+    showing_computer: Cell<bool>,
     on_open_music: RefCell<Option<Rc<dyn Fn()>>>,
     on_open_file: RefCell<Option<Rc<dyn Fn()>>>,
-    sidebar: gtk::ListBox,
-    sidebar_filter: gtk::SearchEntry,
-    account_label: gtk::Label,
-    heading: gtk::Label,
-    back_button: gtk::Button,
     more_button: gtk::Button,
     grid: gtk::FlowBox,
     status: gtk::Label,
@@ -360,40 +348,8 @@ impl LibrarySurface {
 
         // Not connected: the two sources, named. What is on this computer is already
         // playable; Jellyfin says it is not connected and holds the form that connects it.
-        let local = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        local.add_css_class("okp-library-source");
+        let (local, local_title, open_music_button, open_file_button) = local_source_card();
         local.set_width_request(SOURCE_CARD_WIDTH);
-        local.set_valign(gtk::Align::Start);
-        let local_eyebrow = gtk::Label::new(Some("This computer"));
-        local_eyebrow.add_css_class("okp-library-source-eyebrow");
-        local_eyebrow.set_xalign(0.0);
-        local.append(&local_eyebrow);
-        let local_title = gtk::Label::new(Some(&local_albums_title(0)));
-        local_title.add_css_class("okp-library-source-title");
-        local_title.set_xalign(0.0);
-        local_title.set_wrap(true);
-        local.append(&local_title);
-        let local_detail = gtk::Label::new(Some(&format!(
-            "{}  ·  films and other files open from anywhere",
-            local_music_folder_label()
-        )));
-        local_detail.add_css_class("okp-library-source-detail");
-        local_detail.set_xalign(0.0);
-        local_detail.set_wrap(true);
-        local_detail.set_wrap_mode(pango::WrapMode::WordChar);
-        local_detail.set_max_width_chars(36);
-        local.append(&local_detail);
-        let local_actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        local_actions.add_css_class("okp-library-source-actions");
-        let open_music_button = gtk::Button::with_label("Open Music");
-        open_music_button.add_css_class("okp-library-secondary-btn");
-        open_music_button.set_has_frame(false);
-        local_actions.append(&open_music_button);
-        let open_file_button = gtk::Button::with_label("Open file or folder…");
-        open_file_button.add_css_class("okp-library-secondary-btn");
-        open_file_button.set_has_frame(false);
-        local_actions.append(&open_file_button);
-        local.append(&local_actions);
 
         let sign_in = gtk::Box::new(gtk::Orientation::Vertical, 10);
         sign_in.add_css_class("okp-library-source");
@@ -474,87 +430,27 @@ impl LibrarySurface {
         sources_scroller.set_child(Some(&sources));
         content.add_named(&sources_scroller, Some("signin"));
 
-        // Browser: compact fixed-width libraries sidebar beside the fluid content grid.
-        let browser = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // Connected: one toolbar on the page gutter, the grid under it. No sidebar: the
+        // collections are tabs while a few fit, a picker otherwise, and "This computer"
+        // stays one of them.
+        let browser = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        browser.add_css_class("okp-library-browser");
         browser.set_hexpand(true);
         browser.set_vexpand(true);
-        let side = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        side.add_css_class("okp-library-sidebar");
-        side.set_size_request(LIBRARY_SIDEBAR_WIDTH, -1);
-        side.set_hexpand(false);
-        side.set_vexpand(true);
-        let account_label = gtk::Label::new(None);
-        account_label.add_css_class("okp-library-account-label");
-        account_label.set_xalign(0.0);
-        account_label.set_width_chars(1);
-        account_label.set_max_width_chars(18);
-        account_label.set_ellipsize(pango::EllipsizeMode::End);
-        side.append(&account_label);
-        let sidebar_filter = chrome_search_entry();
-        sidebar_filter.add_css_class("okp-library-sidebar-search");
-        sidebar_filter.set_placeholder_text(Some("Filter libraries"));
-        sidebar_filter.set_width_chars(8);
-        sidebar_filter.set_max_width_chars(16);
-        side.append(&sidebar_filter);
-        let sidebar = gtk::ListBox::new();
-        sidebar.add_css_class("okp-library-roots");
-        sidebar.set_selection_mode(gtk::SelectionMode::Single);
-        let side_scroll = gtk::ScrolledWindow::new();
-        side_scroll.set_vexpand(true);
-        side_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-        side_scroll.add_css_class("okp-music-scroller");
-        side_scroll.set_child(Some(&sidebar));
-        side.append(&side_scroll);
-        let side_divider = gtk::Separator::new(gtk::Orientation::Horizontal);
-        side_divider.add_css_class("okp-library-sidebar-divider");
-        side.append(&side_divider);
-        let sign_out = gtk::Button::with_label("Sign Out");
-        sign_out.add_css_class("okp-library-signout");
-        sign_out.set_has_frame(false);
-        side.append(&sign_out);
-        browser.append(&side);
-
+        let toolbar = LibraryToolbar::new();
+        browser.append(&toolbar.row);
         let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        main.add_css_class("okp-music-grid-pane");
         main.add_css_class("okp-library-main");
         main.set_hexpand(true);
         main.set_vexpand(true);
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        header.add_css_class("okp-library-header");
-        let back_button = gtk::Button::from_icon_name("okp-go-previous-symbolic");
-        back_button.add_css_class("okp-library-icon-btn");
-        back_button.set_has_frame(false);
-        back_button.set_valign(gtk::Align::Center);
-        back_button.set_tooltip_text(Some("Back"));
-        back_button.set_visible(false);
-        header.append(&back_button);
-        let heading = gtk::Label::new(Some("Overview"));
-        heading.add_css_class("okp-library-heading");
-        heading.set_xalign(0.0);
-        heading.set_hexpand(true);
-        heading.set_ellipsize(pango::EllipsizeMode::End);
-        header.append(&heading);
-        let filter = chrome_search_entry();
-        filter.set_placeholder_text(Some("Search this library"));
-        filter.add_css_class("okp-library-search");
-        filter.set_hexpand(false);
-        filter.set_size_request(LIBRARY_SEARCH_WIDTH, -1);
-        filter.set_valign(gtk::Align::Center);
-        header.append(&filter);
-        let sort_labels: Vec<&str> = LibrarySort::ALL.iter().map(|s| s.label()).collect();
-        let sort = gtk::DropDown::from_strings(&sort_labels);
-        sort.add_css_class("okp-library-sort");
-        sort.set_tooltip_text(Some("Sort"));
-        sort.set_valign(gtk::Align::Center);
-        header.append(&sort);
-        main.append(&header);
         let status = gtk::Label::new(None);
         status.add_css_class("okp-music-empty-text");
         status.add_css_class("okp-library-status");
+        status.set_xalign(0.0);
+        status.set_wrap(true);
         status.set_visible(false);
         main.append(&status);
         let grid = gtk::FlowBox::new();
-        grid.add_css_class("okp-music-grid-host");
         grid.add_css_class("okp-library-grid");
         grid.set_selection_mode(gtk::SelectionMode::None);
         grid.set_homogeneous(false);
@@ -562,8 +458,8 @@ impl LibrarySurface {
         grid.set_valign(gtk::Align::Start);
         grid.set_min_children_per_line(1);
         grid.set_max_children_per_line(12);
-        grid.set_column_spacing(12);
-        grid.set_row_spacing(16);
+        grid.set_column_spacing(GRID_COLUMN_SPACING);
+        grid.set_row_spacing(18);
         let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
         grid_box.append(&grid);
         let more_button = gtk::Button::with_label("Load more");
@@ -580,7 +476,20 @@ impl LibrarySurface {
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroller.set_child(Some(&grid_box));
         main.append(&scroller);
-        browser.append(&main);
+        // "This computer" while connected: the same card the not-connected page shows.
+        let (computer_card, computer_title, computer_music, computer_file) = local_source_card();
+        computer_card.set_halign(gtk::Align::Start);
+        let computer_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        computer_page.add_css_class("okp-library-computer");
+        computer_page.append(&computer_card);
+        let browse_stack = gtk::Stack::new();
+        browse_stack.set_hhomogeneous(false);
+        browse_stack.set_vhomogeneous(false);
+        browse_stack.set_hexpand(true);
+        browse_stack.set_vexpand(true);
+        browse_stack.add_named(&main, Some("grid"));
+        browse_stack.add_named(&computer_page, Some("computer"));
+        browser.append(&browse_stack);
         content.add_named(&browser, Some("browse"));
 
         // Reconnecting a saved sign-in: a spinner instead of an empty sign-in form.
@@ -612,19 +521,13 @@ impl LibrarySurface {
             quick_connect_button,
             quick_connect_code,
             local_title,
-            browser,
-            side,
-            side_scroll,
-            filter: filter.clone(),
-            sort: sort.clone(),
+            computer_title,
+            toolbar,
+            browse_stack,
             narrow: Cell::new(false),
+            showing_computer: Cell::new(false),
             on_open_music: RefCell::new(None),
             on_open_file: RefCell::new(None),
-            sidebar,
-            sidebar_filter,
-            account_label,
-            heading,
-            back_button,
             more_button,
             grid,
             status,
@@ -641,22 +544,26 @@ impl LibrarySurface {
         });
         *surface.me.borrow_mut() = Rc::downgrade(&surface);
 
-        let me = Rc::downgrade(&surface);
-        open_music_button.connect_clicked(move |_| {
-            let handler = me
-                .upgrade()
-                .and_then(|me| me.on_open_music.borrow().clone());
-            if let Some(handler) = handler {
-                handler();
-            }
-        });
-        let me = Rc::downgrade(&surface);
-        open_file_button.connect_clicked(move |_| {
-            let handler = me.upgrade().and_then(|me| me.on_open_file.borrow().clone());
-            if let Some(handler) = handler {
-                handler();
-            }
-        });
+        for button in [&open_music_button, &computer_music] {
+            let me = Rc::downgrade(&surface);
+            button.connect_clicked(move |_| {
+                let handler = me
+                    .upgrade()
+                    .and_then(|me| me.on_open_music.borrow().clone());
+                if let Some(handler) = handler {
+                    handler();
+                }
+            });
+        }
+        for button in [&open_file_button, &computer_file] {
+            let me = Rc::downgrade(&surface);
+            button.connect_clicked(move |_| {
+                let handler = me.upgrade().and_then(|me| me.on_open_file.borrow().clone());
+                if let Some(handler) = handler {
+                    handler();
+                }
+            });
+        }
 
         let me = Rc::downgrade(&surface);
         surface.sign_in_button.connect_clicked(move |_| {
@@ -676,26 +583,19 @@ impl LibrarySurface {
                 me.quick_connect();
             }
         });
+        for sign_out in [
+            &surface.toolbar.picker_sign_out,
+            &surface.toolbar.account_sign_out,
+        ] {
+            let me = Rc::downgrade(&surface);
+            sign_out.connect_clicked(move |_| {
+                if let Some(me) = me.upgrade() {
+                    me.sign_out();
+                }
+            });
+        }
         let me = Rc::downgrade(&surface);
-        sign_out.connect_clicked(move |_| {
-            if let Some(me) = me.upgrade() {
-                me.sign_out();
-            }
-        });
-        let me = Rc::downgrade(&surface);
-        surface.sidebar_filter.connect_search_changed(move |_| {
-            if let Some(me) = me.upgrade() {
-                me.render_sidebar();
-            }
-        });
-        let me = Rc::downgrade(&surface);
-        surface.sidebar.connect_row_activated(move |_, row| {
-            if let Some(me) = me.upgrade() {
-                me.open_sidebar_row(row);
-            }
-        });
-        let me = Rc::downgrade(&surface);
-        surface.back_button.connect_clicked(move |_| {
+        surface.toolbar.back.connect_clicked(move |_| {
             if let Some(me) = me.upgrade() {
                 me.back();
             }
@@ -706,20 +606,51 @@ impl LibrarySurface {
                 me.load_more();
             }
         });
+        for (sort, row) in &surface.toolbar.sort_rows {
+            let me = Rc::downgrade(&surface);
+            let sort = *sort;
+            row.connect_clicked(move |_| {
+                if let Some(me) = me.upgrade() {
+                    me.toolbar.sort_button.popdown();
+                    me.model.borrow_mut().sort = sort;
+                    me.toolbar.show_sort(sort);
+                    me.render_grid();
+                }
+            });
+        }
         let me = Rc::downgrade(&surface);
-        sort.connect_selected_notify(move |dropdown| {
-            if let Some(me) = me.upgrade() {
-                let index = dropdown.selected() as usize;
-                me.model.borrow_mut().sort =
-                    LibrarySort::ALL.get(index).copied().unwrap_or_default();
-                me.render_grid();
-            }
-        });
-        let me = Rc::downgrade(&surface);
-        filter.connect_search_changed(move |entry| {
+        surface.toolbar.filter.connect_search_changed(move |entry| {
             if let Some(me) = me.upgrade() {
                 me.model.borrow_mut().filter = entry.text().to_string();
                 me.render_grid();
+            }
+        });
+        // In a narrow window the filter is a field only while it is asked for: the
+        // picker gives it the row and gets it back when the field is left empty.
+        let me = Rc::downgrade(&surface);
+        surface
+            .toolbar
+            .filter_toggle
+            .connect_toggled(move |toggle| {
+                if let Some(me) = me.upgrade() {
+                    me.toolbar.layout(
+                        me.narrow.get(),
+                        me.folds(),
+                        toggle.is_active(),
+                        me.model.borrow().path.len() > 1,
+                    );
+                    if toggle.is_active() {
+                        me.toolbar.filter.grab_focus();
+                    } else if !me.toolbar.filter.text().is_empty() {
+                        me.toolbar.filter.set_text("");
+                    }
+                }
+            });
+        let me = Rc::downgrade(&surface);
+        surface.toolbar.filter.connect_stop_search(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.toolbar.filter.set_text("");
+                me.toolbar.filter_toggle.set_active(false);
             }
         });
         surface
@@ -731,43 +662,58 @@ impl LibrarySurface {
         *self.on_open_file.borrow_mut() = Some(open_file);
     }
 
-    /// One column for a narrow window: the libraries list sits above the grid as a short
-    /// scrolling block instead of beside it, and the header's search field gives up its
-    /// fixed width, so nothing of the connected library is laid out past the window edge.
+    /// A narrow window: the collections fold into the picker, Sort keeps only its icon and
+    /// the filter becomes a field on request. Nothing of the toolbar is ever hidden.
     pub(crate) fn set_narrow(&self, narrow: bool) {
         if self.narrow.replace(narrow) == narrow {
             return;
         }
-        self.browser.set_orientation(if narrow {
-            gtk::Orientation::Vertical
-        } else {
-            gtk::Orientation::Horizontal
-        });
-        self.side
-            .set_size_request(if narrow { -1 } else { LIBRARY_SIDEBAR_WIDTH }, -1);
-        self.side.set_vexpand(!narrow);
-        self.side_scroll.set_vexpand(!narrow);
-        self.side_scroll.set_propagate_natural_height(narrow);
-        self.side_scroll
-            .set_max_content_height(if narrow { NARROW_LIBRARIES_HEIGHT } else { -1 });
-        self.sidebar_filter.set_visible(!narrow);
-        self.filter
-            .set_size_request(if narrow { -1 } else { LIBRARY_SEARCH_WIDTH }, -1);
-        self.filter.set_hexpand(narrow);
-        self.filter.set_width_chars(if narrow { 6 } else { -1 });
-        self.sort.set_visible(!narrow);
         if narrow {
-            self.side.add_css_class("is-narrow");
+            self.page.add_css_class("is-narrow");
         } else {
-            self.side.remove_css_class("is-narrow");
+            self.page.remove_css_class("is-narrow");
         }
+        if !narrow {
+            self.toolbar.filter_toggle.set_active(false);
+        }
+        // Tabs and the picker hold different rows: rebuild them for the new width.
+        if self.model.borrow().user.is_some() {
+            self.render_collections();
+        } else {
+            self.sync_toolbar();
+        }
+    }
+
+    /// Whether the collections are a picker now.
+    fn folds(&self) -> bool {
+        okp_core::shell_layout::library_collections_fold(
+            if self.narrow.get() { 0 } else { i32::MAX },
+            self.model.borrow().roots.len(),
+        )
+    }
+
+    fn sync_toolbar(&self) {
+        let depth = self.model.borrow().path.len();
+        // "This computer" lists nothing to filter or sort: the two stay, inert.
+        let computer = self.showing_computer.get();
+        self.toolbar.filter.set_sensitive(!computer);
+        self.toolbar.filter_toggle.set_sensitive(!computer);
+        self.toolbar.sort_button.set_sensitive(!computer);
+        self.toolbar.layout(
+            self.narrow.get(),
+            self.folds(),
+            self.toolbar.filter_toggle.is_active(),
+            depth > 1,
+        );
     }
 
     /// How many albums the Music folder holds, for the not-connected page.
     pub(crate) fn set_local_albums(&self, albums: usize) {
         let title = local_albums_title(albums);
-        if self.local_title.text() != title {
-            self.local_title.set_text(&title);
+        for label in [&self.local_title, &self.computer_title] {
+            if label.text() != title {
+                label.set_text(&title);
+            }
         }
     }
 
@@ -1011,10 +957,13 @@ impl LibrarySurface {
                 next: Some(0),
             };
             self.epoch.set(self.epoch.get() + 1);
+            self.showing_computer.set(false);
+            self.browse_stack.set_visible_child_name("grid");
             self.model.borrow_mut().path = vec![folder];
+            self.render_collections();
             self.load_more();
         } else {
-            self.show_overview();
+            self.open_root("");
         }
     }
 
@@ -1318,9 +1267,9 @@ impl LibrarySurface {
                 model.overview.clear();
             }
             me.set_notice(None);
-            me.account_label.set_text(&format!("Jellyfin · {user}"));
+            me.toolbar.set_account(&user);
             me.content.set_visible_child_name("browse");
-            me.render_sidebar();
+            me.render_collections();
             me.fetch_music_albums_for_shell();
             me.fetch_home_movies_fallback();
             if let Some(pending) = me.pending_collection.borrow_mut().take() {
@@ -1367,57 +1316,66 @@ impl LibrarySurface {
         self.pending_collection.borrow_mut().take();
         self.restored.set(false);
         self.silent_restoring.set(false);
-        self.account_label.set_text("");
+        self.showing_computer.set(false);
+        self.browse_stack.set_visible_child_name("grid");
+        self.toolbar.set_account("");
         self.notify_home_movies();
         self.notify_music_albums();
         self.set_busy(false);
         self.content.set_visible_child_name("signin");
         self.set_notice(None);
-        clear_box_children(&self.sidebar);
+        self.toolbar.set_collections(&[], "", false);
         self.clear_grid();
     }
 
-    fn render_sidebar(&self) {
-        clear_box_children(&self.sidebar);
-        let active_root = self
-            .model
-            .borrow()
-            .path
-            .first()
-            .map(|f| f.root.clone())
-            .unwrap_or_default();
-        let mut selected_row: Option<gtk::ListBoxRow> = None;
-        let overview = sidebar_overview_row(active_root.is_empty());
-        if active_root.is_empty() {
-            selected_row = Some(overview.clone());
-        }
-        self.sidebar.append(&overview);
-        let filter = self.sidebar_filter.text().to_string();
-        let roots = filter_libraries(&self.model.borrow().roots, &filter);
-        for root in roots {
-            let icon = match root["collection"].as_str().unwrap_or("") {
-                "movies" => "okp-video-x-generic-symbolic",
-                "tvshows" => "okp-video-x-generic-symbolic",
-                "music" => "okp-audio-x-generic-symbolic",
-                "playlists" => "okp-view-list-symbolic",
-                _ => "okp-document-open-symbolic",
+    /// The collections as the toolbar lists them, with the one shown marked.
+    fn render_collections(&self) {
+        let (roots, active) = {
+            let model = self.model.borrow();
+            let active = if self.showing_computer.get() {
+                COMPUTER_ID.to_owned()
+            } else {
+                model
+                    .path
+                    .first()
+                    .map(|f| f.root.clone())
+                    .unwrap_or_default()
             };
-            let root_id = root["id"].as_str().unwrap_or("");
-            let row = sidebar_row(root["title"].as_str().unwrap_or("Library"), icon, root_id);
-            if !active_root.is_empty() && root_id == active_root {
-                selected_row = Some(row.clone());
-            }
-            self.sidebar.append(&row);
-        }
-        if let Some(row) = selected_row {
-            self.sidebar.select_row(Some(&row));
+            (model.roots.clone(), active)
+        };
+        self.toolbar.set_collections(&roots, &active, self.folds());
+        self.wire_collection_rows();
+        self.sync_toolbar();
+    }
+
+    /// Every tab and picker row opens what it names. Rebuilt with the collections.
+    fn wire_collection_rows(&self) {
+        for (id, button) in self.toolbar.collection_buttons() {
+            let me = self.me.borrow().clone();
+            button.connect_clicked(move |_| {
+                if let Some(me) = me.upgrade() {
+                    me.toolbar.picker.popdown();
+                    me.open_root(&id);
+                }
+            });
         }
     }
 
-    fn open_sidebar_row(&self, row: &gtk::ListBoxRow) {
-        let id = row.widget_name().to_string();
+    /// Open a collection by id: "" is the overview, [`COMPUTER_ID`] is this computer.
+    fn open_root(&self, id: &str) {
+        if id == COMPUTER_ID {
+            self.epoch.set(self.epoch.get() + 1);
+            self.showing_computer.set(true);
+            self.model.borrow_mut().path.clear();
+            self.browse_stack.set_visible_child_name("computer");
+            self.render_collections();
+            return;
+        }
+        self.showing_computer.set(false);
+        self.browse_stack.set_visible_child_name("grid");
         if id.is_empty() {
             self.show_overview();
+            self.render_collections();
             return;
         }
         let root = self
@@ -1425,12 +1383,12 @@ impl LibrarySurface {
             .borrow()
             .roots
             .iter()
-            .find(|root| root["id"] == id.as_str())
+            .find(|root| root["id"] == id)
             .cloned();
         let Some(root) = root else { return };
         let folder = Folder {
-            root: id.clone(),
-            id,
+            root: id.to_owned(),
+            id: id.to_owned(),
             title: root["title"].as_str().unwrap_or("Library").to_owned(),
             music: is_music_collection(&root),
             entries: Vec::new(),
@@ -1438,6 +1396,7 @@ impl LibrarySurface {
         };
         self.epoch.set(self.epoch.get() + 1);
         self.model.borrow_mut().path = vec![folder];
+        self.render_collections();
         self.load_more();
     }
 
@@ -1534,6 +1493,7 @@ impl LibrarySurface {
                             position: video["position"]
                                 .as_f64()
                                 .or_else(|| entry["position"].as_f64()),
+                            backdrop: video["backdrop"] == true || entry["backdrop"] == true,
                         };
                         if has_art && !model.textures.contains_key(&movie.id) {
                             movie_art_ids.push(movie.id.clone());
@@ -1577,6 +1537,7 @@ impl LibrarySurface {
                         year: item["year"].as_u64(),
                         duration: item["duration"].as_f64(),
                         position: item["position"].as_f64(),
+                        backdrop: item["backdrop"] == true,
                     };
                     if item["artwork"] == true {
                         movie_art_ids.push(movie.id.clone());
@@ -1689,6 +1650,7 @@ impl LibrarySurface {
         };
         self.epoch.set(self.epoch.get() + 1);
         self.model.borrow_mut().path.push(folder);
+        self.sync_toolbar();
         self.load_more();
     }
 
@@ -1700,8 +1662,9 @@ impl LibrarySurface {
             model.path.is_empty()
         };
         if empty {
-            self.show_overview();
+            self.open_root("");
         } else {
+            self.sync_toolbar();
             self.render_grid();
         }
     }
@@ -1714,7 +1677,7 @@ impl LibrarySurface {
 
     fn render_grid(&self) {
         self.clear_grid();
-        let (entries, heading, in_album, can_go_back, more) = {
+        let (entries, heading, in_album, in_folder, more) = {
             let model = self.model.borrow();
             let (source, heading, in_album, more) = match model.path.last() {
                 Some(folder) => (
@@ -1738,8 +1701,8 @@ impl LibrarySurface {
                 more,
             )
         };
-        self.heading.set_text(&heading);
-        self.back_button.set_visible(can_go_back);
+        self.toolbar.crumb_title.set_text(&heading);
+        self.toolbar.crumb_title.set_tooltip_text(Some(&heading));
         self.more_button.set_visible(more);
         if in_album {
             self.grid.set_min_children_per_line(1);
@@ -1748,14 +1711,17 @@ impl LibrarySurface {
         } else {
             self.grid.set_min_children_per_line(1);
             self.grid.set_max_children_per_line(12);
-            self.grid.set_column_spacing(12);
-            self.grid.set_row_spacing(16);
+            self.grid.set_column_spacing(GRID_COLUMN_SPACING);
+            self.grid.set_row_spacing(18);
         }
         if entries.is_empty() && !self.status.is_visible() {
-            self.status.set_text(if can_go_back {
+            let filtered = !self.model.borrow().filter.trim().is_empty();
+            self.status.set_text(if filtered {
+                "Nothing here matches the filter."
+            } else if in_folder {
                 "Nothing here yet."
             } else {
-                "Nothing to continue or recently added. Pick a library on the left."
+                "Nothing to continue or recently added. Pick a library above."
             });
             self.status.set_visible(true);
         } else if !entries.is_empty() && self.status.text() != "Loading…" {
@@ -1823,22 +1789,18 @@ impl LibrarySurface {
         cover_overlay.set_hexpand(false);
         cover_overlay.set_vexpand(false);
         cover_overlay.set_overflow(gtk::Overflow::Hidden);
+        // No poster (yet, or at all): a quiet tile of the same size with a glyph for the
+        // kind of item, never initials that read as a picture.
         let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
         placeholder.add_css_class("okp-library-cover-placeholder");
         placeholder.set_size_request(cover_w, cover_h);
         let ph_icon = gtk::Image::from_icon_name(placeholder_icon_name);
-        ph_icon.add_css_class("okp-history-thumbnail-icon");
+        ph_icon.add_css_class("okp-library-cover-glyph");
         ph_icon.set_pixel_size(28);
         ph_icon.set_halign(gtk::Align::Center);
         ph_icon.set_valign(gtk::Align::Center);
         ph_icon.set_vexpand(true);
-        if entry["kind"] == "Movie" || entry["video"]["kind"] == "Movie" {
-            let poster = crate::history_view::movie_placeholder(entry_title(entry));
-            poster.set_vexpand(true);
-            placeholder.append(&poster);
-        } else {
-            placeholder.append(&ph_icon);
-        }
+        placeholder.append(&ph_icon);
         cover_overlay.set_child(Some(&placeholder));
         let cover = gtk::Picture::new();
         cover.set_size_request(cover_w, cover_h);
@@ -1886,11 +1848,16 @@ impl LibrarySurface {
             }
         }
         column.append(&cover_overlay);
+        // Two lines before an ellipsis; a name without spaces breaks between characters.
         let title = gtk::Label::new(Some(entry_title(entry)));
         title.add_css_class("okp-music-card-title");
+        title.add_css_class("okp-library-card-title");
         title.set_xalign(0.0);
         title.set_width_chars(1);
         title.set_max_width_chars(1);
+        title.set_wrap(true);
+        title.set_wrap_mode(pango::WrapMode::WordChar);
+        title.set_lines(2);
         title.set_ellipsize(pango::EllipsizeMode::End);
         column.append(&title);
         let byline = match (&action, entry_year(entry)) {
@@ -2093,6 +2060,30 @@ impl LibrarySurface {
         }
     }
 
+    /// Fetch a film's backdrop once; the Home handler hears of it with the other textures.
+    pub(crate) fn request_backdrop(&self, id: &str) {
+        let key = backdrop_key(id);
+        {
+            let mut model = self.model.borrow_mut();
+            if model.textures.contains_key(&key) || !model.requested_art.insert(key.clone()) {
+                return;
+            }
+        }
+        self.send(json!({"action":"backdrop","id":id}), move |me, reply| {
+            let Some(texture) = reply["images"]
+                .as_object()
+                .and_then(|images| images.values().next())
+                .and_then(Value::as_str)
+                .map(glib::base64_decode)
+                .and_then(|bytes| gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok())
+            else {
+                return;
+            };
+            me.model.borrow_mut().textures.insert(key, texture);
+            me.notify_home_movies();
+        });
+    }
+
     fn fetch_artwork(&self, ids: Vec<String>) {
         let wanted: Vec<String> = {
             let mut model = self.model.borrow_mut();
@@ -2187,79 +2178,399 @@ fn find_picture(widget: &gtk::Widget, id: &str) -> Option<gtk::Picture> {
     None
 }
 
-fn sidebar_overview_row(_selected: bool) -> gtk::ListBoxRow {
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let icon = gtk::DrawingArea::new();
-    icon.set_content_width(15);
-    icon.set_content_height(15);
-    icon.set_valign(gtk::Align::Center);
-    icon.set_can_target(false);
-    icon.set_draw_func(|area, cr, w, h| {
-        let color = area.color();
-        cr.set_source_rgba(
-            f64::from(color.red()),
-            f64::from(color.green()),
-            f64::from(color.blue()),
-            f64::from(color.alpha()),
-        );
-        let s = f64::min(f64::from(w), f64::from(h));
-        let gap = s * 0.14;
-        let cell = (s - gap - 2.0) / 2.0;
-        let ox = (f64::from(w) - (2.0 * cell + gap)) / 2.0;
-        let oy = (f64::from(h) - (2.0 * cell + gap)) / 2.0;
-        cr.set_line_width(1.35);
-        for (rx, ry) in [
-            (ox, oy),
-            (ox + cell + gap, oy),
-            (ox, oy + cell + gap),
-            (ox + cell + gap, oy + cell + gap),
-        ] {
-            cr.rectangle(rx, ry, cell, cell);
-            let _ = cr.stroke();
-        }
-    });
-    line.append(&icon);
-    let label = gtk::Label::new(Some("Overview"));
-    label.set_xalign(0.0);
-    label.set_width_chars(1);
-    label.set_max_width_chars(18);
-    label.set_ellipsize(pango::EllipsizeMode::End);
-    line.append(&label);
-    let row = gtk::ListBoxRow::new();
-    row.set_child(Some(&line));
-    row.set_widget_name("");
-    row
-}
+/// The id "This computer" goes by among the collections of the toolbar.
+const COMPUTER_ID: &str = "okp:this-computer";
+/// Space between two cards of the Library grid.
+const GRID_COLUMN_SPACING: u32 = 14;
+/// Width of the filter field in a wide toolbar.
+const LIBRARY_FILTER_WIDTH: i32 = 180;
 
-fn sidebar_row(title: &str, icon: &str, id: &str) -> gtk::ListBoxRow {
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let image = gtk::Image::from_icon_name(icon);
-    image.set_pixel_size(15);
-    line.append(&image);
-    let label = gtk::Label::new(Some(title));
-    label.set_xalign(0.0);
-    label.set_width_chars(1);
-    label.set_max_width_chars(18);
-    label.set_ellipsize(pango::EllipsizeMode::End);
-    line.append(&label);
-    let row = gtk::ListBoxRow::new();
-    row.set_child(Some(&line));
-    row.set_widget_name(id);
-    row
-}
-
-fn clear_box_children(list: &gtk::ListBox) {
-    while let Some(row) = list.first_child() {
-        list.remove(&row);
+fn collection_icon(collection: &str) -> &'static str {
+    match collection {
+        "movies" | "tvshows" | "homevideos" | "musicvideos" => "okp-video-x-generic-symbolic",
+        "music" => "okp-audio-x-generic-symbolic",
+        "playlists" => "okp-view-list-symbolic",
+        "photos" => "okp-image-x-generic-symbolic",
+        _ => "okp-document-open-symbolic",
     }
 }
 
-/// Width of the libraries list beside the grid.
-const LIBRARY_SIDEBAR_WIDTH: i32 = 204;
-/// Width of "Search this library" in a wide header.
-const LIBRARY_SEARCH_WIDTH: i32 = 248;
-/// Tallest the libraries list gets above the grid in a narrow window: four rows, scrolling.
-const NARROW_LIBRARIES_HEIGHT: i32 = 176;
+/// What the toolbar lists, in order: the overview, the server's collections, then this
+/// computer. Pure, so the order and the names are testable without a display.
+pub(crate) fn toolbar_collections(roots: &[Value]) -> Vec<(String, String, &'static str)> {
+    let mut entries = vec![(
+        String::new(),
+        "Overview".to_owned(),
+        "okp-view-list-symbolic",
+    )];
+    entries.extend(roots.iter().filter_map(|root| {
+        let id = root["id"].as_str()?;
+        Some((
+            id.to_owned(),
+            root["title"].as_str().unwrap_or("Library").to_owned(),
+            collection_icon(root["collection"].as_str().unwrap_or("")),
+        ))
+    }));
+    entries.push((
+        COMPUTER_ID.to_owned(),
+        "This computer".to_owned(),
+        "okp-network-server-symbolic",
+    ));
+    entries
+}
+
+/// The single row above the connected grid: where you are (tabs, a picker, or the folder
+/// you opened), then Filter and Sort. Sort is never hidden; in a narrow window it keeps
+/// its icon and the filter becomes a field on request.
+pub(crate) struct LibraryToolbar {
+    pub(crate) row: gtk::Box,
+    tabs: gtk::Box,
+    pub(crate) picker: gtk::MenuButton,
+    picker_label: gtk::Label,
+    picker_rows: gtk::Box,
+    picker_account: gtk::Label,
+    pub(crate) picker_sign_out: gtk::Button,
+    crumb: gtk::Box,
+    pub(crate) back: gtk::Button,
+    pub(crate) crumb_title: gtk::Label,
+    spacer: gtk::Box,
+    pub(crate) filter: gtk::SearchEntry,
+    pub(crate) filter_toggle: gtk::ToggleButton,
+    pub(crate) sort_button: gtk::MenuButton,
+    sort_label: gtk::Label,
+    pub(crate) sort_rows: Vec<(LibrarySort, gtk::Button)>,
+    sort_checks: Vec<(LibrarySort, gtk::Image)>,
+    account_button: gtk::MenuButton,
+    account_label: gtk::Label,
+    pub(crate) account_sign_out: gtk::Button,
+    buttons: RefCell<Vec<(String, gtk::Button)>>,
+}
+
+impl LibraryToolbar {
+    fn new() -> Self {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("okp-library-toolbar");
+
+        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 22);
+        tabs.add_css_class("okp-library-tabs");
+        tabs.set_valign(gtk::Align::Center);
+        row.append(&tabs);
+
+        let picker_label = gtk::Label::new(Some("Overview"));
+        picker_label.add_css_class("okp-library-picker-label");
+        picker_label.set_xalign(0.0);
+        picker_label.set_ellipsize(pango::EllipsizeMode::End);
+        picker_label.set_max_width_chars(28);
+        let picker_face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        picker_face.append(&picker_label);
+        let chevron = gtk::Image::from_icon_name("okp-pan-down-symbolic");
+        chevron.set_pixel_size(12);
+        picker_face.append(&chevron);
+        let picker = gtk::MenuButton::new();
+        picker.add_css_class("okp-library-picker");
+        picker.set_has_frame(false);
+        picker.set_valign(gtk::Align::Center);
+        picker.set_child(Some(&picker_face));
+        picker.set_tooltip_text(Some("Collections"));
+        let picker_popover = gtk::Popover::new();
+        picker_popover.add_css_class("okp-browse-popover");
+        picker_popover.set_has_arrow(false);
+        let picker_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        picker_list.add_css_class("okp-topbar-menu");
+        let picker_rows = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        picker_list.append(&picker_rows);
+        picker_list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let picker_account = gtk::Label::new(None);
+        picker_account.add_css_class("okp-library-account-label");
+        picker_account.set_xalign(0.0);
+        picker_account.set_ellipsize(pango::EllipsizeMode::End);
+        picker_account.set_max_width_chars(30);
+        picker_list.append(&picker_account);
+        let (picker_sign_out, _) = crate::top_bar::menu_row("Sign Out", "", false);
+        picker_list.append(&picker_sign_out);
+        picker_popover.set_child(Some(&picker_list));
+        picker.set_popover(Some(&picker_popover));
+        row.append(&picker);
+
+        let crumb = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        crumb.add_css_class("okp-library-crumb");
+        crumb.set_valign(gtk::Align::Center);
+        let back = gtk::Button::from_icon_name("okp-go-previous-symbolic");
+        back.add_css_class("okp-library-icon-btn");
+        back.set_has_frame(false);
+        back.set_valign(gtk::Align::Center);
+        back.set_tooltip_text(Some("Back"));
+        crumb.append(&back);
+        let crumb_title = gtk::Label::new(None);
+        crumb_title.add_css_class("okp-library-crumb-title");
+        crumb_title.set_xalign(0.0);
+        crumb_title.set_ellipsize(pango::EllipsizeMode::End);
+        crumb_title.set_width_chars(1);
+        crumb_title.set_max_width_chars(40);
+        crumb.append(&crumb_title);
+        row.append(&crumb);
+
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        row.append(&spacer);
+
+        let filter = chrome_search_entry();
+        filter.set_placeholder_text(Some("Filter"));
+        filter.add_css_class("okp-library-search");
+        filter.set_valign(gtk::Align::Center);
+        row.append(&filter);
+        let filter_toggle = gtk::ToggleButton::new();
+        filter_toggle.add_css_class("okp-library-icon-btn");
+        filter_toggle.set_has_frame(false);
+        filter_toggle.set_valign(gtk::Align::Center);
+        filter_toggle.set_icon_name("okp-system-search-symbolic");
+        filter_toggle.set_tooltip_text(Some("Filter"));
+        row.append(&filter_toggle);
+
+        let sort_face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let sort_icon = gtk::Image::from_icon_name("okp-arrow-down-up-symbolic");
+        sort_icon.set_pixel_size(14);
+        sort_face.append(&sort_icon);
+        let sort_label = gtk::Label::new(Some("Sort"));
+        sort_face.append(&sort_label);
+        let sort_button = gtk::MenuButton::new();
+        sort_button.add_css_class("okp-library-sort");
+        sort_button.set_has_frame(false);
+        sort_button.set_valign(gtk::Align::Center);
+        sort_button.set_child(Some(&sort_face));
+        sort_button.set_tooltip_text(Some("Sort"));
+        sort_button.update_property(&[gtk::accessible::Property::Label("Sort")]);
+        let sort_popover = gtk::Popover::new();
+        sort_popover.add_css_class("okp-browse-popover");
+        sort_popover.set_has_arrow(false);
+        let sort_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        sort_list.add_css_class("okp-topbar-menu");
+        let mut sort_rows = Vec::new();
+        let mut sort_checks = Vec::new();
+        for sort in LibrarySort::ALL {
+            let (row, check) = crate::top_bar::menu_row(sort.label(), "", true);
+            sort_list.append(&row);
+            sort_rows.push((sort, row));
+            sort_checks.push((sort, check));
+        }
+        sort_popover.set_child(Some(&sort_list));
+        sort_button.set_popover(Some(&sort_popover));
+        row.append(&sort_button);
+
+        let account_button = gtk::MenuButton::new();
+        account_button.add_css_class("okp-library-icon-btn");
+        account_button.add_css_class("okp-library-account");
+        account_button.set_has_frame(false);
+        account_button.set_valign(gtk::Align::Center);
+        account_button.set_icon_name("okp-network-server-symbolic");
+        account_button.set_tooltip_text(Some("Jellyfin account"));
+        let account_popover = gtk::Popover::new();
+        account_popover.add_css_class("okp-browse-popover");
+        account_popover.set_has_arrow(false);
+        let account_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        account_list.add_css_class("okp-topbar-menu");
+        let account_label = gtk::Label::new(None);
+        account_label.add_css_class("okp-library-account-label");
+        account_label.set_xalign(0.0);
+        account_label.set_ellipsize(pango::EllipsizeMode::End);
+        account_label.set_max_width_chars(30);
+        account_list.append(&account_label);
+        let (account_sign_out, _) = crate::top_bar::menu_row("Sign Out", "", false);
+        account_list.append(&account_sign_out);
+        account_popover.set_child(Some(&account_list));
+        account_button.set_popover(Some(&account_popover));
+        row.append(&account_button);
+
+        let toolbar = Self {
+            row,
+            tabs,
+            picker,
+            picker_label,
+            picker_rows,
+            picker_account,
+            picker_sign_out,
+            crumb,
+            back,
+            crumb_title,
+            spacer,
+            filter,
+            filter_toggle,
+            sort_button,
+            sort_label,
+            sort_rows,
+            sort_checks,
+            account_button,
+            account_label,
+            account_sign_out,
+            buttons: RefCell::new(Vec::new()),
+        };
+        for row in [&toolbar.picker_sign_out, &toolbar.account_sign_out] {
+            let pickers = [toolbar.picker.clone(), toolbar.account_button.clone()];
+            row.connect_clicked(move |_| {
+                for picker in &pickers {
+                    picker.popdown();
+                }
+            });
+        }
+        toolbar.show_sort(LibrarySort::Default);
+        toolbar.layout(false, false, false, false);
+        toolbar
+    }
+
+    /// Who is signed in, for the account menu and the picker.
+    fn set_account(&self, user: &str) {
+        let text = if user.is_empty() {
+            String::new()
+        } else {
+            format!("Jellyfin · {user}")
+        };
+        self.account_label.set_text(&text);
+        self.picker_account.set_text(&text);
+    }
+
+    fn show_sort(&self, current: LibrarySort) {
+        for (sort, check) in &self.sort_checks {
+            check.set_opacity(if *sort == current { 1.0 } else { 0.0 });
+        }
+    }
+
+    /// Rebuild the tabs and the picker for these collections, `active` marked.
+    fn set_collections(&self, roots: &[Value], active: &str, fold: bool) {
+        while let Some(child) = self.tabs.first_child() {
+            self.tabs.remove(&child);
+        }
+        while let Some(child) = self.picker_rows.first_child() {
+            self.picker_rows.remove(&child);
+        }
+        let mut buttons = Vec::new();
+        let entries = if roots.is_empty() {
+            Vec::new()
+        } else {
+            toolbar_collections(roots)
+        };
+        for (id, title, _) in &entries {
+            if fold {
+                if id == COMPUTER_ID {
+                    self.picker_rows
+                        .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                }
+                let (row, check) = crate::top_bar::menu_row(title, "", true);
+                check.set_opacity(if id == active { 1.0 } else { 0.0 });
+                self.picker_rows.append(&row);
+                buttons.push((id.clone(), row));
+            } else {
+                let tab = gtk::Button::with_label(title);
+                tab.add_css_class("okp-view-tab");
+                tab.set_has_frame(false);
+                if id == active {
+                    tab.add_css_class("is-selected");
+                }
+                self.tabs.append(&tab);
+                buttons.push((id.clone(), tab));
+            }
+            if id == active {
+                self.picker_label.set_text(title);
+            }
+        }
+        *self.buttons.borrow_mut() = buttons;
+    }
+
+    fn collection_buttons(&self) -> Vec<(String, gtk::Button)> {
+        self.buttons.borrow().clone()
+    }
+
+    /// Which parts of the row are shown. Sort is always one of them.
+    fn layout(&self, narrow: bool, fold: bool, filter_open: bool, in_folder: bool) {
+        let parts = toolbar_parts(narrow, fold, filter_open, in_folder);
+        self.crumb.set_visible(parts.crumb);
+        self.tabs.set_visible(parts.tabs);
+        self.picker.set_visible(parts.picker);
+        self.spacer.set_visible(!parts.filter_wide);
+        self.filter.set_visible(parts.filter);
+        self.filter.set_hexpand(parts.filter_wide);
+        self.filter
+            .set_size_request(if narrow { -1 } else { LIBRARY_FILTER_WIDTH }, -1);
+        self.filter_toggle.set_visible(parts.filter_toggle);
+        self.sort_button.set_visible(parts.sort);
+        self.sort_label.set_visible(parts.sort_label);
+        self.account_button.set_visible(parts.account);
+    }
+}
+
+/// What the Library toolbar shows for a window width, a number of collections, an open
+/// narrow filter and a folder opened below a collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToolbarParts {
+    pub(crate) crumb: bool,
+    pub(crate) tabs: bool,
+    pub(crate) picker: bool,
+    pub(crate) filter: bool,
+    /// The filter field takes the row (a narrow window, opened on request).
+    pub(crate) filter_wide: bool,
+    pub(crate) filter_toggle: bool,
+    pub(crate) sort: bool,
+    pub(crate) sort_label: bool,
+    pub(crate) account: bool,
+}
+
+pub(crate) fn toolbar_parts(
+    narrow: bool,
+    fold: bool,
+    filter_open: bool,
+    in_folder: bool,
+) -> ToolbarParts {
+    let filter_wide = narrow && filter_open;
+    ToolbarParts {
+        crumb: in_folder && !filter_wide,
+        tabs: !in_folder && !fold,
+        picker: !in_folder && fold && !filter_wide,
+        filter: !narrow || filter_open,
+        filter_wide,
+        filter_toggle: narrow,
+        // Sort is never what a narrow window gives up: it keeps its icon.
+        sort: true,
+        sort_label: !narrow,
+        account: !fold,
+    }
+}
+
+/// "This computer": what the Music folder holds and the two ways to play from it.
+fn local_source_card() -> (gtk::Box, gtk::Label, gtk::Button, gtk::Button) {
+    let local = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    local.add_css_class("okp-library-source");
+    local.set_valign(gtk::Align::Start);
+    let local_eyebrow = gtk::Label::new(Some("This computer"));
+    local_eyebrow.add_css_class("okp-library-source-eyebrow");
+    local_eyebrow.set_xalign(0.0);
+    local.append(&local_eyebrow);
+    let local_title = gtk::Label::new(Some(&local_albums_title(0)));
+    local_title.add_css_class("okp-library-source-title");
+    local_title.set_xalign(0.0);
+    local_title.set_wrap(true);
+    local.append(&local_title);
+    let local_detail = gtk::Label::new(Some(&format!(
+        "{}  ·  films and other files open from anywhere",
+        local_music_folder_label()
+    )));
+    local_detail.add_css_class("okp-library-source-detail");
+    local_detail.set_xalign(0.0);
+    local_detail.set_wrap(true);
+    local_detail.set_wrap_mode(pango::WrapMode::WordChar);
+    local_detail.set_max_width_chars(36);
+    local.append(&local_detail);
+    let local_actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    local_actions.add_css_class("okp-library-source-actions");
+    let open_music = gtk::Button::with_label("Open Music");
+    open_music.add_css_class("okp-library-secondary-btn");
+    open_music.set_has_frame(false);
+    local_actions.append(&open_music);
+    let open_file = gtk::Button::with_label("Open file or folder…");
+    open_file.add_css_class("okp-library-secondary-btn");
+    open_file.set_has_frame(false);
+    local_actions.append(&open_file);
+    local.append(&local_actions);
+    (local, local_title, open_music, open_file)
+}
 
 /// Width of one source card on the not-connected page: two fit side by side from 800 up.
 const SOURCE_CARD_WIDTH: i32 = 360;
@@ -2310,72 +2621,62 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-idle-canvas.is-light .okp-library-notice { background: alpha(@okp_light_accent, 0.12); color: @okp_light_text; }
         .okp-idle-canvas.is-dark .okp-library-notice { background: alpha(@okp_dark_accent, 0.18); color: @okp_dark_text; }
         .okp-library-quick-code { font-size: 15px; font-weight: 700; margin-top: 8px; }
-        .okp-library-sidebar { padding: 50px 10px 12px 10px; }
-        .okp-library-sidebar.is-narrow { padding: 54px 10px 6px 10px; }
-        .okp-idle-canvas.is-light .okp-library-sidebar { background: @okp_light_sidebar_top; border-right: 1px solid @okp_light_sidebar_border; color: @okp_light_sidebar_ink; }
-        .okp-idle-canvas.is-dark .okp-library-sidebar { background: @okp_dark_sidebar_top; border-right: 1px solid @okp_dark_sidebar_border; color: @okp_dark_sidebar_ink; }
-        .okp-library-account-label { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; padding: 0 8px 4px 8px; }
-        .okp-idle-canvas.is-light .okp-library-account-label { color: @okp_light_sidebar_ink; }
-        .okp-idle-canvas.is-dark .okp-library-account-label { color: @okp_dark_sidebar_ink; }
-        .okp-library-sidebar-search { min-height: 32px; border-radius: 8px; margin: 0 2px 4px 2px; padding: 0 8px; font-size: 12.5px; }
-        .okp-idle-canvas.is-light .okp-library-sidebar-search { background: alpha(#ffffff, 0.72); border: 1px solid @okp_light_sidebar_border; color: @okp_light_text; }
-        .okp-idle-canvas.is-dark .okp-library-sidebar-search { background: @okp_dark_canvas; border: 1px solid @okp_dark_sidebar_border; color: @okp_dark_text; }
-        .okp-idle-canvas.is-light .okp-library-sidebar-search:focus-within { border-color: @okp_light_focus; }
-        .okp-idle-canvas.is-dark .okp-library-sidebar-search:focus-within { border-color: @okp_dark_focus; }
-        .okp-library-roots, .okp-library-roots > row { background: transparent; border: none; outline: none; box-shadow: none; }
-        .okp-library-roots > row { min-height: 36px; border-radius: 10px; padding: 6px 10px; margin: 1px 0; font-size: 13.5px; font-weight: 500; transition: background-color 140ms ease, color 140ms ease; }
-        .okp-idle-canvas.is-light .okp-library-roots > row { color: @okp_light_sidebar_ink; }
-        .okp-idle-canvas.is-dark .okp-library-roots > row { color: @okp_dark_sidebar_ink; }
-        .okp-idle-canvas.is-light .okp-library-roots > row:hover { background: alpha(@okp_light_text, 0.06); color: @okp_light_text; }
-        .okp-idle-canvas.is-dark .okp-library-roots > row:hover { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_text; }
-        .okp-idle-canvas.is-light .okp-library-roots > row:selected,
-        .okp-idle-canvas.is-light .okp-library-roots > row:selected:hover { background: @okp_light_sidebar_active_bg; color: @okp_light_link; font-weight: 650; box-shadow: none; }
-        .okp-idle-canvas.is-dark .okp-library-roots > row:selected,
-        .okp-idle-canvas.is-dark .okp-library-roots > row:selected:hover { background: @okp_dark_sidebar_active_bg; color: @okp_dark_accent; font-weight: 650; }
-        .okp-library-header { padding: 52px 24px 12px 24px; }
-        .okp-library-heading { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
-        .okp-idle-canvas.is-light .okp-library-heading { color: @okp_light_text; }
-        .okp-idle-canvas.is-dark .okp-library-heading { color: @okp_dark_text; }
-        .okp-library-search { min-height: 34px; margin: 0; padding: 0 10px; border-radius: 8px; font-size: 13px; }
-        .okp-idle-canvas.is-light .okp-library-search { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
-        .okp-idle-canvas.is-dark .okp-library-search { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
-        .okp-idle-canvas.is-light .okp-library-search placeholder { color: alpha(@okp_light_text_muted, 0.92); }
-        .okp-idle-canvas.is-dark .okp-library-search placeholder { color: alpha(@okp_dark_text_muted, 0.90); }
-        .okp-idle-canvas.is-light .okp-library-search:focus-within { border-color: @okp_light_focus; }
-        .okp-idle-canvas.is-dark .okp-library-search:focus-within { border-color: @okp_dark_focus; }
-        .okp-library-status { padding: 20px 24px; }
-        .okp-library-grid { padding: 2px 18px 20px 18px; }
+        /* Connected: one 44 px toolbar on the page gutter (24 px, 16 px narrow), the grid
+           under it. Tabs reuse the History view tabs (button.okp-view-tab). */
+        .okp-library-toolbar { min-height: 44px; margin: 52px 24px 0 24px; padding: 0; }
+        .okp-library-page.is-narrow .okp-library-toolbar { margin: 52px 16px 0 16px; }
+        .is-light .okp-library-toolbar { border-bottom: 1px solid @okp_light_border_subtle; }
+        .is-dark .okp-library-toolbar { border-bottom: 1px solid @okp_dark_border_subtle; }
+        .okp-library-tabs button.okp-view-tab { min-height: 42px; margin-bottom: -1px; font-size: 13.5px; }
+        menubutton.okp-library-picker > button { min-height: 34px; padding: 0 8px; margin-left: -8px; border: none; border-radius: 8px; background: transparent; box-shadow: none; }
+        .okp-library-picker-label { font-size: 15px; font-weight: 650; }
+        .is-light menubutton.okp-library-picker > button { color: @okp_light_text; }
+        .is-dark menubutton.okp-library-picker > button { color: @okp_dark_text; }
+        .is-light menubutton.okp-library-picker > button:hover { background: alpha(@okp_light_text, 0.06); }
+        .is-dark menubutton.okp-library-picker > button:hover { background: alpha(@okp_dark_text, 0.08); }
+        .okp-library-crumb-title { font-size: 15px; font-weight: 650; }
+        .is-light .okp-library-crumb-title { color: @okp_light_text; }
+        .is-dark .okp-library-crumb-title { color: @okp_dark_text; }
+        .okp-library-account-label { font-size: 12px; font-weight: 600; padding: 6px 10px 2px 10px; }
+        .is-light .okp-library-account-label { color: @okp_light_text_muted; }
+        .is-dark .okp-library-account-label { color: @okp_dark_text_muted; }
+        menubutton.okp-library-sort > button { min-height: 32px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; font-weight: 500; box-shadow: none; transition: background-color 140ms ease; }
+        .okp-library-page.is-narrow menubutton.okp-library-sort > button { min-width: 32px; padding: 0; }
+        .is-light menubutton.okp-library-sort > button { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
+        .is-dark menubutton.okp-library-sort > button { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
+        .is-light menubutton.okp-library-sort > button:hover { background: @okp_light_selected; }
+        .is-dark menubutton.okp-library-sort > button:hover { background: @okp_dark_selected; }
+        .is-light menubutton.okp-library-sort > button:focus-visible, .is-light menubutton.okp-library-picker > button:focus-visible { outline: 2px solid alpha(@okp_light_focus, 0.85); outline-offset: 1px; }
+        .is-dark menubutton.okp-library-sort > button:focus-visible, .is-dark menubutton.okp-library-picker > button:focus-visible { outline: 2px solid alpha(@okp_dark_focus, 0.85); outline-offset: 1px; }
+        .okp-library-search { min-height: 32px; margin: 0; padding: 0 10px; border-radius: 8px; font-size: 12.5px; }
+        .is-light .okp-library-search { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
+        .is-dark .okp-library-search { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
+        .is-light .okp-library-search placeholder { color: alpha(@okp_light_text_muted, 0.92); }
+        .is-dark .okp-library-search placeholder { color: alpha(@okp_dark_text_muted, 0.90); }
+        .is-light .okp-library-search:focus-within { border-color: @okp_light_focus; }
+        .is-dark .okp-library-search:focus-within { border-color: @okp_dark_focus; }
+        .okp-library-status { padding: 18px 24px 0 24px; }
+        .okp-library-page.is-narrow .okp-library-status { padding: 16px 16px 0 16px; }
+        flowbox.okp-library-grid { padding: 18px 24px 24px 24px; }
+        .okp-library-page.is-narrow flowbox.okp-library-grid { padding: 16px 16px 24px 16px; }
+        flowbox.okp-library-grid > flowboxchild { padding: 0; }
+        .okp-library-computer { padding: 24px; }
+        .okp-library-page.is-narrow .okp-library-computer { padding: 16px; }
+        /* Covers: the picture, or a quiet tile of the same size with a glyph. */
         .okp-library-cover { border-radius: 10px; }
-        .okp-movie-initials { color: rgba(255, 255, 255, 0.9); font-size: 30px; font-weight: 650; }
-        .okp-idle-canvas.is-light .okp-library-cover { background: @okp_light_surface_raised; border: 1px solid alpha(@okp_light_text, 0.10); box-shadow: 0 3px 10px alpha(@okp_light_text, 0.10); }
-        .okp-idle-canvas.is-dark .okp-library-cover { background: @okp_dark_surface_raised; border: 1px solid alpha(@okp_dark_text, 0.10); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36); }
+        .is-light .okp-library-cover { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; box-shadow: 0 2px 8px alpha(@okp_light_text, 0.08); }
+        .is-dark .okp-library-cover { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.30); }
         .okp-library-cover-placeholder { border-radius: 0; border: none; }
-        .okp-idle-canvas.is-light .okp-library-cover-placeholder { background: @okp_light_surface_raised; }
-        .okp-idle-canvas.is-dark .okp-library-cover-placeholder { background: @okp_dark_surface_raised; }
-        dropdown.okp-library-sort > button { min-height: 34px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; box-shadow: none; transition: background-color 140ms ease, border-color 140ms ease; }
-        .okp-idle-canvas.is-light dropdown.okp-library-sort > button { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
-        .okp-idle-canvas.is-dark dropdown.okp-library-sort > button { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
-        .okp-idle-canvas.is-light dropdown.okp-library-sort > button:hover { background: @okp_light_selected; }
-        .okp-idle-canvas.is-dark dropdown.okp-library-sort > button:hover { background: @okp_dark_selected; }
-        dropdown.okp-library-sort popover > contents { border-radius: 12px; padding: 6px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22); }
-        .okp-idle-canvas.is-light dropdown.okp-library-sort popover > contents { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
-        .okp-idle-canvas.is-dark dropdown.okp-library-sort popover > contents { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
-        dropdown.okp-library-sort popover listview > row { border-radius: 7px; padding: 6px 10px; }
-        .okp-idle-canvas.is-light dropdown.okp-library-sort popover listview > row:selected { background: @okp_light_selected; color: @okp_light_link; }
-        .okp-idle-canvas.is-dark dropdown.okp-library-sort popover listview > row:selected { background: @okp_dark_selected; color: @okp_dark_accent; }
+        .is-light .okp-library-cover-placeholder { background: @okp_light_surface_raised; }
+        .is-dark .okp-library-cover-placeholder { background: @okp_dark_surface_raised; }
+        .is-light .okp-library-cover-glyph { color: alpha(@okp_light_text_muted, 0.72); }
+        .is-dark .okp-library-cover-glyph { color: alpha(@okp_dark_text_muted, 0.72); }
+        .okp-library-card-title { margin-top: 8px; font-size: 13px; font-weight: 600; }
         button.okp-library-icon-btn { min-width: 32px; min-height: 32px; padding: 0; border: none; border-radius: 999px; background: transparent; box-shadow: none; }
         .okp-idle-canvas.is-light button.okp-library-icon-btn { color: @okp_light_text_muted; }
         .okp-idle-canvas.is-dark button.okp-library-icon-btn { color: @okp_dark_text_muted; }
         .okp-idle-canvas.is-light button.okp-library-icon-btn:hover { background: alpha(@okp_light_text, 0.06); color: @okp_light_text; }
         .okp-idle-canvas.is-dark button.okp-library-icon-btn:hover { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_text; }
-        button.okp-library-signout { min-height: 30px; padding: 6px 10px; border: none; border-radius: 8px; font-size: 12.5px; font-weight: 500; background: transparent; box-shadow: none; transition: background-color 140ms ease, color 140ms ease; }
-        .okp-idle-canvas.is-light button.okp-library-signout { color: @okp_light_text_muted; }
-        .okp-idle-canvas.is-dark button.okp-library-signout { color: @okp_dark_text_muted; }
-        .okp-idle-canvas.is-light button.okp-library-signout:hover { background: alpha(@okp_light_text, 0.05); color: @okp_light_text; }
-        .okp-idle-canvas.is-dark button.okp-library-signout:hover { background: alpha(@okp_dark_text, 0.07); color: @okp_dark_text; }
-        separator.okp-library-sidebar-divider { min-height: 1px; margin: 6px 2px; }
-        .okp-idle-canvas.is-light separator.okp-library-sidebar-divider { background: @okp_light_border_subtle; }
-        .okp-idle-canvas.is-dark separator.okp-library-sidebar-divider { background: @okp_dark_border_subtle; }
         button.okp-library-secondary-btn { min-height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; box-shadow: none; transition: background-color 140ms ease; }
         .okp-idle-canvas.is-light button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_light_border_subtle; color: @okp_light_text_muted; }
         .okp-idle-canvas.is-dark button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text_muted; }
@@ -2453,14 +2754,53 @@ mod tests {
     }
 
     #[test]
-    fn library_filter_keeps_matching_roots_in_order() {
+    fn the_toolbar_lists_the_overview_the_collections_and_this_computer() {
         let roots = vec![
             json!({"id":"1","title":"Movies","collection":"movies"}),
             json!({"id":"2","title":"Music","collection":"music"}),
-            json!({"id":"3","title":"TV Shows","collection":"tvshows"}),
+            json!({"title":"No id"}),
         ];
-        assert_eq!(ids(&filter_libraries(&roots, "m")), ["1", "2"]);
-        assert_eq!(ids(&filter_libraries(&roots, "")), ["1", "2", "3"]);
+        let entries = toolbar_collections(&roots);
+        let names: Vec<&str> = entries.iter().map(|(_, title, _)| title.as_str()).collect();
+        assert_eq!(names, ["Overview", "Movies", "Music", "This computer"]);
+        assert_eq!(entries[0].0, "");
+        assert_eq!(entries[3].0, COMPUTER_ID);
+        assert_eq!(entries[2].2, "okp-audio-x-generic-symbolic");
+        // Four collections stay tabs at 1280; the owner's twelve fold into the picker.
+        assert!(!okp_core::shell_layout::library_collections_fold(
+            1280,
+            roots.len()
+        ));
+        assert!(okp_core::shell_layout::library_collections_fold(1280, 12));
+    }
+
+    #[test]
+    fn sort_and_a_way_to_filter_survive_every_width_and_state() {
+        for narrow in [false, true] {
+            for fold in [false, true] {
+                for filter_open in [false, true] {
+                    for in_folder in [false, true] {
+                        let parts = toolbar_parts(narrow, fold, filter_open, in_folder);
+                        let state = (narrow, fold, filter_open, in_folder);
+                        assert!(parts.sort, "{state:?}");
+                        assert!(parts.filter || parts.filter_toggle, "{state:?}");
+                        // Where you are is always on the row, unless the field took it.
+                        assert!(
+                            parts.crumb || parts.tabs || parts.picker || parts.filter_wide,
+                            "{state:?}"
+                        );
+                        // Tabs and the picker never show together.
+                        assert!(!(parts.tabs && parts.picker), "{state:?}");
+                    }
+                }
+            }
+        }
+        // 440 px: icon-only Sort, the filter behind its icon, the collections a picker.
+        let narrow = toolbar_parts(true, true, false, false);
+        assert!(!narrow.sort_label && !narrow.filter && narrow.filter_toggle && narrow.picker);
+        // 1280 px with four collections: tabs, a field, Sort with its word, the account.
+        let wide = toolbar_parts(false, false, false, false);
+        assert!(wide.tabs && wide.filter && wide.sort_label && wide.account && !wide.picker);
     }
 
     #[test]

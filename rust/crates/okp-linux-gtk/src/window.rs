@@ -3464,6 +3464,7 @@ pub(crate) fn build_empty_surface(
         layout_class: Rc::new(Cell::new(None)),
         home_movies: Rc::new(RefCell::new((Vec::new(), std::collections::HashMap::new()))),
         home_movies_host: Rc::new(RefCell::new(None)),
+        home_jellyfin_lead_host: Rc::new(RefCell::new(None)),
         music_owns: Rc::new(Cell::new(false)),
         music_present: Rc::new(Cell::new(false)),
         return_swaps_lanes: Rc::new(Cell::new(false)),

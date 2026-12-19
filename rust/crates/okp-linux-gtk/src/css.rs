@@ -273,85 +273,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
-        .okp-error-card {
-            min-width: 340px;
-            padding: 22px 24px;
-            border-radius: 12px;
-            background: rgba(22, 22, 25, 0.88);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            box-shadow: 0 18px 46px rgba(0, 0, 0, 0.42);
-        }
-
-        .okp-error-icon {
-            color: @okp_dark_danger;
-            -gtk-icon-size: 24px;
-        }
-
-        .okp-error-title {
-            color: rgba(255, 255, 255, 0.96);
-            font-size: 16px;
-            font-weight: 700;
-        }
-
-        .okp-error-body {
-            color: rgba(255, 255, 255, 0.66);
-            font-size: 12.5px;
-        }
-
-        button.okp-error-primary,
-        button.okp-error-secondary {
-            min-height: 32px;
-            padding: 6px 12px;
-            border-radius: 7px;
-            box-shadow: none;
-            font-size: 12px;
-            font-weight: 650;
-        }
-
-        button.okp-error-primary {
-            background: @okp_dark_accent;
-            border: 1px solid @okp_dark_accent;
-            color: @okp_dark_on_accent;
-        }
-
-        .okp-root.is-light button.okp-error-primary {
-            background: @okp_light_accent;
-            border-color: @okp_light_accent;
-            color: @okp_light_on_accent;
-        }
-
-        button.okp-error-secondary {
-            background: rgba(255, 255, 255, 0.08);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            color: rgba(255, 255, 255, 0.88);
-        }
-
-        button.okp-error-primary:disabled {
-            background: rgba(255, 255, 255, 0.08);
-            border-color: rgba(255, 255, 255, 0.08);
-            color: rgba(255, 255, 255, 0.34);
-        }
-
-        button.okp-error-primary:hover,
-        button.okp-error-secondary:hover {
-            opacity: 0.92;
-        }
-
-        button.okp-error-secondary:hover {
-            background: rgba(255, 255, 255, 0.14);
-        }
-
-        button.okp-error-primary:active,
-        button.okp-error-secondary:active {
-            opacity: 0.82;
-        }
-
-        button.okp-error-primary:focus-visible,
-        button.okp-error-secondary:focus-visible {
-            outline: 2px solid @okp_dark_focus;
-            outline-offset: 2px;
-        }
-
         .okp-media-state-text {
             padding: 10px 22px;
             border-radius: 999px;
@@ -1185,12 +1106,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
-        .okp-history-bucket { letter-spacing: 1px; }
-
-        .is-light .okp-history-result-caption,
-        .is-light .okp-history-bucket { color: rgba(0, 0, 0, 0.48); }
-        .is-dark .okp-history-result-caption,
-        .is-dark .okp-history-bucket { color: rgba(255, 255, 255, 0.48); }
+        .okp-history-bucket { font-size: 12.5px; font-weight: 650; }
 
         button.okp-history-row {
             margin-bottom: 4px;
@@ -2609,8 +2525,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 999px;
             background: @okp_light_accent;
             color: @okp_light_on_accent;
-            font-size: 9.5px;
-            font-weight: 800;
+            font-size: 10.5px;
+            font-weight: 700;
             letter-spacing: 0;
         }
 
@@ -2619,8 +2535,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 999px;
             background: alpha(@okp_light_accent, 0.18);
             color: alpha(@okp_light_link, 0.98);
-            font-size: 9.5px;
-            font-weight: 760;
+            font-size: 10.5px;
+            font-weight: 650;
             letter-spacing: 0;
         }
 
@@ -5502,22 +5418,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 10px;
         }
 
-        .okp-home-movie-poster {
-            border-radius: 12px;
-        }
-
         button.okp-home-movie-card {
             min-width: 150px;
-        }
-
-        .is-light .okp-home-movie-poster {
-            border: 1px solid @okp_light_border_subtle;
-            box-shadow: 0 3px 10px alpha(@okp_light_text, 0.08);
-        }
-
-        .is-dark .okp-home-movie-poster {
-            border: 1px solid @okp_dark_border_subtle;
-            box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
         }
 
         button.okp-footer-pill-button {
@@ -6651,16 +6553,16 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-root.is-light .okp-up-next-panel .okp-panel-heading {
             color: @okp_light_text_muted;
-            font-size: 10.5px;
-            font-weight: 700;
-            letter-spacing: 0.06em;
+            font-size: 12px;
+            font-weight: 650;
+            letter-spacing: 0;
         }
 
         .okp-root.is-dark .okp-up-next-panel .okp-panel-heading {
-            color: rgba(255, 255, 255, 0.56);
-            font-size: 10.5px;
-            font-weight: 700;
-            letter-spacing: 0.06em;
+            color: rgba(255, 255, 255, 0.62);
+            font-size: 12px;
+            font-weight: 650;
+            letter-spacing: 0;
         }
 
         .okp-root.is-light .okp-up-next-panel .okp-up-next-marker,
@@ -7190,24 +7092,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-feature-settings: 'tnum';
         }
 
-        /* Clean borderless Home Movie posters (single frame, no double/triple border). */
-        .okp-home-movie-poster {
-            border-radius: 10px;
-            border: 1px solid alpha(@okp_dark_border_subtle, 0.35);
-        }
-        .is-light .okp-home-movie-poster {
-            border-color: alpha(@okp_light_text, 0.10);
-            box-shadow: 0 3px 10px alpha(@okp_light_text, 0.10);
-        }
-        .is-dark .okp-home-movie-poster {
-            border-color: alpha(@okp_dark_text, 0.10);
-            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-        }
-        .okp-home-movie-poster .okp-history-thumbnail-placeholder,
-        .okp-home-movie-poster .okp-home-movie-picture {
-            border: none;
-            border-radius: 0;
-        }
 
         /* Interactive hover/active polish for Home hero & pills. */
         button.okp-home-hero-button,
@@ -7597,27 +7481,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_text;
         }
 
-        .okp-root.is-light .okp-error-card {
-            background: @okp_light_drawer_glass_bg;
-            border: 1px solid @okp_light_osc_glass_border;
-            box-shadow: 0 20px 52px rgba(16, 44, 76, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.82);
-            color: @okp_light_text;
-        }
-
-        .okp-root.is-light .okp-error-card .okp-error-title {
-            color: @okp_light_text;
-        }
-
-        .okp-root.is-light .okp-error-card .okp-error-body {
-            color: @okp_light_text_muted;
-        }
-
-        .okp-root.is-dark .okp-error-card {
-            background: @okp_dark_cinema_drawer_bg;
-            border: 1px solid @okp_dark_cinema_glass_border;
-            box-shadow: 0 20px 52px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-            color: @okp_dark_text;
-        }
 
         /* v8 Browse Surfaces unification: flat canvas (removes hero seam), unified rhythm,
            crisp card hairlines/badges, token-driven History page, and dark brand shadow. */
@@ -8268,7 +8131,6 @@ mod tests {
             "min-height: 20px;",
             ".okp-timeline-rail",
             ".okp-paused-cue",
-            ".okp-error-card",
         ] {
             assert!(
                 OKP_STYLESHEET.contains(required),

@@ -2526,8 +2526,10 @@ fn update_media_state_surface(
     has_media: bool,
     overlay: &MediaStateOverlay,
 ) {
-    let (load_state, can_retry, loading_text, failure) = {
+    let (load_state, can_retry, loading_text, failure, details) = {
         let state = state.borrow();
+        let details = (state.media_load_state == network_media::MediaLoadState::Failed)
+            .then(|| super::failure_details(&state));
         let loading_text = (state.media_load_state == network_media::MediaLoadState::Loading
             && state.current_url.is_some())
         .then(|| state.url_resolver.open_progress_label())
@@ -2537,6 +2539,7 @@ fn update_media_state_surface(
             state.retry_load_source.is_some(),
             loading_text,
             state.last_load_diagnostic.clone(),
+            details,
         )
     };
     overlay.update(
@@ -2546,6 +2549,7 @@ fn update_media_state_surface(
         can_retry,
         loading_text.as_deref(),
         failure.as_ref(),
+        details.as_deref(),
     );
 }
 

@@ -22,6 +22,69 @@ pub(crate) const MEDIA_THUMB_HEIGHT: i32 = 54;
 const CONTINUE_CARD_WIDTH: i32 = 224;
 const CONTINUE_CARD_HEIGHT: i32 = 126;
 
+/// A song's cover, without the black bars it was fitted into 16:9 with, or `None` when the
+/// poster is a full frame (a film still, or a cover that already was 16:9).
+fn fitted_cover(poster: &Path) -> Option<gdk::Texture> {
+    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file(poster).ok()?;
+    let (width, height) = (pixbuf.width() as usize, pixbuf.height() as usize);
+    let channels = pixbuf.n_channels() as usize;
+    let stride = pixbuf.rowstride() as usize;
+    let bytes = pixbuf.read_pixel_bytes();
+    if channels < 3 || bytes.len() < stride * height.saturating_sub(1) + width * channels {
+        return None;
+    }
+    let mut packed = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * stride + x * channels;
+            packed.extend_from_slice(&[bytes[at + 2], bytes[at + 1], bytes[at], 255]);
+        }
+    }
+    let (x, y, art_width, art_height) =
+        okp_core::local_artwork::fitted_art_bounds(&packed, width, height)?;
+    if art_width * 100 >= width * 95 && art_height * 100 >= height * 95 {
+        return None;
+    }
+    let cropped = pixbuf.new_subpixbuf(x as i32, y as i32, art_width as i32, art_height as i32);
+    Some(gdk::Texture::for_pixbuf(&cropped))
+}
+
+/// The picture of a history item for a `width` x `height` slot. It is decoded at twice the
+/// slot (a 2x panel), never at the poster's full size: History lists many rows, and a
+/// 1600 pixel frame each would cost megabytes per row. A song's cover is shown square on a
+/// blurred wash of its own colours instead of between black bars.
+pub(crate) fn slot_picture(item_path: &str, poster: &Path, width: i32, height: i32) -> gtk::Widget {
+    let audio = okp_core::poster_frame::classify_source(item_path)
+        == okp_core::poster_frame::PosterSource::Audio;
+    if audio && let Some(cover) = fitted_cover(poster) {
+        let frame = gtk::Overlay::new();
+        frame.add_css_class("okp-media-thumb-cover-frame");
+        frame.set_overflow(gtk::Overflow::Hidden);
+        let wash = gtk::Picture::for_paintable(&cover);
+        wash.add_css_class("okp-media-thumb-wash");
+        wash.set_can_shrink(true);
+        wash.set_content_fit(gtk::ContentFit::Cover);
+        frame.set_child(Some(&wash));
+        let sharp = gtk::Picture::for_paintable(&cover);
+        sharp.add_css_class("okp-media-thumb-cover");
+        sharp.set_can_shrink(true);
+        sharp.set_content_fit(gtk::ContentFit::Contain);
+        sharp.set_size_request(height, height);
+        sharp.set_halign(gtk::Align::Center);
+        frame.add_overlay(&sharp);
+        frame.set_measure_overlay(&sharp, false);
+        return frame.upcast();
+    }
+    let picture =
+        match gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(poster, width * 2, height * 2, true) {
+            Ok(pixbuf) => gtk::Picture::for_paintable(&gdk::Texture::for_pixbuf(&pixbuf)),
+            Err(_) => gtk::Picture::for_filename(poster),
+        };
+    picture.set_can_shrink(true);
+    picture.set_content_fit(gtk::ContentFit::Cover);
+    picture.upcast()
+}
+
 /// The 16:9 picture of a history item, or an honest small glyph where there is none: a
 /// film strip, a note, or a warning for media that is gone.
 pub(crate) fn media_thumb(
@@ -60,10 +123,8 @@ pub(crate) fn media_thumb(
         .map(Path::new)
         .filter(|path| available && path.is_file());
     if let Some(path) = poster {
-        let picture = gtk::Picture::for_filename(path);
+        let picture = slot_picture(&item.path, path, width, height);
         picture.add_css_class("okp-media-thumb-picture");
-        picture.set_can_shrink(true);
-        picture.set_content_fit(gtk::ContentFit::Cover);
         frame.add_overlay(&picture);
         frame.set_measure_overlay(&picture, false);
         frame.add_css_class("has-art");
@@ -132,6 +193,8 @@ fn is_active_item(item: &HistoryItem, state: &PlayerState) -> bool {
 pub(crate) enum LeadArt {
     /// A still of the film: it fills the band.
     Poster(PathBuf),
+    /// A backdrop the media server composed for a wide crop: it fills the band too.
+    Backdrop(gdk::Texture),
     /// An album cover: a square card beside the text, its colours washed behind it.
     Cover(gdk::Texture),
     /// An album whose files carry no picture: the generated sleeve every music surface uses.
@@ -152,6 +215,8 @@ pub(crate) enum LeadAction {
     ReturnToVideo,
     /// The album is loaded or parked: open Now Playing.
     OpenNowPlaying,
+    /// A film of the connected Jellyfin library, from where it stopped.
+    Jellyfin { id: String, position: f64 },
 }
 
 /// The one thing Home leads with.
@@ -182,7 +247,9 @@ impl LeadModel {
             .map(PathBuf::from)
             .filter(|path| path.is_file());
         let art = match poster {
-            Some(path) if is_audio => gdk::Texture::from_filename(&path)
+            // The cover itself, not the 16:9 poster it was fitted into.
+            Some(path) if is_audio => fitted_cover(&path)
+                .or_else(|| gdk::Texture::from_filename(&path).ok())
                 .map(LeadArt::Cover)
                 .unwrap_or(LeadArt::Glyph { audio: true }),
             Some(path) => LeadArt::Poster(path),
@@ -261,6 +328,58 @@ impl LeadModel {
             art,
             action: LeadAction::OpenNowPlaying,
             button: "Open Now Playing",
+            history: None,
+        }
+    }
+
+    /// A film of the connected library to continue, or the first one there is, shown on
+    /// its server backdrop on a Home that has no history of its own.
+    pub(crate) fn from_jellyfin(
+        movie: &crate::jellyfin_view::HomeMovieItem,
+        backdrop: gdk::Texture,
+    ) -> Self {
+        let progress = match (movie.position, movie.duration) {
+            (Some(position), Some(duration)) if duration > 0.0 && position > 1.0 => {
+                Some(position / duration).filter(|fraction| (0.01..0.96).contains(fraction))
+            }
+            _ => None,
+        };
+        let mut meta = vec!["Jellyfin".to_owned()];
+        meta.extend(movie.year.map(|year| year.to_string()));
+        meta.extend(
+            movie
+                .duration
+                .filter(|duration| *duration > 0.0)
+                .map(okp_core::recents_shelf::runtime_label),
+        );
+        let state_text = match (progress, movie.position, movie.duration) {
+            (Some(_), Some(position), Some(duration)) => {
+                let left = ((duration - position) / 60.0).ceil().max(1.0) as u64;
+                if left >= 60 {
+                    format!("{}h {}m left", left / 60, left % 60)
+                } else {
+                    format!("{left}m left")
+                }
+            }
+            _ => String::new(),
+        };
+        Self {
+            eyebrow: if progress.is_some() {
+                "Continue watching"
+            } else {
+                "From your library"
+            },
+            live: false,
+            title: movie.title.clone(),
+            meta: meta.join("  ·  "),
+            state_text,
+            progress,
+            art: LeadArt::Backdrop(backdrop),
+            action: LeadAction::Jellyfin {
+                id: movie.id.clone(),
+                position: progress.and(movie.position).unwrap_or(0.0),
+            },
+            button: if progress.is_some() { "Resume" } else { "Play" },
             history: None,
         }
     }
@@ -657,17 +776,25 @@ pub(crate) fn home_lead(
     cover_frame.set_valign(gtk::Align::Center);
     cover_frame.set_hexpand(false);
     cover_frame.set_visible(false);
+    // A still is cropped on its upper third (`fit` below sizes it): faces and title cards
+    // sit there, and a centred crop of a 16:9 frame to the band cuts them.
+    let still = match &model.art {
+        LeadArt::Poster(path) => Some(gtk::Picture::for_filename(path)),
+        LeadArt::Backdrop(texture) => Some(gtk::Picture::for_paintable(texture)),
+        _ => None,
+    };
+    if let Some(picture) = &still {
+        picture.add_css_class("okp-lead-picture");
+        picture.set_can_target(false);
+        picture.set_can_shrink(true);
+        picture.set_content_fit(gtk::ContentFit::Cover);
+        picture.set_valign(gtk::Align::Start);
+        lead.add_overlay(picture);
+        lead.set_measure_overlay(picture, false);
+        lead.add_css_class("has-art");
+    }
     match &model.art {
-        LeadArt::Poster(path) => {
-            let picture = gtk::Picture::for_filename(path);
-            picture.add_css_class("okp-lead-picture");
-            picture.set_can_target(false);
-            picture.set_can_shrink(true);
-            picture.set_content_fit(gtk::ContentFit::Cover);
-            lead.add_overlay(&picture);
-            lead.set_measure_overlay(&picture, false);
-            lead.add_css_class("has-art");
-        }
+        LeadArt::Poster(_) | LeadArt::Backdrop(_) => {}
         LeadArt::Cover(texture) => {
             // The cover's own colours, out of focus, tint the band behind the sharp card.
             let ambient = gtk::Picture::for_paintable(texture);
@@ -696,11 +823,13 @@ pub(crate) fn home_lead(
     row.add_css_class("okp-lead-row");
     // A still is read from its lower-left corner, like a title card; a cover and its text
     // sit on one centre line.
-    row.set_valign(if matches!(model.art, LeadArt::Poster(_)) {
-        gtk::Align::End
-    } else {
-        gtk::Align::Center
-    });
+    row.set_valign(
+        if matches!(model.art, LeadArt::Poster(_) | LeadArt::Backdrop(_)) {
+            gtk::Align::End
+        } else {
+            gtk::Align::Center
+        },
+    );
     row.append(&cover_frame);
 
     if let LeadArt::Glyph { audio } = model.art {
@@ -756,7 +885,9 @@ pub(crate) fn home_lead(
     actions.add_css_class("okp-lead-actions");
     let primary = icon_text_button(
         match model.action {
-            LeadAction::Play(_) => "okp-media-playback-start-symbolic",
+            LeadAction::Play(_) | LeadAction::Jellyfin { .. } => {
+                "okp-media-playback-start-symbolic"
+            }
             LeadAction::ReturnToVideo => "okp-view-fullscreen-symbolic",
             LeadAction::OpenNowPlaying => "okp-audio-x-generic-symbolic",
         },
@@ -773,6 +904,9 @@ pub(crate) fn home_lead(
             // It is already loaded: show it, where it is, without a reload.
             LeadAction::ReturnToVideo => surface.close_browse(),
             LeadAction::OpenNowPlaying => surface.show_now_playing(),
+            LeadAction::Jellyfin { id, position } => {
+                surface.library.play_home_movie(id.clone(), *position);
+            }
             LeadAction::Play(source) => {
                 if load_history_source(&state, source.clone()) {
                     surface.close_browse();
@@ -842,6 +976,27 @@ pub(crate) fn home_lead(
             let height = okp_core::shell_layout::home_band_height(content_width, window_height);
             if backdrop.height_request() != height {
                 backdrop.set_size_request(-1, height);
+            }
+            if let Some(picture) = &still {
+                // The band is the page less its gutters; the picture is made taller than
+                // the band and clipped, so the part it shows is the still's upper third.
+                let gutter = if home_is_narrow(content_width) {
+                    32
+                } else {
+                    48
+                };
+                let aspect = picture
+                    .paintable()
+                    .map_or(16.0 / 9.0, |paintable| paintable.intrinsic_aspect_ratio());
+                let cover = okp_core::shell_layout::focal_cover_height(
+                    content_width - gutter,
+                    height,
+                    aspect,
+                    okp_core::shell_layout::HOME_STILL_FOCAL_Y,
+                );
+                if picture.height_request() != cover {
+                    picture.set_size_request(-1, cover);
+                }
             }
             if let Some(lead) = lead.upgrade() {
                 if home_is_narrow(content_width) {
@@ -982,10 +1137,28 @@ pub(crate) fn start_page(
         ));
     }
 
+    let has_jellyfin = crate::jellyfin_view::LibrarySurface::has_saved_session();
+    // A connected library has something better than an empty canvas: a film from it leads
+    // (filled in when its backdrop arrives), and opening a file is one compact row.
+    let jellyfin_lead = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    jellyfin_lead.add_css_class("okp-home-jellyfin-lead");
+    jellyfin_lead.set_visible(false);
+    if !has_lead && has_jellyfin {
+        page.append(&jellyfin_lead);
+        *surface.home_jellyfin_lead_host.borrow_mut() = Some((
+            jellyfin_lead.clone(),
+            Rc::clone(&state),
+            Rc::clone(&status_toast),
+        ));
+    }
+    let compact = has_jellyfin && !has_lead;
+
     let band = gtk::Box::new(gtk::Orientation::Vertical, 0);
     band.add_css_class("okp-start-band");
     if has_lead {
         band.add_css_class("is-secondary");
+    } else if compact {
+        band.add_css_class("is-compact");
     } else {
         let mark = launcher_brand_tile(44, "okp-start-mark");
         mark.set_halign(gtk::Align::Start);
@@ -999,6 +1172,7 @@ pub(crate) fn start_page(
     title.add_css_class("okp-start-title");
     title.set_xalign(0.0);
     reflowing_copy(&title);
+    title.set_visible(!compact);
     band.append(&title);
     let copy = gtk::Label::new(Some(
         "Drop a video, a song or a folder anywhere in this window.",
@@ -1006,8 +1180,8 @@ pub(crate) fn start_page(
     copy.add_css_class("okp-start-copy");
     copy.set_xalign(0.0);
     reflowing_copy(&copy);
+    copy.set_visible(!compact);
     band.append(&copy);
-
     let (open_file_key, open_link_key) = {
         let state = state.borrow();
         (
@@ -1055,6 +1229,12 @@ pub(crate) fn start_page(
         });
     }
     buttons.append(&open_link);
+    if compact {
+        let hint = gtk::Label::new(Some("or drop anything here"));
+        hint.add_css_class("okp-start-strip-hint");
+        hint.set_valign(gtk::Align::Center);
+        buttons.append(&hint);
+    }
     band.append(&buttons);
 
     // The keys that do these things, read from the bindings in use.
@@ -1087,6 +1267,7 @@ pub(crate) fn start_page(
         keys.append(&hint);
     }
     release_flow_focus(&keys);
+    keys.set_visible(!compact);
     band.append(&keys);
     page.append(&band);
 
@@ -1099,7 +1280,6 @@ pub(crate) fn start_page(
     // Back onto the lead's left edge: the section sits 6 pixels outside it for the tiles.
     rows.set_margin_start(6);
     rows.set_margin_end(6);
-    let has_jellyfin = crate::jellyfin_view::LibrarySurface::has_saved_session();
     let music_row = start_library_row(
         "okp-audio-x-generic-symbolic",
         "Music",
@@ -1126,15 +1306,21 @@ pub(crate) fn start_page(
     rows.append(&jellyfin_row);
     release_flow_focus(&rows);
     libraries.append(&rows);
-    page.append(&libraries);
 
-    // Films from a connected library are worth more than white space on a first run.
+    // Films from a connected library are worth more than white space on a first run: with
+    // a connection they come straight under the open row, before the list of libraries.
     let movies_section = gtk::Box::new(gtk::Orientation::Vertical, 12);
     movies_section.add_css_class("okp-home-movies-section");
     movies_section.set_hexpand(true);
     movies_section.set_visible(false);
     *surface.home_movies_host.borrow_mut() = Some(movies_section.clone());
-    page.append(&movies_section);
+    if compact {
+        page.append(&movies_section);
+        page.append(&libraries);
+    } else {
+        page.append(&libraries);
+        page.append(&movies_section);
+    }
     page
 }
 

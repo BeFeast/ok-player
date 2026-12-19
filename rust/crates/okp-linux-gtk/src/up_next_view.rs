@@ -560,7 +560,7 @@ fn now_playing_pinned_content(item: &PlaylistItem, entry: &QueueRow) -> gtk::Box
 }
 
 fn heading_content(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
+    let label = gtk::Label::new(Some(&okp_core::shell_layout::sentence_case(text)));
     label.add_css_class("okp-panel-heading");
     label.set_xalign(0.0);
     label.set_hexpand(true);
@@ -614,9 +614,9 @@ fn playlist_row_content(
     lane.set_halign(gtk::Align::Start);
     lane.set_valign(gtk::Align::Center);
     if is_current {
-        lane.append(&now_playing_badge("NOW"));
+        lane.append(&now_playing_badge("Now"));
     } else if is_next {
-        lane.append(&up_next_badge("NEXT"));
+        lane.append(&up_next_badge("Next"));
     } else if is_behind {
         let watched = gtk::Image::from_icon_name("okp-object-select-symbolic");
         watched.add_css_class("okp-up-next-watched-icon");

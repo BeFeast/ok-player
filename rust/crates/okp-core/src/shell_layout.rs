@@ -191,8 +191,42 @@ pub fn home_band_height(content_width: i32, window_height: i32) -> i32 {
     if content_width < HOME_NARROW_WIDTH {
         ((window_height * 0.32).round() as i32).clamp(208, 280)
     } else {
-        ((window_height * 0.42).round() as i32).clamp(240, 400)
+        // 380 at 800: a still keeps its people and title cards, as Mac's 384 band does.
+        ((window_height * 0.475).round() as i32).clamp(256, 420)
     }
+}
+
+/// Where a still is read from when the band crops it: a quarter of the way down, so faces
+/// and title cards in the upper part of a frame survive a wide crop.
+pub const HOME_STILL_FOCAL_Y: f64 = 0.25;
+
+/// Height to give a picture that covers a `band_width` x `band_height` band and is aligned
+/// to the band's top edge, so that a still of `image_aspect` (width / height) cropped to the
+/// band keeps the point `focal_y` (0 = top, 1 = bottom) where a centred crop would put the
+/// band's centre line. A picture centres what it covers inside its own height; making that
+/// height taller than the band and clipping the rest moves the visible window up.
+///
+/// A still narrower than the band's own shape is cropped left and right only, and needs no
+/// more than the band.
+pub fn focal_cover_height(
+    band_width: i32,
+    band_height: i32,
+    image_aspect: f64,
+    focal_y: f64,
+) -> i32 {
+    if band_width <= 0 || band_height <= 0 || !image_aspect.is_finite() || image_aspect <= 0.0 {
+        return band_height.max(0);
+    }
+    let scaled = f64::from(band_width) / image_aspect;
+    let band = f64::from(band_height);
+    if scaled <= band {
+        return band_height;
+    }
+    let focal = focal_y.clamp(0.0, 0.5);
+    // The image's top sits at -(scaled - band) * focal; centred in `height`, it sits at
+    // (height - scaled) / 2. Equal when height = scaled - 2 * focal * (scaled - band).
+    let height = scaled - 2.0 * focal * (scaled - band);
+    (height.round() as i32).max(band_height)
 }
 
 /// Below this page width Home is one column: the lead's scrim runs bottom-up and the
@@ -304,6 +338,37 @@ pub fn top_bar_room(window_width: i32, chip_shown: bool, private_session: bool) 
     }
 }
 
+/// Whether a connected Library lists its collections as a picker instead of tabs: more
+/// than four of them, or a window too narrow for any row of tabs. "This computer" is
+/// always one of the entries and is not counted.
+pub fn library_collections_fold(window_width: i32, collections: usize) -> bool {
+    window_width < 640 || collections > 4
+}
+
+/// A shouted label in sentence case: `FROM THIS FOLDER · 3` -> `From this folder · 3`,
+/// `NOW` -> `Now`. Only a label written entirely in capitals is changed, so names that
+/// carry their own capitals (`YouTube`, `Up Next`) are left alone.
+pub fn sentence_case(label: &str) -> String {
+    if label.chars().any(char::is_lowercase) || !label.chars().any(char::is_uppercase) {
+        return label.to_owned();
+    }
+    let mut out = String::with_capacity(label.len());
+    let mut first = true;
+    for character in label.chars() {
+        if character.is_alphabetic() {
+            if first {
+                out.push(character);
+                first = false;
+            } else {
+                out.extend(character.to_lowercase());
+            }
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
 /// Columns of History rows in a page `content_width` wide. One long row across a wide
 /// window puts the title and its state a screen apart; two columns keep them together.
 pub fn history_row_columns(content_width: i32) -> i32 {
@@ -359,9 +424,9 @@ mod tests {
 
     #[test]
     fn the_home_lead_is_the_tallest_thing_on_the_page_and_fits_a_narrow_one() {
-        assert_eq!(home_band_height(1280, 800), 336);
-        assert_eq!(home_band_height(1716, 1080), 400);
-        assert_eq!(home_band_height(960, 540), 240);
+        assert_eq!(home_band_height(1280, 800), 380);
+        assert_eq!(home_band_height(1716, 1080), 420);
+        assert_eq!(home_band_height(960, 540), 257);
         // One column: the band leaves the first rows on the first screen.
         assert_eq!(home_band_height(440, 800), 256);
         assert_eq!(home_band_height(440, 400), 208);
@@ -376,7 +441,7 @@ mod tests {
             assert!(cover + 56 <= band.max(128), "{cover} in {band} at {width}");
             assert!(cover * 100 <= width * 30, "{cover} at {width}");
         }
-        assert_eq!(home_cover_size(1280, 336), 240);
+        assert_eq!(home_cover_size(1280, 380), 240);
         assert_eq!(home_cover_size(440, 256), 114);
     }
 
@@ -552,6 +617,59 @@ mod tests {
         assert_eq!(start_tile_columns(848, 220, 14), 2);
         assert_eq!(start_tile_columns(921, 220, 14), 2);
         assert_eq!(start_tile_columns(922, 220, 14), 4);
+    }
+
+    #[test]
+    fn a_wide_still_is_read_from_its_upper_third_and_a_tall_one_is_not_stretched() {
+        // 1232 x 380 band, 16:9 still: scaled 693 px tall, 313 px cropped away. A centred
+        // crop would drop 156 px off the top; the focal crop drops a quarter of the excess.
+        let height = focal_cover_height(1232, 380, 16.0 / 9.0, HOME_STILL_FOCAL_Y);
+        assert_eq!(height, 537);
+        let scaled = 1232.0 * 9.0 / 16.0;
+        let top = (f64::from(height) - scaled) / 2.0;
+        assert!((top + (scaled - 380.0) * 0.25).abs() < 1.0, "top {top}");
+        // A centred focal point needs nothing more than the band.
+        assert_eq!(focal_cover_height(1232, 380, 16.0 / 9.0, 0.5), 380);
+        // A still narrower than the band is cropped at its sides, never moved.
+        assert_eq!(
+            focal_cover_height(400, 380, 16.0 / 9.0, HOME_STILL_FOCAL_Y),
+            380
+        );
+        // Nothing to measure yet: the band itself.
+        assert_eq!(focal_cover_height(0, 380, 16.0 / 9.0, 0.25), 380);
+        assert_eq!(focal_cover_height(1232, 380, f64::NAN, 0.25), 380);
+        for width in (300..2600).step_by(37) {
+            let height = focal_cover_height(width, 380, 16.0 / 9.0, HOME_STILL_FOCAL_Y);
+            assert!(height >= 380, "{height} at {width}");
+        }
+    }
+
+    #[test]
+    fn collections_fold_into_a_picker_past_four_or_below_640() {
+        assert!(!library_collections_fold(1280, 0));
+        assert!(!library_collections_fold(1280, 4));
+        assert!(library_collections_fold(1280, 5));
+        assert!(library_collections_fold(1280, 12));
+        assert!(library_collections_fold(639, 1));
+        assert!(!library_collections_fold(640, 3));
+    }
+
+    #[test]
+    fn shouted_labels_read_in_sentence_case_and_names_keep_their_capitals() {
+        assert_eq!(
+            sentence_case("FROM THIS FOLDER · 3"),
+            "From this folder · 3"
+        );
+        assert_eq!(sentence_case("CHAPTERS · 6"), "Chapters · 6");
+        assert_eq!(sentence_case("BOOKMARKS · 0"), "Bookmarks · 0");
+        assert_eq!(sentence_case("TODAY"), "Today");
+        assert_eq!(sentence_case("EARLIER THIS WEEK"), "Earlier this week");
+        assert_eq!(sentence_case("NOW"), "Now");
+        assert_eq!(sentence_case("NEXT"), "Next");
+        assert_eq!(sentence_case("Up Next"), "Up Next");
+        assert_eq!(sentence_case("YouTube"), "YouTube");
+        assert_eq!(sentence_case("· 3"), "· 3");
+        assert_eq!(sentence_case(""), "");
     }
 
     #[test]

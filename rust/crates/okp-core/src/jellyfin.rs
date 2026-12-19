@@ -1051,8 +1051,8 @@ fn validate_artwork(bytes: &[u8], backdrop: bool) -> Result<(), Failure> {
         image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
             .into_dimensions()
             .map_err(|_| Failure::InvalidReply)?;
-    let max_height = if backdrop { 576 } else { 1024 };
-    if !(1..=1024).contains(&width) || !(1..=max_height).contains(&height) {
+    let (max_width, max_height) = if backdrop { (1920, 1080) } else { (1024, 1024) };
+    if !(1..=max_width).contains(&width) || !(1..=max_height).contains(&height) {
         return Err(Failure::InvalidReply);
     }
     Ok(())
