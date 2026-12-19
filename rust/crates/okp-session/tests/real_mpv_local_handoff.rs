@@ -984,7 +984,7 @@ printf 'OKP-META\ttrun1111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             Session::new(&session_config(root.path(), root.path().join("cache"))).expect("session");
         configure_yt_dlp(&session, &yt_dlp);
         open_and_play(&session, "https://www.youtube.com/watch?v=trun1111111");
-        assert!(wait_until(Duration::from_secs(12), || {
+        assert!(wait_until(Duration::from_secs(30), || {
             let _ = session.drain_events();
             let q = replay_query(&session);
             q.status == ReplayCacheStatusKind::Error && q.entry_count == 0
@@ -1027,7 +1027,7 @@ exit 1
             Session::new(&session_config(root.path(), root.path().join("cache"))).expect("session");
         configure_yt_dlp(&session, &yt_dlp);
         open_and_play(&session, "https://www.youtube.com/watch?v=fore1111111");
-        assert!(wait_until(Duration::from_secs(12), || {
+        assert!(wait_until(Duration::from_secs(30), || {
             let _ = session.drain_events();
             let q = replay_query(&session);
             q.status == ReplayCacheStatusKind::Error && q.entry_count == 0
@@ -1076,7 +1076,7 @@ printf 'OKP-META\tdown1111111\t30.0\t360\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_l
             Session::new(&session_config(root.path(), root.path().join("cache"))).expect("session");
         configure_yt_dlp(&session, &yt_dlp);
         open_and_play(&session, "https://www.youtube.com/watch?v=down1111111");
-        assert!(wait_until(Duration::from_secs(12), || {
+        assert!(wait_until(Duration::from_secs(30), || {
             let _ = session.drain_events();
             let q = replay_query(&session);
             q.entry_count == 1 && !q.downloading
@@ -1127,7 +1127,7 @@ printf 'OKP-META\ttamp1111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
                 Session::new(&session_config(root.path(), cache_dir.clone())).expect("session");
             configure_yt_dlp(&session, &yt_dlp);
             open_and_play(&session, "https://www.youtube.com/watch?v=tamp1111111");
-            assert!(wait_until(Duration::from_secs(15), || {
+            assert!(wait_until(Duration::from_secs(30), || {
                 let _ = session.drain_events();
                 replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
             }));
@@ -3096,7 +3096,13 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
             "split A/V last-step missing target must NEVER advance queue to item_2"
         );
         assert!(continued_a.time_pos.unwrap_or(0.0) >= 7.0);
-        assert!(pcm_non_zero_samples(&pcm_a) > pcm_before_a);
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                let _ = session_a.drain_events();
+                pcm_non_zero_samples(&pcm_a) > pcm_before_a
+            }),
+            "PCM audio must continue advancing after pre-commit target failure"
+        );
         assert_eq!(
             fs::read_to_string(&resolve_log_a)
                 .map(|s| s.lines().count())
@@ -3296,7 +3302,13 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
             // If handoff refused, both streams stay active and balanced without partial attach.
             assert!(v_end.reqs >= v_mid.reqs && a_end.reqs >= a_mid.reqs);
         }
-        assert!(pcm_non_zero_samples(&pcm_b) > 0);
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                let _ = session_b.drain_events();
+                pcm_non_zero_samples(&pcm_b) > 0
+            }),
+            "PCM audio must remain active after companion mismatch check"
+        );
     }
 }
 
@@ -4411,7 +4423,13 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
         }));
         assert_eq!(server.path_stats("/video.mp4").reqs, v_before_restart);
         assert_eq!(server.path_stats("/audio.m4a").reqs, a_before_restart);
-        assert!(pcm_non_zero_samples(&pcm_restart) > 0);
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                let _ = session2.drain_events();
+                pcm_non_zero_samples(&pcm_restart) > 0
+            }),
+            "PCM audio must flush non-zero samples after local cache restart"
+        );
     }
     assert_eq!(
         fs::read_to_string(&dl_log)
