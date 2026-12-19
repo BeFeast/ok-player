@@ -74,14 +74,14 @@ pub(crate) const SHELL_CSS: &str = "
             color: #ffffff; border-bottom-color: @okp_stage_accent_fg;
         }
         button.okp-side-panel-tab:focus-visible { outline: none; box-shadow: inset 0 -2px 0 0 alpha(@okp_stage_accent_fg, 0.9); }
-        .okp-up-next-list row.okp-add-files-row { min-height: 42px; margin: 6px 8px 8px 8px; font-weight: 600; }
-        .okp-root .okp-up-next-panel .okp-up-next-list row.okp-add-files-row,
-        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row {
+        .okp-up-next-list row.okp-add-files-row { background: rgba(255, 255, 255, 0.44); border-style: dashed; border-color: alpha(@okp_light_accent, 0.42); color: @okp_light_link; min-height: 42px; margin: 6px 8px 8px 8px; font-weight: 600; }
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row { border-color: alpha(@okp_stage_accent_fg, 0.36); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px; background: rgba(255, 255, 255, 0.05); color: @okp_dark_text; }
+        .okp-root .okp-up-next-panel .okp-up-next-list row.okp-add-files-row {
             border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px;
             background: rgba(255, 255, 255, 0.05); color: @okp_dark_text;
         }
-        .okp-root .okp-up-next-panel .okp-up-next-list row.okp-add-files-row:hover,
-        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row:hover {
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row:hover { background: rgba(255, 255, 255, 0.11); border-color: rgba(255, 255, 255, 0.22); }
+        .okp-root .okp-up-next-panel .okp-up-next-list row.okp-add-files-row:hover {
             background: rgba(255, 255, 255, 0.11); border-color: rgba(255, 255, 255, 0.22);
         }
 

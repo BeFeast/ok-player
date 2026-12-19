@@ -1318,9 +1318,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: alpha(@okp_bg, 0.90);
         }
 
-        .okp-lyrics-content {
-            margin: 48px 20px 96px 20px;
-        }
 
         .okp-lyrics-topbar {
             padding: 0 4px;
@@ -2141,14 +2138,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
             opacity: 0.54;
         }
 
-        .okp-volume-readout-stack,
-        button.okp-volume-readout,
-        entry.okp-volume-readout-input {
+        .okp-volume-readout-stack {
             min-width: 48px;
             min-height: 26px;
         }
 
         button.okp-volume-readout {
+            min-width: 48px;
+            min-height: 26px;
             padding: 0 2px;
             border: none;
             background: transparent;
@@ -2173,6 +2170,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         entry.okp-volume-readout-input {
+            min-width: 48px;
+            min-height: 26px;
             padding: 2px 5px;
             border-radius: 5px;
             background: rgba(255, 255, 255, 0.10);
@@ -2182,14 +2181,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-feature-settings: 'tnum';
         }
 
-        .okp-up-next-panel {
-            border-radius: 12px 0 0 12px;
-            background: rgba(244, 244, 244, 0.96);
-            border-style: solid;
-            border-color: rgba(0, 0, 0, 0.12);
-            border-width: 1px 0 1px 1px;
-            box-shadow: -18px 18px 48px rgba(0, 0, 0, 0.30);
-        }
 
         .okp-side-panel-header {
             padding: 14px 8px 6px 14px;
@@ -2396,15 +2387,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_light_on_accent;
         }
 
-        .okp-up-next-list row.okp-add-files-row {
-            min-height: 70px;
-            margin: 6px;
-            background: rgba(255, 255, 255, 0.44);
-            border-style: dashed;
-            border-color: alpha(@okp_light_accent, 0.42);
-            color: @okp_light_link;
-            font-weight: 650;
-        }
+        
 
         .okp-up-next-list row.okp-add-files-row:hover {
             background: alpha(@okp_light_accent, 0.12);
@@ -2615,17 +2598,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
         }
 
-        .okp-up-next-panel scrollbar,
-        .okp-up-next-panel scrollbar trough {
-            background: transparent;
-            border: none;
-        }
 
-        .okp-up-next-panel scrollbar slider {
-            min-width: 4px;
-            border-radius: 999px;
-            background: rgba(0, 0, 0, 0.22);
-        }
 
         .okp-track-popover-content {
             padding: 8px;
@@ -2799,12 +2772,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-size: 11.5px;
         }
 
-        popover.okp-command-popover.is-dark > contents,
-        popover.okp-command-popover.is-dark contents,
-        popover.okp-command-popover.is-dark .okp-command-surface {
-            background: @okp_stage_surface;
-            border-color: rgba(255, 255, 255, 0.11);
-        }
 
         popover.okp-command-popover.is-dark entry.okp-command-search {
             background: rgba(255, 255, 255, 0.055);
@@ -2920,11 +2887,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: rgba(255, 255, 255, 0.12);
         }
 
-        popover.okp-command-popover.is-dark button.okp-command-row.is-selected {
-            background: alpha(@okp_stage_accent_fg, 0.16);
-            border-color: alpha(@okp_stage_accent_fg, 0.25);
-            color: @okp_stage_accent_fg;
-        }
 
         popover.okp-command-popover.is-dark button.okp-command-row:disabled {
             color: rgba(255, 255, 255, 0.30);
@@ -3037,9 +2999,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: alpha(@okp_light_link, 0.56);
         }
 
-        popover.okp-command-popover.is-dark .okp-track-check {
-            color: @okp_stage_accent_fg;
-        }
 
         .okp-speed-popover button.okp-track-row {
             min-height: 30px;
@@ -5662,6 +5621,10 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         /* Floating 4-corner rounded frosted glass right panel (Light + Dark). */
         .okp-up-next-panel {
+            background: rgba(244, 244, 244, 0.96);
+            border-style: solid;
+            border-color: rgba(0, 0, 0, 0.12);
+            box-shadow: -18px 18px 48px rgba(0, 0, 0, 0.30);
             border-radius: 16px;
             border-width: 1px;
         }
@@ -5700,8 +5663,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-light .okp-controls .okp-time-label,
         .okp-root.is-light .okp-controls .okp-control-button,
         .okp-root.is-light .okp-controls menubutton.okp-control-button > button,
-        .okp-root.is-light .okp-controls button.okp-volume-button,
-        .okp-root.is-light .okp-controls button.okp-volume-readout {
+        .okp-root.is-light .okp-controls button.okp-volume-button {
             color: @okp_light_text;
         }
 
@@ -5717,8 +5679,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-dark .okp-controls .okp-time-label,
         .okp-root.is-dark .okp-controls .okp-control-button,
         .okp-root.is-dark .okp-controls menubutton.okp-control-button > button,
-        .okp-root.is-dark .okp-controls button.okp-volume-button,
-        .okp-root.is-dark .okp-controls button.okp-volume-readout {
+        .okp-root.is-dark .okp-controls button.okp-volume-button {
             color: @okp_dark_text;
         }
 
@@ -5876,8 +5837,13 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: alpha(@okp_dark_text, 0.70);
         }
 
-        .okp-root.is-light .okp-controls button.okp-volume-readout,
         .okp-root.is-dark .okp-controls button.okp-volume-readout {
+            color: @okp_dark_text;
+            min-width: 40px;
+        }
+
+        .okp-root.is-light .okp-controls button.okp-volume-readout {
+            color: @okp_light_text;
             min-width: 40px;
         }
 
@@ -6299,9 +6265,17 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 7px;
         }
 
-        popover.okp-command-popover.is-dark > contents,
-        popover.okp-command-popover.is-dark contents,
         popover.okp-command-popover.is-dark .okp-command-surface {
+            background: @okp_dark_cinema_drawer_bg;
+            border-color: @okp_dark_cinema_glass_border;
+        }
+
+        popover.okp-command-popover.is-dark contents {
+            background: @okp_dark_cinema_drawer_bg;
+            border-color: @okp_dark_cinema_glass_border;
+        }
+
+        popover.okp-command-popover.is-dark > contents {
             background: @okp_dark_cinema_drawer_bg;
             border-color: @okp_dark_cinema_glass_border;
         }
@@ -6800,8 +6774,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_light_link;
         }
 
-        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-detect-row,
-        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row {
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-detect-row {
             background: alpha(@okp_stage_accent_fg, 0.14);
             border-color: alpha(@okp_stage_accent_fg, 0.36);
             color: @okp_stage_accent_fg;
@@ -6813,8 +6786,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-color: alpha(@okp_light_accent, 0.48);
         }
 
-        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-detect-row:hover,
-        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row:hover {
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-detect-row:hover {
             background: alpha(@okp_stage_accent_fg, 0.22);
             border-color: alpha(@okp_stage_accent_fg, 0.56);
         }
@@ -7037,8 +7009,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-idle-canvas scrollbar trough,
         .okp-lyrics-surface scrollbar,
         .okp-lyrics-surface scrollbar trough,
-        .okp-up-next-panel scrollbar,
-        .okp-up-next-panel scrollbar trough,
         window.okp-settings-window scrollbar,
         window.okp-settings-window scrollbar trough {
             background: transparent;
@@ -7046,10 +7016,29 @@ pub(crate) const OKP_STYLESHEET: &str = "
             box-shadow: none;
         }
 
+        .okp-up-next-panel scrollbar trough {
+            background: transparent;
+            border: none;
+            box-shadow: none;
+        }
+
+        .okp-up-next-panel scrollbar {
+            background: transparent;
+            border: none;
+            box-shadow: none;
+        }
+
         .okp-idle-canvas scrollbar slider,
         .okp-lyrics-surface scrollbar slider,
-        .okp-up-next-panel scrollbar slider,
         window.okp-settings-window scrollbar slider {
+            min-width: 5px;
+            min-height: 5px;
+            border-radius: 999px;
+            margin: 2px;
+        }
+
+        .okp-up-next-panel scrollbar slider {
+            background: rgba(0, 0, 0, 0.22);
             min-width: 5px;
             min-height: 5px;
             border-radius: 999px;
