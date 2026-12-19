@@ -130,6 +130,7 @@ mod settings;
 mod settings_pages;
 mod settings_switch;
 mod settings_window;
+mod shell_css;
 mod signed_appimage;
 mod thumbnails;
 mod toast_text;
@@ -1249,6 +1250,7 @@ struct EmptySurface {
     sidebar_toggle_button: gtk::Button,
     top_back_button: gtk::Button,
     nav_browse_label: gtk::Label,
+    nav_menu_destinations: Vec<gtk::Widget>,
     nav_center_pills: gtk::Box,
     top_search_button: gtk::Button,
     top_settings_button: gtk::Button,
@@ -2443,9 +2445,8 @@ enum SidePanelMode {
     UpNext,
 }
 
-const SIDE_PANEL_WIDTH: i32 = 316;
-const SIDE_PANEL_MEDIUM_WIDTH: i32 = 368;
-const SIDE_PANEL_WIDE_WIDTH: i32 = 420;
+#[cfg(test)]
+const SIDE_PANEL_WIDTH: i32 = okp_core::shell_layout::SIDE_PANEL_MIN_WIDTH;
 const SIDE_PANEL_TOP_INSET: i32 = 44;
 const SIDE_PANEL_BOTTOM_INSET: i32 = 114;
 const SIDE_PANEL_TRANSITION_MS: u32 = 250;

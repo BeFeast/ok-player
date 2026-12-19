@@ -848,6 +848,10 @@ pub(crate) fn detection_status_row(text: &str) -> gtk::ListBoxRow {
     row
 }
 
+/// Chapter thumbnail size in the drawer, 16:9.
+pub(crate) const CHAPTER_THUMB_WIDTH: i32 = 112;
+pub(crate) const CHAPTER_THUMB_HEIGHT: i32 = 63;
+
 pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) -> gtk::ListBoxRow {
     let is_current = chapter.is_current;
     let row = gtk::ListBoxRow::new();
@@ -874,20 +878,24 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
     };
 
     if let Some(picture) = picture {
-        // Film layout: 100x56 16:9 thumbnail with timestamp pill overlaid bottom-right,
-        // plus a vertical title stack beside it so long chapter names wrap cleanly without
-        // crushing or mid-word truncation.
+        // Film layout: a fixed 16:9 thumbnail with the timestamp pill bottom-right and the
+        // title beside it. The picture fills an unmeasured overlay over an empty base of the
+        // thumbnail's size, so neither the file's resolution nor a tall wrapped title can
+        // change one row's thumbnail relative to the others.
         let thumb_overlay = gtk::Overlay::new();
         thumb_overlay.add_css_class("okp-chapter-thumb");
-        thumb_overlay.set_size_request(92, 52);
+        let base = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        base.set_size_request(CHAPTER_THUMB_WIDTH, CHAPTER_THUMB_HEIGHT);
+        thumb_overlay.set_child(Some(&base));
         thumb_overlay.set_halign(gtk::Align::Start);
         thumb_overlay.set_valign(gtk::Align::Center);
         thumb_overlay.set_hexpand(false);
+        thumb_overlay.set_vexpand(false);
         thumb_overlay.set_overflow(gtk::Overflow::Hidden);
-        picture.set_size_request(92, 52);
         picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::Cover);
-        thumb_overlay.set_child(Some(&picture));
+        picture.set_can_target(false);
+        thumb_overlay.add_overlay(&picture);
 
         let time_badge = gtk::Label::new(Some(&chapter.time_label));
         time_badge.add_css_class("okp-chapter-time-badge");
@@ -910,8 +918,7 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
         title.set_wrap(true);
         title.set_wrap_mode(pango::WrapMode::WordChar);
         title.set_tooltip_text(Some(&chapter.title));
-        title.set_lines(5);
-        title.set_ellipsize(pango::EllipsizeMode::End);
+        // The drawer is wide enough for real titles: wrap every word, never cut the end.
         text_col.append(&title);
 
         if is_current {
@@ -938,8 +945,6 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
         title.set_wrap(true);
         title.set_wrap_mode(pango::WrapMode::WordChar);
         title.set_tooltip_text(Some(&chapter.title));
-        title.set_lines(5);
-        title.set_ellipsize(pango::EllipsizeMode::End);
 
         let time = gtk::Label::new(Some(&chapter.time_label));
         time.add_css_class("okp-up-next-marker");
@@ -1291,6 +1296,87 @@ pub(crate) fn open_side_panel_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn long_chapter_titles_wrap_in_full_beside_thumbnails_of_one_size() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("frame.png");
+            let pixels =
+                gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 640, 360)
+                    .unwrap();
+            pixels.fill(0x4488aaff);
+            pixels.savev(&path, "png", &[]).unwrap();
+            let long = "An unusually long chapter title for checking text wrapping in the \
+                        player with ContinuousUnbrokenWordsAcrossTheView and a little more";
+            let row = |index: usize, title: &str| {
+                chapter_row(
+                    &ChapterRow {
+                        index,
+                        time: index as f64 * 10.0,
+                        title: title.to_owned(),
+                        time_label: format!("00:{:02}", index * 10),
+                        is_current: index == 0,
+                        thumbnail: Some(path.to_string_lossy().into_owned()),
+                    },
+                    None,
+                )
+            };
+            for drawer in [316, 340, 520] {
+                let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                let rows = [row(0, "Chapter 01"), row(1, long), row(2, "Chapter 03")];
+                for r in &rows {
+                    list.append(r);
+                }
+                let height = list.measure(gtk::Orientation::Vertical, drawer).1;
+                list.size_allocate(&gtk::Allocation::new(0, 0, drawer, height), -1);
+                let thumbs: Vec<(i32, i32)> = rows
+                    .iter()
+                    .map(|r| {
+                        let mut found = None;
+                        let mut stack = vec![r.clone().upcast::<gtk::Widget>()];
+                        while let Some(w) = stack.pop() {
+                            if w.has_css_class("okp-chapter-thumb") {
+                                found = Some((w.width(), w.height()));
+                            }
+                            let mut c = w.first_child();
+                            while let Some(child) = c {
+                                c = child.next_sibling();
+                                stack.push(child);
+                            }
+                        }
+                        found.expect("thumbnail")
+                    })
+                    .collect();
+                assert!(
+                    thumbs
+                        .iter()
+                        .all(|t| *t == (CHAPTER_THUMB_WIDTH, CHAPTER_THUMB_HEIGHT)),
+                    "drawer {drawer}: {thumbs:?}"
+                );
+                let mut stack = vec![rows[1].clone().upcast::<gtk::Widget>()];
+                let mut checked = false;
+                while let Some(w) = stack.pop() {
+                    if let Ok(label) = w.clone().downcast::<gtk::Label>()
+                        && label.text() == long
+                    {
+                        assert!(
+                            !label.layout().is_ellipsized(),
+                            "drawer {drawer} cut the title"
+                        );
+                        checked = true;
+                    }
+                    let mut c = w.first_child();
+                    while let Some(child) = c {
+                        c = child.next_sibling();
+                        stack.push(child);
+                    }
+                }
+                assert!(checked);
+            }
+        });
+    }
 
     #[test]
     fn storyboard_frame_lookup_matches_exact_nearby_and_ignores_distant_timestamps() {

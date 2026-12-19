@@ -1733,15 +1733,7 @@ pub(crate) fn build_controls(
     up_next_header.append(&side_panel_tabs);
     up_next_header.append(&side_panel_close);
 
-    fn side_panel_width(w: i32) -> i32 {
-        if w >= 1280 {
-            SIDE_PANEL_WIDE_WIDTH
-        } else if w >= 1040 {
-            SIDE_PANEL_MEDIUM_WIDTH
-        } else {
-            SIDE_PANEL_WIDTH
-        }
-    }
+    use okp_core::shell_layout::side_panel_width;
     fn side_panel_bottom(w: i32) -> i32 {
         if w > 0 && w < 708 {
             156

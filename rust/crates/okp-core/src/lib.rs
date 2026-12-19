@@ -85,6 +85,7 @@ pub mod settings_geometry;
 pub mod settings_navigation;
 pub mod settings_store;
 pub mod sha256sums;
+pub mod shell_layout;
 pub mod shortcuts;
 pub mod signed_update_state;
 #[cfg(feature = "signed-updates")]

@@ -381,8 +381,6 @@ impl EmptySurface {
         self.top_search_button
             .set_visible(matches!(page, IdlePage::Welcome));
 
-        self.nav_browse_label.set_text("Browse");
-
         for (btn, active) in [
             (&self.nav_home_button, page == IdlePage::Welcome),
             (&self.nav_history_button, page == IdlePage::History),
@@ -427,6 +425,12 @@ impl EmptySurface {
 
         let show_center_pills = !show_sidebar && width >= 820;
         self.nav_center_pills.set_visible(show_center_pills);
+        // With the destinations already in the strip, the menu beside it only opens things.
+        self.nav_browse_label
+            .set_text(if show_center_pills { "Open" } else { "Browse" });
+        for destination in &self.nav_menu_destinations {
+            destination.set_visible(!show_center_pills);
+        }
         if page == IdlePage::Welcome && !is_empty {
             self.canvas.add_css_class("is-home-hero");
         } else {
@@ -522,10 +526,16 @@ impl EmptySurface {
         let music = music_page || self.music_present.get();
         self.nav_title.set_visible(!narrow);
         self.nav_music_button.set_visible(!narrow || music);
-        self.nav_return_label
-            .set_visible(!(820..1100).contains(&parent_width));
-        self.nav_return_label
-            .set_max_width_chars(if narrow { 12 } else { 22 });
+        // The pill names what it returns to; a bare play glyph beside the strip read as a
+        // second, unexplained Play button.
+        self.nav_return_label.set_visible(true);
+        self.nav_return_label.set_max_width_chars(
+            if narrow || (820..1100).contains(&parent_width) {
+                12
+            } else {
+                22
+            },
+        );
     }
 
     /// The poll's view of the lanes: whether Music owns the window, and what the return pill
@@ -615,7 +625,12 @@ fn welcome_page(
             let center = gtk::CenterBox::new();
             center.set_hexpand(true);
             center.set_vexpand(true);
-            let page = first_run_welcome(parent, Rc::clone(&state), Rc::clone(&status_toast));
+            let page = first_run_welcome(
+                surface.clone(),
+                parent,
+                Rc::clone(&state),
+                Rc::clone(&status_toast),
+            );
             center.set_center_widget(Some(&page));
             scroller.set_child(Some(&center));
             (scroller, None)
@@ -635,30 +650,170 @@ fn welcome_page(
 }
 
 fn first_run_welcome(
+    surface: EmptySurface,
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.add_css_class("okp-welcome-first-run");
+    content.add_css_class("okp-start-page");
     content.set_halign(gtk::Align::Center);
     content.set_valign(gtk::Align::Center);
+    content.set_size_request(-1, -1);
 
-    content.append(&launcher_brand_tile(48, "okp-welcome-brand-tile"));
-    let title = gtk::Label::new(Some("Welcome to OK Player"));
+    let intro = gtk::Box::new(gtk::Orientation::Horizontal, 22);
+    intro.add_css_class("okp-start-intro");
+    intro.append(&launcher_brand_tile(48, "okp-welcome-brand-tile"));
+    let words = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    words.set_valign(gtk::Align::Center);
+    let title = gtk::Label::new(Some("What would you like to play?"));
     title.add_css_class("okp-first-run-title");
-    title.set_justify(gtk::Justification::Center);
+    title.add_css_class("okp-start-title");
+    title.set_xalign(0.0);
     reflowing_copy(&title);
-    content.append(&title);
-
-    let copy = gtk::Label::new(Some("Open a file to start playing."));
+    words.append(&title);
+    let copy = gtk::Label::new(Some(
+        "Open a video, a song or a whole folder, paste a link, or browse your libraries. \
+         You can also drop files anywhere in this window.",
+    ));
     copy.add_css_class("okp-first-run-copy");
-    copy.set_justify(gtk::Justification::Center);
+    copy.add_css_class("okp-start-copy");
+    copy.set_xalign(0.0);
     reflowing_copy(&copy);
-    content.append(&copy);
+    words.append(&copy);
+    intro.append(&words);
+    content.append(&intro);
 
-    content.append(&welcome_drop_target(parent, state, status_toast, true));
+    content.append(&start_action_tiles(
+        surface,
+        parent,
+        state,
+        status_toast,
+        false,
+    ));
     content
+}
+
+/// The four ways into the player, as large tiles on an empty Home and empty History, and as
+/// a compact row under the Home hero: a file, a link, the music library and Jellyfin.
+pub(crate) fn start_action_tiles(
+    surface: EmptySurface,
+    parent: &gtk::ApplicationWindow,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+    compact: bool,
+) -> gtk::FlowBox {
+    let tiles = gtk::FlowBox::new();
+    tiles.add_css_class("okp-start-tiles");
+    if compact {
+        tiles.add_css_class("is-compact");
+    }
+    tiles.set_selection_mode(gtk::SelectionMode::None);
+    tiles.set_homogeneous(true);
+    tiles.set_min_children_per_line(2);
+    tiles.set_max_children_per_line(4);
+    tiles.set_column_spacing(if compact { 10 } else { 14 });
+    tiles.set_row_spacing(if compact { 10 } else { 14 });
+    tiles.set_activate_on_single_click(true);
+    tiles.set_valign(gtk::Align::Start);
+
+    let has_jellyfin = crate::jellyfin_view::LibrarySurface::has_saved_session();
+    let entries: [(&str, &str, &str, &str); 4] = [
+        (
+            "okp-document-open-symbolic",
+            "Open a file",
+            "Video, music or a folder",
+            "file",
+        ),
+        (
+            "okp-insert-link-symbolic",
+            "Open a link",
+            "YouTube or any stream URL",
+            "link",
+        ),
+        (
+            "okp-audio-x-generic-symbolic",
+            "Music",
+            "Albums on this device and Jellyfin",
+            "music",
+        ),
+        (
+            "okp-network-server-symbolic",
+            "Jellyfin",
+            if has_jellyfin {
+                "Movies, shows and music"
+            } else {
+                "Connect your media server"
+            },
+            "library",
+        ),
+    ];
+    for (icon_name, title, detail, action) in entries {
+        let button = gtk::Button::new();
+        button.add_css_class("okp-start-tile");
+        button.add_css_class(&format!("is-{action}"));
+        button.set_has_frame(false);
+        button.set_tooltip_text(Some(detail));
+        let body = gtk::Box::new(
+            if compact {
+                gtk::Orientation::Horizontal
+            } else {
+                gtk::Orientation::Vertical
+            },
+            if compact { 12 } else { 14 },
+        );
+        let badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        badge.add_css_class("okp-start-tile-icon");
+        badge.set_halign(gtk::Align::Start);
+        badge.set_valign(gtk::Align::Center);
+        let edge = if compact { 36 } else { 44 };
+        badge.set_size_request(edge, edge);
+        let icon = gtk::Image::from_icon_name(icon_name);
+        icon.set_pixel_size(if compact { 17 } else { 20 });
+        icon.set_hexpand(true);
+        icon.set_vexpand(true);
+        icon.set_halign(gtk::Align::Center);
+        icon.set_valign(gtk::Align::Center);
+        badge.append(&icon);
+        body.append(&badge);
+        let words = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        words.set_valign(gtk::Align::Center);
+        let heading = gtk::Label::new(Some(title));
+        heading.add_css_class("okp-start-tile-title");
+        heading.set_xalign(0.0);
+        words.append(&heading);
+        let sub = gtk::Label::new(Some(detail));
+        sub.add_css_class("okp-start-tile-detail");
+        sub.set_xalign(0.0);
+        sub.set_wrap(true);
+        sub.set_wrap_mode(pango::WrapMode::WordChar);
+        if compact {
+            sub.set_ellipsize(pango::EllipsizeMode::End);
+            sub.set_wrap(false);
+        }
+        words.append(&sub);
+        body.append(&words);
+        button.set_child(Some(&body));
+        let parent = parent.clone();
+        let state = Rc::clone(&state);
+        let status_toast = Rc::clone(&status_toast);
+        let surface = surface.clone();
+        button.connect_clicked(move |_| match action {
+            "file" => open_media_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast)),
+            "link" => open_url_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast)),
+            "music" => surface.show_music(),
+            _ => surface.show_library(),
+        });
+        tiles.append(&button);
+    }
+    // A FlowBox child is focusable on its own; leave focus and activation to the buttons.
+    let mut child = tiles.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        widget.set_focusable(false);
+    }
+    tiles
 }
 
 fn continue_watching_welcome(
@@ -720,6 +875,18 @@ fn continue_watching_welcome(
         ));
     }
 
+    let quick = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    quick.add_css_class("okp-home-quick-section");
+    quick.set_hexpand(true);
+    quick.append(&start_action_tiles(
+        surface.clone(),
+        parent,
+        Rc::clone(&state),
+        Rc::clone(&status_toast),
+        true,
+    ));
+    content.append(&quick);
+
     let history_section = gtk::Box::new(gtk::Orientation::Vertical, 12);
     history_section.add_css_class("okp-home-history-section");
     history_section.set_hexpand(true);
@@ -750,8 +917,11 @@ fn continue_watching_welcome(
     shelf.set_halign(gtk::Align::Start);
     shelf.set_margin_top(2);
     shelf.set_margin_bottom(6);
-    let secondary_items = if items.len() > 1 { &items[1..] } else { items };
-    for item in secondary_items.iter().take(6) {
+    // The hero already shows the first item: the shelf starts after it, and a history of
+    // one leaves no shelf at all rather than the same title twice.
+    let shelf_range = okp_core::shell_layout::home_history_shelf(items.len(), 6);
+    history_section.set_visible(!shelf_range.is_empty());
+    for item in &items[shelf_range] {
         let card = home_continuation_card(
             item,
             surface.clone(),
@@ -1541,51 +1711,6 @@ fn open_url_button(
     button
 }
 
-fn welcome_drop_target(
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-    first_run: bool,
-) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.add_css_class(if first_run {
-        "okp-first-run-drop-target"
-    } else {
-        "okp-welcome-drop-target"
-    });
-    button.set_has_frame(false);
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    content.set_halign(gtk::Align::Center);
-    content.set_valign(gtk::Align::Center);
-    if !first_run {
-        let icon = gtk::Image::from_icon_name("okp-document-send-symbolic");
-        icon.set_pixel_size(22);
-        content.append(&icon);
-    }
-    let primary = gtk::Label::new(Some(if first_run {
-        "Open file…"
-    } else {
-        "Drop a video, folder, or link"
-    }));
-    primary.add_css_class("okp-drop-primary");
-    primary.set_justify(gtk::Justification::Center);
-    reflowing_copy(&primary);
-    content.append(&primary);
-    if first_run {
-        let secondary = gtk::Label::new(Some("or drop a file, folder, or link"));
-        secondary.add_css_class("okp-drop-secondary");
-        secondary.set_justify(gtk::Justification::Center);
-        reflowing_copy(&secondary);
-        content.append(&secondary);
-    }
-    button.set_child(Some(&content));
-    let parent = parent.clone();
-    button.connect_clicked(move |_| {
-        open_media_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast))
-    });
-    button
-}
-
 pub(crate) struct StudioSidebarWidgets {
     pub(crate) revealer: gtk::Revealer,
     pub(crate) top_bar: gtk::Box,
@@ -1623,6 +1748,7 @@ pub(crate) struct IdleNavWidgets {
     pub(crate) menu_music: gtk::Button,
     pub(crate) menu_history: gtk::Button,
     pub(crate) menu_library: gtk::Button,
+    pub(crate) menu_separator: gtk::Separator,
 }
 
 /// Width the idle top bar leaves free for the window controls drawn over its right edge.
@@ -1743,6 +1869,7 @@ struct BrowseMenuButtons {
     menu_music: gtk::Button,
     menu_history: gtk::Button,
     menu_library: gtk::Button,
+    separator: gtk::Separator,
 }
 
 fn build_browse_menu_button(
@@ -1781,7 +1908,8 @@ fn build_browse_menu_button(
     let menu_music = item("okp-audio-x-generic-symbolic", "Music");
     let menu_history = item("okp-document-open-recent-symbolic", "History");
     let menu_library = item("okp-network-server-symbolic", "Jellyfin Library");
-    menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
+    menu.append(&separator);
 
     let open_file = history_action_button("okp-document-open-symbolic", "Open File…");
     {
@@ -1834,6 +1962,7 @@ fn build_browse_menu_button(
             menu_music,
             menu_history,
             menu_library,
+            separator,
         },
     )
 }
@@ -2204,6 +2333,7 @@ pub(crate) fn idle_navigation_bar(
         menu_music: menu_btns.menu_music,
         menu_history: menu_btns.menu_history,
         menu_library: menu_btns.menu_library,
+        menu_separator: menu_btns.separator,
     }
 }
 
@@ -2539,7 +2669,18 @@ fn history_page(
         return page;
     }
     if model.items.is_empty() {
-        content.append(&history_empty_state(model.cleared));
+        // Search, view and filter controls promise results that do not exist yet.
+        search.set_visible(false);
+        view_toggle.set_visible(false);
+        filter_bar.set_visible(false);
+        divider.set_visible(false);
+        content.append(&history_empty_page(
+            model.cleared,
+            surface.clone(),
+            parent,
+            Rc::clone(&state),
+            Rc::clone(&status_toast),
+        ));
         return page;
     }
     if model.no_match {
@@ -2555,7 +2696,6 @@ fn history_page(
         let state = Rc::clone(&state);
         let parent = parent.clone();
         let status_toast = Rc::clone(&status_toast);
-        let retention = model.retention;
         let view_mode = Rc::clone(&view_mode);
         let filter_kind = Rc::clone(&filter_kind);
         move |query: &str| {
@@ -2569,7 +2709,6 @@ fn history_page(
                 Rc::clone(&state),
                 &parent,
                 Rc::clone(&status_toast),
-                retention,
             );
         }
     });
@@ -2665,7 +2804,6 @@ fn render_history_rows(
     state: Rc<RefCell<PlayerState>>,
     parent: &gtk::ApplicationWindow,
     status_toast: Rc<StatusToast>,
-    retention: HistoryRetention,
 ) {
     clear_box(host);
     let query = query.trim().to_lowercase();
@@ -2785,7 +2923,8 @@ fn render_history_rows(
         host.append(&header);
         append_group(host, &bucket_items);
     }
-    let end = gtk::Label::new(Some(&history_format::retention_end_cap(retention)));
+    // The header already states how long history is kept.
+    let end = gtk::Label::new(Some("End of history"));
     end.add_css_class("okp-history-end-cap");
     host.append(&end);
 }
@@ -3077,6 +3216,26 @@ fn history_error_state(state: Rc<RefCell<PlayerState>>, status_toast: Rc<StatusT
     card
 }
 
+/// An empty History: what it will hold, and the ways to open something now.
+fn history_empty_page(
+    cleared: bool,
+    surface: EmptySurface,
+    parent: &gtk::ApplicationWindow,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Box {
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.add_css_class("okp-history-empty-page");
+    page.set_hexpand(true);
+    let card = history_empty_state(cleared);
+    card.add_css_class("is-roomy");
+    page.append(&card);
+    let tiles = start_action_tiles(surface, parent, state, status_toast, false);
+    tiles.set_halign(gtk::Align::Center);
+    page.append(&tiles);
+    page
+}
+
 fn history_empty_state(cleared: bool) -> gtk::Box {
     history_state_card(
         "okp-document-open-recent-symbolic",
@@ -3088,7 +3247,7 @@ fn history_empty_state(cleared: bool) -> gtk::Box {
         if cleared {
             "Nothing left to show. New files you open will start a fresh history."
         } else {
-            "Files you open show up in History."
+            "Every video, song and link you open appears here, with where you stopped."
         },
     )
 }
@@ -3113,6 +3272,8 @@ fn history_state_card(icon_name: &str, title: &str, body: &str) -> gtk::Box {
     icon.set_pixel_size(22);
     icon.set_halign(gtk::Align::Center);
     icon.set_valign(gtk::Align::Center);
+    // Fill the tile so the glyph centres in it instead of resting on its top edge.
+    icon.set_vexpand(true);
     icon_wrap.append(&icon);
     card.append(&icon_wrap);
     let title = gtk::Label::new(Some(title));

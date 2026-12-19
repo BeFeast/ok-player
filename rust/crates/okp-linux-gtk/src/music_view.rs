@@ -23,9 +23,7 @@ const NARROW_HERO_COVER: i32 = 116;
 const BAR_HEIGHT: i32 = 85;
 const NAV_HEIGHT: i32 = 44;
 
-fn music_grid_pane_width(window_width: i32) -> i32 {
-    ((f64::from(window_width) * 0.34).round() as i32).clamp(292, 480)
-}
+use okp_core::shell_layout::{music_grid_columns, music_grid_pane_width};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MusicSource {
@@ -86,6 +84,7 @@ struct NowKey {
     revision: u64,
     width: i32,
     height: i32,
+    queue: (Vec<PlaylistItem>, Option<usize>),
 }
 
 #[derive(Clone)]
@@ -596,7 +595,6 @@ impl MusicSurface {
         now_body.set_hexpand(true);
         now_body.set_vexpand(true);
         let now_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        now_host.set_margin_top(NAV_HEIGHT);
         now_host.set_vexpand(true);
         now_host.set_hexpand(true);
         now_body.append(&now_host);
@@ -1368,14 +1366,7 @@ impl MusicSurface {
                         .append(&label(section_name, "okp-music-queue-section"));
                 }
             }
-            let title = match item {
-                PlaylistItem::Local(path) => music_library::locate_track(&albums, path)
-                    .map(|(album, i)| album.tracks[i].title.clone())
-                    .unwrap_or_else(|| item.display_name()),
-                PlaylistItem::Url(url) => okp_core::jellyfin::direct_play_title(url)
-                    .or_else(|| self.state.borrow().playlist.entry_title(item))
-                    .unwrap_or_else(|| item.display_name()),
-            };
+            let title = self.queue_item_title(&albums, item);
             let row = gtk::Button::new();
             row.set_has_frame(false);
             row.add_css_class("okp-music-queue-row");
@@ -1400,6 +1391,11 @@ impl MusicSurface {
             let row_title = label(&title, "okp-music-track-title");
             row.set_tooltip_text(Some(&title));
             row_title.set_hexpand(true);
+            // Two lines before the ellipsis: long classical and prog titles stay readable.
+            row_title.set_wrap(true);
+            row_title.set_wrap_mode(pango::WrapMode::WordChar);
+            row_title.set_lines(2);
+            row_title.set_ellipsize(pango::EllipsizeMode::End);
             content.append(&row_title);
             row.set_child(Some(&content));
             let state = Rc::clone(&self.state);
@@ -1415,6 +1411,17 @@ impl MusicSurface {
             empty.set_margin_top(24);
             empty.set_margin_start(8);
             self.queue_list.append(&empty);
+        }
+    }
+
+    fn queue_item_title(&self, albums: &[MusicAlbum], item: &PlaylistItem) -> String {
+        match item {
+            PlaylistItem::Local(path) => music_library::locate_track(albums, path)
+                .map(|(album, i)| album.tracks[i].title.clone())
+                .unwrap_or_else(|| item.display_name()),
+            PlaylistItem::Url(url) => okp_core::jellyfin::direct_play_title(url)
+                .or_else(|| self.state.borrow().playlist.entry_title(item))
+                .unwrap_or_else(|| item.display_name()),
         }
     }
 
@@ -1493,7 +1500,11 @@ impl MusicSurface {
             .set_size_request(if narrow { -1 } else { grid_w }, -1);
         self.grid_pane.set_hexpand(narrow);
         let pad = if narrow { 20 } else { GRID_PAD };
-        let columns = if narrow { (pane_width / 198).max(1) } else { 2 };
+        let columns = if narrow {
+            (pane_width / 198).max(1)
+        } else {
+            music_grid_columns(pane_width, pad, GRID_GAP)
+        };
         let card = ((pane_width - 2 * pad - GRID_GAP * (columns - 1) - 16) / columns).max(116);
         let has_remote = !self.remote_albums.borrow().is_empty();
 
@@ -1530,8 +1541,9 @@ impl MusicSurface {
         let now_key = NowKey {
             current,
             revision: self.revision.get(),
-            width,
+            width: self.now_page.width().max(0),
             height,
+            queue: crate::music_lane::music_queue(&self.state.borrow()),
         };
         if self.showing_now.get() && self.now_key.borrow().as_ref() != Some(&now_key) {
             *self.now_key.borrow_mut() = Some(now_key);
@@ -2289,14 +2301,19 @@ impl MusicSurface {
         } else {
             0
         };
-        let art = (width - queue_w - 92)
-            .min(content_height - 176)
-            .clamp(120, 420);
+        let page_w = if self.now_page.width() > 0 {
+            self.now_page.width()
+        } else {
+            width
+        };
+        let layout = okp_core::shell_layout::now_playing_layout(page_w - queue_w, content_height);
+        let art = layout.art;
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         column.add_css_class("okp-now-column");
         column.set_halign(gtk::Align::Center);
         column.set_valign(gtk::Align::Center);
         column.set_vexpand(true);
+        column.set_margin_top(NAV_HEIGHT);
         let Some(now) = now else {
             let badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             badge.add_css_class("okp-music-empty-badge");
@@ -2353,6 +2370,29 @@ impl MusicSurface {
                 }
             }
         };
+
+        // The stage: a soft wash of the artwork's own colours behind everything, then the
+        // artwork and its text. The wash is a tiny copy of the cover stretched over the page,
+        // so it costs one small texture and carries no detail that competes with the text.
+        let stage = gtk::Overlay::new();
+        stage.add_css_class("okp-now-stage");
+        stage.set_hexpand(true);
+        stage.set_vexpand(true);
+        stage.set_overflow(gtk::Overflow::Hidden);
+        stage.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+        if let Some(wash) = texture.as_ref().and_then(wash_texture) {
+            let backdrop = gtk::Picture::for_paintable(&wash);
+            backdrop.add_css_class("okp-now-backdrop");
+            backdrop.set_content_fit(gtk::ContentFit::Cover);
+            backdrop.set_can_shrink(true);
+            backdrop.set_can_target(false);
+            stage.add_overlay(&backdrop);
+        }
+        let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        scrim.add_css_class("okp-now-scrim");
+        scrim.set_can_target(false);
+        stage.add_overlay(&scrim);
+
         let art_frame = rounded_artwork(
             texture.as_ref(),
             &title,
@@ -2360,25 +2400,19 @@ impl MusicSurface {
             art,
             "okp-now-art",
         );
-        art_frame.set_halign(gtk::Align::Center);
-        column.append(&art_frame);
         let title_label = gtk::Label::new(Some(&title));
         title_label.add_css_class("okp-now-title");
-        title_label.set_ellipsize(pango::EllipsizeMode::End);
-        title_label.set_max_width_chars(36);
-        column.append(&title_label);
-        if !artist.is_empty() {
+        title_label.set_tooltip_text(Some(&title));
+        let artist_label = (!artist.is_empty()).then(|| {
             let artist_label = gtk::Label::new(Some(&artist));
             artist_label.add_css_class("okp-now-artist");
             artist_label.set_ellipsize(pango::EllipsizeMode::End);
-            artist_label.set_max_width_chars(38);
-            column.append(&artist_label);
-        }
-        if let Some(album_title) = album_title {
+            artist_label
+        });
+        let album_link = album_title.map(|album_title| {
             let link = gtk::Button::new();
             link.set_has_frame(false);
             link.add_css_class("okp-now-album-link");
-            link.set_halign(gtk::Align::Center);
             let link_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let album_label = gtk::Label::new(Some(&album_title));
             album_label.set_max_width_chars(42);
@@ -2392,10 +2426,120 @@ impl MusicSurface {
             if let Some(me) = self.me() {
                 link.connect_clicked(move |_| me.show_current_album());
             }
-            column.append(&link);
+            link
+        });
+
+        if layout.side_by_side {
+            let spread = gtk::Box::new(gtk::Orientation::Horizontal, 56);
+            spread.add_css_class("okp-now-spread");
+            spread.set_halign(gtk::Align::Center);
+            spread.set_valign(gtk::Align::Center);
+            spread.set_margin_top(NAV_HEIGHT);
+            spread.set_margin_start(48);
+            spread.set_margin_end(48);
+            art_frame.set_valign(gtk::Align::Center);
+            spread.append(&art_frame);
+            let text_w = (page_w - queue_w - art - 56 - 96).clamp(260, 560);
+            let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            text.add_css_class("okp-now-text");
+            text.set_size_request(text_w, -1);
+            text.set_valign(gtk::Align::Center);
+            let (items, current) = crate::music_lane::music_queue(&self.state.borrow());
+            let eyebrow = match (current, items.len()) {
+                (Some(index), total) if total > 1 => {
+                    format!("Now playing · {} of {total}", index + 1)
+                }
+                _ => "Now playing".to_owned(),
+            };
+            text.append(&label(&eyebrow, "okp-now-eyebrow"));
+            title_label.set_xalign(0.0);
+            title_label.set_wrap(true);
+            title_label.set_wrap_mode(pango::WrapMode::WordChar);
+            title_label.set_lines(3);
+            title_label.set_ellipsize(pango::EllipsizeMode::End);
+            text.append(&title_label);
+            if let Some(artist_label) = artist_label {
+                artist_label.set_xalign(0.0);
+                text.append(&artist_label);
+            }
+            if let Some(link) = album_link {
+                link.set_halign(gtk::Align::Start);
+                text.append(&link);
+            }
+            let upcoming: Vec<usize> = current
+                .map(|index| (index + 1..items.len()).collect())
+                .unwrap_or_default();
+            if layout.upcoming_rows > 0 && !upcoming.is_empty() {
+                text.append(&label("Up next", "okp-now-next-heading"));
+                for &index in upcoming.iter().take(layout.upcoming_rows) {
+                    let row_title = self.queue_item_title(&albums, &items[index]);
+                    let row = gtk::Button::new();
+                    row.set_has_frame(false);
+                    row.add_css_class("okp-now-next-row");
+                    row.set_tooltip_text(Some(&row_title));
+                    let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                    let number = gtk::Label::new(Some(&(index + 1).to_string()));
+                    number.set_width_chars(2);
+                    number.set_xalign(1.0);
+                    number.add_css_class("okp-music-track-number");
+                    content.append(&number);
+                    let name = label(&row_title, "okp-music-track-title");
+                    name.set_hexpand(true);
+                    name.set_xalign(0.0);
+                    name.set_ellipsize(pango::EllipsizeMode::End);
+                    content.append(&name);
+                    row.set_child(Some(&content));
+                    let state = Rc::clone(&self.state);
+                    row.connect_clicked(move |_| {
+                        if !crate::music_lane::jump_music(&state, index) {
+                            crate::music_lane::toggle_music(&state);
+                        }
+                    });
+                    text.append(&row);
+                }
+                let more = upcoming.len().saturating_sub(layout.upcoming_rows);
+                if more > 0 {
+                    let rest = label(&format!("{more} more in Up Next"), "okp-now-next-more");
+                    rest.set_xalign(0.0);
+                    text.append(&rest);
+                }
+            } else if current.is_some() && upcoming.is_empty() && items.len() > 1 {
+                let last = label("Last track in the queue", "okp-now-next-more");
+                last.set_xalign(0.0);
+                text.append(&last);
+            }
+            spread.append(&text);
+            stage.add_overlay(&spread);
+        } else {
+            art_frame.set_halign(gtk::Align::Center);
+            column.append(&art_frame);
+            title_label.set_ellipsize(pango::EllipsizeMode::End);
+            title_label.set_max_width_chars(36);
+            column.append(&title_label);
+            if let Some(artist_label) = artist_label {
+                artist_label.set_max_width_chars(38);
+                column.append(&artist_label);
+            }
+            if let Some(link) = album_link {
+                link.set_halign(gtk::Align::Center);
+                column.append(&link);
+            }
+            stage.add_overlay(&column);
         }
-        self.now_host.append(&column);
+        self.now_host.append(&stage);
     }
+}
+
+/// A 24-pixel copy of the artwork for a colour wash: stretched over the page with linear
+/// filtering it gives a smooth field of the cover's colours without any of its detail.
+fn wash_texture(texture: &gdk::Texture) -> Option<gdk::Texture> {
+    let bytes = texture.save_to_png_bytes();
+    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    loader.write(&bytes).ok()?;
+    loader.close().ok()?;
+    let pixbuf = loader.pixbuf()?;
+    let small = pixbuf.scale_simple(24, 24, gtk::gdk_pixbuf::InterpType::Hyper)?;
+    Some(gdk::Texture::for_pixbuf(&small))
 }
 
 pub(crate) const MUSIC_CSS: &str = "

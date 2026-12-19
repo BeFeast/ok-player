@@ -16,6 +16,17 @@ pub(crate) fn custom_title(window: &impl IsA<gtk::Window>) {
     window.set_decorated(wayland);
 }
 
+/// Whether the desktop, not the application, owns the minimize, maximize and close buttons.
+/// Desktops that decorate windows themselves (a tiling compositor's titlebar plugin, for
+/// one) publish an empty `gtk-decoration-layout`, exactly as GTK's own header bars read it.
+pub(crate) fn desktop_draws_window_buttons() -> bool {
+    gtk::Settings::default()
+        .and_then(|settings| settings.gtk_decoration_layout())
+        .is_some_and(|layout| {
+            !okp_core::shell_layout::decoration_layout_has_window_buttons(&layout)
+        })
+}
+
 /// GTK can own the action buttons in the header, especially on file choosers.
 /// Never replace that header or move its response buttons into the content.
 pub(crate) fn native_title(window: &impl IsA<gtk::Window>) {

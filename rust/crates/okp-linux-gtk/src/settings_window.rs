@@ -261,7 +261,14 @@ pub(crate) fn open_settings_window_at_page(
     title.add_css_class("okp-settings-titlebar-label");
     title.set_xalign(0.0);
     titlebar.append(&title);
-    root.append(&titlebar);
+    // A desktop that frames windows itself already gives Settings a titlebar with its
+    // buttons; a second row of the same buttons below it reads as a doubled frame.
+    let desktop_framed = window_frame::desktop_draws_window_buttons();
+    if desktop_framed {
+        window.add_css_class("is-desktop-framed");
+    } else {
+        root.append(&titlebar);
+    }
 
     let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     body.add_css_class("okp-settings-body");
@@ -298,6 +305,12 @@ pub(crate) fn open_settings_window_at_page(
     });
     let (rail, search) = settings_nav_rail(&stack, initial_page, Rc::clone(&page_builder));
     connect_settings_search_shortcut(&window, &search);
+    if desktop_framed {
+        let heading = gtk::Label::new(Some("Settings"));
+        heading.add_css_class("okp-settings-rail-heading");
+        heading.set_xalign(0.0);
+        rail.prepend(&heading);
+    }
     let rail_frame = settings_nav_rail_frame(rail, max_body_height.get());
     body.append(&rail_frame);
 
@@ -309,8 +322,26 @@ pub(crate) fn open_settings_window_at_page(
 
     let window_overlay = gtk::Overlay::new();
     window_overlay.set_child(Some(&root));
-    window_overlay.add_overlay(&captionless_window_drag_layer(&window));
-    window_overlay.add_overlay(&settings_window_controls(&window));
+    if desktop_framed {
+        // Without its own close button the window still closes from the keyboard. Bubble
+        // phase leaves Escape to a focused search entry first.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Bubble);
+        let escape_window = window.downgrade();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            if key == gdk::Key::Escape && modifiers.is_empty() {
+                if let Some(window) = escape_window.upgrade() {
+                    window.close();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+    } else {
+        window_overlay.add_overlay(&captionless_window_drag_layer(&window));
+        window_overlay.add_overlay(&settings_window_controls(&window));
+    }
     // The titlebar controls include transparent padding right up to the
     // corners. Keep that padding from swallowing a resize gesture.
     add_companion_window_resize_zones(&window_overlay, &window);

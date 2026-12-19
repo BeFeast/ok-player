@@ -3306,6 +3306,15 @@ pub(crate) fn build_empty_surface(
         sidebar_toggle_button: nav.sidebar_toggle_button.clone(),
         top_back_button: nav.back_button.clone(),
         nav_browse_label: nav.browse_label.clone(),
+        nav_menu_destinations: [
+            nav.menu_home.clone().upcast::<gtk::Widget>(),
+            nav.menu_movies.clone().upcast(),
+            nav.menu_music.clone().upcast(),
+            nav.menu_history.clone().upcast(),
+            nav.menu_library.clone().upcast(),
+            nav.menu_separator.clone().upcast(),
+        ]
+        .into(),
         nav_center_pills: nav.center_pills.clone(),
         top_search_button: nav.util_search_button.clone(),
         top_settings_button: nav.settings_button.clone(),
