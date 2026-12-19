@@ -3311,6 +3311,9 @@ impl State {
                         || (expected.b.is_some()
                             && observed_ab.b.is_none()
                             && ab_approx_eq(observed_ab.a, expected.a))
+                        || (expected.a.is_some()
+                            && observed_ab.a.is_none()
+                            && ab_approx_eq(observed_ab.b, expected.b))
                         || (ab_approx_eq(observed_ab.a, expected.a)
                             && ab_approx_eq(observed_ab.b, expected.b))
                     {
@@ -3318,7 +3321,8 @@ impl State {
                         // window expires (or a user A-B action clears it):
                         // libmpv can deliver a stale pre-reset (A, B) match on
                         // the FileLoaded tick and emit reset-on-next-file's
-                        // (None, None) and half-written (A', None) moments later.
+                        // half-cleared (None, B), (None, None), and half-written
+                        // (A', None) moments later.
                         self.observed_ab_loop = observed_ab;
                         true
                     } else {
@@ -6048,7 +6052,7 @@ impl State {
             self.pending_ab_loop_restore = preserved
                 .ab_loop
                 .is_active()
-                .then(|| (preserved.ab_loop, Instant::now() + Duration::from_secs(2)));
+                .then(|| (preserved.ab_loop, Instant::now() + Duration::from_secs(5)));
             self.cached_playback_state = Some(preserved);
             self.resolved_engine_url = None;
             self.youtube_handoff = None;
@@ -6592,7 +6596,7 @@ impl State {
         self.pending_ab_loop_restore = commit.preserved.ab_loop.is_active().then(|| {
             (
                 commit.preserved.ab_loop,
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(5),
             )
         });
         self.cached_playback_state = Some(commit.preserved.clone());
@@ -8354,7 +8358,7 @@ impl State {
             self.pending_ab_loop_restore = preserved
                 .ab_loop
                 .is_active()
-                .then(|| (preserved.ab_loop, Instant::now() + Duration::from_secs(2)));
+                .then(|| (preserved.ab_loop, Instant::now() + Duration::from_secs(5)));
             self.explicit_audio_off =
                 matches!(preserved.audio_intent, Some(SelectedTrackIntent::Off));
             self.suppress_history_geometry_once = true;
@@ -15563,6 +15567,23 @@ exit 1
             }
             handle.publish(
                 |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: None,
+                        b: expected.b,
+                    };
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(
+                    state.ab_loop, expected,
+                    "intermediate half-cleared (None, B) from reset-on-next-file must not drop point A"
+                );
+            }
+            handle.publish(
+                |obs| {
                     obs.ab_loop = okp_mpv::AbLoopState { a: None, b: None };
                 },
                 vec![],
@@ -15618,6 +15639,134 @@ exit 1
                 assert!(!state.ab_loop.is_active());
                 assert!(state.pending_ab_loop_restore.is_none());
             }
+        }
+
+        #[test]
+        fn restore_after_handoff_loaded_reapplies_ab_loop_despite_stale_matching_observation() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/abloop-handoff.mp4";
+            let cache = okp_core::replay_cache::ReplayCache::open(
+                cache_dir.join("replay-cache"),
+                1024 * 1024,
+            )
+            .expect("open replay cache");
+            let staging = cache
+                .begin_download(url, okp_core::media_download::DownloadJobId(1))
+                .expect("staging");
+            let media_path = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            fs::write(&media_path, b"dummy").expect("write staged file");
+            let cached_path = cache
+                .complete_download(
+                    staging,
+                    okp_core::media_download::DownloadedMedia::new(media_path, 5).expect("media"),
+                    1,
+                )
+                .expect("commit")
+                .path;
+            drop(cache);
+
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            let candidate = lock(&session.shared.state)
+                .replay_cache
+                .pin_candidate_for_handoff(url, None)
+                .expect("pin candidate");
+            let preserved_ab = AbLoopPoints::new(Some(1.25), None);
+            let stale_obs = {
+                let mut obs = lock(&handle.observation).clone();
+                obs.playback.duration = Some(30.0);
+                obs.playback.time_pos = Some(3.0);
+                obs.playback.paused = true;
+                obs.playback.speed = Some(1.0);
+                obs.ab_loop = okp_mpv::AbLoopState {
+                    a: preserved_ab.a,
+                    b: preserved_ab.b,
+                };
+                obs
+            };
+            // Simulate libmpv's `reset-on-next-file` already having cleared the
+            // live engine's A-B loop to `(None, None)` while the pump's
+            // `stale_obs` snapshot on `FileLoaded` still reports `(Some(1.25), None)`.
+            lock(&handle.observation).ab_loop = okp_mpv::AbLoopState::default();
+
+            let rev = candidate.file_revision;
+            let ver = candidate.version();
+            let mut preserved = {
+                let mut state = lock(&session.shared.state);
+                state.ab_loop = preserved_ab;
+                state.snapshot_current_playback_state(&*session.shared.engine, &stale_obs, url)
+            };
+            preserved.active_has_audio = false;
+            preserved.active_has_video = false;
+            preserved.audio_intent = None;
+            preserved.subtitle_intent = SelectedTrackIntent::Off;
+            preserved.secondary_subtitle_intent = SelectedTrackIntent::Off;
+            let handoff = PendingLocalHandoff {
+                url: url.to_owned(),
+                format_selector: None,
+                source_generation: 1,
+                candidate,
+                local_path: cached_path.clone(),
+                expected_revision: rev,
+                candidate_version: ver,
+                expected_duration_secs: Some(30.0),
+                expected_video_codec: None,
+                expected_container_fps: None,
+                req: LocalHandoffLoad {
+                    local_path: cached_path,
+                    start_seconds: 3.0,
+                    paused: true,
+                    speed: 1.0,
+                    title: None,
+                    chapters_ffmetadata: None,
+                    audio_off: false,
+                    subtitle_off: false,
+                },
+                started_at: Instant::now(),
+                preserved,
+                staging_structural_verified: true,
+                phase: PendingLocalHandoffPhase::Switching {
+                    previous_load: Some(1),
+                    target_entry: Some(2),
+                    pending_seeks: Vec::new(),
+                    pending_actions: Vec::new(),
+                },
+            };
+
+            let mut tracks = TrackState::default();
+            let mut pending_speed = None;
+            let mut video_transform = VideoTransform::default();
+            let res = local_handoff::restore_after_handoff_loaded(
+                &*session.shared.engine,
+                &handoff,
+                &stale_obs,
+                None,
+                &mut tracks,
+                &mut pending_speed,
+                &mut video_transform,
+            );
+            assert!(
+                res.is_ok(),
+                "restore_after_handoff_loaded failed: {:?}",
+                res.err()
+            );
+            assert_eq!(
+                lock(&handle.observation).ab_loop,
+                okp_mpv::AbLoopState {
+                    a: preserved_ab.a,
+                    b: preserved_ab.b,
+                },
+                "restore_after_handoff_loaded must unconditionally re-apply preserved A-B loop even when stale FileLoaded observation matches"
+            );
         }
     }
 }
