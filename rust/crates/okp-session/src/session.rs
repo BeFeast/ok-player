@@ -8385,11 +8385,7 @@ impl State {
         }
     }
 
-    fn recover_resolved_stream(
-        &mut self,
-        interrupted: bool,
-        diagnostic_messages: &[String],
-    ) -> bool {
+    fn recover_resolved_stream(&mut self, interrupted: bool, refused: bool) -> bool {
         if self.stream_recovery_used || self.resolved_engine_url.is_none() {
             return false;
         }
@@ -8397,11 +8393,7 @@ impl State {
         let Some(PlaylistItem::Url(url)) = core.snapshot().source.as_ref() else {
             return false;
         };
-        let recovery = self.url_resolver.recover_stream(
-            url,
-            interrupted,
-            okp_core::playback_failure::mpv_stream_refusal(diagnostic_messages).is_some(),
-        );
+        let recovery = self.url_resolver.recover_stream(url, interrupted, refused);
         if recovery == StreamRecovery::Guest {
             self.stream_recovery_used = true;
             if core.status().is_active() {
@@ -8458,7 +8450,7 @@ impl State {
                 return false;
             }
             okp_core::open_trace::mark(&format!("youtube handoff refused {code}"));
-            if self.recover_resolved_stream(true, &[]) {
+            if self.recover_resolved_stream(true, true) {
                 if let Some(active) = &mut self.youtube_handoff {
                     active.refused = true;
                     if self.guest_start.take().is_some() {
@@ -8770,7 +8762,11 @@ impl State {
                     return false;
                 }
                 if error.is_some()
-                    && self.recover_resolved_stream(interrupted, &diagnostic_messages)
+                    && self.recover_resolved_stream(
+                        interrupted,
+                        okp_core::playback_failure::mpv_stream_refusal(&diagnostic_messages)
+                            .is_some(),
+                    )
                 {
                     return false;
                 }
