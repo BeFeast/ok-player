@@ -187,11 +187,12 @@ pub(crate) fn plan_video_iii_layout(
             nat_w(VideoIIIKind::Core(OscControlId::Chapters)).min(NARROW_PANEL_BUTTON_WIDTH);
         let up_next_w = nat_w(VideoIIIKind::UpNext).min(NARROW_PANEL_BUTTON_WIDTH);
         let more_w = nat_w(VideoIIIKind::Core(OscControlId::Overflow)).max(32);
+        let vol_w = nat_w(VideoIIIKind::Core(OscControlId::Volume)).min(NARROW_PANEL_BUTTON_WIDTH);
 
         if show_prev_next
             && play_x - prev_w - SPACING >= pad_h + chap_w + SPACING
             && play_x + play_w + SPACING + next_w
-                <= content_right - up_next_w - more_w - SPACING * 2
+                <= content_right - up_next_w - more_w - vol_w - SPACING * 2
         {
             set_rect(
                 &mut placements,
@@ -245,15 +246,20 @@ pub(crate) fn plan_video_iii_layout(
             }
         }
 
-        // Right of Play, from the edge inwards: Up Next, More, then Volume when it fits.
+        // Right of Play, from the edge inwards: Up Next (only when both required pillars
+        // still fit), More, then compact Volume (mute + wick button). Volume and Overflow
+        // stay visible all the way down to the portrait-fit floor.
+        let right_avail = (content_right - (center_right + SPACING)).max(0);
+        let required_right = more_w + if vol_w > 0 { 6 + vol_w } else { 0 };
+        let include_up_next = up_next_w > 0 && up_next_w + 6 + required_right <= right_avail;
         let mut right_cursor = content_right;
         for (kind, slot_w) in [
-            (VideoIIIKind::UpNext, up_next_w),
-            (VideoIIIKind::Core(OscControlId::Overflow), more_w),
             (
-                VideoIIIKind::Core(OscControlId::Volume),
-                nat_w(VideoIIIKind::Core(OscControlId::Volume)),
+                VideoIIIKind::UpNext,
+                if include_up_next { up_next_w } else { 0 },
             ),
+            (VideoIIIKind::Core(OscControlId::Overflow), more_w),
+            (VideoIIIKind::Core(OscControlId::Volume), vol_w),
         ] {
             if slot_w > 0 && right_cursor - slot_w >= center_right + SPACING {
                 right_cursor -= slot_w;
@@ -583,6 +589,15 @@ mod imp {
                     let want = !compact_panels;
                     glib::idle_add_local_once(move || label.set_visible(want));
                 }
+                if *kind == VideoIIIKind::Core(OscControlId::Volume)
+                    && let Some(capsule) = child.last_child()
+                    && capsule.has_css_class("okp-volume-capsule")
+                    && capsule.is_visible() == layout.narrow
+                {
+                    let capsule = capsule.clone();
+                    let want = !layout.narrow;
+                    glib::idle_add_local_once(move || capsule.set_visible(want));
+                }
             }
 
             if let Some(sink) = self.collapsed_sink.borrow().as_ref()
@@ -800,16 +815,49 @@ mod tests {
         let subtitles = placement(&layout, VideoIIIKind::Core(OscControlId::Subtitles));
         let up_next = placement(&layout, VideoIIIKind::UpNext);
         let more = placement(&layout, VideoIIIKind::Core(OscControlId::Overflow));
+        let volume = placement(&layout, VideoIIIKind::Core(OscControlId::Volume));
 
         assert_eq!(seek.rect.y, PAD_VERTICAL);
         assert!(play.visible && play.rect.y > seek.rect.y);
         assert_eq!(play.rect.x, (width - 40) / 2);
-        assert!(chapters.visible && subtitles.visible && up_next.visible && more.visible);
+        assert!(
+            chapters.visible
+                && subtitles.visible
+                && up_next.visible
+                && more.visible
+                && volume.visible
+        );
         assert_eq!(chapters.rect.y, play.rect.y);
         assert_eq!(up_next.rect.y, play.rect.y);
         assert!(chapters.rect.x + chapters.rect.width <= subtitles.rect.x);
         assert!(subtitles.rect.x + subtitles.rect.width < play.rect.x);
+        assert!(play.rect.x + play.rect.width < volume.rect.x);
+        assert!(volume.rect.x + volume.rect.width <= more.rect.x);
         assert!(more.rect.x + more.rect.width <= up_next.rect.x);
+        // Required pillars (Play, Timeline, Volume, Overflow) survive down to the narrow floor.
+        for narrow_w in [300, 349, 440, 519] {
+            for show_prev_next in [false, true] {
+                let narrow =
+                    plan_video_iii_layout(narrow_w, height, &sample_slots(200, 52), show_prev_next);
+                for required in [
+                    OscControlId::Play,
+                    OscControlId::Timeline,
+                    OscControlId::Volume,
+                    OscControlId::Overflow,
+                ] {
+                    let slot = placement(&narrow, VideoIIIKind::Core(required));
+                    assert!(
+                        slot.visible,
+                        "{required:?} must stay visible at {narrow_w}px (prev_next={show_prev_next})"
+                    );
+                    assert!(
+                        slot.rect.x >= 0 && slot.rect.x + slot.rect.width <= narrow_w,
+                        "{required:?} clipped at {narrow_w}px: {:?}",
+                        slot.rect
+                    );
+                }
+            }
+        }
         // Nothing reaches below the two rows.
         for slot in &layout.placements {
             assert!(
