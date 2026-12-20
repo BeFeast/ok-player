@@ -1117,11 +1117,40 @@ pub(crate) const OKP_STYLESHEET: &str = "
             box-shadow: none;
         }
 
-        menubutton.okp-history-row-actions > button {
+        menubutton.okp-history-row-actions > button,
+        button.okp-history-row-remove {
             min-width: 32px;
             min-height: 32px;
             padding: 0;
             border-radius: 7px;
+            border: none;
+            box-shadow: none;
+            background: transparent;
+        }
+
+        button.okp-history-card-remove {
+            min-width: 26px;
+            min-height: 26px;
+            padding: 0;
+            border-radius: 999px;
+            border: none;
+            box-shadow: none;
+            background: rgba(15, 18, 24, 0.72);
+            color: #ffffff;
+            transition: background-color 140ms ease, opacity 140ms ease;
+        }
+
+        button.okp-history-card-remove:hover {
+            background: rgba(210, 45, 45, 0.92);
+            color: #ffffff;
+        }
+
+        button.okp-history-load-more {
+            min-height: 36px;
+            padding: 6px 18px;
+            border-radius: 999px;
+            font-size: 13px;
+            font-weight: 500;
         }
 
         .okp-history-actions-popover {
@@ -7633,22 +7662,26 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: alpha(@okp_dark_text, 0.06);
         }
 
-        .is-light menubutton.okp-history-row-actions > button {
+        .is-light menubutton.okp-history-row-actions > button,
+        .is-light button.okp-history-row-remove {
             color: @okp_light_text_muted;
             transition: background-color 140ms ease, color 140ms ease;
         }
 
-        .is-dark menubutton.okp-history-row-actions > button {
+        .is-dark menubutton.okp-history-row-actions > button,
+        .is-dark button.okp-history-row-remove {
             color: @okp_dark_text_muted;
             transition: background-color 140ms ease, color 140ms ease;
         }
 
-        .is-light menubutton.okp-history-row-actions > button:hover {
+        .is-light menubutton.okp-history-row-actions > button:hover,
+        .is-light button.okp-history-row-remove:hover {
             background: alpha(@okp_light_text, 0.08);
             color: @okp_light_text;
         }
 
-        .is-dark menubutton.okp-history-row-actions > button:hover {
+        .is-dark menubutton.okp-history-row-actions > button:hover,
+        .is-dark button.okp-history-row-remove:hover {
             background: alpha(@okp_dark_text, 0.10);
             color: @okp_dark_text;
         }

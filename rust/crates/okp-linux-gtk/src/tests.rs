@@ -11336,7 +11336,7 @@ fn a_recents_card_whose_file_is_gone_says_so_instead_of_doing_nothing() {
 }
 
 /// Every descendant of `widget` (itself included) that carries `class`, in tree order.
-fn descendants_with_class(widget: &gtk::Widget, class: &str) -> Vec<gtk::Widget> {
+pub(crate) fn descendants_with_class(widget: &gtk::Widget, class: &str) -> Vec<gtk::Widget> {
     let mut found = Vec::new();
     if widget.has_css_class(class) {
         found.push(widget.clone());

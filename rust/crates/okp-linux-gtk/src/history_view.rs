@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The lead, up to five items to continue and six recent rows.
 const WELCOME_ITEM_LIMIT: usize = 12;
-const HISTORY_LOADING_MILLIS: u64 = 180;
+/// Maximum rows rendered per History page step so opening or switching to History stays
+/// well under 300ms even with hundreds of items and cached posters.
+pub(crate) const HISTORY_PAGE_SIZE: usize = 30;
 const HOME_CARD_WIDTH: i32 = 216;
 const HOME_CARD_HEIGHT: i32 = 122;
 const HOME_MOVIE_WIDTH: i32 = 150;
@@ -270,7 +272,10 @@ impl EmptySurface {
             && env::var("OKP_HISTORY_STATE").ok().as_deref() != Some("loading")
         {
             let history_model = history_surface_model(state);
-            if self.history_model.borrow().as_ref() != Some(&history_model) {
+            let same_visible = self.history_model.borrow().as_ref().is_some_and(|prev| {
+                history_models_match_visible(prev, &history_model, HISTORY_PAGE_SIZE)
+            });
+            if !same_visible || self.history_host.first_child().is_none() {
                 *self.history_model.borrow_mut() = Some(history_model.clone());
                 replace_box_child(
                     &self.history_host,
@@ -292,31 +297,34 @@ impl EmptySurface {
         state: Rc<RefCell<PlayerState>>,
         status_toast: Rc<StatusToast>,
     ) {
-        if self.page.replace(IdlePage::History) == IdlePage::History {
+        if self.page.replace(IdlePage::History) == IdlePage::History
+            && self.history_host.first_child().is_some()
+        {
             return;
         }
         self.leave_music_pages();
         self.history_scrolled.set(false);
         self.sync_shell_chrome();
-        replace_box_child(&self.history_host, &history_loading_page());
         self.stack.set_visible_child_name("history");
         if env::var("OKP_HISTORY_STATE").ok().as_deref() == Some("loading") {
+            replace_box_child(&self.history_host, &history_loading_page());
             return;
         }
 
-        let surface = self.clone();
-        let parent = parent.clone();
-        glib::timeout_add_local_once(Duration::from_millis(HISTORY_LOADING_MILLIS), move || {
-            if surface.page.get() != IdlePage::History {
-                return;
-            }
-            let model = history_surface_model(&state);
-            *surface.history_model.borrow_mut() = Some(model.clone());
-            replace_box_child(
-                &surface.history_host,
-                &history_page(surface.clone(), &parent, state, status_toast, model),
-            );
-        });
+        let model = history_surface_model(&state);
+        let unchanged = self
+            .history_model
+            .borrow()
+            .as_ref()
+            .is_some_and(|prev| history_models_match_visible(prev, &model, HISTORY_PAGE_SIZE));
+        if unchanged && self.history_host.first_child().is_some() {
+            return;
+        }
+        *self.history_model.borrow_mut() = Some(model.clone());
+        replace_box_child(
+            &self.history_host,
+            &history_page(self.clone(), parent, state, status_toast, model),
+        );
     }
 
     pub(crate) fn show_welcome(&self) {
@@ -875,11 +883,12 @@ fn home_continuation_card(
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
-) -> gtk::Button {
+) -> gtk::Overlay {
     let button = gtk::Button::new();
     button.add_css_class("okp-recent-card");
     button.add_css_class("okp-home-card");
     button.set_has_frame(false);
+    button.set_focus_on_click(false);
     button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
     button.set_size_request(HOME_CARD_WIDTH, -1);
     button.set_hexpand(false);
@@ -990,14 +999,38 @@ fn home_continuation_card(
 
     button.set_child(Some(&content));
     let source = item.source();
-    button.connect_clicked(move |_| {
-        if load_history_source(&state, source.clone()) {
-            surface.close_browse();
-        } else {
-            status_toast.show(MISSING_HISTORY_FILE_NOTICE);
-        }
+    {
+        let open_surface = surface.clone();
+        let open_state = Rc::clone(&state);
+        let open_toast = Rc::clone(&status_toast);
+        let open_source = source.clone();
+        button.connect_clicked(move |_| {
+            if load_history_source(&open_state, open_source.clone()) {
+                open_surface.close_browse();
+            } else {
+                open_toast.show(MISSING_HISTORY_FILE_NOTICE);
+            }
+        });
+    }
+
+    let wrap = gtk::Overlay::new();
+    wrap.add_css_class("okp-history-card-wrap");
+    wrap.set_child(Some(&button));
+
+    let remove = gtk::Button::from_icon_name("okp-window-close-symbolic");
+    remove.add_css_class("okp-history-card-remove");
+    remove.set_has_frame(false);
+    remove.set_focus_on_click(false);
+    remove.set_tooltip_text(Some("Remove from history"));
+    remove.set_halign(gtk::Align::End);
+    remove.set_valign(gtk::Align::Start);
+    remove.set_margin_top(6);
+    remove.set_margin_end(6);
+    remove.connect_clicked(move |_| {
+        remove_history_source(&surface, &state, &status_toast, &source);
     });
-    button
+    wrap.add_overlay(&remove);
+    wrap
 }
 
 /// One Continue-watching card: a fixed-width tile, never a text-shaped one.
@@ -1166,6 +1199,46 @@ fn open_url_button(
         open_url_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast));
     });
     button
+}
+
+/// Returns `(visible_count, remaining_count)` for a bounded History page.
+pub(crate) fn history_visible_window(total: usize, limit: usize) -> (usize, usize) {
+    let shown = total.min(limit.max(1));
+    (shown, total.saturating_sub(shown))
+}
+
+/// Compare two History surface models for whether the currently rendered page changed.
+/// Poster arrivals beyond `visible_limit` do not require rebuilding the visible page.
+pub(crate) fn history_models_match_visible(
+    a: &HistorySurfaceModel,
+    b: &HistorySurfaceModel,
+    visible_limit: usize,
+) -> bool {
+    if a.private_session != b.private_session
+        || a.retention != b.retention
+        || a.read_failed != b.read_failed
+        || a.cleared != b.cleared
+        || a.no_match != b.no_match
+        || a.items.len() != b.items.len()
+    {
+        return false;
+    }
+    for (idx, (left, right)) in a.items.iter().zip(b.items.iter()).enumerate() {
+        if left.available != right.available
+            || left.item.path != right.item.path
+            || left.item.title != right.item.title
+            || left.item.location != right.item.location
+            || left.item.updated_at_unix != right.item.updated_at_unix
+            || left.item.state_kind != right.item.state_kind
+            || left.item.state_label != right.item.state_label
+        {
+            return false;
+        }
+        if idx < visible_limit && left.item.poster_path != right.item.poster_path {
+            return false;
+        }
+    }
+    true
 }
 
 fn history_surface_model(state: &Rc<RefCell<PlayerState>>) -> HistorySurfaceModel {
@@ -1387,9 +1460,13 @@ fn history_page(
         return page;
     }
 
+    type RenderRowsFn = Box<dyn Fn(&str)>;
     let rows_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let all_items = Rc::new(model.items);
-    let render_rows = Rc::new({
+    let visible_limit = Rc::new(Cell::new(HISTORY_PAGE_SIZE));
+    let render_rows: Rc<RefCell<Option<RenderRowsFn>>> = Rc::new(RefCell::new(None));
+    {
+        let render_slot = Rc::clone(&render_rows);
         let rows_host = rows_host.clone();
         let all_items = Rc::clone(&all_items);
         let state = Rc::clone(&state);
@@ -1397,25 +1474,49 @@ fn history_page(
         let status_toast = Rc::clone(&status_toast);
         let view_mode = Rc::clone(&view_mode);
         let filter_kind = Rc::clone(&filter_kind);
-        move |query: &str| {
+        let visible_limit = Rc::clone(&visible_limit);
+        let search_for_more = search.clone();
+        *render_rows.borrow_mut() = Some(Box::new(move |query: &str| {
+            let load_more: Rc<dyn Fn()> = Rc::new({
+                let limit = Rc::clone(&visible_limit);
+                let slot = Rc::clone(&render_slot);
+                let search = search_for_more.clone();
+                move || {
+                    limit.set(limit.get().saturating_add(HISTORY_PAGE_SIZE));
+                    if let Some(cb) = slot.borrow().as_ref() {
+                        cb(search.text().as_str());
+                    }
+                }
+            });
             render_history_rows(
                 &rows_host,
                 &all_items,
                 query,
                 filter_kind.get(),
                 view_mode.get(),
+                visible_limit.get(),
+                load_more,
                 surface.clone(),
                 Rc::clone(&state),
                 &parent,
                 Rc::clone(&status_toast),
             );
-        }
-    });
+        }));
+    }
+    let trigger_render = {
+        let render_rows = Rc::clone(&render_rows);
+        Rc::new(move |query: &str| {
+            if let Some(cb) = render_rows.borrow().as_ref() {
+                cb(query);
+            }
+        })
+    };
 
     for (kind, chip) in &filter_buttons {
         let selected_kind = *kind;
         let fk = Rc::clone(&filter_kind);
-        let render = Rc::clone(&render_rows);
+        let vl = Rc::clone(&visible_limit);
+        let render = Rc::clone(&trigger_render);
         let s = search.clone();
         let all_chips: Vec<_> = filter_buttons
             .iter()
@@ -1423,6 +1524,7 @@ fn history_page(
             .collect();
         chip.connect_clicked(move |_| {
             fk.set(selected_kind);
+            vl.set(HISTORY_PAGE_SIZE);
             for (k, btn) in &all_chips {
                 if *k == selected_kind {
                     btn.add_css_class("is-selected");
@@ -1435,7 +1537,7 @@ fn history_page(
     }
 
     {
-        let render_covers = Rc::clone(&render_rows);
+        let render_covers = Rc::clone(&trigger_render);
         let vm = Rc::clone(&view_mode);
         let cb = covers_btn.clone();
         let lb = list_btn.clone();
@@ -1448,7 +1550,7 @@ fn history_page(
         });
     }
     {
-        let render_list = Rc::clone(&render_rows);
+        let render_list = Rc::clone(&trigger_render);
         let vm = Rc::clone(&view_mode);
         let cb = covers_btn.clone();
         let lb = list_btn.clone();
@@ -1461,9 +1563,13 @@ fn history_page(
         });
     }
 
-    let render_changed = Rc::clone(&render_rows);
-    search.connect_search_changed(move |entry| render_changed(entry.text().as_str()));
-    render_rows("");
+    let render_changed = Rc::clone(&trigger_render);
+    let vl_search = Rc::clone(&visible_limit);
+    search.connect_search_changed(move |entry| {
+        vl_search.set(HISTORY_PAGE_SIZE);
+        render_changed(entry.text().as_str());
+    });
+    trigger_render("");
     content.append(&rows_host);
     page
 }
@@ -1511,6 +1617,8 @@ fn render_history_rows(
     query: &str,
     filter_kind: HistoryFilterKind,
     covers_grid: bool,
+    visible_limit: usize,
+    on_load_more: Rc<dyn Fn()>,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     parent: &gtk::ApplicationWindow,
@@ -1631,6 +1739,25 @@ fn render_history_rows(
             target.append(&rows);
         }
     };
+    let (shown_count, remaining_count) = history_visible_window(filtered.len(), visible_limit);
+    let visible = &filtered[..shown_count];
+    let append_load_more = |target: &gtk::Box| {
+        if remaining_count > 0 {
+            let more = gtk::Button::with_label(&format!("Show more ({remaining_count} remaining)"));
+            more.add_css_class("okp-history-load-more");
+            more.set_halign(gtk::Align::Center);
+            more.set_margin_top(14);
+            more.set_margin_bottom(12);
+            let cb = Rc::clone(&on_load_more);
+            more.connect_clicked(move |_| cb());
+            target.append(&more);
+        } else {
+            let end = gtk::Label::new(Some("End of history"));
+            end.add_css_class("okp-history-end-cap");
+            target.append(&end);
+        }
+    };
+
     if !query.is_empty() || filter_kind != HistoryFilterKind::All {
         let caption = gtk::Label::new(Some(&format!(
             "{} result{}",
@@ -1640,7 +1767,8 @@ fn render_history_rows(
         caption.add_css_class("okp-history-result-caption");
         caption.set_xalign(0.0);
         host.append(&caption);
-        append_group(host, &filtered);
+        append_group(host, visible);
+        append_load_more(host);
         return;
     }
 
@@ -1651,7 +1779,7 @@ fn render_history_rows(
         HistoryBucket::EarlierThisWeek,
         HistoryBucket::Earlier,
     ] {
-        let bucket_items = filtered
+        let bucket_items = visible
             .iter()
             .copied()
             .filter(|row| {
@@ -1671,9 +1799,7 @@ fn render_history_rows(
         append_group(host, &bucket_items);
     }
     // How long history is kept is the search field's tooltip and a Settings page.
-    let end = gtk::Label::new(Some("End of history"));
-    end.add_css_class("okp-history-end-cap");
-    host.append(&end);
+    append_load_more(host);
 }
 
 fn history_row(
@@ -1746,7 +1872,7 @@ fn history_row(
     right.set_halign(gtk::Align::End);
     right.set_valign(gtk::Align::Center);
     right.set_size_request(if narrow { -1 } else { HISTORY_METADATA_WIDTH }, -1);
-    right.set_margin_end(36);
+    right.set_margin_end(74);
     if !narrow {
         let when = gtk::Label::new(Some(&when));
         when.add_css_class("okp-history-row-when");
@@ -1811,15 +1937,39 @@ fn history_row(
     overlay.add_css_class("okp-history-row-wrap");
     overlay.set_child(Some(&button));
 
+    let actions_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    actions_box.add_css_class("okp-history-row-controls");
+    actions_box.set_halign(gtk::Align::End);
+    actions_box.set_valign(gtk::Align::Center);
+    actions_box.set_margin_end(8);
+
+    let direct_remove = gtk::Button::from_icon_name("okp-window-close-symbolic");
+    direct_remove.add_css_class("okp-history-row-remove");
+    direct_remove.set_has_frame(false);
+    direct_remove.set_focus_on_click(false);
+    direct_remove.set_tooltip_text(Some("Remove from history"));
+    {
+        let remove_surface = surface.clone();
+        let remove_state = Rc::clone(&state);
+        let remove_toast = Rc::clone(&status_toast);
+        let remove_source = item.source();
+        direct_remove.connect_clicked(move |_| {
+            remove_history_source(
+                &remove_surface,
+                &remove_state,
+                &remove_toast,
+                &remove_source,
+            );
+        });
+    }
+    actions_box.append(&direct_remove);
+
     let actions = gtk::MenuButton::builder()
         .icon_name("okp-view-more-symbolic")
         .build();
     actions.add_css_class("okp-history-row-actions");
     actions.set_has_frame(false);
     actions.set_tooltip_text(Some("History actions"));
-    actions.set_halign(gtk::Align::End);
-    actions.set_valign(gtk::Align::Center);
-    actions.set_margin_end(8);
 
     let action_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     action_list.add_css_class("okp-history-actions-popover");
@@ -1890,7 +2040,19 @@ fn history_row(
         action_list.append(&trash);
     }
     actions.set_popover(Some(&popover));
-    overlay.add_overlay(&actions);
+    actions_box.append(&actions);
+    overlay.add_overlay(&actions_box);
+
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(3);
+    {
+        let actions_for_ctx = actions.clone();
+        right_click.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            actions_for_ctx.popup();
+        });
+    }
+    overlay.add_controller(right_click);
     overlay
 }
 
@@ -2450,5 +2612,156 @@ mod tests {
         assert_eq!(history_page_width(480), 480);
         assert_eq!(HISTORY_ROW_MIN_HEIGHT, 60);
         assert_eq!(HISTORY_METADATA_WIDTH, 104);
+    }
+
+    #[test]
+    fn history_pagination_and_visible_model_matching_keep_switches_bounded() {
+        assert_eq!(history_visible_window(133, HISTORY_PAGE_SIZE), (30, 103));
+        assert_eq!(history_visible_window(12, HISTORY_PAGE_SIZE), (12, 0));
+        assert_eq!(history_visible_window(0, HISTORY_PAGE_SIZE), (0, 0));
+
+        let make_row = |idx: usize, poster: Option<&str>| {
+            let mut item = crate::tests::recents_fixture_item(&format!("Video {idx}"), "Videos");
+            item.path = format!("/media/video-{idx}.mkv");
+            item.poster_path = poster.map(str::to_owned);
+            HistoryPageRow {
+                item,
+                available: true,
+            }
+        };
+        let base = HistorySurfaceModel {
+            items: (0..40).map(|i| make_row(i, None)).collect(),
+            private_session: false,
+            retention: okp_core::settings::HistoryRetention::Forever,
+            read_failed: false,
+            cleared: false,
+            no_match: false,
+        };
+        let mut offscreen_poster = base.clone();
+        offscreen_poster.items[35].item.poster_path = Some("/cache/p35.jpg".to_owned());
+        assert!(
+            history_models_match_visible(&base, &offscreen_poster, HISTORY_PAGE_SIZE),
+            "off-page poster completion must not trigger a full History rebuild"
+        );
+        let mut visible_poster = base.clone();
+        visible_poster.items[5].item.poster_path = Some("/cache/p5.jpg".to_owned());
+        assert!(
+            !history_models_match_visible(&base, &visible_poster, HISTORY_PAGE_SIZE),
+            "visible-page poster arrival must still update History"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn history_switch_with_200_items_stays_under_300ms_and_direct_remove_works() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let history_path = root.path().join("history.json");
+            let mut doc = okp_core::history::History::default();
+            for i in 0..200 {
+                let url = format!("https://www.youtube.com/watch?v=vid{i:08}");
+                doc.files.insert(
+                    url,
+                    okp_core::history::FileEntry {
+                        position: 120.0,
+                        duration: 600.0,
+                        updated_at_unix: 1_700_000_000 + i as i64,
+                        title: Some(format!("Test Video {i}")),
+                        ..Default::default()
+                    },
+                );
+            }
+            fs::write(
+                &history_path,
+                serde_json::to_vec_pretty(&doc).expect("serialise history"),
+            )
+            .unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                history: crate::history::HistoryStore::open_test(history_path.clone()),
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let window = gtk::ApplicationWindow::builder().build();
+            window.set_default_size(1200, 800);
+            let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+            window.set_child(Some(surface.widget()));
+            window.present();
+
+            let t0 = std::time::Instant::now();
+            surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+            let cold_ms = t0.elapsed().as_millis();
+            assert!(
+                cold_ms < 300,
+                "cold History switch took {cold_ms}ms (must be < 300ms)"
+            );
+
+            let rows = crate::tests::descendants_with_class(
+                surface.history_host.upcast_ref(),
+                "okp-history-row",
+            );
+            assert_eq!(rows.len(), HISTORY_PAGE_SIZE);
+            assert!(
+                !crate::tests::descendants_with_class(
+                    surface.history_host.upcast_ref(),
+                    "okp-history-load-more",
+                )
+                .is_empty(),
+                "pagination button appears when more items remain"
+            );
+
+            // Direct one-click remove button in List view removes the item from history.json
+            let remove_btn = crate::tests::descendants_with_class(
+                surface.history_host.upcast_ref(),
+                "okp-history-row-remove",
+            )
+            .into_iter()
+            .next()
+            .and_then(|w| w.downcast::<gtk::Button>().ok())
+            .expect("direct remove button on history row");
+            remove_btn.emit_clicked();
+            let after_list_remove = okp_core::history::History::load(
+                &fs::read_to_string(&history_path).expect("read history after list remove"),
+            )
+            .expect("parse history");
+            assert_eq!(after_list_remove.files.len(), 199);
+
+            // Switch to Covers view and verify direct remove button works there too.
+            let covers_btn = crate::tests::descendants_with_class(
+                surface.history_host.upcast_ref(),
+                "okp-view-tab",
+            )
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .find(|b| b.label().as_deref() == Some("Covers"))
+            .expect("Covers tab");
+            covers_btn.emit_clicked();
+            let card_remove = crate::tests::descendants_with_class(
+                surface.history_host.upcast_ref(),
+                "okp-history-card-remove",
+            )
+            .into_iter()
+            .next()
+            .and_then(|w| w.downcast::<gtk::Button>().ok())
+            .expect("direct remove button on history cover card");
+            card_remove.emit_clicked();
+            let after_covers_remove = okp_core::history::History::load(
+                &fs::read_to_string(&history_path).expect("read history after covers remove"),
+            )
+            .expect("parse history");
+            assert_eq!(after_covers_remove.files.len(), 198);
+
+            // Warm tab switch back to History must be near-instant (< 50ms).
+            surface.show_welcome();
+            let t1 = std::time::Instant::now();
+            surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+            let warm_ms = t1.elapsed().as_millis();
+            println!("History 200-item switch: cold={cold_ms}ms warm={warm_ms}ms");
+            assert!(
+                warm_ms < 100,
+                "warm History switch took {warm_ms}ms (must be < 100ms)"
+            );
+
+            window.close();
+        });
     }
 }

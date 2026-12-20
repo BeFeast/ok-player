@@ -57,23 +57,230 @@ fn fitted_cover(poster: &Path) -> Option<gdk::Texture> {
     Some(gdk::Texture::for_pixbuf(&cropped))
 }
 
-/// The picture of a history item for a `width` x `height` slot. It is decoded at twice the
-/// slot (a 2x panel), never at the poster's full size: History lists many rows, and a
-/// 1600 pixel frame each would cost megabytes per row. A song's cover is shown square on a
-/// blurred wash of its own colours instead of between black bars.
-pub(crate) fn slot_picture(item_path: &str, poster: &Path, width: i32, height: i32) -> gtk::Widget {
-    let audio = okp_core::poster_frame::classify_source(item_path)
-        == okp_core::poster_frame::PosterSource::Audio;
-    if audio && let Some(cover) = fitted_cover(poster) {
+/// Decode and scale a thumbnail slot off the GTK main thread so view switches never block
+/// the UI thread on disk I/O or image decoding.
+fn decode_slot_rgba(
+    path: &Path,
+    width: i32,
+    height: i32,
+    audio: bool,
+) -> Option<(Vec<u8>, i32, i32, bool)> {
+    let img = image::open(path).ok()?;
+    let target_w = (width.max(1) * 2) as u32;
+    let target_h = (height.max(1) * 2) as u32;
+
+    if audio {
+        let rgba = img.to_rgba8();
+        let (iw, ih) = (rgba.width() as usize, rgba.height() as usize);
+        let mut bgra = Vec::with_capacity(iw * ih * 4);
+        for px in rgba.pixels() {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        if let Some((x, y, art_w, art_h)) =
+            okp_core::local_artwork::fitted_art_bounds(&bgra, iw, ih)
+            && !(art_w * 100 >= iw * 95 && art_h * 100 >= ih * 95)
+        {
+            let cropped = img.crop_imm(x as u32, y as u32, art_w as u32, art_h as u32);
+            let side = target_h.max(64);
+            let scaled = cropped.thumbnail(side, side).to_rgba8();
+            let (sw, sh) = (scaled.width() as i32, scaled.height() as i32);
+            return Some((scaled.into_raw(), sw, sh, true));
+        }
+    }
+
+    let scaled = img.resize_to_fill(target_w, target_h, image::imageops::FilterType::Triangle);
+    let rgba = scaled.to_rgba8();
+    let (sw, sh) = (rgba.width() as i32, rgba.height() as i32);
+    Some((rgba.into_raw(), sw, sh, false))
+}
+
+#[derive(Clone)]
+struct CachedSlotTexture {
+    texture: gdk::Texture,
+    audio_cover: bool,
+}
+
+const SLOT_THUMB_CACHE_MAX: usize = 256;
+
+type SlotThumbKey = (PathBuf, i32, i32, bool);
+
+struct ThumbDecodeJob {
+    target_id: u64,
+    key: SlotThumbKey,
+}
+
+struct ThumbDecodeResult {
+    target_id: u64,
+    key: SlotThumbKey,
+    decoded: Option<(Vec<u8>, i32, i32, bool)>,
+}
+
+struct ThumbDecodeQueue {
+    queue: std::sync::Mutex<std::collections::VecDeque<ThumbDecodeJob>>,
+    wake: std::sync::Condvar,
+    results: std::sync::Mutex<Vec<ThumbDecodeResult>>,
+    drain_scheduled: std::sync::atomic::AtomicBool,
+}
+
+thread_local! {
+    static SLOT_THUMB_CACHE: RefCell<(
+        std::collections::HashMap<SlotThumbKey, CachedSlotTexture>,
+        std::collections::VecDeque<SlotThumbKey>,
+    )> = RefCell::new((
+        std::collections::HashMap::new(),
+        std::collections::VecDeque::new(),
+    ));
+    static SLOT_THUMB_TARGETS: RefCell<std::collections::HashMap<u64, glib::WeakRef<gtk::Box>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static SLOT_THUMB_NEXT_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+fn slot_thumb_cache_get(key: &SlotThumbKey) -> Option<CachedSlotTexture> {
+    SLOT_THUMB_CACHE.with(|cell| cell.borrow().0.get(key).cloned())
+}
+
+fn slot_thumb_cache_put(key: SlotThumbKey, value: CachedSlotTexture) {
+    SLOT_THUMB_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if !guard.0.contains_key(&key) {
+            if guard.0.len() >= SLOT_THUMB_CACHE_MAX
+                && let Some(oldest) = guard.1.pop_front()
+            {
+                guard.0.remove(&oldest);
+            }
+            guard.1.push_back(key.clone());
+        }
+        guard.0.insert(key, value);
+    });
+}
+
+fn drain_decoded_thumbs() {
+    let pool = thumb_decode_pool();
+    pool.drain_scheduled
+        .store(false, std::sync::atomic::Ordering::Release);
+    let batch = {
+        let mut guard = pool
+            .results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    for result in batch {
+        let weak = SLOT_THUMB_TARGETS.with(|cell| cell.borrow_mut().remove(&result.target_id));
+        let Some((rgba, sw, sh, audio_cover)) = result.decoded else {
+            continue;
+        };
+        if sw <= 0 || sh <= 0 {
+            continue;
+        }
+        let bytes = glib::Bytes::from_owned(rgba);
+        let texture: gdk::Texture = gdk::MemoryTexture::new(
+            sw,
+            sh,
+            gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            (sw as usize) * 4,
+        )
+        .upcast();
+        let cached = CachedSlotTexture {
+            texture,
+            audio_cover,
+        };
+        let height = result.key.2;
+        slot_thumb_cache_put(result.key, cached.clone());
+        if let Some(slot) = weak.and_then(|w| w.upgrade()) {
+            while let Some(child) = slot.first_child() {
+                slot.remove(&child);
+            }
+            let widget = build_slot_picture_widget(&cached, height);
+            widget.set_hexpand(true);
+            widget.set_vexpand(true);
+            slot.append(&widget);
+        }
+    }
+    // Prune dead weak refs if the map ever grew large across page rebuilds.
+    SLOT_THUMB_TARGETS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() > 256 {
+            map.retain(|_, w| w.upgrade().is_some());
+        }
+    });
+}
+
+fn thumb_decode_pool() -> &'static ThumbDecodeQueue {
+    static POOL: std::sync::OnceLock<ThumbDecodeQueue> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = ThumbDecodeQueue {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+            results: std::sync::Mutex::new(Vec::new()),
+            drain_scheduled: std::sync::atomic::AtomicBool::new(false),
+        };
+        // Leak-free static pointer access via OnceLock after initialization: spawn workers
+        // lazily on first enqueue below.
+        pool
+    })
+}
+
+fn ensure_thumb_workers_started() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for idx in 0..2 {
+            let _ = std::thread::Builder::new()
+                .name(format!("okp-thumb-decode-{idx}"))
+                .spawn(move || {
+                    let pool = thumb_decode_pool();
+                    loop {
+                        let job = {
+                            let mut guard = pool
+                                .queue
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            loop {
+                                if let Some(job) = guard.pop_front() {
+                                    break job;
+                                }
+                                guard = pool
+                                    .wake
+                                    .wait(guard)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
+                        };
+                        let decoded = decode_slot_rgba(&job.key.0, job.key.1, job.key.2, job.key.3);
+                        {
+                            let mut out = pool
+                                .results
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            out.push(ThumbDecodeResult {
+                                target_id: job.target_id,
+                                key: job.key,
+                                decoded,
+                            });
+                        }
+                        if !pool
+                            .drain_scheduled
+                            .swap(true, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            glib::MainContext::default().invoke(drain_decoded_thumbs);
+                        }
+                    }
+                });
+        }
+    });
+}
+
+fn build_slot_picture_widget(cached: &CachedSlotTexture, height: i32) -> gtk::Widget {
+    if cached.audio_cover {
         let frame = gtk::Overlay::new();
         frame.add_css_class("okp-media-thumb-cover-frame");
         frame.set_overflow(gtk::Overflow::Hidden);
-        let wash = gtk::Picture::for_paintable(&cover);
+        let wash = gtk::Picture::for_paintable(&cached.texture);
         wash.add_css_class("okp-media-thumb-wash");
         wash.set_can_shrink(true);
         wash.set_content_fit(gtk::ContentFit::Cover);
         frame.set_child(Some(&wash));
-        let sharp = gtk::Picture::for_paintable(&cover);
+        let sharp = gtk::Picture::for_paintable(&cached.texture);
         sharp.add_css_class("okp-media-thumb-cover");
         sharp.set_can_shrink(true);
         sharp.set_content_fit(gtk::ContentFit::Contain);
@@ -83,14 +290,47 @@ pub(crate) fn slot_picture(item_path: &str, poster: &Path, width: i32, height: i
         frame.set_measure_overlay(&sharp, false);
         return frame.upcast();
     }
-    let picture =
-        match gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(poster, width * 2, height * 2, true) {
-            Ok(pixbuf) => gtk::Picture::for_paintable(&gdk::Texture::for_pixbuf(&pixbuf)),
-            Err(_) => gtk::Picture::for_filename(poster),
-        };
+    let picture = gtk::Picture::for_paintable(&cached.texture);
     picture.set_can_shrink(true);
     picture.set_content_fit(gtk::ContentFit::Cover);
     picture.upcast()
+}
+
+/// The picture of a history item for a `width` x `height` slot. Decoded off the GTK main
+/// thread at twice the slot (a 2x panel) and cached in memory so view switches never block
+/// the UI thread.
+pub(crate) fn slot_picture(item_path: &str, poster: &Path, width: i32, height: i32) -> gtk::Widget {
+    let audio = okp_core::poster_frame::classify_source(item_path)
+        == okp_core::poster_frame::PosterSource::Audio;
+    let key = (poster.to_path_buf(), width, height, audio);
+    if let Some(cached) = slot_thumb_cache_get(&key) {
+        return build_slot_picture_widget(&cached, height);
+    }
+
+    let slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    slot.set_hexpand(true);
+    slot.set_vexpand(true);
+    let target_id = SLOT_THUMB_NEXT_ID.with(|cell| {
+        let id = cell.get();
+        cell.set(id.wrapping_add(1).max(1));
+        id
+    });
+    SLOT_THUMB_TARGETS.with(|cell| {
+        cell.borrow_mut().insert(target_id, slot.downgrade());
+    });
+    ensure_thumb_workers_started();
+    let pool = thumb_decode_pool();
+    {
+        let mut queue = pool
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue.len() < 512 {
+            queue.push_back(ThumbDecodeJob { target_id, key });
+            pool.wake.notify_one();
+        }
+    }
+    slot.upcast()
 }
 
 /// The 16:9 picture of a history item, or an honest small glyph where there is none: a
@@ -679,7 +919,7 @@ fn continue_card(
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
-) -> gtk::Button {
+) -> gtk::Overlay {
     let button = gtk::Button::new();
     button.add_css_class("okp-continue-card");
     button.set_has_frame(false);
@@ -709,8 +949,32 @@ fn continue_card(
     meta.set_ellipsize(pango::EllipsizeMode::End);
     column.append(&meta);
     button.set_child(Some(&column));
-    connect_item_open(&button, item, surface, state, status_toast);
-    button
+    connect_item_open(
+        &button,
+        item,
+        surface.clone(),
+        Rc::clone(&state),
+        Rc::clone(&status_toast),
+    );
+
+    let wrap = gtk::Overlay::new();
+    wrap.add_css_class("okp-history-card-wrap");
+    wrap.set_child(Some(&button));
+    let remove = gtk::Button::from_icon_name("okp-window-close-symbolic");
+    remove.add_css_class("okp-history-card-remove");
+    remove.set_has_frame(false);
+    remove.set_focus_on_click(false);
+    remove.set_tooltip_text(Some("Remove from history"));
+    remove.set_halign(gtk::Align::End);
+    remove.set_valign(gtk::Align::Start);
+    remove.set_margin_top(6);
+    remove.set_margin_end(6);
+    let source = item.source();
+    remove.connect_clicked(move |_| {
+        remove_history_source(&surface, &state, &status_toast, &source);
+    });
+    wrap.add_overlay(&remove);
+    wrap
 }
 
 /// One recent item as a compact row: its picture or glyph, its title on up to two lines,
@@ -720,7 +984,7 @@ fn recent_tile(
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
-) -> gtk::Button {
+) -> gtk::Overlay {
     let button = gtk::Button::new();
     button.add_css_class("okp-recent-tile");
     button.set_has_frame(false);
@@ -736,6 +1000,7 @@ fn recent_tile(
     let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
     text.set_valign(gtk::Align::Center);
     text.set_hexpand(true);
+    text.set_margin_end(32);
     let title = gtk::Label::new(Some(&item.title));
     title.add_css_class("okp-recent-tile-title");
     title.set_xalign(0.0);
@@ -755,8 +1020,31 @@ fn recent_tile(
     text.append(&meta);
     row.append(&text);
     button.set_child(Some(&row));
-    connect_item_open(&button, item, surface, state, status_toast);
-    button
+    connect_item_open(
+        &button,
+        item,
+        surface.clone(),
+        Rc::clone(&state),
+        Rc::clone(&status_toast),
+    );
+
+    let wrap = gtk::Overlay::new();
+    wrap.add_css_class("okp-history-row-wrap");
+    wrap.set_child(Some(&button));
+    let remove = gtk::Button::from_icon_name("okp-window-close-symbolic");
+    remove.add_css_class("okp-history-row-remove");
+    remove.set_has_frame(false);
+    remove.set_focus_on_click(false);
+    remove.set_tooltip_text(Some("Remove from history"));
+    remove.set_halign(gtk::Align::End);
+    remove.set_valign(gtk::Align::Center);
+    remove.set_margin_end(6);
+    let source = item.source();
+    remove.connect_clicked(move |_| {
+        remove_history_source(&surface, &state, &status_toast, &source);
+    });
+    wrap.add_overlay(&remove);
+    wrap
 }
 
 /// The one thing Home offers to go back to. A film's still fills the band behind the text;
