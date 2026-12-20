@@ -180,8 +180,10 @@ pub(crate) const SHELL_CSS: &str = "
         .okp-lead.has-art progressbar.okp-lead-progress trough { background: alpha(@okp_dark_text, 0.28); }
         .okp-lead.has-art menubutton.okp-lead-more > button { background: alpha(@okp_dark_text, 0.14); color: @okp_dark_text; }
         .okp-lead.has-art menubutton.okp-lead-more > button:hover { background: alpha(@okp_dark_text, 0.24); }
+        /* Keep the action row inside the portrait canvas, including the overflow button. */
+        .okp-lead.is-narrow progressbar.okp-lead-progress trough { min-width: 96px; }
         progressbar.okp-lead-progress trough {
-            min-height: 3px; border: none; border-radius: 999px; box-shadow: none;
+            min-width: 132px; min-height: 3px; border: none; border-radius: 999px; box-shadow: none;
         }
         progressbar.okp-lead-progress progress {
             min-height: 3px; min-width: 0; margin: 0; border: none; border-radius: 999px; box-shadow: none;

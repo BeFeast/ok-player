@@ -938,7 +938,6 @@ pub(crate) fn home_lead(
         if let Some(fraction) = model.progress {
             let progress = gtk::ProgressBar::new();
             progress.add_css_class("okp-lead-progress");
-            progress.set_size_request(132, -1);
             progress.set_fraction(fraction);
             progress_column.append(&progress);
         }
