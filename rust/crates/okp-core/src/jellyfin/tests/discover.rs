@@ -588,3 +588,167 @@ fn episode_badges_follow_saved_history_in_the_open_search_without_lending_playba
         page
     );
 }
+
+#[test]
+fn movie_copies_normalize_provider_ids_merge_partial_providers_and_keep_remakes_separate() {
+    let copy_full = json!({
+        "Name": "Dune", "Id": movie(1)["Id"], "Type": "Movie", "ProductionYear": 2021,
+        "ProviderIds": {"Imdb": "tt1160419", "Tmdb": "438631"},
+        "RunTimeTicks": 93_000_000_000_u64, "Container": "mkv"
+    });
+    let copy_case_and_blank = json!({
+        "Name": "Dune", "Id": movie(2)["Id"], "Type": "Movie", "ProductionYear": 2021,
+        "ProviderIds": {"imdb": "", "TMDB": " 00438631 "},
+        "RunTimeTicks": 93_000_000_000_u64, "Container": "mp4"
+    });
+    let copy_imdb_only_missing_year_started = json!({
+        "Name": "Dune", "Id": movie(3)["Id"], "Type": "Movie",
+        "ProviderIds": {"IMDB": " TT1160419 "},
+        "RunTimeTicks": 93_000_000_000_u64,
+        "UserData": {"PlaybackPositionTicks": 12_000_000_000_u64, "LastPlayedDate": "2026-02-01T00:00:00Z"}
+    });
+    let remake_1984 = json!({
+        "Name": "Dune", "Id": movie(4)["Id"], "Type": "Movie", "ProductionYear": 1984,
+        "ProviderIds": {"Imdb": "tt0087182", "Tmdb": "841"},
+        "RunTimeTicks": 82_000_000_000_u64
+    });
+    let conflict_year_a = json!({
+        "Name": "Echo", "Id": movie(5)["Id"], "Type": "Movie", "ProductionYear": 1984,
+        "ProviderIds": {"Imdb": "tt5555555", "Tmdb": "555"}
+    });
+    let conflict_year_b = json!({
+        "Name": "Echo", "Id": movie(9)["Id"], "Type": "Movie", "ProductionYear": 2021,
+        "ProviderIds": {"Imdb": "tt5555555", "Tmdb": "555"}
+    });
+    let conflict_a = json!({
+        "Name": "Split", "Id": movie(6)["Id"], "Type": "Movie", "ProductionYear": 2025,
+        "ProviderIds": {"Imdb": "tt1111111", "Tmdb": "99"}
+    });
+    let conflict_b = json!({
+        "Name": "Split", "Id": movie(7)["Id"], "Type": "Movie", "ProductionYear": 2025,
+        "ProviderIds": {"Imdb": "tt2222222", "Tmdb": "99"}
+    });
+    let ambiguous_partial = json!({
+        "Name": "Split", "Id": movie(8)["Id"], "Type": "Movie", "ProductionYear": 2025,
+        "ProviderIds": {"Tmdb": "99"}
+    });
+    let page = |rows: Vec<Value>, offset: u32, total: u32| {
+        body(&json!({"Items": rows, "StartIndex": offset, "TotalRecordCount": total}).to_string())
+    };
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(
+            vec![
+                copy_full.clone(),
+                copy_case_and_blank,
+                remake_1984,
+                conflict_year_a,
+                conflict_year_b,
+            ],
+            0,
+            41,
+        ),
+        page(
+            vec![
+                copy_full,
+                copy_imdb_only_missing_year_started,
+                conflict_a,
+                conflict_b,
+                ambiguous_partial,
+            ],
+            36,
+            41,
+        ),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    for offset in [0, 36] {
+        request(
+            &mut client,
+            json!({"action":"movies","browse":true,"offset":offset}),
+        );
+    }
+    let all = request(&mut client, json!({"action":"discover"}));
+    assert_eq!(all["scopeCounts"]["all"], 7);
+    let items = all["items"].as_array().unwrap();
+    // All three 2021 Dune copies collapse into one card led by the started copy,
+    // with ProductionYear backfilled from the sibling copy.
+    let dune_2021 = items
+        .iter()
+        .find(|item| item["id"] == movie(3)["Id"])
+        .expect("started Dune copy should lead the grouped card");
+    assert_eq!(dune_2021["year"], 2021);
+    let copies = dune_2021["copies"].as_array().unwrap();
+    assert_eq!(copies.len(), 2);
+    assert!(copies.iter().any(|c| c["id"] == movie(1)["Id"]));
+    assert!(copies.iter().any(|c| c["id"] == movie(2)["Id"]));
+    // Distinct 1984 remake and conflicting-year pair stay separate cards.
+    assert!(items.iter().any(|item| item["id"] == movie(4)["Id"]));
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == movie(5)["Id"] && item.get("copies").is_none())
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == movie(9)["Id"] && item.get("copies").is_none())
+    );
+    // Ambiguous partial row does not merge conflicting Split groups.
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == movie(6)["Id"] && item.get("copies").is_none())
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == movie(7)["Id"] && item.get("copies").is_none())
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == movie(8)["Id"] && item.get("copies").is_none())
+    );
+    for id in 1..=9 {
+        assert!(client.catalogue.title(&format!("{id:032x}")).is_ok());
+    }
+    calls.join().unwrap();
+}
+
+#[test]
+fn lookup_groups_duplicate_movie_copies_and_keeps_all_playback_ids_authorized() {
+    let full = json!({
+        "Name": "Arrival", "Id": movie(1)["Id"], "Type": "Movie", "ProductionYear": 2016,
+        "ProviderIds": {"Imdb": "tt2543164", "Tmdb": "329865"},
+        "RunTimeTicks": 69_000_000_000_u64
+    });
+    let partial = json!({
+        "Name": "Arrival", "Id": movie(2)["Id"], "Type": "Movie", "ProductionYear": 2016,
+        "ProviderIds": {"tmdb": "329865"},
+        "RunTimeTicks": 69_000_000_000_u64,
+        "UserData": {"PlaybackPositionTicks": 6_000_000_000_u64}
+    });
+    let distinct = json!({
+        "Name": "The Arrival", "Id": movie(3)["Id"], "Type": "Movie", "ProductionYear": 1996,
+        "ProviderIds": {"Imdb": "tt0115571", "Tmdb": "10424"}
+    });
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        body(&json!({"Items":[full, partial, distinct]}).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let lookup = request(&mut client, json!({"action":"lookup","query":"Arrival"}));
+    let items = lookup["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], movie(2)["Id"]);
+    assert_eq!(items[0]["copies"].as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["copies"][0]["id"], movie(1)["Id"]);
+    assert_eq!(items[1]["id"], movie(3)["Id"]);
+    assert!(items[1].get("copies").is_none());
+    for id in 1..=3 {
+        assert!(client.catalogue.title(&format!("{id:032x}")).is_ok());
+    }
+    calls.join().unwrap();
+}
