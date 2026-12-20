@@ -62,19 +62,12 @@ extension PlayerApp {
                 jellyfinLibrary.musicSession.primaryWillResume(source)
             }
         }
-        browser.chrome.toggleMute = { [weak self] in
-            guard let client = self?.client else { return }
-            _ = client.dispatch(.setMute(muted: !client.store.snapshot.mute))
-        }
-        jellyfinLibrary.musicSession.updateVolume = { [weak self] volume in
-            guard let client = self?.client else { return }
-            if client.store.snapshot.mute { _ = client.dispatch(.setMute(muted: false)) }
-            _ = client.dispatch(.setVolume(volume: volume))
-        }
-        jellyfinLibrary.musicSession.volume = { [weak self] in
-            guard let snapshot = self?.client?.store.snapshot else { return 100 }
-            return snapshot.mute ? 0 : snapshot.volume ?? 100
-        }
+        jellyfinLibrary.musicSession.bindVolume(to: browser.chrome, snapshot: { [weak self] in
+            self?.client?.store.snapshot
+        }, dispatch: { [weak self] command in
+            guard let client = self?.client, case .accepted = client.dispatch(command) else { return false }
+            return true
+        })
         jellyfinLibrary.editViewingHistory = { [weak self] action in
             guard let client = self?.client, !client.store.privateSession else {
                 return .rejected(reason: .unavailable, message: "History is unavailable.")

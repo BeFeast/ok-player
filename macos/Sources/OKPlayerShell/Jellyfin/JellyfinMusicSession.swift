@@ -460,3 +460,24 @@ extension JellyfinLibrary {
         musicSession.resume(in: self, whenReady: whenReady)
     }
 }
+
+extension JellyfinMusicSession {
+    /// Keep the chosen level in the primary session. Only the album decoder
+    /// receives zero gain while muted, including when it opens the next song.
+    func bindVolume(to chrome: BrowserChrome, snapshot: @escaping () -> SessionSnapshot?,
+                    dispatch: @escaping (Command) -> Bool) {
+        chrome.toggleMute = {
+            guard let state = snapshot() else { return }
+            _ = dispatch(.setMute(muted: !state.mute))
+        }
+        updateVolume = { value in
+            guard let state = snapshot(), dispatch(.setVolume(volume: value)) else { return }
+            // Never expose the previous gain when editing a muted level.
+            if state.mute { _ = dispatch(.setMute(muted: false)) }
+        }
+        volume = {
+            guard let state = snapshot() else { return 100 }
+            return state.mute ? 0 : state.volume ?? 100
+        }
+    }
+}

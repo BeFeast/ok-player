@@ -6,6 +6,7 @@ import XCTest
 final class JellyfinMusicSwitchTests: XCTestCase {
     private final class Decoder: MusicDecoding {
         var starts: [Int] = []
+        var openingLevels: [Double] = []
         var stops = 0
         var commands: [[String: Any]] = []
         var replies: [(MusicSnapshot?) -> Void] = []
@@ -13,6 +14,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
 
         func open(_ stream: String, index: Int, count: Int, silent: Bool, volume: Double) {
             starts.append(index)
+            openingLevels.append(volume)
         }
 
         func stop(_ completion: @escaping () -> Void) {
@@ -72,6 +74,68 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         library.playMusic(album, from: songs[0])
         try decoder.allow("one")
         return library
+    }
+
+    func testMusicGainFollowsPrimaryMuteWithoutSeekingOrRestarting() throws {
+        let decoder = Decoder()
+        let library = try playing(decoder)
+        try decoder.answer(time: 41)
+        let chrome = BrowserChrome()
+        var primary = SessionSnapshot(volume: 100)
+        var commands: [Command] = []
+        let session = library.musicSession
+        session.bindVolume(to: chrome, snapshot: { primary }) { [weak library, weak chrome] command in
+            commands.append(command)
+            switch command {
+            case .setVolume(let level): primary.volume = level
+            case .setMute(let muted): primary.mute = muted
+            default: XCTFail("Unexpected transport command"); return false
+            }
+            chrome?.updatePlayback(primary, title: nil)
+            library?.syncMusicVolume()
+            return true
+        }
+
+        session.updateVolume?(37)
+        try decoder.answer(time: 42)
+        chrome.toggleMute()
+        try decoder.answer(time: 43)
+        XCTAssertTrue(chrome.muted)
+        XCTAssertEqual(chrome.level, 37)
+        XCTAssertFalse(library.musicPaused)
+        chrome.toggleMute()
+        try decoder.answer(time: 44)
+        XCTAssertFalse(chrome.muted)
+        XCTAssertEqual(library.musicPosition, 44)
+        XCTAssertEqual(decoder.commands.compactMap { $0["op"] as? String }, ["state", "volume", "volume", "volume"])
+        XCTAssertEqual(decoder.commands.compactMap { $0["volume"] as? Double }, [37, 0, 37])
+        XCTAssertEqual(decoder.starts, [0])
+        XCTAssertEqual(decoder.stops, 0)
+
+        chrome.toggleMute()
+        try decoder.answer(time: 45)
+        library.stepMusic(1)
+        try decoder.allow("two")
+        try decoder.answer(index: 1, time: 1)
+        XCTAssertEqual(decoder.openingLevels, [100, 0])
+        XCTAssertTrue(chrome.muted)
+        XCTAssertEqual(chrome.level, 37)
+        session.updateVolume?(0)
+        XCTAssertEqual(Array(commands.suffix(2)), [.setVolume(volume: 0), .setMute(muted: false)])
+        XCTAssertFalse(chrome.muted)
+        XCTAssertEqual(chrome.level, 0)
+        chrome.toggleMute()
+        chrome.toggleMute()
+        XCTAssertEqual(session.volume(), 0)
+        XCTAssertFalse(chrome.muted)
+        XCTAssertEqual(decoder.commands.last?["op"] as? String, "state")
+
+        primary.volume = 63
+        chrome.updatePlayback(primary, title: nil)
+        library.syncMusicVolume()
+        XCTAssertEqual(decoder.commands.last?["volume"] as? Double, 63)
+        XCTAssertEqual(chrome.level, 63)
+        XCTAssertEqual(decoder.starts, [0, 1])
     }
 
     func testReturnWaitsForPauseAndRestoresTheSameDecoderWithItsEditedQueue() throws {
