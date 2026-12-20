@@ -128,38 +128,44 @@ struct JellyfinDirectoryView: View {
         }
         VStack(alignment: .leading, spacing: 14) {
             heading
-            ScrollView {
-                if layout == .tracks {
-                    LazyVStack(spacing: 0) {
-                        ForEach(items) { node in
-                            track(node)
-                                .id(node.id)
-                                .onAppear { loadAfter(node, in: items) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    if layout == .tracks {
+                        LazyVStack(spacing: 0) {
+                            ForEach(items) { node in
+                                track(node)
+                                    .id(node.id)
+                                    .onAppear { loadAfter(node, in: items) }
+                            }
                         }
-                    }
-                    .scrollTargetLayout()
-                    .background(WindowDragBackground())
-                } else {
-                    let columns = page.listMode ? [GridItem(.flexible())] : layout.columns(width: width)
-                    LazyVGrid(columns: columns, alignment: .leading, spacing: page.listMode ? 0 : (width < 665 ? 16 : 24)) {
-                        ForEach(items) { node in
-                            DirectoryCard(library: library, page: page, node: node, ratio: layout.ratio,
-                                          copies: (node.video?.movieKey).flatMap { page.files[$0]?.count } ?? 1)
-                                .id(node.id)
-                                .onAppear { loadAfter(node, in: items) }
+                        .scrollTargetLayout()
+                        .background(WindowDragBackground())
+                    } else {
+                        let columns = page.listMode ? [GridItem(.flexible())] : layout.columns(width: width)
+                        LazyVGrid(columns: columns, alignment: .leading, spacing: page.listMode ? 0 : (width < 665 ? 16 : 24)) {
+                            ForEach(items) { node in
+                                DirectoryCard(library: library, page: page, node: node, ratio: layout.ratio,
+                                              copies: (node.video?.movieKey).flatMap { page.files[$0]?.count } ?? 1)
+                                    .id(node.id)
+                                    .onAppear { loadAfter(node, in: items) }
+                            }
                         }
+                        .scrollTargetLayout()
+                        .background(WindowDragBackground())
                     }
-                    .scrollTargetLayout()
-                    .background(WindowDragBackground())
+                    status(empty: items.isEmpty)
+                        .padding(.bottom, playingInCorner ? min(180, width * 0.36 * 9 / 16) + 56 : 20)
                 }
-                status(empty: items.isEmpty)
-                    .padding(.bottom, playingInCorner ? min(180, width * 0.36 * 9 / 16) + 56 : 20)
-            }
-            .scrollPosition(id: term.isEmpty ? $page.anchor : $page.filteredAnchor, anchor: .top)
-            .id(term.isEmpty)
-            .task(id: term.isEmpty ? nil : page.nextOffset) {
-                // Matching cards on later pages may have no visible predecessor.
-                if !term.isEmpty, page.error == nil { library.loadMore(page) }
+                .scrollPosition(id: term.isEmpty ? $page.anchor : $page.filteredAnchor, anchor: .top)
+                .onChange(of: term.isEmpty) { _, restored in
+                    if restored, let anchor = page.anchor {
+                        proxy.scrollTo(anchor, anchor: .top)
+                    }
+                }
+                .task(id: term.isEmpty ? nil : page.nextOffset) {
+                    // Matching cards on later pages may have no visible predecessor.
+                    if !term.isEmpty, page.error == nil { library.loadMore(page) }
+                }
             }
         }
         .padding(.horizontal, width < 665 ? 14 : 24).padding(.top, 6)
