@@ -153,6 +153,7 @@ struct LocalCatalogView: View {
             if let enqueue { Button("Play Next") { catalog.open(item, perform: enqueue) } }
             Button("Show Details") { catalog.select(item) }
             Button("Show in Finder") { reveal(item) }
+            Button("Copy Path") { LocalFilePath.copy(item.source) }
             if catalog.previews[item.path]?.failed == true {
                 Button("Retry Preview") { catalog.retryPreview(item) }
             }
@@ -196,12 +197,21 @@ struct LocalCatalogView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(item.title).font(.title.bold()).lineLimit(3)
                         if let year = item.year { Text(String(year)).foregroundStyle(.secondary) }
-                        Text(verbatim: item.path).font(.callout).foregroundStyle(.secondary)
-                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled).accessibilityIdentifier("catalog.path")
-                        Button("Show in Finder") { reveal(item) }
-                            .buttonStyle(.link).disabled(catalog.busy)
-                            .accessibilityIdentifier("catalog.reveal")
+                        if let path = LocalFilePath.display(item.source) {
+                            Text(verbatim: path).font(.callout).foregroundStyle(.secondary)
+                                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled).help(path)
+                                .accessibilityLabel("Path")
+                                .accessibilityValue(path)
+                                .accessibilityIdentifier("catalog.path")
+                            HStack(spacing: 14) {
+                                Button("Show in Finder") { reveal(item) }
+                                    .disabled(catalog.busy)
+                                    .accessibilityIdentifier("catalog.reveal")
+                                Button("Copy Path") { LocalFilePath.copy(item.source) }
+                                    .accessibilityIdentifier("catalog.copy-path")
+                            }.buttonStyle(.link)
+                        }
                         if let mark = catalog.mark(for: item) {
                             Text(LocalEditionText.caption(mark)).font(.callout).monospacedDigit()
                         }
