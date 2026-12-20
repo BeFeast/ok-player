@@ -124,7 +124,10 @@ impl SettingsPageBuilder {
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),
                 ));
-                page.append(&settings_jellyfin_section());
+                page.append(&settings_jellyfin_section(
+                    Rc::clone(&self.state),
+                    Rc::clone(&self.status_toast),
+                ));
                 page.append(&settings_replay_cache_section(
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),

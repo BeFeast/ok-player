@@ -31,6 +31,8 @@ enum BarGlyph {
     EyeSlash,
     /// Three dots in a row: the menu.
     More,
+    /// A speech bubble with an exclamation mark: Send Feedback.
+    Feedback,
 }
 
 /// A small line glyph in the bar's own colour, for the two icons the shipped set lacks.
@@ -75,6 +77,27 @@ fn bar_glyph(kind: BarGlyph, size: i32) -> gtk::DrawingArea {
                     cr.arc(x, 8.0, 1.25, 0.0, std::f64::consts::TAU);
                     let _ = cr.fill();
                 }
+            }
+            BarGlyph::Feedback => {
+                // Rounded speech bubble + exclamation mark.
+                cr.move_to(3.0, 3.0);
+                cr.line_to(13.0, 3.0);
+                cr.curve_to(14.0, 3.0, 14.2, 3.4, 14.2, 4.4);
+                cr.line_to(14.2, 10.2);
+                cr.curve_to(14.2, 11.2, 13.8, 11.6, 12.8, 11.6);
+                cr.line_to(6.8, 11.6);
+                cr.line_to(3.6, 14.2);
+                cr.line_to(4.2, 11.6);
+                cr.line_to(3.2, 11.6);
+                cr.curve_to(2.2, 11.6, 1.8, 11.2, 1.8, 10.2);
+                cr.line_to(1.8, 4.4);
+                cr.curve_to(1.8, 3.4, 2.2, 3.0, 3.0, 3.0);
+                let _ = cr.stroke();
+                cr.move_to(8.0, 5.2);
+                cr.line_to(8.0, 7.6);
+                let _ = cr.stroke();
+                cr.arc(8.0, 9.6, 0.75, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
             }
         }
         let _ = cr.restore();
@@ -815,6 +838,7 @@ pub(crate) struct MoreMenu {
     keep_on_top_check: gtk::Image,
     pub(crate) settings: gtk::Button,
     pub(crate) shortcuts: gtk::Button,
+    pub(crate) feedback: gtk::Button,
     pub(crate) about: gtk::Button,
 }
 
@@ -843,6 +867,7 @@ impl MoreMenu {
         let (keep_on_top, keep_on_top_check) = menu_row("Keep on top", "", true);
         let (settings, _) = menu_row("Settings…", "", true);
         let (shortcuts, _) = menu_row("Keyboard shortcuts", "", true);
+        let (feedback, _) = menu_row("Send Feedback…", "Ctrl+Shift+B", true);
         let (about, _) = menu_row("About OK Player", "", true);
         for (index, row) in [
             &open_file,
@@ -851,6 +876,7 @@ impl MoreMenu {
             &keep_on_top,
             &settings,
             &shortcuts,
+            &feedback,
             &about,
         ]
         .into_iter()
@@ -876,6 +902,7 @@ impl MoreMenu {
             keep_on_top_check,
             settings,
             shortcuts,
+            feedback,
             about,
         }
     }
@@ -912,6 +939,8 @@ pub(crate) struct TopBar {
     private_label: gtk::Label,
     pub(crate) chip: NowChip,
     pub(crate) command: Rc<CommandField>,
+    pub(crate) feedback_button: gtk::Button,
+    feedback_label: gtk::Label,
     pub(crate) more: MoreMenu,
     left: gtk::Box,
     centre: gtk::Box,
@@ -1014,6 +1043,18 @@ impl TopBar {
         search.append(&command.slot);
         search.append(&command.icon_button);
         right.append(&search);
+        let feedback_button = gtk::Button::new();
+        feedback_button.add_css_class("okp-topbar-feedback");
+        feedback_button.set_has_frame(false);
+        feedback_button.set_valign(gtk::Align::Center);
+        feedback_button.set_tooltip_text(Some("Send Feedback (Ctrl+Shift+B)"));
+        feedback_button.update_property(&[gtk::accessible::Property::Label("Send Feedback")]);
+        let feedback_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        feedback_inner.append(&bar_glyph(BarGlyph::Feedback, 15));
+        let feedback_label = gtk::Label::new(Some("Feedback"));
+        feedback_inner.append(&feedback_label);
+        feedback_button.set_child(Some(&feedback_inner));
+        right.append(&feedback_button);
         let more = MoreMenu::new();
         right.append(&more.button);
 
@@ -1073,6 +1114,8 @@ impl TopBar {
             private_label,
             chip,
             command,
+            feedback_button,
+            feedback_label,
             more,
             left,
             centre,
@@ -1134,6 +1177,26 @@ impl TopBar {
         self.command
             .icon_button
             .set_visible(field_width == 0 && !takeover);
+        let show_feedback = !takeover
+            && !tight
+            && if self.chip.is_shown() {
+                width >= 960
+            } else {
+                width >= 520
+            };
+        let show_feedback_label = show_feedback
+            && if self.chip.is_shown() {
+                width >= 1040
+            } else {
+                width >= 760
+            };
+        self.feedback_button.set_visible(show_feedback);
+        self.feedback_label.set_visible(show_feedback_label);
+        if show_feedback_label {
+            self.feedback_button.remove_css_class("is-glyph");
+        } else {
+            self.feedback_button.add_css_class("is-glyph");
+        }
         self.command.slot.set_hexpand(takeover);
         let request = if takeover { -1 } else { field_width };
         if self.command.slot.width_request() != request {

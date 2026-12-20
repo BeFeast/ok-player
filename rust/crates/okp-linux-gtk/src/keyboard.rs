@@ -331,10 +331,17 @@ pub(crate) fn connect_keyboard(
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::CloseMedia) => {
+                let leave_now_playing =
+                    should_leave_now_playing(surface.widget().can_target(), surface.page.get());
                 let closed = close_current_media(&state, &status_toast);
+                if leave_now_playing {
+                    drop_parked_music_lane(&state);
+                    surface.set_music_queue_open(false);
+                    surface.show_music();
+                }
                 if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                     eprintln!(
-                        "interaction: keyboard=close-media closed={closed} focus={}",
+                        "interaction: keyboard=close-media closed={closed} now_playing={leave_now_playing} focus={}",
                         keyboard_focus_label(&shortcut_window)
                     );
                 }
@@ -409,6 +416,13 @@ pub(crate) fn connect_keyboard(
             // Windowed, Escape steps back to the browse page the video was opened from.
             Some(ShortcutAction::EscapeFullscreen) if browse_from_video(&shortcut_window) => {
                 log_keyboard_interaction("browse");
+                glib::Propagation::Stop
+            }
+            Some(ShortcutAction::EscapeFullscreen)
+                if should_leave_now_playing(surface.widget().can_target(), surface.page.get()) =>
+            {
+                surface.set_music_queue_open(false);
+                surface.show_music();
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::OpenSettings) => {
@@ -605,9 +619,40 @@ fn connect_termination_signals(window: &gtk::ApplicationWindow) {
     });
 }
 
+fn should_leave_now_playing(surface_visible: bool, page: IdlePage) -> bool {
+    surface_visible && page == IdlePage::NowPlaying
+}
+
+fn drop_parked_music_lane(state: &Rc<RefCell<PlayerState>>) {
+    let mut state = state.borrow_mut();
+    if state.lanes.parked_lane() == Some(okp_core::media_lanes::MediaLane::Music) {
+        state.lanes.drop_parked();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_media_from_now_playing_leaves_now_playing_and_clears_music_lane() {
+        assert!(should_leave_now_playing(true, IdlePage::NowPlaying));
+        assert!(!should_leave_now_playing(false, IdlePage::NowPlaying));
+        assert!(!should_leave_now_playing(true, IdlePage::Music));
+
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        state
+            .borrow_mut()
+            .lanes
+            .started(okp_core::media_lanes::MediaLane::Music, None);
+        assert!(state.borrow().lanes.is_loaded());
+
+        clear_loaded_media_state(&state);
+        assert!(
+            !state.borrow().lanes.is_loaded(),
+            "closing media must mark the active lane unloaded so Now Playing clears immediately"
+        );
+    }
 
     #[test]
     fn a_shortcut_hint_names_the_key_that_is_bound_and_nothing_when_none_is() {

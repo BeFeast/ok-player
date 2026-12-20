@@ -566,6 +566,36 @@ pub(crate) const SHELL_CSS: &str = "
         /* Only its glyph, where the word has no room: a round button of the same height. */
         button.okp-topbar-private.is-glyph { min-width: 26px; padding: 0 5px; }
 
+        button.okp-topbar-feedback {
+            min-height: 28px;
+            padding: 0 11px;
+            border: 1px solid transparent;
+            border-radius: 999px;
+            box-shadow: none;
+            font-size: 12.5px;
+            font-weight: 700;
+            transition: background-color 120ms ease, border-color 120ms ease;
+        }
+        .is-light button.okp-topbar-feedback {
+            background: alpha(@okp_light_accent, 0.13);
+            border-color: alpha(@okp_light_accent, 0.28);
+            color: @okp_light_link;
+        }
+        .is-dark button.okp-topbar-feedback {
+            background: alpha(@okp_dark_accent, 0.20);
+            border-color: alpha(@okp_dark_accent, 0.36);
+            color: @okp_dark_accent;
+        }
+        .is-light button.okp-topbar-feedback:hover {
+            background: alpha(@okp_light_accent, 0.22);
+            border-color: alpha(@okp_light_accent, 0.45);
+        }
+        .is-dark button.okp-topbar-feedback:hover {
+            background: alpha(@okp_dark_accent, 0.30);
+            border-color: alpha(@okp_dark_accent, 0.55);
+        }
+        button.okp-topbar-feedback.is-glyph { min-width: 28px; padding: 0 6px; }
+
         .okp-now-chip {
             min-height: 32px;
             padding: 2px 4px 2px 4px;
@@ -897,6 +927,61 @@ pub(crate) const SHELL_CSS: &str = "
         .is-dark button.yt-button.yt-tab.is-selected { background: transparent; color: @okp_dark_text; border-bottom-color: @okp_dark_accent; }
         .is-dark .yt-actions button.yt-button.yt-play { background: @okp_dark_accent; color: @okp_dark_on_accent; }
         .is-dark .yt-actions button.yt-button.yt-play:hover { background: @okp_dark_accent_hover; }
+
+        /* Video top-bar X-Ray and Feedback pills + X-Ray side drawer. */
+        button.okp-player-xray-button, button.okp-player-feedback-button {
+            min-height: 28px;
+            padding: 0 11px;
+            margin-end: 6px;
+            border-radius: 999px;
+            border: 1px solid rgba(255, 255, 255, 0.24);
+            background: rgba(16, 20, 28, 0.62);
+            color: #f4f7fb;
+            font-size: 12px;
+            font-weight: 700;
+            box-shadow: none;
+            transition: background-color 120ms ease, border-color 120ms ease;
+        }
+        button.okp-player-xray-button:hover, button.okp-player-feedback-button:hover {
+            background: rgba(34, 44, 62, 0.85);
+            border-color: rgba(255, 255, 255, 0.45);
+        }
+        .okp-xray-panel {
+            padding: 14px;
+            border-radius: 14px;
+            background: rgba(14, 18, 25, 0.90);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            color: #eef2f7;
+            box-shadow: 0 12px 34px rgba(0, 0, 0, 0.48);
+        }
+        .okp-xray-badge {
+            padding: 2px 7px;
+            border-radius: 5px;
+            background: @okp_dark_accent;
+            color: @okp_dark_on_accent;
+            font-size: 10px;
+            font-weight: 800;
+            letter-spacing: 0.08em;
+        }
+        .okp-xray-title { font-size: 14px; font-weight: 700; color: #ffffff; }
+        .okp-xray-section { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; color: rgba(235, 240, 248, 0.58); margin-top: 4px; }
+        .okp-xray-status { font-size: 12.5px; color: rgba(235, 240, 248, 0.72); }
+        button.okp-xray-actor-row, button.okp-xray-chapter-row {
+            padding: 6px 8px;
+            border-radius: 8px;
+            background: rgba(255, 255, 255, 0.05);
+            border: none;
+            box-shadow: none;
+            color: #eef2f7;
+        }
+        button.okp-xray-actor-row:hover, button.okp-xray-chapter-row:hover {
+            background: rgba(255, 255, 255, 0.12);
+        }
+        .okp-xray-avatar { border-radius: 8px; background: rgba(255, 255, 255, 0.08); }
+        .okp-xray-actor-name { font-size: 13px; font-weight: 600; color: #ffffff; }
+        .okp-xray-actor-role { font-size: 11.5px; color: rgba(235, 240, 248, 0.65); }
+        .okp-xray-credits { padding: 4px 8px 6px 50px; }
+        .okp-xray-credit-item { font-size: 12px; color: rgba(235, 240, 248, 0.88); }
 ";
 
 #[cfg(test)]

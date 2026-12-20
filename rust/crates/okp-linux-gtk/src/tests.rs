@@ -356,6 +356,24 @@ fn floating_volume_readout_rect_centers_above_slider_at_wide_and_compact_widths(
 }
 
 #[test]
+fn volume_readout_anchor_tracks_thumb_center_and_top_edge() {
+    let unity = volume::VolumeState::new(volume::UNITY_VOLUME);
+    let low = volume::VolumeState::new(20.0);
+    let (low_x, low_y) = volume_readout_anchor(122.0, 30.0, low);
+    let (unity_x, unity_y) = volume_readout_anchor(122.0, 30.0, unity);
+    assert!(
+        unity_x > 61.0,
+        "100% volume thumb sits right of track midpoint (got {unity_x})"
+    );
+    assert!(
+        unity_x > low_x,
+        "anchor must follow the thumb horizontally (low={low_x}, unity={unity_x})"
+    );
+    assert_eq!(low_y, 8.0);
+    assert_eq!(unity_y, 8.0);
+}
+
+#[test]
 fn floating_volume_css_pins_capsule_geometry_motion_and_state_colors() {
     let css = include_str!("css.rs");
     for required in [

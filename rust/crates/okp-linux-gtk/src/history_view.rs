@@ -593,6 +593,9 @@ impl EmptySurface {
             if !matches!(self.page.get(), IdlePage::Music | IdlePage::NowPlaying) {
                 self.show_music();
             }
+        } else if was && !music_owns && !music_parked && self.page.get() == IdlePage::NowPlaying {
+            self.set_music_queue_open(false);
+            self.show_music();
         }
         let parked_video = parked_video.filter(|_| music_owns);
         self.return_swaps_lanes.set(parked_video.is_some());

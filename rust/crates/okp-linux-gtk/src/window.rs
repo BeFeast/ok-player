@@ -162,6 +162,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         state.karaoke = karaoke::ShellKaraoke::from_settings(&state.settings);
         state.signed_appimage = crate::signed_appimage::AppImageUpdates::detect();
         let external_cookies = state.settings.youtube_external_cookies();
+        state
+            .replay_cache
+            .set_youtube_cookies(external_cookies.as_ref());
         state.url_resolver.set_external_cookies(external_cookies);
         state.url_resolver.enable_managed_tools();
         state.url_resolver.enable_guest_start();
@@ -435,6 +438,13 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             let ctrl_only = modifiers.contains(gdk::ModifierType::CONTROL_MASK)
                 && !modifiers.contains(gdk::ModifierType::ALT_MASK)
                 && !modifiers.contains(gdk::ModifierType::SUPER_MASK);
+            if ctrl_only
+                && modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                && matches!(key, gdk::Key::b | gdk::Key::B)
+            {
+                crate::feedback::open(&cmd_window, &cmd_state);
+                return glib::Propagation::Stop;
+            }
             if ctrl_only && matches!(key, gdk::Key::k | gdk::Key::K) {
                 if !cmd_surface.widget().can_target() {
                     cmd_surface.open_browse(
@@ -498,6 +508,72 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     );
     let media_state_overlay =
         MediaStateOverlay::new(&window, Rc::clone(&state), Rc::clone(&status_toast));
+    let xray_overlay = crate::xray::XRayOverlay::new(
+        Rc::clone(&state),
+        Rc::clone(&chrome),
+        Rc::clone(&status_toast),
+    );
+    {
+        let xray_toggle = Rc::clone(&xray_overlay);
+        window_chrome.xray_button.connect_clicked(move |_| {
+            xray_toggle.toggle();
+        });
+    }
+    {
+        let fb_win = window.clone();
+        let fb_state = Rc::clone(&state);
+        window_chrome.feedback_button.connect_clicked(move |_| {
+            crate::feedback::open(&fb_win, &fb_state);
+        });
+    }
+    {
+        let xray_keys = gtk::EventControllerKey::new();
+        xray_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let xray_for_key = Rc::clone(&xray_overlay);
+        xray_keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let ctrl_shift = modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                && modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                && !modifiers.contains(gdk::ModifierType::ALT_MASK)
+                && !modifiers.contains(gdk::ModifierType::SUPER_MASK);
+            if ctrl_shift && matches!(key, gdk::Key::j | gdk::Key::J) {
+                xray_for_key.toggle();
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::Escape && xray_for_key.is_visible() {
+                xray_for_key.hide();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(xray_keys);
+    }
+    {
+        let xray_weak = Rc::downgrade(&xray_overlay);
+        let btn_weak = window_chrome.xray_button.downgrade();
+        let state_ref = Rc::clone(&state);
+        glib::timeout_add_local(Duration::from_millis(450), move || {
+            let (Some(xray), Some(btn)) = (xray_weak.upgrade(), btn_weak.upgrade()) else {
+                return glib::ControlFlow::Break;
+            };
+            let (url, pos) = {
+                let st = state_ref.borrow();
+                (
+                    st.current_url.clone(),
+                    st.mpv
+                        .as_ref()
+                        .and_then(|m| m.observed_playback_state().time_pos),
+                )
+            };
+            let available = url
+                .as_deref()
+                .is_some_and(okp_core::jellyfin::is_direct_play);
+            if btn.is_visible() != available {
+                btn.set_visible(available);
+            }
+            xray.sync_source(url.as_deref(), pos);
+            glib::ControlFlow::Continue
+        });
+    }
     chrome.set_child(&control_bar);
     for widget in window_chrome.auto_hide_widgets() {
         chrome.add_linked_motion_widget(widget);
@@ -546,6 +622,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     // the non-modal error card captures input; paused/loading leave the canvas usable.
     overlay.add_overlay(media_state_overlay.widget());
     overlay.add_overlay(window_chrome.widget());
+    overlay.add_overlay(&xray_overlay.revealer);
     overlay.add_overlay(chrome.widget());
     overlay.add_overlay(&controls.up_next_revealer);
     controls
@@ -1940,6 +2017,23 @@ pub(crate) fn build_player_window_chrome(
     connect_player_window_drag(&drag_zone, window);
     bar.append(&drag_zone);
 
+    let xray_button = gtk::Button::with_label("X-Ray");
+    xray_button.add_css_class("okp-player-xray-button");
+    xray_button.add_css_class("okp-top-chrome-motion");
+    xray_button.set_has_frame(false);
+    xray_button.set_valign(gtk::Align::Center);
+    xray_button.set_tooltip_text(Some("X-Ray: Cast & Scenes (Ctrl+Shift+J)"));
+    xray_button.set_visible(false);
+    bar.append(&xray_button);
+
+    let feedback_button = gtk::Button::with_label("Feedback");
+    feedback_button.add_css_class("okp-player-feedback-button");
+    feedback_button.add_css_class("okp-top-chrome-motion");
+    feedback_button.set_has_frame(false);
+    feedback_button.set_valign(gtk::Align::Center);
+    feedback_button.set_tooltip_text(Some("Send Feedback (Ctrl+Shift+B)"));
+    bar.append(&feedback_button);
+
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     controls.add_css_class("okp-player-window-controls");
     controls.set_halign(gtk::Align::End);
@@ -2004,12 +2098,16 @@ pub(crate) fn build_player_window_chrome(
             transient_controls.upcast(),
             browse_button.clone().upcast(),
             title_box.clone().upcast(),
+            xray_button.clone().upcast(),
+            feedback_button.clone().upcast(),
         ],
         persistent_widgets: Vec::new(),
         bar,
         drag_zone,
         controls,
         browse_button,
+        xray_button,
+        feedback_button,
         title_box,
         title_label,
         detail_label,
@@ -3384,6 +3482,7 @@ pub(crate) fn build_empty_surface(
     stack.add_named(&music.now_page, Some("now"));
     let library = crate::jellyfin_view::LibrarySurface::new(Rc::clone(&state));
     library.set_status_toast(Rc::clone(&status_toast));
+    state.borrow_mut().library = Rc::downgrade(&library);
     stack.add_named(&library.page, Some("library"));
     let youtube = youtube_view::YoutubeView::new(window, &state, Rc::clone(&status_toast));
     state.borrow_mut().youtube = Rc::downgrade(&youtube);
@@ -3650,6 +3749,20 @@ pub(crate) fn build_empty_surface(
                 Rc::clone(&key_toast),
                 Some(SettingsPage::Shortcuts),
             );
+        });
+    }
+    {
+        let fb_parent = window.clone();
+        let fb_state = Rc::clone(&state);
+        top_bar.feedback_button.connect_clicked(move |_| {
+            crate::feedback::open(&fb_parent, &fb_state);
+        });
+    }
+    {
+        let fb_parent = window.clone();
+        let fb_state = Rc::clone(&state);
+        top_bar.more.feedback.connect_clicked(move |_| {
+            crate::feedback::open(&fb_parent, &fb_state);
         });
     }
     {

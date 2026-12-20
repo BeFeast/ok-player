@@ -144,6 +144,7 @@ mod vaapi_probe;
 mod video_redraw;
 mod window;
 mod window_frame;
+mod xray;
 mod youtube_signin;
 mod youtube_view;
 pub(crate) use about::*;
@@ -355,6 +356,7 @@ impl DerefMut for ShellUrlResolver {
 #[derive(Default)]
 struct PlayerState {
     youtube: std::rc::Weak<youtube_view::YoutubeView>,
+    library: std::rc::Weak<jellyfin_view::LibrarySurface>,
     mpv: Option<Mpv>,
     renderer_mode: LinuxRendererMode,
     /// Watches the running engine for the hardware-decode stall of issue #675.
@@ -1116,6 +1118,10 @@ struct PlayerWindowChrome {
     controls: gtk::Box,
     /// Leaves the video for the browse pages while it keeps playing.
     browse_button: gtk::Button,
+    /// Toggles the X-Ray (In Focus) cast/scene panel during Jellyfin playback.
+    xray_button: gtk::Button,
+    /// Opens the Feedback dialog during playback.
+    feedback_button: gtk::Button,
     title_box: gtk::Box,
     title_label: gtk::Label,
     detail_label: gtk::Label,

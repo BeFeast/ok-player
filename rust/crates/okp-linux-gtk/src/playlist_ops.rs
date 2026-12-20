@@ -166,7 +166,9 @@ fn apply_endfile_diagnostic(
 /// Return to idle: nothing is open and Up Next is empty.
 pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
     retire_loaded_media(state);
-    state.borrow_mut().playlist.closed();
+    let mut state = state.borrow_mut();
+    state.playlist.closed();
+    state.lanes.set_loaded(false);
 }
 
 /// Retire the open source but keep Up Next as it is (the file went to Trash). No folder

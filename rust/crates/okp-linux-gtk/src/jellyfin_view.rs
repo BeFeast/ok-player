@@ -40,6 +40,8 @@ fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
             EPISODE_COVER_HEIGHT,
             "okp-video-x-generic-symbolic",
         )
+    } else if matches!(kind, "Photo") {
+        (COVER_WIDTH, COVER_HEIGHT, "okp-camera-photo-symbolic")
     } else if entry["folder"] == true {
         (COVER_WIDTH, COVER_HEIGHT, "okp-document-open-symbolic")
     } else {
@@ -177,7 +179,9 @@ pub(crate) enum EntryAction {
     Video(String),
     /// A song under a music library album: Direct Play in the Music lane.
     Song,
-    /// Nothing this client can play (photos, books, unsupported rows).
+    /// A photo in a Jellyfin folder/photo library: opens in the built-in photo viewer.
+    Photo,
+    /// Nothing this client can play (books, unsupported rows).
     None,
 }
 
@@ -190,6 +194,9 @@ pub(crate) fn entry_action(entry: &Value, in_music_album: bool) -> EntryAction {
     }
     if in_music_album && entry["kind"] == "Audio" {
         return EntryAction::Song;
+    }
+    if entry["kind"] == "Photo" {
+        return EntryAction::Photo;
     }
     EntryAction::None
 }
@@ -377,6 +384,7 @@ pub(crate) struct LibrarySurface {
     /// The connected browser: one toolbar on the page gutter above the grid.
     toolbar: LibraryToolbar,
     browse_stack: gtk::Stack,
+    details_box: gtk::Box,
     narrow: Cell<bool>,
     /// "This computer" is the page shown instead of a collection.
     showing_computer: Cell<bool>,
@@ -390,6 +398,7 @@ pub(crate) struct LibrarySurface {
     epoch: Cell<u64>,
     restored: Cell<bool>,
     silent_restoring: Cell<bool>,
+    show_adult: Cell<bool>,
     pending_collection: RefCell<Option<String>>,
     on_played: RefCell<Option<PlayedHandler>>,
     on_home_movies: RefCell<Option<HomeMoviesHandler>>,
@@ -555,6 +564,15 @@ impl LibrarySurface {
         let computer_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         computer_page.add_css_class("okp-library-computer");
         computer_page.append(&computer_card);
+        let details_box = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        details_box.add_css_class("okp-library-details");
+        let details_scroller = gtk::ScrolledWindow::new();
+        details_scroller.add_css_class("okp-music-scroller");
+        details_scroller.set_hexpand(true);
+        details_scroller.set_vexpand(true);
+        details_scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
+        details_scroller.set_child(Some(&details_box));
+
         let browse_stack = gtk::Stack::new();
         browse_stack.set_hhomogeneous(false);
         browse_stack.set_vhomogeneous(false);
@@ -562,6 +580,7 @@ impl LibrarySurface {
         browse_stack.set_vexpand(true);
         browse_stack.add_named(&main, Some("grid"));
         browse_stack.add_named(&computer_page, Some("computer"));
+        browse_stack.add_named(&details_scroller, Some("details"));
         browser.append(&browse_stack);
         content.add_named(&browser, Some("browse"));
 
@@ -597,6 +616,7 @@ impl LibrarySurface {
             computer_title,
             toolbar,
             browse_stack,
+            details_box,
             narrow: Cell::new(false),
             showing_computer: Cell::new(false),
             on_open_music: RefCell::new(None),
@@ -608,6 +628,7 @@ impl LibrarySurface {
             epoch: Cell::new(0),
             restored: Cell::new(false),
             silent_restoring: Cell::new(false),
+            show_adult: Cell::new(false),
             pending_collection: RefCell::new(None),
             on_played: RefCell::new(None),
             on_home_movies: RefCell::new(None),
@@ -656,6 +677,17 @@ impl LibrarySurface {
                 me.quick_connect();
             }
         });
+        {
+            let me = Rc::downgrade(&surface);
+            surface
+                .toolbar
+                .account_show_adult
+                .connect_clicked(move |_| {
+                    if let Some(me) = me.upgrade() {
+                        me.set_show_adult(!me.show_adult());
+                    }
+                });
+        }
         for sign_out in [
             &surface.toolbar.picker_sign_out,
             &surface.toolbar.account_sign_out,
@@ -1328,6 +1360,33 @@ impl LibrarySurface {
         ));
     }
 
+    /// Whether adult-labelled Jellyfin libraries and items are shown for this session.
+    pub(crate) fn show_adult(&self) -> bool {
+        self.show_adult.get()
+    }
+
+    /// Whether a Jellyfin user session is currently signed in.
+    pub(crate) fn is_signed_in(&self) -> bool {
+        self.model.borrow().user.is_some()
+    }
+
+    /// Update the per-session adult-content visibility policy and reload libraries immediately.
+    pub(crate) fn set_show_adult(&self, enabled: bool) {
+        let was = self.show_adult.replace(enabled);
+        self.toolbar.set_show_adult(enabled);
+        if was == enabled {
+            return;
+        }
+        if was && !enabled {
+            crate::music_lane::retire_jellyfin(&self.state);
+        }
+        let user = self.model.borrow().user.clone();
+        if let Some(user) = user {
+            self.epoch.set(self.epoch.get() + 1);
+            self.apply_visibility_mode(user, false, false);
+        }
+    }
+
     /// Apply the content policy, then load the libraries. Required after every sign-in.
     fn apply_visibility(&self, user: String, remember: bool) {
         self.apply_visibility_mode(user, remember, false);
@@ -1335,12 +1394,7 @@ impl LibrarySurface {
 
     fn apply_visibility_mode(&self, user: String, remember: bool, quiet: bool) {
         let private = self.state.borrow().private_session;
-        let mut request = json!({
-            "action":"visibility","show_adult":false,"private_libraries":[],"libraries":true,
-        });
-        if private {
-            request["private_session"] = Value::Bool(true);
-        }
+        let request = visibility_request(self.show_adult.get(), private);
         let epoch = self.epoch.get();
         self.send(request, move |me, reply| {
             if me.epoch.get() != epoch {
@@ -1418,6 +1472,8 @@ impl LibrarySurface {
         self.pending_collection.borrow_mut().take();
         self.restored.set(false);
         self.silent_restoring.set(false);
+        self.show_adult.set(false);
+        self.toolbar.set_show_adult(false);
         self.showing_computer.set(false);
         self.browse_stack.set_visible_child_name("grid");
         self.toolbar.set_account("");
@@ -1916,6 +1972,7 @@ impl LibrarySurface {
             picture.set_widget_name(&id);
             if let Some(texture) = self.model.borrow().textures.get(&id) {
                 picture.set_paintable(Some(texture));
+                icon.set_visible(false);
             }
             thumb.add_overlay(&picture);
             thumb.set_measure_overlay(&picture, false);
@@ -2042,6 +2099,7 @@ impl LibrarySurface {
             cover.set_widget_name(&id);
             if let Some(texture) = self.model.borrow().textures.get(&id) {
                 cover.set_paintable(Some(texture));
+                ph_icon.set_visible(false);
             }
         }
         cover_overlay.add_overlay(&cover);
@@ -2102,6 +2160,7 @@ impl LibrarySurface {
                 .collect::<Vec<_>>()
                 .join(", "),
             (EntryAction::Open, _) => entry["kind"].as_str().unwrap_or("Folder").to_owned(),
+            (EntryAction::Photo, _) => "Photo".to_owned(),
             (_, Some(year)) => year.to_string(),
             _ => String::new(),
         };
@@ -2143,11 +2202,489 @@ impl LibrarySurface {
             let Some(me) = me.upgrade() else { return };
             match &action {
                 EntryAction::Open => me.open_folder(&entry),
-                EntryAction::Video(id) => me.play_video_with_resume(id.clone(), None, resume_at),
+                EntryAction::Video(id) => me.open_details(entry.clone(), id.clone(), resume_at),
                 EntryAction::Song => me.play_song(&entry),
+                EntryAction::Photo => me.open_photo(&entry),
                 EntryAction::None => {}
             }
         });
+    }
+
+    fn open_details(&self, entry: Value, id: String, resume_at: f64) {
+        while let Some(child) = self.details_box.first_child() {
+            self.details_box.remove(&child);
+        }
+        let epoch = self.epoch.get().wrapping_add(1);
+        self.epoch.set(epoch);
+        self.browse_stack.set_visible_child_name("details");
+
+        let back_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let back_btn = gtk::Button::with_label("← Back to Library");
+        back_btn.add_css_class("okp-library-secondary-btn");
+        back_btn.set_has_frame(false);
+        let me_back = self.me.borrow().clone();
+        back_btn.connect_clicked(move |_| {
+            if let Some(me) = me_back.upgrade() {
+                me.browse_stack.set_visible_child_name("grid");
+            }
+        });
+        back_row.append(&back_btn);
+        self.details_box.append(&back_row);
+
+        let hero = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+        hero.add_css_class("okp-library-details-hero");
+        let poster = gtk::Picture::new();
+        poster.add_css_class("okp-library-cover");
+        poster.set_size_request(180, 270);
+        poster.set_content_fit(gtk::ContentFit::Cover);
+        poster.set_can_shrink(true);
+        poster.set_valign(gtk::Align::Start);
+        let entry_id = entry["id"].as_str().unwrap_or(&id);
+        let poster_tex = {
+            let model = self.model.borrow();
+            model
+                .textures
+                .get(entry_id)
+                .or_else(|| model.textures.get(&id))
+                .cloned()
+        };
+        if let Some(tex) = poster_tex {
+            poster.set_paintable(Some(&tex));
+        }
+        hero.append(&poster);
+
+        let info = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        info.set_hexpand(true);
+        info.set_valign(gtk::Align::Start);
+        let title = gtk::Label::new(Some(entry_title(&entry)));
+        title.add_css_class("okp-library-details-title");
+        title.set_xalign(0.0);
+        title.set_wrap(true);
+        title.set_selectable(true);
+        info.append(&title);
+
+        let mut meta_parts = Vec::new();
+        if let Some(year) = entry_year(&entry) {
+            meta_parts.push(year.to_string());
+        }
+        if let Some(dur) = entry["video"]["duration"]
+            .as_f64()
+            .or_else(|| entry["duration"].as_f64())
+            .filter(|d| *d > 0.0)
+        {
+            let mins = (dur / 60.0).round() as u64;
+            if mins >= 60 {
+                meta_parts.push(format!("{}h {}m", mins / 60, mins % 60));
+            } else if mins > 0 {
+                meta_parts.push(format!("{mins}m"));
+            }
+        }
+        let meta_label = gtk::Label::new(Some(&meta_parts.join("  ·  ")));
+        meta_label.add_css_class("okp-library-row-meta");
+        meta_label.set_xalign(0.0);
+        meta_label.set_wrap(true);
+        meta_label.set_visible(!meta_parts.is_empty());
+        info.append(&meta_label);
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let play_text = if resume_at > 1.0 {
+            format!(
+                "Resume  {}",
+                okp_core::music_library::format_clock(resume_at)
+            )
+        } else {
+            "Play".to_owned()
+        };
+        let play_btn = gtk::Button::with_label(&play_text);
+        play_btn.add_css_class("okp-library-primary-btn");
+        play_btn.set_has_frame(false);
+        {
+            let me_play = self.me.borrow().clone();
+            let vid = id.clone();
+            play_btn.connect_clicked(move |_| {
+                if let Some(me) = me_play.upgrade() {
+                    me.play_video_with_resume(vid.clone(), None, resume_at);
+                }
+            });
+        }
+        actions.append(&play_btn);
+        if resume_at > 1.0 {
+            let restart_btn = gtk::Button::with_label("Play from beginning");
+            restart_btn.add_css_class("okp-library-secondary-btn");
+            restart_btn.set_has_frame(false);
+            let me_restart = self.me.borrow().clone();
+            let vid = id.clone();
+            restart_btn.connect_clicked(move |_| {
+                if let Some(me) = me_restart.upgrade() {
+                    me.play_video_with_resume(vid.clone(), None, 0.0);
+                }
+            });
+            actions.append(&restart_btn);
+        }
+        info.append(&actions);
+
+        let overview_text = entry["overview"]
+            .as_str()
+            .or_else(|| entry["video"]["overview"].as_str())
+            .unwrap_or("")
+            .trim();
+        if !overview_text.is_empty() {
+            let overview = gtk::Label::new(Some(overview_text));
+            overview.add_css_class("okp-library-details-overview");
+            overview.set_xalign(0.0);
+            overview.set_wrap(true);
+            overview.set_selectable(true);
+            overview.set_max_width_chars(78);
+            info.append(&overview);
+        }
+
+        let extra_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        let loading_lbl = gtk::Label::new(Some("Loading cast, ratings and chapters…"));
+        loading_lbl.add_css_class("okp-library-row-meta");
+        loading_lbl.set_xalign(0.0);
+        extra_box.append(&loading_lbl);
+        info.append(&extra_box);
+
+        hero.append(&info);
+        self.details_box.append(&hero);
+
+        let vid_for_chapters = id.clone();
+        let meta_for_reply = meta_label.clone();
+        let meta_base = meta_parts;
+        self.send(json!({"action":"details","id":id}), move |me, reply| {
+            if me.epoch.get() != epoch {
+                return;
+            }
+            while let Some(child) = extra_box.first_child() {
+                extra_box.remove(&child);
+            }
+            let Some(details) = reply.get("details").filter(|v| v.is_object()) else {
+                return;
+            };
+            let mut full_meta = meta_base.clone();
+            if let Some(cert) = details["certificate"].as_str().filter(|s| !s.is_empty()) {
+                full_meta.push(cert.to_owned());
+            }
+            if let Some(score) = details["community"].as_f64() {
+                full_meta.push(format!("★ {:.1}", score));
+            }
+            if let Some(critic) = details["critic"].as_f64() {
+                full_meta.push(format!("Critics {:.0}%", critic));
+            }
+            if let Some(dir) = details["director"].as_str().filter(|s| !s.is_empty()) {
+                full_meta.push(format!("Director: {dir}"));
+            }
+            if !full_meta.is_empty() {
+                meta_for_reply.set_text(&full_meta.join("  ·  "));
+                meta_for_reply.set_visible(true);
+            }
+
+            if let Some(links) = details["links"].as_array().filter(|a| !a.is_empty()) {
+                let link_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                for link in links {
+                    if let (Some(name), Some(url)) = (link["name"].as_str(), link["url"].as_str()) {
+                        let btn = gtk::LinkButton::with_label(url, name);
+                        btn.add_css_class("okp-library-secondary-btn");
+                        link_row.append(&btn);
+                    }
+                }
+                extra_box.append(&link_row);
+            }
+
+            let detail_key = details["key"].as_str().map(str::to_owned);
+            if let Some(cast) = details["cast"].as_array().filter(|a| !a.is_empty()) {
+                let hdr = gtk::Label::new(Some("Cast"));
+                hdr.add_css_class("okp-library-details-section");
+                hdr.set_xalign(0.0);
+                extra_box.append(&hdr);
+
+                let flow = gtk::FlowBox::new();
+                flow.set_selection_mode(gtk::SelectionMode::None);
+                flow.set_column_spacing(12);
+                flow.set_row_spacing(10);
+                flow.set_min_children_per_line(1);
+                flow.set_max_children_per_line(6);
+                for (idx, actor) in cast.iter().take(12).enumerate() {
+                    let name = actor["name"].as_str().unwrap_or("").trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let role = actor["role"].as_str().unwrap_or("").trim();
+                    let card = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    card.add_css_class("okp-library-cast-card");
+                    card.set_size_request(190, -1);
+                    let pic = gtk::Picture::new();
+                    pic.add_css_class("okp-library-cast-avatar");
+                    pic.set_size_request(44, 44);
+                    pic.set_content_fit(gtk::ContentFit::Cover);
+                    pic.set_can_shrink(true);
+                    card.append(&pic);
+                    let txt = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                    txt.set_valign(gtk::Align::Center);
+                    txt.set_hexpand(true);
+                    let n_lbl = gtk::Label::new(Some(name));
+                    n_lbl.add_css_class("okp-library-row-title");
+                    n_lbl.set_xalign(0.0);
+                    n_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    txt.append(&n_lbl);
+                    if !role.is_empty() {
+                        let r_lbl = gtk::Label::new(Some(role));
+                        r_lbl.add_css_class("okp-library-row-meta");
+                        r_lbl.set_xalign(0.0);
+                        r_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                        txt.append(&r_lbl);
+                    }
+                    card.append(&txt);
+                    flow.insert(&card, -1);
+
+                    if let Some(key) = detail_key.clone() {
+                        let (ptx, prx) = std::sync::mpsc::channel::<Option<String>>();
+                        std::thread::spawn(move || {
+                            let _ = ptx.send(okp_core::jellyfin::focus_portrait(&key, idx));
+                        });
+                        let pic_weak = pic.downgrade();
+                        glib::timeout_add_local(Duration::from_millis(40), move || {
+                            match prx.try_recv() {
+                                Ok(Some(encoded)) => {
+                                    if let Some(p) = pic_weak.upgrade() {
+                                        let bytes = glib::base64_decode(&encoded);
+                                        if let Ok(tex) = gdk::Texture::from_bytes(
+                                            &glib::Bytes::from_owned(bytes),
+                                        ) {
+                                            p.set_paintable(Some(&tex));
+                                        }
+                                    }
+                                    glib::ControlFlow::Break
+                                }
+                                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    glib::ControlFlow::Break
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    glib::ControlFlow::Continue
+                                }
+                            }
+                        });
+                    }
+                }
+                extra_box.append(&flow);
+            }
+
+            if let Some(chapters) = details["chapters"].as_array().filter(|a| !a.is_empty()) {
+                let hdr = gtk::Label::new(Some("Chapters"));
+                hdr.add_css_class("okp-library-details-section");
+                hdr.set_xalign(0.0);
+                extra_box.append(&hdr);
+                let ch_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                for ch in chapters.iter().take(24) {
+                    let cname = ch["name"].as_str().unwrap_or("Chapter");
+                    let start = ch["startSeconds"].as_f64().unwrap_or(0.0);
+                    let btn = gtk::Button::with_label(&format!(
+                        "{}   {}",
+                        okp_core::music_library::format_clock(start),
+                        cname
+                    ));
+                    btn.add_css_class("okp-library-secondary-btn");
+                    btn.set_has_frame(false);
+                    btn.set_halign(gtk::Align::Start);
+                    let me_ch = me.me.borrow().clone();
+                    let vid = vid_for_chapters.clone();
+                    btn.connect_clicked(move |_| {
+                        if let Some(me) = me_ch.upgrade() {
+                            me.play_video_with_resume(vid.clone(), None, start);
+                        }
+                    });
+                    ch_box.append(&btn);
+                }
+                extra_box.append(&ch_box);
+            }
+        });
+    }
+
+    fn open_photo(&self, entry: &Value) {
+        let Some(clicked_id) = entry["id"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let photos: Vec<(String, String)> = {
+            let model = self.model.borrow();
+            let source = model
+                .path
+                .last()
+                .map(|f| f.entries.as_slice())
+                .unwrap_or(&[]);
+            arrange_entries(source, &model.filter, model.sort)
+                .into_iter()
+                .filter(|row| row["kind"] == "Photo")
+                .filter_map(|row| {
+                    let id = row["id"].as_str()?.to_owned();
+                    let title = entry_title(&row).to_owned();
+                    Some((id, title))
+                })
+                .collect()
+        };
+        let photos = if photos.is_empty() {
+            vec![(clicked_id.clone(), entry_title(entry).to_owned())]
+        } else {
+            photos
+        };
+        let start_idx = photos
+            .iter()
+            .position(|(id, _)| id == &clicked_id)
+            .unwrap_or(0);
+
+        let win = gtk::Window::builder()
+            .title(photos[start_idx].1.as_str())
+            .default_width(960)
+            .default_height(720)
+            .modal(false)
+            .build();
+        if let Some(parent) = self
+            .page
+            .root()
+            .and_then(|r| r.downcast::<gtk::Window>().ok())
+        {
+            win.set_transient_for(Some(&parent));
+        }
+
+        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        header.set_margin_top(10);
+        header.set_margin_bottom(10);
+        header.set_margin_start(14);
+        header.set_margin_end(14);
+        let title_label = gtk::Label::new(Some(&photos[start_idx].1));
+        title_label.set_xalign(0.0);
+        title_label.set_hexpand(true);
+        title_label.set_ellipsize(pango::EllipsizeMode::End);
+        header.append(&title_label);
+        let counter_label = gtk::Label::new(None);
+        counter_label.add_css_class("okp-library-row-meta");
+        header.append(&counter_label);
+        let prev_btn = gtk::Button::with_label("Previous");
+        let next_btn = gtk::Button::with_label("Next");
+        let close_btn = gtk::Button::with_label("Close");
+        header.append(&prev_btn);
+        header.append(&next_btn);
+        header.append(&close_btn);
+        vbox.append(&header);
+
+        let picture = gtk::Picture::new();
+        picture.set_hexpand(true);
+        picture.set_vexpand(true);
+        picture.set_can_shrink(true);
+        picture.set_content_fit(gtk::ContentFit::Contain);
+        vbox.append(&picture);
+        win.set_child(Some(&vbox));
+
+        let idx = Rc::new(Cell::new(start_idx));
+        let photos = Rc::new(photos);
+        let me_weak = self.me.borrow().clone();
+        let refresh: Rc<dyn Fn()> = {
+            let idx = Rc::clone(&idx);
+            let photos = Rc::clone(&photos);
+            let win = win.clone();
+            let title_label = title_label.clone();
+            let counter_label = counter_label.clone();
+            let prev_btn = prev_btn.clone();
+            let next_btn = next_btn.clone();
+            let picture = picture.clone();
+            let me_weak = me_weak.clone();
+            Rc::new(move || {
+                let i = idx.get();
+                let (id, title) = &photos[i];
+                win.set_title(Some(title));
+                title_label.set_text(title);
+                counter_label.set_text(&format!("{} / {}", i + 1, photos.len()));
+                prev_btn.set_sensitive(i > 0);
+                next_btn.set_sensitive(i + 1 < photos.len());
+                if let Some(me) = me_weak.upgrade() {
+                    if let Some(tex) = me.model.borrow().textures.get(id).cloned() {
+                        picture.set_paintable(Some(&tex));
+                    } else {
+                        picture.set_paintable(gtk::gdk::Paintable::NONE);
+                        let pic = picture.clone();
+                        let want_id = id.clone();
+                        me.send(
+                            json!({"action":"artworks","ids":[want_id]}),
+                            move |me, reply| {
+                                if let Some(encoded) = reply["images"][&want_id].as_str() {
+                                    let bytes = glib::base64_decode(encoded);
+                                    if let Ok(tex) =
+                                        gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
+                                    {
+                                        me.model
+                                            .borrow_mut()
+                                            .textures
+                                            .insert(want_id.clone(), tex.clone());
+                                        pic.set_paintable(Some(&tex));
+                                    }
+                                }
+                            },
+                        );
+                    }
+                }
+            })
+        };
+        refresh();
+
+        {
+            let idx = Rc::clone(&idx);
+            let refresh = Rc::clone(&refresh);
+            prev_btn.connect_clicked(move |_| {
+                let i = idx.get();
+                if i > 0 {
+                    idx.set(i - 1);
+                    refresh();
+                }
+            });
+        }
+        {
+            let idx = Rc::clone(&idx);
+            let photos = Rc::clone(&photos);
+            let refresh = Rc::clone(&refresh);
+            next_btn.connect_clicked(move |_| {
+                let i = idx.get();
+                if i + 1 < photos.len() {
+                    idx.set(i + 1);
+                    refresh();
+                }
+            });
+        }
+        {
+            let win = win.clone();
+            close_btn.connect_clicked(move |_| win.close());
+        }
+        let keys = gtk::EventControllerKey::new();
+        {
+            let win = win.clone();
+            let idx = Rc::clone(&idx);
+            let photos = Rc::clone(&photos);
+            let refresh = Rc::clone(&refresh);
+            keys.connect_key_pressed(move |_, key, _, _| match key {
+                gdk::Key::Escape => {
+                    win.close();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Left => {
+                    let i = idx.get();
+                    if i > 0 {
+                        idx.set(i - 1);
+                        refresh();
+                    }
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Right => {
+                    let i = idx.get();
+                    if i + 1 < photos.len() {
+                        idx.set(i + 1);
+                        refresh();
+                    }
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            });
+        }
+        win.add_controller(keys);
+        win.present();
     }
 
     fn play_video_with_resume(&self, id: String, version: Option<String>, resume_at: f64) {
@@ -2390,6 +2927,17 @@ impl LibrarySurface {
         while let Some(widget) = child {
             if let Some(picture) = find_picture(&widget, id) {
                 picture.set_paintable(Some(texture));
+                if let Some(overlay) = picture
+                    .parent()
+                    .and_then(|p| p.downcast::<gtk::Overlay>().ok())
+                    && let Some(base) = overlay.child()
+                {
+                    if let Some(inner) = base.first_child() {
+                        inner.set_visible(false);
+                    } else {
+                        base.set_visible(false);
+                    }
+                }
             }
             child = widget.next_sibling();
         }
@@ -2485,6 +3033,8 @@ pub(crate) struct LibraryToolbar {
     sort_checks: Vec<(LibrarySort, gtk::Image)>,
     account_button: gtk::MenuButton,
     account_label: gtk::Label,
+    pub(crate) account_show_adult: gtk::Button,
+    account_show_adult_check: gtk::Image,
     pub(crate) account_sign_out: gtk::Button,
     buttons: RefCell<Vec<(String, gtk::Button)>>,
 }
@@ -2641,6 +3191,9 @@ impl LibraryToolbar {
         account_label.set_ellipsize(pango::EllipsizeMode::End);
         account_label.set_max_width_chars(30);
         account_list.append(&account_label);
+        let (account_show_adult, account_show_adult_check) =
+            crate::top_bar::menu_row("Show adult content", "", true);
+        account_list.append(&account_show_adult);
         let (account_sign_out, _) = crate::top_bar::menu_row("Sign Out", "", false);
         account_list.append(&account_sign_out);
         account_popover.set_child(Some(&account_list));
@@ -2674,10 +3227,16 @@ impl LibraryToolbar {
             sort_checks,
             account_button,
             account_label,
+            account_show_adult,
+            account_show_adult_check,
             account_sign_out,
             buttons: RefCell::new(Vec::new()),
         };
-        for row in [&toolbar.picker_sign_out, &toolbar.account_sign_out] {
+        for row in [
+            &toolbar.picker_sign_out,
+            &toolbar.account_show_adult,
+            &toolbar.account_sign_out,
+        ] {
             let pickers = [toolbar.picker.clone(), toolbar.account_button.clone()];
             row.connect_clicked(move |_| {
                 for picker in &pickers {
@@ -2699,6 +3258,11 @@ impl LibraryToolbar {
         };
         self.account_label.set_text(&text);
         self.picker_account.set_text(&text);
+    }
+
+    fn set_show_adult(&self, enabled: bool) {
+        self.account_show_adult_check
+            .set_opacity(if enabled { 1.0 } else { 0.0 });
     }
 
     /// Mark the view on screen; `None` hides the choice.
@@ -3014,6 +3578,19 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-idle-canvas.is-dark button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text_muted; }
         .okp-idle-canvas.is-light button.okp-library-secondary-btn:hover { background: alpha(@okp_light_text, 0.05); color: @okp_light_text; }
         .okp-idle-canvas.is-dark button.okp-library-secondary-btn:hover { background: alpha(@okp_dark_text, 0.07); color: @okp_dark_text; }
+        .okp-library-details { padding: 8px 24px 32px 24px; }
+        .okp-library-details-title { font-size: 24px; font-weight: 700; }
+        .okp-library-details-overview { font-size: 14px; line-height: 1.45; }
+        .okp-library-details-section { font-size: 14px; font-weight: 700; margin-top: 6px; }
+        .okp-library-cast-card { padding: 6px 8px; border-radius: 10px; }
+        .okp-idle-canvas.is-light .okp-library-cast-card { background: alpha(@okp_light_text, 0.04); }
+        .okp-idle-canvas.is-dark .okp-library-cast-card { background: alpha(@okp_dark_text, 0.06); }
+        .okp-library-cast-avatar { border-radius: 8px; }
+        button.okp-library-primary-btn { min-height: 36px; padding: 0 18px; border-radius: 999px; font-size: 13.5px; font-weight: 700; border: none; box-shadow: none; }
+        .okp-idle-canvas.is-light button.okp-library-primary-btn { background: @okp_light_accent; color: @okp_light_on_accent; }
+        .okp-idle-canvas.is-dark button.okp-library-primary-btn { background: @okp_dark_accent; color: @okp_dark_on_accent; }
+        .okp-idle-canvas.is-light button.okp-library-primary-btn:hover { background: @okp_light_accent_hover; }
+        .okp-idle-canvas.is-dark button.okp-library-primary-btn:hover { background: @okp_dark_accent_hover; }
         button.okp-library-primary-btn { min-height: 36px; padding: 0 18px; border: none; border-radius: 10px; font-size: 13.5px; font-weight: 600; box-shadow: none; transition: background-color 140ms ease, opacity 140ms ease; }
         .okp-idle-canvas.is-light button.okp-library-primary-btn { background: @okp_light_accent; color: @okp_light_on_accent; }
         .okp-idle-canvas.is-dark button.okp-library-primary-btn { background: @okp_dark_accent; color: @okp_dark_on_accent; }
@@ -3028,6 +3605,19 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-idle-canvas.is-dark .okp-library-input:focus-within { border-color: @okp_dark_focus; }
         .okp-library-connecting { padding: 32px; }
 ";
+
+fn visibility_request(show_adult: bool, private: bool) -> Value {
+    let mut request = json!({
+        "action": "visibility",
+        "show_adult": show_adult,
+        "private_libraries": [],
+        "libraries": true,
+    });
+    if private {
+        request["private_session"] = Value::Bool(true);
+    }
+    request
+}
 
 #[cfg(test)]
 mod tests {
@@ -3194,6 +3784,10 @@ mod tests {
         assert_eq!(entry_action(&rows[3], true), EntryAction::Song);
         // A song outside a music album has no Music grant to play from.
         assert_eq!(entry_action(&rows[3], false), EntryAction::None);
+        assert_eq!(
+            entry_action(&json!({"id":"p1","kind":"Photo","artwork":true}), false),
+            EntryAction::Photo
+        );
         assert!(is_music_collection(&json!({"collection":"Music"})));
     }
 
@@ -3205,5 +3799,18 @@ mod tests {
         assert_eq!(resume["browse"], true);
         assert_eq!(recent["action"], "recent");
         assert_eq!(recent["browse"], true);
+    }
+
+    #[test]
+    fn visibility_request_carries_adult_and_private_flags() {
+        let default = visibility_request(false, false);
+        assert_eq!(default["action"], "visibility");
+        assert_eq!(default["show_adult"], false);
+        assert_eq!(default["libraries"], true);
+        assert!(default.get("private_session").is_none());
+
+        let adult_private = visibility_request(true, true);
+        assert_eq!(adult_private["show_adult"], true);
+        assert_eq!(adult_private["private_session"], true);
     }
 }

@@ -2014,7 +2014,10 @@ pub(crate) fn settings_private_session_row(
     row
 }
 
-pub(crate) fn settings_jellyfin_section() -> gtk::Box {
+pub(crate) fn settings_jellyfin_section(
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Box {
     let section = settings_section("Jellyfin");
     let detail = gtk::Label::new(Some(
         "Connect your Jellyfin media server in the Library tab for Direct Play movies, series and music.",
@@ -2027,6 +2030,13 @@ pub(crate) fn settings_jellyfin_section() -> gtk::Box {
     section.append(&detail);
 
     let saved_server = crate::jellyfin_view::LibrarySurface::saved_session_server();
+    let (signed_in, show_adult) = {
+        let library = state.borrow().library.upgrade();
+        (
+            library.as_ref().is_some_and(|lib| lib.is_signed_in()),
+            library.as_ref().is_some_and(|lib| lib.show_adult()),
+        )
+    };
     let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     status_row.add_css_class("okp-settings-row");
     let status_name = gtk::Label::new(Some("Session"));
@@ -2036,7 +2046,7 @@ pub(crate) fn settings_jellyfin_section() -> gtk::Box {
     status_row.append(&status_name);
 
     let pill = gtk::Label::new(None);
-    if saved_server.is_some() {
+    if saved_server.is_some() || signed_in {
         crate::integration::set_integration_state_pill(&pill, "Connected", IntegrationStatus::Good);
     } else {
         crate::integration::set_integration_state_pill(
@@ -2053,6 +2063,51 @@ pub(crate) fn settings_jellyfin_section() -> gtk::Box {
         "Server",
         saved_server.as_deref().unwrap_or("Sign in from Library"),
     ));
+
+    let adult_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    adult_row.add_css_class("okp-settings-switch-row");
+    let adult_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    adult_text.set_hexpand(true);
+    let adult_label = gtk::Label::new(Some("Show adult content"));
+    adult_label.add_css_class("okp-info-label");
+    adult_label.set_xalign(0.0);
+    adult_text.append(&adult_label);
+    let can_toggle = signed_in || saved_server.is_some();
+    let adult_detail = gtk::Label::new(Some(if can_toggle {
+        "Off by default each session. Applies immediately to Jellyfin Library and Search."
+    } else {
+        "Sign in to Jellyfin in Library to enable this for one session."
+    }));
+    adult_detail.add_css_class("okp-update-status");
+    adult_detail.set_xalign(0.0);
+    adult_detail.set_width_chars(1);
+    adult_detail.set_max_width_chars(50);
+    adult_detail.set_wrap(true);
+    adult_text.append(&adult_detail);
+    adult_row.append(&adult_text);
+
+    let adult_toggle = settings_switch_button(show_adult, "Show adult content");
+    adult_toggle.set_sensitive(can_toggle);
+    let adult_state = Rc::clone(&state);
+    let adult_toast = Rc::clone(&status_toast);
+    adult_toggle.connect_clicked(move |button| {
+        let requested = !button.has_css_class("is-active");
+        let applied = if let Some(library) = adult_state.borrow().library.upgrade() {
+            library.set_show_adult(requested);
+            library.show_adult()
+        } else {
+            false
+        };
+        set_settings_switch_active(button, applied);
+        adult_toast.show(if applied {
+            "Showing adult Jellyfin content for this session"
+        } else {
+            "Hiding adult Jellyfin content"
+        });
+    });
+    adult_row.append(&adult_toggle);
+    section.append(&adult_row);
+
     section
 }
 
@@ -2150,11 +2205,14 @@ pub(crate) fn settings_replay_cache_section(
     status_label.set_xalign(0.0);
     status_label.set_hexpand(true);
     status_label.set_width_chars(1);
-    status_label.set_ellipsize(pango::EllipsizeMode::End);
+    status_label.set_wrap(true);
+    status_label.set_wrap_mode(pango::WrapMode::WordChar);
+    status_label.set_tooltip_text(Some(&status));
     status_row.append(&status_label);
 
     let cancel_button = gtk::Button::with_label("Cancel");
     cancel_button.add_css_class("okp-settings-button");
+    cancel_button.set_valign(gtk::Align::Center);
     cancel_button.set_sensitive(downloading);
     let cancel_state = Rc::clone(&state);
     let cancel_toast = Rc::clone(&status_toast);
@@ -2167,6 +2225,7 @@ pub(crate) fn settings_replay_cache_section(
 
     let clear_button = gtk::Button::with_label("Clear cache");
     clear_button.add_css_class("okp-settings-button");
+    clear_button.set_valign(gtk::Align::Center);
     let clear_state = Rc::clone(&state);
     let clear_toast = Rc::clone(&status_toast);
     clear_button.connect_clicked(move |_| clear_replay_cache(&clear_state, &clear_toast));
@@ -2192,6 +2251,7 @@ pub(crate) fn settings_replay_cache_section(
             )
         };
         status_label.set_text(&status);
+        status_label.set_tooltip_text(Some(&status));
         cancel_button.set_sensitive(downloading);
         glib::ControlFlow::Continue
     });
@@ -2201,6 +2261,7 @@ pub(crate) fn settings_replay_cache_section(
 
 pub(crate) fn sync_youtube_access_settings(state: &mut PlayerState) {
     let cookies = state.settings.youtube_external_cookies();
+    state.replay_cache.set_youtube_cookies(cookies.as_ref());
     state.url_resolver.set_external_cookies(cookies);
 }
 

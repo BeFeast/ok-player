@@ -496,7 +496,6 @@ pub(crate) struct VolumeControl {
     readout_input: gtk::Entry,
     readout_pill: gtk::Box,
     readout_host: Rc<RefCell<Option<gtk::Overlay>>>,
-    readout_bar: Rc<RefCell<Option<gtk::Widget>>>,
     #[allow(clippy::type_complexity)]
     readout_rect: Rc<Cell<Option<(i32, i32, i32, i32)>>>,
     readout_tick_active: Rc<Cell<bool>>,
@@ -641,7 +640,6 @@ impl VolumeControl {
             readout_input,
             readout_pill,
             readout_host: Rc::new(RefCell::new(None)),
-            readout_bar: Rc::new(RefCell::new(None)),
             readout_rect: Rc::new(Cell::new(None)),
             readout_tick_active: Rc::new(Cell::new(false)),
             capsule,
@@ -676,12 +674,11 @@ impl VolumeControl {
     pub(crate) fn attach_readout_overlay(
         &self,
         host: &gtk::Overlay,
-        osc_bar: &impl IsA<gtk::Widget>,
+        _osc_bar: &impl IsA<gtk::Widget>,
     ) {
         host.add_overlay(&self.readout_pill);
         host.set_measure_overlay(&self.readout_pill, false);
         *self.readout_host.borrow_mut() = Some(host.clone());
-        *self.readout_bar.borrow_mut() = Some(osc_bar.clone().upcast());
         let target_pill = self.readout_pill.clone();
         let positioned = self.clone();
         host.connect_get_child_position(move |overlay, widget| {
@@ -707,18 +704,14 @@ impl VolumeControl {
         let host_w = host.width();
         let host_h = host.height();
         let track_w = self.track_stack.width();
+        let track_h = self.track_stack.height();
         if host_w <= 0 || host_h <= 0 || track_w <= 0 {
             return None;
         }
-        let anchor = gtk::graphene::Point::new(track_w as f32 / 2.0, 0.0);
+        let (anchor_x, anchor_y) =
+            volume_readout_anchor(f64::from(track_w), f64::from(track_h), self.model.get());
+        let anchor = gtk::graphene::Point::new(anchor_x as f32, anchor_y as f32);
         let pos = self.track_stack.compute_point(host, &anchor)?;
-        let bar_top_y = self
-            .readout_bar
-            .borrow()
-            .as_ref()
-            .and_then(|bar| bar.compute_bounds(host))
-            .map(|bounds| f64::from(bounds.y()))
-            .unwrap_or_else(|| f64::from(pos.y()));
         let (_, pill_w, _, _) = self.readout_pill.measure(gtk::Orientation::Horizontal, -1);
         let (_, pill_h, _, _) = self
             .readout_pill
@@ -729,7 +722,7 @@ impl VolumeControl {
             host_w,
             host_h,
             f64::from(pos.x()),
-            bar_top_y,
+            f64::from(pos.y()),
             pill_w,
             pill_h,
         );
@@ -751,6 +744,9 @@ impl VolumeControl {
     pub(crate) fn queue_draw(&self) {
         self.wick.queue_draw();
         self.track.queue_draw();
+        if self.readout_pill.is_visible() {
+            self.position_readout_pill();
+        }
     }
 
     pub(crate) fn sync_level(&self, level: f64) {
@@ -1219,6 +1215,9 @@ impl VolumeControl {
         set_state_class(&self.readout_pill, "is-boosted", model.is_boosted());
         self.wick.queue_draw();
         self.track.queue_draw();
+        if self.readout_pill.is_visible() {
+            self.position_readout_pill();
+        }
 
         let value_text = model.readout();
         self.scale.update_property(&[
@@ -1446,6 +1445,18 @@ fn volume_track_geometry(width: f64) -> volume::TrackGeometry {
 /// Where the drawn level fill ends on a track `width` px wide: the thumb centre.
 pub(crate) fn volume_fill_end(width: f64, state: volume::VolumeState) -> f64 {
     volume_track_geometry(width).x_for_level(state.level())
+}
+
+/// Anchor point inside `track_stack` for the floating volume readout pill:
+/// horizontally centered over the thumb, vertically at the thumb's top edge.
+pub(crate) fn volume_readout_anchor(
+    track_w: f64,
+    track_h: f64,
+    state: volume::VolumeState,
+) -> (f64, f64) {
+    let thumb_x = volume_fill_end(track_w, state);
+    let thumb_top_y = ((track_h - f64::from(VOLUME_THUMB_SIZE)) / 2.0).max(0.0);
+    (thumb_x, thumb_top_y)
 }
 
 /// The thumb gizmo GtkRange draws inside its trough.

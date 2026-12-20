@@ -252,38 +252,81 @@ pub(crate) struct CompletedReplayDownload {
 /// last fallback. Without `js_runtime`, try the plain run then alternative
 /// clients. Non-YouTube URLs probe once with no extra steps. No step uses
 /// cookies, a sign-in or a web-view token: a replay is a public copy.
+#[cfg(test)]
 fn probe_attempts(url: &str, js_runtime: &[String]) -> Vec<Vec<String>> {
+    probe_attempts_with_cookies(url, js_runtime, &[])
+}
+
+fn probe_attempts_with_cookies(
+    url: &str,
+    js_runtime: &[String],
+    cookie_args: &[String],
+) -> Vec<Vec<String>> {
     if !is_youtube_url(url) {
         return vec![Vec::new()];
     }
-    if js_runtime.is_empty() {
-        return vec![Vec::new(), alternative_clients_args()];
+    let mut attempts = if js_runtime.is_empty() {
+        vec![Vec::new(), alternative_clients_args()]
+    } else {
+        vec![
+            js_runtime.to_vec(),
+            js_runtime
+                .iter()
+                .cloned()
+                .chain(alternative_clients_args())
+                .collect(),
+            Vec::new(),
+        ]
+    };
+    if !cookie_args.is_empty() {
+        // Fallback when YouTube gates the viewer's IP behind a bot-check wall:
+        // availability is still checked strictly after the probe so non-public,
+        // unlisted, private, or members-only videos are never cached.
+        attempts.push(
+            js_runtime
+                .iter()
+                .cloned()
+                .chain(cookie_args.iter().cloned())
+                .collect(),
+        );
     }
-    vec![
-        js_runtime.to_vec(),
-        js_runtime
-            .iter()
-            .cloned()
-            .chain(alternative_clients_args())
-            .collect(),
-        Vec::new(),
-    ]
+    attempts
 }
 
-/// Probe `request` through [`probe_attempts`] and return the classification
+/// Probe `request` through [`probe_attempts_with_cookies`] and return the classification
 /// with the options of the attempt that answered, which the download reuses.
 fn probe_with_access_steps(
     executable: &Path,
     request: &MediaDownloadRequest,
     js_runtime: &[String],
+    cookie_args: &[String],
     control: &Arc<DownloadControl>,
 ) -> Result<(ProbeResult, Vec<String>), MediaDownloadOutcome> {
-    let attempts = probe_attempts(&request.source_url, js_runtime);
+    let is_youtube = is_youtube_url(&request.source_url);
+    let attempts = probe_attempts_with_cookies(&request.source_url, js_runtime, cookie_args);
     let count = attempts.len();
     let mut last_exit = None;
+    let mut fallback_without_availability: Option<(ProbeResult, Vec<String>)> = None;
     for extra in attempts {
         match probe_source(executable, request, &extra, control) {
-            Ok(probe) => return Ok((probe, extra)),
+            Ok(probe) => {
+                // Alternative YouTube player clients (e.g. embedded/TV clients) can return
+                // metadata without an `availability` field; keep walking remaining steps
+                // (such as configured YouTube cookies) so a public video still resolves
+                // `availability: "public"` instead of being falsely rejected as private.
+                if is_youtube
+                    && request.purpose == DownloadPurpose::ReplayCache
+                    && !probe.playlist
+                    && !probe.live
+                    && probe.availability.is_none()
+                {
+                    if fallback_without_availability.is_none() {
+                        fallback_without_availability = Some((probe, extra));
+                    }
+                    continue;
+                }
+                return Ok((probe, extra));
+            }
             Err(ProcessFailure::Cancelled) => return Err(MediaDownloadOutcome::Cancelled),
             Err(ProcessFailure::ToolUnavailable) => {
                 return Err(MediaDownloadOutcome::Failed {
@@ -310,6 +353,9 @@ fn probe_with_access_steps(
             }
         }
     }
+    if let Some(fallback) = fallback_without_availability {
+        return Ok(fallback);
+    }
     let status = last_exit.map_or_else(|| "no result".to_owned(), |status| status.to_string());
     Err(MediaDownloadOutcome::Failed {
         message: format!("{PROBE_FAILED_PREFIX} with {status} after {count} access step(s)."),
@@ -329,7 +375,16 @@ pub(crate) fn run_yt_dlp_download(
     notify: &Notify,
 ) -> MediaDownloadOutcome {
     match run_yt_dlp_download_inner(
-        job_id, request, executable, js_runtime, control, events, notify, None, None,
+        job_id,
+        request,
+        executable,
+        js_runtime,
+        &[],
+        control,
+        events,
+        notify,
+        None,
+        None,
     ) {
         Ok(inner) => MediaDownloadOutcome::Completed(inner.media),
         Err(outcome) => outcome,
@@ -339,12 +394,40 @@ pub(crate) fn run_yt_dlp_download(
 /// Probe, download, structurally verify, and fingerprint a Replay Cache item
 /// off the session thread. When `cached_probe` is `Some`, reuses the saved
 /// probe and access steps without re-running `--dump-single-json`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_yt_dlp_replay_download(
     job_id: DownloadJobId,
     request: &MediaDownloadRequest,
     executable: &Path,
     js_runtime: &[String],
+    control: &Arc<DownloadControl>,
+    events: &Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
+    notify: &Notify,
+    cached_probe: Option<&CachedReplayProbe>,
+    probe_out: &Arc<Mutex<Option<CachedReplayProbe>>>,
+) -> Result<CompletedReplayDownload, MediaDownloadOutcome> {
+    run_yt_dlp_replay_download_with_cookies(
+        job_id,
+        request,
+        executable,
+        js_runtime,
+        &[],
+        control,
+        events,
+        notify,
+        cached_probe,
+        probe_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_yt_dlp_replay_download_with_cookies(
+    job_id: DownloadJobId,
+    request: &MediaDownloadRequest,
+    executable: &Path,
+    js_runtime: &[String],
+    cookie_args: &[String],
     control: &Arc<DownloadControl>,
     events: &Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
     notify: &Notify,
@@ -362,6 +445,7 @@ pub(crate) fn run_yt_dlp_replay_download(
         request,
         executable,
         js_runtime,
+        cookie_args,
         control,
         events,
         notify,
@@ -640,6 +724,7 @@ fn run_yt_dlp_download_inner(
     request: &MediaDownloadRequest,
     executable: &Path,
     js_runtime: &[String],
+    cookie_args: &[String],
     control: &Arc<DownloadControl>,
     events: &Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
     notify: &Notify,
@@ -671,21 +756,26 @@ fn run_yt_dlp_download_inner(
     let (probe, access) = match cached_probe {
         Some(cached) => (cached.probe.clone(), cached.access.clone()),
         None => {
-            let (probe, access) =
-                match probe_with_access_steps(executable, request, js_runtime, control) {
-                    Ok(result) => {
-                        if is_replay {
-                            okp_core::open_trace::mark("replay download probe ok");
-                        }
-                        result
+            let (probe, access) = match probe_with_access_steps(
+                executable,
+                request,
+                js_runtime,
+                cookie_args,
+                control,
+            ) {
+                Ok(result) => {
+                    if is_replay {
+                        okp_core::open_trace::mark("replay download probe ok");
                     }
-                    Err(outcome) => {
-                        if is_replay && !matches!(outcome, MediaDownloadOutcome::Cancelled) {
-                            okp_core::open_trace::mark("replay download probe failed");
-                        }
-                        return Err(outcome);
+                    result
+                }
+                Err(outcome) => {
+                    if is_replay && !matches!(outcome, MediaDownloadOutcome::Cancelled) {
+                        okp_core::open_trace::mark("replay download probe failed");
                     }
-                };
+                    return Err(outcome);
+                }
+            };
             if let Some(slot) = probe_out {
                 *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     Some(CachedReplayProbe {
@@ -2569,6 +2659,21 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/media.mp4"
 
         let non_yt = probe_attempts("https://cdn.example.test/clip.mp4", &js);
         assert_eq!(non_yt, vec![Vec::<String>::new()]);
+
+        let cookies = vec!["--cookies".to_owned(), "/tmp/cookies.txt".to_owned()];
+        let yt_with_cookies = probe_attempts_with_cookies(
+            "https://www.youtube.com/watch?v=fixture0001",
+            &js,
+            &cookies,
+        );
+        assert_eq!(yt_with_cookies.len(), 4);
+        assert_eq!(
+            yt_with_cookies[3],
+            [js.as_slice(), cookies.as_slice()].concat()
+        );
+        let non_yt_with_cookies =
+            probe_attempts_with_cookies("https://cdn.example.test/clip.mp4", &js, &cookies);
+        assert_eq!(non_yt_with_cookies, vec![Vec::<String>::new()]);
     }
 
     #[test]
