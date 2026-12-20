@@ -1157,15 +1157,17 @@ impl SessionUrlResolver {
                                 Ok(managed_tools::UpdateOutcome::Installed { .. })
                             );
                             if installed && let Some(executable) = tool.installed() {
-                                if tool.spec().name == "deno" {
+                                // A warm-up that cannot start only costs the
+                                // first open its slow first run.
+                                let _ = if tool.spec().name == "deno" {
                                     managed_tools::warm_up_deno(
                                         &executable,
                                         deno_dir_ref,
                                         Duration::from_secs(30),
-                                    );
+                                    )
                                 } else {
-                                    managed_tools::warm_up(&executable, Duration::from_secs(120));
-                                }
+                                    managed_tools::warm_up(&executable, Duration::from_secs(120))
+                                };
                             }
                         });
                     }
@@ -3543,10 +3545,11 @@ fn warm_tools_and_standby(
                 }
                 if *is_deno {
                     if let Some(dir) = deno_dir {
-                        managed_tools::warm_up_deno(exe, Some(dir), Duration::from_secs(30));
+                        let _ =
+                            managed_tools::warm_up_deno(exe, Some(dir), Duration::from_secs(30));
                     }
                 } else if standby_key.is_none() {
-                    managed_tools::warm_up(exe, Duration::from_secs(30));
+                    let _ = managed_tools::warm_up(exe, Duration::from_secs(30));
                 }
             });
         }
