@@ -232,7 +232,6 @@ final class JellyfinLibrary {
     @ObservationIgnored private var sessionStore: JellyfinSessionStore?
     @ObservationIgnored private var sessionGeneration = 0
     @ObservationIgnored private var usingSavedLogin = false
-    @ObservationIgnored private var inheritedPrivateLogin = false
     @ObservationIgnored private var pendingSignInWrites = 0
 
     var server = ""
@@ -1596,20 +1595,16 @@ final class JellyfinLibrary {
     func signOut() {
         // Cancelling Quick Connect also uses logout but does not remove a saved hint.
         let discard = !privateSession && (user != nil || restoring || canForgetSignIn)
-        // The saved profile belongs to the regular session. Leaving it in
-        // Private must not silently revoke that device on the server.
-        let detach = privateSession && inheritedPrivateLogin && usingSavedLogin
         if discard { hintCache()?.clear() }
         reset()
         if discard { forgetSignIn() }
-        send(["action": detach ? "disconnect" : "logout"]) { _ in }
+        send(["action": "logout"]) { _ in }
     }
 
     private func reset() {
         sessionGeneration += 1
         restoring = false
         usingSavedLogin = false
-        inheritedPrivateLogin = false
         canRetryRestore = false
         needsFreshLogin = false
         sessionNotice = nil
@@ -1913,18 +1908,14 @@ extension JellyfinLibrary {
     func observePlayback(_ snapshot: SessionSnapshot, privateSession guest: Bool, batch: EventBatch? = nil) {
         if guest != privateSession {
             privateSession = guest
-            if let user, !previewing, guest || inheritedPrivateLogin || sessionStore == nil {
-                // An open profile can keep its in-memory connection. Rebuild
-                // visibility without history, reporting or Keychain access in
-                // Private, and restore its regular policy on the way back.
-                inheritedPrivateLogin = guest
+            if let user, !previewing, sessionStore == nil {
                 genre = ""
                 scope = .all
                 shelf = .home
                 applyVisibility(false, user: user)
             } else if sessionStore != nil {
-                // Never let an unfinished restore enter Private or a login
-                // created there leak into the regular profile.
+                // Detach even a fully restored account before entering Private.
+                // Only the regular profile can read and reverify its grant.
                 reset()
                 send(["action": "disconnect"]) { _ in }
                 server = ""
