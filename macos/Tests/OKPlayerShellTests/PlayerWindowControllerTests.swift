@@ -536,6 +536,34 @@ final class PlayerWindowControllerTests: XCTestCase {
         XCTAssertEqual(contentFrame, fit)
     }
 
+    func testBrowserResizeKeepsSeparateVideoAndHomeFrames() {
+        controller.verificationWorkArea = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        controller.sessionChanged(playing(wide))
+        let movie = CGRect(x: 90, y: 100, width: 640, height: 408)
+        window.setFrame(movie, display: false)
+        controller.windowDidEndLiveResize()
+        controller.setLibraryVisible(true, title: "Continue")
+        XCTAssertEqual(window.frame, movie)
+
+        let browser = CGRect(x: 40, y: 50, width: 980, height: 720)
+        window.setFrame(browser, display: false)
+        controller.windowDidEndLiveResize()
+        for page in ["History", "Library"] {
+            controller.setLibraryVisible(true, title: page)
+            controller.sessionChanged(playing(wide))
+            XCTAssertEqual(window.frame, browser)
+        }
+        controller.setLibraryVisible(false)
+        XCTAssertEqual(window.frame, movie)
+        controller.sessionChanged(playing(nil))
+        rules.fits = [CGRect(x: 80, y: 90, width: 800, height: 498)]
+        controller.sessionChanged(playing(wide))
+        XCTAssertTrue(rules.fits.isEmpty)
+        XCTAssertEqual(window.frame, movie)
+        controller.sessionChanged(SessionSnapshot())
+        XCTAssertEqual(window.frame, browser)
+    }
+
     func testSameEditionHasNewJellyfinRoutesButOnlyChangingEditionOrAccountRefits() {
         controller.verificationWorkArea = CGRect(x: 0, y: 0, width: 1200, height: 900)
         let fit = CGRect(x: 200, y: 150, width: 640, height: 408)
