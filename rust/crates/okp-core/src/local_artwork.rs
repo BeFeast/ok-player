@@ -256,13 +256,25 @@ pub fn embedded_picture_bytes(path: &Path) -> Option<Vec<u8>> {
     if !path.is_absolute()
         || path.components().any(|part| part == Component::ParentDir)
         || media_formats::is_hidden_file(path)
+        || media_formats::in_macos_package(path)
         || !media_formats::is_audio(path)
     {
         return None;
     }
-    let meta = path.symlink_metadata().ok()?;
+    #[cfg(target_os = "macos")]
+    let resolved = match path.strip_prefix("/var/folders") {
+        Ok(rest) => Path::new("/private/var/folders").join(rest),
+        Err(_) => path.to_path_buf(),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let resolved = path.to_path_buf();
+    let parent = resolved.parent()?;
+    if !local_directory(parent) {
+        return None;
+    }
+    let meta = resolved.symlink_metadata().ok()?;
     let revision = Revision::from(meta)?;
-    let file = revision.open(path)?;
+    let file = revision.open(&resolved)?;
     embedded::picture(file)
 }
 
