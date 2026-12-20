@@ -49,7 +49,7 @@ fn explicit_poster_metadata_is_hidden_without_a_private_root() {
 }
 
 #[test]
-fn restricted_movie_posters_require_a_known_rating_without_hiding_titles() {
+fn non_explicit_movie_posters_stay_visible_while_explicit_titles_stay_hidden() {
     let mut rows = (1..=5).map(film).collect::<Vec<_>>();
     for row in &mut rows {
         row["ImageTags"] = json!({"Primary":"p", "Thumb":"t"});
@@ -76,20 +76,11 @@ fn restricted_movie_posters_require_a_known_rating_without_hiding_titles() {
         let reply = request(&mut client, json!({"action":"recent","browse":true}));
         let items = reply["items"].as_array().unwrap();
         assert_eq!(items.len(), 5);
-        for (i, item) in items.iter().enumerate() {
-            assert_eq!(item["artwork"], show || i == 4);
-            assert_eq!(item["backdrop"], show || i == 4);
+        for item in items {
+            assert_eq!(item["artwork"], true);
+            assert_eq!(item["backdrop"], true);
             for tag in ["artworkTag", "thumbTag", "backdropTag"] {
-                assert_eq!(item[tag].is_string(), show || i == 4);
-            }
-        }
-        if !show {
-            let id = &items[0]["id"];
-            for query in [
-                json!({"action":"artworks","ids":[id]}),
-                json!({"action":"backdrop","id":id}),
-            ] {
-                assert_eq!(request(&mut client, query), json!({"images":{}}));
+                assert!(item[tag].is_string());
             }
         }
     }

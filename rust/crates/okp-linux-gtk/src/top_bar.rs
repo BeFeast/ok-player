@@ -634,6 +634,7 @@ impl CommandField {
         self.select(0);
         self.results
             .set_visible(self.active.get() && !self.rows.borrow().is_empty());
+        self.results.queue_resize();
     }
 
     fn select(&self, index: usize) {

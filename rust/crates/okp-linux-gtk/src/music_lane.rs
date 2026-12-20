@@ -195,13 +195,14 @@ pub(crate) fn note_external_open(state: &mut PlayerState, source: &PlaylistItem)
     if state.lane_opening {
         return;
     }
-    if !state.lanes.is_loaded() || state.lanes.active() != MediaLane::Music {
+    if state.lanes.active() != MediaLane::Music {
         return;
     }
-    if state.playlist.list().items().contains(source) {
+    let loaded = state.lanes.is_loaded();
+    if loaded && state.playlist.list().items().contains(source) {
         return;
     }
-    let outgoing = snapshot_loaded(state);
+    let outgoing = if loaded { snapshot_loaded(state) } else { None };
     state.lanes.started(MediaLane::Video, outgoing);
 }
 
@@ -466,6 +467,17 @@ mod tests {
         assert!(state.playlist.list().is_empty());
         let (queue, current) = music_queue(&state);
         assert_eq!((queue.len(), current), (2, Some(1)));
+    }
+
+    #[test]
+    fn opening_a_youtube_video_after_stopped_music_switches_lane_to_video() {
+        let (_dir, mut state, _items) =
+            state_with_album(&["01 - Crystal Ann.wav", "02 - Alison Hell.wav"]);
+        state.lanes.set_loaded(false);
+        let yt = PlaylistItem::Url("https://www.youtube.com/watch?v=a2K-AHeZ3o0".to_owned());
+        note_external_open(&mut state, &yt);
+        assert_eq!(state.lanes.active(), MediaLane::Video);
+        assert!(state.lanes.parked().is_none());
     }
 
     #[test]

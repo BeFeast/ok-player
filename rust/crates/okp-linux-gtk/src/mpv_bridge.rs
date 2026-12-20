@@ -707,16 +707,32 @@ fn start_native_mpv(
     // with hardware decoding off, and playback ends with error -16 (#1227). The
     // OpenGL render API on the same native plane needs no VA-API.
     let vaapi = crate::vaapi_probe::probe();
+    let current_desktop = env::var("XDG_CURRENT_DESKTOP").ok();
+    let session_desktop = env::var("XDG_SESSION_DESKTOP").ok();
+    let hyprland_signature =
+        env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|value| !value.is_empty());
+    let dmabuf_override = env::var("OKP_WAYLAND_DMABUF").ok();
+    let use_dmabuf = okp_core::linux_renderer::use_wayland_dmabuf_output_for_compositor(
+        vaapi.is_usable(),
+        current_desktop.as_deref(),
+        session_desktop.as_deref(),
+        hyprland_signature,
+        dmabuf_override.as_deref(),
+    );
     match vaapi {
-        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } => eprintln!(
+        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } if use_dmabuf => eprintln!(
             "Wayland DMA-BUF video output: VA-API {major}.{minor} on {}",
+            node.display()
+        ),
+        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } => eprintln!(
+            "Wayland DMA-BUF video output disabled for this compositor (VA-API {major}.{minor} on {}); using the native Wayland/EGL OpenGL render API",
             node.display()
         ),
         crate::vaapi_probe::VaapiProbe::Unavailable(reason) => eprintln!(
             "Wayland DMA-BUF video output needs VA-API ({reason}); using the OpenGL render API"
         ),
     }
-    let dmabuf_target = okp_core::linux_renderer::use_wayland_dmabuf_output(vaapi.is_usable())
+    let dmabuf_target = use_dmabuf
         .then(|| wayland_dmabuf_target(area, &plane).ok())
         .flatten();
     let render_size = native_render_size(area.width(), area.height(), native_surface_scale(area));

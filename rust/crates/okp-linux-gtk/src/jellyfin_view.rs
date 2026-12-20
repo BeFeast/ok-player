@@ -2130,6 +2130,9 @@ impl LibrarySurface {
     }
 
     fn connect_entry(&self, button: &gtk::Button, entry: Value, action: EntryAction) {
+        // Keep GTK's ScrolledWindow from jumping a partially visible poster
+        // out from under the pointer on mouse-down before `clicked` fires.
+        button.set_focus_on_click(false);
         let me = self.me.borrow().clone();
         let resume_at = entry["video"]["position"]
             .as_f64()
@@ -2152,10 +2155,8 @@ impl LibrarySurface {
         if let Some(version) = &version {
             request["version"] = Value::String(version.clone());
         }
-        self.status.set_text("Opening…");
-        self.status.set_visible(true);
+        self.show_toast("Opening…");
         self.send(request, move |me, reply| {
-            me.status.set_visible(false);
             if let Some(error) = reply["error"].as_str() {
                 me.set_notice(Some(error));
                 me.show_toast(error);

@@ -3398,13 +3398,21 @@ pub(crate) fn build_empty_surface(
     content_overlay.set_child(Some(&stack));
     content_overlay.add_overlay(&top_bar.bar);
     content_overlay.set_measure_overlay(&top_bar.bar, false);
+    let results_shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    results_shell.set_halign(gtk::Align::End);
+    results_shell.set_valign(gtk::Align::Start);
+    results_shell.set_vexpand(false);
+    results_shell.set_margin_top(okp_core::shell_layout::TOP_BAR_HEIGHT + 4);
+    results_shell.set_margin_end(12);
+    results_shell.append(&top_bar.command.results);
     top_bar
         .command
         .results
-        .set_margin_top(okp_core::shell_layout::TOP_BAR_HEIGHT + 4);
-    top_bar.command.results.set_margin_end(12);
-    content_overlay.add_overlay(&top_bar.command.results);
-    content_overlay.set_measure_overlay(&top_bar.command.results, false);
+        .bind_property("visible", &results_shell, "visible")
+        .sync_create()
+        .build();
+    content_overlay.add_overlay(&results_shell);
+    content_overlay.set_measure_overlay(&results_shell, false);
 
     let content_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content_column.set_hexpand(true);
@@ -3525,10 +3533,11 @@ pub(crate) fn build_empty_surface(
     }
 
     let played_surface = surface.clone();
-    surface
-        .youtube
-        .on_played
-        .replace(Some(Box::new(move || played_surface.close_browse())));
+    surface.youtube.on_played.replace(Some(Box::new(move || {
+        played_surface.music_owns.set(false);
+        played_surface.return_swaps_lanes.set(false);
+        played_surface.close_browse();
+    })));
 
     // Tabs and narrow fold dropdown.
     for (page, button) in top_bar.tab_buttons.iter().chain(top_bar.fold_items.iter()) {

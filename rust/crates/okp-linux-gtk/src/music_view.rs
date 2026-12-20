@@ -172,6 +172,7 @@ pub(crate) struct MusicSurface {
     bar_play: gtk::Button,
     bar_prev: gtk::Button,
     bar_next: gtk::Button,
+    bar_speed: gtk::MenuButton,
     pub(crate) volume: VolumeControl,
     queue_button: gtk::ToggleButton,
     bar_queue_label: gtk::Label,
@@ -727,6 +728,20 @@ impl MusicSurface {
 
         let end = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         end.set_valign(gtk::Align::Center);
+        let bar_speed = gtk::MenuButton::builder().label("1×").build();
+        bar_speed.add_css_class("okp-music-speed");
+        bar_speed.set_has_frame(false);
+        bar_speed.set_valign(gtk::Align::Center);
+        bar_speed.set_tooltip_text(Some("Playback speed"));
+        let bar_speed_popover = gtk::Popover::new();
+        crate::prepare_track_popover(&bar_speed_popover, crate::PlayerPopoverKind::Speed);
+        bar_speed.set_popover(Some(&bar_speed_popover));
+        {
+            let speed_state = Rc::clone(&state);
+            bar_speed_popover.connect_show(move |popover| {
+                crate::populate_speed_popover(popover, Rc::clone(&speed_state));
+            });
+        }
         let volume = VolumeControl::new(Rc::clone(&state), Rc::new(Cell::new(false)));
         let queue_button = gtk::ToggleButton::new();
         queue_button.add_css_class("okp-music-queue-button");
@@ -781,6 +796,7 @@ impl MusicSurface {
         queue_drawer_revealer.set_child(Some(&queue_drawer));
         music_page.append(&queue_drawer_revealer);
 
+        end.append(&bar_speed);
         end.append(volume.widget());
         end.append(&queue_button);
         controls_row.set_end_widget(Some(&end));
@@ -817,6 +833,7 @@ impl MusicSurface {
             bar_play,
             bar_prev,
             bar_next,
+            bar_speed,
             volume,
             queue_button,
             bar_queue_label,
@@ -1488,14 +1505,21 @@ impl MusicSurface {
         self.bar_next.set_sensitive(true);
         self.bar_play.set_sensitive(true);
 
-        let volume = {
+        let (volume, speed) = {
             let state = self.state.borrow();
-            state
-                .mpv
-                .as_ref()
-                .and_then(|mpv| mpv.observed_playback_state().volume)
-                .unwrap_or_else(|| state.settings.volume())
+            let observed = state.mpv.as_ref().map(|mpv| mpv.observed_playback_state());
+            let volume = observed
+                .and_then(|s| s.volume)
+                .unwrap_or_else(|| state.settings.volume());
+            let speed = observed
+                .and_then(|s| s.speed)
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(1.0);
+            (volume, speed)
         };
+        self.bar_speed
+            .set_label(&crate::controls::format_osc_speed(speed));
+        self.bar_speed.set_sensitive(now.live);
         self.volume.sync_level(volume);
         self.update_queue();
     }
@@ -2887,6 +2911,11 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-light button.okp-music-step:hover, .is-light button.okp-music-volume-button:hover { background: alpha(@okp_light_text, 0.06); }
         .is-dark button.okp-music-step:hover, .is-dark button.okp-music-volume-button:hover { background: alpha(@okp_dark_text, 0.08); }
         button.okp-music-volume-button { min-width: 28px; min-height: 28px; padding: 0; border: none; border-radius: 999px; background: transparent; box-shadow: none; transition: background-color 140ms ease; }
+        menubutton.okp-music-speed > button { min-height: 28px; min-width: 34px; padding: 0 8px; border: none; border-radius: 8px; font-size: 12.5px; font-weight: 600; font-feature-settings: 'tnum'; background: transparent; box-shadow: none; transition: background-color 140ms ease; }
+        .is-light menubutton.okp-music-speed > button { color: @okp_light_text; }
+        .is-dark menubutton.okp-music-speed > button { color: @okp_dark_text; }
+        .is-light menubutton.okp-music-speed > button:hover { background: alpha(@okp_light_text, 0.06); }
+        .is-dark menubutton.okp-music-speed > button:hover { background: alpha(@okp_dark_text, 0.08); }
         .okp-music-volume-readout { font-size: 12px; font-weight: 600; font-feature-settings: 'tnum'; }
         button.toggle.okp-music-queue-button { padding: 4px 10px; border: none; border-radius: 8px; font-weight: 600; font-size: 13px; background: transparent; box-shadow: none; transition: background-color 140ms ease; }
         .okp-music-queue-drawer { min-width: 316px; padding-top: 44px; }

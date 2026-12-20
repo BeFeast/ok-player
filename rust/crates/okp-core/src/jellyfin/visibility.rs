@@ -182,44 +182,13 @@ impl Visibility {
         self.closed || !self.forbidden.is_empty()
     }
 
-    // Keep the title and playback available. An unrated film or an unknown
-    // local rating is not enough to show unsolicited images on a shared screen.
+    // Keep posters visible for ordinary cinema (including R-rated and unrated
+    // films) while still hiding artwork for explicitly adult-labelled titles.
     pub(super) fn permits_poster(&self, row: &Value) -> bool {
         if !self.filter_movie_posters || row["Type"] != "Movie" {
             return true;
         }
-        let mut rated = false;
-        for key in ["OfficialRating", "CustomRating"] {
-            if row[key].is_null() {
-                continue;
-            }
-            let Some(rating) = row[key].as_str() else {
-                return false;
-            };
-            if rating.trim().is_empty() {
-                continue;
-            }
-            if !matches!(
-                rating.trim().to_ascii_uppercase().as_str(),
-                "G" | "PG"
-                    | "PG-13"
-                    | "TV-Y"
-                    | "TV-Y7"
-                    | "TV-G"
-                    | "TV-PG"
-                    | "TV-14"
-                    | "U"
-                    | "12"
-                    | "12A"
-                    | "0+"
-                    | "6+"
-                    | "12+"
-            ) {
-                return false;
-            }
-            rated = true;
-        }
-        rated
+        !labelled(row)
     }
 
     fn eligible(&self, row: &Value) -> bool {
