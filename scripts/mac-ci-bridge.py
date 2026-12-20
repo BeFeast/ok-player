@@ -81,6 +81,16 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 NO_COMMIT = "0" * 40
 BRIDGE_REF = re.compile(r"^mac-ci/[A-Za-z0-9._/-]+$")
 AGGREGATE_JOB = "Aggregate macOS build and verification"
+# Timeout budgets for the GitHub-hosted workflow (.github/workflows/macos-player-preview.yml):
+#   build (35 min) + verify shards (30 min) + aggregate (10 min) = 75 min active budget.
+# Queue gaps while waiting for macos-26 runners do not count against the active budget,
+# but the hard wall-clock ceiling (82 min) keeps the run inside the 90-minute Forgejo
+# workflow job and runner timeout with headroom for checkout and artifact collection.
+# A run with zero job/step state changes for 35 min is cancelled as stalled.
+DEFAULT_ACTIVE_TIMEOUT_MINUTES = 75
+DEFAULT_MAX_TIMEOUT_MINUTES = 82
+DEFAULT_STALL_TIMEOUT_MINUTES = 35
+QUEUED_STATUSES = ("queued", "waiting", "pending", "requested")
 # GitHub's own words on a job it could not place on a hosted runner, and the notice
 # it adds while macOS arm64 capacity is short.
 NOT_ACQUIRED = "not acquired by runner"
@@ -131,7 +141,7 @@ def unallocated(job, annotations):
     return said or inferred, said, capacity
 
 
-def diagnose(jobs, annotations, sha, deadline=False):
+def diagnose(jobs, annotations, sha, deadline=False, deadline_reason=None):
     """Classify a failed run from its jobs and their check-run annotations."""
     retry = (f"The check stays failed until {head_label(sha)} completes the build and every "
              "verification shard in one run; rerun the macOS PR check for this commit.")
@@ -140,6 +150,8 @@ def diagnose(jobs, annotations, sha, deadline=False):
                    if job.get("status") in ("queued", "waiting", "pending") and not job.get("runner_id")]
         lines = ["Cause: bridge deadline (#1154): the GitHub run was still going when the bridge "
                  "stopped waiting, so it was cancelled. This is not a build or test failure."]
+        if deadline_reason:
+            lines.append(f"Deadline detail: {deadline_reason}.")
         if waiting:
             lines.append("Still waiting for a hosted runner at the deadline: "
                          + ", ".join(f"'{name}'" for name in waiting))
@@ -384,6 +396,50 @@ class Forgejo:
             print(f"warning: could not post the Forgejo status: {error}", file=sys.stderr)
 
 
+def jobs_progress_fingerprint(jobs):
+    """Canonical snapshot of job and step states used to detect forward progress."""
+    items = []
+    for job in jobs:
+        steps = tuple(
+            (step.get("name"), step.get("status"), step.get("conclusion"))
+            for step in (job.get("steps") or [])
+        )
+        items.append((
+            job.get("id"),
+            job.get("name"),
+            job.get("status"),
+            job.get("conclusion"),
+            bool(job.get("runner_id")),
+            steps,
+        ))
+    items.sort(key=lambda item: (item[0] is None, item[0] or 0, item[1] or ""))
+    return tuple(items)
+
+
+def has_active_job(run, jobs):
+    """True when at least one job is actively executing rather than waiting in queue."""
+    statuses = [job.get("status") for job in jobs if job.get("status") is not None]
+    if statuses:
+        return any(status == "in_progress" for status in statuses)
+    return run.get("status") not in QUEUED_STATUSES
+
+
+def _jobs_status_summary(jobs):
+    """Compact counts of job states for CI progress logs."""
+    counts = {}
+    for job in jobs:
+        status = job.get("status")
+        if not status:
+            continue
+        counts[status] = counts.get(status, 0) + 1
+    if not counts:
+        return ""
+    order = ("completed", "in_progress", "queued", "waiting", "pending", "requested")
+    parts = [f"{counts[s]} {s}" for s in order if s in counts]
+    parts += [f"{counts[s]} {s}" for s in sorted(counts) if s not in order]
+    return ", ".join(parts)
+
+
 class Bridge:
     def __init__(self, github, remote, out=print, sleep=time.sleep, clock=time.monotonic,
                  poll_seconds=30, start_timeout=300, forgejo=None):
@@ -391,7 +447,8 @@ class Bridge:
         self.sleep, self.clock, self.poll_seconds = sleep, clock, poll_seconds
         self.start_timeout, self.forgejo = start_timeout, forgejo
 
-    def run(self, sha, ref, timeout_seconds, download_dir=None):
+    def run(self, sha, ref, timeout_seconds, download_dir=None, *,
+            max_timeout_seconds=None, stall_timeout_seconds=None):
         """Build `sha` through the bridge branch `ref`; return (passed, report lines)."""
         run_id, finished, report = None, False, [f"### macOS build of {sha}"]
         self._status(sha, "pending", "Waiting for the GitHub-hosted macOS build")
@@ -407,7 +464,16 @@ class Bridge:
             self.out(f"GitHub run: {run['html_url']}")
             report.append(f"GitHub run: {run['html_url']}")
             self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
-            run = self._wait_for_completion(run, timeout_seconds)
+            run, deadline_reason = self._wait_for_completion(
+                run, timeout_seconds,
+                max_timeout_seconds=max_timeout_seconds,
+                stall_timeout_seconds=stall_timeout_seconds,
+            )
+            if run.get("head_sha") and run["head_sha"] != sha:
+                raise BridgeError(
+                    f"GitHub run {run_id} built {head_label(run['head_sha'])}, "
+                    f"expected {head_label(sha)}"
+                )
             completed = run.get("status") == "completed"
             finished = completed
             conclusion = run.get("conclusion") if completed else "timed out (bridge deadline)"
@@ -419,7 +485,8 @@ class Bridge:
                 # Read the jobs before cancelling and before looking for the artifact:
                 # a job that never got a runner explains a missing ZIP.
                 jobs = self._jobs(run_id)
-                diagnosis = diagnose(jobs, self._annotations(jobs), sha, deadline=not completed)
+                diagnosis = diagnose(jobs, self._annotations(jobs), sha,
+                                     deadline=not completed, deadline_reason=deadline_reason)
                 for line in diagnosis.lines:
                     self.out(f"::error::{line}" if line.startswith("Cause:") else line)
                 report += diagnosis.lines
@@ -428,7 +495,7 @@ class Bridge:
                 finished = True
             if diagnosis and completed:
                 self._print_failure(jobs, diagnosis.quiet_jobs)
-            app_ok, lines = self._collect(run_id, download_dir, diagnosis)
+            app_ok, lines = self._collect(run_id, download_dir, diagnosis, expected_sha=sha)
             report += lines
             if passed and not app_ok:
                 report.append("The run passed but its artifact has no verified app archive.")
@@ -468,32 +535,85 @@ class Bridge:
     def _wait_for_new_run(self, ref, sha, known):
         deadline = self.clock() + self.start_timeout
         while True:
-            fresh = [run for run in self.github.runs(ref, sha) if run["id"] not in known]
+            fresh = [run for run in self.github.runs(ref, sha)
+                     if run["id"] not in known
+                     and (not run.get("head_sha") or run.get("head_sha") == sha)]
             if fresh:
                 return max(fresh, key=lambda run: run["id"])
             if self.clock() >= deadline:
                 raise BridgeError(f"no {WORKFLOW_PATH} run started for {ref} at {head_label(sha)}")
             self.sleep(10)
 
-    def _wait_for_completion(self, run, timeout_seconds):
-        deadline = self.clock() + timeout_seconds
-        last = None
+    def _wait_for_completion(self, run, timeout_seconds, max_timeout_seconds=None,
+                             stall_timeout_seconds=None):
+        if max_timeout_seconds is None:
+            max_timeout_seconds = timeout_seconds
+        if stall_timeout_seconds is None:
+            stall_timeout_seconds = min(max_timeout_seconds, DEFAULT_STALL_TIMEOUT_MINUTES * 60)
+
+        start_time = self.clock()
+        last_time = start_time
+        active_elapsed = 0.0
+        last_progress_time = start_time
+        last_fingerprint = None
+        last_state = None
+        last_summary = None
+
         while True:
+            now = self.clock()
+            dt = max(0.0, now - last_time)
+            last_time = now
             state = run.get("status")
-            if state != last:
+            if state != last_state:
                 self.out(f"GitHub run {run['id']}: {state}")
-                last = state
-            if state == "completed" or self.clock() >= deadline:
-                return run
+                last_state = state
+            if state == "completed":
+                return run, None
+
+            jobs = self._poll_jobs(run["id"])
+            if jobs is not None:
+                if has_active_job(run, jobs):
+                    active_elapsed += dt
+                fingerprint = (state, jobs_progress_fingerprint(jobs))
+                if last_fingerprint is None or fingerprint != last_fingerprint:
+                    last_fingerprint = fingerprint
+                    last_progress_time = now
+                summary = _jobs_status_summary(jobs)
+                if summary and summary != last_summary:
+                    self.out(f"GitHub run {run['id']} jobs: {summary}")
+                    last_summary = summary
+            else:
+                if has_active_job(run, ()):
+                    active_elapsed += dt
+
+            total_elapsed = now - start_time
+            stall_elapsed = now - last_progress_time
+            if total_elapsed >= max_timeout_seconds:
+                reason = (f"total wall-clock limit reached "
+                          f"({int(total_elapsed // 60)}m / {int(max_timeout_seconds // 60)}m)")
+                return run, reason
+            if active_elapsed >= timeout_seconds:
+                reason = (f"active execution limit reached "
+                          f"({int(active_elapsed // 60)}m / {int(timeout_seconds // 60)}m)")
+                return run, reason
+            if stall_timeout_seconds > 0 and stall_elapsed >= stall_timeout_seconds:
+                reason = (f"no job or step progress for "
+                          f"{int(stall_elapsed // 60)}m (stall limit {int(stall_timeout_seconds // 60)}m)")
+                return run, reason
+
             self.sleep(self.poll_seconds)
             run = self.github.run(run["id"])
 
-    def _jobs(self, run_id):
+    def _poll_jobs(self, run_id):
         try:
             return self.github.jobs(run_id)
         except BridgeError as error:
             self.out(f"warning: could not read the run's jobs: {error}")
-            return []
+            return None
+
+    def _jobs(self, run_id):
+        jobs = self._poll_jobs(run_id)
+        return jobs if jobs is not None else []
 
     def _annotations(self, jobs):
         """Check-run annotations of the jobs that ran no step, keyed by job id."""
@@ -522,7 +642,7 @@ class Bridge:
         except BridgeError as error:
             self.out(f"warning: could not read the failed job log: {error}")
 
-    def _collect(self, run_id, download_dir, diagnosis=None):
+    def _collect(self, run_id, download_dir, diagnosis=None, expected_sha=None):
         """Download the run's artifact; return (app archive verified, report lines)."""
         lines, verified = [], False
         artifacts = [a for a in self.github.artifacts(run_id)
@@ -538,13 +658,19 @@ class Bridge:
                 if target:
                     target.mkdir(parents=True, exist_ok=True)
                     bundle.extractall(target)
+                sha_mismatch = False
+                if expected_sha and "source-sha.txt" in names:
+                    recorded_sha = bundle.read(names["source-sha.txt"]).decode("utf-8", "replace").strip()
+                    if recorded_sha != expected_sha:
+                        lines.append(f"source-sha.txt is {recorded_sha}, expected {expected_sha}.")
+                        sha_mismatch = True
                 if APP_ARCHIVE in names and CHECKSUMS in names:
                     digest = hashlib.sha256(bundle.read(names[APP_ARCHIVE])).hexdigest()
                     listed = checksum_for(bundle.read(names[CHECKSUMS]).decode(), APP_ARCHIVE)
-                    if listed == digest:
+                    if listed == digest and not sha_mismatch:
                         verified = True
                         lines.append(f"{APP_ARCHIVE} SHA-256: `{digest}`")
-                    else:
+                    elif listed != digest:
                         lines.append(f"{APP_ARCHIVE} SHA-256 {digest} does not match {CHECKSUMS} ({listed}).")
                 for extra in ("version.txt", "signing.txt"):
                     if extra in names:
@@ -587,9 +713,20 @@ def run(args):
             return 0
         print(f"error: {message}", file=sys.stderr)
         return 1
+    max_timeout_minutes = args.max_timeout_minutes
+    if max_timeout_minutes is None:
+        max_timeout_minutes = (
+            DEFAULT_MAX_TIMEOUT_MINUTES
+            if args.timeout_minutes == DEFAULT_ACTIVE_TIMEOUT_MINUTES
+            else args.timeout_minutes
+        )
     bridge = Bridge(GitHub(args.github_repo, token), GitRemote(args.repo, args.remote),
                     poll_seconds=args.poll_seconds, forgejo=forgejo)
-    passed, report = bridge.run(args.sha, args.ref, args.timeout_minutes * 60, args.download_dir)
+    passed, report = bridge.run(
+        args.sha, args.ref, args.timeout_minutes * 60, args.download_dir,
+        max_timeout_seconds=max_timeout_minutes * 60,
+        stall_timeout_seconds=args.stall_timeout_minutes * 60,
+    )
     write_summary(args.summary, report)
     print("\n".join(report))
     return 0 if passed else 1
@@ -623,7 +760,13 @@ def main(argv):
     run_parser.add_argument("--github-repo", default="BeFeast/ok-player")
     run_parser.add_argument("--remote", help="push URL of the mirror (default: its HTTPS URL)")
     run_parser.add_argument("--download-dir", help="extract the run's artifact here")
-    run_parser.add_argument("--timeout-minutes", type=int, default=60)
+    run_parser.add_argument("--timeout-minutes", type=int, default=DEFAULT_ACTIVE_TIMEOUT_MINUTES,
+                            help="active execution timeout in minutes, excluding pure queue time")
+    run_parser.add_argument("--max-timeout-minutes", type=int, default=None,
+                            help=f"hard wall-clock timeout in minutes including queue time "
+                                 f"(default: {DEFAULT_MAX_TIMEOUT_MINUTES} with default --timeout-minutes)")
+    run_parser.add_argument("--stall-timeout-minutes", type=int, default=DEFAULT_STALL_TIMEOUT_MINUTES,
+                            help="cancel if no job or step state changes for this many minutes")
     run_parser.add_argument("--poll-seconds", type=int, default=30)
     run_parser.add_argument("--summary", default=os.environ.get("GITHUB_STEP_SUMMARY"),
                             help="append a Markdown report here (default: $GITHUB_STEP_SUMMARY)")
