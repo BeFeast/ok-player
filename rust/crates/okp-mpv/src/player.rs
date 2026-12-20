@@ -5784,14 +5784,11 @@ mod tests {
     #[test]
     fn unix_socket_reachability_distinguishes_live_listener_from_missing_and_stale_socket() {
         use std::os::unix::net::UnixListener;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock after unix epoch")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("okp-pw-socket-test-{}-{nanos}", std::process::id()));
+        let dir = socket_test_dir(
+            &[std::env::temp_dir(), std::path::PathBuf::from("/tmp")],
+            "stale-pipewire-0",
+        );
         std::fs::create_dir_all(&dir).expect("create temp dir for socket reachability test");
 
         struct Cleanup(std::path::PathBuf);
@@ -5823,6 +5820,47 @@ mod tests {
         bind_unix_socket_without_listening(&stale_path);
         assert!(stale_path.exists());
         assert!(!any_unix_socket_reachable(&[missing, stale_path]));
+    }
+
+    /// `sockaddr_un.sun_path` on Linux, the terminating NUL included.
+    #[cfg(target_os = "linux")]
+    const SUN_PATH_LEN: usize = 108;
+
+    /// A fresh, not yet created directory under the first of `bases` in which
+    /// `<dir>/<longest_name>` still fits `sun_path`. A build sandbox's long
+    /// `TMPDIR` plus a 7-digit process id and a timestamp can reach 108 bytes,
+    /// and bind() then fails for a reason unrelated to the code under test.
+    #[cfg(target_os = "linux")]
+    fn socket_test_dir(bases: &[std::path::PathBuf], longest_name: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after unix epoch")
+            .as_nanos();
+        let leaf = format!("okp-sock-{}-{:08x}", std::process::id(), nanos as u32);
+        bases
+            .iter()
+            .map(|base| base.join(&leaf))
+            .find(|dir| dir.join(longest_name).as_os_str().len() < SUN_PATH_LEN)
+            .unwrap_or_else(|| panic!("no socket directory short enough among {bases:?}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn socket_test_dir_skips_a_base_that_leaves_no_room_for_the_socket_name() {
+        let long_base = std::env::temp_dir().join("b".repeat(SUN_PATH_LEN));
+        let dir = socket_test_dir(
+            &[long_base, std::path::PathBuf::from("/tmp")],
+            "stale-pipewire-0",
+        );
+        assert!(dir.starts_with("/tmp"), "{}", dir.display());
+        std::fs::create_dir_all(&dir).expect("create short socket test dir");
+        let stale_path = dir.join("stale-pipewire-0");
+        bind_unix_socket_without_listening(&stale_path);
+        let reachable = any_unix_socket_reachable(std::slice::from_ref(&stale_path));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!reachable);
     }
 
     /// Creates a Unix stream socket file at `path` that never accepts connections.

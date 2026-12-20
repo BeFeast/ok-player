@@ -1384,15 +1384,9 @@ pub(crate) fn settings_updates_section(
     auto_text.append(&auto_detail);
     auto_row.append(&auto_text);
 
-    let auto_state_label = gtk::Label::new(Some(if auto_check_enabled { "On" } else { "Off" }));
-    auto_state_label.add_css_class("okp-settings-state-pill");
-    auto_state_label.set_valign(gtk::Align::Center);
-    auto_row.append(&auto_state_label);
-
     let auto_switch = settings_switch_button(auto_check_enabled, "Automatic checks");
     let auto_state = Rc::clone(&state);
     let auto_toast = Rc::clone(&status_toast);
-    let auto_state_text = auto_state_label.clone();
     auto_switch.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         set_settings_switch_active(button, enabled);
@@ -1404,7 +1398,6 @@ pub(crate) fn settings_updates_section(
                 auto_toast.show("Could not save update setting");
             }
         }
-        auto_state_text.set_text(if enabled { "On" } else { "Off" });
         refresh_linux_update_views(&auto_state);
         auto_toast.show(if enabled {
             "Automatic update checks on"
@@ -1453,7 +1446,9 @@ pub(crate) fn settings_updates_section(
     section
 }
 
-pub(crate) const PREVIEW_UPDATE_VERSION: &str = "0.11.0-beta.2";
+/// Newer than any version this shell runs as: a development build reports the 0.11.0
+/// release line, which sorts after every 0.11.0 prerelease.
+pub(crate) const PREVIEW_UPDATE_VERSION: &str = "0.12.0-beta.1";
 
 /// The visual-smoke hook: drives the shared lifecycle into one state so a
 /// screenshot can be taken of it. Every preview walks real transitions, so a
@@ -2676,44 +2671,74 @@ pub(crate) fn settings_appearance_section(
 
     let section = settings_section("Appearance");
 
-    let palette_row = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    palette_row.add_css_class("okp-settings-row");
-    let palette_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    palette_text.set_hexpand(true);
-    let palette_label = gtk::Label::new(Some("Palette"));
-    palette_label.add_css_class("okp-info-label");
-    palette_label.set_xalign(0.0);
-    palette_text.append(&palette_label);
-    let palette_detail =
-        gtk::Label::new(Some(&appearance_palette_detail(&state.borrow().settings)));
-    palette_detail.add_css_class("okp-update-status");
-    palette_detail.set_xalign(0.0);
-    palette_detail.set_wrap(true);
-    palette_detail.set_max_width_chars(56);
-    palette_text.append(&palette_detail);
-    palette_row.append(&palette_text);
+    // Live landscape + mini OSC preview card matching macOS SettingsScene.
+    let preview_card = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    preview_card.add_css_class("okp-appearance-preview-card");
 
+    let preview = gtk::DrawingArea::new();
+    preview.add_css_class("okp-appearance-scene");
+    preview.set_hexpand(true);
+    preview.set_content_height(216);
+    {
+        let preview_state = Rc::clone(&state);
+        preview.set_draw_func(move |_, cr, width, height| {
+            let resolved = resolve_live_appearance(&preview_state.borrow().settings);
+            draw_appearance_scene_preview(cr, width, height, resolved.active);
+        });
+    }
+    preview_card.append(&preview);
+
+    let initial_resolved = resolve_live_appearance(&state.borrow().settings);
     let current_palette = state.borrow().settings.appearance_palette();
-    let palette_choices = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    palette_choices.add_css_class("okp-settings-segmented");
-    palette_choices.add_css_class("okp-palette-segmented");
-    palette_choices.set_halign(gtk::Align::Start);
+    let palette_selected =
+        |option: AppearancePalette, active: okp_core::settings::ResolvedPalette| -> bool {
+            use okp_core::settings::ResolvedPalette;
+            if current_palette == AppearancePalette::Auto {
+                matches!(
+                    (option, active),
+                    (AppearancePalette::Riviera, ResolvedPalette::Riviera)
+                        | (AppearancePalette::AzureLight, ResolvedPalette::AzureLight)
+                        | (AppearancePalette::Scope, ResolvedPalette::Scope)
+                        | (
+                            AppearancePalette::BeFeast,
+                            ResolvedPalette::BeFeastLight | ResolvedPalette::BeFeastDark
+                        )
+                )
+            } else {
+                current_palette == option
+            }
+        };
+    let swatch_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    swatch_row.set_halign(gtk::Align::Center);
 
     let palette_options = [
-        (AppearancePalette::BeFeast, "BeFeast"),
         (AppearancePalette::Riviera, "Riviera"),
         (AppearancePalette::AzureLight, "Azure Light"),
         (AppearancePalette::Scope, "Scope"),
-        (AppearancePalette::Auto, "Auto"),
+        (AppearancePalette::BeFeast, "BeFeast"),
     ];
     let mut palette_buttons = Vec::with_capacity(palette_options.len());
     for (option, label) in palette_options {
-        let button = appearance_palette_button(label, current_palette == option);
-        palette_choices.append(&button);
+        let button = appearance_palette_swatch(
+            option,
+            label,
+            palette_selected(option, initial_resolved.active),
+        );
+        swatch_row.append(&button);
         palette_buttons.push((option, button));
     }
-    palette_row.append(&palette_choices);
-    section.append(&palette_row);
+    preview_card.append(&swatch_row);
+
+    let palette_detail =
+        gtk::Label::new(Some(&appearance_palette_detail(&state.borrow().settings)));
+    palette_detail.add_css_class("okp-appearance-caption");
+    palette_detail.set_halign(gtk::Align::Center);
+    palette_detail.set_justify(gtk::Justification::Center);
+    palette_detail.set_wrap(true);
+    palette_detail.set_width_chars(1);
+    palette_detail.set_max_width_chars(56);
+    preview_card.append(&palette_detail);
+    section.append(&preview_card);
 
     let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     theme_row.add_css_class("okp-settings-row");
@@ -2723,53 +2748,23 @@ pub(crate) fn settings_appearance_section(
     theme_label.add_css_class("okp-info-label");
     theme_label.set_xalign(0.0);
     theme_text.append(&theme_label);
-    let theme_detail = gtk::Label::new(Some("Auto follows the desktop color scheme."));
+    let theme_detail = gtk::Label::new(Some("System follows your desktop color scheme."));
     theme_detail.add_css_class("okp-update-status");
     theme_detail.set_xalign(0.0);
+    theme_detail.set_width_chars(1);
+    theme_detail.set_max_width_chars(36);
+    theme_detail.set_wrap(true);
     theme_text.append(&theme_detail);
     theme_row.append(&theme_text);
 
     let current = state.borrow().settings.appearance_theme();
-    let choices = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    choices.add_css_class("okp-settings-segmented");
+    let choices = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    choices.add_css_class("okp-settings-choice-tabs");
+    choices.set_valign(gtk::Align::Center);
     let light = appearance_theme_button("Light", current == AppearanceTheme::Light);
-    let auto = appearance_theme_button("Auto", current != AppearanceTheme::Light);
-
-    let light_window = window.clone();
-    let light_state = Rc::clone(&state);
-    let light_toast = Rc::clone(&status_toast);
-    let light_button = light.clone();
-    let light_auto = auto.clone();
-    light.connect_clicked(move |_| {
-        set_appearance_theme(
-            AppearanceTheme::Light,
-            &light_window,
-            &light_state,
-            &light_toast,
-            &light_button,
-            &light_auto,
-        );
-    });
-    choices.append(&light);
-
-    let auto_window = window.clone();
-    let auto_state = Rc::clone(&state);
-    let auto_toast = Rc::clone(&status_toast);
-    let auto_button = auto.clone();
-    let auto_light = light.clone();
-    auto.connect_clicked(move |_| {
-        set_appearance_theme(
-            AppearanceTheme::Auto,
-            &auto_window,
-            &auto_state,
-            &auto_toast,
-            &auto_button,
-            &auto_light,
-        );
-    });
-    choices.append(&auto);
-    theme_row.append(&choices);
-    section.append(&theme_row);
+    let dark = appearance_theme_button("Dark", current == AppearanceTheme::Dark);
+    let auto = appearance_theme_button("System", current == AppearanceTheme::Auto);
+    let theme_buttons = Rc::new(vec![light.clone(), dark.clone(), auto.clone()]);
 
     let accent_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     accent_row.add_css_class("okp-settings-row");
@@ -2777,12 +2772,94 @@ pub(crate) fn settings_appearance_section(
     accent_key.add_css_class("okp-info-label");
     accent_key.set_xalign(0.0);
     accent_key.set_hexpand(true);
-    let initial_resolved = resolve_live_appearance(&state.borrow().settings);
+    let accent_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    accent_pair.set_valign(gtk::Align::Center);
+    let accent_dot = gtk::DrawingArea::new();
+    accent_dot.set_content_width(12);
+    accent_dot.set_content_height(12);
+    accent_dot.set_valign(gtk::Align::Center);
+    {
+        let dot_state = Rc::clone(&state);
+        accent_dot.set_draw_func(move |_, cr, w, h| {
+            let resolved = resolve_live_appearance(&dot_state.borrow().settings);
+            let (r, g, b) = crate::palette::palette_color(resolved.active, "accent").unit();
+            cr.arc(
+                f64::from(w) / 2.0,
+                f64::from(h) / 2.0,
+                f64::from(w.min(h)) / 2.0 - 0.5,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            cr.set_source_rgb(r, g, b);
+            let _ = cr.fill();
+        });
+    }
     let accent_value = gtk::Label::new(Some(initial_resolved.active.accent_label()));
     accent_value.add_css_class("okp-info-value");
     accent_value.set_xalign(1.0);
+    accent_pair.append(&accent_dot);
+    accent_pair.append(&accent_value);
     accent_row.append(&accent_key);
-    accent_row.append(&accent_value);
+    accent_row.append(&accent_pair);
+
+    let all_palette_pairs = Rc::new(palette_buttons.clone());
+    for (theme_opt, btn) in [
+        (AppearanceTheme::Light, &light),
+        (AppearanceTheme::Dark, &dark),
+        (AppearanceTheme::Auto, &auto),
+    ] {
+        let btn_window = window.clone();
+        let btn_state = Rc::clone(&state);
+        let btn_toast = Rc::clone(&status_toast);
+        let btn_self = btn.clone();
+        let all_btns = Rc::clone(&theme_buttons);
+        let preview_draw = preview.clone();
+        let dot_draw = accent_dot.clone();
+        let accent_lbl = accent_value.clone();
+        let detail_lbl = palette_detail.clone();
+        let swatch_pairs = Rc::clone(&all_palette_pairs);
+        btn.connect_clicked(move |_| {
+            set_appearance_theme(
+                theme_opt,
+                &btn_window,
+                &btn_state,
+                &btn_toast,
+                &btn_self,
+                &all_btns,
+            );
+            let resolved = resolve_live_appearance(&btn_state.borrow().settings);
+            let selected_pal = btn_state.borrow().settings.appearance_palette();
+            for (opt, peer) in swatch_pairs.iter() {
+                use okp_core::settings::ResolvedPalette;
+                let matches = if selected_pal == AppearancePalette::Auto {
+                    matches!(
+                        (*opt, resolved.active),
+                        (AppearancePalette::Riviera, ResolvedPalette::Riviera)
+                            | (AppearancePalette::AzureLight, ResolvedPalette::AzureLight)
+                            | (AppearancePalette::Scope, ResolvedPalette::Scope)
+                            | (
+                                AppearancePalette::BeFeast,
+                                ResolvedPalette::BeFeastLight | ResolvedPalette::BeFeastDark
+                            )
+                    )
+                } else {
+                    selected_pal == *opt
+                };
+                if matches {
+                    peer.add_css_class("is-selected");
+                } else {
+                    peer.remove_css_class("is-selected");
+                }
+            }
+            accent_lbl.set_text(resolved.active.accent_label());
+            detail_lbl.set_text(&appearance_palette_detail(&btn_state.borrow().settings));
+            dot_draw.queue_draw();
+            preview_draw.queue_draw();
+        });
+        choices.append(btn);
+    }
+    theme_row.append(&choices);
+    section.append(&theme_row);
 
     let all_palette_buttons = Rc::new(
         palette_buttons
@@ -2798,6 +2875,8 @@ pub(crate) fn settings_appearance_section(
         let btn_all = Rc::clone(&all_palette_buttons);
         let btn_detail = palette_detail.clone();
         let btn_accent = accent_value.clone();
+        let dot_draw = accent_dot.clone();
+        let preview_draw = preview.clone();
         button.connect_clicked(move |_| {
             {
                 let mut state = btn_state.borrow_mut();
@@ -2818,18 +2897,444 @@ pub(crate) fn settings_appearance_section(
             let resolved = apply_appearance_everywhere(&btn_state, Some(&btn_window));
             btn_detail.set_text(&appearance_palette_detail(&btn_state.borrow().settings));
             btn_accent.set_text(resolved.active.accent_label());
+            dot_draw.queue_draw();
+            preview_draw.queue_draw();
             btn_toast.show(&format!("{} palette selected", option.display_name()));
         });
     }
 
-    section.append(&settings_value_row("Player surface", "Dark video plane"));
-    section.append(&settings_value_row(
-        "Window chrome",
-        "Custom captionless controls",
-    ));
-    section.append(&settings_value_row("Fullscreen caption", "Hidden"));
     section.append(&accent_row);
     section
+}
+
+fn rounded_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let right = x + w;
+    let bottom = y + h;
+    cr.new_sub_path();
+    cr.arc(right - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+    cr.arc(right - r, bottom - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(
+        x + r,
+        bottom - r,
+        r,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
+    cr.arc(
+        x + r,
+        y + r,
+        r,
+        std::f64::consts::PI,
+        1.5 * std::f64::consts::PI,
+    );
+    cr.close_path();
+}
+
+fn draw_appearance_scene_preview(
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    palette: okp_core::settings::ResolvedPalette,
+) {
+    use okp_core::settings::ResolvedPalette;
+
+    let w = f64::from(width);
+    let h = f64::from(height);
+    if w < 40.0 || h < 40.0 {
+        return;
+    }
+    let _ = cr.save();
+    rounded_rect_path(cr, 0.5, 0.5, w - 1.0, h - 1.0, 10.0);
+    cr.clip();
+
+    // Titlebar
+    let bar_h = 26.0;
+    let bar_rgb = crate::palette::palette_color(palette, "surface").unit();
+    let title_rgb = crate::palette::palette_color(palette, "text").unit();
+    let muted_rgb = crate::palette::palette_color(palette, "textMuted").unit();
+    cr.set_source_rgb(bar_rgb.0, bar_rgb.1, bar_rgb.2);
+    cr.rectangle(0.0, 0.0, w, bar_h);
+    let _ = cr.fill();
+
+    // Minimal Linux/Hyprland window glyphs on the right side of the preview header.
+    cr.set_line_width(1.2);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_source_rgba(muted_rgb.0, muted_rgb.1, muted_rgb.2, 0.78);
+    let cy = bar_h / 2.0;
+    let x_min = w - 42.0;
+    cr.move_to(x_min - 3.0, cy);
+    cr.line_to(x_min + 3.0, cy);
+    let _ = cr.stroke();
+    let x_max = w - 28.0;
+    cr.rectangle(x_max - 2.8, cy - 2.8, 5.6, 5.6);
+    let _ = cr.stroke();
+    let x_close = w - 14.0;
+    cr.move_to(x_close - 2.8, cy - 2.8);
+    cr.line_to(x_close + 2.8, cy + 2.8);
+    cr.move_to(x_close + 2.8, cy - 2.8);
+    cr.line_to(x_close - 2.8, cy + 2.8);
+    let _ = cr.stroke();
+
+    // Centered window caption
+    cr.set_source_rgba(title_rgb.0, title_rgb.1, title_rgb.2, 0.90);
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(11.0);
+    let caption = format!("OK Player · {}", palette.display_name());
+    if let Ok(ext) = cr.text_extents(&caption) {
+        cr.move_to(
+            (w - ext.width()) / 2.0 - ext.x_bearing(),
+            bar_h / 2.0 + ext.height() / 2.0 - 1.0,
+        );
+        let _ = cr.show_text(&caption);
+    }
+
+    let scene_y = bar_h;
+    let scene_h = (h - bar_h).max(1.0);
+    let horizon_y = scene_y + scene_h * 0.66;
+
+    // Sky gradient
+    let sky = cairo::LinearGradient::new(0.0, scene_y, 0.0, horizon_y);
+    match palette {
+        ResolvedPalette::AzureLight => {
+            sky.add_color_stop_rgb(0.0, 0.36, 0.67, 0.98);
+            sky.add_color_stop_rgb(0.65, 0.63, 0.84, 0.98);
+            sky.add_color_stop_rgb(1.0, 0.84, 0.93, 1.0);
+        }
+        ResolvedPalette::Riviera => {
+            sky.add_color_stop_rgb(0.0, 0.35, 0.77, 0.75);
+            sky.add_color_stop_rgb(0.65, 0.66, 0.89, 0.87);
+            sky.add_color_stop_rgb(1.0, 0.89, 0.97, 0.96);
+        }
+        ResolvedPalette::Scope => {
+            sky.add_color_stop_rgb(0.0, 0.14, 0.08, 0.21);
+            sky.add_color_stop_rgb(0.6, 0.31, 0.18, 0.36);
+            sky.add_color_stop_rgb(1.0, 0.56, 0.36, 0.44);
+        }
+        ResolvedPalette::BeFeastDark => {
+            sky.add_color_stop_rgb(0.0, 0.04, 0.09, 0.19);
+            sky.add_color_stop_rgb(0.65, 0.11, 0.22, 0.40);
+            sky.add_color_stop_rgb(1.0, 0.22, 0.34, 0.55);
+        }
+        ResolvedPalette::BeFeastLight => {
+            sky.add_color_stop_rgb(0.0, 0.42, 0.68, 0.96);
+            sky.add_color_stop_rgb(0.68, 0.68, 0.84, 0.97);
+            sky.add_color_stop_rgb(1.0, 0.87, 0.94, 0.99);
+        }
+    }
+    let _ = cr.set_source(&sky);
+    cr.rectangle(0.0, scene_y, w, horizon_y - scene_y);
+    let _ = cr.fill();
+
+    // Subtle stars on dark sky
+    let orb_x = w * 0.69;
+    let orb_y = scene_y + scene_h * 0.28;
+    if palette.is_dark() {
+        for &(sx, sy, sa) in &[
+            (0.11, 0.12, 0.5),
+            (0.20, 0.20, 0.38),
+            (0.31, 0.09, 0.55),
+            (0.45, 0.16, 0.42),
+            (0.55, 0.10, 0.50),
+            (0.86, 0.14, 0.45),
+            (0.92, 0.24, 0.35),
+            (0.14, 0.30, 0.30),
+        ] {
+            cr.set_source_rgba(1.0, 0.97, 0.94, sa);
+            cr.arc(
+                w * sx,
+                scene_y + scene_h * sy,
+                1.0,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            let _ = cr.fill();
+        }
+    }
+
+    // Glowing sun or moon
+    let halo = cairo::RadialGradient::new(orb_x, orb_y, 8.0, orb_x, orb_y, 52.0);
+    if palette.is_dark() {
+        halo.add_color_stop_rgba(0.0, 1.0, 0.92, 0.85, 0.55);
+        halo.add_color_stop_rgba(1.0, 1.0, 0.85, 0.72, 0.0);
+    } else {
+        halo.add_color_stop_rgba(0.0, 1.0, 0.97, 0.84, 0.65);
+        halo.add_color_stop_rgba(1.0, 1.0, 0.97, 0.84, 0.0);
+    }
+    let _ = cr.set_source(&halo);
+    cr.arc(orb_x, orb_y, 52.0, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(1.0, 0.96, 0.87, 0.96);
+    cr.arc(orb_x, orb_y, 17.0, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+
+    // Distant ridge, mid ridge, near silhouettes
+    let (m_far, m_mid, m_near) = match palette {
+        ResolvedPalette::Scope => ((0.31, 0.24, 0.41), (0.19, 0.17, 0.31), (0.10, 0.11, 0.20)),
+        ResolvedPalette::BeFeastDark => {
+            ((0.18, 0.27, 0.42), (0.11, 0.18, 0.31), (0.06, 0.10, 0.19))
+        }
+        ResolvedPalette::Riviera => ((0.44, 0.66, 0.67), (0.28, 0.48, 0.52), (0.17, 0.27, 0.32)),
+        _ => ((0.48, 0.65, 0.80), (0.31, 0.48, 0.63), (0.18, 0.26, 0.34)),
+    };
+    cr.set_source_rgb(m_far.0, m_far.1, m_far.2);
+    cr.move_to(0.0, horizon_y);
+    for &(px, py) in &[
+        (0.05, 0.52),
+        (0.21, 0.34),
+        (0.34, 0.46),
+        (0.49, 0.36),
+        (0.61, 0.51),
+        (0.76, 0.42),
+        (0.94, 0.26),
+        (1.0, 0.33),
+    ] {
+        cr.line_to(w * px, scene_y + scene_h * py);
+    }
+    cr.line_to(w, horizon_y);
+    cr.close_path();
+    let _ = cr.fill();
+
+    cr.set_source_rgb(m_mid.0, m_mid.1, m_mid.2);
+    cr.move_to(0.0, horizon_y);
+    for &(px, py) in &[
+        (0.0, 0.50),
+        (0.26, 0.44),
+        (0.44, 0.56),
+        (0.64, 0.56),
+        (0.86, 0.46),
+        (1.0, 0.41),
+    ] {
+        cr.line_to(w * px, scene_y + scene_h * py);
+    }
+    cr.line_to(w, horizon_y);
+    cr.close_path();
+    let _ = cr.fill();
+
+    // Lake water gradient
+    let water = cairo::LinearGradient::new(0.0, horizon_y, 0.0, h);
+    match palette {
+        ResolvedPalette::Scope => {
+            water.add_color_stop_rgb(0.0, 0.68, 0.56, 0.58);
+            water.add_color_stop_rgb(0.55, 0.45, 0.37, 0.45);
+            water.add_color_stop_rgb(1.0, 0.25, 0.19, 0.31);
+        }
+        ResolvedPalette::BeFeastDark => {
+            water.add_color_stop_rgb(0.0, 0.31, 0.47, 0.69);
+            water.add_color_stop_rgb(1.0, 0.09, 0.16, 0.29);
+        }
+        ResolvedPalette::Riviera => {
+            water.add_color_stop_rgb(0.0, 0.72, 0.90, 0.89);
+            water.add_color_stop_rgb(1.0, 0.21, 0.52, 0.60);
+        }
+        _ => {
+            water.add_color_stop_rgb(0.0, 0.64, 0.81, 0.96);
+            water.add_color_stop_rgb(0.5, 0.39, 0.64, 0.91);
+            water.add_color_stop_rgb(1.0, 0.17, 0.43, 0.79);
+        }
+    }
+    let _ = cr.set_source(&water);
+    cr.rectangle(0.0, horizon_y, w, h - horizon_y);
+    let _ = cr.fill();
+
+    // Near shoreline wedges + lake reflections
+    cr.set_source_rgb(m_near.0, m_near.1, m_near.2);
+    cr.move_to(0.0, horizon_y - 36.0);
+    cr.line_to(w * 0.28, horizon_y - 12.0);
+    cr.line_to(w * 0.54, horizon_y);
+    cr.line_to(0.0, horizon_y);
+    cr.close_path();
+    let _ = cr.fill();
+
+    cr.move_to(w, horizon_y - 30.0);
+    cr.line_to(w * 0.80, horizon_y - 6.0);
+    cr.line_to(w * 0.73, horizon_y);
+    cr.line_to(w, horizon_y);
+    cr.close_path();
+    let _ = cr.fill();
+
+    cr.move_to(0.0, horizon_y + 18.0);
+    cr.line_to(w * 0.22, horizon_y + 26.0);
+    cr.line_to(w * 0.56, h);
+    cr.line_to(0.0, h);
+    cr.close_path();
+    let _ = cr.fill();
+
+    for step in 0..11 {
+        let t = f64::from(step) / 10.0;
+        let ry = horizon_y + 4.0 + t * (h - horizon_y - 8.0);
+        let half = 16.0 + (1.0 - (t - 0.35).abs()).max(0.2) * 14.0;
+        cr.set_source_rgba(1.0, 0.96, 0.88, 0.38 - t * 0.16);
+        cr.set_line_width(1.2);
+        cr.move_to(orb_x - half, ry);
+        cr.line_to(orb_x + half, ry);
+        let _ = cr.stroke();
+    }
+
+    // Mini floating Video OSC pill inside preview (light frosted glass on light palettes,
+    // dark frosted glass on dark palettes, tinted with the active palette accent).
+    let osc_w = 164.0_f64.min(w * 0.44);
+    let osc_h = 24.0;
+    let osc_x = (w - osc_w) / 2.0;
+    let osc_y = h - osc_h - 10.0;
+    let accent_rgb = crate::palette::palette_color(palette, "accent").unit();
+    rounded_rect_path(cr, osc_x, osc_y, osc_w, osc_h, 10.0);
+    if palette.is_dark() {
+        if palette == ResolvedPalette::Scope {
+            cr.set_source_rgba(0.086, 0.063, 0.118, 0.86);
+        } else {
+            cr.set_source_rgba(0.071, 0.086, 0.118, 0.86);
+        }
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+    } else {
+        cr.set_source_rgba(0.965, 0.980, 1.0, 0.90);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.075, 0.173, 0.298, 0.14);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+        cr.set_source_rgba(0.075, 0.173, 0.298, 0.88);
+    }
+
+    // Pause glyph inside mini OSC
+    cr.rectangle(osc_x + 11.0, osc_y + 7.5, 2.2, 9.0);
+    cr.rectangle(osc_x + 15.0, osc_y + 7.5, 2.2, 9.0);
+    let _ = cr.fill();
+
+    // Track & accent fill inside mini OSC
+    let track_x = osc_x + 25.0;
+    let track_w = (osc_w - 36.0).max(20.0);
+    let track_y = osc_y + osc_h / 2.0 - 1.5;
+    rounded_rect_path(cr, track_x, track_y, track_w, 3.0, 1.5);
+    if palette.is_dark() {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
+    } else {
+        cr.set_source_rgba(0.075, 0.173, 0.298, 0.18);
+    }
+    let _ = cr.fill();
+    rounded_rect_path(cr, track_x, track_y, track_w * 0.42, 3.0, 1.5);
+    cr.set_source_rgba(accent_rgb.0, accent_rgb.1, accent_rgb.2, 0.96);
+    let _ = cr.fill();
+
+    let _ = cr.restore();
+
+    // Outer hairline border
+    rounded_rect_path(cr, 0.5, 0.5, w - 1.0, h - 1.0, 10.0);
+    cr.set_source_rgba(0.5, 0.55, 0.65, 0.22);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+}
+
+fn appearance_palette_swatch(
+    option: okp_core::settings::AppearancePalette,
+    label_text: &str,
+    selected: bool,
+) -> gtk::Button {
+    use okp_core::settings::AppearancePalette;
+
+    let button = gtk::Button::new();
+    button.add_css_class("okp-palette-swatch");
+    button.set_has_frame(false);
+    if selected {
+        button.add_css_class("is-selected");
+    }
+
+    let box_v = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    box_v.set_halign(gtk::Align::Center);
+
+    let tile = gtk::DrawingArea::new();
+    tile.add_css_class("okp-palette-swatch-tile");
+    tile.set_content_width(56);
+    tile.set_content_height(40);
+    tile.set_draw_func(move |_, cr, w, h| {
+        let wf = f64::from(w);
+        let hf = f64::from(h);
+        let _ = cr.save();
+        rounded_rect_path(cr, 1.0, 1.0, wf - 2.0, hf - 2.0, 8.0);
+        cr.clip();
+        let bg = match option {
+            AppearancePalette::Riviera => (0.89, 0.95, 0.94),
+            AppearancePalette::AzureLight => (0.98, 0.99, 1.0),
+            AppearancePalette::Scope => (0.20, 0.14, 0.25),
+            AppearancePalette::Auto => (0.90, 0.91, 0.93),
+            AppearancePalette::BeFeast => (0.14, 0.36, 0.72),
+        };
+        cr.set_source_rgb(bg.0, bg.1, bg.2);
+        cr.paint().ok();
+
+        let cx = wf / 2.0;
+        let cy = hf / 2.0;
+        match option {
+            AppearancePalette::Riviera => {
+                cr.set_source_rgb(0.08, 0.44, 0.42);
+                cr.arc(cx, cy, 4.5, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+                cr.set_line_width(1.6);
+                for k in 0..8 {
+                    let a = f64::from(k) * std::f64::consts::FRAC_PI_4;
+                    cr.move_to(cx + 6.8 * a.cos(), cy + 6.8 * a.sin());
+                    cr.line_to(cx + 9.2 * a.cos(), cy + 9.2 * a.sin());
+                    let _ = cr.stroke();
+                }
+            }
+            AppearancePalette::AzureLight => {
+                cr.set_source_rgb(0.15, 0.44, 0.90);
+                cr.arc(cx + 3.0, cy - 3.0, 5.2, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+                cr.set_source_rgb(0.28, 0.56, 0.96);
+                rounded_rect_path(cr, cx - 10.0, cy, 16.0, 7.0, 3.5);
+                let _ = cr.fill();
+            }
+            AppearancePalette::Scope => {
+                cr.set_source_rgb(0.95, 0.73, 0.56);
+                cr.arc(cx - 1.0, cy, 7.5, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+                cr.set_source_rgb(bg.0, bg.1, bg.2);
+                cr.arc(cx + 3.2, cy - 2.2, 6.2, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+                cr.set_source_rgb(0.95, 0.73, 0.56);
+                cr.arc(cx + 5.5, cy - 4.0, 1.5, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+            }
+            AppearancePalette::Auto => {
+                cr.set_source_rgb(0.22, 0.24, 0.28);
+                cr.set_line_width(1.6);
+                cr.arc(cx, cy, 7.5, 0.0, std::f64::consts::TAU);
+                let _ = cr.stroke();
+                cr.arc(
+                    cx,
+                    cy,
+                    7.5,
+                    -std::f64::consts::FRAC_PI_2,
+                    std::f64::consts::FRAC_PI_2,
+                );
+                cr.close_path();
+                let _ = cr.fill();
+            }
+            AppearancePalette::BeFeast => {
+                cr.set_source_rgb(0.94, 0.97, 1.0);
+                cr.move_to(cx - 4.5, cy - 6.0);
+                cr.line_to(cx + 7.0, cy);
+                cr.line_to(cx - 4.5, cy + 6.0);
+                cr.close_path();
+                let _ = cr.fill();
+            }
+        }
+        let _ = cr.restore();
+    });
+    box_v.append(&tile);
+
+    let lbl = gtk::Label::new(Some(label_text));
+    lbl.add_css_class("okp-palette-swatch-label");
+    lbl.set_halign(gtk::Align::Center);
+    box_v.append(&lbl);
+
+    button.set_child(Some(&box_v));
+    button
 }
 
 fn appearance_palette_detail(settings: &settings::SettingsStore) -> String {
@@ -2853,22 +3358,10 @@ fn appearance_palette_detail(settings: &settings::SettingsStore) -> String {
     }
 }
 
-fn appearance_palette_button(label: &str, selected: bool) -> gtk::Button {
-    let button = gtk::Button::with_label(label);
-    button.add_css_class("okp-settings-segment-button");
-    button.set_has_frame(false);
-    button.set_size_request(76, 30);
-    if selected {
-        button.add_css_class("is-selected");
-    }
-    button
-}
-
 fn appearance_theme_button(label: &str, selected: bool) -> gtk::Button {
     let button = gtk::Button::with_label(label);
-    button.add_css_class("okp-settings-segment-button");
+    button.add_css_class("okp-view-tab");
     button.set_has_frame(false);
-    button.set_size_request(72, 30);
     if selected {
         button.add_css_class("is-selected");
     }
@@ -2881,7 +3374,7 @@ fn set_appearance_theme(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &StatusToast,
     selected: &gtk::Button,
-    other: &gtk::Button,
+    all_buttons: &[gtk::Button],
 ) {
     {
         let mut state = state.borrow_mut();
@@ -2892,11 +3385,17 @@ fn set_appearance_theme(
             return;
         }
     }
-    selected.add_css_class("is-selected");
-    other.remove_css_class("is-selected");
+    for peer in all_buttons {
+        if peer == selected {
+            peer.add_css_class("is-selected");
+        } else {
+            peer.remove_css_class("is-selected");
+        }
+    }
     apply_appearance_everywhere(state, Some(window));
     status_toast.show(match theme {
         AppearanceTheme::Light => "Light theme selected",
-        AppearanceTheme::Auto | AppearanceTheme::Dark => "Automatic theme selected",
+        AppearanceTheme::Dark => "Dark theme selected",
+        AppearanceTheme::Auto => "Automatic theme selected",
     });
 }

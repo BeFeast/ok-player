@@ -403,7 +403,7 @@ fn backdrop_is_local_to_the_current_catalogue_and_expires_with_the_session() {
         body(LOGIN),
         body(&row.to_string()),
         (200, jpeg.clone()),
-        (200, image(577)),
+        (200, image(1081)),
         (401, vec![]),
         body(LOGIN),
     ]);
@@ -428,7 +428,7 @@ fn backdrop_is_local_to_the_current_catalogue_and_expires_with_the_session() {
             .line
             .starts_with(&format!("GET /jf/Items/{ID}/Images/Backdrop/0?"))
     );
-    for param in ["maxWidth=1024", "maxHeight=576", "format=Jpg"] {
+    for param in ["maxWidth=1920", "maxHeight=1080", "format=Jpg"] {
         assert!(calls[2].line.contains(param));
     }
 }

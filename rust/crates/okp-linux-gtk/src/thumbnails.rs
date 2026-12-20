@@ -13,7 +13,6 @@ use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use okp_core::image_luma;
-use okp_core::local_artwork::LocalPoster;
 use okp_core::playlist::PlaylistItem;
 use okp_core::poster_frame::{
     PosterFrameScorer, PosterSource, PosterVerdict, classify_source, poster_cache_key,
@@ -24,10 +23,24 @@ use okp_mpv::Chapter;
 
 const THUMB_WIDTH: u32 = 144;
 const THUMB_HEIGHT: u32 = 81;
+/// A history poster is shown as wide as the Home lead, so it is kept at a size that
+/// survives that on a 2x panel: the band is about 1230 logical pixels wide there, and a
+/// 960 pixel frame was upscaled 2.6 times.
+const POSTER_WIDTH: u32 = 1600;
+const POSTER_HEIGHT: u32 = 900;
+/// File name suffix of a poster at [`POSTER_WIDTH`].
+const POSTER_SUFFIX: &str = ".p1600";
+/// Posters written before, newest first: one of them is shown until its replacement at
+/// [`POSTER_WIDTH`] has been generated, so a row is never blank meanwhile.
+const EARLIER_POSTER_SUFFIXES: [&str; 2] = [".p960", ""];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThumbnailEvent {
     ChapterReady,
+    StoryboardBatch {
+        generation: u64,
+        frames: Vec<(i64, Vec<u8>)>,
+    },
 }
 
 pub fn request_key(media_path: &Path, chapters: &[Chapter]) -> String {
@@ -187,7 +200,7 @@ fn media_fingerprint(path: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-fn chapter_time_key(seconds: f64) -> i64 {
+pub(crate) fn chapter_time_key(seconds: f64) -> i64 {
     (seconds.max(0.0) * 1000.0).round() as i64
 }
 
@@ -217,12 +230,6 @@ struct PosterJob {
     poster: PathBuf,
     /// The durable "no usable frame" sentinel written when even the brightest sample is black.
     sentinel: PathBuf,
-    /// The History path, for the local cover and embedded artwork lookup.
-    history_path: String,
-    /// A sidecar cover or an embedded picture may exist: reuse it before sampling video.
-    reuse_artwork: bool,
-    /// Whether frames may be sampled when no artwork is usable (false for audio).
-    sample_video: bool,
 }
 
 #[derive(Default)]
@@ -472,13 +479,11 @@ impl PosterShelf {
         }
 
         if let PlaylistItem::Url(url) = item.source() {
-            // The same YouTube video under another link reuses its poster offline; a broken
-            // entry is skipped so the session refetches it on the next playback.
-            if let Some(poster) = okp_core::url_poster::cached_url_poster(&self.dir, &url) {
+            let poster = self.dir.join(format!("{}.jpg", url_poster_cache_key(&url)));
+            if is_nonempty_file(&poster) {
                 return Some(poster.to_string_lossy().into_owned());
             }
-            let poster = self.dir.join(format!("{}.jpg", url_poster_cache_key(&url)));
-            if fs::symlink_metadata(&poster).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+            if poster.exists() {
                 let _ = fs::remove_file(&poster);
             }
             return None; // cache miss stays offline and is retried only after later playback
@@ -488,26 +493,20 @@ impl PosterShelf {
         let PlaylistItem::Local(media_path) = item.source() else {
             return None;
         };
-        // Covers next to the file and embedded pictures come before sampling a frame. The
-        // lookup only reads the selected file and its own sidecars; posters stay in the cache.
-        let local = LocalPoster::discover(&item.path);
-        let sample_video =
-            classify_source(&media_path.to_string_lossy()) == PosterSource::LocalVideo;
-        let reuse_artwork = local.as_ref().is_some_and(LocalPoster::may_have_artwork);
-        if !sample_video && !reuse_artwork {
-            return None; // network path or ineligible audio: honest non-video fallback
+        let source = classify_source(&media_path.to_string_lossy());
+        if source == PosterSource::Audio {
+            return resolve_audio_poster(&self.dir, &media_path, allow_generation);
+        }
+        if source != PosterSource::LocalVideo {
+            return None; // network / unknown path: honest non-video fallback, no decode
         }
         let metadata = fs::metadata(&media_path).ok()?;
         if !metadata.is_file() {
             return None; // missing/deleted since it was listed — placeholder, no retry loop
         }
-        // A plain video keeps its existing key; one with artwork also tracks every candidate
-        // revision, so replacing or repairing a cover yields a fresh poster.
-        let key = local.as_ref().map(LocalPoster::key).unwrap_or_else(|| {
-            let (modified_secs, modified_nanos) = modified_parts(&metadata);
-            poster_cache_key(&item.path, metadata.len(), modified_secs, modified_nanos)
-        });
-        let poster = self.dir.join(format!("{key}.jpg"));
+        let (modified_secs, modified_nanos) = modified_parts(&metadata);
+        let key = poster_cache_key(&item.path, metadata.len(), modified_secs, modified_nanos);
+        let poster = self.dir.join(format!("{key}{POSTER_SUFFIX}.jpg"));
         if is_nonempty_file(&poster) {
             return Some(poster.to_string_lossy().into_owned());
         }
@@ -527,12 +526,14 @@ impl PosterShelf {
                 duration: item.duration,
                 poster,
                 sentinel,
-                history_path: item.path.clone(),
-                reuse_artwork,
-                sample_video,
             });
         }
-        None
+        // A poster from before stands in until the sharp one above is written.
+        EARLIER_POSTER_SUFFIXES
+            .iter()
+            .map(|suffix| self.dir.join(format!("{key}{suffix}.jpg")))
+            .find(|earlier| is_nonempty_file(earlier))
+            .map(|earlier| earlier.to_string_lossy().into_owned())
     }
 
     fn enqueue(&self, job: PosterJob) {
@@ -593,6 +594,48 @@ pub(crate) fn project_posters(items: &mut [HistoryItem], private_session: bool) 
     let shelf = poster_shelf();
     shelf.resume();
     shelf.project(items, private_session);
+    for item in items.iter_mut() {
+        if let Some(title) = tag_title(item) {
+            item.title = title;
+        }
+    }
+}
+
+/// A song that History names after its file is named by its title tag instead, as Music
+/// and Home name it. Read once per file revision: History is rebuilt often.
+fn tag_title(item: &HistoryItem) -> Option<String> {
+    use std::collections::HashMap;
+    /// Title tags by history key, file size and modification time.
+    type TitleCache = Mutex<HashMap<(String, u64, u64), Option<String>>>;
+    static TITLES: OnceLock<TitleCache> = OnceLock::new();
+    let PlaylistItem::Local(path) = item.source() else {
+        return None;
+    };
+    if !okp_core::media_formats::is_audio(&path) {
+        return None;
+    }
+    let shown = okp_core::playlist::history_key_display(&item.path);
+    let from_file_name = okp_core::recents_shelf::file_title(&shown);
+    if item.title != okp_core::recents_shelf::audio_track_title(&shown, &from_file_name) {
+        return None; // a title of its own, kept as it is
+    }
+    let metadata = fs::metadata(&path).ok()?;
+    let (modified, _) = modified_parts(&metadata);
+    let key = (item.path.clone(), metadata.len(), modified);
+    let titles = TITLES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(known) = titles
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+    {
+        return known.clone();
+    }
+    let title = okp_core::music_library::track_title(&path).filter(|title| !title.is_empty());
+    titles
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, title.clone());
+    title
 }
 
 /// Stop idle-only poster work as soon as loading/playback/error content replaces Welcome.
@@ -646,9 +689,6 @@ fn process_poster(job: &PosterJob, cancel: &PosterCancel) {
         eprintln!("Failed to create poster cache: {error}");
         return;
     }
-    if !reuse_poster_artwork(job, cancel) {
-        return;
-    }
 
     let mut scorer = PosterFrameScorer::new();
     for offset in poster_sample_offsets(job.duration) {
@@ -671,34 +711,6 @@ fn process_poster(job: &PosterJob, cancel: &PosterCancel) {
         PosterVerdict::NoFrame => { /* transient — leave the cache clean and retry next launch */
         }
     }
-}
-
-/// Write a local cover or embedded picture as the poster. Returns whether frame sampling should
-/// continue: false once artwork was written, on cancellation, or for audio, which durably
-/// records "no artwork" for this revision instead of handing a music file to a video decoder.
-fn reuse_poster_artwork(job: &PosterJob, cancel: &PosterCancel) -> bool {
-    if job.reuse_artwork
-        && let Some(jpeg) =
-            LocalPoster::discover(&job.history_path).and_then(|local| local.artwork_jpeg())
-    {
-        if cancel.is_cancelled() {
-            return false;
-        }
-        let tmp = job.poster.with_extension("tmp.jpg");
-        if fs::write(&tmp, &jpeg).is_err() || fs::rename(&tmp, &job.poster).is_err() {
-            // A transient write failure is retried on the next launch, never recorded.
-            let _ = fs::remove_file(&tmp);
-        }
-        return false;
-    }
-    if cancel.is_cancelled() {
-        return false;
-    }
-    if !job.sample_video {
-        write_poster_sentinel(&job.sentinel);
-        return false;
-    }
-    true
 }
 
 /// Mean luma (0–255) of a single frame at `seconds`, decoded to a small raw BGRA buffer by
@@ -735,6 +747,15 @@ fn decode_frame_luma(media_path: &Path, seconds: f64, cancel: &PosterCancel) -> 
     Some(image_luma::mean_bgra(&output, image_luma::DEFAULT_STRIDE))
 }
 
+/// The ffmpeg filter that fits a frame to the poster's 16:9, cropping what overflows.
+/// A frame smaller than the poster is not blown up beyond its own pixels by more than the
+/// crop needs: the scale is by aspect, to the poster's size.
+fn poster_scale_filter() -> String {
+    format!(
+        "scale={POSTER_WIDTH}:{POSTER_HEIGHT}:force_original_aspect_ratio=increase,crop={POSTER_WIDTH}:{POSTER_HEIGHT}"
+    )
+}
+
 fn generate_poster_thumbnail(
     media_path: &Path,
     seconds: f64,
@@ -747,9 +768,7 @@ fn generate_poster_thumbnail(
 
     let tmp = output.with_extension("tmp.jpg");
     let timestamp = format!("{:.3}", seconds.max(0.0));
-    let filter = format!(
-        "scale={THUMB_WIDTH}:{THUMB_HEIGHT}:force_original_aspect_ratio=increase,crop={THUMB_WIDTH}:{THUMB_HEIGHT}"
-    );
+    let filter = poster_scale_filter();
     let mut command = Command::new("ffmpeg");
     command
         .arg("-hide_banner")
@@ -867,6 +886,7 @@ fn write_poster_sentinel(sentinel: &Path) {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
@@ -933,7 +953,7 @@ mod tests {
         let dir = unique_dir("cached");
         let media = dir.join("movie.mkv");
         touch(&media, b"fake video bytes");
-        let poster = dir.join(format!("{}.jpg", key_for(&media)));
+        let poster = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
         touch(&poster, b"jpeg");
 
         let (shelf, processed) = recording_shelf(dir.clone());
@@ -951,11 +971,64 @@ mod tests {
     }
 
     #[test]
+    fn a_small_poster_from_before_is_shown_while_its_sharp_replacement_is_made() {
+        let dir = unique_dir("upgrade");
+        let media = dir.join("movie.mkv");
+        touch(&media, b"fake video bytes");
+        // What earlier builds wrote: a 144 pixel frame under the bare key.
+        let small = dir.join(format!("{}.jpg", key_for(&media)));
+        touch(&small, b"small jpeg");
+
+        let (shelf, processed) = recording_shelf(dir.clone());
+        let mut items = vec![video_item(&media.to_string_lossy(), 600.0)];
+        shelf.project(&mut items, false);
+        // The row is never blank while the replacement is generated...
+        assert_eq!(items[0].poster_path.as_deref(), small.to_str());
+        // ...and the replacement is asked for, under the sharp name.
+        assert_eq!(
+            processed.recv_timeout(Duration::from_secs(1)),
+            Ok(media.clone())
+        );
+
+        // Once the sharp poster exists it is the one served, and nothing more is generated.
+        let sharp = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
+        touch(&sharp, b"sharp jpeg");
+        let (shelf, processed) = recording_shelf(dir);
+        let mut items = vec![video_item(&media.to_string_lossy(), 600.0)];
+        shelf.project(&mut items, false);
+        assert_eq!(items[0].poster_path.as_deref(), sharp.to_str());
+        assert!(processed.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(poster_scale_filter().starts_with("scale=1600:900:"));
+    }
+
+    #[test]
+    fn the_960_poster_of_the_last_build_stands_in_for_the_sharper_one() {
+        let dir = unique_dir("upgrade-960");
+        let media = dir.join("movie.mkv");
+        touch(&media, b"fake video bytes");
+        let small = dir.join(format!("{}.jpg", key_for(&media)));
+        touch(&small, b"small jpeg");
+        let previous = dir.join(format!("{}.p960.jpg", key_for(&media)));
+        touch(&previous, b"960 jpeg");
+
+        let (shelf, processed) = recording_shelf(dir.clone());
+        let mut items = vec![video_item(&media.to_string_lossy(), 600.0)];
+        shelf.project(&mut items, false);
+        // The sharper of the two earlier posters is shown, and the 1600 one is asked for.
+        assert_eq!(items[0].poster_path.as_deref(), previous.to_str());
+        assert_eq!(
+            processed.recv_timeout(Duration::from_secs(1)),
+            Ok(media.clone())
+        );
+        assert_eq!(POSTER_SUFFIX, ".p1600");
+    }
+
+    #[test]
     fn resolve_reuses_a_persisted_url_poster_after_restart_without_network_work() {
         let dir = unique_dir("cached-url");
         let url = "http://127.0.0.1:9/watch?id=original#frame";
         let poster = url_poster_path(&dir, url);
-        touch(&poster, b"\xff\xd8captured jpeg\xff\xd9");
+        touch(&poster, b"captured jpeg");
 
         let (first_shelf, first_processed) = recording_shelf(dir.clone());
         let mut first_launch = vec![video_item(url, 600.0)];
@@ -987,7 +1060,7 @@ mod tests {
         let first_url = "https://example.com/watch?id=one&token=same";
         let second_url = "https://example.com/watch?id=two&token=same";
         let first_poster = url_poster_path(&dir, first_url);
-        touch(&first_poster, b"\xff\xd8first captured jpeg\xff\xd9");
+        touch(&first_poster, b"first captured jpeg");
 
         let (shelf, processed) = recording_shelf(dir);
         let mut items = vec![video_item(first_url, 600.0), video_item(second_url, 600.0)];
@@ -1099,207 +1172,23 @@ mod tests {
     }
 
     #[test]
-    fn missing_url_and_network_rows_keep_an_honest_fallback_without_enqueuing() {
+    fn missing_url_network_and_audio_rows_keep_an_honest_fallback_without_enqueuing() {
         let dir = unique_dir("fallbacks");
+        let audio = dir.join("song.flac");
+        touch(&audio, b"fake audio bytes");
 
         let (shelf, processed) = recording_shelf(dir.clone());
         let mut items = vec![
             video_item(&dir.join("gone.mkv").to_string_lossy(), 600.0), // never existed
-            video_item(&dir.join("gone.flac").to_string_lossy(), 300.0), // never existed
             video_item("https://example.com/live.mkv", 600.0),          // URL
-            video_item("smb://nas/share/song.flac", 300.0),             // network audio
+            video_item(&audio.to_string_lossy(), 300.0),                // audio-only
         ];
         shelf.project(&mut items, false);
 
         assert!(items.iter().all(|item| item.poster_path.is_none()));
         assert!(
             processed.recv_timeout(Duration::from_millis(100)).is_err(),
-            "no work should be attempted for missing/url/network rows"
-        );
-    }
-
-    fn png(width: u32, height: u32) -> Vec<u8> {
-        let mut bytes = io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            width,
-            height,
-            image::Rgb([19, 55, 181]),
-        ))
-        .write_to(&mut bytes, image::ImageFormat::Png)
-        .unwrap();
-        bytes.into_inner()
-    }
-
-    /// An ID3v2.3 tag holding one front-cover APIC frame, then the audio payload.
-    fn mp3_with_cover(picture: &[u8]) -> Vec<u8> {
-        let data = [&[0u8], b"image/png".as_slice(), &[0, 3, 0], picture].concat();
-        let frame = [
-            b"APIC".as_slice(),
-            &(data.len() as u32).to_be_bytes(),
-            &[0, 0],
-            &data,
-        ]
-        .concat();
-        let n = frame.len();
-        [
-            b"ID3\x03\0\0\0\0".as_slice(),
-            &[(n >> 7) as u8, (n & 127) as u8],
-            &frame,
-            b"audio frames",
-        ]
-        .concat()
-    }
-
-    /// Run the production processor once for the single row, without a decoder for artwork.
-    fn generate_once(dir: &Path, item: HistoryItem) -> (Option<String>, Option<String>) {
-        let (sender, receiver) = mpsc::channel();
-        let shelf = PosterShelf::with_processor(dir.to_owned(), move |job, cancel| {
-            process_poster(job, cancel);
-            sender.send(()).unwrap();
-        });
-        let mut items = vec![item.clone()];
-        shelf.project(&mut items, false);
-        let first = items[0].poster_path.clone();
-        receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("one generation");
-        let mut items = vec![item];
-        shelf.project(&mut items, false);
-        (first, items[0].poster_path.clone())
-    }
-
-    fn assert_cover_poster(path: &str) {
-        let bytes = fs::read(path).unwrap();
-        assert_eq!(
-            image::guess_format(&bytes).unwrap(),
-            image::ImageFormat::Jpeg
-        );
-        let poster = image::load_from_memory(&bytes).unwrap().to_rgb8();
-        let center = poster.get_pixel(poster.width() / 2, poster.height() / 2).0;
-        for (actual, expected) in center.iter().zip([19u8, 55, 181]) {
-            assert!(actual.abs_diff(expected) <= 6, "{center:?}");
-        }
-    }
-
-    #[test]
-    fn embedded_and_folder_audio_covers_become_cached_posters() {
-        let dir = unique_dir("audio-cover");
-        let cache = dir.join("cache");
-        let music = dir.join("music");
-        let tagged = music.join("tagged.mp3");
-        touch(&tagged, &mp3_with_cover(&png(8, 8)));
-        let (pending, poster) = generate_once(&cache, video_item(&tagged.to_string_lossy(), 200.0));
-        assert_eq!(pending, None, "placeholder while the cover is read");
-        let poster = poster.expect("embedded artwork poster");
-        assert!(Path::new(&poster).starts_with(&cache), "{poster}");
-        assert_cover_poster(&poster);
-
-        let album = dir.join("album");
-        let track = album.join("track.flac");
-        touch(&track, b"fLaC no picture block");
-        touch(&album.join("cover.png"), &png(16, 16));
-        let (_, poster) = generate_once(&cache, video_item(&track.to_string_lossy(), 200.0));
-        assert_cover_poster(&poster.expect("folder cover poster"));
-        let mut names: Vec<_> = fs::read_dir(&album)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["cover.png", "track.flac"], "media folder untouched");
-    }
-
-    #[test]
-    fn a_video_reuses_its_own_poster_sidecar_and_a_replacement_refreshes_it() {
-        let dir = unique_dir("video-cover");
-        let cache = dir.join("cache");
-        let film = dir.join("films").join("Film.mkv");
-        touch(&film, b"not a decodable video");
-        let sidecar = dir.join("films").join("Film-poster.png");
-        touch(&sidecar, &png(32, 18));
-        let item = video_item(&film.to_string_lossy(), 600.0);
-        let (_, poster) = generate_once(&cache, item.clone());
-        let poster = poster.expect("sidecar poster without sampling the video");
-        assert_cover_poster(&poster);
-
-        // Replacing the cover changes the key: a fresh poster, never the stale one.
-        std::thread::sleep(Duration::from_millis(20));
-        touch(&sidecar, &png(64, 36));
-        let (sender, receiver) = mpsc::channel();
-        let shelf = PosterShelf::with_processor(cache.clone(), move |job, _| {
-            sender.send(job.poster.clone()).unwrap();
-        });
-        let mut items = vec![item];
-        shelf.project(&mut items, false);
-        assert_eq!(items[0].poster_path, None);
-        let fresh = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert_ne!(fresh, PathBuf::from(&poster));
-    }
-
-    #[test]
-    fn audio_without_artwork_is_durably_remembered_and_private_never_writes() {
-        let dir = unique_dir("audio-none");
-        let cache = dir.join("cache");
-        let song = dir.join("music").join("song.flac");
-        touch(&song, b"fLaC no picture block");
-        let item = video_item(&song.to_string_lossy(), 200.0);
-
-        let (private_shelf, processed) = recording_shelf(cache.clone());
-        let mut items = vec![item.clone()];
-        private_shelf.project(&mut items, true);
-        assert!(processed.recv_timeout(Duration::from_millis(100)).is_err());
-        assert!(!cache.exists(), "Private mode writes nothing");
-        drop(private_shelf);
-
-        let (first, second) = generate_once(&cache, item.clone());
-        assert_eq!((first, second), (None, None));
-        let (shelf, processed) = recording_shelf(cache.clone());
-        let mut items = vec![item];
-        shelf.project(&mut items, false);
-        assert_eq!(items[0].poster_path, None);
-        assert!(
-            processed.recv_timeout(Duration::from_millis(100)).is_err(),
-            "a music file is never retried without a new revision or cover"
-        );
-    }
-
-    #[test]
-    fn another_link_of_the_same_youtube_video_reuses_its_poster_offline() {
-        let dir = unique_dir("youtube-alias");
-        let saved = "https://youtu.be/fixture0001";
-        let poster = dir.join(
-            okp_core::url_poster::url_poster_relative_path_at(saved, 1)
-                .unwrap()
-                .rsplit('/')
-                .next()
-                .unwrap(),
-        );
-        touch(&poster, b"\xff\xd8legacy jpeg\xff\xd9");
-        let (shelf, processed) = recording_shelf(dir.clone());
-        let mut items = vec![
-            video_item("https://www.youtube.com/watch?v=fixture0001&t=30", 600.0),
-            video_item("https://m.youtube.com/shorts/fixture0001?si=x", 600.0),
-            video_item("https://example.com/watch?v=fixture0001", 600.0),
-        ];
-        shelf.project(&mut items, false);
-        assert_eq!(items[0].poster_path.as_deref(), poster.to_str());
-        assert_eq!(items[1].poster_path.as_deref(), poster.to_str());
-        assert_eq!(items[2].poster_path, None);
-        assert!(processed.recv_timeout(Duration::from_millis(100)).is_err());
-    }
-
-    #[test]
-    fn a_broken_url_poster_is_not_shown() {
-        let dir = unique_dir("broken-url");
-        let url = "https://example.com/watch?id=1";
-        let poster = url_poster_path(&dir, url);
-        touch(&poster, b"<html>error page</html>");
-        let (shelf, _processed) = recording_shelf(dir);
-        let mut items = vec![video_item(url, 600.0)];
-        shelf.project(&mut items, false);
-        assert_eq!(items[0].poster_path, None);
-        assert!(
-            poster.exists(),
-            "kept for the session to replace on the next playback"
+            "no decode should be attempted for missing/url/audio rows"
         );
     }
 
@@ -1323,7 +1212,7 @@ mod tests {
         let dir = unique_dir("corrupt");
         let media = dir.join("movie.mkv");
         touch(&media, b"fake video bytes");
-        let poster = dir.join(format!("{}.jpg", key_for(&media)));
+        let poster = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
         touch(&poster, b""); // interrupted write left a 0-byte file at the final name
 
         let (shelf, processed) = recording_shelf(dir.clone());
@@ -1340,7 +1229,7 @@ mod tests {
         let dir = unique_dir("invalidate");
         let media = dir.join("movie.mkv");
         touch(&media, b"original bytes");
-        let old_poster = dir.join(format!("{}.jpg", key_for(&media)));
+        let old_poster = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
         touch(&old_poster, b"jpeg");
 
         // The unchanged file serves the cached poster.
@@ -1459,4 +1348,77 @@ mod tests {
             "the in-flight processor observes the cancellation signal"
         );
     }
+}
+
+fn resolve_audio_poster(dir: &Path, media_path: &Path, allow_generation: bool) -> Option<String> {
+    use okp_core::local_artwork::{LocalPoster, POSTER_HEIGHT, POSTER_WIDTH};
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static AUDIO_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    let path_str = media_path.to_str()?;
+    let local = LocalPoster::discover(path_str)?;
+    let key = local.key();
+    let output = dir.join(format!("{key}.png"));
+    if is_nonempty_file(&output) {
+        return Some(output.to_string_lossy().into_owned());
+    }
+    let sentinel = dir.join(format!("{key}.png.none"));
+    if sentinel.is_file() || !allow_generation {
+        return None;
+    }
+
+    let in_flight = AUDIO_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut guard = in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+    }
+
+    let media_string = path_str.to_owned();
+    let dir = dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("okp-audio-poster".to_owned())
+        .spawn(move || {
+            let outcome = LocalPoster::discover(&media_string).and_then(|discovered| {
+                use super::gdk::prelude::TextureExt;
+                let mut pixels = discovered.artwork()?;
+                let stride = POSTER_WIDTH * 4;
+                if pixels.len() < POSTER_HEIGHT * stride {
+                    return None;
+                }
+                for px in pixels[..POSTER_HEIGHT * stride].as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+                let bytes =
+                    super::glib::Bytes::from_owned(pixels[..POSTER_HEIGHT * stride].to_vec());
+                let texture = super::gdk::MemoryTexture::new(
+                    POSTER_WIDTH as i32,
+                    POSTER_HEIGHT as i32,
+                    super::gdk::MemoryFormat::B8g8r8a8,
+                    &bytes,
+                    stride,
+                );
+                let _ = fs::create_dir_all(&dir);
+                let staging = dir.join(format!("{key}.png.tmp"));
+                texture.save_to_png(&staging).ok()?;
+                fs::rename(&staging, &output).ok()?;
+                Some(())
+            });
+            if outcome.is_none() {
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::write(&sentinel, b"");
+            }
+            if let Some(in_flight) = AUDIO_IN_FLIGHT.get()
+                && let Ok(mut guard) = in_flight.lock()
+            {
+                guard.remove(&key);
+            }
+            POSTERS_FINISHED.fetch_add(1, Ordering::Release);
+        });
+    None
 }

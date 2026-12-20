@@ -612,6 +612,13 @@ impl SessionPlaylist {
         !self.url_titles.is_empty()
     }
 
+    pub fn set_url_title(&mut self, url: String, title: String) {
+        let title = title.trim();
+        if !title.is_empty() {
+            self.url_titles.insert(url, title.to_owned());
+        }
+    }
+
     pub(crate) fn planned_title(&self, open: &PlannedOpen) -> Option<String> {
         match &open.effect {
             Effect::Cursor(index) => self.row_title(Some(*index), open.item()),
@@ -755,12 +762,28 @@ impl SessionPlaylist {
     /// Remove a source that became unavailable (such as a file moved to Trash).
     /// Returns whether the playlist changed.
     pub fn remove_unavailable_source(&mut self, source: &PlaylistItem) -> bool {
-        let removed = self.list.remove_unavailable_source(source) > 0;
+        self.remove_unavailable_matching(|item| item == source)
+    }
+
+    pub fn remove_unavailable_matching(
+        &mut self,
+        unavailable: impl Fn(&PlaylistItem) -> bool,
+    ) -> bool {
+        let removed = self.list.remove_unavailable_matching(unavailable) > 0;
         if removed {
             self.prune_titles();
             self.touch();
         }
         removed
+    }
+
+    /// A parked queue can lose its selected source when an account disconnects.
+    pub fn select_first_remaining(&mut self) -> bool {
+        if self.list.current().is_some() || !self.list.set_current_index(0) {
+            return false;
+        }
+        self.touch();
+        true
     }
 
     /// The state, if it changed since the last call.
@@ -1478,6 +1501,48 @@ impl SessionPlaylist {
                 }
             }
         }
+        match inserted {
+            Some(count) => {
+                self.touch();
+                QueueOutcome::Queued(count)
+            }
+            None => QueueOutcome::AlreadyQueued,
+        }
+    }
+
+    /// Append in-process Jellyfin direct-play streams (`okpjellyfin://`) around `current`.
+    /// External callers keep using [`Self::queue`], which restricts URLs to public `http(s)`.
+    pub fn queue_direct_play_items(
+        &mut self,
+        items: Vec<PlaylistItem>,
+        current: Option<&PlaylistItem>,
+    ) -> QueueOutcome {
+        let mut additions = Vec::new();
+        for item in items {
+            let allowed = matches!(
+                &item,
+                PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url)
+            );
+            if allowed && !additions.contains(&item) {
+                additions.push(item);
+            }
+        }
+        if additions.is_empty() {
+            return QueueOutcome::NothingQueueable;
+        }
+        let Some(current) = current else {
+            return QueueOutcome::NothingLoaded;
+        };
+        let (current_file, current_url) = match current {
+            PlaylistItem::Local(path) => (Some(path.as_path()), None),
+            PlaylistItem::Url(url) => (None, Some(url.as_str())),
+        };
+        let inserted = self.list.queue_insert(
+            current_file,
+            current_url,
+            additions,
+            QueueInsertMode::Append,
+        );
         match inserted {
             Some(count) => {
                 self.touch();

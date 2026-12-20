@@ -39,7 +39,8 @@ pub use direct::saved::{is_saved_playlist_stream, is_unavailable_playlist_stream
 pub(crate) use direct::valid_media_source_id;
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, direct_play_title,
-    discard_music_stream, initial_tracks, is_direct_play, is_sidecar_choice,
+    discard_music_stream, initial_tracks, is_direct_play, is_sidecar_choice, queued_music_album,
+    queued_music_track,
 };
 use discover::{Catalogue, Shelf};
 pub use focus::{focus, focus_portrait};
@@ -109,6 +110,11 @@ enum Action {
         libraries: bool,
     },
     Children(libraries::Page),
+    QueueMusic {
+        root: Uuid,
+        parent: Uuid,
+        ids: Vec<Uuid>,
+    },
     PlayMusic {
         root: Uuid,
         parent: Uuid,
@@ -477,6 +483,10 @@ impl Jellyfin {
                         }
                         return Ok(reply);
                     }
+                    Action::QueueMusic { root, parent, ids } => {
+                        let tracks = self.catalogue.music_tracks(root, parent)?;
+                        return self.music.queue(server, parent, tracks, ids);
+                    }
                     Action::PlayMusic { root, parent, id } => {
                         let key = id.simple().to_string();
                         let row = self
@@ -674,6 +684,11 @@ impl Jellyfin {
                     }
                     Action::Backdrop { id } => {
                         self.catalogue.title(&id)?;
+                        if !matches!(self.scope, Scope::Legacy)
+                            && !self.catalogue.allows_artwork(&id)
+                        {
+                            return Ok(json!({"images":{}}));
+                        }
                         return match artwork(server, &id, true) {
                             Ok(image) => Ok(json!({"images":{(id):image}})),
                             Err(Failure::Expired) => Err(Failure::Expired),
@@ -894,7 +909,7 @@ fn catalogue(
                 .take(PAGE_SIZE)
                 .filter(|row| visibility.permits(row))
                 .filter_map(|row| {
-                    let mut item = discover::project(row, browse)?;
+                    let mut item = discover::project(row, browse, visibility)?;
                     if browse && query.is_none() {
                         viewing.identify_home_item(&mut item, row);
                     }
@@ -970,7 +985,7 @@ fn movies(
         .iter()
         .take(count as usize)
         .filter(|row| row["Type"] == "Movie" && visibility.permits(row))
-        .filter_map(|row| discover::project(row, browse))
+        .filter_map(|row| discover::project(row, browse, visibility))
         .collect();
     // Offsets count server rows, so an invalid row cannot shift subsequent pages.
     let first = if count == 0 { 0 } else { offset + 1 };
@@ -1036,8 +1051,8 @@ fn validate_artwork(bytes: &[u8], backdrop: bool) -> Result<(), Failure> {
         image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
             .into_dimensions()
             .map_err(|_| Failure::InvalidReply)?;
-    let max_height = if backdrop { 576 } else { 1024 };
-    if !(1..=1024).contains(&width) || !(1..=max_height).contains(&height) {
+    let (max_width, max_height) = if backdrop { (1920, 1080) } else { (1024, 1024) };
+    if !(1..=max_width).contains(&width) || !(1..=max_height).contains(&height) {
         return Err(Failure::InvalidReply);
     }
     Ok(())

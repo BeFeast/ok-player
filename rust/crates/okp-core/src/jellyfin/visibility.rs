@@ -16,6 +16,7 @@ const WORKERS: usize = 4;
 #[derive(Default)]
 pub(super) struct Visibility {
     show_adult: bool,
+    filter_movie_posters: bool,
     closed: bool,
     roots: Vec<Value>,
     forbidden: HashSet<Uuid>,
@@ -27,7 +28,9 @@ pub(super) struct Visibility {
 
 fn explicit(value: &str) -> bool {
     let text = value.trim();
-    text.eq_ignore_ascii_case("adult") || text.eq_ignore_ascii_case("xxx")
+    ["adult", "xxx", "nc-17", "erotica", "x", "pornography"]
+        .iter()
+        .any(|label| text.eq_ignore_ascii_case(label))
 }
 
 fn labelled(row: &Value) -> bool {
@@ -74,6 +77,7 @@ impl Visibility {
         }
         let mut policy = Self {
             show_adult,
+            filter_movie_posters: !show_adult,
             ..Self::default()
         };
         for raw in private_libraries {
@@ -176,6 +180,46 @@ impl Visibility {
 
     pub(super) fn restricted(&self) -> bool {
         self.closed || !self.forbidden.is_empty()
+    }
+
+    // Keep the title and playback available. An unrated film or an unknown
+    // local rating is not enough to show unsolicited images on a shared screen.
+    pub(super) fn permits_poster(&self, row: &Value) -> bool {
+        if !self.filter_movie_posters || row["Type"] != "Movie" {
+            return true;
+        }
+        let mut rated = false;
+        for key in ["OfficialRating", "CustomRating"] {
+            if row[key].is_null() {
+                continue;
+            }
+            let Some(rating) = row[key].as_str() else {
+                return false;
+            };
+            if rating.trim().is_empty() {
+                continue;
+            }
+            if !matches!(
+                rating.trim().to_ascii_uppercase().as_str(),
+                "G" | "PG"
+                    | "PG-13"
+                    | "TV-Y"
+                    | "TV-Y7"
+                    | "TV-G"
+                    | "TV-PG"
+                    | "TV-14"
+                    | "U"
+                    | "12"
+                    | "12A"
+                    | "0+"
+                    | "6+"
+                    | "12+"
+            ) {
+                return false;
+            }
+            rated = true;
+        }
+        rated
     }
 
     fn eligible(&self, row: &Value) -> bool {

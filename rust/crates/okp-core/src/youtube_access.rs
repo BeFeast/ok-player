@@ -164,7 +164,53 @@ pub const SUPPORTED_COOKIE_BROWSERS: &[(&str, &str)] = &[
     ("edge", "Microsoft Edge"),
     ("vivaldi", "Vivaldi"),
     ("opera", "Opera"),
+    ("helium", "Helium"),
 ];
+
+/// Chromium-based browsers `yt-dlp` does not know by name, as `(id, user data dir under
+/// $XDG_CONFIG_HOME or ~/.config)`. Their cookie store has the Chromium layout, so the spec
+/// is rewritten to `chromium:<user data dir>[/<profile>]`.
+const CHROMIUM_FORK_COOKIE_BROWSERS: &[(&str, &str)] = &[("helium", "net.imput.helium")];
+
+/// The `--cookies-from-browser` argument `yt-dlp` gets for a configured browser spec.
+///
+/// Browsers `yt-dlp` supports pass through unchanged. A Chromium fork it does not know
+/// (Helium, the default browser on Omarchy) becomes `chromium:<its user data dir>`, with
+/// an optional `:<profile>` suffix appended to that directory.
+#[must_use]
+pub fn expand_browser_spec(spec: &str, config_home: Option<&std::path::Path>) -> String {
+    let spec = spec.trim();
+    let (browser, profile) = match spec.split_once(':') {
+        Some((browser, profile)) => (browser, Some(profile)),
+        None => (spec, None),
+    };
+    let Some((_, dir_name)) = CHROMIUM_FORK_COOKIE_BROWSERS
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(browser))
+    else {
+        return spec.to_owned();
+    };
+    let Some(config_home) = config_home else {
+        return spec.to_owned();
+    };
+    let mut dir = config_home.join(dir_name);
+    if let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
+        dir = dir.join(profile);
+    }
+    format!("chromium:{}", dir.display())
+}
+
+fn user_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".config"))
+        })
+}
 
 /// Explicit opt-in cookie supply for shells without an embedded web view (#1264).
 /// Never active by default and never used during a private session.
@@ -679,7 +725,11 @@ pub fn po_token_args(token: &PoToken, session_bound: bool) -> Vec<String> {
 }
 
 /// One cookie of the player's own web view store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` never prints [`Self::value`]: these are live account credentials,
+/// and anything that formats an error, a page or a protocol message with
+/// `{:?}` would otherwise copy them into a log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebCookie {
     pub name: String,
@@ -692,6 +742,25 @@ pub struct WebCookie {
     /// Unix seconds; `None` for a session cookie.
     #[serde(default)]
     pub expires: Option<i64>,
+}
+
+impl std::fmt::Debug for WebCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if self.value.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("WebCookie")
+            .field("name", &self.name)
+            .field("value", &value)
+            .field("domain", &self.domain)
+            .field("path", &self.path)
+            .field("secure", &self.secure)
+            .field("http_only", &self.http_only)
+            .field("expires", &self.expires)
+            .finish()
+    }
 }
 
 /// True for `youtube.com`, `google.com` and their subdomains.
@@ -724,21 +793,42 @@ fn writable_cookie(cookie: &WebCookie) -> bool {
 #[must_use]
 pub fn has_youtube_sign_in(cookies: &[WebCookie], now: u64) -> bool {
     cookies.iter().any(|cookie| {
-        writable_cookie(cookie)
-            && cookie.secure
+        live_secure_youtube_cookie(cookie, now)
             && matches!(
                 cookie.name.as_str(),
                 "SAPISID" | "__Secure-3PAPISID" | "LOGIN_INFO"
             )
-            && !cookie.value.is_empty()
-            && cookie
-                .expires
-                .is_none_or(|expiry| expiry > 0 && expiry as u64 > now)
-            && youtube_open::host_matches_domain(
-                &cookie.domain.trim_start_matches('.').to_ascii_lowercase(),
-                "youtube.com",
-            )
     })
+}
+
+fn live_secure_youtube_cookie(cookie: &WebCookie, now: u64) -> bool {
+    writable_cookie(cookie)
+        && cookie.secure
+        && !cookie.value.is_empty()
+        && cookie
+            .expires
+            .is_none_or(|expiry| expiry > 0 && expiry as u64 > now)
+        && youtube_open::host_matches_domain(
+            &cookie.domain.trim_start_matches('.').to_ascii_lowercase(),
+            "youtube.com",
+        )
+}
+
+/// The stricter sign-in check for signed account feeds (`/youtubei/v1/browse`).
+///
+/// YouTube clears `LOGIN_INFO` when it logs a session out but can leave a
+/// rotated `__Secure-3PAPISID` behind, so an `*APISID` cookie alone is a stale
+/// session. A browse session needs a live `LOGIN_INFO` and at least one of
+/// `SAPISID`, `__Secure-1PAPISID` or `__Secure-3PAPISID` (the rule yt-dlp's
+/// `is_authenticated` applies).
+#[must_use]
+pub fn has_youtube_browse_sign_in(cookies: &[WebCookie], now: u64) -> bool {
+    let live = |names: &[&str]| {
+        cookies.iter().any(|cookie| {
+            live_secure_youtube_cookie(cookie, now) && names.contains(&cookie.name.as_str())
+        })
+    };
+    live(&["LOGIN_INFO"]) && live(&["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"])
 }
 
 /// The Netscape cookies file `yt-dlp --cookies` reads, holding only the
@@ -1815,10 +1905,8 @@ pub fn resolve_with_recovery(
                                         .to_owned(),
                                 })
                             } else {
-                                run(
-                                    &["--cookies-from-browser".to_owned(), spec.to_owned()],
-                                    step_timeout,
-                                )
+                                let spec = expand_browser_spec(spec, user_config_home().as_deref());
+                                run(&["--cookies-from-browser".to_owned(), spec], step_timeout)
                             }
                         }
                         ExternalCookies::File(path) => match fs::read_to_string(path) {

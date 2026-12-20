@@ -939,7 +939,7 @@ fn area_video_plane_geometry(area: &gtk::DrawingArea) -> fullscreen_toggle::Vide
 /// stylesheet's `border-radius`, so the plane must follow them exactly (#778).
 pub(crate) fn shell_corner_radius(window: &impl IsA<gtk::Window>) -> i32 {
     let window = window.as_ref();
-    if window.is_maximized() || window.is_fullscreen() {
+    if window.is_maximized() || window.is_fullscreen() || window.has_css_class("is-tiled") {
         0
     } else {
         crate::css::SHELL_CORNER_RADIUS_PX
@@ -2075,13 +2075,37 @@ pub(crate) fn connect_state_poll(
         sync_native_video_background(&window, &root_surface, has_media);
         let seek_preview = env::var_os("OKP_OPEN_SEEK_PREVIEW_ON_STARTUP").is_some();
         let command_preview = env::var_os("OKP_OPEN_MORE_POPOVER_ON_STARTUP").is_some();
+        let volume_preview = env::var_os("OKP_VOLUME_PREVIEW").is_some();
         let has_chapters = state
             .borrow()
             .mpv
             .as_ref()
             .is_some_and(|mpv| !mpv.observed_chapters().is_empty());
-        chrome.set_has_media(has_media || seek_preview || command_preview);
-        let media_title = if has_media {
+        crate::music_lane::sync_loaded(&state, has_media);
+        let (music_owns, music_parked, parked_video) = {
+            let state = state.borrow();
+            let owns = has_media
+                && state.lanes.is_loaded()
+                && state.lanes.active() == okp_core::media_lanes::MediaLane::Music;
+            let parked = crate::music_lane::parked_summary(&state);
+            let music_parked = parked
+                .as_ref()
+                .is_some_and(|(lane, _, _)| *lane == okp_core::media_lanes::MediaLane::Music);
+            let parked_video = parked
+                .filter(|(lane, _, _)| *lane == okp_core::media_lanes::MediaLane::Video)
+                .map(|(_, title, position)| (title, position));
+            (owns, music_parked, parked_video)
+        };
+        empty_surface.sync_music_lanes(music_owns, music_parked, parked_video);
+        // The Music lane and the browse pages own the window: the video's transport hides as
+        // it does on an idle Home, while the window controls stay.
+        let surface_owns_window = has_media && (music_owns || empty_surface.is_browsing_overlay());
+        {
+            // The transport only counts media the video owns.
+            let has_media = has_media && !surface_owns_window;
+            chrome.set_has_media(has_media || seek_preview || command_preview || volume_preview);
+        }
+        let (media_title, active_chapter) = if has_media {
             let state = state.borrow();
             let base = current_media_title(&state);
             let chapter = playback
@@ -2093,18 +2117,23 @@ pub(crate) fn connect_state_poll(
                         .map(|chapter| chapter.time)
                         .collect::<Vec<_>>();
                     chapter_math::current_index(&times, position, chapter_math::DEFAULT_EPSILON)
-                        .and_then(|index| state.chapters_snapshot.get(index))
-                })
-                .and_then(|chapter| chapter.title.as_deref())
-                .filter(|title| !title.trim().is_empty());
-            chapter
-                .map(|chapter| format!("{base} · {chapter}"))
-                .unwrap_or(base)
+                        .and_then(|index| {
+                            state
+                                .chapters_snapshot
+                                .get(index)
+                                .and_then(|chapter| chapter.title.as_deref())
+                                .map(str::trim)
+                                .filter(|title| !title.is_empty())
+                                .map(|title| (index + 1, title.to_owned()))
+                        })
+                });
+            (base, chapter)
         } else {
-            String::new()
+            (String::new(), None)
         };
         compact_mode.update(has_media, playback, &media_title);
-        window_chrome.set_title(&media_title);
+        let mut docked_chapter = String::new();
+        let mut docked_poster: Option<String> = None;
         {
             let state_ref = state.borrow();
             let playlist_len = state_ref.playlist.list().items().len();
@@ -2115,16 +2144,20 @@ pub(crate) fn connect_state_poll(
                 media_title.clone()
             };
             controls.media_title_label.set_text(&title_display);
-            let meta_display = if let Some(dims) = state_ref.current_video_dimensions {
-                if state_ref.current_url.is_some() {
-                    format!("Stream · {} × {}", dims.width, dims.height)
+            let meta_display = if let Some((number, ref chapter_title)) = active_chapter {
+                format!("Chapter {number} · {chapter_title}")
+            } else if let Some(dims) = state_ref.current_video_dimensions {
+                if dims.height >= 2000 || dims.width >= 3800 {
+                    "4K".to_owned()
+                } else if dims.height >= 1000 || dims.width >= 1900 {
+                    "1080p".to_owned()
+                } else if dims.height >= 700 || dims.width >= 1200 {
+                    "720p".to_owned()
                 } else {
-                    format!("Local · {} × {}", dims.width, dims.height)
+                    format!("{}p", dims.height)
                 }
             } else if state_ref.current_url.is_some() {
                 "Stream".to_owned()
-            } else if state_ref.current_file.is_some() {
-                "Local file".to_owned()
             } else {
                 String::new()
             };
@@ -2132,6 +2165,11 @@ pub(crate) fn connect_state_poll(
             controls
                 .media_meta_label
                 .set_visible(!meta_display.is_empty());
+            // The top strip names the media; the transport below keeps only controls.
+            window_chrome.set_media(&media_title, &meta_display);
+            if active_chapter.is_some() {
+                docked_chapter.clone_from(&meta_display);
+            }
 
             let poster = if has_media {
                 let mut rows = state_ref.history.welcome_shelf(16);
@@ -2152,16 +2190,21 @@ pub(crate) fn connect_state_poll(
             } else {
                 None
             };
+            docked_poster.clone_from(&poster);
             if *controls.media_thumb_path.borrow() != poster {
                 *controls.media_thumb_path.borrow_mut() = poster.clone();
                 if let Some(path) = poster.as_deref().map(Path::new).filter(|p| p.is_file()) {
                     controls.media_thumb_picture.set_filename(Some(path));
                     controls.media_thumb_picture.set_visible(true);
+                    controls
+                        .media_thumb_overlay
+                        .set_visible(!controls.osc_bar.has_css_class("is-narrow"));
                 } else {
                     controls
                         .media_thumb_picture
                         .set_filename(Option::<&Path>::None);
                     controls.media_thumb_picture.set_visible(false);
+                    controls.media_thumb_overlay.set_visible(false);
                 }
             }
         }
@@ -2209,7 +2252,28 @@ pub(crate) fn connect_state_poll(
         } else {
             root_surface.remove_css_class("has-video-scrim");
         }
-        empty_surface.set_active_media_title(&media_title);
+        // A picture is the backdrop while it shows, whatever the palette: the chrome over
+        // it is always the dark glass, so it stays legible on any frame.
+        sync_root_theme_classes(&root_surface, showing_video, idle_theme_is_dark());
+        set_browse_action_enabled(&window, showing_video && !compact_mode.is_active());
+        let video_chip = (browsing_overlay && !music_owns && !media_title.is_empty()).then(|| {
+            crate::top_bar::ChipModel {
+                title: &media_title,
+                position: playback
+                    .and_then(|playback| playback.time_pos)
+                    .unwrap_or(0.0),
+                duration: playback
+                    .and_then(|playback| playback.duration)
+                    .unwrap_or(0.0),
+                paused: playback.is_some_and(|playback| playback.paused),
+                audio: false,
+                poster: docked_poster.as_deref(),
+                texture: None,
+                sleeve: None,
+                tooltip: "Return to video",
+            }
+        });
+        empty_surface.sync_now_chip(video_chip);
         // Welcome/History owns its poster controller only while it owns the window. Continuing
         // to refresh it behind loading or playback can leave ffmpeg work (and its pipes) alive
         // through a local open and the following EOF transition.
@@ -2224,6 +2288,22 @@ pub(crate) fn connect_state_poll(
         // in production the loaded audio already hides it (`is_preview_frozen` stays false).
         empty_surface.set_has_media(idle_surface_hidden);
         lyrics_surface.update(&state);
+        if music_owns {
+            // An album's lyrics belong to Now Playing, not over the library.
+            lyrics_surface.widget().set_visible(false);
+        }
+        // The browsing surface provides its own navigation.
+        if surface_owns_window && controls.side_panel_user_visible.get() {
+            set_side_panel_user_visible(
+                &controls.up_next_revealer,
+                &controls.side_panel_fade_revealer,
+                &controls.chapters_button,
+                &controls.side_panel_user_visible,
+                &controls.side_panel_pinned,
+                &chrome,
+                false,
+            );
+        }
         drain_thumbnail_events(&controls, &state);
         update_up_next_panel(&controls, &state, &chrome);
 
@@ -2232,6 +2312,7 @@ pub(crate) fn connect_state_poll(
             let load_state = state.borrow().media_load_state;
             chrome.set_auto_hide_enabled(
                 has_media
+                    && !surface_owns_window
                     && load_state == network_media::MediaLoadState::Playing
                     && !playback.paused,
             );
@@ -2269,7 +2350,7 @@ pub(crate) fn connect_state_poll(
                 }));
             controls
                 .speed_button
-                .set_label(&format_speed(playback.speed.unwrap_or(1.0)));
+                .set_label(&format_osc_speed(playback.speed.unwrap_or(1.0)));
             update_fullscreen_button(&controls.fullscreen_button, window.is_fullscreen());
             controls.seek.set_sensitive(has_media && duration > 0.0);
 
@@ -2327,7 +2408,7 @@ pub(crate) fn connect_state_poll(
                 .play_button
                 .set_icon_name("okp-media-playback-start-symbolic");
             controls.play_button.set_tooltip_text(Some("Play (Space)"));
-            controls.speed_button.set_label("1.00×");
+            controls.speed_button.set_label("1×");
             update_fullscreen_button(&controls.fullscreen_button, window.is_fullscreen());
             controls.seek.set_sensitive(false);
             updating_seek.set(true);
@@ -2472,8 +2553,10 @@ fn update_media_state_surface(
     has_media: bool,
     overlay: &MediaStateOverlay,
 ) {
-    let (load_state, can_retry, loading_text, failure) = {
+    let (load_state, can_retry, loading_text, failure, details) = {
         let state = state.borrow();
+        let details = (state.media_load_state == network_media::MediaLoadState::Failed)
+            .then(|| super::failure_details(&state));
         let loading_text = (state.media_load_state == network_media::MediaLoadState::Loading
             && state.current_url.is_some())
         .then(|| state.url_resolver.open_progress_label())
@@ -2483,6 +2566,7 @@ fn update_media_state_surface(
             state.retry_load_source.is_some(),
             loading_text,
             state.last_load_diagnostic.clone(),
+            details,
         )
     };
     overlay.update(
@@ -2492,6 +2576,7 @@ fn update_media_state_surface(
         can_retry,
         loading_text.as_deref(),
         failure.as_ref(),
+        details.as_deref(),
     );
 }
 
@@ -2648,7 +2733,7 @@ pub(crate) fn connect_player_context_menu(
 
 /// Restore #281's whole-surface behavior: a left-drag that clears the movement
 /// threshold anywhere on a non-interactive, non-OSC surface (video, letterbox,
-/// empty/title background, idle canvas) begins a compositor-native window move.
+/// empty background, idle canvas) begins a compositor-native window move.
 /// A click that stays under the threshold falls through to the play/pause and
 /// double-click-fullscreen gestures untouched, and interactive surfaces keep
 /// their own input.
@@ -2667,7 +2752,16 @@ pub(crate) fn connect_player_window_move(
     let drag_sequence = Rc::new(Cell::new(0_u64));
     let begin_moving = Rc::clone(&already_moving);
     let begin_sequence = Rc::clone(&drag_sequence);
-    drag.connect_drag_begin(move |_, _, _| {
+    let blocked = Rc::new(Cell::new(true));
+    let begin_blocked = Rc::clone(&blocked);
+    drag.connect_drag_begin(move |_, x, y| {
+        // The title bar can hide before the first movement event. Capture
+        // ownership at the press, while the original target is still present.
+        let blocked = move_root
+            .pick(x, y, gtk::PickFlags::INSENSITIVE)
+            .map(|target| overlay_drag_blocked(&move_root, &target))
+            .unwrap_or(true);
+        begin_blocked.set(blocked);
         // Some compositors consume the release while owning the native move.
         // A new GTK sequence is therefore also a recovery boundary for stale
         // shell state, independent of whether end/cancel was delivered.
@@ -2690,19 +2784,10 @@ pub(crate) fn connect_player_window_move(
             return;
         }
 
-        // The press target decides interactivity, so classify the drag's start
-        // point with the same rules the right-click menu uses. A missing pick is
-        // treated as interactive to fail safe and preserve the click.
-        let over_interactive = gesture
-            .start_point()
-            .and_then(|(x, y)| move_root.pick(x, y, gtk::PickFlags::INSENSITIVE))
-            .map(|target| player_context_menu_target_is_interactive(&move_root, &target))
-            .unwrap_or(true);
-
         let context = video_click::WindowDragContext {
             fullscreen: move_window.is_fullscreen(),
             maximized: move_window.is_maximized(),
-            over_interactive,
+            over_interactive: blocked.get(),
             already_moving: update_moving.get(),
         };
         match video_click::window_drag_action(context, offset_x, offset_y) {
@@ -2751,6 +2836,51 @@ pub(crate) fn connect_player_window_move(
     suppress_video_click
 }
 
+fn overlay_drag_blocked(root: &gtk::Overlay, target: &gtk::Widget) -> bool {
+    // A title strip handles its own thresholded drag. Its events bubble to the
+    // overlay, but a second native move would reuse the same Wayland seat serial.
+    std::iter::successors(Some(target.clone()), gtk::Widget::parent)
+        .take_while(|widget| widget != root)
+        .any(|widget| widget.has_css_class("okp-native-drag-owner"))
+        || player_context_menu_target_is_interactive(root, target)
+}
+
+#[cfg(test)]
+mod window_drag_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_title_bar_and_canvas_never_both_own_one_drag() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            let root = gtk::Overlay::new();
+            let canvas = gtk::DrawingArea::new();
+            root.set_child(Some(&canvas));
+            let chrome = build_player_window_chrome(&window, Rc::new(StatusToast::new()));
+            let title = gtk::Label::new(Some("Title"));
+            chrome.drag_zone.append(&title);
+            root.add_overlay(chrome.widget());
+            window.set_child(Some(&root));
+
+            assert!(!overlay_drag_blocked(&root, canvas.upcast_ref()));
+            assert!(overlay_drag_blocked(
+                &root,
+                chrome.browse_button.upcast_ref()
+            ));
+            // A non-interactive label keeps the context menu and delegates
+            // movement to the title strip, never to both drag gestures.
+            assert!(!player_context_menu_target_is_interactive(
+                &root,
+                title.upcast_ref()
+            ));
+            assert!(overlay_drag_blocked(&root, title.upcast_ref()));
+            assert!(overlay_drag_blocked(&root, chrome.drag_zone.upcast_ref()));
+            window.close();
+        });
+    }
+}
+
 pub(crate) fn player_context_menu_target_is_interactive(
     player_root: &gtk::Overlay,
     target: &gtk::Widget,
@@ -2770,9 +2900,16 @@ pub(crate) fn player_context_menu_target_is_interactive(
         }
         if widget.is::<gtk::Button>()
             || widget.is::<gtk::MenuButton>()
+            || widget.is::<gtk::ToggleButton>()
+            || widget.is::<gtk::CheckButton>()
             || widget.is::<gtk::Scale>()
             || widget.is::<gtk::Scrollbar>()
+            || widget.is::<gtk::ScrolledWindow>()
+            || widget.is::<gtk::Paned>()
             || widget.is::<gtk::Entry>()
+            || widget.is::<gtk::SearchEntry>()
+            || widget.is::<gtk::PasswordEntry>()
+            || widget.is::<gtk::Text>()
             || widget.is::<gtk::TextView>()
             || widget.is::<gtk::SpinButton>()
             || widget.is::<gtk::DropDown>()
