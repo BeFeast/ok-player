@@ -87,8 +87,8 @@ extension VerifyRun {
         let playID = "play:" + item.path
         func findAndPlay(guest: Bool) async throws {
             search = [:]
-            try pressKey("f", code: 3, focusVideo: false, modifiers: .command)
-            try await wait("Command-F opens unified search") { chrome.searching }
+            chrome.find()
+            try await wait("Toolbar search opens unified search") { chrome.searching }
             chrome.searchText = "Beacon Cove"
             try await wait("the folder result is mounted in search") { search[resultID]?.activate != nil }
             guard let result = search[resultID], !result.frame.isEmpty else {

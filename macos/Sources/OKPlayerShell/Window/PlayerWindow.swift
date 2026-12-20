@@ -102,7 +102,7 @@ class PlayerWindow: NSWindow {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // AppKit offers Command-F to the focused editor before sendEvent.
-        // Both delivery paths should open the same search from any page.
+        // Both delivery paths must ask the active page first.
         if handleFind(event) { return true }
         guard !isBrowsingLibrary else { return super.performKeyEquivalent(with: event) }
         if event.modifierFlags.contains(.command), inputRouter?.handleKey(event, in: self) == true { return true }

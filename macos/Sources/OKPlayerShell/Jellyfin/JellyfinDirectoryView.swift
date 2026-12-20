@@ -195,6 +195,7 @@ struct JellyfinDirectoryView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease").foregroundStyle(PaletteRole.textMuted.swiftUI)
                     TextField("Filter this folder", text: $page.filter).textFieldStyle(.plain)
+                        .browserFindTarget(.jellyfin)
                     if !page.filter.isEmpty {
                         Button { page.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.plain).accessibilityLabel("Clear folder filter")
