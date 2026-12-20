@@ -310,7 +310,7 @@ if [[ "${1:-}" == "--inner" ]]; then
       cat "$OUT_DIR/idle-app.log" >&2
       exit 1
     }
-    expected_top_owner="welcome"
+    expected_top_owner="idle-footer-0"
     titlebar_center_y=$((idle_topbar_h / 2))
   fi
   titlebar_owner=""
