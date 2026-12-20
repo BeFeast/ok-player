@@ -1157,14 +1157,39 @@ fn sets_stream_silence<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
     names.any(|name| name == okp_core::audio_device_hold::STREAM_SILENCE_OPTION)
 }
 
+fn uses_silent_audio_output<'a>(options: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    let mut silent = false;
+    for (name, value) in options {
+        if name == "ao" {
+            let trimmed = value.trim();
+            silent = trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("null")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("no");
+        }
+    }
+    silent
+}
+
 /// The session manages the hold only where the output needs it. It starts from
 /// mpv's default, released, as `AudioDeviceHold::new` does. An
 /// `audio-stream-silence` of the user's (in the shell's options or the startup
-/// snippet) is left alone.
+/// snippet) is left alone, and headless/silent outputs (`ao=null`/`none`) have
+/// no hardware audio device to hold.
 fn holds_audio_device(config: &SessionConfig, startup_options: &[(String, String)]) -> bool {
+    let all_options = config
+        .mpv_options
+        .iter()
+        .map(|option| (option.name.as_str(), option.value.as_str()))
+        .chain(
+            startup_options
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
     okp_core::audio_device_hold::holds_across_seeks(config.app.platform)
         && !sets_stream_silence(config.mpv_options.iter().map(|option| option.name.as_str()))
         && !sets_stream_silence(startup_options.iter().map(|(name, _)| name.as_str()))
+        && !uses_silent_audio_output(all_options)
 }
 
 impl Engine for MpvEngine {
@@ -2423,6 +2448,32 @@ mod tests {
         let macos = config_for(okp_core::app::Platform::MacOs, Vec::new());
         let startup = [("audio-stream-silence".to_owned(), "no".to_owned())];
         assert!(!holds_audio_device(&macos, &startup));
+    }
+
+    #[test]
+    fn silent_audio_output_does_not_hold_a_device() {
+        for ao in ["null", "none", "no", ""] {
+            let silent = config_for(
+                okp_core::app::Platform::MacOs,
+                vec![MpvOption {
+                    name: "ao".to_owned(),
+                    value: ao.to_owned(),
+                }],
+            );
+            assert!(!holds_audio_device(&silent, &[]), "ao={ao}");
+        }
+        let macos = config_for(okp_core::app::Platform::MacOs, Vec::new());
+        let startup = [("ao".to_owned(), "null".to_owned())];
+        assert!(!holds_audio_device(&macos, &startup));
+
+        let coreaudio = config_for(
+            okp_core::app::Platform::MacOs,
+            vec![MpvOption {
+                name: "ao".to_owned(),
+                value: "coreaudio".to_owned(),
+            }],
+        );
+        assert!(holds_audio_device(&coreaudio, &[]));
     }
 
     #[test]
