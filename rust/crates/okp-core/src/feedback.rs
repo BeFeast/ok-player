@@ -122,6 +122,9 @@ pub struct Draft {
 
 #[derive(Default, Deserialize, Serialize)]
 struct State {
+    // Private to the local outbox. The UI token rotates on each attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_id: Option<Uuid>,
     install_id: Option<Uuid>,
     reporter_name: String,
     draft: Option<Draft>,
@@ -192,6 +195,7 @@ impl Outbox {
         if state.draft.as_ref().map(|draft| draft.token) != Some(token) {
             return Err(STALE);
         }
+        state.report_id = None;
         state.draft = None;
         self.save(&state)
     }
@@ -223,12 +227,23 @@ impl Outbox {
         }
         let install_id = *state.install_id.get_or_insert_with(Uuid::new_v4);
         state.reporter_name = name.to_owned();
+        // Legacy drafts have no key. Assign one before any network side effect.
+        // Never rotate after an ambiguous response. A changed payload must
+        // conflict rather than creating another issue without confirmation.
+        let report_id = *state.report_id.get_or_insert_with(Uuid::new_v4);
+        if report_id == install_id
+            || report_id.get_version_num() != 4
+            || report_id.get_variant() != uuid::Variant::RFC4122
+        {
+            return Err(LOCAL_ERROR.into());
+        }
         let (boundary, body) = multipart(
             &report,
             &meta,
             screenshot.as_deref(),
             log.as_deref(),
             install_id,
+            report_id,
         );
         let token = Uuid::new_v4();
         state.draft = Some(Draft {
@@ -239,6 +254,7 @@ impl Outbox {
         self.save(&state)?;
         match self.post(&boundary, &body) {
             Ok(receipt) => {
+                state.report_id = None;
                 state.draft = None;
                 self.save(&state).map_err(|_| "The issue was created. Local cleanup failed. Check the issue tracker before retrying.")?;
                 Ok(receipt)
@@ -337,6 +353,9 @@ impl Outbox {
             404 => {
                 Err("OK Player feedback is not available on the server yet. Your report was saved.")
             }
+            409 => Err(
+                "An earlier version of this draft was received. Check the issue tracker before discarding or starting a new report.",
+            ),
             429 => {
                 Err("The feedback service is rate limited. Your report was saved. Try again later.")
             }
@@ -362,6 +381,7 @@ fn multipart(
     png: Option<&[u8]>,
     log: Option<&[u8]>,
     install_id: Uuid,
+    report_id: Uuid,
 ) -> (String, Vec<u8>) {
     let boundary = format!("okp-{}", Uuid::new_v4());
     let mut bytes = Vec::new();
@@ -388,6 +408,7 @@ fn multipart(
         },
     );
     part("meta", None, meta);
+    part("report_id", None, report_id.to_string().as_bytes());
     part("install_id", None, install_id.to_string().as_bytes());
     if !report.reporter_name.trim().is_empty() {
         part(
@@ -535,6 +556,10 @@ mod tests {
             report.reporter_name.as_bytes()
         );
         let id = field(&headers, &body, "install_id");
+        let retry_key = field(&headers, &body, "report_id");
+        let report_id = Uuid::try_parse_ascii(&retry_key).unwrap();
+        assert_eq!(report_id.get_version_num(), 4);
+        assert_ne!(retry_key, id);
         let meta: serde_json::Value =
             serde_json::from_slice(&field(&headers, &body, "meta")).unwrap();
         assert_eq!(meta["os"], "linux");
@@ -551,6 +576,12 @@ mod tests {
         let draft = reopened.form().unwrap().draft.unwrap();
         assert_eq!(draft.message, error.message);
         assert_eq!(Some(draft.token), error.token);
+        assert_ne!(report_id, draft.token);
+        assert!(
+            !serde_json::to_string(&draft)
+                .unwrap()
+                .contains(&report_id.to_string())
+        );
         assert_eq!(draft.report.text, report.text);
         assert_eq!(
             reopened
@@ -566,6 +597,7 @@ mod tests {
         assert_eq!(reopened.form().unwrap().reporter_name, "Example Reporter");
         let (headers, body) = requests.recv().unwrap();
         assert_eq!(field(&headers, &body, "install_id"), id);
+        assert_eq!(field(&headers, &body, "report_id"), retry_key);
         worker.join().unwrap();
     }
 
