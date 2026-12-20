@@ -235,7 +235,6 @@ struct WelcomeView: View {
             HistoryButton("featured-preview", action: { model.resume(entry) }) {
                 HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
                               width: panelWidth, height: height, spotlight: true, showsProgress: false)
-                    .historyBounds("thumbnail:\(entry.id)")
                     .overlay { backdrop(width: width) }
                     .clipShape(mask)
                     .contentShape(mask)

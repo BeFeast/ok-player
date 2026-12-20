@@ -189,7 +189,8 @@ final class HomeRecencyTests: XCTestCase {
         } while controls[actionID] == nil && Date() < until
         XCTAssertFalse(window.isVisible)
         XCTAssertNotNil(controls["title:" + latest.id])
-        XCTAssertEqual(controls["thumbnail:" + latest.id]?.frame.isEmpty, false)
+        let previewID = compact ? "thumbnail:" + latest.id : "featured-preview"
+        XCTAssertEqual(controls[previewID]?.frame.isEmpty, false)
         XCTAssertEqual(controls[actionID]?.frame.isEmpty, false)
         XCTAssertEqual(controls["featured-preview"] == nil, compact)
         if let directory = ProcessInfo.processInfo.environment["OKP_HOME_RECENCY_EVIDENCE"] {
