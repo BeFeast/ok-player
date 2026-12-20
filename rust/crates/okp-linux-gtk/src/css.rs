@@ -5927,8 +5927,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-root.is-dark scale.okp-volume-slider slider {
-            min-width: 12px;
-            min-height: 12px;
+            min-width: 14px;
+            min-height: 14px;
             background: rgba(255, 255, 255, 0.96);
             border: none;
             box-shadow: 0 1px 4px rgba(0, 0, 0, 0.40);
