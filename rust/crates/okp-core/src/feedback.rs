@@ -230,12 +230,18 @@ impl Outbox {
         // Legacy drafts have no key. Assign one before any network side effect.
         // Never rotate after an ambiguous response. A changed payload must
         // conflict rather than creating another issue without confirmation.
+        if state.draft.is_none() {
+            state.report_id = None;
+        }
         let report_id = *state.report_id.get_or_insert_with(Uuid::new_v4);
         if report_id == install_id
             || report_id.get_version_num() != 4
             || report_id.get_variant() != uuid::Variant::RFC4122
         {
-            return Err(LOCAL_ERROR.into());
+            return Err(SendFailure {
+                message: "The saved retry key is invalid. Copy the report and check the issue tracker before using Discard draft to start over.",
+                token,
+            });
         }
         let (boundary, body) = multipart(
             &report,
@@ -599,6 +605,32 @@ mod tests {
         assert_eq!(field(&headers, &body, "install_id"), id);
         assert_eq!(field(&headers, &body, "report_id"), retry_key);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn damaged_retry_key_preserves_discard_handle_without_creating_another_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), 0);
+        let token = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        outbox
+            .save(&State {
+                install_id: Some(id),
+                report_id: Some(id),
+                draft: Some(Draft {
+                    token,
+                    report: report(),
+                    message: UNCERTAIN.into(),
+                }),
+                reporter_name: String::new(),
+            })
+            .unwrap();
+        let error = outbox.submit(Some(token), report()).err().unwrap();
+        assert_eq!(error.token, Some(token));
+        assert!(error.message.contains("Discard draft"));
+        assert_eq!(outbox.read().unwrap().report_id, Some(id));
+        outbox.discard(token).unwrap();
+        assert!(outbox.read().unwrap().report_id.is_none());
     }
 
     #[test]
