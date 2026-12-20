@@ -246,6 +246,13 @@ pub(crate) trait Engine: Send + Sync {
         Err("External Jellyfin audio is unavailable.".to_owned())
     }
 
+    /// Hold the audio device through seeks, or release it
+    /// ([`okp_core::audio_device_hold`]). An engine whose output does not
+    /// restart on a seek has nothing to hold.
+    fn set_audio_device_hold(&self, _held: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Route the current file's audio through an mpv `lavfi-complex` graph for this file only
     /// (`file-local-options`, so the next file starts with the engine's own track choice).
     fn set_audio_graph(&self, _graph: &str) -> Result<(), String> {
@@ -584,6 +591,8 @@ pub(crate) struct MpvEngine {
     retiring_youtube_uris: Mutex<Vec<String>>,
     last_media_source: Mutex<Option<PathBuf>>,
     staged_handoff: Mutex<Option<StagedLocalEngine>>,
+    /// Whether the session manages `audio-stream-silence` (#1187).
+    holds_audio_device: bool,
 }
 
 impl Drop for MpvEngine {
@@ -631,6 +640,7 @@ impl MpvEngine {
     ) -> Result<Self, String> {
         let mut options = engine_options(config);
         options.extend_from_slice(startup_options);
+        let holds_audio_device = holds_audio_device(config, startup_options);
         let mut mpv = Mpv::new_with_options(hwdec, &options)
             .map_err(|error| format!("libmpv could not start: {error}"))?;
         let (mpv_version, ffmpeg_version) = mpv.runtime_versions();
@@ -674,6 +684,7 @@ impl MpvEngine {
             retiring_youtube_uris: Mutex::new(Vec::new()),
             last_media_source: Mutex::new(None),
             staged_handoff: Mutex::new(None),
+            holds_audio_device,
         })
     }
 
@@ -1140,6 +1151,20 @@ fn engine_options(config: &SessionConfig) -> Vec<(String, String)> {
             .map(|option| (option.name.clone(), option.value.clone())),
     );
     options
+}
+
+fn sets_stream_silence<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
+    names.any(|name| name == okp_core::audio_device_hold::STREAM_SILENCE_OPTION)
+}
+
+/// The session manages the hold only where the output needs it. It starts from
+/// mpv's default, released, as `AudioDeviceHold::new` does. An
+/// `audio-stream-silence` of the user's (in the shell's options or the startup
+/// snippet) is left alone.
+fn holds_audio_device(config: &SessionConfig, startup_options: &[(String, String)]) -> bool {
+    okp_core::audio_device_hold::holds_across_seeks(config.app.platform)
+        && !sets_stream_silence(config.mpv_options.iter().map(|option| option.name.as_str()))
+        && !sets_stream_silence(startup_options.iter().map(|(name, _)| name.as_str()))
 }
 
 impl Engine for MpvEngine {
@@ -1873,6 +1898,26 @@ impl Engine for MpvEngine {
             .map_err(|e| e.to_string())
     }
 
+    fn set_audio_device_hold(&self, held: bool) -> Result<(), String> {
+        if !self.holds_audio_device {
+            return Ok(());
+        }
+        // The output reads the option when it opens, so reopen it. Commands run
+        // in order: the reload sees the new value, and so does a resume or an
+        // open the session forwards next.
+        self.mpv
+            .command_async_with_userdata(
+                &[
+                    "set",
+                    okp_core::audio_device_hold::STREAM_SILENCE_OPTION,
+                    if held { "yes" } else { "no" },
+                ],
+                0,
+            )
+            .and_then(|()| self.mpv.command_async_with_userdata(&["ao-reload"], 0))
+            .map_err(|error| error.to_string())
+    }
+
     fn set_audio_graph(&self, graph: &str) -> Result<(), String> {
         self.mpv
             .command_async_with_userdata(&["set", "file-local-options/lavfi-complex", graph], 0)
@@ -2324,6 +2369,60 @@ mod tests {
         assert_eq!(options[last].1, "yes");
         assert_eq!(last, options.len() - 1, "shell options come last and win");
         assert!(options.contains(&("input-default-bindings".to_owned(), "no".to_owned())));
+    }
+
+    fn config_for(platform: okp_core::app::Platform, mpv_options: Vec<MpvOption>) -> SessionConfig {
+        SessionConfig {
+            schema_version: crate::protocol::SCHEMA_VERSION,
+            app: AppIdentity {
+                name: "OK Player".to_owned(),
+                platform,
+            },
+            data_dir: "/data".into(),
+            config_dir: "/config".into(),
+            cache_dir: "/cache".into(),
+            hwdec: None,
+            mpv_options,
+            shell_commands: Vec::new(),
+        }
+    }
+
+    fn stream_silence(options: &[(String, String)]) -> Vec<&str> {
+        options
+            .iter()
+            .filter(|(name, _)| name == "audio-stream-silence")
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn macos_holds_the_audio_device_through_seeks() {
+        // CoreAudio stops its output unit on every seek; holding it keeps a
+        // karaoke line click from interrupting the music (#1187).
+        let macos = config_for(okp_core::app::Platform::MacOs, Vec::new());
+        assert!(holds_audio_device(&macos, &[]));
+        // It starts released, so a file that opens paused leaves the device alone.
+        assert!(stream_silence(&engine_options(&macos)).is_empty());
+
+        let linux = config_for(okp_core::app::Platform::Linux, Vec::new());
+        assert!(!holds_audio_device(&linux, &[]));
+    }
+
+    #[test]
+    fn a_users_stream_silence_choice_is_left_alone() {
+        let own = config_for(
+            okp_core::app::Platform::MacOs,
+            vec![MpvOption {
+                name: "audio-stream-silence".to_owned(),
+                value: "no".to_owned(),
+            }],
+        );
+        assert_eq!(stream_silence(&engine_options(&own)), ["no"]);
+        assert!(!holds_audio_device(&own, &[]));
+
+        let macos = config_for(okp_core::app::Platform::MacOs, Vec::new());
+        let startup = [("audio-stream-silence".to_owned(), "no".to_owned())];
+        assert!(!holds_audio_device(&macos, &startup));
     }
 
     #[test]
