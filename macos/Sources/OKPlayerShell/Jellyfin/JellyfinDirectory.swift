@@ -36,6 +36,9 @@ final class JellyfinDirectory {
     var loading = false
     var error: String?
     var anchor: String?
+    // Filtered results have their own scroll target. A match may be far
+    // from the row that was visible before the user started typing.
+    var filteredAnchor: String?
     var filter = ""
     var listMode = false
     var photo: JellyfinNode?

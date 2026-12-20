@@ -1,6 +1,10 @@
 import SwiftUI
 
 extension JellyfinNode {
+    var canOpenInDirectory: Bool {
+        folder || video != nil || (kind == "Photo" && artwork == true)
+    }
+
     var symbol: String {
         switch collection?.lowercased() {
         case "music": return "music.note.list"
@@ -29,6 +33,12 @@ extension JellyfinNode {
 struct DirectoryCaption {
     let title: String
     let detail: String?
+    let original: String
+
+    func matches(_ term: String) -> Bool {
+        original.localizedCaseInsensitiveContains(term) || title.localizedCaseInsensitiveContains(term)
+            || detail?.localizedCaseInsensitiveContains(term) == true
+    }
 
     private static func formatter(_ pattern: String) -> DateFormatter {
         let formatter = DateFormatter()
@@ -41,9 +51,13 @@ struct DirectoryCaption {
     private static let displayed = formatter("d MMM yyyy  ·  HH:mm:ss")
 
     init(_ node: JellyfinNode) {
+        original = node.title
         let name = node.title
         if node.kind == "Video", name.hasPrefix("DJI_") {
-            let parts = name.split(separator: "_", maxSplits: 4, omittingEmptySubsequences: false)
+            let filename = name as NSString
+            let stem = ["mp4", "mov", "m4v"].contains(filename.pathExtension.lowercased())
+                ? filename.deletingPathExtension : name
+            let parts = stem.split(separator: "_", maxSplits: 4, omittingEmptySubsequences: false)
             if parts.count >= 4, parts[1].count == 14, parts[2].count == 4,
                parts[2].allSatisfy({ $0.isASCII && $0.isNumber }), parts[3] == "D",
                let date = Self.timestamp.date(from: String(parts[1])),
@@ -58,7 +72,7 @@ struct DirectoryCaption {
         }
         title = name
         if let video = node.video {
-            detail = video.kind == "Episode" ? video.caption : video.year.map { String($0) }
+            detail = video.caption
         } else {
             detail = node.artists?.joined(separator: ", ") ?? node.year.map { String($0) }
         }
@@ -110,7 +124,7 @@ struct JellyfinDirectoryView: View {
         let layout = DirectoryLayout(page.entries)
         let term = page.filter.trimmingCharacters(in: .whitespacesAndNewlines)
         let items = term.isEmpty ? page.entries : page.entries.filter {
-            $0.title.localizedCaseInsensitiveContains(term) || DirectoryCaption($0).title.localizedCaseInsensitiveContains(term)
+            DirectoryCaption($0).matches(term)
         }
         VStack(alignment: .leading, spacing: 14) {
             heading
@@ -141,7 +155,8 @@ struct JellyfinDirectoryView: View {
                 status(empty: items.isEmpty)
                     .padding(.bottom, playingInCorner ? min(180, width * 0.36 * 9 / 16) + 56 : 20)
             }
-            .scrollPosition(id: $page.anchor, anchor: .top)
+            .scrollPosition(id: term.isEmpty ? $page.anchor : $page.filteredAnchor, anchor: .top)
+            .id(term.isEmpty)
             .task(id: term.isEmpty ? nil : page.nextOffset) {
                 // Matching cards on later pages may have no visible predecessor.
                 if !term.isEmpty, page.error == nil { library.loadMore(page) }
@@ -228,8 +243,20 @@ struct JellyfinDirectoryView: View {
             } else if page.nextOffset != nil {
                 Button("Load More") { library.loadMore(page) }.padding()
             } else if empty {
-                Text(page.entries.isEmpty ? "No items to show" : "No matching items")
-                    .foregroundStyle(.secondary).padding(.top, 42)
+                if page.entries.isEmpty {
+                    ContentUnavailableView("This folder is empty", systemImage: "folder")
+                        .historyBounds("directory.empty")
+                } else {
+                    ContentUnavailableView {
+                        Label("No matching items", systemImage: "magnifyingglass")
+                    } description: {
+                        Text("Try a different title or clear the filter.")
+                    } actions: {
+                        HistoryButton("directory.clearFilter", action: { page.filter = "" }) {
+                            Text("Clear Filter")
+                        }
+                    }
+                }
             }
         }
     }
@@ -268,7 +295,7 @@ private struct DirectoryCard: View {
 
     var body: some View {
         Group {
-            if node.folder || node.video != nil || (node.kind == "Photo" && node.artwork == true) {
+            if node.canOpenInDirectory {
                 HistoryButton("entry:" + node.id, action: {
                     if node.folder { library.openFolder(node) }
                     else if node.video != nil { library.selectVideo(node) }
@@ -314,9 +341,21 @@ private struct DirectoryCard: View {
                         .foregroundStyle(hovering ? PaletteRole.link.swiftUI : PaletteRole.text.swiftUI)
                         .multilineTextAlignment(.leading).lineLimit(2)
                 }
+                if caption.title != caption.original {
+                    Text(verbatim: caption.original)
+                        .font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        .historyBounds("directory.original:" + node.id)
+                }
                 if let detail = caption.detail, !detail.isEmpty {
                     Text(detail).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                }
+                if !node.canOpenInDirectory {
+                    Label(node.kind == "Photo" ? "Preview unavailable" : "Playback unavailable",
+                          systemImage: "exclamationmark.circle")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .historyBounds("directory.unavailable:" + node.id)
                 }
             }
         }
@@ -334,11 +373,13 @@ private struct DirectoryCard: View {
                 if node.video?.artwork ?? (node.artwork == true),
                    let image = library.posters[node.video?.id ?? node.id] {
                     Image(nsImage: image).resizable().scaledToFill().accessibilityHidden(true)
+                        .historyBounds("directory.image:" + node.id)
                 } else {
                     LinearGradient(colors: [PaletteRole.selected.swiftUI, PaletteRole.surfaceRaised.swiftUI],
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
                     Image(systemName: node.symbol).font(.system(size: 32, weight: .medium))
                         .foregroundStyle(PaletteRole.textMuted.swiftUI).accessibilityHidden(true)
+                        .historyBounds("directory.placeholder:" + node.id)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
