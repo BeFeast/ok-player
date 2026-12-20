@@ -1,7 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// A YouTube page adds its description after the two diagnostics tabs.
+/// A YouTube page adds its About tab (the watch page's facts and full
+/// description, #1328) after the two diagnostics tabs.
 enum MediaInformationTab: Int, CaseIterable {
     case streams, stats, videoDescription
 
@@ -9,7 +10,7 @@ enum MediaInformationTab: Int, CaseIterable {
         switch self {
         case .streams: "Streams"
         case .stats: "Stats"
-        case .videoDescription: "Description"
+        case .videoDescription: "About"
         }
     }
 }
@@ -43,7 +44,8 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     private(set) var presentation: MediaInformationPresentation?
     var readInformation: () -> MediaInformationPresentation?
     var selectedTab: MediaInformationTab { model.tab }
-    var displayedDescription: String? { model.content.videoDescription }
+    var displayedDescription: String? { model.content.about?.description }
+    var displayedAbout: VideoAbout? { model.content.about }
 
     init(readInformation: @escaping () -> MediaInformationPresentation?) {
         self.readInformation = readInformation
@@ -64,8 +66,15 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
 
     required init?(coder: NSCoder) { fatalError("Use init(readInformation:)") }
 
-    func present() {
+    /// `tab` is shown when the current media has it; About exists only for a
+    /// YouTube page, so another item keeps the tab the reader last chose.
+    func present(selecting tab: MediaInformationTab? = nil) {
         refresh()
+        if let tab, tab.rawValue < tabs.segmentCount, model.tab != tab {
+            model.tab = tab
+            tabs.selectedSegment = tab.rawValue
+            updateContent()
+        }
         makeKeyAndOrderFront(nil)
         guard timer == nil else { return }
         let refreshTimer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -144,7 +153,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
             empty = info?.statsEmpty
         case .videoDescription:
             sections = []
-            empty = "No description available."
+            empty = "No details available."
         }
         let tracks = model.tab == .streams ? info?.trackGroups ?? [] : []
         let placeholder: String
@@ -156,8 +165,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         let content = MediaInformationContent(generation: presentation?.generation,
                                               readings: MediaReadings(sections, tab: model.tab),
                                               tracks: tracks, placeholder: placeholder,
-                                              videoDescription: model.tab == .videoDescription
-                                                  ? info?.youtube?.description : nil)
+                                              about: model.tab == .videoDescription ? info?.videoAbout : nil)
         if model.content != content { model.content = content }
     }
 
@@ -273,7 +281,7 @@ private struct MediaInformationContent: Equatable {
     var readings = MediaReadings([], tab: .streams)
     var tracks: [MediaInfoSheet.TrackGroup] = []
     var placeholder = "Open media to view its information."
-    var videoDescription: String?
+    var about: VideoAbout?
 }
 
 private final class MediaInformationModel: ObservableObject {
@@ -288,11 +296,8 @@ private struct MediaInformationBody: View {
         let readings = model.content.readings
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if let description = model.content.videoDescription {
-                    Text(verbatim: description)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if let about = model.content.about {
+                    VideoAboutView(about: about)
                 } else if !readings.headline.isEmpty {
                     summary(readings.headline)
                 } else if readings.details.isEmpty && model.content.tracks.isEmpty {
@@ -415,7 +420,7 @@ private struct MediaInformationBody: View {
 
 @MainActor
 extension PlayerApp {
-    func showMediaInformation() {
+    func showMediaInformation(selecting tab: MediaInformationTab? = nil) {
         if mediaInformationPanel == nil {
             mediaInformationPanel = MediaInformationPanel { [weak self] in
                 let identity = MediaInfoSheet.clipboardIdentity()
@@ -425,6 +430,6 @@ extension PlayerApp {
                 return MediaInformationPresentation(generation: generation, status: status, information: information)
             }
         }
-        mediaInformationPanel?.present()
+        mediaInformationPanel?.present(selecting: tab)
     }
 }

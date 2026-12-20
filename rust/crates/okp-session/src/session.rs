@@ -4475,7 +4475,7 @@ impl State {
                 self.resolved_title = Some(title);
             }
             if let (Some(current), Some(full)) = (&mut self.resolved_youtube, metadata.youtube) {
-                current.update_description(full);
+                current.update_details(full);
             }
             if !self.history.is_private()
                 && !self.playlist.is_guest()
@@ -9263,7 +9263,7 @@ fn media_info_sheet(
                 if !state.playlist.is_guest()
                     && let Some(cached) = state.url_resolver.replay_youtube(&source.location)
                 {
-                    page.update_description(cached.clone());
+                    page.update_details(cached.clone());
                 }
                 Some(page)
             } else {

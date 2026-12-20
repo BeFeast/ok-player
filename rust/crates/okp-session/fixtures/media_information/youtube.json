@@ -9,7 +9,13 @@
         "path": "https://www.youtube.com/watch?v=fixture0001",
         "youtube": {
           "page_url": "https://www.youtube.com/watch?v=fixture0001",
-          "description": "First line\n\n第二行"
+          "description": "First line\n\n第二行",
+          "channel": "Fixture Channel",
+          "published": "2026-12-20",
+          "view_count": 1234567,
+          "like_count": 890,
+          "categories": ["Music"],
+          "tags": ["live", "encore"]
         },
         "streams": [
           { "title": "File", "rows": [

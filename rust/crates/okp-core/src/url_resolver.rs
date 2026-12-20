@@ -1192,7 +1192,8 @@ pub fn parse_yt_dlp_json_with_format_policy(
             original_url,
             entry.id.as_deref(),
             entry.description.as_deref(),
-        ),
+        )
+        .map(|video| video.with_details(entry.page_details())),
         duration,
         is_live,
         user_agent,
@@ -1595,6 +1596,22 @@ struct RawYtDlpRoot {
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
     description: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    channel: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    uploader: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    upload_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    release_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    view_count: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    like_count: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_string_vec")]
+    categories: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient::opt_string_vec")]
+    tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "lenient::opt_bool")]
     is_live: Option<bool>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
@@ -1647,6 +1664,14 @@ impl RawYtDlpRoot {
             id: self.id,
             title: self.title,
             description: self.description,
+            channel: self.channel,
+            uploader: self.uploader,
+            upload_date: self.upload_date,
+            release_date: self.release_date,
+            view_count: self.view_count,
+            like_count: self.like_count,
+            categories: self.categories,
+            tags: self.tags,
             is_live: self.is_live,
             live_status: self.live_status,
             duration: self.duration,
@@ -1675,6 +1700,22 @@ struct RawYtDlpEntry {
     title: Option<String>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
     description: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    channel: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    uploader: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    upload_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    release_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    view_count: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    like_count: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_string_vec")]
+    categories: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient::opt_string_vec")]
+    tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "lenient::opt_bool")]
     is_live: Option<bool>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
@@ -1705,6 +1746,23 @@ struct RawYtDlpEntry {
     height: Option<u64>,
     #[serde(default, deserialize_with = "lenient::opt_headers")]
     http_headers: Option<RawHeaders>,
+}
+
+impl RawYtDlpEntry {
+    /// The watch page facts yt-dlp reports besides the streams (#1328).
+    fn page_details(&self) -> youtube_access::YoutubeVideoDetails {
+        youtube_access::YoutubeVideoDetails {
+            channel: self.channel.clone().or_else(|| self.uploader.clone()),
+            published: self
+                .upload_date
+                .clone()
+                .or_else(|| self.release_date.clone()),
+            view_count: self.view_count,
+            like_count: self.like_count,
+            categories: self.categories.clone().unwrap_or_default(),
+            tags: self.tags.clone().unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -2108,6 +2166,19 @@ mod lenient {
             }
         }
         deserializer.deserialize_any(V)
+    }
+
+    /// A list's string items; any other value, or item, is absent.
+    pub(super) fn opt_string_vec<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<String>>, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(value.as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        }))
     }
 
     pub(super) fn opt_obj_vec<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -2735,6 +2806,47 @@ mod tests {
         for other in ["https://youtu.be/fixture0002", "https://example.test/page"] {
             assert!(parse_yt_dlp_json(json, other).unwrap().youtube.is_none());
         }
+    }
+
+    #[test]
+    fn youtube_page_details_come_from_the_playable_entry_and_stay_public() {
+        let json = r#"{
+            "id": "fixture0001",
+            "description": "Full text",
+            "url": "https://media.example/video.mp4",
+            "uploader": "Uploader Name",
+            "upload_date": "20240229",
+            "view_count": 1234567,
+            "like_count": "not a number",
+            "categories": ["Music", 7, null],
+            "tags": ["  live\nset ", "LIVE SET", "https://r1.googlevideo.com/videoplayback", "Encore"]
+        }"#;
+        let page = "https://www.youtube.com/watch?v=fixture0001";
+        let video = parse_yt_dlp_json(json, page).unwrap().youtube.unwrap();
+        let details = &video.details;
+        assert_eq!(details.channel.as_deref(), Some("Uploader Name"));
+        assert_eq!(details.published.as_deref(), Some("2024-02-29"));
+        assert_eq!(details.view_count, Some(1_234_567));
+        assert_eq!(details.like_count, None);
+        assert_eq!(details.categories, ["Music"]);
+        assert_eq!(details.tags, ["live set", "Encore"]);
+
+        let channel_first = json
+            .replace(r#""uploader""#, r#""channel": "Channel Name", "uploader""#)
+            .replace("20240229", "20230229");
+        let video = parse_yt_dlp_json(&channel_first, page)
+            .unwrap()
+            .youtube
+            .unwrap();
+        assert_eq!(video.details.channel.as_deref(), Some("Channel Name"));
+        assert_eq!(video.details.published, None, "2023 had no 29 February");
+        // A page that is not a YouTube video carries no details at all.
+        assert!(
+            parse_yt_dlp_json(json, "https://example.test/page")
+                .unwrap()
+                .youtube
+                .is_none()
+        );
     }
 
     #[test]

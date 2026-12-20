@@ -175,12 +175,12 @@ fn late_descriptions_must_match_and_must_not_erase_available_text() {
     let first =
         |text| YoutubeVideo::from_page("https://youtu.be/fixture0001", None, Some(text)).unwrap();
     let mut video = first("Guest");
-    video.update_description(first(" "));
-    video.update_description(
+    video.update_details(first(" "));
+    video.update_details(
         YoutubeVideo::from_page("https://youtu.be/fixture0002", None, Some("Other")).unwrap(),
     );
     assert_eq!(video.description.as_deref(), Some("Guest"));
-    video.update_description(first("Full\nhttps://example.test/artist"));
+    video.update_details(first("Full\nhttps://example.test/artist"));
     assert_eq!(
         video.description.as_deref(),
         Some("Full\nhttps://example.test/artist")
@@ -192,6 +192,105 @@ fn late_descriptions_must_match_and_must_not_erase_available_text() {
     ] {
         assert!(first(text).description.is_none());
     }
+}
+
+#[test]
+fn late_details_fill_in_what_the_guest_reply_lacked_without_erasing_it() {
+    let page = |id: &str, details: YoutubeVideoDetails| {
+        YoutubeVideo::from_page(&format!("https://youtu.be/{id}"), None, Some("Text"))
+            .unwrap()
+            .with_details(details)
+    };
+    let mut video = page(
+        "fixture0001",
+        YoutubeVideoDetails {
+            channel: Some("Guest Channel".to_owned()),
+            view_count: Some(10),
+            tags: vec!["guest".to_owned()],
+            ..Default::default()
+        },
+    );
+    video.update_details(page(
+        "fixture0002",
+        YoutubeVideoDetails {
+            channel: Some("Other".to_owned()),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(video.details.channel.as_deref(), Some("Guest Channel"));
+    video.update_details(page(
+        "fixture0001",
+        YoutubeVideoDetails {
+            published: Some("20261220".to_owned()),
+            view_count: Some(12),
+            like_count: Some(3),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        video.details,
+        YoutubeVideoDetails {
+            channel: Some("Guest Channel".to_owned()),
+            published: Some("2026-12-20".to_owned()),
+            view_count: Some(12),
+            like_count: Some(3),
+            categories: Vec::new(),
+            tags: vec!["guest".to_owned()],
+        }
+    );
+}
+
+#[test]
+fn page_details_are_bounded_single_lines_and_real_dates() {
+    let details = YoutubeVideoDetails {
+        channel: Some(format!(" Line one\n\tline\u{0}two {}", "x".repeat(400))),
+        published: Some("2026-13-01".to_owned()),
+        tags: (0..150).map(|n| format!("tag {n}")).collect(),
+        categories: vec!["".to_owned(), "file:///Users/private".to_owned()],
+        ..Default::default()
+    }
+    .sanitized();
+    let channel = details.channel.unwrap();
+    assert!(channel.starts_with("Line one line two x"));
+    assert_eq!(channel.chars().count(), 200);
+    assert_eq!(details.published, None);
+    assert_eq!(details.tags.len(), 100);
+    assert!(details.categories.is_empty());
+    for (raw, date) in [
+        ("20240229", Some("2024-02-29")),
+        ("2026-12-20", Some("2026-12-20")),
+        ("19991231", None),
+        ("20260431", None),
+        ("2026122", None),
+    ] {
+        let parsed = YoutubeVideoDetails {
+            published: Some(raw.to_owned()),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(parsed.published.as_deref(), date, "{raw}");
+    }
+}
+
+#[test]
+fn page_details_reach_the_wire_as_flat_optional_fields() {
+    let bare = YoutubeVideo::from_page("https://youtu.be/fixture0001", None, None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&bare).unwrap(),
+        serde_json::json!({ "page_url": "https://www.youtube.com/watch?v=fixture0001" })
+    );
+    let full = bare.with_details(YoutubeVideoDetails {
+        channel: Some("Channel".to_owned()),
+        view_count: Some(5),
+        tags: vec!["tag".to_owned()],
+        ..Default::default()
+    });
+    let wire = serde_json::to_value(&full).unwrap();
+    assert_eq!(wire["channel"], "Channel");
+    assert_eq!(wire["view_count"], 5);
+    assert_eq!(wire["tags"], serde_json::json!(["tag"]));
+    let back: YoutubeVideo = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, full);
 }
 
 #[test]

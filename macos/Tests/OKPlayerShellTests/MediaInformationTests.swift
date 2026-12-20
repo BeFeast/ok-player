@@ -75,7 +75,7 @@ final class MediaInformationTests: XCTestCase {
         panel.openInBrowser = { opened.append($0.absoluteString) }
         panel.refresh()
         let tab = MediaInformationTab.videoDescription.rawValue
-        XCTAssertEqual(panel.tabs.label(forSegment: tab), "Description")
+        XCTAssertEqual(panel.tabs.label(forSegment: tab), "About")
         panel.tabs.selectedSegment = tab
         let select = try XCTUnwrap(panel.tabs.action)
         XCTAssertTrue(NSApp.sendAction(select, to: panel.tabs.target, from: panel.tabs))
@@ -111,6 +111,94 @@ final class MediaInformationTests: XCTestCase {
         XCTAssertTrue(panel.browserButton.isHidden)
         XCTAssertEqual(panel.tabs.segmentCount, 2)
         XCTAssertEqual(panel.selectedTab, .streams)
+    }
+
+    @MainActor
+    func testAboutShowsTheWholeTitleDescriptionAndWatchPageFacts() throws {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, Self.fixtures[2])
+        guard case .mediaInformationWithPage(let generation, let status, let decoded?) = reply.result else {
+            return XCTFail("Expected YouTube media information")
+        }
+        let youtube = try XCTUnwrap(decoded.youtube)
+        XCTAssertEqual(youtube.channel, "Fixture Channel")
+        XCTAssertEqual(youtube.published, "2026-12-20")
+        XCTAssertEqual(youtube.viewCount, 1_234_567)
+        XCTAssertEqual(youtube.likeCount, 890)
+        XCTAssertEqual(youtube.categories, ["Music"])
+        XCTAssertEqual(youtube.tags, ["live", "encore"])
+
+        // A title far wider than the panel header, and a duration row.
+        let title = String(repeating: "A very long video title ", count: 12)
+        let info = MediaInfoSheet(title: title, path: decoded.path,
+                                  streams: [.init(title: "File", rows: [
+                                      .init(label: "Duration", value: "01:02:03", highlight: false)])],
+                                  trackGroups: [], streamsEmpty: nil, stats: [], statsEmpty: nil,
+                                  clipboardText: "", youtube: youtube)
+        let about = VideoAbout(title: info.title, page: youtube, duration: "01:02:03",
+                               locale: Locale(identifier: "en_US"))
+        XCTAssertEqual(about.title, title)
+        XCTAssertEqual(about.channel, "Fixture Channel")
+        XCTAssertEqual(about.facts.map(\.label), ["Published", "Views", "Likes", "Duration"])
+        XCTAssertEqual(about.facts.map(\.value), ["December 20, 2026", "1,234,567", "890", "01:02:03"])
+        XCTAssertEqual(about.description, "First line\n\n第二行")
+
+        let panel = MediaInformationPanel {
+            MediaInformationPresentation(generation: generation, status: status, information: info)
+        }
+        defer { panel.close() }
+        panel.present(selecting: .videoDescription)
+        XCTAssertEqual(panel.selectedTab, .videoDescription)
+        XCTAssertEqual(panel.tabs.selectedSegment, MediaInformationTab.videoDescription.rawValue)
+        XCTAssertEqual(panel.displayedAbout?.title, title)
+        XCTAssertEqual(panel.displayedAbout?.facts.count, 4)
+        XCTAssertEqual(panel.displayedDescription, "First line\n\n第二行")
+    }
+
+    @MainActor
+    func testAboutIsOfferedOnlyForAVerifiedWatchPage() throws {
+        _ = NSApplication.shared
+        let local = MediaInfoSheet(title: "Movie", path: "/media/movie.mkv", streams: [], trackGroups: [],
+                                   streamsEmpty: nil, stats: [], statsEmpty: nil, clipboardText: "", youtube: nil)
+        XCTAssertNil(local.videoAbout)
+        let panel = MediaInformationPanel {
+            MediaInformationPresentation(generation: 1, status: .playing, information: local)
+        }
+        defer { panel.close() }
+        panel.present(selecting: .videoDescription)
+        XCTAssertEqual(panel.tabs.segmentCount, 2)
+        XCTAssertEqual(panel.selectedTab, .streams)
+        XCTAssertNil(panel.displayedAbout)
+
+        let page = "https://www.youtube.com/watch?v=fixture0001"
+        let bare = MediaInfoSheet(title: "Video", path: page, streams: [], trackGroups: [], streamsEmpty: nil,
+                                  stats: [], statsEmpty: nil, clipboardText: "",
+                                  youtube: .init(pageUrl: page, description: nil))
+        let about = try XCTUnwrap(bare.videoAbout)
+        XCTAssertEqual(about.facts, [])
+        XCTAssertNil(about.description)
+        XCTAssertNil(MediaInfoSheet(title: "Video", path: "https://example.test/watch", streams: [], trackGroups: [],
+                                    streamsEmpty: nil, stats: [], statsEmpty: nil, clipboardText: "",
+                                    youtube: .init(pageUrl: page, description: "Elsewhere")).videoAbout)
+    }
+
+    func testDescriptionLinksOnlyWebAddressesAndKeepsTheTextIntact() {
+        let text = "Tour dates: https://example.com/tour?city=1 and mailto:fan@example.com\nMerch www.example.com"
+        let linked = VideoAbout.linked(text)
+        XCTAssertEqual(String(linked.characters), text)
+        let links = linked.runs.compactMap { run in run.link.map { ($0, String(linked[run.range].characters)) } }
+        XCTAssertEqual(links.map(\.1), ["https://example.com/tour?city=1", "www.example.com"])
+        XCTAssertTrue(links.allSatisfy { ["http", "https"].contains($0.0.scheme ?? "") })
+        XCTAssertEqual(String(VideoAbout.linked("No links here").characters), "No links here")
+    }
+
+    func testPublishedDateIsTheSameCalendarDayInEveryTimeZone() {
+        let locale = Locale(identifier: "en_US")
+        XCTAssertEqual(VideoAbout.publishedDate("2024-02-29", locale: locale), "February 29, 2024")
+        XCTAssertEqual(VideoAbout.publishedDate("2026-01-01", locale: locale), "January 1, 2026")
+        for invalid in ["2023-02-29", "20261220", "2026-12", "soon"] {
+            XCTAssertNil(VideoAbout.publishedDate(invalid, locale: locale), invalid)
+        }
     }
 
     func testBrowserRejectsUntrustedOrMismatchedMediaInformation() {

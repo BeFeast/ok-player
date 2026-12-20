@@ -519,6 +519,128 @@ pub struct YoutubeVideo {
     pub page_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// What the watch page shows beside the description (#1328).
+    #[serde(default, flatten)]
+    pub details: YoutubeVideoDetails,
+}
+
+/// The watch page's public facts besides its description and comments: the
+/// channel, the publication date, the counts, the category and the tags.
+/// Construct through [`YoutubeVideoDetails::sanitized`] so that the same
+/// bounds and privacy filter as the description apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YoutubeVideoDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// `YYYY-MM-DD`, from the extractor's `YYYYMMDD` upload or release date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// YouTube allows 500 characters of tags in total; a hundred labels is ample.
+const MAX_LABELS: usize = 100;
+const MAX_LABEL_CHARS: usize = 100;
+const MAX_CHANNEL_CHARS: usize = 200;
+
+impl YoutubeVideoDetails {
+    /// Trim and bound every text, drop labels that echo a private locator, and
+    /// keep only a real calendar date.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            channel: self
+                .channel
+                .as_deref()
+                .and_then(|text| label(text, MAX_CHANNEL_CHARS)),
+            published: self.published.as_deref().and_then(published_date),
+            view_count: self.view_count,
+            like_count: self.like_count,
+            categories: labels(self.categories),
+            tags: labels(self.tags),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Take every fact `newer` knows, keeping what it does not.
+    fn merge(&mut self, newer: Self) {
+        if newer.channel.is_some() {
+            self.channel = newer.channel;
+        }
+        if newer.published.is_some() {
+            self.published = newer.published;
+        }
+        if newer.view_count.is_some() {
+            self.view_count = newer.view_count;
+        }
+        if newer.like_count.is_some() {
+            self.like_count = newer.like_count;
+        }
+        if !newer.categories.is_empty() {
+            self.categories = newer.categories;
+        }
+        if !newer.tags.is_empty() {
+            self.tags = newer.tags;
+        }
+    }
+}
+
+/// One line of public text: whitespace runs (including line breaks and other
+/// control characters) collapse to a single space.
+fn label(text: &str, limit: usize) -> Option<String> {
+    let line = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line: String = line.chars().take(limit).collect();
+    (!line.is_empty() && !contains_private_locator(&line)).then_some(line)
+}
+
+fn labels(items: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for item in items {
+        if kept.len() == MAX_LABELS {
+            break;
+        }
+        if let Some(text) = label(&item, MAX_LABEL_CHARS)
+            && !kept.iter().any(|seen| seen.eq_ignore_ascii_case(&text))
+        {
+            kept.push(text);
+        }
+    }
+    kept
+}
+
+/// `20261220` or `2026-12-20` → `2026-12-20`; anything else is not a date.
+fn published_date(raw: &str) -> Option<String> {
+    let digits: String = raw.trim().chars().filter(|c| *c != '-').collect();
+    if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: u32 = digits[..4].parse().ok()?;
+    let month: u32 = digits[4..6].parse().ok()?;
+    let day: u32 = digits[6..].parse().ok()?;
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    (year >= 2005 && (1..=days).contains(&day)).then(|| format!("{year:04}-{month:02}-{day:02}"))
 }
 
 impl YoutubeVideo {
@@ -578,14 +700,27 @@ impl YoutubeVideo {
                 .filter(|text| !text.is_empty())
                 .map(|text| text.chars().take(5000).collect::<String>())
                 .filter(|text| !contains_private_locator(text)),
+            details: YoutubeVideoDetails::default(),
         })
     }
 
-    /// The full extractor may finish after the guest stream starts.
-    pub fn update_description(&mut self, full: Self) {
-        if self.page_url == full.page_url && full.description.is_some() {
+    /// Attach the watch page's other public facts.
+    #[must_use]
+    pub fn with_details(mut self, details: YoutubeVideoDetails) -> Self {
+        self.details = details.sanitized();
+        self
+    }
+
+    /// The full extractor may finish after the guest stream starts. Take what
+    /// it knows about the same page without erasing what is already shown.
+    pub fn update_details(&mut self, full: Self) {
+        if self.page_url != full.page_url {
+            return;
+        }
+        if full.description.is_some() {
             self.description = full.description;
         }
+        self.details.merge(full.details);
     }
 }
 

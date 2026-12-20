@@ -3480,7 +3480,7 @@ fn guest_with_metadata(
     }
     if let Some(details) = full.youtube.clone() {
         if let Some(existing) = &mut guest.youtube {
-            existing.update_description(details);
+            existing.update_details(details);
         } else {
             guest.youtube = Some(details);
         }

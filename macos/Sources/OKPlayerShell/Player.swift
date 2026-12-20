@@ -667,7 +667,16 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pin.state = pinItem.state
         let close = NSMenuItem(title: "Close Media", action: #selector(closeMedia), keyEquivalent: "")
         for item in [pin, close] { item.target = self }
-        return [pin, close]
+        guard client?.store.snapshot.source?.kind == .url else { return [pin, close] }
+        // A watch page's whole title, description and facts (#1328).
+        let about = NSMenuItem(title: "About This Video…", action: #selector(showVideoAbout), keyEquivalent: "")
+        about.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        about.target = self
+        return [about, .separator(), pin, close]
+    }
+
+    @objc func showVideoAbout() {
+        MainActor.assumeIsolated { showMediaInformation(selecting: .videoDescription) }
     }
 
     func play(_ path: String) {
