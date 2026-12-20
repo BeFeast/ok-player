@@ -2,7 +2,7 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
-/// The plain-text editor accepts a single raster attachment through AppKit's normal Paste action.
+/// The plain-text editor accepts one raster attachment per paste through AppKit's normal Paste action.
 /// Keep text insertion and undo with NSTextView, and only read images on an explicit paste.
 @MainActor
 final class FeedbackDescriptionView: NSTextView {
@@ -23,6 +23,8 @@ final class FeedbackDescriptionView: NSTextView {
 }
 
 enum FeedbackImage {
+    static let maximumCount = 4
+    private static let inputLimit = 64 * 1024 * 1024
     static let byteLimit = 8 * 1024 * 1024
     private static let types: [UTType] = [.png, .tiff, .jpeg, .heic, .heif, .gif, .bmp, .webP]
     static let pasteTypes = types.map { NSPasteboard.PasteboardType($0.identifier) }
@@ -35,11 +37,12 @@ enum FeedbackImage {
         if type == .fileURL {
             guard let text = board.string(forType: type), let url = URL(string: text),
                   url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost",
-                  let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                  let size = attributes.fileSize, size <= inputLimit,
                   attributes.isRegularFile == true, attributes.isSymbolicLink != true else { return nil }
             source = CGImageSourceCreateWithURL(url as CFURL, nil)
         } else {
-            guard let data = board.data(forType: type) else { return nil }
+            guard let data = board.data(forType: type), data.count <= inputLimit else { return nil }
             source = CGImageSourceCreateWithData(data as CFData, nil)
         }
         guard let source, let identifier = CGImageSourceGetType(source),
@@ -57,6 +60,21 @@ enum FeedbackImage {
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         return png(image)
+    }
+
+    static func preview(_ data: Data) -> NSImage? {
+        guard data.count <= byteLimit, let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let identifier = CGImageSourceGetType(source), identifier as String == UTType.png.identifier,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              (1...4096).contains(width), (1...4096).contains(height) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(192, max(width, height)),
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return NSImage(cgImage: image, size: .zero)
     }
 
     /// A fresh bitmap strips file metadata and keeps even a 16-bit source within the PNG budget.

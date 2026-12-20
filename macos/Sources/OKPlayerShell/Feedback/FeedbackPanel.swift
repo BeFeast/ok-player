@@ -100,7 +100,12 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     let descriptionView = FeedbackDescriptionView()
     let captureButton = NSButton(title: "Capture Player Window", target: nil, action: nil)
     let sendButton = NSButton(title: "Send", target: nil, action: nil)
-    private(set) var screenshot: Data?
+    private(set) var screenshots: [Data] = []
+    private var selected = 0
+    private var replaceOnPaste = false
+    var screenshot: Data? { screenshots.isEmpty ? nil : screenshots[selected] }
+    let nextScreenshot = NSButton(title: "", target: nil, action: nil)
+    let addCapture = NSButton(title: "Add", target: nil, action: nil)
     private(set) var issue: FeedbackIssue?
     private(set) var history: [FeedbackProgress]
 
@@ -179,7 +184,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
                 self.status.stringValue = "Could not attach that image. Paste one PNG, JPEG or screenshot."
                 return
             }
-            self.setScreenshot(png)
+            guard self.attach(png, replacing: self.replaceOnPaste) else { return }
             self.status.stringValue = "Pasted screenshot attached. Review it before sending."
         }
         descriptionView.drawsBackground = false
@@ -211,14 +216,22 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         thumbnail.heightAnchor.constraint(equalToConstant: 54).isActive = true
         attachmentSize.font = .systemFont(ofSize: 12, weight: .medium)
         attachmentSize.textColor = .secondaryLabelColor
-        setScreenshot(form.draft?.report.screenshot)
+        if let report = form.draft?.report {
+            screenshots = [report.screenshot].compactMap { $0 } + (report.extraScreenshots ?? [])
+        }
+        nextScreenshot.toolTip = "Review next screenshot"
+        nextScreenshot.setAccessibilityLabel("Next screenshot")
+        addCapture.toolTip = "Add another player capture, or paste an image with ⌘V"
+        addCapture.setAccessibilityLabel("Add another player capture")
+        updatePreview()
         captureButton.image = NSImage(systemSymbolName: "camera", accessibilityDescription: nil)
         captureButton.imagePosition = .imageLeading
         remove.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
         remove.imagePosition = .imageOnly
         remove.toolTip = remove.title
         remove.setAccessibilityLabel(remove.title)
-        let attachments = horizontal([thumbnail, attachmentSize, NSView(), captureButton, remove])
+        let attachments = horizontal([thumbnail, nextScreenshot, attachmentSize, NSView(),
+                                      captureButton, addCapture, remove])
         let editor = SettingsStyle.group()
         SettingsStyle.column([scroll, SettingsStyle.divider(), attachments], in: editor, inset: 12, spacing: 9)
 
@@ -227,6 +240,15 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         privacy.textColor = .secondaryLabelColor
         privacy.setContentCompressionResistancePriority(.required, for: .vertical)
         status.stringValue = form.draft?.message ?? ""
+        if screenshots.count > FeedbackImage.maximumCount ||
+            screenshots.contains(where: { FeedbackImage.preview($0) == nil }) {
+            status.stringValue = "Cannot preview the saved screenshots. Copy your text before discarding this draft."
+            sendButton.isEnabled = false
+            captureButton.isEnabled = false
+            addCapture.isEnabled = false
+            remove.isEnabled = false
+            descriptionView.attach = nil
+        }
         status.font = .systemFont(ofSize: 12, weight: .medium)
         status.textColor = .secondaryLabelColor
         discard.hasDestructiveAction = true
@@ -285,6 +307,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             historyList.widthAnchor.constraint(equalTo: historySection.widthAnchor),
         ])
         for (button, action) in [
+            (nextScreenshot, #selector(showNextScreenshot)), (addCapture, #selector(captureAdditional)),
             (captureButton, #selector(capture)), (remove, #selector(removeScreenshot)),
             (cancel, #selector(close)), (discard, #selector(discardDraft)), (sendButton, #selector(send)),
         ] {
@@ -445,26 +468,60 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         return stack
     }
 
-    private func setScreenshot(_ png: Data?) {
-        screenshot = png
-        thumbnail.image = png.flatMap { NSImage(data: $0) }
-        thumbnail.isHidden = png == nil
-        attachmentSize.isHidden = png == nil
-        attachmentSize.stringValue = png.map {
-            "PNG · " + ByteCountFormatter.string(fromByteCount: Int64($0.count), countStyle: .file)
+    private func updatePreview() {
+        replaceOnPaste = false
+        thumbnail.image = screenshot.flatMap(FeedbackImage.preview)
+        thumbnail.isHidden = screenshots.isEmpty
+        attachmentSize.isHidden = screenshots.isEmpty
+        attachmentSize.stringValue = screenshot.map {
+            ByteCountFormatter.string(fromByteCount: Int64($0.count), countStyle: .file)
         } ?? ""
-        captureButton.title = png == nil ? "Capture Player Window" : "Retake"
-        captureButton.toolTip = "Capture Player Window"
-        remove.isHidden = png == nil
+        nextScreenshot.isHidden = screenshots.count < 2
+        nextScreenshot.title = "\(selected + 1) / \(screenshots.count) ›"
+        captureButton.title = screenshots.isEmpty ? "Capture Player Window" : "Retake"
+        captureButton.toolTip = screenshots.isEmpty ? "Capture Player Window" : "Replace the displayed screenshot"
+        addCapture.isHidden = screenshots.isEmpty || screenshots.count >= FeedbackImage.maximumCount
+        remove.isHidden = screenshots.isEmpty
     }
 
-    @objc private func capture() {
+    @objc private func showNextScreenshot() {
+        guard !screenshots.isEmpty else { return }
+        selected = (selected + 1) % screenshots.count
+        updatePreview()
+    }
+
+    private func attach(_ png: Data, replacing: Bool) -> Bool {
+        guard FeedbackImage.preview(png) != nil else {
+            status.stringValue = "Cannot preview this PNG. Try a smaller screenshot."
+            return false
+        }
+        if replacing && !screenshots.isEmpty {
+            screenshots[selected] = png
+        } else if screenshots.count < FeedbackImage.maximumCount {
+            screenshots.append(png)
+            selected = screenshots.count - 1
+        } else {
+            status.stringValue = "Up to four screenshots. Remove one before adding another."
+            return false
+        }
+        updatePreview()
+        return true
+    }
+
+    @objc private func capture() { captureWindow(replacing: !screenshots.isEmpty) }
+    @objc private func captureAdditional() { captureWindow(replacing: false) }
+
+    private func captureWindow(replacing: Bool) {
         guard let capture = app.feedbackScreenshot() else {
-            status.stringValue = "Could not capture the player. Paste a screenshot in Description with ⌘V."
+            replaceOnPaste = replacing
+            status.stringValue = replacing
+                ? "Cannot retake. Paste with ⌘V to replace the displayed screenshot."
+                : "Could not capture the player. Paste a screenshot in Description with ⌘V."
             window.makeFirstResponder(descriptionView)
             return
         }
-        setScreenshot(capture.png)
+        guard attach(capture.png, replacing: replacing) else { return }
+        replaceOnPaste = capture.omittedVideo
         status.stringValue = capture.omittedVideo
             ? "Player controls attached without video. Paste a screenshot with ⌘V to replace it."
             : "Player window screenshot attached."
@@ -472,7 +529,10 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     }
 
     @objc private func removeScreenshot() {
-        setScreenshot(nil)
+        guard !screenshots.isEmpty else { return }
+        screenshots.remove(at: selected)
+        selected = max(0, min(selected, screenshots.count - 1))
+        updatePreview()
         status.stringValue = "Screenshot removed."
     }
 
@@ -503,7 +563,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
                                     kind: reportKind.indexOfSelectedItem == 1 ? .feature : .bug,
                                     reporterName: name.stringValue, meta: metadata,
                                     diagnostics: includeDiagnostics.state == .on ? diagnostics : nil,
-                                    screenshot: screenshot)
+                                    screenshot: screenshots.first,
+                                    extraScreenshots: screenshots.count > 1 ? Array(screenshots.dropFirst()) : nil)
         let service = self.service
         let previous = token
         sending = true
@@ -551,7 +612,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
 
     private func setControls(enabled: Bool) {
         descriptionView.isEditable = enabled
-        let controls: [NSControl] = [reportKind, name, includeDiagnostics, captureButton, remove, discard, cancel, sendButton]
+        let controls: [NSControl] = [reportKind, name, includeDiagnostics, captureButton, addCapture,
+                                     nextScreenshot, remove, discard, cancel, sendButton]
         for control in controls { control.isEnabled = enabled }
     }
 }

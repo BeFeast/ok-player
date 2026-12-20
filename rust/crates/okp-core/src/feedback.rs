@@ -1,4 +1,5 @@
 //! Anonymous tester feedback using pomoi's app-scoped multipart API.
+pub mod gallery;
 mod history;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use history::{Grant, WireReceipt};
@@ -15,10 +16,11 @@ use uuid::Uuid;
 const ENDPOINT: &str = "https://pomoi.co/api/feedback/ok-player";
 const ISSUE_BASE: &str = "https://git.oklabs.uk/BeFeast/ok-player/issues/";
 const MAX_SCREENSHOT: usize = 8 * 1024 * 1024;
-const MAX_STATE: u64 = 12 * 1024 * 1024;
+// Four original PNGs plus the exact upload, base64-encoded, and room for receipts.
+const MAX_STATE: u64 = 56 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-pub const PRIVACY: &str = "Your description, app and OS details, and any screenshot will be public in the OK Player issue tracker. Name, installation ID and diagnostics are private.";
+pub const PRIVACY: &str = "Your description, app and OS details are public in the issue tracker. All screenshots appear in one public PNG. Name, installation ID and diagnostics stay private.";
 const UNCERTAIN: &str =
     "Delivery could not be confirmed. Check the OK Player issue tracker before retrying.";
 const LOCAL_ERROR: &str = "Could not save or read feedback on this device.";
@@ -74,16 +76,14 @@ pub struct Report {
     pub diagnostics: Option<Diagnostics>,
     /// Base64 keeps the PNG portable over the JSON bridge and in the saved draft.
     pub screenshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_screenshots: Vec<String>,
 }
 
 impl Report {
     pub fn encode_screenshot(png: &[u8]) -> Result<String, &'static str> {
         validate_png(png)?;
         Ok(STANDARD.encode(png))
-    }
-
-    pub fn screenshot_bytes(&self) -> Result<Option<Vec<u8>>, &'static str> {
-        self.screenshot.as_deref().map(decode_png).transpose()
     }
 }
 
@@ -128,6 +128,9 @@ struct State {
     // Private to the local outbox. The UI token rotates on each attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     report_id: Option<Uuid>,
+    // The PNG encoder can change between an offline attempt and the next app version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload_png: Option<gallery::Upload>,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -214,12 +217,12 @@ impl Outbox {
             return Err(STALE);
         }
         state.report_id = None;
+        state.upload_png = None;
         state.draft = None;
         self.save(&state)
     }
 
     pub fn submit(&self, token: Option<Uuid>, report: Report) -> Result<Receipt, SendFailure> {
-        let screenshot = report.screenshot_bytes()?;
         if report.text.chars().count() > 10_000 || report.text.contains('\0') {
             return Err(
                 "The description must contain at most 10,000 characters and no NUL characters."
@@ -261,6 +264,23 @@ impl Outbox {
                 token,
             });
         }
+        let same_gallery = state.draft.as_ref().is_some_and(|d| {
+            d.report.screenshot == report.screenshot
+                && d.report.extra_screenshots == report.extra_screenshots
+        });
+        let screenshot = match state.upload_png.as_ref() {
+            Some(saved) if same_gallery && !report.extra_screenshots.is_empty() => {
+                Some(saved.restore(&report)?)
+            }
+            _ => report.screenshot_bytes()?,
+        };
+        state.upload_png = if report.extra_screenshots.is_empty() {
+            None
+        } else {
+            screenshot
+                .as_ref()
+                .map(|png| gallery::Upload::new(&report, png))
+        };
         let (boundary, body) = multipart(
             &report,
             &meta,
@@ -280,6 +300,7 @@ impl Outbox {
             Ok(response) => {
                 let receipt = state.remember(response, report_id);
                 state.report_id = None;
+                state.upload_png = None;
                 state.draft = None;
                 self.save(&state).map_err(|_| "The issue was created. Local cleanup failed. Check the issue tracker before retrying.")?;
                 Ok(receipt)
@@ -335,6 +356,9 @@ impl Outbox {
         let mut file = tempfile::NamedTempFile::new_in(self.path.parent().ok_or(LOCAL_ERROR)?)
             .map_err(|_| LOCAL_ERROR)?;
         serde_json::to_writer(&mut file, state).map_err(|_| LOCAL_ERROR)?;
+        if file.as_file().metadata().map_err(|_| LOCAL_ERROR)?.len() > MAX_STATE {
+            return Err(LOCAL_ERROR);
+        }
         file.as_file().sync_all().map_err(|_| LOCAL_ERROR)?;
         file.persist(&self.path).map_err(|_| LOCAL_ERROR)?;
         Ok(())
@@ -490,8 +514,125 @@ mod tests {
                 width: 960,
                 height: 580,
             }),
+            extra_screenshots: vec![],
             screenshot: Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ0sAAAAASUVORK5CYII=".into()),
         }
+    }
+
+    fn frame(color: [u8; 3]) -> String {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(16, 12, image::Rgb(color))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        Report::encode_screenshot(bytes.get_ref()).unwrap()
+    }
+
+    #[test]
+    fn gallery_survives_retry_as_one_public_png_in_selection_order() {
+        let mut input = serde_json::to_value(report()).unwrap();
+        input["screenshot"] = frame([255, 0, 0]).into();
+        input["extra_screenshots"] = serde_json::json!([frame([0, 0, 255])]);
+        let (port, requests, worker) = fixture(vec![
+            ("503 Service Unavailable", "{}"),
+            (
+                "201 Created",
+                r#"{"issue_number":17,"issue_url":"https://git.oklabs.uk/BeFeast/ok-player/issues/17"}"#,
+            ),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let first = Outbox::loopback(dir.path(), port);
+        let error = first
+            .submit(None, serde_json::from_value(input.clone()).unwrap())
+            .err()
+            .unwrap();
+        let (headers, body) = requests.recv().unwrap();
+        let png = field(&headers, &body, "screenshot");
+        let image = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(image.get_pixel(8, 5).0, [255, 0, 0]);
+        assert_eq!(image.get_pixel(8, image.height() - 5).0, [0, 0, 255]);
+        assert_eq!(
+            String::from_utf8_lossy(&body)
+                .matches("name=\"screenshot\"")
+                .count(),
+            1
+        );
+        let reopened = Outbox::loopback(dir.path(), port);
+        let draft = reopened.form().unwrap().draft.unwrap();
+        assert_eq!(serde_json::to_value(&draft.report).unwrap(), input);
+        reopened.submit(error.token, draft.report).unwrap();
+        let (h2, b2) = requests.recv().unwrap();
+        assert_eq!(field(&h2, &b2, "screenshot"), png);
+        assert_eq!(
+            field(&h2, &b2, "report_id"),
+            field(&headers, &body, "report_id")
+        );
+        assert!(reopened.form().unwrap().draft.is_none());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn gallery_rejects_invalid_inputs_and_rebuilds_after_removal() {
+        let mut report = report();
+        let legacy = serde_json::to_value(&report).unwrap();
+        assert!(legacy.get("extra_screenshots").is_none());
+        assert_eq!(
+            serde_json::from_value::<Report>(legacy)
+                .unwrap()
+                .screenshot_bytes()
+                .unwrap(),
+            report.screenshot_bytes().unwrap()
+        );
+        report.screenshot = Some(frame([255, 0, 0]));
+        report.extra_screenshots = vec![frame([0, 255, 0]); 4];
+        assert!(report.screenshot_bytes().is_err());
+        report.extra_screenshots.pop();
+        let sheet = report.screenshot_bytes().unwrap().unwrap();
+        let image = image::load_from_memory(&sheet).unwrap();
+        assert_eq!((image.width(), image.height()), (40, 32));
+        let saved = gallery::Upload::new(&report, &sheet);
+        assert_eq!(saved.restore(&report).unwrap(), sheet);
+        report.extra_screenshots.pop();
+        assert!(saved.restore(&report).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), 0);
+        let original = outbox.submit(None, report.clone()).err().unwrap();
+        assert!(outbox.read().unwrap().upload_png.is_some());
+        report.extra_screenshots.clear();
+        let retry = outbox.submit(original.token, report.clone()).err().unwrap();
+        assert!(outbox.read().unwrap().upload_png.is_none());
+        outbox.discard(retry.token.unwrap()).unwrap();
+        report
+            .extra_screenshots
+            .push(STANDARD.encode(PNG_SIGNATURE));
+        assert!(report.screenshot_bytes().is_err());
+        assert!(outbox.submit(None, report).is_err());
+        assert!(outbox.form().unwrap().draft.is_none());
+    }
+
+    #[test]
+    fn gallery_import_removes_metadata_and_bounds_preview_and_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-name.png");
+        let mut bytes = decode_png(&frame([1, 2, 3])).unwrap();
+        bytes.extend_from_slice(b"private trailer");
+        fs::write(&path, bytes).unwrap();
+        let clean = gallery::import_screenshot(&path).unwrap();
+        assert!(!decode_png(&clean).unwrap().ends_with(b"private trailer"));
+        let thumb = image::load_from_memory(&gallery::preview(&clean).unwrap()).unwrap();
+        assert!(thumb.width() <= 192 && thumb.height() <= 128);
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([13, 14, 15, 0]))
+            .save(&path)
+            .unwrap();
+        let scrubbed = decode_png(&gallery::import_screenshot(&path).unwrap()).unwrap();
+        let pixels = image::load_from_memory(&scrubbed).unwrap().into_rgba8();
+        assert_eq!(pixels.get_pixel(0, 0).0, [0; 4]);
+        image::RgbImage::new(4097, 1).save(&path).unwrap();
+        assert!(gallery::import_screenshot(&path).is_err());
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_SCREENSHOT as u64 + 1)
+            .unwrap();
+        assert!(gallery::import_screenshot(&path).is_err());
     }
 
     type Request = (String, Vec<u8>);
@@ -881,6 +1022,7 @@ mod tests {
         let id = Uuid::new_v4();
         outbox
             .save(&State {
+                upload_png: None,
                 history: Vec::new(),
                 install_id: Some(id),
                 report_id: Some(id),

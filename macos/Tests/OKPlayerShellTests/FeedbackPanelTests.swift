@@ -202,6 +202,12 @@ final class FeedbackPanelTests: XCTestCase {
         let lock = NSLock()
         var submittedIssue: FeedbackIssue?
         var formFailure: FeedbackClient.Failure?
+        private var latest: FeedbackReport?
+        var lastReport: FeedbackReport? {
+            lock.lock()
+            defer { lock.unlock() }
+            return latest
+        }
         private var submissions = 0
         var submissionCount: Int {
             lock.lock()
@@ -226,6 +232,7 @@ final class FeedbackPanelTests: XCTestCase {
             lock.lock()
             defer { lock.unlock() }
             submissions += 1
+            latest = report
             guard let submittedIssue else { throw FeedbackClient.Failure(message: "Unexpected submit.") }
             return submittedIssue
         }
@@ -251,6 +258,60 @@ final class FeedbackPanelTests: XCTestCase {
         func forget(issue: UInt64) throws {
             lock.lock(); forgetCalls.append(issue); lock.unlock()
         }
+    }
+
+    @MainActor
+    func testGalleryRestoresPreviewsAndSendsOnlyTheRemainingFramesInOrder() throws {
+        let app = PlayerApp()
+        let initial = emptyPanel(for: app)
+        defer { app.window.orderOut(nil) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        for width in [12, 24, 36, 48, 60] {
+            let image = try bitmap(width: width, height: 8)
+            board.clearContents()
+            XCTAssertTrue(board.setData(try XCTUnwrap(image.representation(using: .png, properties: [:])), forType: .png))
+            XCTAssertTrue(initial.descriptionView.readSelection(from: board))
+        }
+        let frames = initial.screenshots
+        XCTAssertEqual(try frames.map { try XCTUnwrap(NSBitmapImageRep(data: $0)).pixelsWide }, [12, 24, 36, 48])
+        guard frames.count == 4 else { return }
+        XCTAssertTrue(initial.addCapture.isHidden)
+        let report = FeedbackReport(text: "Gallery", kind: .bug, reporterName: "",
+                                    meta: .init(version: "1", build: "1", source: "example", os: "macOS",
+                                                osVersion: "14", arch: "arm64", channel: "preview"),
+                                    diagnostics: nil, screenshot: frames[0], extraScreenshots: Array(frames.dropFirst()))
+        let form = FeedbackForm(privacy: "All screenshots are public.", reporterName: "",
+                                draft: .init(token: "draft", report: report, message: "Retry"))
+        let service = MockFeedbackService()
+        let url = try XCTUnwrap(URL(string: "https://example.org/issues/17"))
+        service.submittedIssue = FeedbackIssue(issueNumber: 17, issueUrl: url)
+        let panel = FeedbackPanel(app: app, service: service, form: form)
+        defer { panel.window.orderOut(nil) }
+        XCTAssertEqual(panel.screenshot, frames[0])
+        panel.nextScreenshot.performClick(nil)
+        XCTAssertEqual(panel.screenshot, frames[1])
+        func removal(_ view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == "Remove Screenshot" { return button }
+            for child in view.subviews {
+                if let button = removal(child) { return button }
+            }
+            return nil
+        }
+        let root = try XCTUnwrap(panel.window.contentView)
+        try XCTUnwrap(removal(root)).performClick(nil)
+        XCTAssertEqual(panel.screenshot, frames[2])
+        XCTAssertFalse(panel.addCapture.isHidden)
+        panel.sendButton.performClick(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while panel.issue == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(panel.issue?.issueUrl, url)
+        let sent = try XCTUnwrap(service.lastReport)
+        XCTAssertEqual(sent.screenshot, frames[0])
+        XCTAssertEqual(sent.extraScreenshots, [frames[2], frames[3]])
+        XCTAssertNil(sent.diagnostics)
     }
 
     @MainActor

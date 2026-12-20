@@ -27,6 +27,7 @@ struct FeedbackReport: Codable {
     var meta: Metadata
     var diagnostics: Diagnostics?
     var screenshot: Data?
+    var extraScreenshots: [Data]? = nil
 }
 
 struct FeedbackProgress: Codable, Equatable, Sendable {

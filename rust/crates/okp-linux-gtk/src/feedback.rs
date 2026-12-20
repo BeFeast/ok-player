@@ -1,3 +1,4 @@
+mod gallery;
 use super::*;
 use okp_core::feedback::{
     Diagnostics, Kind, Metadata, Outbox, Playback, Progress, Report, SendFailure, Stage,
@@ -412,17 +413,11 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
     include_diagnostics.set_active(true);
     controls.append(&include_diagnostics);
     let attachment = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let capture = gtk::Button::with_label("Capture Player Window");
-    let remove = gtk::Button::with_label("Remove Screenshot");
-    let thumbnail = gtk::Picture::new();
-    thumbnail.set_size_request(112, 64);
-    thumbnail.set_content_fit(gtk::ContentFit::Contain);
-    thumbnail.set_visible(false);
-    remove.set_visible(false);
-    attachment.append(&capture);
-    attachment.append(&thumbnail);
-    attachment.append(&remove);
+    let gallery = gallery::Gallery::new();
+    attachment.append(&gallery.capture);
+    attachment.append(&gallery.choose);
     controls.append(&attachment);
+    controls.append(&gallery.row);
     controls.append(&label(form.privacy));
 
     let status = label("");
@@ -446,7 +441,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
     body.append(&buttons);
 
     let token = Rc::new(Cell::new(form.draft.as_ref().map(|draft| draft.token)));
-    let screenshot = Rc::new(RefCell::new(None::<String>));
+    let mut invalid_gallery = false;
     let mut report_meta = meta;
     let mut report_diagnostics = Some(diagnostics.clone());
     name.set_text(&form.reporter_name);
@@ -458,53 +453,40 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         include_diagnostics.set_active(draft.report.diagnostics.is_some());
         status.set_text(&draft.message);
         send.set_label("Retry");
-        if let Ok(Some(png)) = draft.report.screenshot_bytes()
-            && let Ok(image) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(png))
-        {
-            screenshot.replace(draft.report.screenshot);
-            thumbnail.set_paintable(Some(&image));
-            thumbnail.set_visible(true);
-            remove.set_visible(true);
+        for frame in draft.report.screenshots() {
+            if gallery.append(frame.clone()).is_err() {
+                status.set_text("Cannot preview a saved screenshot. Copy your text before discarding this draft.");
+                send.set_sensitive(false);
+                invalid_gallery = true;
+                break;
+            }
         }
         report_meta = draft.report.meta;
         report_diagnostics = draft.report.diagnostics;
     }
 
     let owner = parent.downgrade();
-    capture.connect_clicked({
-        let (status, screenshot, thumbnail, remove) = (
-            status.clone(),
-            screenshot.clone(),
-            thumbnail.clone(),
-            remove.clone(),
-        );
+    if !invalid_gallery {
+        gallery.connect_picker(&window, &status, &send);
+    } else {
+        attachment.set_sensitive(false);
+        gallery.row.set_sensitive(false);
+    }
+    gallery.capture.connect_clicked({
+        let status = status.clone();
+        let weak = Rc::downgrade(&gallery);
         move |_| {
-            let Some(player) = owner.upgrade() else {
+            let (Some(player), Some(gallery)) = (owner.upgrade(), weak.upgrade()) else {
                 return;
             };
-            match capture_window(&player) {
-                Ok((image, data)) => {
-                    screenshot.replace(Some(data));
-                    thumbnail.set_paintable(Some(&image));
-                    thumbnail.set_visible(true);
-                    remove.set_visible(true);
-                    status.set_text(if own_video_plane {
-                        "Screenshot attached. The separate video layer is omitted."
-                    } else {
-                        "Player window screenshot attached."
-                    });
-                }
+            match capture_window(&player).and_then(|data| gallery.append(data)) {
+                Ok(()) => status.set_text(if own_video_plane {
+                    "Screenshot attached. The separate video layer is omitted."
+                } else {
+                    "Player window screenshot attached."
+                }),
                 Err(message) => status.set_text(message),
             }
-        }
-    });
-    remove.connect_clicked({
-        let (screenshot, thumbnail) = (screenshot.clone(), thumbnail.clone());
-        move |button| {
-            screenshot.replace(None);
-            thumbnail.set_paintable(None::<&gdk::Paintable>);
-            thumbnail.set_visible(false);
-            button.set_visible(false);
         }
     });
     let busy = Rc::new(Cell::new(false));
@@ -559,6 +541,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
             discard.set_sensitive(false);
             status.set_text("Sending…");
             let buffer = &text;
+            let (screenshot, extra_screenshots) = gallery.selection();
             let report = Report {
                 text: buffer
                     .text(&buffer.start_iter(), &buffer.end_iter(), true)
@@ -575,7 +558,8 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
                         .clone()
                         .unwrap_or_else(|| diagnostics.clone())
                 }),
-                screenshot: screenshot.borrow().clone(),
+                screenshot,
+                extra_screenshots,
             };
             let (outbox, reload_outbox, previous) = (outbox.clone(), outbox.clone(), token.get());
             let (busy, status, link, token, controls, my_feedback) = (
@@ -648,7 +632,7 @@ fn show_error(parent: &gtk::ApplicationWindow, message: &str) {
         .show(Some(parent));
 }
 
-fn capture_window(parent: &gtk::ApplicationWindow) -> Result<(gdk::Texture, String), &'static str> {
+fn capture_window(parent: &gtk::ApplicationWindow) -> Result<String, &'static str> {
     const UNAVAILABLE: &str = "The player window is not available to capture.";
     let width = parent.width();
     let height = parent.height();
@@ -665,8 +649,7 @@ fn capture_window(parent: &gtk::ApplicationWindow) -> Result<(gdk::Texture, Stri
     let renderer = parent.renderer().ok_or(UNAVAILABLE)?;
     let texture = renderer.render_texture(&node, None);
     let bytes = texture.save_to_png_bytes();
-    let encoded = Report::encode_screenshot(bytes.as_ref())?;
-    Ok((texture, encoded))
+    Report::encode_screenshot(bytes.as_ref())
 }
 
 #[cfg(test)]
