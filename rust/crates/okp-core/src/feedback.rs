@@ -151,6 +151,9 @@ pub struct Form {
 pub struct Receipt {
     pub issue_number: u64,
     pub issue_url: String,
+    // Generated locally. Never forward a server-controlled message to a shell.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub history_warning: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -588,6 +591,89 @@ mod tests {
 
     const AVAILABLE: &str =
         r#"{"issue_number":17,"revision":2,"state":"available","version":"1.0-beta"}"#;
+
+    #[test]
+    fn conflicting_receipt_warns_without_retrying_or_replacing_private_access() {
+        let (port, requests, worker) = fixture(vec![
+            ("201 Created", PRIVATE_RECEIPT),
+            ("200 OK", AVAILABLE),
+            ("201 Created", PRIVATE_RECEIPT),
+            ("200 OK", AVAILABLE),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        let first = serde_json::to_value(outbox.submit(None, report()).unwrap()).unwrap();
+        assert!(first.get("history_warning").is_none());
+        let (headers, body) = requests.recv().unwrap();
+        let original = field(&headers, &body, "report_id");
+        let shown = outbox.refresh_progress(17).unwrap();
+        let (_, access) = requests.recv().unwrap();
+        let second = serde_json::to_value(outbox.submit(None, report()).unwrap()).unwrap();
+        let (headers, body) = requests.recv().unwrap();
+        assert_ne!(field(&headers, &body, "report_id"), original);
+        assert_eq!(first["issue_url"], second["issue_url"]);
+        assert!(
+            second["history_warning"]
+                .as_str()
+                .is_some_and(|s| s.contains("My Feedback"))
+        );
+        assert!(!second.to_string().contains(&"a".repeat(64)));
+        let reopened = Outbox::loopback(dir.path(), port);
+        let saved = reopened.form().unwrap();
+        assert!(saved.draft.is_none());
+        assert_eq!(saved.history, vec![shown]);
+        reopened.refresh_progress(17).unwrap();
+        assert_eq!(requests.recv().unwrap().1, access);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn replay_preserves_progress_and_rejects_mismatched_tickets_and_issue_numbers() {
+        let mut state = State::default();
+        let id = Uuid::new_v4();
+        let wire = |number: u64, ticket: &str| {
+            serde_json::from_value(serde_json::json!({
+                "issue_number": number, "issue_url": format!("{ISSUE_BASE}{number}"),
+                "ticket": ticket, "history_warning": "untrusted",
+            }))
+            .unwrap()
+        };
+        let ticket = "a".repeat(64);
+        assert!(
+            state
+                .remember(wire(17, &ticket), id)
+                .history_warning
+                .is_none()
+        );
+        let available = serde_json::from_str::<Progress>(AVAILABLE).unwrap();
+        state.history[0].progress = available.clone();
+        assert!(
+            state
+                .remember(wire(17, &ticket), id)
+                .history_warning
+                .is_none()
+        );
+        for reply in [wire(17, &"b".repeat(64)), wire(18, &ticket)] {
+            assert!(state.remember(reply, id).history_warning.is_some());
+        }
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.history[0].progress, available);
+        let mut other = State::default();
+        let largest = i64::MAX as u64;
+        assert!(
+            other
+                .remember(wire(largest, &ticket), id)
+                .history_warning
+                .is_none()
+        );
+        assert!(
+            other
+                .remember(wire(largest + 1, &ticket), Uuid::new_v4())
+                .history_warning
+                .is_some()
+        );
+        assert_eq!(other.history.len(), 1);
+    }
 
     #[test]
     fn feedback_answers_only_the_displayed_release_using_the_original_credentials() {

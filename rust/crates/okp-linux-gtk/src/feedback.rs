@@ -598,14 +598,22 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
                 close.set_sensitive(true);
                 match result {
                     Ok(receipt) => {
-                        status.set_text("Feedback sent.");
+                        let mut message = String::from("Feedback sent.");
+                        if let Some(warning) = receipt.history_warning {
+                            message.push(' ');
+                            message.push_str(warning);
+                        }
                         link.set_uri(&receipt.issue_url);
                         link.set_visible(true);
                         send.set_visible(false);
                         discard.set_visible(false);
-                        if let Ok(fresh) = reload_outbox.form() {
-                            my_feedback.reload_from(fresh.history);
+                        match reload_outbox.form() {
+                            Ok(fresh) => my_feedback.reload_from(fresh.history),
+                            Err(_) => message.push_str(
+                                " Could not refresh My Feedback. Reopen Feedback to try again.",
+                            ),
                         }
+                        status.set_text(&message);
                     }
                     Err(failure) => {
                         status.set_text(failure.message);

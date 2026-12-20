@@ -79,6 +79,7 @@ struct FeedbackForm: Decodable {
 struct FeedbackIssue: Decodable {
     var issueNumber: UInt64
     var issueUrl: URL
+    var historyWarning: String?
 }
 
 protocol FeedbackService: Sendable {

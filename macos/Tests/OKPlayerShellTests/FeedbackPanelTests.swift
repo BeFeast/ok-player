@@ -200,6 +200,14 @@ final class FeedbackPanelTests: XCTestCase {
 
     private final class MockFeedbackService: FeedbackService, @unchecked Sendable {
         let lock = NSLock()
+        var submittedIssue: FeedbackIssue?
+        var formFailure: FeedbackClient.Failure?
+        private var submissions = 0
+        var submissionCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return submissions
+        }
         var refreshCalls: [UInt64] = []
         var answerCalls: [(FeedbackProgress, Bool)] = []
         var forgetCalls: [UInt64] = []
@@ -208,13 +216,18 @@ final class FeedbackPanelTests: XCTestCase {
         var answerHandler: ((FeedbackProgress, Bool) throws -> FeedbackProgress)?
 
         func form() throws -> FeedbackForm {
-            FeedbackForm(privacy: "The screenshot is public.", reporterName: "", draft: nil)
+            if let formFailure { throw formFailure }
+            return FeedbackForm(privacy: "The screenshot is public.", reporterName: "", draft: nil)
         }
 
         func discard(_ token: String) throws {}
 
         func submit(_ report: FeedbackReport, token: String?) throws -> FeedbackIssue {
-            throw FeedbackClient.Failure(message: "Unused in history test.")
+            lock.lock()
+            defer { lock.unlock() }
+            submissions += 1
+            guard let submittedIssue else { throw FeedbackClient.Failure(message: "Unexpected submit.") }
+            return submittedIssue
         }
 
         func refresh(issue: UInt64) throws -> FeedbackProgress {
@@ -238,6 +251,48 @@ final class FeedbackPanelTests: XCTestCase {
         func forget(issue: UInt64) throws {
             lock.lock(); forgetCalls.append(issue); lock.unlock()
         }
+    }
+
+    @MainActor
+    func testSentIssueKeepsItsLinkAndHistoryWhenLocalReloadFails() throws {
+        _ = NSApplication.shared
+        let app = PlayerApp()
+        app.window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        defer { app.window.orderOut(nil) }
+        let saved = FeedbackProgress(issueNumber: 17, state: .available, revision: 2, version: "1.2.3")
+        let form = FeedbackForm(history: [saved], privacy: "Public description", reporterName: "", draft: nil)
+        let service = MockFeedbackService()
+        let url = try XCTUnwrap(URL(string: "https://example.org/issues/17"))
+        service.submittedIssue = FeedbackIssue(issueNumber: 17, issueUrl: url, historyWarning: "Earlier receipt kept.")
+        service.formFailure = FeedbackClient.Failure(message: "Private read error")
+        let panel = FeedbackPanel(app: app, service: service, form: form)
+        defer { panel.window.orderOut(nil) }
+        panel.descriptionView.string = "Playback stopped"
+        panel.sendButton.performClick(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while panel.issue == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(service.submissionCount, 1)
+        XCTAssertEqual(panel.issue?.issueUrl, url)
+        XCTAssertEqual(panel.sendButton.title, "Open Issue")
+        XCTAssertTrue(panel.sendButton.isEnabled)
+        XCTAssertEqual(panel.history, [saved])
+        func sentMessage(_ view: NSView) -> String? {
+            if let field = view as? NSTextField, field.stringValue.contains("Feedback sent.") {
+                return field.stringValue
+            }
+            for child in view.subviews {
+                if let match = sentMessage(child) { return match }
+            }
+            return nil
+        }
+        let root = try XCTUnwrap(panel.window.contentView)
+        let message = try XCTUnwrap(sentMessage(root))
+        XCTAssertTrue(message.contains("Earlier receipt kept."))
+        XCTAssertTrue(message.contains("Could not refresh My Feedback"))
+        XCTAssertFalse(message.contains("Private read error"))
     }
 
     @MainActor

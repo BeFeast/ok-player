@@ -42,6 +42,7 @@ pub struct Progress {
 
 impl Progress {
     fn valid(&self) -> bool {
+        // pomoi stores issue_number as PostgreSQL bigint and reads it as Go int64.
         if self.issue_number == 0 || self.issue_number > i64::MAX as u64 {
             return false;
         }
@@ -110,27 +111,43 @@ impl State {
     }
 
     pub(super) fn remember(&mut self, response: WireReceipt, report_id: Uuid) -> Receipt {
-        let WireReceipt { receipt, ticket } = response;
-        if let Some(serde_json::Value::String(ticket)) = ticket {
-            let grant = Grant {
-                report_id,
-                ticket,
-                created: now(),
-                progress: Progress {
-                    issue_number: receipt.issue_number,
-                    state: Stage::Received,
-                    revision: 0,
-                    version: None,
-                },
-            };
-            if grant.valid(grant.created)
-                && !self.history.iter().any(|g| {
-                    g.progress.issue_number == receipt.issue_number || g.report_id == report_id
-                })
+        let WireReceipt {
+            mut receipt,
+            ticket,
+        } = response;
+        // A legacy service may acknowledge the issue without offering private access.
+        let Some(ticket) = ticket else { return receipt };
+        let grant = Grant {
+            report_id,
+            ticket: ticket.as_str().unwrap_or_default().to_owned(),
+            created: now(),
+            progress: Progress {
+                issue_number: receipt.issue_number,
+                state: Stage::Received,
+                revision: 0,
+                version: None,
+            },
+        };
+        if !grant.valid(grant.created) {
+            receipt.history_warning =
+                Some("My Feedback could not save private access. Keep the issue link.");
+        } else if let Some(saved) = self
+            .history
+            .iter()
+            .find(|g| g.progress.issue_number == receipt.issue_number || g.report_id == report_id)
+        {
+            // An exact replay must not reset a release the tester already saw.
+            if saved.report_id != report_id
+                || saved.ticket != grant.ticket
+                || saved.progress.issue_number != receipt.issue_number
             {
-                self.history.insert(0, grant);
-                self.history.truncate(MAX_GRANTS);
+                receipt.history_warning = Some(
+                    "My Feedback kept the earlier receipt because the new one conflicts. Keep the issue link.",
+                );
             }
+        } else {
+            self.history.insert(0, grant);
+            self.history.truncate(MAX_GRANTS);
         }
         receipt
     }

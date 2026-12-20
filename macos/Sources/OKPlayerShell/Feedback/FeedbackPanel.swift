@@ -528,9 +528,15 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             discard.isHidden = true
             sendButton.title = "Open Issue"
             sendButton.keyEquivalent = ""
-            if let latest = try? service.form().history {
-                history = latest
+            if let warning = issue.historyWarning {
+                status.stringValue += " " + warning
+            }
+            do {
+                history = try service.form().history
                 rebuildHistory()
+            } catch {
+                // The submission succeeded. Keep the link and the last known history.
+                status.stringValue += " Could not refresh My Feedback. Reopen Feedback to try again."
             }
         case .failure(let error):
             if let saved = (error as? FeedbackClient.Failure)?.retryToken {
