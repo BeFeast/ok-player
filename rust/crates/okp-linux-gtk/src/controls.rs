@@ -1057,6 +1057,29 @@ impl VolumeControl {
         self.capsule.add_controller(pointer);
     }
 
+    fn report_track_geometry(&self) {
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_none() {
+            return;
+        }
+        let Some(native) = self.track.native() else {
+            return;
+        };
+        let Some(origin) = self.track.compute_point(
+            native.upcast_ref::<gtk::Widget>(),
+            &gtk::graphene::Point::new(0.0, 0.0),
+        ) else {
+            return;
+        };
+        let (w, h) = (self.track.width(), self.track.height());
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let (surface_x, surface_y) = native.surface_transform();
+        let x = f64::from(origin.x()) + surface_x;
+        let y = f64::from(origin.y()) + surface_y;
+        eprintln!("interaction: volume-track window-x={x:.2} window-y={y:.2} width={w} height={h}");
+    }
+
     /// Pointer x of a capsule event in track coordinates.
     fn track_x_of(&self, event: &gdk::Event) -> Option<f64> {
         let (x, y) = event.position()?;
@@ -1221,6 +1244,7 @@ impl VolumeControl {
         self.readout_pill.set_visible(true);
         self.readout_pill.add_css_class("is-open");
         self.position_readout_pill();
+        self.report_track_geometry();
         if let Some(host) = self.readout_host.borrow().clone()
             && !self.readout_tick_active.replace(true)
         {
