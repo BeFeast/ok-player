@@ -278,6 +278,14 @@ private struct BrowserSourceMenu: NSViewRepresentable {
     }
 }
 
+/// Keep the stronger tint local to navigation controls, leaving the footage
+/// visible through the spaces between them.
+enum VideoNavigation {
+    static func controlTint(dark: Bool) -> NSColor {
+        (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.64)
+    }
+}
+
 /// Blend with the playing frame only. Keep the controls outside this view so
 /// they remain at full opacity and keep their own focus and hit targets.
 private struct VideoToolbarBlur: NSViewRepresentable {
@@ -286,7 +294,7 @@ private struct VideoToolbarBlur: NSViewRepresentable {
         blur.blendingMode = .withinWindow
         blur.material = .headerView
         blur.state = .active
-        blur.alphaValue = 0.24
+        blur.alphaValue = 0.18
         blur.wantsLayer = true
         blur.layer?.cornerRadius = 10
         blur.layer?.masksToBounds = true
@@ -313,6 +321,7 @@ struct BrowserToolbar: View {
             let source = model.destination
             let translucent = source == nil && !reduceTransparency && contrast != .increased
             let shade: Color = scheme == .dark ? .black : .white
+            let tint = translucent ? Color(nsColor: VideoNavigation.controlTint(dark: scheme == .dark)) : Color.clear
             let music = model.library?.musicTrack != nil
             let studio = themed && source == .home && !model.nowPlaying
             let sidebar = studio && scheme == .light && StudioSidebar.width(for: space.size.width) != nil
@@ -322,10 +331,12 @@ struct BrowserToolbar: View {
             HStack(spacing: narrow ? 4 : 12) {
                 if model.nowPlaying || source == nil || source == .playlists || (source == .local && !narrow) {
                     tool("Back", "chevron.left", model.back)
+                        .background(tint, in: RoundedRectangle(cornerRadius: 8))
                 }
                 BrowserSourceMenu(chrome: model, selection: source,
                                   hasPlaylist: model.playing || music, nowPlaying: model.nowPlaying, browse: sidebar || scope)
                     .frame(width: model.nowPlaying || source == .local ? 132 : 114, height: 30)
+                    .background(tint, in: RoundedRectangle(cornerRadius: 8))
                     .historyBounds("browser.source")
                 if source == .jellyfin, !model.nowPlaying, space.size.width > 820,
                    let library = model.shortcutLibrary, !library.libraries.isEmpty {
@@ -342,6 +353,7 @@ struct BrowserToolbar: View {
                         returnButton(library, song: nil, narrow: narrow)
                     } else if !sidebar && !model.nowPlaying && (source == .home || source == nil) {
                         shortcuts(width: space.size.width, narrow: narrow, scope: scope, home: source == .home)
+                            .background(tint, in: RoundedRectangle(cornerRadius: 8))
                     }
                 }
                 Spacer(minLength: 0)
@@ -353,7 +365,8 @@ struct BrowserToolbar: View {
                         JellyfinSyncButton(library: library).fixedSize()
                     }
                 } else if model.isPrivate && !narrow {
-                    Text("Private").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Text("Private").font(.callout).foregroundStyle(translucent ? Color.primary : Color.secondary).lineLimit(1)
+                        .background(tint, in: RoundedRectangle(cornerRadius: 8))
                 }
                 HStack(spacing: narrow ? 2 : 8) {
                     if source == .home || source == .history || source == .local || source == .playlists,
@@ -385,6 +398,7 @@ struct BrowserToolbar: View {
                             .overlay(Capsule().strokeBorder(PaletteRole.borderSubtle.swiftUI, lineWidth: 0.6))
                     }
                 }
+                .background(tint, in: RoundedRectangle(cornerRadius: 8))
                 .historyBounds("browser.actions")
             }
             .padding(.horizontal, narrow ? 8 : 18)
@@ -394,7 +408,7 @@ struct BrowserToolbar: View {
             .background {
                 if translucent {
                     VideoToolbarBlur()
-                        .overlay(RoundedRectangle(cornerRadius: 10).fill(shade.opacity(0.10)))
+                        .overlay(RoundedRectangle(cornerRadius: 10).fill(shade.opacity(0.06)))
                         .allowsHitTesting(false)
                 } else if source == nil {
                     RoundedRectangle(cornerRadius: 10).fill(PaletteRole.surface.swiftUI)
