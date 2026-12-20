@@ -10607,13 +10607,13 @@ fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
         assert!(widgets <= 4000, "the list holds {widgets} widgets");
 
         // Scrolling to the far end binds the rows there instead of growing the list.
-        list.scroll_to(5001);
+        list.scroll_to(5000);
         settle_main_loop(20);
         let rows = up_next_rows(&list);
         assert!(rows.len() <= 250, "{} rows after scrolling", rows.len());
         assert!(
             rows.iter()
-                .any(|row| row_labels(row).contains(&"Clip 4999.mkv".to_owned())),
+                .any(|row| row_labels(row).contains(&"Clip 4999".to_owned())),
             "the last item is on screen after scrolling to it"
         );
         // GTK recycles the row nodes it scrolled away from (the card, the heading, the
@@ -10671,16 +10671,17 @@ fn up_next_rows_carry_the_list_box_classes_badges_and_tooltips() {
                 .unwrap_or_else(|| panic!("no row shows {text:?}"))
         };
 
-        let card = row_with("NOW PLAYING");
-        assert!(card.has_css_class("okp-now-playing-pinned-row"));
-        assert!(card.has_css_class("is-current"));
-        assert!(!card.has_css_class("okp-up-next-row"));
-
         let heading = row_with("From this folder · 20");
         assert!(heading.has_css_class("okp-panel-heading-row"));
         assert!(!heading.has_css_class("okp-up-next-row"));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.has_css_class("okp-now-playing-pinned-row")),
+            "multi-item queues list the playing item once in the queue instead of duplicating it in a pinned card"
+        );
 
-        let behind = row_with("Clip 0000.mkv");
+        let behind = row_with("Clip 0000");
         assert!(behind.has_css_class("okp-up-next-row"));
         assert!(behind.has_css_class("is-behind"));
         assert_eq!(
@@ -10695,12 +10696,12 @@ fn up_next_rows_carry_the_list_box_classes_badges_and_tooltips() {
             })
             .expect("the playing item's row");
         assert!(now.has_css_class("is-current"));
-        assert!(row_labels(now).contains(&"Clip 0003.mkv".to_owned()));
+        assert!(row_labels(now).contains(&"Clip 0003".to_owned()));
 
         let next = row_with("Next");
-        assert!(row_labels(&next).contains(&"Clip 0004.mkv".to_owned()));
+        assert!(row_labels(&next).contains(&"Clip 0004".to_owned()));
         assert!(!next.has_css_class("is-current") && !next.has_css_class("is-behind"));
-        let upcoming = row_with("Clip 0005.mkv");
+        let upcoming = row_with("Clip 0005");
         assert!(
             row_labels(&upcoming).contains(&"6".to_owned()),
             "queue number"
@@ -10762,7 +10763,7 @@ fn up_next_keeps_its_rows_and_scroll_position_when_now_playing_moves() {
         let (window, list) = up_next_window(&state);
         list.set_entries(up_next_entries(&folder_queue_snapshot(5000, 2500)));
         let current = list.current_position().expect("a playing row");
-        assert_eq!(current, 2502);
+        assert_eq!(current, 2501);
         list.scroll_to(current);
         settle_main_loop(30);
 
@@ -10787,9 +10788,9 @@ fn up_next_keeps_its_rows_and_scroll_position_when_now_playing_moves() {
             "scroll moved from {offset} to {}",
             adjustment.value()
         );
-        assert_eq!(list.current_position(), Some(2501));
+        assert_eq!(list.current_position(), Some(2500));
         assert_eq!(
-            list.entry(2501).map(|entry| entry.accessible_label()),
+            list.entry(2500).map(|entry| entry.accessible_label()),
             Some("Clip 2499.mkv, now playing".to_owned())
         );
         window.close();
@@ -10856,7 +10857,7 @@ fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
                 .collect::<Vec<_>>()
         };
 
-        let playing = menu_actions(&row_menu("Clip 0000.mkv"));
+        let playing = menu_actions(&row_menu("Clip 0000"));
         assert_eq!(
             sensitivity(&playing),
             [
@@ -10867,7 +10868,7 @@ fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
                 ("Clear queue".to_owned(), true),
             ]
         );
-        let last = menu_actions(&row_menu("Clip 0003.mkv"));
+        let last = menu_actions(&row_menu("Clip 0003"));
         assert_eq!(
             sensitivity(&last),
             [
@@ -10926,7 +10927,7 @@ fn up_next_opened_on_a_playing_row_deep_in_the_queue_shows_rows_around_it() {
         );
         assert!(
             shown.iter().any(|labels| labels.contains(&"Now".to_owned())
-                && labels.contains(&"Clip 2500.mkv".to_owned())),
+                && labels.contains(&"Clip 2500".to_owned())),
             "the playing queue row is on screen: {shown:?}"
         );
         assert!(
@@ -10964,15 +10965,14 @@ fn up_next_enter_activates_queue_rows_but_not_the_playing_row_card_or_heading() 
             move |row: &gtk::Widget| row_labels(row).iter().any(|label| label == text)
         };
 
-        press_enter(&shows("NOW PLAYING"));
         press_enter(&shows("From this folder · 20"));
         press_enter(&shows("Now"));
         assert!(activated.borrow().is_empty(), "{:?}", activated.borrow());
 
         press_enter(&shows("Next"));
-        press_enter(&shows("Clip 0000.mkv"));
-        // Card, heading, then items: Clip 0004 (next) sits at 6, Clip 0000 (played) at 2.
-        assert_eq!(*activated.borrow(), vec![6, 2]);
+        press_enter(&shows("Clip 0000"));
+        // Heading, then items: Clip 0004 (next) sits at 5, Clip 0000 (played) at 1.
+        assert_eq!(*activated.borrow(), vec![5, 1]);
         let actions = activated
             .borrow()
             .iter()
@@ -11467,11 +11467,11 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
         );
         let gone_row = &rows[0];
         assert!(
-            descendants_with_class(gone_row, "okp-history-thumb-progress").is_empty(),
+            descendants_with_class(gone_row, "okp-media-thumb-progress").is_empty(),
             "a missing file shows no progress bar"
         );
         assert!(
-            descendants_with_class(&rows[1], "okp-history-thumb-progress").len() == 1,
+            descendants_with_class(&rows[1], "okp-media-thumb-progress").len() == 1,
             "an available file keeps its progress bar"
         );
 

@@ -585,6 +585,7 @@ pub(crate) fn home_page(
             flow.set_row_spacing(6);
             flow
         };
+        flow.add_css_class("okp-continue-shelf");
         for index in &to_continue {
             let item = &items[*index];
             let button = if narrow {
@@ -602,6 +603,7 @@ pub(crate) fn home_page(
                     Rc::clone(&status_toast),
                 )
             };
+            button.add_css_class("okp-continue-item");
             flow.append(&button);
         }
         release_flow_focus(&flow);
@@ -1569,10 +1571,20 @@ mod tests {
                 );
                 assert_eq!(with_art.measure(gtk::Orientation::Vertical, width).1, band);
                 // The picture is the band's background: it adds nothing to the least width
-                // the page can take, so a 440 pixel window is never laid out wider.
+                // the page can take, so a 440 pixel window is never laid out wider. The
+                // plain variant carries a 64 px glyph tile beside the text, so both fit
+                // inside 440 and the picture variant is never wider than the plain one.
                 let least = with_art.measure(gtk::Orientation::Horizontal, -1).0;
+                let plain_least = plain.measure(gtk::Orientation::Horizontal, -1).0;
                 assert!(least <= 440 - 32, "least width {least} at {width}x{height}");
-                assert_eq!(least, plain.measure(gtk::Orientation::Horizontal, -1).0);
+                assert!(
+                    plain_least <= 440 - 32,
+                    "plain least width {plain_least} at {width}x{height}"
+                );
+                assert!(
+                    least <= plain_least,
+                    "poster widened the lead from {plain_least} to {least} at {width}x{height}"
+                );
                 window.close();
             }
         });

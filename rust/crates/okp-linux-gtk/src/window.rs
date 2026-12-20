@@ -766,44 +766,44 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                 NestedPlanes {
                     host: "welcome",
                     prefix: "recent-card",
-                    css_class: "okp-recent-card",
+                    css_class: "okp-continue-item",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "recents-more",
-                    css_class: "okp-recents-history-button",
+                    css_class: "okp-home-section-link",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-headline",
-                    css_class: "okp-welcome-recents-title",
+                    css_class: "okp-lead-title",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-subtitle",
-                    css_class: "okp-welcome-recents-subtitle",
+                    css_class: "okp-lead-meta",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-shelf",
-                    css_class: "okp-recents-shelf",
+                    css_class: "okp-continue-shelf",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-actions",
-                    css_class: "okp-welcome-action-row",
+                    css_class: "okp-lead-actions",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-footer",
-                    css_class: "okp-idle-footer",
+                    css_class: "okp-topbar",
                 },
-                // Index 0 is the History affordance and index 1 the settings button - the
-                // one the operator's screenshot showed cut in half.
+                // Search / command control and the overflow menu in the top bar: every
+                // browse-bar action must stay inside narrow windows without clipping.
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-footer-button",
-                    css_class: "okp-idle-footer-button",
+                    css_class: "okp-topbar-control",
                 },
                 // The playback chrome, for the same reason: a headless check can
                 // only assert the OSC reflows at a narrow width if it can see the

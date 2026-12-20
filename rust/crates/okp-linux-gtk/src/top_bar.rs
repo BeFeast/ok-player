@@ -420,12 +420,14 @@ impl CommandField {
         hint.set_can_target(false);
 
         let slot = gtk::Overlay::new();
+        slot.add_css_class("okp-topbar-control");
         slot.set_valign(gtk::Align::Center);
         slot.set_child(Some(&entry));
         slot.add_overlay(&hint);
 
         let icon_button = gtk::Button::from_icon_name("okp-system-search-symbolic");
         icon_button.add_css_class("okp-topbar-icon");
+        icon_button.add_css_class("okp-topbar-control");
         icon_button.set_has_frame(false);
         icon_button.set_valign(gtk::Align::Center);
         icon_button.set_tooltip_text(Some("Search or paste a link (Ctrl+K)"));
@@ -821,6 +823,7 @@ impl MoreMenu {
     fn new() -> Self {
         let button = gtk::MenuButton::new();
         button.add_css_class("okp-topbar-more");
+        button.add_css_class("okp-topbar-control");
         button.set_has_frame(false);
         button.set_valign(gtk::Align::Center);
         button.set_tooltip_text(Some("More"));
