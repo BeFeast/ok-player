@@ -1,5 +1,5 @@
 //! JSON bridge for the shared feedback outbox.
-use okp_core::feedback::{Outbox, SendFailure, Submission};
+use okp_core::feedback::{Outbox, Progress, SendFailure, Submission};
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, c_char},
@@ -45,6 +45,66 @@ pub unsafe extern "C" fn okp_feedback_submit(
             into_c_string(json!({ "error": failure.message, "retry_token": failure.token }))
         }
     }
+}
+
+/// Refresh an owned receipt by issue number. Blocks during the network request.
+///
+/// # Safety
+/// Directory is a valid NUL-terminated UTF-8 string. Release the result with
+/// `okp_feedback_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_feedback_refresh(
+    directory: *const c_char,
+    test_port: u16,
+    issue: u64,
+) -> *mut c_char {
+    output(
+        unsafe { input(directory) }
+            .and_then(|dir| outbox(dir, test_port).refresh_progress(issue))
+            .map(|progress| json!(progress)),
+    )
+}
+
+/// Answer the exact available release shown by the shell. Blocks on network I/O.
+/// Pass the progress JSON returned by refresh, never a ticket or report ID.
+///
+/// # Safety
+/// Both inputs are valid NUL-terminated UTF-8 strings. Release the result with
+/// `okp_feedback_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_feedback_answer(
+    directory: *const c_char,
+    test_port: u16,
+    shown: *const c_char,
+    fixed: bool,
+) -> *mut c_char {
+    let result = (|| {
+        let dir = unsafe { input(directory) }?;
+        let item: Progress = serde_json::from_str(unsafe { input(shown) }?)
+            .map_err(|_| "Invalid feedback status.")?;
+        outbox(dir, test_port)
+            .answer(&item, fixed)
+            .map(|progress| json!(progress))
+    })();
+    output(result)
+}
+
+/// Forget the local receipt without changing the original report.
+///
+/// # Safety
+/// Directory is a valid NUL-terminated UTF-8 string. Release the result with
+/// `okp_feedback_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_feedback_forget(
+    directory: *const c_char,
+    test_port: u16,
+    issue: u64,
+) -> *mut c_char {
+    output(
+        unsafe { input(directory) }
+            .and_then(|dir| outbox(dir, test_port).forget_receipt(issue))
+            .map(|()| json!(true)),
+    )
 }
 
 /// Discard the pending report identified by the form's token.

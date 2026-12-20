@@ -1,5 +1,8 @@
 //! Anonymous tester feedback using pomoi's app-scoped multipart API.
+mod history;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use history::{Grant, WireReceipt};
+pub use history::{Progress, Stage};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -125,6 +128,12 @@ struct State {
     // Private to the local outbox. The UI token rotates on each attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     report_id: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "history::read_grants"
+    )]
+    history: Vec<Grant>,
     install_id: Option<Uuid>,
     reporter_name: String,
     draft: Option<Draft>,
@@ -132,6 +141,7 @@ struct State {
 
 #[derive(Serialize)]
 pub struct Form {
+    pub history: Vec<Progress>,
     pub privacy: &'static str,
     pub reporter_name: String,
     pub draft: Option<Draft>,
@@ -183,6 +193,11 @@ impl Outbox {
     pub fn form(&self) -> Result<Form, &'static str> {
         let state = self.read()?;
         Ok(Form {
+            history: state
+                .history
+                .into_iter()
+                .map(|grant| grant.progress)
+                .collect(),
             privacy: PRIVACY,
             reporter_name: state.reporter_name,
             draft: state.draft,
@@ -259,7 +274,8 @@ impl Outbox {
         });
         self.save(&state)?;
         match self.post(&boundary, &body) {
-            Ok(receipt) => {
+            Ok(response) => {
+                let receipt = state.remember(response, report_id);
                 state.report_id = None;
                 state.draft = None;
                 self.save(&state).map_err(|_| "The issue was created. Local cleanup failed. Check the issue tracker before retrying.")?;
@@ -289,7 +305,9 @@ impl Outbox {
                 if bytes.len() as u64 > MAX_STATE {
                     return Err(LOCAL_ERROR);
                 }
-                serde_json::from_slice(&bytes).map_err(|_| LOCAL_ERROR)
+                let mut state: State = serde_json::from_slice(&bytes).map_err(|_| LOCAL_ERROR)?;
+                state.prune_history();
+                Ok(state)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
             Err(_) => Err(LOCAL_ERROR),
@@ -319,15 +337,20 @@ impl Outbox {
         Ok(())
     }
 
-    fn post(&self, boundary: &str, body: &[u8]) -> Result<Receipt, &'static str> {
+    fn agent(&self, timeout: Duration) -> ureq::Agent {
         let mut config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(45)))
+            .timeout_global(Some(timeout))
             .max_redirects(0)
             .http_status_as_error(false);
         if self.endpoint.starts_with("http://127.0.0.1:") {
             config = config.proxy(None);
         }
-        let response = ureq::Agent::new_with_config(config.build())
+        ureq::Agent::new_with_config(config.build())
+    }
+
+    fn post(&self, boundary: &str, body: &[u8]) -> Result<WireReceipt, &'static str> {
+        let response = self
+            .agent(Duration::from_secs(45))
             .post(&self.endpoint)
             .header(
                 "Content-Type",
@@ -344,14 +367,15 @@ impl Outbox {
                     .take(4097)
                     .read_to_end(&mut bytes)
                     .map_err(|_| UNCERTAIN)?;
-                let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|_| UNCERTAIN)?;
+                let wire: WireReceipt = serde_json::from_slice(&bytes).map_err(|_| UNCERTAIN)?;
+                let receipt = &wire.receipt;
                 if bytes.len() > 4096
                     || receipt.issue_number == 0
                     || receipt.issue_url != format!("{ISSUE_BASE}{}", receipt.issue_number)
                 {
                     return Err(UNCERTAIN);
                 }
-                Ok(receipt)
+                Ok(wire)
             }
             400 | 413 | 415 => Err(
                 "The service rejected this report. Check the description and attachments before retrying.",
@@ -539,6 +563,162 @@ mod tests {
         body[offset..end - 2].to_vec()
     }
 
+    const PRIVATE_RECEIPT: &str = r#"{"issue_number":17,"issue_url":"https://git.oklabs.uk/BeFeast/ok-player/issues/17","ticket":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+
+    #[test]
+    fn confirmed_receipt_survives_reopen_without_exposing_credentials_to_shells() {
+        let (port, requests, worker) = fixture(vec![("201 Created", PRIVATE_RECEIPT)]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        let receipt = outbox.submit(None, report()).unwrap();
+        let (headers, body) = requests.recv().unwrap();
+        let report_id = String::from_utf8(field(&headers, &body, "report_id")).unwrap();
+        let ticket = "a".repeat(64);
+        let reopened = Outbox::loopback(dir.path(), port);
+        let form = serde_json::to_value(reopened.form().unwrap()).unwrap();
+        for public in [form.to_string(), serde_json::to_string(&receipt).unwrap()] {
+            assert!(!public.contains(&report_id) && !public.contains(&ticket));
+        }
+        assert_eq!(form["history"][0]["issue_number"], 17);
+        assert_eq!(form["history"][0]["state"], "received");
+        assert!(form["draft"].is_null());
+        assert!(requests.try_recv().is_err());
+        worker.join().unwrap();
+    }
+
+    const AVAILABLE: &str =
+        r#"{"issue_number":17,"revision":2,"state":"available","version":"1.0-beta"}"#;
+
+    #[test]
+    fn feedback_answers_only_the_displayed_release_using_the_original_credentials() {
+        for (fixed, expected, response) in [
+            (
+                false,
+                "returned",
+                r#"{"issue_number":17,"revision":3,"state":"returned","version":"1.0-beta"}"#,
+            ),
+            (
+                true,
+                "verified",
+                r#"{"issue_number":17,"revision":3,"state":"verified","version":"1.0-beta"}"#,
+            ),
+        ] {
+            let (port, requests, worker) = fixture(vec![
+                ("201 Created", PRIVATE_RECEIPT),
+                ("200 OK", AVAILABLE),
+                ("200 OK", response),
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            let outbox = Outbox::loopback(dir.path(), port);
+            outbox.submit(None, report()).unwrap();
+            let (headers, body) = requests.recv().unwrap();
+            let report_id = String::from_utf8(field(&headers, &body, "report_id")).unwrap();
+            let reopened = Outbox::loopback(dir.path(), port);
+            let received = reopened.form().unwrap().history.remove(0);
+            assert!(reopened.answer(&received, fixed).is_err());
+            assert!(reopened.refresh_progress(18).is_err());
+            let available = reopened.refresh_progress(17).unwrap();
+            let mut stale = available.clone();
+            stale.revision += 1;
+            assert!(reopened.answer(&stale, fixed).is_err());
+            stale = available.clone();
+            stale.version = Some("2.0".into());
+            assert!(reopened.answer(&stale, fixed).is_err());
+            let result = reopened.answer(&available, fixed).unwrap();
+            assert_eq!(serde_json::to_value(&result).unwrap()["state"], expected);
+            assert!(reopened.answer(&available, fixed).is_err());
+            assert!(outbox.form().unwrap().history == vec![result]);
+            for action in ["status", expected] {
+                let (headers, body) = requests.recv().unwrap();
+                assert!(headers.starts_with("POST /api/feedback/ok-player/progress HTTP/"));
+                assert!(!headers.contains(&report_id) && !headers.contains(&"a".repeat(64)));
+                let mut expected_body = serde_json::json!({
+                    "report_id": report_id, "ticket": "a".repeat(64), "action": action
+                });
+                if action != "status" {
+                    expected_body["revision"] = 2.into();
+                    expected_body["version"] = "1.0-beta".into();
+                }
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    expected_body
+                );
+            }
+            worker.join().unwrap();
+            outbox.forget_receipt(17).unwrap();
+            assert!(reopened.form().unwrap().history.is_empty());
+            assert!(reopened.refresh_progress(17).is_err());
+        }
+    }
+
+    #[test]
+    fn stale_wrong_issue_and_conflicting_replies_cannot_replace_the_current_release() {
+        let (port, requests, worker) = fixture(vec![
+            ("201 Created", PRIVATE_RECEIPT),
+            ("200 OK", AVAILABLE),
+            (
+                "200 OK",
+                r#"{"issue_number":99,"revision":3,"state":"verified","version":"1.0-beta"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"issue_number":17,"revision":1,"state":"in-progress"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"issue_number":17,"revision":2,"state":"available","version":"1.1"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"issue_number":17,"revision":3,"state":"available","version":"bad url"}"#,
+            ),
+            ("409 Conflict", "{}"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        outbox.submit(None, report()).unwrap();
+        let shown = outbox.refresh_progress(17).unwrap();
+        for _ in 0..4 {
+            assert!(outbox.refresh_progress(17).is_err());
+        }
+        assert!(outbox.answer(&shown, true).is_err());
+        assert!(outbox.form().unwrap().history == vec![shown]);
+        worker.join().unwrap();
+        assert_eq!(requests.try_iter().count(), 7);
+    }
+
+    #[test]
+    fn expired_and_corrupt_receipts_do_not_block_pending_drafts() {
+        let (port, requests, worker) = fixture(vec![
+            ("201 Created", PRIVATE_RECEIPT),
+            ("503 Unavailable", "{}"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        outbox.submit(None, report()).unwrap();
+        let token = outbox.submit(None, report()).err().unwrap().token.unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
+        saved["history"][0]["created"] = 1.into();
+        saved["history"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"ticket":"invalid"}));
+        fs::write(&outbox.path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let reopened = Outbox::loopback(dir.path(), port);
+        let form = reopened.form().unwrap();
+        assert!(form.history.is_empty());
+        assert_eq!(form.draft.unwrap().token, token);
+        reopened.discard(token).unwrap();
+        assert!(
+            !fs::read_to_string(&outbox.path)
+                .unwrap()
+                .contains(&"a".repeat(64))
+        );
+        worker.join().unwrap();
+        assert_eq!(requests.try_iter().count(), 2);
+    }
+
     #[test]
     fn retries_only_on_request_and_keeps_private_data_out_of_metadata() {
         let (port, requests, worker) = fixture(vec![
@@ -615,6 +795,7 @@ mod tests {
         let id = Uuid::new_v4();
         outbox
             .save(&State {
+                history: Vec::new(),
                 install_id: Some(id),
                 report_id: Some(id),
                 draft: Some(Draft {
