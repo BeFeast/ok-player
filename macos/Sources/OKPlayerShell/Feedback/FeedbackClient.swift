@@ -29,6 +29,21 @@ struct FeedbackReport: Codable {
     var screenshot: Data?
 }
 
+struct FeedbackProgress: Codable, Equatable, Sendable {
+    enum Stage: String, Codable, Equatable, Sendable {
+        case received
+        case inProgress = "in-progress"
+        case available
+        case verified
+        case returned
+    }
+
+    var issueNumber: UInt64
+    var state: Stage
+    var revision: UInt32
+    var version: String?
+}
+
 struct FeedbackForm: Decodable {
     struct Draft: Decodable {
         var token: String
@@ -36,9 +51,29 @@ struct FeedbackForm: Decodable {
         var message: String
     }
 
+    var history: [FeedbackProgress]
     var privacy: String
     var reporterName: String
     var draft: Draft?
+
+    init(history: [FeedbackProgress] = [], privacy: String, reporterName: String, draft: Draft?) {
+        self.history = history
+        self.privacy = privacy
+        self.reporterName = reporterName
+        self.draft = draft
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case history, privacy, reporterName, draft
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        history = try container.decodeIfPresent([FeedbackProgress].self, forKey: .history) ?? []
+        privacy = try container.decode(String.self, forKey: .privacy)
+        reporterName = try container.decode(String.self, forKey: .reporterName)
+        draft = try container.decodeIfPresent(Draft.self, forKey: .draft)
+    }
 }
 
 struct FeedbackIssue: Decodable {
@@ -46,7 +81,16 @@ struct FeedbackIssue: Decodable {
     var issueUrl: URL
 }
 
-struct FeedbackClient: Sendable {
+protocol FeedbackService: Sendable {
+    func form() throws -> FeedbackForm
+    func discard(_ token: String) throws
+    func submit(_ report: FeedbackReport, token: String?) throws -> FeedbackIssue
+    func refresh(issue: UInt64) throws -> FeedbackProgress
+    func answer(_ shown: FeedbackProgress, fixed: Bool) throws -> FeedbackProgress
+    func forget(issue: UInt64) throws
+}
+
+struct FeedbackClient: FeedbackService, Sendable {
     let directory: String
     var testPort: UInt16 = 0
 
@@ -81,6 +125,22 @@ struct FeedbackClient: Sendable {
         let data = try encoder.encode(Submission(token: token, report: report))
         let input = String(decoding: data, as: UTF8.self)
         return try decode(okp_feedback_submit(directory, testPort, input))
+    }
+
+    func refresh(issue: UInt64) throws -> FeedbackProgress {
+        try decode(okp_feedback_refresh(directory, testPort, issue))
+    }
+
+    func answer(_ shown: FeedbackProgress, fixed: Bool) throws -> FeedbackProgress {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let data = try encoder.encode(shown)
+        let input = String(decoding: data, as: UTF8.self)
+        return try decode(okp_feedback_answer(directory, testPort, input, fixed))
+    }
+
+    func forget(issue: UInt64) throws {
+        let _: Bool = try decode(okp_feedback_forget(directory, testPort, issue))
     }
 
     private func decode<Value: Decodable>(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Value {

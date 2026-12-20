@@ -197,4 +197,142 @@ final class FeedbackPanelTests: XCTestCase {
         XCTAssertEqual(panel.sendButton.title, "Retry")
         XCTAssertEqual(consent.state, .off)
     }
+
+    private final class MockFeedbackService: FeedbackService, @unchecked Sendable {
+        let lock = NSLock()
+        var refreshCalls: [UInt64] = []
+        var answerCalls: [(FeedbackProgress, Bool)] = []
+        var forgetCalls: [UInt64] = []
+        var sawMainThreadOnNetwork = false
+        var refreshHandler: ((UInt64) throws -> FeedbackProgress)?
+        var answerHandler: ((FeedbackProgress, Bool) throws -> FeedbackProgress)?
+
+        func form() throws -> FeedbackForm {
+            FeedbackForm(privacy: "The screenshot is public.", reporterName: "", draft: nil)
+        }
+
+        func discard(_ token: String) throws {}
+
+        func submit(_ report: FeedbackReport, token: String?) throws -> FeedbackIssue {
+            throw FeedbackClient.Failure(message: "Unused in history test.")
+        }
+
+        func refresh(issue: UInt64) throws -> FeedbackProgress {
+            if Thread.isMainThread {
+                lock.lock(); sawMainThreadOnNetwork = true; lock.unlock()
+            }
+            lock.lock(); refreshCalls.append(issue); let handler = refreshHandler; lock.unlock()
+            guard let handler else { throw FeedbackClient.Failure(message: "No refresh handler.") }
+            return try handler(issue)
+        }
+
+        func answer(_ shown: FeedbackProgress, fixed: Bool) throws -> FeedbackProgress {
+            if Thread.isMainThread {
+                lock.lock(); sawMainThreadOnNetwork = true; lock.unlock()
+            }
+            lock.lock(); answerCalls.append((shown, fixed)); let handler = answerHandler; lock.unlock()
+            guard let handler else { throw FeedbackClient.Failure(message: "No answer handler.") }
+            return try handler(shown, fixed)
+        }
+
+        func forget(issue: UInt64) throws {
+            lock.lock(); forgetCalls.append(issue); lock.unlock()
+        }
+    }
+
+    @MainActor
+    func testMyFeedbackRefreshAnswerRevisionConflictForgetAndCloseWithoutNetwork() throws {
+        _ = NSApplication.shared
+        let app = PlayerApp()
+        app.window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        defer { app.window.orderOut(nil) }
+
+        let initial = FeedbackProgress(issueNumber: 17, state: .received, revision: 0, version: nil)
+        let available = FeedbackProgress(issueNumber: 17, state: .available, revision: 2, version: "1.2.3")
+        let returned = FeedbackProgress(issueNumber: 17, state: .returned, revision: 3, version: "1.2.3")
+        let stale = FeedbackProgress(issueNumber: 17, state: .inProgress, revision: 1, version: nil)
+
+        let service = MockFeedbackService()
+        let form = FeedbackForm(history: [initial], privacy: "The screenshot is public.", reporterName: "", draft: nil)
+        let panel = FeedbackPanel(app: app, service: service, form: form)
+        let root = try XCTUnwrap(panel.window.contentView)
+
+        func findButton(_ accessibilityLabel: String) -> NSButton? {
+            func walk(_ view: NSView) -> NSButton? {
+                if let button = view as? NSButton, button.accessibilityLabel() == accessibilityLabel {
+                    return button
+                }
+                for child in view.subviews {
+                    if let match = walk(child) { return match }
+                }
+                return nil
+            }
+            return walk(root)
+        }
+
+        func spinUntil(timeout: TimeInterval = 5, _ predicate: () -> Bool) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !predicate() && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertTrue(predicate(), "Timed out waiting for FeedbackPanel update")
+        }
+
+        // Opening the panel never touches the network.
+        XCTAssertTrue(service.refreshCalls.isEmpty)
+        XCTAssertTrue(service.answerCalls.isEmpty)
+        XCTAssertEqual(panel.history, [initial])
+        XCTAssertNil(findButton("Yes, fixed #17"))
+
+        // 1) Refresh runs off main thread -> transitions to Available in 1.2.3.
+        service.refreshHandler = { _ in available }
+        try XCTUnwrap(findButton("Refresh #17")).performClick(nil)
+        spinUntil { panel.history == [available] }
+        XCTAssertFalse(service.sawMainThreadOnNetwork)
+        XCTAssertNotNil(findButton("Yes, fixed #17"))
+        XCTAssertNotNil(findButton("Still broken #17"))
+
+        // 2) Revision regression / conflict leaves Available row intact.
+        service.answerHandler = { _, _ in stale }
+        try XCTUnwrap(findButton("Yes, fixed #17")).performClick(nil)
+        spinUntil { findButton("Yes, fixed #17")?.isEnabled == true }
+        XCTAssertEqual(panel.history, [available])
+
+        // 3) Answer Still broken binds to the displayed revision and transitions to Returned.
+        service.answerHandler = { shown, fixed in
+            XCTAssertEqual(shown, available)
+            XCTAssertFalse(fixed)
+            return returned
+        }
+        try XCTUnwrap(findButton("Still broken #17")).performClick(nil)
+        spinUntil { panel.history == [returned] }
+        XCTAssertNil(findButton("Yes, fixed #17"))
+
+        // 4) Remove while a Refresh is in flight forgets locally and discards the late reply.
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        service.refreshHandler = { _ in
+            entered.signal()
+            _ = release.wait(timeout: .now() + 5)
+            return FeedbackProgress(issueNumber: 17, state: .verified, revision: 4, version: "1.2.3")
+        }
+        try XCTUnwrap(findButton("Refresh #17")).performClick(nil)
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        try XCTUnwrap(findButton("Remove #17")).performClick(nil)
+        XCTAssertTrue(panel.history.isEmpty)
+        XCTAssertEqual(service.forgetCalls, [17])
+        release.signal()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(panel.history.isEmpty)
+
+        // 5) Closing the panel triggers zero additional network calls.
+        let refreshBeforeClose = service.refreshCalls.count
+        let answerBeforeClose = service.answerCalls.count
+        panel.window.close()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(service.refreshCalls.count, refreshBeforeClose)
+        XCTAssertEqual(service.answerCalls.count, answerBeforeClose)
+        XCTAssertFalse(service.sawMainThreadOnNetwork)
+    }
 }

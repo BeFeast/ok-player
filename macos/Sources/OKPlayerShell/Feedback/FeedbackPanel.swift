@@ -70,6 +70,30 @@ extension PlayerApp {
 }
 
 @MainActor
+private final class FeedbackActionButton: NSButton {
+    private let onClick: () -> Void
+
+    init(title: String, accessibilityLabel: String, onClick: @escaping () -> Void) {
+        self.onClick = onClick
+        super.init(frame: .zero)
+        self.title = title
+        self.bezelStyle = .rounded
+        self.controlSize = .small
+        self.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        self.setAccessibilityLabel(accessibilityLabel)
+        self.target = self
+        self.action = #selector(trigger)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func trigger() {
+        onClick()
+    }
+}
+
+@MainActor
 final class FeedbackPanel: NSObject, NSWindowDelegate {
     let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 460),
                          styleMask: [.titled], backing: .buffered, defer: false)
@@ -78,6 +102,9 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     let sendButton = NSButton(title: "Send", target: nil, action: nil)
     private(set) var screenshot: Data?
     private(set) var issue: FeedbackIssue?
+    private(set) var history: [FeedbackProgress]
+
+    private static let changedMessage = "Feedback status changed. Refresh before answering."
 
     private let reportKind = NSPopUpButton(frame: .zero, pullsDown: false)
     private let name = NSTextField()
@@ -86,18 +113,28 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     private let thumbnail = NSImageView()
     private let attachmentSize = NSTextField(labelWithString: "")
     private let status = NSTextField(wrappingLabelWithString: "")
+    private let historySection = NSStackView()
+    private let historyList = NSStackView()
     private let discard = NSButton(title: "Discard Saved Report", target: nil, action: nil)
     private let cancel = NSButton(title: "Close", target: nil, action: nil)
     private var sending = false
+    private var closed = false
+    private var inFlight: [UInt64: UInt64] = [:]
+    private var nextOp: UInt64 = 1
     private var token: String?
-    private let client: FeedbackClient
+    private let service: any FeedbackService
     private unowned let app: PlayerApp
     private let metadata: FeedbackReport.Metadata
     private let diagnostics: FeedbackReport.Diagnostics
 
-    init(app: PlayerApp, client: FeedbackClient, form: FeedbackForm) {
+    convenience init(app: PlayerApp, client: FeedbackClient, form: FeedbackForm) {
+        self.init(app: app, service: client, form: form)
+    }
+
+    init(app: PlayerApp, service: any FeedbackService, form: FeedbackForm) {
         self.app = app
-        self.client = client
+        self.service = service
+        self.history = form.history
         token = form.draft?.token
         let bundle = Bundle.main
         #if arch(arm64)
@@ -198,9 +235,22 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         cancel.keyEquivalent = "\u{1b}"
         sendButton.bezelStyle = .rounded
         sendButton.keyEquivalent = "\r"
+        let historyDivider = SettingsStyle.divider()
+        let historyTitle = NSTextField(labelWithString: "My Feedback")
+        historyTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        historyList.orientation = .vertical
+        historyList.alignment = .leading
+        historyList.spacing = 6
+        historySection.orientation = .vertical
+        historySection.alignment = .leading
+        historySection.spacing = 6
+        historySection.addArrangedSubview(historyDivider)
+        historySection.addArrangedSubview(historyTitle)
+        historySection.addArrangedSubview(historyList)
+
         let header = horizontal([heading, NSView(), reportKind])
         let buttons = horizontal([discard, NSView(), cancel, sendButton])
-        let body = NSStackView(views: [header, editor, name, includeDiagnostics, privacy, status])
+        let body = NSStackView(views: [header, editor, name, includeDiagnostics, privacy, status, historySection])
         body.orientation = .vertical
         body.alignment = .leading
         body.spacing = 12
@@ -230,6 +280,9 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             name.widthAnchor.constraint(equalTo: body.widthAnchor),
             privacy.widthAnchor.constraint(equalTo: body.widthAnchor),
             status.widthAnchor.constraint(equalTo: body.widthAnchor),
+            historySection.widthAnchor.constraint(equalTo: body.widthAnchor),
+            historyDivider.widthAnchor.constraint(equalTo: historySection.widthAnchor),
+            historyList.widthAnchor.constraint(equalTo: historySection.widthAnchor),
         ])
         for (button, action) in [
             (captureButton, #selector(capture)), (remove, #selector(removeScreenshot)),
@@ -238,9 +291,151 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             button.target = self
             button.action = action
         }
+        rebuildHistory()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool { !sending }
+
+    func windowWillClose(_ notification: Notification) {
+        closed = true
+        inFlight.removeAll()
+    }
+
+    static func formatProgress(_ item: FeedbackProgress) -> String {
+        switch item.state {
+        case .received:
+            return "#\(item.issueNumber) · Received"
+        case .inProgress:
+            return "#\(item.issueNumber) · In progress"
+        case .available:
+            return item.version.map { "#\(item.issueNumber) · Available in \($0)" }
+                ?? "#\(item.issueNumber) · Available"
+        case .verified:
+            return item.version.map { "#\(item.issueNumber) · Verified in \($0)" }
+                ?? "#\(item.issueNumber) · Verified"
+        case .returned:
+            return item.version.map { "#\(item.issueNumber) · Returned for \($0)" }
+                ?? "#\(item.issueNumber) · Returned"
+        }
+    }
+
+    private func rebuildHistory() {
+        for view in historyList.arrangedSubviews {
+            historyList.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        historySection.isHidden = history.isEmpty
+        for item in history {
+            let issue = item.issueNumber
+            let isBusy = inFlight[issue] != nil
+            let summary = NSTextField(labelWithString: Self.formatProgress(item))
+            summary.font = .systemFont(ofSize: 12)
+            summary.lineBreakMode = .byTruncatingTail
+            summary.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+            let refreshButton = FeedbackActionButton(title: "Refresh",
+                                                     accessibilityLabel: "Refresh #\(issue)") { [weak self] in
+                self?.startRefresh(issue: issue)
+            }
+            refreshButton.isEnabled = !isBusy
+
+            var rowViews: [NSView] = [summary, refreshButton]
+            if item.state == .available {
+                let yesButton = FeedbackActionButton(title: "Yes, fixed",
+                                                     accessibilityLabel: "Yes, fixed #\(issue)") { [weak self] in
+                    self?.startAnswer(shown: item, fixed: true)
+                }
+                yesButton.isEnabled = !isBusy
+                let noButton = FeedbackActionButton(title: "Still broken",
+                                                    accessibilityLabel: "Still broken #\(issue)") { [weak self] in
+                    self?.startAnswer(shown: item, fixed: false)
+                }
+                noButton.isEnabled = !isBusy
+                rowViews.append(contentsOf: [yesButton, noButton])
+            }
+            let removeButton = FeedbackActionButton(title: "Remove",
+                                                    accessibilityLabel: "Remove #\(issue)") { [weak self] in
+                self?.forgetReceipt(issue: issue)
+            }
+            rowViews.append(removeButton)
+
+            let row = horizontal(rowViews)
+            historyList.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: historyList.widthAnchor).isActive = true
+        }
+    }
+
+    private func beginHistoryRequest(issue: UInt64) -> UInt64? {
+        guard !closed, inFlight[issue] == nil, history.contains(where: { $0.issueNumber == issue }) else {
+            return nil
+        }
+        let opId = nextOp
+        nextOp = nextOp &+ 1
+        if nextOp == 0 { nextOp = 1 }
+        inFlight[issue] = opId
+        return opId
+    }
+
+    private func startRefresh(issue: UInt64) {
+        guard let opId = beginHistoryRequest(issue: issue) else { return }
+        status.stringValue = "Refreshing #\(issue)…"
+        rebuildHistory()
+        let service = self.service
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try service.refresh(issue: issue) }
+            DispatchQueue.main.async {
+                self?.finishHistoryRequest(issue: issue, opId: opId, result: result)
+            }
+        }
+    }
+
+    private func startAnswer(shown: FeedbackProgress, fixed: Bool) {
+        let issue = shown.issueNumber
+        guard let opId = beginHistoryRequest(issue: issue) else { return }
+        status.stringValue = "Sending response for #\(issue)…"
+        rebuildHistory()
+        let service = self.service
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try service.answer(shown, fixed: fixed) }
+            DispatchQueue.main.async {
+                self?.finishHistoryRequest(issue: issue, opId: opId, result: result)
+            }
+        }
+    }
+
+    private func finishHistoryRequest(issue: UInt64, opId: UInt64, result: Result<FeedbackProgress, Error>) {
+        guard !closed, inFlight[issue] == opId else { return }
+        inFlight.removeValue(forKey: issue)
+        guard let index = history.firstIndex(where: { $0.issueNumber == issue }) else { return }
+        switch result {
+        case .success(let updated):
+            let current = history[index]
+            if updated.revision < current.revision || (updated.revision == current.revision && updated != current) {
+                status.stringValue = Self.changedMessage
+            } else {
+                history[index] = updated
+                status.stringValue = "Updated: \(Self.formatProgress(updated))"
+            }
+        case .failure(let error):
+            status.stringValue = error.localizedDescription
+        }
+        rebuildHistory()
+    }
+
+    private func forgetReceipt(issue: UInt64) {
+        do {
+            try service.forget(issue: issue)
+            let before = history.count
+            history.removeAll { $0.issueNumber == issue }
+            inFlight.removeValue(forKey: issue)
+            if history.count != before {
+                status.stringValue = "Removed #\(issue) from this device."
+                rebuildHistory()
+            }
+        } catch {
+            status.stringValue = error.localizedDescription
+        }
+    }
 
     private func horizontal(_ views: [NSView]) -> NSStackView {
         let stack = NSStackView(views: views)
@@ -283,13 +478,15 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
 
     @objc private func close() {
         guard !sending else { return }
+        closed = true
+        inFlight.removeAll()
         app.window.endSheet(window)
     }
 
     @objc private func discardDraft() {
         guard let token else { return }
         do {
-            try client.discard(token)
+            try service.discard(token)
             close()
         } catch {
             status.stringValue = error.localizedDescription
@@ -307,13 +504,13 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
                                     reporterName: name.stringValue, meta: metadata,
                                     diagnostics: includeDiagnostics.state == .on ? diagnostics : nil,
                                     screenshot: screenshot)
-        let client = self.client
+        let service = self.service
         let previous = token
         sending = true
         setControls(enabled: false)
         status.stringValue = "Sending…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try client.submit(report, token: previous) }
+            let result = Result { try service.submit(report, token: previous) }
             DispatchQueue.main.async {
                 self?.finished(result)
             }
@@ -331,6 +528,10 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             discard.isHidden = true
             sendButton.title = "Open Issue"
             sendButton.keyEquivalent = ""
+            if let latest = try? service.form().history {
+                history = latest
+                rebuildHistory()
+            }
         case .failure(let error):
             if let saved = (error as? FeedbackClient.Failure)?.retryToken {
                 token = saved

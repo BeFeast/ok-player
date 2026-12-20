@@ -21,7 +21,7 @@ pub(super) struct WireReceipt {
     pub ticket: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
     Received,
@@ -31,7 +31,7 @@ pub enum Stage {
     Returned,
 }
 
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Progress {
     pub issue_number: u64,
     pub state: Stage,
