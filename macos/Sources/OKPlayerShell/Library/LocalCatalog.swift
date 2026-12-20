@@ -374,9 +374,24 @@ final class LocalCatalog {
         }
     }
 
+    private static let accessHelp = "Reconnect the drive if needed. In System Settings → Privacy & Security → Files & Folders, allow OK Player access, then click Refresh."
+
+    var folderWarning: String? {
+        let affected = affectedFolders
+        guard partial || !affected.isEmpty else { return nil }
+        guard !privateSession else { return "Some folders could not be fully listed. End Private Session to review folders." }
+        let paths = affected.map { ($0.available ? "Incomplete scan: " : "Unavailable: ") + $0.path }
+        let summary = paths.isEmpty ? "Some folders could not be fully listed." : paths.joined(separator: "\n")
+        return summary + "\n" + Self.accessHelp
+    }
+
+    // The catalog currently returns a message rather than a typed error code.
+    private static let unavailableFolder = "This folder is unavailable. Check access and add it again."
+
     private func folderProblem(_ message: String, path: String?) -> String {
         guard !privateSession, let path else { return message }
-        return message + "\n" + path
+        guard message == Self.unavailableFolder else { return message + "\n" + path }
+        return "Folder unavailable: " + path + "\n" + Self.accessHelp + " If the folder moved, add it again."
     }
 
     func select(_ item: LocalCatalogItem?) {
@@ -393,7 +408,12 @@ final class LocalCatalog {
             guard let self, current == revision else { return }
             busy = false
             guard selection == item, !privateSession else { return }
-            problem = reply.error
+            if reply.error == Self.unavailableFolder {
+                let grant = folders.first { item.path.hasPrefix($0.path + "/") }
+                problem = folderProblem(Self.unavailableFolder, path: grant?.path)
+            } else {
+                problem = reply.error
+            }
             details = reply.details
         }
     }

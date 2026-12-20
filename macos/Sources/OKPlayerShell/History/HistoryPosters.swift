@@ -6,11 +6,43 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Bound libmpv instances per profile. Serialize only matching revisions so
+/// the second request can reuse the first one's PNG on either surface.
+private final class PosterDecodes: @unchecked Sendable {
+    private let workers = OperationQueue()
+    private let lock = NSLock()
+    private var latest: [String: BlockOperation] = [:]
+
+    init(queue: DispatchQueue?) {
+        workers.name = "uk.oklabs.ok-player.poster-decodes"
+        workers.maxConcurrentOperationCount = 2
+        workers.qualityOfService = .userInitiated
+        if let queue { workers.underlyingQueue = queue }
+    }
+
+    func submit(key: String, work: @escaping @Sendable () -> Void) {
+        let operation = BlockOperation(block: work)
+        operation.completionBlock = { [weak self, weak operation] in
+            guard let self, let operation else { return }
+            self.lock.withLock {
+                if self.latest[key] === operation { self.latest[key] = nil }
+            }
+        }
+        lock.withLock {
+            if let previous = latest[key] { operation.addDependency(previous) }
+            latest[key] = operation
+        }
+        workers.addOperation(operation)
+    }
+}
+
 /// History (including Now Playing) and Library share work within a profile.
 /// Each owns its references, so clearing one leaves the other intact.
 final class HistoryPosters: @unchecked Sendable {
     weak var library: JellyfinLibrary?
     private let queue: DispatchQueue
+    private let decodes: PosterDecodes
+    private let decode: @Sendable (String, Double) -> CGImage?
     private let lookupQueue: DispatchQueue
     private weak var peer: HistoryPosters?
     private let images = NSCache<NSString, CGImage>()
@@ -30,7 +62,8 @@ final class HistoryPosters: @unchecked Sendable {
     private var waiting: [UUID: AsyncStream<Void>.Continuation] = [:]
 
     init(directory: URL? = nil, urlPosterRoot: URL? = nil, canDecode: Bool = true,
-         diskLimit: Int? = nil, queue: DispatchQueue = DispatchQueue(label: "uk.oklabs.ok-player.history-posters", qos: .utility),
+         diskLimit: Int? = nil, queue: DispatchQueue? = nil,
+         decoder: (@Sendable (String, Double) -> CGImage?)? = nil,
          sharing history: HistoryPosters? = nil) {
         let sibling: URL? = directory.flatMap { folder in
             let other: String
@@ -42,7 +75,9 @@ final class HistoryPosters: @unchecked Sendable {
             return folder.deletingLastPathComponent().appendingPathComponent(other, isDirectory: true)
         }
         let shared = sibling != nil && history?.directory?.path == sibling?.path ? history : nil
-        self.queue = shared?.queue ?? queue
+        self.queue = shared?.queue ?? queue ?? DispatchQueue(label: "uk.oklabs.ok-player.history-posters", qos: .utility)
+        self.decodes = shared?.decodes ?? PosterDecodes(queue: queue)
+        self.decode = decoder ?? { HistoryPosters.decodeFrame(path: $0, duration: $1) }
         self.lookupQueue = shared?.lookupQueue ?? DispatchQueue(label: "uk.oklabs.ok-player.poster-lookup", qos: .userInitiated)
         self.directory = directory
         self.peerDirectory = sibling
@@ -347,7 +382,7 @@ final class HistoryPosters: @unchecked Sendable {
         let cancelled = PosterCancellation()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { reply in
-                queue.async {
+                decodes.submit(key: cached.key) {
                     let image = cancelled.isCancelled ? nil : self.resolve(
                         path: path, key: cached.key, duration: duration, generation: allowed,
                         cancelled: cancelled, retry: retry)
@@ -371,7 +406,7 @@ final class HistoryPosters: @unchecked Sendable {
         guard current(generation), !cancelled.isCancelled, retry || retryDate < Date() else {
             return nil
         }
-        guard let decoded = decode(path: path, duration: duration) else {
+        guard let decoded = decode(path, duration) else {
             lock.withLock {
                 if !isPrivate, generation == self.generation, !cancelled.isCancelled {
                     retryAfter.setObject(Date().addingTimeInterval(15) as NSDate, forKey: identity)
@@ -379,11 +414,13 @@ final class HistoryPosters: @unchecked Sendable {
             }
             return nil
         }
-        guard fingerprint(path) == key, !cancelled.isCancelled else { return nil }
+        // A tile disappearing cancels delivery, not a completed frame. A
+        // privacy switch, clear or grant removal still invalidates the write.
+        guard current(generation), fingerprint(path) == key else { return nil }
         let png = url == nil ? nil : pngData(decoded)
         return lookupQueue.sync {
             let result: CGImage? = lock.withLock {
-                guard !isPrivate, generation == self.generation, !cancelled.isCancelled else { return nil }
+                guard !isPrivate, generation == self.generation else { return nil }
                 if let directory, let url, let png {
                     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                     if Self.fileType(directory) == .typeDirectory { try? png.write(to: url, options: .atomic) }
@@ -419,7 +456,7 @@ final class HistoryPosters: @unchecked Sendable {
         }
     }
 
-    private func decode(path: String, duration: Double) -> CGImage? {
+    private static func decodeFrame(path: String, duration: Double) -> CGImage? {
         let width = 384
         let height = 216
         var pixels = Data(count: width * height * 4)
