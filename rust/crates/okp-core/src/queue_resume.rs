@@ -432,6 +432,22 @@ fn share_parameters_only(url: &str) -> bool {
     })
 }
 
+/// The restored rows that still wait for authorization, with the reference
+/// each of them persists.
+pub fn unauthorized_rows(list: &Playlist) -> Vec<(PlaylistItem, JellyfinRef)> {
+    list.items()
+        .iter()
+        .filter_map(|item| {
+            let PlaylistItem::Url(url) = item else {
+                return None;
+            };
+            jellyfin::is_resume_placeholder(url).then_some(())?;
+            let entry = JellyfinEntry::capture(url)?;
+            Some((item.clone(), entry.jellyfin))
+        })
+        .collect()
+}
+
 /// Forgetting a source must also cover the same YouTube page queued under a
 /// share link or the same SMB share queued with stripped userinfo.
 pub fn contains_source(list: &Playlist, source: &PlaylistItem) -> bool {
@@ -824,6 +840,13 @@ impl ResumeQueue {
     /// Restore the visible rows and traversal using freshly authorized
     /// `okpjellyfin://` stream URIs (one per [`Entry::Jellyfin`] in order).
     pub fn restore_with_jellyfin(self, list: &mut Playlist, jellyfin_streams: Vec<String>) -> bool {
+        self.current_source(&jellyfin_streams).is_some()
+            && self.restore_rows(list, jellyfin_streams)
+    }
+
+    /// Restore the rows and traversal even if the current row is unavailable.
+    /// The caller must not start anything then.
+    pub fn restore_rows(self, list: &mut Playlist, jellyfin_streams: Vec<String>) -> bool {
         if self
             .playback
             .as_ref()
@@ -840,7 +863,7 @@ impl ResumeQueue {
             || !jellyfin_streams
                 .iter()
                 .all(|url| jellyfin::is_direct_play(url))
-            || self.current_source(&jellyfin_streams).is_none()
+            || self.index >= self.entries.len()
         {
             return false;
         }

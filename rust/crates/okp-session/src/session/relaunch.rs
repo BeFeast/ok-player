@@ -20,25 +20,27 @@ const QUIT_SAVE_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// The session reads it when it restores the queue, not when the read
 /// starts. Without one, a queue whose current row is a Jellyfin item stays
 /// saved and waits for it; any other queue restores with its Jellyfin rows
-/// marked unavailable, and those rows are saved again on the next quit.
+/// marked unavailable. Installing one later authorizes those rows in place,
+/// and until then a quit saves their references again.
 pub type JellyfinAuthorizer =
     Arc<dyn Fn(&[queue_resume::JellyfinRef]) -> Option<Vec<String>> + Send + Sync>;
 
 pub(super) enum Read {
     /// A claimed, validated queue. Jellyfin rows still need a decision.
     Queue(ResumeQueue),
-    /// The queue was put back on disk to wait for an authorizer.
-    Kept(ResumeQueue),
-    /// `streams` is `None` when the active client refused the rows.
-    Authorized {
-        queue: ResumeQueue,
-        streams: Option<Vec<String>>,
-    },
+    /// The answer for the waiting queue, or `None` when the active client
+    /// refused its rows.
+    Authorized(Option<Vec<String>>),
 }
 
-fn authorize(authorizer: &JellyfinAuthorizer, queue: &ResumeQueue) -> Option<Vec<String>> {
-    let refs = queue.jellyfin_refs();
-    authorizer(&refs).filter(|streams| {
+/// Fresh streams for restored rows that were shown as unavailable.
+type AuthorizedRows = Vec<(PlaylistItem, String)>;
+
+fn authorize(
+    authorizer: &JellyfinAuthorizer,
+    refs: &[queue_resume::JellyfinRef],
+) -> Option<Vec<String>> {
+    authorizer(refs).filter(|streams| {
         streams.len() == refs.len()
             && streams
                 .iter()
@@ -53,14 +55,17 @@ pub(super) struct Relaunch {
     pending: Option<Receiver<Read>>,
     authorizer: Option<JellyfinAuthorizer>,
     signal: Option<Arc<Signal>>,
-    // A queue whose current Jellyfin row waits for an authorizer. Its
-    // document is back on disk, so a quit in the meantime keeps it.
-    held: Option<ResumeQueue>,
-    // The claimed document is being put back while Jellyfin rows authorize.
-    authorizing: bool,
-    // Bumped under its lock when a new open replaces a waiting queue. A
-    // worker publishes the put-back document under the same lock only if
-    // the count is unchanged, so a replaced queue cannot reappear on disk.
+    // A queue whose current Jellyfin row is not authorized yet. Its document
+    // is put back on disk, and a quit saves it again, until something else
+    // opens or the queue restores.
+    waiting: Option<ResumeQueue>,
+    // The waiting queue was refused and its other rows are in Up Next. The
+    // user decides what plays, so a late authorizer must not start it.
+    shown: bool,
+    rows: Option<Receiver<AuthorizedRows>>,
+    // Bumped under its lock when the put-back document is dropped. A worker
+    // publishes that document under the same lock only if the count is
+    // unchanged, so a dropped queue cannot reappear on disk.
     superseded: Arc<Mutex<u64>>,
     generation: u64,
     // Only a successful new open may release a forgotten queue.
@@ -84,7 +89,12 @@ impl Relaunch {
 
     #[cfg(test)]
     pub(super) fn holding(&self) -> bool {
-        self.held.is_some()
+        self.waiting.is_some() && self.pending.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn waits(&self) -> bool {
+        self.waiting.is_some()
     }
 
     pub(super) fn start_read(&mut self) -> mpsc::Sender<Read> {
@@ -96,31 +106,26 @@ impl Relaunch {
     pub(super) fn cancel(&mut self) {
         self.attempted = true;
         self.pending = None;
-        self.held = None;
-        self.authorizing = false;
+        self.waiting = None;
+        self.shown = false;
         self.generation = self.generation.wrapping_add(1);
     }
 
     /// A new open replaces a queue that was waiting for an authorizer, so
     /// the document put back for it must not come back on the next launch.
     pub(super) fn supersede(&mut self) {
-        let waiting = self.waits_for_jellyfin();
-        self.cancel();
-        if waiting {
-            let mut superseded = lock(&self.superseded);
-            *superseded = superseded.wrapping_add(1);
-            if let Some(profile) = &self.profile {
-                let _ = queue_resume::clear(profile);
-            }
+        if self.waiting.is_some() {
+            self.discard();
+        } else {
+            self.cancel();
         }
     }
 
-    /// A quit must not discard a queue that waits for Jellyfin authorization.
-    fn waits_for_jellyfin(&self) -> bool {
-        self.held.is_some() || self.authorizing
-    }
-
+    /// Drop the document put back for a waiting queue, including one that a
+    /// worker is still writing.
     fn clear_kept(&self) {
+        let mut superseded = lock(&self.superseded);
+        *superseded = superseded.wrapping_add(1);
         if let Some(profile) = &self.profile {
             let _ = queue_resume::clear(profile);
         }
@@ -128,9 +133,7 @@ impl Relaunch {
 
     pub(super) fn discard(&mut self) {
         self.cancel();
-        if let Some(profile) = &self.profile {
-            let _ = queue_resume::clear(profile);
-        }
+        self.clear_kept();
     }
 }
 
@@ -160,6 +163,7 @@ impl State {
                 self.relaunch.privacy_serial = self.user_open_serial;
                 if *enabled {
                     self.relaunch.cancel();
+                    self.relaunch.rows = None;
                     self.playlist.set_guest(true);
                     if !self.playlist.list().is_empty()
                         && let Some(playlist) = self.playlist.take_changed()
@@ -183,6 +187,24 @@ impl State {
             _ => return,
         }
         self.relaunch.public_scan = false;
+    }
+
+    /// A step to another row replaces a queue that waits for authorization.
+    /// A step in an empty Up Next plays nothing, and one to an unavailable
+    /// row only reports that, so neither replaces it.
+    pub(super) fn step_replaces_queue(&mut self, result: &DispatchResult) {
+        let opened = matches!(
+            result,
+            DispatchResult::Accepted { .. } | DispatchResult::Failed { .. }
+        );
+        let unavailable = matches!(
+            &self.machine.machine().snapshot().source,
+            Some(PlaylistItem::Url(url))
+                if okp_core::jellyfin::is_unavailable_playlist_stream(url)
+        );
+        if opened && !unavailable {
+            self.relaunch.supersede();
+        }
     }
 
     pub(super) fn begin_relaunch(&mut self, signal: Arc<Signal>) -> DispatchResult {
@@ -225,6 +247,7 @@ impl State {
     }
 
     pub(super) fn poll_relaunch(&mut self, engine: &dyn Engine) {
+        self.poll_authorized_rows();
         let Some(read) = &self.relaunch.pending else {
             return;
         };
@@ -233,7 +256,6 @@ impl State {
             return;
         }
         self.relaunch.pending = None;
-        self.relaunch.authorizing = false;
         match result {
             Ok(Read::Queue(queue)) => {
                 if !self.can_restore() {
@@ -243,48 +265,69 @@ impl State {
                     self.restore_queue(engine, queue, Vec::new());
                 } else if self.relaunch.authorizer.is_none() && !queue.current_is_jellyfin() {
                     // Nothing can authorize the Jellyfin rows yet, but the
-                    // current row does not need them. Keep them as unavailable
-                    // rows; the next quit saves their references again.
+                    // current row does not need them.
                     let rows = queue.unavailable_jellyfin_rows();
                     self.restore_queue(engine, queue, rows);
                 } else {
-                    self.authorize_queue(queue);
+                    self.relaunch.waiting = Some(queue);
+                    self.authorize_waiting(true);
                 }
             }
-            Ok(Read::Kept(queue)) => {
-                if self.can_restore() {
-                    self.relaunch.held = Some(queue);
-                }
-            }
-            Ok(Read::Authorized { queue, streams }) => {
-                // The decision is made: the document put back while waiting
-                // is consumed, as a read without Jellyfin rows would be.
-                self.relaunch.clear_kept();
+            Ok(Read::Authorized(streams)) => {
                 if !self.can_restore() {
+                    self.relaunch.supersede();
                     return;
                 }
+                let Some(queue) = self.relaunch.waiting.take() else {
+                    return;
+                };
                 // Signed out or another profile: the rows stay, unavailable.
-                // An unavailable current row starts nothing.
                 let streams = streams.unwrap_or_else(|| queue.unavailable_jellyfin_rows());
-                self.restore_queue(engine, queue, streams);
+                if queue.current_source(&streams).is_some() {
+                    // The document put back while waiting is consumed, as a
+                    // read without Jellyfin rows would be.
+                    self.relaunch.clear_kept();
+                    self.restore_queue(engine, queue, streams);
+                } else {
+                    self.keep_refused(queue, streams);
+                }
             }
             Err(_) => {}
         }
     }
 
-    /// Put the claimed document back before any network access, then ask the
-    /// authorizer installed now (or wait for one). A quit meanwhile keeps it.
-    fn authorize_queue(&mut self, queue: ResumeQueue) {
-        let Some(signal) = self.relaunch.signal.clone() else {
+    /// An unavailable current row starts nothing, and no other row starts in
+    /// its place. Offer the rows that can play in Up Next, and keep the saved
+    /// queue for a launch that can authorize it.
+    fn keep_refused(&mut self, queue: ResumeQueue, streams: Vec<String>) {
+        let playable = queue.entries.len() > streams.len()
+            || streams
+                .iter()
+                .any(|url| !okp_core::jellyfin::is_unavailable_playlist_stream(url));
+        self.relaunch.waiting = Some(queue.clone());
+        if playable {
+            self.relaunch.shown = true;
+            self.playlist.restored(queue, streams, &self.history);
+        }
+    }
+
+    /// Ask the authorizer about the waiting queue, if one is installed. With
+    /// `put_back`, first write the claimed document again, before any network
+    /// access, so a crash meanwhile keeps it.
+    fn authorize_waiting(&mut self, put_back: bool) {
+        let (Some(signal), Some(queue)) =
+            (self.relaunch.signal.clone(), self.relaunch.waiting.clone())
+        else {
             return;
         };
-        let profile = self.relaunch.profile.clone();
-        let authorizer = self.relaunch.authorizer.clone();
+        let profile = self.relaunch.profile.clone().filter(|_| put_back);
         let superseded = Arc::clone(&self.relaunch.superseded);
         let count = *lock(&superseded);
-        let send = self.relaunch.start_read();
-        self.relaunch.authorizing = true;
-        let waiting = queue.clone();
+        let ask = self
+            .relaunch
+            .authorizer
+            .clone()
+            .map(|authorizer| (authorizer, self.relaunch.start_read()));
         let result = thread::Builder::new()
             .name("queue-resume-auth".into())
             .spawn(move || {
@@ -297,20 +340,59 @@ impl State {
                         let _ = prepared.commit_if_absent();
                     }
                 }
-                let read = match authorizer {
-                    Some(authorizer) => Read::Authorized {
-                        streams: authorize(&authorizer, &queue),
-                        queue,
-                    },
-                    None => Read::Kept(queue),
-                };
-                let _ = send.send(read);
-                signal.notify();
+                if let Some((authorizer, send)) = ask {
+                    let streams = authorize(&authorizer, &queue.jellyfin_refs());
+                    let _ = send.send(Read::Authorized(streams));
+                    signal.notify();
+                }
             });
         if result.is_err() {
             self.relaunch.pending = None;
-            self.relaunch.authorizing = false;
-            self.relaunch.held = Some(waiting);
+        }
+    }
+
+    /// Authorize restored rows that are still unavailable, without touching
+    /// what plays.
+    fn authorize_rows(&mut self) {
+        let (Some(authorizer), Some(signal)) = (
+            self.relaunch.authorizer.clone(),
+            self.relaunch.signal.clone(),
+        ) else {
+            return;
+        };
+        let (rows, refs): (Vec<_>, Vec<_>) = queue_resume::unauthorized_rows(self.playlist.list())
+            .into_iter()
+            .unzip();
+        if refs.is_empty() || !self.history.can_resume() {
+            return;
+        }
+        let (send, receive) = mpsc::channel();
+        let result = thread::Builder::new()
+            .name("queue-rows-auth".into())
+            .spawn(move || {
+                if let Some(streams) = authorize(&authorizer, &refs) {
+                    let _ = send.send(rows.into_iter().zip(streams).collect());
+                    signal.notify();
+                }
+            });
+        self.relaunch.rows = result.is_ok().then_some(receive);
+    }
+
+    fn poll_authorized_rows(&mut self) {
+        let Some(rows) = &self.relaunch.rows else {
+            return;
+        };
+        let result = rows.try_recv();
+        if matches!(result, Err(TryRecvError::Empty)) {
+            return;
+        }
+        self.relaunch.rows = None;
+        // Replace every row, also with a stream the server cannot offer now:
+        // that one can be retried. A row left behind would be asked for alone
+        // next time, and its new grant would revoke the ones in use.
+        for (row, stream) in result.unwrap_or_default() {
+            self.playlist
+                .authorized_row(&row, PlaylistItem::Url(stream));
         }
     }
 
@@ -362,34 +444,18 @@ impl Session {
     /// Provide fresh, profile-bound authorization for persisted Jellyfin queue
     /// entries on relaunch. Install it once the client is signed in or known
     /// to be signed out. It may arrive after `RestoreQueue`: a queue waiting
-    /// for it then restores, as long as nothing else was opened meanwhile.
+    /// for it then restores, as long as nothing else was opened meanwhile,
+    /// and unavailable rows of a queue that did restore become playable.
     pub fn set_jellyfin_authorizer(&self, authorizer: Option<JellyfinAuthorizer>) {
         let mut state = lock(&self.shared.state);
-        state.relaunch.authorizer = authorizer.clone();
-        let Some(authorizer) = authorizer else {
-            return;
-        };
-        if !state.can_restore() {
-            return;
-        }
-        let Some(queue) = state.relaunch.held.take() else {
-            return;
-        };
-        let send = state.relaunch.start_read();
-        state.relaunch.authorizing = true;
-        let signal = Arc::clone(&self.shared.signal);
-        let waiting = queue.clone();
-        let result = thread::Builder::new()
-            .name("queue-resume-auth".into())
-            .spawn(move || {
-                let streams = authorize(&authorizer, &queue);
-                let _ = send.send(Read::Authorized { queue, streams });
-                signal.notify();
-            });
-        if result.is_err() {
-            state.relaunch.pending = None;
-            state.relaunch.authorizing = false;
-            state.relaunch.held = Some(waiting);
+        state.relaunch.authorizer = authorizer;
+        if state.relaunch.waiting.is_none() || state.relaunch.shown {
+            state.authorize_rows();
+        } else if state.relaunch.authorizer.is_some()
+            && state.relaunch.pending.is_none()
+            && state.can_restore()
+        {
+            state.authorize_waiting(false);
         }
     }
 
@@ -406,19 +472,18 @@ impl Session {
         let engine = &*self.shared.engine;
         let (capture, generation, result) = {
             let mut state = lock(&self.shared.state);
-            let waiting = state.relaunch.waits_for_jellyfin();
+            let waiting = state.relaunch.waiting.clone();
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
-            let capture = state.capture_queue();
+            // A queue that still waits for Jellyfin authorization is saved
+            // for the next launch, even if its document is not back yet.
+            let capture = state
+                .capture_queue()
+                .or_else(|| Some((state.relaunch.profile.clone()?, waiting?)));
             // A replacement owns the final rename. Leave any pending document
             // in place until commit, even if the worker fails or times out.
-            // A queue put back for Jellyfin authorization stays for the next
-            // launch.
-            let result = state.dispatch_player_with_resume(
-                engine,
-                &Command::Close {},
-                capture.is_some() || waiting,
-            );
+            let result =
+                state.dispatch_player_with_resume(engine, &Command::Close {}, capture.is_some());
             (capture, state.relaunch.generation, result)
         };
         self.shared.signal.notify();
