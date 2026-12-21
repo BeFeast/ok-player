@@ -916,25 +916,29 @@ final class JellyfinLibrary {
         return true
     }
 
-    private func currentHomeMovie(_ movie: JellyfinTitle, for epoch: Int) -> Bool {
-        account == epoch && homeAvailable && movie.kind == "Movie" && recent.contains(movie)
+    // Home refreshes replace the recent rows in place. A mounted card can
+    // still hold the previous snapshot, so identity is the movie ID.
+    private func currentHomeMovie(_ movie: JellyfinTitle, for epoch: Int) -> JellyfinTitle? {
+        guard account == epoch, homeAvailable, movie.kind == "Movie" else { return nil }
+        return recent.first { $0.id == movie.id && $0.kind == "Movie" }
     }
 
     // The first six prefetched titles can all belong to Continue Watching.
     // Resolve each mounted Movies card against the current profile instead.
     func requestHomePoster(_ movie: JellyfinTitle, for epoch: Int) {
-        guard currentHomeMovie(movie, for: epoch) else { return }
-        posterAppeared(movie)
+        guard let current = currentHomeMovie(movie, for: epoch) else { return }
+        posterAppeared(current)
     }
 
     func selectHomeMovie(_ movie: JellyfinTitle, for epoch: Int) -> Bool {
-        guard currentHomeMovie(movie, for: epoch) else { return false }
+        guard currentHomeMovie(movie, for: epoch) != nil else { return false }
         if directory != nil || shelf != .home || !searchTerm.isEmpty || !query.isEmpty {
             show(.home)
         }
-        guard account == epoch, homeAvailable, recent.contains(movie) else { return false }
-        selection = movie
-        return selection == movie
+        guard account == epoch, homeAvailable,
+              let current = recent.first(where: { $0.id == movie.id && $0.kind == "Movie" }) else { return false }
+        selection = current
+        return selection == current
     }
 
     func albumPage(_ album: JellyfinNode) -> JellyfinDirectory? {

@@ -490,4 +490,71 @@ final class HomeLibraryRailsTests: XCTestCase {
         XCTAssertTrue(library.homePhotos.isEmpty)
         XCTAssertEqual(visits, 3)
     }
+
+    func testColdHomeRequestsAVisibleMoviePosterAfterTheRecentRowChanges() throws {
+        let root = try node("cinema", "CollectionFolder", collection: "movies")
+        let continuing = (0..<6).map { movie("resume-\($0)", artwork: true) }
+        var films = (0..<6).map { movie("film-\($0)", artwork: true) }
+        var artworkRequests: [[String]] = []
+        var failNextFilm = false
+        let pixels = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1,
+                                                    bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false,
+                                                    isPlanar: false, colorSpaceName: .deviceRGB,
+                                                    bytesPerRow: 0, bitsPerPixel: 0))
+        let image = try XCTUnwrap(pixels.representation(using: .png, properties: [:]))
+        let catalogue = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(libraries: [root]))
+            case "history": reply(JellyfinReply(items: []))
+            case "resume": reply(JellyfinReply(items: continuing))
+            case "recent": reply(JellyfinReply(items: films))
+            case "artworks":
+                let batch = request["ids"] as? [String] ?? []
+                artworkRequests.append(batch)
+                var images: [String: Data] = [:]
+                for id in batch where !(failNextFilm && id == "film-1") {
+                    images[id] = image
+                }
+                failNextFilm = false
+                reply(JellyfinReply(images: images))
+            case "logout": reply(JellyfinReply())
+            default: XCTFail("Unexpected request")
+            }
+        }
+        catalogue.connect(password: "fixture")
+        XCTAssertEqual(Set(artworkRequests.flatMap { $0 }), Set(continuing.map(\.id)))
+        XCTAssertTrue(films.allSatisfy { catalogue.posters[$0.id] == nil })
+
+        let live = try XCTUnwrap(catalogue.recent.first { $0.id == "film-0" })
+        let stale = JellyfinTitle(id: live.id, title: live.title, kind: live.kind, series: live.series,
+                                  overview: live.overview, year: live.year, season: live.season,
+                                  episode: live.episode, duration: live.duration, position: live.position + 12,
+                                  progress: 0.1, artwork: live.artwork)
+        XCTAssertFalse(catalogue.recent.contains(stale))
+        catalogue.requestHomePoster(stale, for: catalogue.consentEpoch)
+        XCTAssertEqual(artworkRequests.last, ["film-0"])
+        XCTAssertNotNil(catalogue.posters["film-0"])
+
+        let loaded = artworkRequests.count
+        catalogue.requestHomePoster(live, for: catalogue.consentEpoch)
+        XCTAssertEqual(artworkRequests.count, loaded, "A cached poster must show without another fetch")
+        XCTAssertNotNil(catalogue.posters["film-0"])
+
+        failNextFilm = true
+        let missed = try XCTUnwrap(catalogue.recent.first { $0.id == "film-1" })
+        catalogue.requestHomePoster(missed, for: catalogue.consentEpoch)
+        XCTAssertNil(catalogue.posters["film-1"])
+        XCTAssertTrue(catalogue.failedHomePosters.contains("film-1"))
+        catalogue.requestHomePoster(missed, for: catalogue.consentEpoch)
+        XCTAssertEqual(artworkRequests.last, ["film-1"])
+        XCTAssertNotNil(catalogue.posters["film-1"])
+        XCTAssertFalse(catalogue.failedHomePosters.contains("film-1"))
+
+        catalogue.requestHomePoster(stale, for: catalogue.consentEpoch &- 1)
+        catalogue.observePlayback(SessionSnapshot(), privateSession: true)
+        catalogue.requestHomePoster(try XCTUnwrap(films.first { $0.id == "film-2" }), for: catalogue.consentEpoch)
+        XCTAssertFalse(artworkRequests.flatMap { $0 }.contains("film-2"))
+        XCTAssertFalse(catalogue.selectHomeMovie(stale, for: catalogue.consentEpoch))
+    }
 }
