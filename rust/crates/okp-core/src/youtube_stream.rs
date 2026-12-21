@@ -4478,6 +4478,20 @@ mod tests {
         stop.store(true, Ordering::Release);
     }
 
+    /// Wait until no worker of `stream` has a range request on its way.
+    ///
+    /// A worker picks its range under the state lock and sends the request
+    /// after releasing it, so a request picked just before a local backing was
+    /// committed can still reach the server after the commit returned. Count
+    /// requests only once those have finished: no new one may follow them.
+    fn wait_for_in_flight_ranges(stream: &YoutubeStream) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !stream.core.state.lock().unwrap().in_flight.is_empty() {
+            assert!(Instant::now() < deadline, "a range request never finished");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn read_exact_or_eof_stream(stream: &mut YoutubeStream, out: &mut [u8]) -> io::Result<usize> {
         let mut pos = 0;
         while pos < out.len() {
@@ -5816,6 +5830,7 @@ mod tests {
         ));
 
         // Force server to 500 and record request count: reads across seeks must use 0 HTTP requests.
+        wait_for_in_flight_ranges(&stream);
         let reqs_after_attach = requests.load(Ordering::Acquire);
         status.store(500, Ordering::Release);
 
@@ -5934,6 +5949,8 @@ mod tests {
         assert!(v_stream.core.has_local_backing.load(Ordering::Acquire));
         assert!(a_stream.core.has_local_backing.load(Ordering::Acquire));
 
+        wait_for_in_flight_ranges(&v_stream);
+        wait_for_in_flight_ranges(&a_stream);
         let v_reqs_committed = v_reqs.load(Ordering::Acquire);
         let a_reqs_committed = a_reqs.load(Ordering::Acquire);
         v_status.store(500, Ordering::Release);
@@ -6185,6 +6202,8 @@ mod tests {
         assert!(v_stream.core.has_local_backing.load(Ordering::Acquire));
         assert!(a_stream.core.has_local_backing.load(Ordering::Acquire));
 
+        wait_for_in_flight_ranges(&v_stream);
+        wait_for_in_flight_ranges(&a_stream);
         let v_reqs_committed = v_reqs.load(Ordering::Acquire);
         let a_reqs_committed = a_reqs.load(Ordering::Acquire);
         v_status.store(500, Ordering::Release);
