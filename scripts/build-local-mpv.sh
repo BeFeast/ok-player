@@ -50,6 +50,7 @@ okp_candidate_tool meson setup "$BUILD" "$SOURCE" --wipe \
   -Dc_args='-fno-omit-frame-pointer' \
   -Dc_link_args='-Wl,--build-id'
 "$SCRIPT_DIR/tests/mpv-wayland-clipboard-hup.Tests.sh" "$SOURCE" "$BUILD"
+"$SCRIPT_DIR/tests/mpv-wayland-embed-begin-dragging.Tests.sh" "$SOURCE" "$BUILD"
 okp_candidate_tool meson compile -C "$BUILD"
 okp_candidate_tool meson install -C "$BUILD"
 
