@@ -433,7 +433,7 @@ impl Jellyfin {
                     return Err(Failure::InvalidRequest);
                 }
                 let visibility = &server.visibility()?;
-                let (shelf, browse, mut page) = match action {
+                let (shelf, browse, mut page, identities) = match action {
                     Action::Visibility {
                         show_adult,
                         private_libraries,
@@ -460,6 +460,9 @@ impl Jellyfin {
                         let mut reply = self.viewing.configure(viewing, private_session);
                         if let Some(profile) = self.viewing.playlist_profile(&policy) {
                             reply["playlistProfile"] = profile.into();
+                        }
+                        if let Some(profile) = self.viewing.preference_profile() {
+                            reply["preferenceProfile"] = profile.into();
                         }
                         if libraries {
                             reply["libraries"] = self.libraries.load(&policy);
@@ -514,24 +517,25 @@ impl Jellyfin {
                         Shelf::History,
                         true,
                         self.viewing.history(server, visibility)?,
+                        std::collections::HashMap::new(),
                     ),
                     Action::Following { id } => (
                         Shelf::Following,
                         true,
                         self.viewing.following(server, visibility, &id)?,
+                        std::collections::HashMap::new(),
                     ),
-                    Action::Lookup { query } => (
-                        Shelf::Lookup,
-                        true,
-                        catalogue(
+                    Action::Lookup { query } => {
+                        let (page, identities) = catalogue(
                             server,
                             visibility,
                             false,
                             Some(query.trim()),
                             true,
                             &self.viewing,
-                        )?,
-                    ),
+                        )?;
+                        (Shelf::Lookup, true, page, identities)
+                    }
                     Action::Verify {
                         id,
                         version,
@@ -631,36 +635,38 @@ impl Jellyfin {
                         reply["home"] = self.catalogue.home(&self.viewing);
                         return Ok(reply);
                     }
-                    Action::Resume { browse } if self.viewing.private => {
-                        (Shelf::Resume, browse, json!({"items":[]}))
-                    }
-                    Action::Resume { browse } => (
+                    Action::Resume { browse } if self.viewing.private => (
                         Shelf::Resume,
                         browse,
-                        catalogue(server, visibility, true, None, browse, &self.viewing)?,
+                        json!({"items":[]}),
+                        std::collections::HashMap::new(),
                     ),
-                    Action::Recent { browse } => (
-                        Shelf::Recent,
-                        browse,
-                        catalogue(server, visibility, false, None, browse, &self.viewing)?,
-                    ),
-                    Action::Movies { offset, browse } => (
-                        Shelf::Movies(offset),
-                        browse,
-                        movies(server, visibility, offset, browse, self.viewing.private)?,
-                    ),
-                    Action::Search { query, browse } => (
-                        Shelf::Search,
-                        browse,
-                        catalogue(
+                    Action::Resume { browse } => {
+                        let (page, identities) =
+                            catalogue(server, visibility, true, None, browse, &self.viewing)?;
+                        (Shelf::Resume, browse, page, identities)
+                    }
+                    Action::Recent { browse } => {
+                        let (page, identities) =
+                            catalogue(server, visibility, false, None, browse, &self.viewing)?;
+                        (Shelf::Recent, browse, page, identities)
+                    }
+                    Action::Movies { offset, browse } => {
+                        let (page, identities) =
+                            movies(server, visibility, offset, browse, self.viewing.private)?;
+                        (Shelf::Movies(offset), browse, page, identities)
+                    }
+                    Action::Search { query, browse } => {
+                        let (page, identities) = catalogue(
                             server,
                             visibility,
                             false,
                             Some(query.trim()),
                             browse,
                             &self.viewing,
-                        )?,
-                    ),
+                        )?;
+                        (Shelf::Search, browse, page, identities)
+                    }
                     Action::Discover(options) => return Ok(self.catalogue.discover(options)),
                     Action::VideoThumbnail { id } => {
                         if self.viewing.private {
@@ -776,9 +782,10 @@ impl Jellyfin {
                     _ => return Err(Failure::InvalidRequest),
                 };
                 self.viewing.redact(&mut page);
-                self.catalogue.update(
+                self.catalogue.update_with_identities(
                     if browse { shelf } else { Shelf::Single },
                     page,
+                    identities,
                     &self.viewing,
                 )
             }
@@ -866,7 +873,13 @@ fn catalogue(
     query: Option<&str>,
     browse: bool,
     viewing: &viewing::Viewing,
-) -> Result<Value, Failure> {
+) -> Result<
+    (
+        Value,
+        std::collections::HashMap<String, discover::MovieIdentity>,
+    ),
+    Failure,
+> {
     let limit = PAGE_SIZE.to_string();
     let mut params = vec![
         ("limit", limit.as_str()),
@@ -886,13 +899,14 @@ fn catalogue(
             ("includeItemTypes", "Movie,Episode,Video"),
         ]);
         match query {
-            Some("") => return Ok(json!({"items":[]})),
+            Some("") => return Ok((json!({"items":[]}), std::collections::HashMap::new())),
             Some(term) => params.push(("searchTerm", term)),
             None => params.extend([("sortBy", "DateCreated"), ("sortOrder", "Descending")]),
         }
         "/Items"
     };
     let mut items = Vec::new();
+    let mut identities = std::collections::HashMap::new();
     // Fill gaps left by hidden entries without an unbounded scan of the server.
     for page in 0..8 {
         let start = page * PAGE_SIZE;
@@ -904,19 +918,29 @@ fn catalogue(
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         visibility.prepare(server, &rows[..rows.len().min(PAGE_SIZE)])?;
-        items.extend(
-            rows.iter()
-                .take(PAGE_SIZE)
-                .filter(|row| visibility.permits(row))
-                .filter_map(|row| {
-                    let mut item = discover::project(row, browse, visibility)?;
-                    if browse && query.is_none() {
-                        viewing.identify_home_item(&mut item, row);
-                    }
-                    Some(item)
-                })
-                .take(PAGE_SIZE - items.len()),
-        );
+        for row in rows
+            .iter()
+            .take(PAGE_SIZE)
+            .filter(|row| visibility.permits(row))
+        {
+            if items.len() == PAGE_SIZE {
+                break;
+            }
+            let Some((mut item, identity)) =
+                discover::project_with_identity(row, browse, visibility)
+            else {
+                continue;
+            };
+            if browse && query.is_none() {
+                viewing.identify_home_item(&mut item, row);
+            }
+            if let Some(identity) = identity
+                && let Some(id) = item["id"].as_str()
+            {
+                identities.entry(id.to_owned()).or_insert(identity);
+            }
+            items.push(item);
+        }
         if items.len() == PAGE_SIZE
             || rows.len() < PAGE_SIZE
             || reply["TotalRecordCount"]
@@ -926,7 +950,7 @@ fn catalogue(
             break;
         }
     }
-    Ok(json!({"items":items}))
+    Ok((json!({"items":items}), identities))
 }
 
 fn movies(
@@ -935,7 +959,13 @@ fn movies(
     offset: u32,
     browse: bool,
     private: bool,
-) -> Result<Value, Failure> {
+) -> Result<
+    (
+        Value,
+        std::collections::HashMap<String, discover::MovieIdentity>,
+    ),
+    Failure,
+> {
     let limit = PAGE_SIZE as u32;
     if !offset.is_multiple_of(limit)
         || offset > i32::MAX as u32 - limit
@@ -981,20 +1011,35 @@ fn movies(
     // Preserve the server total so the UI can disclose a truncated collection.
     let count = count.min(end.saturating_sub(offset));
     visibility.prepare(server, &rows[..count as usize])?;
-    let items: Vec<_> = rows
+    let mut items = Vec::new();
+    let mut identities = std::collections::HashMap::new();
+    for row in rows
         .iter()
         .take(count as usize)
         .filter(|row| row["Type"] == "Movie" && visibility.permits(row))
-        .filter_map(|row| discover::project(row, browse, visibility))
-        .collect();
+    {
+        let Some((item, identity)) = discover::project_with_identity(row, browse, visibility)
+        else {
+            continue;
+        };
+        if let Some(identity) = identity
+            && let Some(id) = item["id"].as_str()
+        {
+            identities.entry(id.to_owned()).or_insert(identity);
+        }
+        items.push(item);
+    }
     // Offsets count server rows, so an invalid row cannot shift subsequent pages.
     let first = if count == 0 { 0 } else { offset + 1 };
     let last = if count == 0 { 0 } else { offset + count };
     let previous = offset.checked_sub(limit);
     let next = (offset + limit < end).then_some(offset + limit);
-    Ok(json!({"items":items,"page":{
-        "offset":offset,"first":first,"last":last,"total":total,"previous":previous,"next":next
-    }}))
+    Ok((
+        json!({"items":items,"page":{
+            "offset":offset,"first":first,"last":last,"total":total,"previous":previous,"next":next
+        }}),
+        identities,
+    ))
 }
 
 fn item(row: &Value) -> Option<Value> {

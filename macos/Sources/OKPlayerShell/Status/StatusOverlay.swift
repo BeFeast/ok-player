@@ -63,8 +63,19 @@ final class StatusOverlay: NSView {
         buttons.first { $0.action == action }?.button
     }
 
+    /// Posted with this overlay as the object when the failure card appears or
+    /// goes. The transport beside it reads the card, and a shell failure can
+    /// change it without any session event (#1155).
+    static let cardVisibilityChanged = Notification.Name("OKPlayerStatusCardVisibilityChanged")
+
     func show(_ display: StatusDisplay) {
         guard display != self.display else { return }
+        let wasCardHidden = cardPanel.isHidden
+        defer {
+            if cardPanel.isHidden != wasCardHidden {
+                NotificationCenter.default.post(name: Self.cardVisibilityChanged, object: self)
+            }
+        }
         // With the card up, any change hides it or replaces its buttons. AppKit would
         // hand a focused button's focus to the next key view or the window, not the
         // video.

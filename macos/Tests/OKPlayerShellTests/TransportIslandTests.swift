@@ -117,6 +117,26 @@ final class TransportIslandTests: XCTestCase {
         XCTAssertTrue(commands.isEmpty)
     }
 
+    func testFirstPressRevealsVolumeWithoutStealingMuteOrPassingTheGapToVideo() throws {
+        let mute = center(osc.muteButton)
+        let gap = NSPoint(x: osc.muteButton.frame.maxX + 1, y: mute.y)
+        let outside = NSPoint(x: mute.x, y: osc.panel.bounds.maxY + 16)
+        for status in [Status.playing, .paused] {
+            show(status)
+            XCTAssertTrue(osc.volumeReadout.unit.isHidden)
+            XCTAssertFalse(try consumed(.leftMouseDown, at: mute))
+            XCTAssertFalse(osc.volumeReadout.unit.isHidden)
+            XCTAssertFalse(try consumed(.leftMouseUp, at: mute))
+            osc.muteButton.performClick(nil)
+            XCTAssertTrue(try consumed(.leftMouseDown, at: gap, count: 2))
+            XCTAssertTrue(try consumed(.leftMouseUp, at: outside, count: 2))
+            XCTAssertTrue(osc.volumeReadout.unit.isHidden)
+            XCTAssertFalse(try consumed(.leftMouseDown, at: outside))
+            XCTAssertFalse(try consumed(.leftMouseUp, at: outside))
+            XCTAssertEqual(commands, [.toggleMute])
+        }
+    }
+
     func testVideoCornersAndControlsKeepTheirOwnClicks() throws {
         let bounds = osc.panel.bounds
         for point in [NSPoint(x: 1, y: 1), NSPoint(x: bounds.maxX - 1, y: bounds.maxY - 1),

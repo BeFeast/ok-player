@@ -8,24 +8,67 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         try JSONDecoder().decode(JellyfinNode.self, from: Data(json.utf8))
     }
 
+    func testCameraCaptionKeepsTheFilenameAndSearchesBothForms() throws {
+        let name = "DJI_20240229140607_0012_D.MP4"
+        let node = try decode("""
+        {"id":"clip","title":"\(name)","kind":"Video","folder":false}
+        """)
+        let caption = DirectoryCaption(node)
+        XCTAssertEqual(caption.title, "29 Feb 2024  ·  14:06:07")
+        XCTAssertEqual(caption.detail, "DJI 0012")
+        XCTAssertEqual(caption.original, name)
+        XCTAssertTrue(caption.matches("0012_D.mp4"))
+        XCTAssertTrue(caption.matches("29 feb"))
+        XCTAssertTrue(caption.matches("DJI 0012"))
+        let invalid = try decode("""
+        {"id":"other","title":"DJI_20240230140607_0012_D.MP4","kind":"Video","folder":false}
+        """)
+        XCTAssertEqual(DirectoryCaption(invalid).title, invalid.title)
+    }
+
+    private struct Browser: View {
+        let library: JellyfinLibrary
+        var body: some View {
+            if let page = library.directory {
+                GeometryReader { geometry in
+                    JellyfinDirectoryView(library: library, page: page, width: geometry.size.width, playingInCorner: false)
+                }
+                .id(ObjectIdentifier(page))
+            }
+        }
+    }
+
     @MainActor
     func testVideoCardsWrapKeepTheirAspectAndOpenTheOriginalItem() throws {
         _ = NSApplication.shared
         let root = try decode("""
         {"id":"root","kind":"CollectionFolder","title":"Recordings","folder":true}
         """)
-        let clips = try (1...8).map { index in
-            try decode("""
-            {"id":"clip\(index)","title":"Shot \(index)","kind":"Video","folder":false,
-             "video":{"id":"clip\(index)","title":"Shot \(index)","kind":"Video","duration":120,
-                      "position":30,"progress":0.25,"artwork":false}}
+        let clips = try (1...40).map { index -> JellyfinNode in
+            if index == 3 {
+                return try decode(#"{"id":"clip3","title":"Nested","kind":"Folder","folder":true}"#)
+            }
+            if index == 4 {
+                return try decode(#"{"id":"clip4","title":"Book","kind":"Book","folder":false}"#)
+            }
+            let title = index == 1 ? "DJI_20240229140607_0012_D.MP4" : "Shot \(index)"
+            return try decode("""
+            {"id":"clip\(index)","title":"\(title)","kind":"Video","folder":false,
+             "video":{"id":"clip\(index)","title":"\(title)","kind":"Video","duration":120,
+                      "position":30,"progress":0.25,"artwork":\(index == 1)}}
             """)
         }
+        let image = try XCTUnwrap(NSImage(systemSymbolName: "film", accessibilityDescription: nil)?.tiffRepresentation)
+        var requested: [String] = []
         let library = JellyfinLibrary { request, reply in
             switch request["action"] as? String {
             case "login": reply(JellyfinReply(user: "Viewer"))
             case "visibility": reply(JellyfinReply(libraries: [root]))
-            case "children": reply(JellyfinReply(entries: clips))
+            case "children":
+                reply(JellyfinReply(entries: request["parent"] as? String == "root" ? clips : []))
+            case "artworks":
+                requested += request["ids"] as? [String] ?? []
+                reply(JellyfinReply(images: ["clip1": image]))
             case "resume", "recent", "history", "discover", "search": reply(JellyfinReply(items: []))
             default: XCTFail("Unexpected request while opening a directory")
             }
@@ -35,11 +78,9 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         library.openLibrary(root)
         let page = try XCTUnwrap(library.directory)
         var controls: [String: HistoryControl] = [:]
-        let view = GeometryReader { geometry in
-            JellyfinDirectoryView(library: library, page: page, width: geometry.size.width, playingInCorner: false)
-        }
-        .coordinateSpace(name: "history-surface")
-        .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 }
+        let view = Browser(library: library)
+            .coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 }
         let host = NSHostingView(rootView: view)
         host.sizingOptions = []
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1280, height: 720),
@@ -49,14 +90,18 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         host.frame = window.contentRect(forFrameRect: window.frame)
         window.contentView = host
 
-        for (width, columns) in [(1280, 4), (440, 2)] {
-            window.setContentSize(CGSize(width: width, height: 720))
+        func render() {
             let deadline = Date().addingTimeInterval(0.3)
             repeat {
                 host.layoutSubtreeIfNeeded()
                 host.displayIfNeeded()
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             } while Date() < deadline
+        }
+
+        for (width, columns) in [(1280, 4), (440, 2)] {
+            window.setContentSize(CGSize(width: width, height: 720))
+            render()
             XCTAssertFalse(window.isVisible)
             let first = try XCTUnwrap(controls["directory.art:clip1"]?.frame)
             let end = try XCTUnwrap(controls["directory.art:clip\(columns)"]?.frame)
@@ -68,9 +113,37 @@ final class JellyfinDirectoryGridTests: XCTestCase {
             XCTAssertGreaterThan(next.minY, first.maxY)
             XCTAssertEqual(next.minX, first.minX, accuracy: 1)
         }
+        XCTAssertEqual(requested, ["clip1"])
+        XCTAssertNotNil(controls["directory.image:clip1"])
+        XCTAssertNotNil(controls["directory.original:clip1"])
+        XCTAssertNotNil(controls["directory.placeholder:clip2"])
+        XCTAssertNotNil(controls["directory.unavailable:clip4"])
+        XCTAssertNil(controls["entry:clip4"])
         try XCTUnwrap(controls["entry:clip2"]?.activate)()
         XCTAssertEqual(library.selection?.id, "clip2")
         library.selection = nil
         XCTAssertTrue(library.directory === page)
+
+        page.anchor = "clip17"
+        render()
+        let before = try XCTUnwrap(controls["directory.art:clip17"]?.frame)
+        XCTAssertTrue(host.bounds.intersects(before))
+        page.filter = "Nested"
+        render()
+        try XCTUnwrap(controls["entry:clip3"]?.activate)()
+        render()
+        XCTAssertEqual(library.directory?.node.id, "clip3")
+        XCTAssertNotNil(controls["directory.empty"])
+        library.backToParent()
+        render()
+        XCTAssertTrue(library.directory === page)
+        XCTAssertEqual(page.filter, "Nested")
+        XCTAssertEqual(page.anchor, "clip17")
+        page.filter = "absent"
+        render()
+        try XCTUnwrap(controls["directory.clearFilter"]?.activate)()
+        render()
+        let restored = try XCTUnwrap(controls["directory.art:clip17"]?.frame)
+        XCTAssertEqual(restored.minY, before.minY, accuracy: 2)
     }
 }

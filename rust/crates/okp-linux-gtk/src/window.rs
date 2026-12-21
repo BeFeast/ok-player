@@ -914,6 +914,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                 },
                 NestedPlanes {
                     host: "osc",
+                    prefix: "osc-media-info",
+                    css_class: crate::osc_bar::MEDIA_INFO_SLOT_CSS_CLASS,
+                },
+                NestedPlanes {
+                    host: "osc",
                     prefix: "osc-overflow",
                     css_class: OscControlId::Overflow.slot_css_class(),
                 },

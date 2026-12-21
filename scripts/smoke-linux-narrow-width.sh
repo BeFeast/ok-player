@@ -355,21 +355,37 @@ echo "overflow=${overflow_x}+${overflow_w} neighbour-right=${neighbour_right} ga
 # region guard; otherwise prints the first violated guard and returns 1. Every
 # threshold and message here is the acceptance itself — only *which* capture it
 # reads changed (#704).
+#
+# osc_surface_contrast_ok <osc_mean> <video_mean>: the OSC surface must exceed
+# the video plane measured in the same capture by a margin (lines up with the
+# ~0.012 gap seen on a real capture: osc 0.0747 over the 0.0627 plane).
+OSC_MIN_CONTRAST=0.008
+osc_surface_contrast_ok() {
+  awk -v osc="$1" -v video="$2" -v min="$OSC_MIN_CONTRAST" 'BEGIN { exit !(osc - video > min) }'
+}
+
 evaluate_capture() {
   local image="$1"
-  local osc_mean left_max panel_osc_max panel_max overflow_max seam_max
+  local osc_mean video_mean left_max panel_osc_max panel_max overflow_max seam_max
 
-  # The unified OSC is one continuous elevated surface. Its full-width region
-  # must be visibly separated from the near-black video plane without relying on
-  # a single corner/background color.
+  # The unified OSC is one continuous elevated surface. Its left span must be
+  # brighter than the video plane directly above it in the same capture. A fixed
+  # threshold cannot do this: the fixture's own plane (0x101010, 0.0627) sits
+  # above the old constant, so a crop of pure video satisfied it (#706).
   osc_mean="$(
     magick "$image" \
-      -crop "$((width - 28))x${osc_h}+14+${osc_top}" \
+      -crop "${left_w}x${osc_h}+20+${osc_top}" \
       -colorspace gray \
       -format '%[fx:mean]' info:
   )"
-  if ! awk -v mean="$osc_mean" 'BEGIN { exit !(mean > 0.055) }'; then
-    echo "OSC surface lacks contrast at narrow width: mean=${osc_mean}"
+  video_mean="$(
+    magick "$image" \
+      -crop "${left_w}x16+20+$((osc_top - 24))" \
+      -colorspace gray \
+      -format '%[fx:mean]' info:
+  )"
+  if ! osc_surface_contrast_ok "$osc_mean" "$video_mean"; then
+    echo "OSC surface lacks contrast against the video plane at narrow width: mean=${osc_mean} video=${video_mean}"
     return 1
   fi
 

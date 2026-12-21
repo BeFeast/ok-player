@@ -87,7 +87,7 @@ index 70614c8..cb6db02 100644
      if (!p->solid_buffer)
          goto err;
 diff --git a/video/out/wayland_common.c b/video/out/wayland_common.c
-index cd51e21..9df2904 100644
+index cd51e21..1e9ba8d 100644
 --- a/video/out/wayland_common.c
 +++ b/video/out/wayland_common.c
 @@ -253,6 +253,7 @@ static int spawn_cursor(struct vo_wayland_state *wl);
@@ -216,7 +216,7 @@ index cd51e21..9df2904 100644
      wl_display_flush(wl->display);
  
      mp_poll(fds, nfds, timeout_ns);
-@@ -2986,7 +3020,7 @@ static void wayland_dispatch_events(struct vo_wayland_state *wl, int nfds, int64
+@@ -2986,11 +3020,14 @@ static void wayland_dispatch_events(struct vo_wayland_state *wl, int nfds, int64
      if (fds[1].revents & POLLIN)
          mp_flush_wakeup_pipe(wl->wakeup_pipe[0]);
  
@@ -225,7 +225,14 @@ index cd51e21..9df2904 100644
  }
  
  static void begin_dragging(struct vo_wayland_state *wl)
-@@ -3037,7 +3071,7 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
+ {
++    if (wl->embedded || !wl->xdg_toplevel)
++        return;
++
+     struct vo_wayland_seat *s = wl->last_button_seat;
+     if (!mp_input_test_dragging(wl->vo->input_ctx, wl->mouse_x, wl->mouse_y) &&
+         !wl->locked_size && s)
+@@ -3037,7 +3074,7 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
  {
      struct vo_wayland_state *wl = vo->wl;
      struct mp_vo_opts *opts = wl->opts;
@@ -234,7 +241,7 @@ index cd51e21..9df2904 100644
  
      switch (request) {
      case VOCTRL_CHECK_EVENTS: {
-@@ -3059,9 +3093,14 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
+@@ -3059,9 +3096,14 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
      case VOCTRL_VO_OPTS_CHANGED: {
          void *opt;
          while (m_config_cache_get_next_changed(wl->opts_cache, &opt)) {
@@ -251,7 +258,7 @@ index cd51e21..9df2904 100644
              {
                  // This is stupid but the value of border shouldn't be written
                  // unless we get a configure event. Change it back to its old
-@@ -3083,19 +3122,19 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
+@@ -3083,19 +3125,19 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
              }
              if (opt == &opts->wl_content_type)
                  set_content_type(wl);
@@ -278,7 +285,7 @@ index cd51e21..9df2904 100644
                  wl->state_change = true;
                  set_geometry(wl, true);
              }
-@@ -3136,6 +3175,8 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
+@@ -3136,6 +3178,8 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
          return VO_TRUE;
      }
      case VOCTRL_SET_UNFS_WINDOW_SIZE: {
@@ -287,7 +294,7 @@ index cd51e21..9df2904 100644
          int *s = arg;
          wl->window_size.x0 = 0;
          wl->window_size.y0 = 0;
-@@ -3145,7 +3186,7 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
+@@ -3145,7 +3189,7 @@ int vo_wayland_control(struct vo *vo, int *events, int request, void *arg)
              wl->state_change = true;
              if (wl->opts->window_maximized) {
                  xdg_toplevel_unset_maximized(wl->xdg_toplevel);
@@ -296,7 +303,7 @@ index cd51e21..9df2904 100644
                  /* Make sure the compositor let us unmaximize */
                  if (wl->opts->window_maximized)
                      return VO_TRUE;
-@@ -3243,14 +3284,10 @@ bool vo_wayland_valid_format(struct vo_wayland_state *wl, uint32_t drm_format, u
+@@ -3243,14 +3287,10 @@ bool vo_wayland_valid_format(struct vo_wayland_state *wl, uint32_t drm_format, u
  
  bool vo_wayland_init(struct vo *vo)
  {
@@ -311,7 +318,7 @@ index cd51e21..9df2904 100644
          .vo = vo,
          .log = mp_log_new(wl, vo->log, "wayland"),
          .bounded_width = 0,
-@@ -3263,6 +3300,16 @@ bool vo_wayland_init(struct vo *vo)
+@@ -3263,6 +3303,16 @@ bool vo_wayland_init(struct vo *vo)
          .opts_cache = m_config_cache_alloc(wl, vo->global, &vo_sub_opts),
      };
      wl->opts = wl->opts_cache->opts;
@@ -328,7 +335,7 @@ index cd51e21..9df2904 100644
  
      wl_list_init(&wl->output_list);
      wl_list_init(&wl->seat_list);
-@@ -3274,11 +3321,23 @@ bool vo_wayland_init(struct vo *vo)
+@@ -3274,11 +3324,23 @@ bool vo_wayland_init(struct vo *vo)
      if (create_input(wl))
          goto err;
  
@@ -354,7 +361,7 @@ index cd51e21..9df2904 100644
  
      if (!wl->surface) {
          MP_FATAL(wl, "Compositor doesn't support %s (ver. 4)\n",
-@@ -3286,7 +3345,7 @@ bool vo_wayland_init(struct vo *vo)
+@@ -3286,7 +3348,7 @@ bool vo_wayland_init(struct vo *vo)
          goto err;
      }
  
@@ -363,7 +370,7 @@ index cd51e21..9df2904 100644
          MP_FATAL(wl, "Compositor doesn't support the required %s protocol!\n",
                   xdg_wm_base_interface.name);
          goto err;
-@@ -3308,12 +3367,30 @@ bool vo_wayland_init(struct vo *vo)
+@@ -3308,12 +3370,30 @@ bool vo_wayland_init(struct vo *vo)
      if (create_viewports(wl))
          goto err;
  
@@ -397,7 +404,7 @@ index cd51e21..9df2904 100644
          MP_VERBOSE(wl, "Compositor doesn't support the %s protocol!\n",
              xdg_activation_v1_interface.name);
      }
-@@ -3323,6 +3400,11 @@ bool vo_wayland_init(struct vo *vo)
+@@ -3323,6 +3403,11 @@ bool vo_wayland_init(struct vo *vo)
          wl->video_subsurface = wl_subcompositor_get_subsurface(wl->subcompositor, wl->video_surface, wl->surface);
      }
  
@@ -409,7 +416,7 @@ index cd51e21..9df2904 100644
  #if HAVE_WAYLAND_PROTOCOLS_1_41
      if (!wl->color_manager) {
          MP_VERBOSE(wl, "Compositor doesn't support the %s protocol!\n",
-@@ -3342,10 +3424,10 @@ bool vo_wayland_init(struct vo *vo)
+@@ -3342,10 +3427,10 @@ bool vo_wayland_init(struct vo *vo)
                     wp_single_pixel_buffer_manager_v1_interface.name);
      }
  
@@ -422,7 +429,7 @@ index cd51e21..9df2904 100644
          MP_VERBOSE(wl, "Compositor doesn't support the %s protocol!\n",
                     wp_fractional_scale_manager_v1_interface.name);
      }
-@@ -3380,14 +3462,14 @@ bool vo_wayland_init(struct vo *vo)
+@@ -3380,14 +3465,14 @@ bool vo_wayland_init(struct vo *vo)
                     wp_presentation_interface.name);
      }
  
@@ -439,7 +446,7 @@ index cd51e21..9df2904 100644
          wl->opts->border = false;
          m_config_cache_write_opt(wl->opts_cache,
                                   &wl->opts->border);
-@@ -3413,7 +3495,8 @@ bool vo_wayland_init(struct vo *vo)
+@@ -3413,7 +3498,8 @@ bool vo_wayland_init(struct vo *vo)
  
      wl->display_fd = wl_display_get_fd(wl->display);
  
@@ -449,7 +456,7 @@ index cd51e21..9df2904 100644
      mp_make_wakeup_pipe(wl->wakeup_pipe);
  
      wl->frame_callback = wl_surface_frame(wl->callback_surface);
-@@ -3422,7 +3505,7 @@ bool vo_wayland_init(struct vo *vo)
+@@ -3422,7 +3508,7 @@ bool vo_wayland_init(struct vo *vo)
  
      /* Do another roundtrip to ensure all of the above is initialized
       * before mpv does anything else. */
@@ -458,7 +465,7 @@ index cd51e21..9df2904 100644
  
  #if HAVE_WAYLAND_PROTOCOLS_1_41
      // Only bind color surface to vo_dmabuf_wayland for now to avoid conflicting with graphics drivers
-@@ -3455,12 +3538,31 @@ err:
+@@ -3455,12 +3541,31 @@ err:
      return false;
  }
  
@@ -490,7 +497,7 @@ index cd51e21..9df2904 100644
      if (!wl->current_output) {
          wl->current_output = find_output(wl);
          if (!wl->current_output)
-@@ -3527,9 +3629,6 @@ void vo_wayland_uninit(struct vo *vo)
+@@ -3527,9 +3632,6 @@ void vo_wayland_uninit(struct vo *vo)
      if (wl->compositor)
          wl_compositor_destroy(wl->compositor);
  
@@ -500,7 +507,7 @@ index cd51e21..9df2904 100644
  #if HAVE_WAYLAND_PROTOCOLS_1_32
      if (wl->cursor_shape_manager)
          wp_cursor_shape_manager_v1_destroy(wl->cursor_shape_manager);
-@@ -3615,20 +3714,26 @@ void vo_wayland_uninit(struct vo *vo)
+@@ -3615,20 +3717,26 @@ void vo_wayland_uninit(struct vo *vo)
      if (wl->single_pixel_manager)
          wp_single_pixel_buffer_manager_v1_destroy(wl->single_pixel_manager);
  
@@ -531,7 +538,7 @@ index cd51e21..9df2904 100644
  
      if (wl->wm_base)
          xdg_wm_base_destroy(wl->wm_base);
-@@ -3659,7 +3764,10 @@ void vo_wayland_uninit(struct vo *vo)
+@@ -3659,7 +3767,10 @@ void vo_wayland_uninit(struct vo *vo)
      wl_list_for_each_safe(seat, seat_tmp, &wl->seat_list, link)
          remove_seat(seat);
  
@@ -543,7 +550,7 @@ index cd51e21..9df2904 100644
          wl_display_disconnect(wl->display);
  
      munmap(wl->compositor_format_map, wl->compositor_format_size);
-@@ -3686,7 +3794,7 @@ void vo_wayland_wait_frame(struct vo_wayland_state *wl)
+@@ -3686,7 +3797,7 @@ void vo_wayland_wait_frame(struct vo_wayland_state *wl)
      if (vblank_time <= 0 && wl->refresh_interval > 0)
          vblank_time = wl->refresh_interval;
  
@@ -552,7 +559,7 @@ index cd51e21..9df2904 100644
          vblank_time = 1e9 / wl->current_output->refresh_rate;
  
      // Ideally you should never reach this point.
-@@ -3708,10 +3816,11 @@ void vo_wayland_wait_frame(struct vo_wayland_state *wl)
+@@ -3708,10 +3819,11 @@ void vo_wayland_wait_frame(struct vo_wayland_state *wl)
      /* If the compositor does not have presentation time, we cannot be sure
       * that this wait is accurate. Do a hacky block with wl_display_roundtrip. */
      if (!wl->use_present && !wl_display_get_error(wl->display))

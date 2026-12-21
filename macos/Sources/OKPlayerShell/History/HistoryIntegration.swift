@@ -45,7 +45,7 @@ final class HistoryIntegration: NSObject {
         self.page = page
         let hosts = MainActor.assumeIsolated {
             let shelf = FirstClickHostingView(rootView: WelcomeView(model: welcome, posters: posters, chrome: chrome))
-            let history = FirstClickHostingView(rootView: HistoryView(model: page, posters: posters))
+            let history = FirstClickHostingView(rootView: HistoryView(model: page, posters: posters, chrome: chrome))
             shelf.sizingOptions = []
             history.sizingOptions = []
             return (shelf, history)

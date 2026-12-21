@@ -5,7 +5,9 @@ use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
 mod karaoke;
+mod seek_hover_storyboard;
 mod stream_refusal;
+mod youtube_media_info;
 mod youtube_playlist;
 mod youtube_ttff;
 mod ytdlp_error;
@@ -494,6 +496,139 @@ fn player_space_capture_precedes_button_activation_and_preserves_editors() {
 
     let settings = include_str!("settings_window.rs");
     assert!(settings.contains("connect_companion_play_pause_space"));
+    assert!(settings.contains("focus_settings_navigation"));
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn settings_initial_focus_allows_held_space_and_preserves_search_typing() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+
+        open_settings_window(&parent, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(20);
+        let window = existing_companion_window(&state, CompanionWindowKind::Settings).unwrap();
+
+        assert!(
+            !focus_owns_space(&window),
+            "opening Settings must not auto-focus an editable search entry that swallows Space"
+        );
+
+        let latch = RefCell::new(KeyPressLatch::default());
+        let dispatches = Cell::new(0usize);
+        assert_eq!(
+            handle_player_space(
+                &window,
+                &latch,
+                gdk::Key::space,
+                gdk::ModifierType::empty(),
+                || dispatches.set(dispatches.get() + 1),
+            ),
+            Some(glib::Propagation::Stop)
+        );
+        for _ in 0..10 {
+            assert_eq!(
+                handle_player_space(
+                    &window,
+                    &latch,
+                    gdk::Key::space,
+                    gdk::ModifierType::empty(),
+                    || dispatches.set(dispatches.get() + 1),
+                ),
+                Some(glib::Propagation::Stop)
+            );
+        }
+        assert_eq!(
+            dispatches.get(),
+            1,
+            "held Space from Settings must dispatch Play/Pause exactly once"
+        );
+
+        latch.borrow_mut().release();
+        assert_eq!(
+            handle_player_space(
+                &window,
+                &latch,
+                gdk::Key::space,
+                gdk::ModifierType::empty(),
+                || dispatches.set(dispatches.get() + 1),
+            ),
+            Some(glib::Propagation::Stop)
+        );
+        assert_eq!(
+            dispatches.get(),
+            2,
+            "releasing Space must allow the next physical press to dispatch again"
+        );
+        latch.borrow_mut().release();
+
+        // Negative control: explicitly focusing Settings search must still let Space type.
+        let content = window.child().unwrap();
+        let search = descendants_with_class(&content, "okp-settings-search")
+            .into_iter()
+            .next()
+            .expect("Settings search entry exists");
+        assert!(
+            search.grab_focus(),
+            "Settings search entry remains focusable"
+        );
+        settle_main_loop(10);
+        assert!(
+            focus_owns_space(&window),
+            "focused Settings search entry must own Space for typing"
+        );
+        assert_eq!(
+            handle_player_space(
+                &window,
+                &latch,
+                gdk::Key::space,
+                gdk::ModifierType::empty(),
+                || dispatches.set(dispatches.get() + 1),
+            ),
+            Some(glib::Propagation::Proceed)
+        );
+        assert_eq!(
+            dispatches.get(),
+            2,
+            "Space while Settings search is focused must not dispatch Play/Pause"
+        );
+
+        // Warm reopen: closing Settings while search was focused and reopening it must
+        // restore focus to navigation so Space dispatches Play/Pause again.
+        window.set_visible(false);
+        settle_main_loop(10);
+        open_settings_window(&parent, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(20);
+        assert!(
+            !focus_owns_space(&window),
+            "reopening Settings must not leave focus stuck inside the search entry"
+        );
+        assert_eq!(
+            handle_player_space(
+                &window,
+                &latch,
+                gdk::Key::space,
+                gdk::ModifierType::empty(),
+                || dispatches.set(dispatches.get() + 1),
+            ),
+            Some(glib::Propagation::Stop)
+        );
+        assert_eq!(dispatches.get(), 3);
+
+        window.destroy();
+        parent.destroy();
+    });
 }
 
 #[test]
@@ -1099,6 +1234,7 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
         (VideoIIIKind::Core(OscControlId::Chapters), 92, 30),
         (VideoIIIKind::UpNext, 86, 30),
         (VideoIIIKind::Core(OscControlId::Screenshot), 32, 30),
+        (VideoIIIKind::MediaInfoButton, 32, 30),
         (VideoIIIKind::Core(OscControlId::Fullscreen), 32, 30),
         (VideoIIIKind::Core(OscControlId::Overflow), 32, 30),
     ];
@@ -1113,6 +1249,14 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
                 .any(|p| p.kind == VideoIIIKind::Core(OscControlId::Overflow)),
             "More is unreachable at width {width}"
         );
+        if width >= 680 {
+            assert!(
+                visible
+                    .iter()
+                    .any(|p| p.kind == VideoIIIKind::MediaInfoButton),
+                "Video Details / Media Information button must be visible at width {width}"
+            );
+        }
         for i in 0..visible.len() {
             let a = visible[i].rect;
             assert!(
@@ -1412,8 +1556,11 @@ fn about_diagnostics_contains_only_app_engine_and_host_groups() {
         cpu: "x86_64".to_owned(),
         install: "deb".to_owned(),
         update_status: "OK Player 0.1.0-linux-alpha.113 — up to date.".to_owned(),
+        build_status: "Not checked".to_owned(),
     };
     let text = about_diagnostics_text(&snapshot);
+    assert!(text.contains("Build abcdef0 - Not checked"));
+    assert!(!text.contains("- current"));
     assert!(text.contains("\nEngine\n"));
     assert!(text.contains("\nHost\n"));
     assert!(!text.contains("\nUpdates\n"));
@@ -3546,7 +3693,7 @@ fn command_lines_with_a_link_become_link_launches_and_others_parse_as_before() {
     assert_eq!(parsed.action, ok_player_uri::Action::Open);
     assert_eq!(
         parsed.target,
-        ok_player_uri::Target::Path("/media/a.mkv".into())
+        ok_player_uri::ParsedTarget::Path(b"/media/a.mkv".to_vec())
     );
     assert_eq!(parsed.start, Some(5.0));
     assert_eq!(link.startup_id.as_deref(), Some("startup-1"));
@@ -8316,6 +8463,91 @@ fn eof_without_a_history_row_or_a_usable_duration_stays_silent() {
 }
 
 #[test]
+fn youtube_url_eof_marks_history_finished_and_respects_private_session() {
+    let url = "https://www.youtube.com/watch?v=vidFinish01".to_owned();
+    let source = PlaylistItem::Url(url.clone());
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let state = Rc::new(RefCell::new(PlayerState {
+        current_url: Some(url.clone()),
+        resolved_engine_url: Some("okpyt://stream-1".to_owned()),
+        media_load_state: network_media::MediaLoadState::Playing,
+        progress_reporter: progress_report::ProgressReporter::new(RecordingProgressSink(
+            events.clone(),
+        )),
+        ..PlayerState::default()
+    }));
+    {
+        let mut s = state.borrow_mut();
+        s.history.prepare(&source, None, true);
+        s.history.dispatched(
+            source.clone(),
+            true,
+            okp_core::history::HistoryOpenIntent::Explicit,
+        );
+    }
+    history_media_loaded(&state);
+
+    finish_current_progress(&state, Some("okpyt://stream-1"), Some(120.0));
+
+    assert!(
+        state.borrow().history.search("").iter().any(|entry| {
+            entry.source() == source
+                && entry.state_kind == okp_core::history_format::HistoryStateKind::Finished
+        }),
+        "YouTube URL must be marked finished in History on EOF"
+    );
+    assert!(
+        events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, progress_report::ProgressEvent::Watched(_))),
+        "YouTube URL must emit a Watched event on EOF"
+    );
+
+    // Negative control: Private Session must not persist watched state or emit progress.
+    let private_url = "https://www.youtube.com/watch?v=vidPrivate1".to_owned();
+    let private_source = PlaylistItem::Url(private_url.clone());
+    let private_events = Rc::new(RefCell::new(Vec::new()));
+    let private_state = Rc::new(RefCell::new(PlayerState {
+        current_url: Some(private_url),
+        resolved_engine_url: Some("okpyt://stream-2".to_owned()),
+        media_load_state: network_media::MediaLoadState::Playing,
+        private_session: true,
+        progress_reporter: progress_report::ProgressReporter::new(RecordingProgressSink(
+            private_events.clone(),
+        )),
+        ..PlayerState::default()
+    }));
+    {
+        let mut s = private_state.borrow_mut();
+        s.history.set_private(true);
+        s.history.prepare(&private_source, None, true);
+        s.history.dispatched(
+            private_source.clone(),
+            true,
+            okp_core::history::HistoryOpenIntent::Explicit,
+        );
+    }
+    history_media_loaded(&private_state);
+
+    finish_current_progress(&private_state, Some("okpyt://stream-2"), Some(120.0));
+
+    assert!(
+        !private_state
+            .borrow()
+            .history
+            .search("")
+            .iter()
+            .any(|entry| entry.source() == private_source),
+        "Private Session must not persist a finished YouTube URL in History"
+    );
+    assert!(
+        private_events.borrow().is_empty(),
+        "Private Session must not emit progress/watched events"
+    );
+}
+
+#[test]
 fn idle_return_smoke_waits_for_natural_eof_before_welcome_capture() {
     let smoke = include_str!("../../../../scripts/smoke-linux-idle-return.sh");
     let stop = smoke
@@ -9846,6 +10078,28 @@ fn resize_handles_pick_corners_before_edges_and_preserve_nearby_controls() {
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn closed_side_panel_does_not_intercept_an_underlying_action() {
+    fn wait_for_gtk_state(
+        context: &glib::MainContext,
+        timeout: Duration,
+        label: &str,
+        mut condition: impl FnMut() -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if condition() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out after {timeout:?} waiting for {label}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     on_gtk_thread(|| {
         let history_action = gtk::Button::with_label("History actions");
         history_action.set_hexpand(true);
@@ -9879,15 +10133,29 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
         window.present();
 
         let context = glib::MainContext::default();
-        let settle = || {
-            for _ in 0..40 {
-                while context.pending() {
-                    context.iteration(false);
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-        };
-        settle();
+        let max_transition_ms = u64::from(
+            panel_revealer
+                .transition_duration()
+                .max(fade_revealer.transition_duration()),
+        );
+        let state_timeout = Duration::from_millis(max_transition_ms.saturating_mul(4).max(2_000));
+
+        wait_for_gtk_state(
+            &context,
+            state_timeout,
+            "side-panel window to map and allocate",
+            || {
+                window.is_mapped()
+                    && overlay.is_mapped()
+                    && overlay.allocated_width() >= SIDE_PANEL_WIDTH
+                    && overlay.allocated_height() >= 120
+                    && history_action.is_mapped()
+                    && history_action.allocated_width() >= SIDE_PANEL_WIDTH
+                    && history_action.allocated_height() >= 120
+                    && panel_revealer.is_child_revealed() == panel_revealer.reveals_child()
+                    && fade_revealer.is_child_revealed() == fade_revealer.reveals_child()
+            },
+        );
 
         let toggle = gtk::Button::new();
         let user_visible = Rc::new(Cell::new(false));
@@ -9904,7 +10172,20 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
             &chrome,
             true,
         );
-        settle();
+        wait_for_gtk_state(
+            &context,
+            state_timeout,
+            "open side-panel revealers and allocation to settle",
+            || {
+                panel_revealer.reveals_child()
+                    && panel_revealer.is_child_revealed()
+                    && fade_revealer.reveals_child()
+                    && fade_revealer.is_child_revealed()
+                    && panel_action.is_mapped()
+                    && panel_action.allocated_width() >= SIDE_PANEL_WIDTH
+                    && panel_action.allocated_height() >= 120
+            },
+        );
 
         let point_x = f64::from(overlay.allocated_width() - SIDE_PANEL_WIDTH / 2);
         let point_y = 60.0;
@@ -9928,10 +10209,20 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
         );
 
         chrome.show_persistently();
-        settle();
+        wait_for_gtk_state(
+            &context,
+            state_timeout,
+            "closed side-panel revealers to settle",
+            || {
+                panel_revealer.is_child_revealed() == panel_revealer.reveals_child()
+                    && fade_revealer.is_child_revealed() == fade_revealer.reveals_child()
+            },
+        );
         assert!(!panel_revealer.reveals_child());
+        assert!(!panel_revealer.is_child_revealed());
         assert!(!panel_revealer.can_target());
         assert!(!fade_revealer.reveals_child());
+        assert!(!fade_revealer.is_child_revealed());
         assert!(!user_visible.get());
 
         let picked = overlay
@@ -9952,7 +10243,12 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
         );
 
         window.close();
-        settle();
+        wait_for_gtk_state(
+            &context,
+            state_timeout,
+            "side-panel window to unmap after close",
+            || !window.is_mapped(),
+        );
     });
 }
 
@@ -10375,13 +10671,16 @@ fn a_notice_shown_while_a_reveal_is_pending_keeps_its_text() {
 
         // The user asks for a reveal; the launcher has not returned yet.
         let (release, gate) = mpsc::channel();
-        let pending = toast.reveal_jobs.request_with(
-            path,
-            FileRevealPurpose::Screenshot,
-            GatedRevealLauncher {
-                gate: Mutex::new(gate),
-            },
-        );
+        let pending = toast
+            .reveal_jobs
+            .request_with(
+                path,
+                FileRevealPurpose::Screenshot,
+                GatedRevealLauncher {
+                    gate: Mutex::new(gate),
+                },
+            )
+            .expect("reveal started");
 
         // A diagnostic the user has to read takes over the toast.
         toast.show_notice("Hardware decoding is unavailable");
@@ -10396,6 +10695,49 @@ fn a_notice_shown_while_a_reveal_is_pending_keeps_its_text() {
             "Hardware decoding is unavailable",
             "a reveal completion must not replace a notice the user is reading"
         );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_saved_screenshot_toast_stays_up_while_its_reveal_is_in_flight() {
+    on_gtk_thread(|| {
+        let toast = StatusToast::new();
+        let root = unique_temp_dir("okp-toast-reveal-hold");
+        let path = root.path().join("frame.png");
+        fs::write(&path, b"frame").expect("test screenshot");
+        toast.show_saved_screenshot(&path);
+
+        // The user clicks the saved path; the desktop takes longer than the toast's dwell.
+        let (release, gate) = mpsc::channel();
+        let pending = toast
+            .reveal_jobs
+            .request_with(
+                path,
+                FileRevealPurpose::Screenshot,
+                GatedRevealLauncher {
+                    gate: Mutex::new(gate),
+                },
+            )
+            .expect("reveal started");
+
+        let context = glib::MainContext::default();
+        let past_dwell = Instant::now() + INTERACTIVE_TOAST_DWELL + Duration::from_millis(700);
+        while Instant::now() < past_dwell {
+            while context.iteration(false) {}
+            toast.drain_file_reveal_jobs();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            toast.revealer.reveals_child(),
+            "the toast the user clicked must stay up while the reveal it offered is in flight"
+        );
+        assert_eq!(toast.label.text(), "Saved to");
+
+        release.send(()).expect("release the pending reveal");
+        pending.join().expect("pending reveal worker");
+        assert_eq!(pump_reveal_feedback(&toast), "Opened file location");
+        assert!(toast.revealer.reveals_child());
     });
 }
 
@@ -11959,6 +12301,153 @@ fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
             f64::from(top_bar.bar.height()) * 0.5,
         ));
 
+        window.close();
+    });
+}
+
+fn write_test_silence_wav(path: &Path) {
+    let sample_rate: u32 = 8_000;
+    let num_samples: u32 = sample_rate; // 1.0 second
+    let data_bytes: u32 = num_samples * 2; // 16-bit mono
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+    bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+    bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    bytes.resize(44 + data_bytes as usize, 0);
+    fs::write(path, bytes).expect("test wav should be written");
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn osc_media_info_button_opens_media_information_for_youtube_playback_and_stays_disabled_when_idle()
+{
+    on_gtk_thread(|| {
+        register_chrome_icons();
+        let _css = AppStylesheet::install();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(1000)
+            .default_height(240)
+            .build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        let window_bounds = Rc::new(RefCell::new(None));
+        let updating_seek = Rc::new(Cell::new(false));
+        let updating_volume = Rc::new(Cell::new(false));
+        let status_toast = Rc::new(StatusToast::new());
+        let chrome = Rc::new(ChromeVisibility::new());
+        let controls = build_controls(
+            &window,
+            window_bounds,
+            Rc::clone(&state),
+            updating_seek,
+            updating_volume,
+            Rc::clone(&status_toast),
+            chrome,
+        );
+        let bar = controls_bar(&controls);
+        window.set_child(Some(&bar));
+        window.present();
+        settle_main_loop(40);
+
+        let info_buttons = descendants_with_class(bar.upcast_ref(), "okp-media-info-button");
+        assert_eq!(
+            info_buttons.len(),
+            1,
+            "OSC bar must expose a directly visible Video Details / Media Information button"
+        );
+        let info_button = info_buttons[0]
+            .clone()
+            .downcast::<gtk::Button>()
+            .expect("media info control must be a gtk::Button");
+        assert!(
+            info_button.has_css_class("okp-osc-slot-media-info"),
+            "media info button must carry the okp-osc-slot-media-info slot class"
+        );
+        assert!(
+            info_button.is_visible()
+                && info_button.is_mapped()
+                && info_button.width() > 0
+                && info_button.height() > 0,
+            "media info button must be visible and allocated in the OSC bar"
+        );
+
+        // Negative control: idle state keeps the button insensitive and never opens the window.
+        assert!(
+            !info_button.is_sensitive(),
+            "media info button must start insensitive when no media is loaded"
+        );
+        open_media_info_window(&window, &state, Rc::clone(&status_toast));
+        settle_main_loop(10);
+        assert!(
+            existing_companion_window(&state, CompanionWindowKind::MediaInfo).is_none(),
+            "idle player must not open Media Information window"
+        );
+
+        // Active YouTube playback: load real media into libmpv with a YouTube watch URL,
+        // enable the control as playback poll does, and click the visible button.
+        let wav_path = root.path().join("youtube-sample.wav");
+        write_test_silence_wav(&wav_path);
+        let mut mpv = Mpv::new().expect("libmpv is required");
+        mpv.start_event_pump();
+        mpv.load_file(&wav_path).expect("sample clip should load");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mpv.observed_media_info().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            mpv.observed_media_info().is_some(),
+            "libmpv must report observed_media_info for loaded media"
+        );
+        {
+            let mut st = state.borrow_mut();
+            st.mpv = Some(mpv);
+            st.current_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned());
+        }
+        info_button.set_sensitive(true);
+        assert!(info_button.is_sensitive());
+        assert_eq!(
+            info_button.icon_name().as_deref(),
+            Some("okp-dialog-information-symbolic")
+        );
+        assert!(
+            info_button
+                .tooltip_text()
+                .as_deref()
+                .is_some_and(|t| t.contains("Video Details") && t.contains("Ctrl+I")),
+            "tooltip must advertise Video Details and Ctrl+I shortcut, got {:?}",
+            info_button.tooltip_text()
+        );
+
+        info_button.emit_clicked();
+        settle_main_loop(30);
+
+        let info_window = existing_companion_window(&state, CompanionWindowKind::MediaInfo)
+            .expect("clicking the visible OSC Media Info button must open Media Information");
+        assert!(
+            info_window.is_visible(),
+            "Media Information companion window must be visible after clicking the OSC button"
+        );
+
+        close_companion_windows(&state);
         window.close();
     });
 }

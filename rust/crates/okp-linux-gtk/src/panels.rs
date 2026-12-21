@@ -324,17 +324,16 @@ pub(crate) fn render_chapters_panel(
         actions.push(SidePanelAction::None);
 
         for row in &view.chapters {
-            let storyboard_jpeg = {
-                let state_ref = state.borrow();
-                if state_ref.private_session || row.thumbnail.is_some() {
-                    None
-                } else {
-                    lookup_storyboard_frame(&state_ref.storyboard_frames, row.time).map(Vec::from)
-                }
+            let player = state.borrow();
+            let has_board = player.storyboard.is_some() && !player.private_session;
+            let jpeg = if player.private_session || row.thumbnail.is_some() {
+                None
+            } else {
+                lookup_storyboard_frame(&player.storyboard_frames, row.time)
             };
             controls
                 .up_next_list
-                .append(&chapter_row(row, storyboard_jpeg.as_deref()));
+                .append(&chapter_row(row, jpeg, has_board));
             actions.push(SidePanelAction::Chapter(row.time));
         }
     }
@@ -511,6 +510,50 @@ pub(crate) fn bookmark_row(
     row
 }
 
+/// GTK lays out the heading, wrapped titles and current marker at different
+/// heights. Use the list's allocated rows rather than assuming a row height.
+fn visible_chapter_times(list: &gtk::ListBox, actions: &[SidePanelAction]) -> Option<(f64, f64)> {
+    let scroller = list
+        .ancestor(gtk::ScrolledWindow::static_type())?
+        .downcast::<gtk::ScrolledWindow>()
+        .ok()?;
+    let scroll = scroller.vadjustment();
+    if scroll.page_size() <= 0.0 {
+        return None;
+    }
+    let first = list.row_at_y(scroll.value().floor() as i32)?.index() as usize;
+    let bottom = (scroll.value() + scroll.page_size()).ceil() as i32 - 1;
+    let end = list
+        .row_at_y(bottom)
+        .map_or(actions.len(), |row| row.index() as usize + 1);
+    let mut times = actions
+        .get(first..end)?
+        .iter()
+        .filter_map(|action| match action {
+            SidePanelAction::Chapter(time) => Some(*time),
+            _ => None,
+        });
+    let start = times.next()?;
+    Some((start, times.next_back().unwrap_or(start)))
+}
+
+fn retain_chapter_frame(state: &mut PlayerState, key: i64, jpeg: Vec<u8>) {
+    state.storyboard_frames.insert(key, jpeg);
+    if state.storyboard_frames.len() > okp_core::youtube_storyboard::MAX_FRAMES {
+        let anchor = state.storyboard_window.map_or(key, |(first, last)| {
+            thumbnails::chapter_time_key(first.midpoint(last))
+        });
+        if let Some(furthest) = state
+            .storyboard_frames
+            .keys()
+            .copied()
+            .max_by_key(|timestamp| timestamp.abs_diff(anchor))
+        {
+            state.storyboard_frames.remove(&furthest);
+        }
+    }
+}
+
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
     let mut dirty = false;
     let events: Vec<_> = controls.thumbnail_events.borrow().try_iter().collect();
@@ -523,8 +566,11 @@ pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<Pla
                 let mut state = state.borrow_mut();
                 if state.source_generation == generation && !state.private_session {
                     for (key, jpeg) in frames {
-                        state.storyboard_frames.insert(key, jpeg);
+                        retain_chapter_frame(&mut state, key, jpeg);
                     }
+                    // On a tall display one viewport may span multiple batches.
+                    // Continue only when a request actually supplied new frames.
+                    state.storyboard_fetch_started = false;
                     dirty = true;
                 }
             }
@@ -537,7 +583,40 @@ pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<Pla
     }
     controls
         .seek_hover_preview
-        .sync_frames(state.borrow().current_file.as_deref());
+        .sync_frames(crate::controls::seek_hover_source(&state.borrow()));
+}
+
+fn request_storyboard_page(
+    state: &mut PlayerState,
+    range: (f64, f64),
+) -> Option<(
+    okp_core::youtube_storyboard::Storyboard,
+    u64,
+    Arc<std::sync::atomic::AtomicBool>,
+)> {
+    let board = state.storyboard.as_ref()?;
+    // A worker owns the second reference to its cancellation token. Polling
+    // again after it finishes picks up any intervening scroll without creating
+    // a thread per scroll event or retrying a failed download on every tick.
+    if state.private_session
+        || (state.storyboard_fetch_started && state.storyboard_window == Some(range))
+        || state
+            .storyboard_cancel
+            .as_ref()
+            .is_some_and(|token| Arc::strong_count(token) > 1)
+    {
+        return None;
+    }
+    state.storyboard_fetch_started = true;
+    state.storyboard_window = Some(range);
+    let request = board.visible_chapters(range.0, range.1, |time| {
+        state
+            .storyboard_frames
+            .contains_key(&thumbnails::chapter_time_key(time))
+    })?;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state.storyboard_cancel = Some(Arc::clone(&cancel));
+    Some((request, state.source_generation, cancel))
 }
 
 pub(crate) fn request_chapter_thumbnail_warm(
@@ -549,19 +628,18 @@ pub(crate) fn request_chapter_thumbnail_warm(
         return;
     }
     let Some(media_path) = snapshot.current_file.as_ref() else {
-        let job = {
-            let mut state = state.borrow_mut();
-            if state.private_session || state.storyboard_fetch_started {
-                None
-            } else if let Some(storyboard) = state.storyboard.clone() {
-                state.storyboard_fetch_started = true;
-                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                state.storyboard_cancel = Some(Arc::clone(&cancel));
-                Some((storyboard, state.source_generation, cancel))
-            } else {
-                None
-            }
+        if !controls.side_panel_user_visible.get()
+            || controls.side_panel_mode.get() != SidePanelMode::Chapters
+        {
+            return;
+        }
+        let Some(range) = visible_chapter_times(
+            &controls.up_next_list,
+            &controls.side_panel_actions.borrow(),
+        ) else {
+            return;
         };
+        let job = request_storyboard_page(&mut state.borrow_mut(), range);
         if let Some((storyboard, generation, cancel)) = job {
             let sender = controls.thumbnail_sender.clone();
             std::thread::spawn(move || {
@@ -854,7 +932,11 @@ pub(crate) fn detection_status_row(text: &str) -> gtk::ListBoxRow {
 pub(crate) const CHAPTER_THUMB_WIDTH: i32 = 112;
 pub(crate) const CHAPTER_THUMB_HEIGHT: i32 = 63;
 
-pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) -> gtk::ListBoxRow {
+pub(crate) fn chapter_row(
+    chapter: &ChapterRow,
+    storyboard_jpeg: Option<&[u8]>,
+    reserve_thumbnail: bool,
+) -> gtk::ListBoxRow {
     let is_current = chapter.is_current;
     let row = gtk::ListBoxRow::new();
     row.add_css_class("okp-up-next-row");
@@ -875,6 +957,9 @@ pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) 
         gdk::Texture::from_bytes(&glib::Bytes::from(bytes))
             .ok()
             .map(|texture| gtk::Picture::for_paintable(&texture))
+    } else if reserve_thumbnail {
+        // Keep the viewport stable while JPEGs arrive and older frames are evicted.
+        Some(gtk::Picture::new())
     } else {
         None
     };
@@ -1301,6 +1386,102 @@ mod tests {
 
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
+    fn storyboard_loads_late_rows_after_scrolling_the_chapter_list() {
+        crate::tests::on_gtk_thread(|| {
+            let entry = serde_json::json!({
+                "id": "0123456789a", "duration": 150,
+                "chapters": (0..150).map(|t| serde_json::json!({"start_time":t})).collect::<Vec<_>>(),
+                "formats": [{
+                    "format_id":"sb1","protocol":"mhtml","width":16,"height":8,
+                    "rows":1,"columns":10,"fps":1.0,
+                    "fragments":(0..15).map(|i| serde_json::json!({
+                        "url": format!("https://i.ytimg.com/sb/0123456789a/M{i}.jpg")
+                    })).collect::<Vec<_>>()
+                }]
+            });
+            let mut player = PlayerState {
+                storyboard: okp_core::youtube_storyboard::Storyboard::from_mpv_hook(
+                    "https://youtu.be/0123456789a",
+                    &entry.to_string(),
+                ),
+                ..PlayerState::default()
+            };
+            let scroller = gtk::ScrolledWindow::new();
+            let list = gtk::ListBox::new();
+            scroller.set_child(Some(&list));
+            let mut actions = vec![SidePanelAction::None];
+            list.append(&panel_heading_row("Chapters"));
+            let chapter = |index| ChapterRow {
+                index,
+                time: index as f64,
+                title: format!("Chapter {index}"),
+                time_label: format!("{index}s"),
+                is_current: index == 0,
+                thumbnail: None,
+            };
+            for i in 0..150 {
+                list.append(&chapter_row(&chapter(i), None, true));
+                actions.push(SidePanelAction::Chapter(i as f64));
+            }
+            scroller.size_allocate(&gtk::Allocation::new(0, 0, 360, 280), -1);
+            let top = visible_chapter_times(&list, &actions).unwrap();
+            assert_eq!(top.0, 0.0);
+            assert!(top.1 < 10.0);
+            let first = request_storyboard_page(&mut player, top).unwrap();
+            let adj = scroller.vadjustment();
+            adj.set_value(adj.upper() - adj.page_size());
+            let bottom = visible_chapter_times(&list, &actions).unwrap();
+            assert!(bottom.0 > 128.0);
+            assert_eq!(bottom.1, 149.0);
+            assert!(request_storyboard_page(&mut player, bottom).is_none());
+            drop(first);
+            let last = request_storyboard_page(&mut player, bottom).unwrap();
+            drop(last);
+            assert!(request_storyboard_page(&mut player, bottom).is_none());
+
+            for time in 0..okp_core::youtube_storyboard::MAX_FRAMES {
+                retain_chapter_frame(&mut player, time as i64 * 1000, vec![1]);
+            }
+            let pixels =
+                gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 16, 8)
+                    .unwrap();
+            pixels.fill(0x4488aaff);
+            retain_chapter_frame(
+                &mut player,
+                149000,
+                pixels.save_to_bufferv("jpeg", &[]).unwrap(),
+            );
+            assert_eq!(
+                player.storyboard_frames.len(),
+                okp_core::youtube_storyboard::MAX_FRAMES
+            );
+            assert!(!player.storyboard_frames.contains_key(&0));
+            let jpeg = lookup_storyboard_frame(&player.storyboard_frames, 149.0).unwrap();
+            let row = chapter_row(&chapter(149), Some(jpeg), true);
+            // Both measurements must include the list's row style and padding.
+            let placeholder = list.row_at_index(150).unwrap();
+            let height = placeholder.measure(gtk::Orientation::Vertical, 360).1;
+            list.remove(&placeholder);
+            list.append(&row);
+            scroller.size_allocate(&gtk::Allocation::new(0, 0, 360, 280), -1);
+            assert_eq!(visible_chapter_times(&list, &actions), Some(bottom));
+            let overlay = row.child().unwrap().first_child().unwrap();
+            let picture = overlay
+                .first_child()
+                .unwrap()
+                .next_sibling()
+                .unwrap()
+                .downcast::<gtk::Picture>()
+                .unwrap();
+            assert!(picture.paintable().is_some());
+            assert_eq!(row.measure(gtk::Orientation::Vertical, 360).1, height);
+            player.private_session = true;
+            assert!(request_storyboard_page(&mut player, top).is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
     fn long_chapter_titles_wrap_in_full_beside_thumbnails_of_one_size() {
         crate::tests::on_gtk_thread(|| {
             let root = tempfile::tempdir().unwrap();
@@ -1323,6 +1504,7 @@ mod tests {
                         thumbnail: Some(path.to_string_lossy().into_owned()),
                     },
                     None,
+                    false,
                 )
             };
             for drawer in [316, 340, 520] {
@@ -1396,5 +1578,66 @@ mod tests {
         );
         assert_eq!(lookup_storyboard_frame(&frames, 460.0), None);
         assert_eq!(lookup_storyboard_frame(&frames, -1.0), None);
+    }
+
+    #[test]
+    fn youtube_storyboard_private_session_discards_in_memory_frames_and_cancels_fetch() {
+        let reply = serde_json::json!({
+            "videoDetails": { "videoId": "0123456789a", "lengthSeconds": "300" },
+            "storyboards": {
+                "playerStoryboardSpecRenderer": {
+                    "spec": "https://i.ytimg.com/sb/0123456789a/storyboard3_L$L/$N.jpg?sqp=abc|160#90#60#5#5#5000#M$M#sig2"
+                }
+            }
+        });
+        let chapters = vec![
+            okp_core::url_resolver::ResolvedChapter {
+                start: 0.0,
+                title: Some("Intro".to_owned()),
+            },
+            okp_core::url_resolver::ResolvedChapter {
+                start: 50.0,
+                title: Some("Middle".to_owned()),
+            },
+        ];
+        let board = okp_core::youtube_storyboard::Storyboard::from_player_reply(
+            "https://www.youtube.com/watch?v=0123456789a",
+            &reply,
+            Some(300.0),
+            &chapters,
+        )
+        .expect("storyboard should parse from player reply");
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut state = PlayerState {
+            storyboard: Some(board),
+            storyboard_fetch_started: true,
+            storyboard_cancel: Some(Arc::clone(&cancel)),
+            ..PlayerState::default()
+        };
+        state
+            .storyboard_frames
+            .insert(thumbnails::chapter_time_key(0.0), vec![0xff, 0xd8, 0xff]);
+        state
+            .storyboard_frames
+            .insert(thumbnails::chapter_time_key(50.0), vec![0xff, 0xd8, 0x00]);
+        assert!(lookup_storyboard_frame(&state.storyboard_frames, 0.0).is_some());
+        assert!(lookup_storyboard_frame(&state.storyboard_frames, 50.0).is_some());
+
+        // Entering Private Session cancels any in-flight worker, clears in-memory frames,
+        // and resets fetch state without touching disk.
+        set_private_session(&mut state, true);
+        assert!(state.private_session);
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!(state.storyboard_frames.is_empty());
+        assert!(!state.storyboard_fetch_started);
+        assert!(state.storyboard.is_some());
+        assert_eq!(lookup_storyboard_frame(&state.storyboard_frames, 0.0), None);
+
+        // Leaving Private Session retains the storyboard plan so thumbnails can refetch.
+        set_private_session(&mut state, false);
+        assert!(!state.private_session);
+        assert!(state.storyboard.is_some());
+        assert!(!state.storyboard_fetch_started);
     }
 }

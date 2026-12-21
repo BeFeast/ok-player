@@ -102,7 +102,7 @@ class PlayerWindow: NSWindow {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // AppKit offers Command-F to the focused editor before sendEvent.
-        // Both delivery paths should open the same search from any page.
+        // Both delivery paths must ask the active page first.
         if handleFind(event) { return true }
         guard !isBrowsingLibrary else { return super.performKeyEquivalent(with: event) }
         if event.modifierFlags.contains(.command), inputRouter?.handleKey(event, in: self) == true { return true }
@@ -179,7 +179,8 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     private var normalFrame: CGRect?
     private var frameDefaults: UserDefaults?
     private var idleFrameResizedInPrivate = false
-    private var preserveBrowserReturnSize = false
+    private var savedPlaybackResize = false
+    private var browserReturnFrame: CGRect?
     private var previousKeyLoopSetting: Bool?
     private var fullscreenTransition = false
     var onExitMiniPlayer: (() -> Void)?
@@ -425,7 +426,15 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     func setLibraryVisible(_ visible: Bool, title: String = "Jellyfin Library") {
         browserTitle = title
         if visible && !window.isBrowsingLibrary {
-            preserveBrowserReturnSize = playingSource != nil && aspect != nil
+            // Browser pages resize freely. Keep the video frame across page
+            // switches, even when the browser no longer has the video aspect.
+            browserReturnFrame = playingSource != nil && aspect != nil ? (normalFrame ?? window.frame) : nil
+        } else if !visible && window.isBrowsingLibrary, let frame = browserReturnFrame {
+            if isStandardWindow {
+                restore(frame)
+            } else if normalFrame != nil {
+                normalFrame = frame
+            }
         }
         // SwiftUI inserts the username and password fields after Quick Connect
         // is already in the window. Keep AppKit's Tab order current as it does.
@@ -465,7 +474,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             updateSecondarySubtitleClearance()
         }
         if playingSource != snapshot.source {
-            if edition == nil || edition != playingEdition { preserveBrowserReturnSize = false }
+            if edition == nil || edition != playingEdition { browserReturnFrame = nil }
             playingEdition = edition
         }
         if playingSource != snapshot.source || snapshot.video == nil { pendingFullscreenFit = nil }
@@ -535,7 +544,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     /// must not overwrite the last size the user chose by dragging an edge.
     func saveIdleWindowFrame(privateSession: Bool) {
         guard !chrome.hasMedia, idleFrame == nil, isStandardWindow, !privateSession,
-              !idleFrameResizedInPrivate, let frameDefaults else { return }
+              !idleFrameResizedInPrivate, !savedPlaybackResize, let frameDefaults else { return }
         PlayerWindowFrame.save(window.frame, to: frameDefaults)
     }
 
@@ -604,6 +613,9 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             idleFrame = window.frame
             idleFrameResizedInPrivate = false
         }
+        // Closing a video restores the older Home frame. Saving that frame
+        // at shutdown would undo the user's most recent playback resize.
+        savedPlaybackResize = chrome.hasMedia && !window.isBrowsingLibrary
         if let frameDefaults { PlayerWindowFrame.save(window.frame, to: frameDefaults) }
     }
 
@@ -654,12 +666,12 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         // Reopening the corner video from a browser row gives the same file a
         // new one-shot fit. Consume it without resizing. Expanding the corner
         // alone owes no fit and must not suppress a future independent open.
-        defer { preserveBrowserReturnSize = false }
+        defer { browserReturnFrame = nil }
         guard let content = rules.initialWindowFit(backingScale: screen.backingScaleFactor,
                                                     visibleFrame: area,
                                                     minSize: contentSize(forFrameSize: window.minSize),
                                                     chrome: videoChrome),
-              !window.isInFullscreen, !window.isMiniPlayer, applyInitialFit, !preserveBrowserReturnSize else { return }
+              !window.isInFullscreen, !window.isMiniPlayer, applyInitialFit, browserReturnFrame == nil else { return }
         applyFit(content, in: area)
     }
 

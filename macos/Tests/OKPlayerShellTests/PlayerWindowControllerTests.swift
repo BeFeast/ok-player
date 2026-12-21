@@ -340,6 +340,23 @@ final class PlayerWindowControllerTests: XCTestCase {
         XCTAssertEqual(pauses, 1)
     }
 
+    func testWindowDispatchesFirstVideoClickSynchronouslyAndSecondTogglesFullscreen() throws {
+        controller.sessionChanged(playing(wide))
+        video.hasVideo = true
+        window.contentView?.layoutSubtreeIfNeeded()
+        let center = video.convert(NSPoint(x: video.bounds.midX, y: video.bounds.midY), to: nil)
+
+        // Exercise AppKit hit testing and both halves of the click. Do not
+        // pump the run loop between mouseUp and the session assertion (#1204).
+        XCTAssertTrue(window.contentView?.hitTest(center) === video)
+        try drag(from: center, through: [], clickCount: 1)
+        XCTAssertEqual(rules.releases, [1])
+        XCTAssertEqual(fullscreenToggles, 0)
+        try drag(from: center, through: [], clickCount: 2)
+        XCTAssertEqual(rules.releases, [1, 2])
+        XCTAssertEqual(fullscreenToggles, 1)
+    }
+
     func testDoubleClickAndThirdReleaseReachTheSessionInOrder() throws {
         for count in 1...3 { try release(clickCount: count) }
         XCTAssertEqual(rules.releases, [1, 2, 3])
@@ -356,14 +373,15 @@ final class PlayerWindowControllerTests: XCTestCase {
     // MARK: Window drag (#1012)
 
     /// Press at `start`, drag through `path` (screen offsets in points) and release.
-    private func drag(from start: NSPoint, through path: [CGVector], dispatchThroughWindow: Bool = false) throws {
+    private func drag(from start: NSPoint, through path: [CGVector], dispatchThroughWindow: Bool = false,
+                      clickCount: Int = 1) throws {
         let screenStart = window.convertPoint(toScreen: start)
         func event(_ type: NSEvent.EventType, _ offset: CGVector) throws -> NSEvent {
             let screen = CGPoint(x: screenStart.x + offset.dx, y: screenStart.y + offset.dy)
             return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: window.convertPoint(fromScreen: screen),
                                                     modifierFlags: [], timestamp: 0,
                                                     windowNumber: window.windowNumber, context: nil, eventNumber: 0,
-                                                    clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
+                                                    clickCount: clickCount, pressure: type == .leftMouseUp ? 0 : 1))
         }
         let down = try event(.leftMouseDown, .zero)
         if dispatchThroughWindow {
@@ -534,6 +552,34 @@ final class PlayerWindowControllerTests: XCTestCase {
         rules.manualFit = fit
         controller.fitWindow(to: wide)
         XCTAssertEqual(contentFrame, fit)
+    }
+
+    func testBrowserResizeKeepsSeparateVideoAndHomeFrames() {
+        controller.verificationWorkArea = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        controller.sessionChanged(playing(wide))
+        let movie = CGRect(x: 90, y: 100, width: 640, height: 408)
+        window.setFrame(movie, display: false)
+        controller.windowDidEndLiveResize()
+        controller.setLibraryVisible(true, title: "Continue")
+        XCTAssertEqual(window.frame, movie)
+
+        let browser = CGRect(x: 40, y: 50, width: 980, height: 720)
+        window.setFrame(browser, display: false)
+        controller.windowDidEndLiveResize()
+        for page in ["History", "Library"] {
+            controller.setLibraryVisible(true, title: page)
+            controller.sessionChanged(playing(wide))
+            XCTAssertEqual(window.frame, browser)
+        }
+        controller.setLibraryVisible(false)
+        XCTAssertEqual(window.frame, movie)
+        controller.sessionChanged(playing(nil))
+        rules.fits = [CGRect(x: 80, y: 90, width: 800, height: 498)]
+        controller.sessionChanged(playing(wide))
+        XCTAssertTrue(rules.fits.isEmpty)
+        XCTAssertEqual(window.frame, movie)
+        controller.sessionChanged(SessionSnapshot())
+        XCTAssertEqual(window.frame, browser)
     }
 
     func testSameEditionHasNewJellyfinRoutesButOnlyChangingEditionOrAccountRefits() {

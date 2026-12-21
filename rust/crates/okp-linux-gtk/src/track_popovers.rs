@@ -2355,6 +2355,9 @@ pub(crate) fn drain_mpv_events(
         playlist_entry_id,
     } in events
     {
+        if crate::mpv_bridge::event_needs_embed_parent_commit(&event) {
+            crate::mpv_bridge::commit_native_embed_parent(&state.borrow());
+        }
         // During extraction, these belong to the old engine source that was stopped.
         // Likewise, any lifecycle event stamped with an older libmpv playlist entry id
         // belongs to a superseded source (#769).
