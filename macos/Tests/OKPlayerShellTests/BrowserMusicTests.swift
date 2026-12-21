@@ -172,6 +172,7 @@ final class BrowserMusicTests: XCTestCase {
             settle()
             XCTAssertTrue(player.showingQueue)
             XCTAssertTrue(app.browser.chrome.nowPlaying)
+            XCTAssertEqual(session.queue.map(\.id), ["song"], "Queue must be populated before sign-out")
 
             library.signOut()
             settle()
