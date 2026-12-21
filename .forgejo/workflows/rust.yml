@@ -302,10 +302,8 @@ jobs:
 
   smokes:
     name: Linux smokes
-    needs: rust
     # Not a required check. On main it says whether the merged player still works on a
     # display, so a red run there needs an owner.
-    if: github.event_name == 'push' || needs.rust.outputs.smokes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
