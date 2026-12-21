@@ -2146,6 +2146,20 @@ impl Mpv {
     /// values below it belong to superseded sources (#769). `None` without an
     /// event pump.
     pub fn load_file_async(&self, path: &Path) -> Result<Option<i64>, MpvError> {
+        self.reserve_and_queue_load(path, |args| {
+            check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), 0, args.as_ptr()) })
+        })
+    }
+
+    /// Reserve an entry id for `path`, then let `queue` hand its `loadfile` to
+    /// libmpv. In that order: libmpv may start the entry before `queue` returns,
+    /// and an id reserved after that would make the entry's own events look
+    /// superseded. A load that could not be queued reserves nothing.
+    fn reserve_and_queue_load(
+        &self,
+        path: &Path,
+        queue: impl FnOnce(&[*const c_char]) -> Result<(), MpvError>,
+    ) -> Result<Option<i64>, MpvError> {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load();
         }
@@ -2153,8 +2167,12 @@ impl Mpv {
         let path = path_to_cstring(path)?;
         let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
 
-        check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), 0, args.as_ptr()) })?;
-        Ok(self.pump.as_ref().map(EventPump::reserve_next_entry))
+        let reserved = self.pump.as_ref().map(EventPump::next_entry);
+        queue(&args)?;
+        if let (Some(pump), Some(id)) = (self.pump.as_ref(), reserved) {
+            pump.note_entry(id);
+        }
+        Ok(reserved)
     }
 
     pub fn load_url(&self, url: &str) -> Result<(), MpvError> {
@@ -6292,6 +6310,57 @@ mod tests {
             .expect("async load should queue")
             .expect("a pumped engine reserves an entry id");
         assert!(loaded_b < reserved_c, "{loaded_b} < {reserved_c}");
+    }
+
+    /// The caller can lose the CPU right after it queued a load. libmpv then
+    /// starts the entry first, and the reservation must still not be above it:
+    /// the shell drops events below the reservation as those of an older file.
+    #[test]
+    fn load_file_async_reservation_holds_when_libmpv_starts_the_entry_first() {
+        let root = unique_temp_dir("okp-mpv-load-file-async-late-caller");
+        let clip = root.path().join("a.avi");
+        write_codec_neutral_media_fixture(&clip);
+        let options = [
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options)
+            .expect("libmpv must be loadable for async entry test");
+        mpv.start_event_pump_without_audio_devices();
+        let give_up = Instant::now() + Duration::from_secs(60);
+
+        let mut loaded = None;
+        let reserved = mpv
+            .reserve_and_queue_load(&clip, |args| {
+                check(unsafe { ffi::mpv_command_async(mpv.handle.as_ptr(), 0, args.as_ptr()) })?;
+                while loaded.is_none() {
+                    assert!(Instant::now() < give_up, "the queued clip never loaded");
+                    loaded = mpv
+                        .take_lifecycle_events_with_entries()
+                        .iter()
+                        .find(|e| matches!(e.event, MpvEvent::FileLoaded { .. }))
+                        .and_then(|e| e.playlist_entry_id);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(())
+            })
+            .expect("the load should queue")
+            .expect("a pumped engine reserves an entry id");
+        let loaded = loaded.expect("libmpv reports the clip's entry id");
+        assert!(
+            loaded >= reserved,
+            "reservation {reserved} must not exceed the id libmpv assigned ({loaded})"
+        );
+
+        // The next load is still above this one, and one that cannot be queued
+        // leaves no gap for the load after it.
+        assert!(mpv.reserve_and_queue_load(&clip, |_| check(-1)).is_err());
+        let next = mpv
+            .load_file_async(&clip)
+            .expect("the next load should queue")
+            .expect("a pumped engine reserves an entry id");
+        assert_eq!(next, loaded + 1);
     }
 
     #[test]

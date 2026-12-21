@@ -378,12 +378,16 @@ impl EventPump {
         self.shared.entry_floor.fetch_max(id, Ordering::AcqRel);
     }
 
-    /// Reserve the lowest entry id a load queued now can receive: one above
-    /// every id known or reserved so far. libmpv only ever hands out larger ids,
-    /// so events of earlier entries compare below it (#769) while the queued
-    /// load never waits for libmpv's core thread (#1162).
-    pub(crate) fn reserve_next_entry(&self) -> i64 {
-        self.shared.entry_floor.fetch_add(1, Ordering::AcqRel) + 1
+    /// The lowest entry id a load queued now can receive: one above every id
+    /// known or reserved so far. libmpv only ever hands out larger ids, so
+    /// events of earlier entries compare below it (#769) while the queued load
+    /// never waits for libmpv's core thread (#1162).
+    ///
+    /// Read it before queuing the load and [`Self::note_entry`] it after: libmpv
+    /// can start the entry as soon as it is queued, and once the pump has seen
+    /// that, this is one above the load's own id.
+    pub(crate) fn next_entry(&self) -> i64 {
+        self.shared.entry_floor.load(Ordering::Acquire) + 1
     }
 
     pub(crate) fn begin_media_load(&self) {
