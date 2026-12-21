@@ -53,10 +53,11 @@ is doing the merging.
   shrink, and a line goes only when its test has stopped reading source text
   altogether - not when it merely acquired one behavioural assertion.
   Read the header of that file before you rely on the check: it lists what the
-  detector does not see. In particular, **one assertion containing any call
-  clears a whole test** - `assert_eq!(Some(1).unwrap(), 1);` beside three
-  `source.contains` greps turns a rejection into a pass, measured. That gap is
-  deliberate (closing it misclassifies real behavioural tests) and it is why
+  detector does not see. In particular, **one assertion that calls an
+  unknown name clears a whole test**. Calls into the standard library on
+  literals no longer count (`assert_eq!(Some(1).unwrap(), 1);`, `1.max(2)`,
+  `std::env::current_dir()`), but `assert!(made_up_name())` still does: the
+  check cannot tell a workspace function from an undefined one. That is why
   this rule is a floor, not a verdict: a green check is not evidence that your
   test asserts anything, and adding a junk assertion to get past it is
   laundering, not a fix.
