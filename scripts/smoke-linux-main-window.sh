@@ -32,6 +32,23 @@ if [[ "${OKP_MAIN_WINDOW_SHUTDOWN_ONLY:-0}" == "1" \
   exit 2
 fi
 
+# The idle surface is checked in one explicit scheme. Unset keeps the app's
+# default (Auto, which resolves to light under Xvfb).
+COLOR_SCHEME="${OKP_MAIN_WINDOW_COLOR_SCHEME:-}"
+case "$COLOR_SCHEME" in
+  ""|light|dark) ;;
+  *) echo "Unsupported OKP_MAIN_WINDOW_COLOR_SCHEME: $COLOR_SCHEME" >&2; exit 2 ;;
+esac
+
+# The Welcome Open action is a filled brand action: the light scheme's accent
+# with onAccent text (css.rs `button.okp-idle-primary-button`) in both schemes.
+palette_color() {
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]][sys.argv[3]])' \
+    "$ROOT/brand/palette.json" "$1" "$2"
+}
+OPEN_ACCENT="$(palette_color light accent)"
+OPEN_ON_ACCENT="$(palette_color light onAccent)"
+
 if [[ "${OKP_MAIN_WINDOW_FIT_ONLY:-0}" != "1" ]]; then
   mkdir -p "$OUT_DIR/cache" "$OUT_DIR/runtime"
   chmod 700 "$OUT_DIR/runtime"
@@ -41,12 +58,16 @@ if [[ "${OKP_MAIN_WINDOW_FIT_ONLY:-0}" != "1" ]]; then
     "$ISOLATED_XVFB_SESSION" "$OUT_DIR/xvfb-evidence.txt" "$OUT_DIR/xvfb.log" \
     '-screen 0 1280x900x24 -nolisten tcp -noreset' \
     "$ISOLATED_DBUS_SESSION" "$OUT_DIR/session-evidence.txt" \
-    bash -s -- "$BINARY" "$OUT_DIR" "$IDLE_OSC_ASSERT" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
+    bash -s -- "$BINARY" "$OUT_DIR" "$IDLE_OSC_ASSERT" "$COLOR_SCHEME" \
+    "$OPEN_ACCENT" "$OPEN_ON_ACCENT" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
 IDLE_OSC_ASSERT="$3"
+COLOR_SCHEME="$4"
+OPEN_ACCENT="$5"
+OPEN_ON_ACCENT="$6"
 
 export GDK_BACKEND=x11
 # Xvfb cannot prove portal behavior. Keep its startup deterministic instead of
@@ -67,9 +88,15 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:?}"
 mkdir -p "$XDG_CONFIG_HOME/ok-player" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" \
   "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
-cat >"$XDG_CONFIG_HOME/ok-player/settings.json" <<'JSON'
+appearance_json=""
+case "$COLOR_SCHEME" in
+  light) appearance_json='"appearance": { "theme": "Light" },' ;;
+  dark) appearance_json='"appearance": { "theme": "Dark" },' ;;
+esac
+cat >"$XDG_CONFIG_HOME/ok-player/settings.json" <<JSON
 {
   "version": 1,
+  ${appearance_json}
   "updates": { "auto_check": false }
 }
 JSON
