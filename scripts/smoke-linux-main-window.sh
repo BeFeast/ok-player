@@ -137,6 +137,10 @@ local_contrast() {
 }
 
 sleep 1
+# The idle crops below are measured on the canonical 1120x680 viewport; the
+# production default is larger, so request it explicitly and keep it fixed.
+OKP_WINDOW_SIZE=1120x680 \
+OKP_FIXED_VIEWPORT_SMOKE=1 \
 OKP_SKIP_OPEN_INSTALLER=1 \
 OKP_SKIP_DEB_SELF_INSTALL=1 \
 timeout 40s "$BINARY" >"$OUT_DIR/app.log" 2>&1 &
@@ -160,6 +164,10 @@ for _ in $(seq 1 100); do
 done
 if [[ -z "$window_id" ]]; then
   echo "Timed out waiting for the visible 1120x680 main window" >&2
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    xwininfo -id "$candidate" 2>/dev/null | rg 'Width:|Height:|Map State:' >&2 || true
+  done <"$OUT_DIR/window.ids"
   cat "$OUT_DIR/app.log" >&2 || true
   exit 1
 fi
