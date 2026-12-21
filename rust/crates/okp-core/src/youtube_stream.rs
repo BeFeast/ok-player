@@ -4478,17 +4478,42 @@ mod tests {
         stop.store(true, Ordering::Release);
     }
 
-    /// Wait until no worker of `stream` has a range request on its way.
+    /// The requests a server may still see from `stream` after its local backing
+    /// was committed: `counter` minus what it showed right after the commit.
     ///
-    /// A worker picks its range under the state lock and sends the request
-    /// after releasing it, so a request picked just before a local backing was
-    /// committed can still reach the server after the commit returned. Count
-    /// requests only once those have finished: no new one may follow them.
-    fn wait_for_in_flight_ranges(stream: &YoutubeStream) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !stream.core.state.lock().unwrap().in_flight.is_empty() {
-            assert!(Instant::now() < deadline, "a range request never finished");
-            thread::sleep(Duration::from_millis(2));
+    /// A worker picks its range under the state lock and sends the request after
+    /// releasing it, so one picked just before the commit can arrive after it.
+    /// Only those are allowed. A worker that picks another range has not noticed
+    /// the local backing.
+    struct AfterCommit<'a> {
+        counter: &'a AtomicUsize,
+        on_their_way: usize,
+        seen: usize,
+    }
+
+    impl<'a> AfterCommit<'a> {
+        fn start(stream: &YoutubeStream, counter: &'a AtomicUsize) -> Self {
+            // In this order: a request that arrives in between is in both.
+            let on_their_way = stream.core.state.lock().unwrap().in_flight.len();
+            Self {
+                counter,
+                on_their_way,
+                seen: counter.load(Ordering::Acquire),
+            }
+        }
+
+        fn assert_no_new_request(&self, stream: &YoutubeStream) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !stream.core.state.lock().unwrap().in_flight.is_empty() {
+                assert!(Instant::now() < deadline, "a range request never finished");
+                thread::sleep(Duration::from_millis(2));
+            }
+            let late = self.counter.load(Ordering::Acquire) - self.seen;
+            assert!(
+                late <= self.on_their_way,
+                "{late} requests after the commit, {} were on their way",
+                self.on_their_way
+            );
         }
     }
 
@@ -5830,8 +5855,7 @@ mod tests {
         ));
 
         // Force server to 500 and record request count: reads across seeks must use 0 HTTP requests.
-        wait_for_in_flight_ranges(&stream);
-        let reqs_after_attach = requests.load(Ordering::Acquire);
+        let after_attach = AfterCommit::start(&stream, &requests);
         status.store(500, Ordering::Release);
 
         let mut chunk = vec![0u8; 64 * 1024];
@@ -5865,7 +5889,7 @@ mod tests {
         );
         assert_eq!(&chunk[..4096], &payload[tail_off as usize..]);
         assert_eq!(stream.read_into(&mut probe).unwrap(), 0);
-        assert_eq!(requests.load(Ordering::Acquire), reqs_after_attach);
+        after_attach.assert_no_new_request(&stream);
 
         drop(stream);
         cancel_handoffs(std::slice::from_ref(&uri));
@@ -5949,10 +5973,8 @@ mod tests {
         assert!(v_stream.core.has_local_backing.load(Ordering::Acquire));
         assert!(a_stream.core.has_local_backing.load(Ordering::Acquire));
 
-        wait_for_in_flight_ranges(&v_stream);
-        wait_for_in_flight_ranges(&a_stream);
-        let v_reqs_committed = v_reqs.load(Ordering::Acquire);
-        let a_reqs_committed = a_reqs.load(Ordering::Acquire);
+        let v_after_commit = AfterCommit::start(&v_stream, &v_reqs);
+        let a_after_commit = AfterCommit::start(&a_stream, &a_reqs);
         v_status.store(500, Ordering::Release);
         a_status.store(500, Ordering::Release);
 
@@ -5995,8 +6017,8 @@ mod tests {
         assert_eq!(probe, audio_payload[audio_payload.len() - 4096..]);
         assert_eq!(a_stream.read_into(&mut probe).unwrap(), 0);
 
-        assert_eq!(v_reqs.load(Ordering::Acquire), v_reqs_committed);
-        assert_eq!(a_reqs.load(Ordering::Acquire), a_reqs_committed);
+        v_after_commit.assert_no_new_request(&v_stream);
+        a_after_commit.assert_no_new_request(&a_stream);
 
         drop(v_stream);
         drop(a_stream);
@@ -6202,10 +6224,8 @@ mod tests {
         assert!(v_stream.core.has_local_backing.load(Ordering::Acquire));
         assert!(a_stream.core.has_local_backing.load(Ordering::Acquire));
 
-        wait_for_in_flight_ranges(&v_stream);
-        wait_for_in_flight_ranges(&a_stream);
-        let v_reqs_committed = v_reqs.load(Ordering::Acquire);
-        let a_reqs_committed = a_reqs.load(Ordering::Acquire);
+        let v_after_commit = AfterCommit::start(&v_stream, &v_reqs);
+        let a_after_commit = AfterCommit::start(&a_stream, &a_reqs);
         v_status.store(500, Ordering::Release);
         a_status.store(500, Ordering::Release);
 
@@ -6221,8 +6241,8 @@ mod tests {
             4096
         );
         assert_eq!(probe, video_payload[1024 * 1024..1024 * 1024 + 4096]);
-        assert_eq!(v_reqs.load(Ordering::Acquire), v_reqs_committed);
-        assert_eq!(a_reqs.load(Ordering::Acquire), a_reqs_committed);
+        v_after_commit.assert_no_new_request(&v_stream);
+        a_after_commit.assert_no_new_request(&a_stream);
 
         drop(v_stream);
         drop(a_stream);
