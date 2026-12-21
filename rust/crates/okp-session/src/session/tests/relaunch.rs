@@ -315,7 +315,7 @@ fn relaunch_unsupported_urls_prevent_a_partial_save() {
             action: PlaylistAction::Queue {
                 sources: vec![MediaSource {
                     kind: SourceKind::Url,
-                    location: "https://example.org/media.wav".into(),
+                    location: "https://example.org/media.wav?token=secret".into(),
                     path_bytes: None,
                 }],
                 mode: QueueMode::Append,
@@ -384,7 +384,15 @@ fn relaunch_late_read_cannot_win_even_when_the_explicit_request_fails() {
         // Hold the worker's exact reply channel across the intervening command.
         let worker = lock(&session.shared.state).relaunch.start_read();
         session.dispatch(&command);
-        assert!(worker.send(queue.clone()).is_err(), "{command:?}");
+        assert!(
+            worker
+                .send(crate::session::relaunch::PendingRestore {
+                    queue: queue.clone(),
+                    jellyfin_streams: Vec::new(),
+                })
+                .is_err(),
+            "{command:?}"
+        );
         let expected = matches!(command, Command::Playlist { .. }).then_some(&chosen);
         assert_eq!(session.snapshot().source.as_ref(), expected);
     }
@@ -645,3 +653,4 @@ fn relaunch_passive_load_respects_dismissal_until_play_or_explicit_reopen() {
 }
 
 mod mixed;
+mod network;

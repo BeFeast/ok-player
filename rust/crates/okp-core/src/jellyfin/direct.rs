@@ -159,6 +159,32 @@ pub fn discard_music_stream(location: &str) {
     }
 }
 
+#[derive(Clone)]
+struct HandoffPin {
+    profile: String,
+    item: Uuid,
+    edition: String,
+    server: Weak<Server>,
+}
+
+fn handoff_pins() -> MutexGuard<'static, HashMap<String, HandoffPin>> {
+    static PINS: LazyLock<Mutex<HashMap<String, HandoffPin>>> = LazyLock::new(Mutex::default);
+    PINS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Credential-free `(profile, item, edition)` reference for a live,
+/// non-private `okpjellyfin://` stream in this process.
+pub fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
+    if !is_direct_play(location) {
+        return None;
+    }
+    if let Some(pin) = saved::resume_pin(location) {
+        return Some(pin);
+    }
+    let pin = handoff_pins().get(location)?.clone();
+    (!pin.server.upgrade()?.stopped()).then_some((pin.profile, pin.item, pin.edition))
+}
+
 /// A client owns one unclaimed video handoff and up to two for music.
 /// Once opened, libmpv owns the reader until close.
 pub(super) struct Handoff(String, Option<saved::Pin>);
@@ -166,6 +192,7 @@ pub(super) struct Handoff(String, Option<saved::Pin>);
 impl Drop for Handoff {
     fn drop(&mut self) {
         pending().remove(&self.0);
+        handoff_pins().remove(&self.0);
     }
 }
 
@@ -397,6 +424,19 @@ pub(super) fn prepare(
             created: Instant::now(),
         },
     );
+    if let Ok(policy) = server.visibility()
+        && let Some(profile) = viewing.playlist_profile(&policy)
+    {
+        handoff_pins().insert(
+            location.clone(),
+            HandoffPin {
+                profile,
+                item,
+                edition: selected.id.to_owned(),
+                server: Arc::downgrade(server),
+            },
+        );
+    }
     *handoff = Some(Handoff(
         location,
         Some(saved::Pin::new(item, selected.id, title)),

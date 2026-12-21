@@ -12,11 +12,24 @@ use std::time::Duration;
 /// disconnected volume.
 const QUIT_SAVE_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// Fresh, profile-bound authorization for persisted Jellyfin queue entries.
+/// Returns one fresh `okpjellyfin://` stream URI per requested reference (in
+/// order, with unavailable rows marked unavailable), or `None` when signed out,
+/// in private mode, or the active profile does not match.
+pub type JellyfinAuthorizer =
+    Arc<dyn Fn(&[queue_resume::JellyfinRef]) -> Option<Vec<String>> + Send + Sync>;
+
+pub(super) struct PendingRestore {
+    pub(super) queue: ResumeQueue,
+    pub(super) jellyfin_streams: Vec<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Relaunch {
     profile: Option<PathBuf>,
     attempted: bool,
-    pending: Option<Receiver<ResumeQueue>>,
+    pending: Option<Receiver<PendingRestore>>,
+    authorizer: Option<JellyfinAuthorizer>,
     generation: u64,
     // Only a successful new open may release a forgotten queue.
     forgotten: bool,
@@ -37,7 +50,7 @@ impl Relaunch {
         self.pending.is_some()
     }
 
-    pub(super) fn start_read(&mut self) -> mpsc::Sender<ResumeQueue> {
+    pub(super) fn start_read(&mut self) -> mpsc::Sender<PendingRestore> {
         let (send, receive) = mpsc::channel();
         self.pending = Some(receive);
         send
@@ -124,11 +137,31 @@ impl State {
             return DispatchResult::NoOp {};
         };
         let send = self.relaunch.start_read();
+        let authorizer = self.relaunch.authorizer.clone();
         let result = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
                 if let Ok(Some(queue)) = claim.read() {
-                    let _ = send.send(queue);
+                    let jellyfin_refs = queue.jellyfin_refs();
+                    let jellyfin_streams = if jellyfin_refs.is_empty() {
+                        Some(Vec::new())
+                    } else {
+                        authorizer
+                            .as_ref()
+                            .and_then(|auth| auth(&jellyfin_refs))
+                            .filter(|streams| {
+                                streams.len() == jellyfin_refs.len()
+                                    && streams
+                                        .iter()
+                                        .all(|url| okp_core::jellyfin::is_direct_play(url))
+                            })
+                    };
+                    if let Some(jellyfin_streams) = jellyfin_streams {
+                        let _ = send.send(PendingRestore {
+                            queue,
+                            jellyfin_streams,
+                        });
+                    }
                 }
                 drop(send);
                 signal.notify();
@@ -149,18 +182,24 @@ impl State {
             return;
         }
         self.relaunch.pending = None;
-        let Ok(queue) = result else { return };
+        let Ok(PendingRestore {
+            queue,
+            jellyfin_streams,
+        }) = result
+        else {
+            return;
+        };
         if !self.history.can_resume()
             || self.machine.machine().snapshot().source.is_some()
             || self.playlist.is_reading()
         {
             return;
         }
-        let Some(current) = queue.current_path() else {
+        let Some(current) = queue.current_source(&jellyfin_streams) else {
             return;
         };
         let command = Command::Open {
-            source: MediaSource::local(current),
+            source: MediaSource::from_item(&current),
             resume_from: Some(queue.position),
             audio_track: None,
             subtitle_track: None,
@@ -175,7 +214,8 @@ impl State {
         );
         if matches!(result, DispatchResult::Accepted { .. }) {
             self.history.defer_restored_open();
-            self.playlist.restored(queue, &self.history);
+            self.playlist
+                .restored(queue, jellyfin_streams, &self.history);
         }
     }
 
@@ -200,6 +240,12 @@ impl State {
 }
 
 impl Session {
+    /// Provide fresh, profile-bound authorization for persisted Jellyfin queue
+    /// entries on relaunch.
+    pub fn set_jellyfin_authorizer(&self, authorizer: Option<JellyfinAuthorizer>) {
+        lock(&self.shared.state).relaunch.authorizer = authorizer;
+    }
+
     pub(super) fn close_for_quit(&self) -> DispatchResult {
         self.close_preparing(queue_resume::prepare)
     }

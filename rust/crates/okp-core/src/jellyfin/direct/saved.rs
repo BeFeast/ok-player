@@ -186,6 +186,7 @@ enum State {
 
 #[derive(Clone)]
 struct Ticket {
+    profile: String,
     pin: Pin,
     artwork: Option<Arc<Value>>,
     music: bool,
@@ -217,6 +218,11 @@ pub(super) fn title(location: &str) -> Option<String> {
     ticket(location)
         .filter(|entry| entry.state != State::Unavailable)
         .map(|entry| entry.pin.title)
+}
+
+pub(super) fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
+    let entry = ticket(location)?;
+    Some((entry.profile, entry.pin.item, entry.pin.edition))
 }
 
 pub(super) fn is_music(location: &str) -> bool {
@@ -349,6 +355,7 @@ impl Playlists {
             };
             let location = format!("{PREFIX}{}/{suffix}", Uuid::new_v4().simple());
             let ticket = Ticket {
+                profile: profile.to_owned(),
                 pin: Pin::new(item, edition, title),
                 artwork: if state == State::Ready && !music {
                     artwork

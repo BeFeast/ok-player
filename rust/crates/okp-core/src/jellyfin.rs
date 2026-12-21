@@ -40,7 +40,7 @@ pub(crate) use direct::valid_media_source_id;
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, direct_play_title,
     discard_music_stream, initial_tracks, is_direct_play, is_sidecar_choice, queued_music_album,
-    queued_music_track,
+    queued_music_track, resume_pin,
 };
 use discover::{Catalogue, Shelf};
 pub use focus::{focus, focus_portrait};
@@ -290,6 +290,36 @@ impl Jellyfin {
     /// The handle remains valid across logins for the lifetime of this client.
     pub fn report_cancellation(&self) -> ReportCancellation {
         self.viewing.reports.clone()
+    }
+
+    /// Re-authorize persisted Jellyfin queue references against the active
+    /// viewing profile. Returns one fresh `okpjellyfin://` stream URI per
+    /// reference (matching order, with unavailable rows marked unavailable)
+    /// and activates the batch, or `None` if signed out, private, or the
+    /// active profile does not match every reference.
+    pub fn authorize_resume_pins(
+        &mut self,
+        refs: &[crate::queue_resume::JellyfinRef],
+    ) -> Option<Vec<String>> {
+        if refs.is_empty() {
+            return Some(Vec::new());
+        }
+        let sources = refs
+            .iter()
+            .map(crate::queue_resume::JellyfinRef::to_playlist_source)
+            .collect();
+        let reply = self.dispatch(Action::PreparePlaylist { sources }).ok()?;
+        let batch = Uuid::parse_str(reply["playlistBatch"].as_str()?).ok()?;
+        let streams = reply["playlistStreams"]
+            .as_array()?
+            .iter()
+            .map(|value| value.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        if streams.len() != refs.len() {
+            return None;
+        }
+        self.dispatch(Action::ActivatePlaylist { batch }).ok()?;
+        Some(streams)
     }
 
     /// The small JSON envelope is shared by every shell. Never forward raw
