@@ -2007,14 +2007,11 @@ pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     state.history.observe_choices(preferences);
     let position = playback.time_pos.unwrap_or(0.0);
-    if let Some(duration) = playback
+    let youtube = if let Some(duration) = playback
         .duration
         .filter(|duration| duration.is_finite() && *duration > 0.0)
         && position.is_finite()
     {
-        if !private_session && let Some(view) = state.youtube.upgrade() {
-            view.progress(&source, position, duration, false);
-        }
         state.progress_reporter.observe(
             private_session,
             &source.history_key(),
@@ -2022,6 +2019,15 @@ pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
             duration,
             false,
         );
+        (!private_session)
+            .then(|| state.youtube.upgrade().map(|view| (view, duration)))
+            .flatten()
+    } else {
+        None
+    };
+    drop(state);
+    if let Some((view, duration)) = youtube {
+        view.progress(&source, position, duration, false);
     }
 }
 
@@ -2181,45 +2187,50 @@ pub(crate) fn finish_current_progress(
         (state.private_session, source)
     };
 
-    let mut state = state.borrow_mut();
-    // The session history marks the media it follows finished and saves.
-    let followed = state.history.refresh(EngineReport {
-        status: okp_core::player::PlaybackStatus::Ended,
-        end_reason: Some(okp_core::player::EndReason::Eof),
-        ..EngineReport::default()
-    });
-    if !private_session && let Some(view) = state.youtube.upgrade() {
-        view.progress(&source, 0.0, ended_duration.unwrap_or_default(), true);
-    }
-    // With no history row changed (a clip shorter than the persistence interval, an open that
-    // went straight to the end, a private session) finishing must not start listing files
-    // that were never listed, so the history stays untouched — but reporting progress and
-    // listing a file in History are independent concerns, and the reporter's end-of-file
-    // contract still owes the sink its completion. The engine has already unloaded and
-    // observes no duration, so report from the last one the pump observed for the ended
-    // source, carried on the `EndFile` event (#768).
-    //
-    // Reported at the end of the file, not at the zero the history entry now holds:
-    // those are different questions. Zero is where the next open should start; the end
-    // is how far this viewing got, and every observation the reporter is handed also
-    // emits a progress fraction. Reporting zero here would hand a sink a completed file
-    // sitting at 0%, and would say so even when the `Watched` event is suppressed
-    // because an earlier sample already crossed the threshold.
-    let Some(duration) = followed
-        .finished
-        .flatten()
-        .or(ended_duration)
-        .filter(|value| value.is_finite() && *value > 0.0)
-    else {
-        return;
+    let (youtube, youtube_duration) = {
+        let mut state = state.borrow_mut();
+        // The session history marks the media it follows finished and saves.
+        let followed = state.history.refresh(EngineReport {
+            status: okp_core::player::PlaybackStatus::Ended,
+            end_reason: Some(okp_core::player::EndReason::Eof),
+            ..EngineReport::default()
+        });
+        let duration = followed
+            .finished
+            .flatten()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .or_else(|| ended_duration.filter(|value| value.is_finite() && *value > 0.0));
+        // With no history row changed (a clip shorter than the persistence interval, an open that
+        // went straight to the end, a private session) finishing must not start listing files
+        // that were never listed, so the history stays untouched — but reporting progress and
+        // listing a file in History are independent concerns, and the reporter's end-of-file
+        // contract still owes the sink its completion. The engine has already unloaded and
+        // observes no duration, so report from the last one the pump observed for the ended
+        // source, carried on the `EndFile` event (#768).
+        //
+        // Reported at the end of the file, not at the zero the history entry now holds:
+        // those are different questions. Zero is where the next open should start; the end
+        // is how far this viewing got, and every observation the reporter is handed also
+        // emits a progress fraction. Reporting zero here would hand a sink a completed file
+        // sitting at 0%, and would say so even when the `Watched` event is suppressed
+        // because an earlier sample already crossed the threshold.
+        if let Some(duration) = duration {
+            state.progress_reporter.observe(
+                private_session,
+                &source.history_key(),
+                duration,
+                duration,
+                true,
+            );
+        }
+        let youtube = (!private_session)
+            .then(|| state.youtube.upgrade())
+            .flatten();
+        (youtube, duration.unwrap_or_default())
     };
-    state.progress_reporter.observe(
-        private_session,
-        &source.history_key(),
-        duration,
-        duration,
-        true,
-    );
+    if let Some(view) = youtube {
+        view.progress(&source, 0.0, youtube_duration, true);
+    }
 }
 
 pub(crate) fn current_engine_path_matches(

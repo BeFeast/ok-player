@@ -8307,6 +8307,91 @@ fn eof_without_a_history_row_or_a_usable_duration_stays_silent() {
 }
 
 #[test]
+fn youtube_url_eof_marks_history_finished_and_respects_private_session() {
+    let url = "https://www.youtube.com/watch?v=vidFinish01".to_owned();
+    let source = PlaylistItem::Url(url.clone());
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let state = Rc::new(RefCell::new(PlayerState {
+        current_url: Some(url.clone()),
+        resolved_engine_url: Some("okpyt://stream-1".to_owned()),
+        media_load_state: network_media::MediaLoadState::Playing,
+        progress_reporter: progress_report::ProgressReporter::new(RecordingProgressSink(
+            events.clone(),
+        )),
+        ..PlayerState::default()
+    }));
+    {
+        let mut s = state.borrow_mut();
+        s.history.prepare(&source, None, true);
+        s.history.dispatched(
+            source.clone(),
+            true,
+            okp_core::history::HistoryOpenIntent::Explicit,
+        );
+    }
+    history_media_loaded(&state);
+
+    finish_current_progress(&state, Some("okpyt://stream-1"), Some(120.0));
+
+    assert!(
+        state.borrow().history.search("").iter().any(|entry| {
+            entry.source() == source
+                && entry.state_kind == okp_core::history_format::HistoryStateKind::Finished
+        }),
+        "YouTube URL must be marked finished in History on EOF"
+    );
+    assert!(
+        events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, progress_report::ProgressEvent::Watched(_))),
+        "YouTube URL must emit a Watched event on EOF"
+    );
+
+    // Negative control: Private Session must not persist watched state or emit progress.
+    let private_url = "https://www.youtube.com/watch?v=vidPrivate1".to_owned();
+    let private_source = PlaylistItem::Url(private_url.clone());
+    let private_events = Rc::new(RefCell::new(Vec::new()));
+    let private_state = Rc::new(RefCell::new(PlayerState {
+        current_url: Some(private_url),
+        resolved_engine_url: Some("okpyt://stream-2".to_owned()),
+        media_load_state: network_media::MediaLoadState::Playing,
+        private_session: true,
+        progress_reporter: progress_report::ProgressReporter::new(RecordingProgressSink(
+            private_events.clone(),
+        )),
+        ..PlayerState::default()
+    }));
+    {
+        let mut s = private_state.borrow_mut();
+        s.history.set_private(true);
+        s.history.prepare(&private_source, None, true);
+        s.history.dispatched(
+            private_source.clone(),
+            true,
+            okp_core::history::HistoryOpenIntent::Explicit,
+        );
+    }
+    history_media_loaded(&private_state);
+
+    finish_current_progress(&private_state, Some("okpyt://stream-2"), Some(120.0));
+
+    assert!(
+        !private_state
+            .borrow()
+            .history
+            .search("")
+            .iter()
+            .any(|entry| entry.source() == private_source),
+        "Private Session must not persist a finished YouTube URL in History"
+    );
+    assert!(
+        private_events.borrow().is_empty(),
+        "Private Session must not emit progress/watched events"
+    );
+}
+
+#[test]
 fn idle_return_smoke_waits_for_natural_eof_before_welcome_capture() {
     let smoke = include_str!("../../../../scripts/smoke-linux-idle-return.sh");
     let stop = smoke
