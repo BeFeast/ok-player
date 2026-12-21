@@ -26,6 +26,24 @@ pub const PREVIEW_FRAME_BYTES: usize = PREVIEW_THUMB_WIDTH * PREVIEW_THUMB_HEIGH
 
 /// Only consult the in-process registry on a shell query. Manifest and tile
 /// requests must run outside both the session and scheduler locks.
+/// Scale one storyboard cell (JPEG) to the 160×90 BGRx frame the session ABI carries.
+fn storyboard_bgrx(jpeg: &[u8]) -> Option<Vec<u8>> {
+    let cell = image::load_from_memory(jpeg).ok()?;
+    let rgba = cell
+        .resize_exact(
+            PREVIEW_THUMB_WIDTH as u32,
+            PREVIEW_THUMB_HEIGHT as u32,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgba8();
+    let mut out = Vec::with_capacity(PREVIEW_FRAME_BYTES);
+    for pixel in rgba.pixels() {
+        let [r, g, b, _] = pixel.0;
+        out.extend_from_slice(&[b, g, r, 0xff]);
+    }
+    Some(out)
+}
+
 fn has_thumbnails(source: &MediaSource) -> bool {
     match source.kind {
         SourceKind::Local => !jellyfin::is_direct_play(&source.location),
@@ -156,6 +174,7 @@ impl SeekDetailsView {
         container_fps: Option<f64>,
         ab_loop: AbLoopPoints,
         source_generation: u64,
+        storyboard: bool,
     ) -> Self {
         let has_media = snapshot.source.is_some();
         let is_url = snapshot
@@ -187,7 +206,7 @@ impl SeekDetailsView {
         };
         let preview_capability = seek_preview::capability(
             has_media && loaded,
-            snapshot.source.as_ref().is_some_and(has_thumbnails),
+            storyboard || snapshot.source.as_ref().is_some_and(has_thumbnails),
             duration,
         );
 
@@ -252,14 +271,16 @@ impl SeekPreviewView {
                 title: chapter.title.as_deref(),
             })
             .collect();
+        let storyboard = worker.has_storyboard();
         let mut hover = seek_preview::project_hover(
             has_media,
-            snapshot.source.as_ref().is_some_and(has_thumbnails),
+            storyboard || snapshot.source.as_ref().is_some_and(has_thumbnails),
             duration,
             &chapters,
             fraction,
         );
         if hover.thumbnail_time.is_some()
+            && !storyboard
             && let Some(source) = &snapshot.source
             && source.kind == SourceKind::Url
         {
@@ -365,17 +386,19 @@ pub struct SessionPreviewWorker<F = Vec<u8>> {
 
 impl SessionPreviewWorker {
     pub(crate) fn new(notify_session: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let cells = crate::storyboard_hover::StoryboardCells::new();
         Self::with_source_decoder(
             notify_session,
-            |source, time| {
+            move |source, time| {
                 match source {
                     PreviewSource::Local(path) => okp_mpv::decode_frame_at(path.to_str()?, time),
                     PreviewSource::Jellyfin(location) => {
                         jellyfin::trickplay_preview(location, time)
                     }
-                    // The session ABI hands shells BGRx frames; storyboard cells
-                    // reach the native shells through `with_hover_decoders`.
-                    PreviewSource::Storyboard { .. } => None,
+                    // The session ABI hands shells BGRx frames (#1357).
+                    PreviewSource::Storyboard { timeline, .. } => {
+                        storyboard_bgrx(&cells.decode(timeline, time)?)
+                    }
                 }
                 .filter(|bytes| bytes.len() == PREVIEW_FRAME_BYTES)
             },
@@ -395,6 +418,23 @@ impl SessionPreviewWorker {
             }
         });
         self.set_preview_source(source).0
+    }
+
+    /// Offer the storyboard of the playing public stream for hover frames
+    /// (#1357). `None` leaves a stream time-only.
+    pub(crate) fn set_stream_storyboard(
+        &self,
+        timeline: Option<Arc<StoryboardTimeline>>,
+    ) -> (u64, bool) {
+        self.set_preview_source(timeline.map(|timeline| PreviewSource::Storyboard {
+            timeline,
+            private: false,
+        }))
+    }
+
+    /// Drop a storyboard source, e.g. when Private Session starts mid-stream.
+    pub(crate) fn drop_storyboard(&self) -> Option<(u64, bool)> {
+        self.has_storyboard().then(|| self.set_preview_source(None))
     }
 
     /// Copy one cached 160×90 BGRx preview frame into `output`.
@@ -490,6 +530,14 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
 
     pub fn generation(&self) -> u64 {
         lock(&self.shared.state).scheduler.generation()
+    }
+
+    /// The active source is a YouTube storyboard plan.
+    pub fn has_storyboard(&self) -> bool {
+        matches!(
+            lock(&self.shared.state).scheduler.source(),
+            Some(PreviewSource::Storyboard { .. })
+        )
     }
 
     /// Update the active local source path (`None` for idle or streams).
@@ -675,6 +723,59 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// #1357: a storyboard cell reaches the session ABI as a 160×90 BGRx frame.
+    #[test]
+    fn storyboard_cell_becomes_a_bgrx_frame() {
+        let cell = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            160,
+            90,
+            image::Rgb([200, 20, 20]),
+        ));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        cell.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let frame = storyboard_bgrx(jpeg.get_ref()).unwrap();
+        assert_eq!(frame.len(), PREVIEW_FRAME_BYTES);
+        let centre = (45 * PREVIEW_THUMB_WIDTH + 80) * 4;
+        let [b, _, r, x] = [
+            frame[centre],
+            frame[centre + 1],
+            frame[centre + 2],
+            frame[centre + 3],
+        ];
+        assert!(r > 150 && b < 80, "r={r} b={b}");
+        assert_eq!(x, 0xff);
+        assert!(storyboard_bgrx(b"not a jpeg").is_none());
+    }
+
+    /// #1357: a stream's storyboard makes hover offer thumbnails; Private
+    /// Session drops it.
+    #[test]
+    fn stream_storyboard_source_is_offered_and_dropped() {
+        let worker = SessionPreviewWorker::new(Arc::new(|| {}));
+        assert!(!worker.has_storyboard());
+        assert!(worker.drop_storyboard().is_none());
+        let reply = serde_json::json!({
+            "videoDetails": { "videoId": "0e1CVWymBj0", "lengthSeconds": "7200" },
+            "storyboards": { "playerStoryboardSpecRenderer": { "spec":
+                "https://i.ytimg.com/sb/0e1CVWymBj0/storyboard3_L$L/$N.jpg?sqp=x|160#90#720#5#5#10000#M$M#rs$x"
+            } }
+        });
+        let timeline = StoryboardTimeline::from_player_reply(
+            "https://www.youtube.com/watch?v=0e1CVWymBj0",
+            &reply,
+            Some(7200.0),
+        )
+        .unwrap();
+        let (_, changed) = worker.set_stream_storyboard(Some(Arc::new(timeline)));
+        assert!(changed);
+        assert!(worker.has_storyboard());
+        assert_eq!(
+            worker.drop_storyboard().map(|(_, changed)| changed),
+            Some(true)
+        );
+        assert!(!worker.has_storyboard());
+    }
 
     fn hold(worker: &SessionPreviewWorker, held: bool) {
         lock(&worker.shared.state).held = held;

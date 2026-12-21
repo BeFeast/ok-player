@@ -1789,6 +1789,7 @@ impl Session {
                         state.container_fps,
                         state.ab_loop,
                         state.preview_source_generation,
+                        state.preview_worker.has_storyboard(),
                     ),
                 })
             }
@@ -4094,6 +4095,10 @@ impl State {
         }
         self.url_posters.set_private(private);
         self.url_resolver.set_private(private);
+        if private && let Some((generation, true)) = self.preview_worker.drop_storyboard() {
+            self.preview_source_generation = generation;
+            self.queue.push_once(Event::SeekDetailsChanged {});
+        }
     }
 
     fn sync_url_privacy_with_engine(&mut self, engine: &dyn Engine) {
@@ -4601,6 +4606,16 @@ impl State {
                     self.url_posters
                         .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
                     self.chapter_frames.reset(resolved.storyboard.clone());
+                    // #1357: a public stream's storyboard feeds the hover preview.
+                    if !resolved.is_live && !completion.signed_in {
+                        let (generation, changed) = self
+                            .preview_worker
+                            .set_stream_storyboard(resolved.storyboard_timeline.clone());
+                        if changed {
+                            self.preview_source_generation = generation;
+                            self.queue.push_once(Event::SeekDetailsChanged {});
+                        }
+                    }
                 }
                 if !okp_core::youtube_open::is_youtube_url(&completion.original_url)
                     || resolved
