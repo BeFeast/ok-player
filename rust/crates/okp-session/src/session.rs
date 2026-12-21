@@ -790,7 +790,8 @@ impl Session {
             SessionUrlResolver::new(Arc::new(move || url_signal.notify()), mpv_options);
         url_resolver.set_data_dir(data_dir.clone());
         url_resolver.set_cache_dir(cache_dir.clone());
-        url_resolver.set_private(history.is_private());
+        let private_at_init = history.is_private();
+        url_resolver.set_private(private_at_init);
         // Unit tests never reach a yt-dlp installed on the test host: every web
         // page URL would resolve through it. A test that wants one configures it.
         #[cfg(test)]
@@ -918,8 +919,9 @@ impl Session {
                 ),
                 clip_export: SessionClipExport::new(Arc::new(move || clip_export_signal.notify())),
                 default_subtitle_scale,
-                save_video: SessionSaveVideo::new(
+                save_video: SessionSaveVideo::new_with_privacy(
                     data_dir,
+                    private_at_init,
                     Arc::new(move || save_video_signal.notify()),
                 ),
             }),
