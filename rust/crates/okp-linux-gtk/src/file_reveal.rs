@@ -464,6 +464,7 @@ impl FileRevealJobs {
     }
 
     /// Reveal workers currently alive, awaited or not.
+    #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }
