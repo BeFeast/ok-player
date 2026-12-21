@@ -1099,6 +1099,7 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
         (VideoIIIKind::Core(OscControlId::Chapters), 92, 30),
         (VideoIIIKind::UpNext, 86, 30),
         (VideoIIIKind::Core(OscControlId::Screenshot), 32, 30),
+        (VideoIIIKind::MediaInfoButton, 32, 30),
         (VideoIIIKind::Core(OscControlId::Fullscreen), 32, 30),
         (VideoIIIKind::Core(OscControlId::Overflow), 32, 30),
     ];
@@ -1113,6 +1114,14 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
                 .any(|p| p.kind == VideoIIIKind::Core(OscControlId::Overflow)),
             "More is unreachable at width {width}"
         );
+        if width >= 680 {
+            assert!(
+                visible
+                    .iter()
+                    .any(|p| p.kind == VideoIIIKind::MediaInfoButton),
+                "Video Details / Media Information button must be visible at width {width}"
+            );
+        }
         for i in 0..visible.len() {
             let a = visible[i].rect;
             assert!(
@@ -11752,6 +11761,153 @@ fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
             f64::from(top_bar.bar.height()) * 0.5,
         ));
 
+        window.close();
+    });
+}
+
+fn write_test_silence_wav(path: &Path) {
+    let sample_rate: u32 = 8_000;
+    let num_samples: u32 = sample_rate; // 1.0 second
+    let data_bytes: u32 = num_samples * 2; // 16-bit mono
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+    bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+    bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    bytes.resize(44 + data_bytes as usize, 0);
+    fs::write(path, bytes).expect("test wav should be written");
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn osc_media_info_button_opens_media_information_for_youtube_playback_and_stays_disabled_when_idle()
+{
+    on_gtk_thread(|| {
+        register_chrome_icons();
+        let _css = AppStylesheet::install();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(1000)
+            .default_height(240)
+            .build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        let window_bounds = Rc::new(RefCell::new(None));
+        let updating_seek = Rc::new(Cell::new(false));
+        let updating_volume = Rc::new(Cell::new(false));
+        let status_toast = Rc::new(StatusToast::new());
+        let chrome = Rc::new(ChromeVisibility::new());
+        let controls = build_controls(
+            &window,
+            window_bounds,
+            Rc::clone(&state),
+            updating_seek,
+            updating_volume,
+            Rc::clone(&status_toast),
+            chrome,
+        );
+        let bar = controls_bar(&controls);
+        window.set_child(Some(&bar));
+        window.present();
+        settle_main_loop(40);
+
+        let info_buttons = descendants_with_class(bar.upcast_ref(), "okp-media-info-button");
+        assert_eq!(
+            info_buttons.len(),
+            1,
+            "OSC bar must expose a directly visible Video Details / Media Information button"
+        );
+        let info_button = info_buttons[0]
+            .clone()
+            .downcast::<gtk::Button>()
+            .expect("media info control must be a gtk::Button");
+        assert!(
+            info_button.has_css_class("okp-osc-slot-media-info"),
+            "media info button must carry the okp-osc-slot-media-info slot class"
+        );
+        assert!(
+            info_button.is_visible()
+                && info_button.is_mapped()
+                && info_button.width() > 0
+                && info_button.height() > 0,
+            "media info button must be visible and allocated in the OSC bar"
+        );
+
+        // Negative control: idle state keeps the button insensitive and never opens the window.
+        assert!(
+            !info_button.is_sensitive(),
+            "media info button must start insensitive when no media is loaded"
+        );
+        open_media_info_window(&window, &state, Rc::clone(&status_toast));
+        settle_main_loop(10);
+        assert!(
+            existing_companion_window(&state, CompanionWindowKind::MediaInfo).is_none(),
+            "idle player must not open Media Information window"
+        );
+
+        // Active YouTube playback: load real media into libmpv with a YouTube watch URL,
+        // enable the control as playback poll does, and click the visible button.
+        let wav_path = root.path().join("youtube-sample.wav");
+        write_test_silence_wav(&wav_path);
+        let mut mpv = Mpv::new().expect("libmpv is required");
+        mpv.start_event_pump();
+        mpv.load_file(&wav_path).expect("sample clip should load");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mpv.observed_media_info().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            mpv.observed_media_info().is_some(),
+            "libmpv must report observed_media_info for loaded media"
+        );
+        {
+            let mut st = state.borrow_mut();
+            st.mpv = Some(mpv);
+            st.current_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned());
+        }
+        info_button.set_sensitive(true);
+        assert!(info_button.is_sensitive());
+        assert_eq!(
+            info_button.icon_name().as_deref(),
+            Some("okp-dialog-information-symbolic")
+        );
+        assert!(
+            info_button
+                .tooltip_text()
+                .as_deref()
+                .is_some_and(|t| t.contains("Video Details") && t.contains("Ctrl+I")),
+            "tooltip must advertise Video Details and Ctrl+I shortcut, got {:?}",
+            info_button.tooltip_text()
+        );
+
+        info_button.emit_clicked();
+        settle_main_loop(30);
+
+        let info_window = existing_companion_window(&state, CompanionWindowKind::MediaInfo)
+            .expect("clicking the visible OSC Media Info button must open Media Information");
+        assert!(
+            info_window.is_visible(),
+            "Media Information companion window must be visible after clicking the OSC button"
+        );
+
+        close_companion_windows(&state);
         window.close();
     });
 }
