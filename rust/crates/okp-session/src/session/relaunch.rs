@@ -284,6 +284,7 @@ impl State {
         let count = *lock(&superseded);
         let send = self.relaunch.start_read();
         self.relaunch.authorizing = true;
+        let waiting = queue.clone();
         let result = thread::Builder::new()
             .name("queue-resume-auth".into())
             .spawn(move || {
@@ -309,6 +310,7 @@ impl State {
         if result.is_err() {
             self.relaunch.pending = None;
             self.relaunch.authorizing = false;
+            self.relaunch.held = Some(waiting);
         }
     }
 
