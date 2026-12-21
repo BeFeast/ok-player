@@ -505,3 +505,35 @@ fn media_picked_while_another_is_paused_plays_and_a_step_keeps_the_pause() {
     load_media_path(&state, files[2].clone());
     assert!(paused(), "pause=yes in mpv.conf must still win");
 }
+
+#[test]
+fn a_remembered_rotation_is_restored_before_the_first_frame_is_drawn() {
+    let film = PathBuf::from("/films/phone.mp4");
+    let rotated = VideoGeometry {
+        rotation_degrees: 90,
+        ..VideoGeometry::default()
+    };
+    let mpv = Mpv::new().expect("libmpv is required");
+    assert_eq!(
+        mpv.observed_video_dimensions(),
+        None,
+        "nothing is drawn yet"
+    );
+    let state = Rc::new(RefCell::new(PlayerState {
+        mpv: Some(mpv),
+        current_file: Some(film.clone()),
+        pending_preferences: Some((
+            PlaylistItem::Local(film),
+            history::PlaybackPreferences {
+                video_geometry: Some(rotated),
+                ..history::PlaybackPreferences::default()
+            },
+        )),
+        ..PlayerState::default()
+    }));
+
+    try_pending_playback_preferences(&state);
+
+    assert!(state.borrow().pending_preferences.is_none());
+    assert_eq!(state.borrow().video_transform, rotated);
+}

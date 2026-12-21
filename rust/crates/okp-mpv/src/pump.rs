@@ -486,6 +486,7 @@ fn pump_loop(shared: &Arc<PumpShared>) {
     // arrive in a later pass than its `StartFile`.
     let mut started = None;
     let mut loaded = None;
+    let mut left_on_screen = None;
     while shared.running.load(Ordering::Acquire) {
         {
             let mut pending = lock(&shared.wake);
@@ -501,9 +502,10 @@ fn pump_loop(shared: &Arc<PumpShared>) {
             break;
         }
 
-        let (lifecycle, flags) = drain_events(shared, started, loaded);
+        let (lifecycle, flags) = drain_events(shared, started, loaded, left_on_screen);
         started = lifecycle.started;
         loaded = lifecycle.loaded;
+        left_on_screen = lifecycle.left_on_screen;
         // Refresh the snapshot *before* the lifecycle events become visible, so
         // a shell handler that reacts to `FileLoaded` already sees fresh tracks.
         recompute(shared, flags, loaded);
@@ -524,6 +526,8 @@ struct Lifecycle {
     events: Vec<EntryEvent>,
     started: Option<i64>,
     loaded: Option<i64>,
+    /// The picture the file before `started` left on the renderer.
+    left_on_screen: Option<VideoDimensions>,
 }
 
 impl Lifecycle {
@@ -549,11 +553,13 @@ fn drain_events(
     shared: &Arc<PumpShared>,
     started: Option<i64>,
     loaded: Option<i64>,
+    left_on_screen: Option<VideoDimensions>,
 ) -> (Lifecycle, RecomputeFlags) {
     let mut lifecycle = Lifecycle {
         events: Vec::new(),
         started,
         loaded,
+        left_on_screen,
     };
     let mut flags = RecomputeFlags::default();
     let handle = shared.reader.handle().as_ptr();
@@ -634,6 +640,7 @@ fn drain_events(
             }
             ffi::MPV_EVENT_START_FILE => {
                 lifecycle.loaded = None;
+                lifecycle.left_on_screen = shared.reader.size_on_screen();
                 lock(&shared.snapshot).media_info_entry = None;
                 if let Some(start_file) =
                     unsafe { event.data.cast::<ffi::mpv_event_start_file>().as_ref() }
@@ -647,7 +654,11 @@ fn drain_events(
             ffi::MPV_EVENT_FILE_LOADED => {
                 lifecycle.loaded = lifecycle.started;
                 shared.software_rotation.refresh_source(&shared.reader);
-                let video_dimensions = shared.reader.video_dimensions().ok().flatten();
+                let video_dimensions = shared
+                    .reader
+                    .video_dimensions(lifecycle.left_on_screen)
+                    .ok()
+                    .flatten();
                 lock(&shared.snapshot).video_dimensions = video_dimensions;
                 // A successful load finalizes the previous source; discard any
                 // stale log messages so they cannot be misattributed to a later
@@ -690,7 +701,11 @@ fn drain_events(
                 // A track switch can change the display rotation; the filter's own
                 // reconfiguration finds the turn already applied.
                 shared.software_rotation.refresh_source(&shared.reader);
-                let video_dimensions = shared.reader.video_dimensions().ok().flatten();
+                let video_dimensions = shared
+                    .reader
+                    .video_dimensions(lifecycle.left_on_screen)
+                    .ok()
+                    .flatten();
                 if video_dimensions.is_some() {
                     lock(&shared.snapshot).video_dimensions = video_dimensions;
                 }

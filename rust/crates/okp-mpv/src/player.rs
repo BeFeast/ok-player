@@ -537,15 +537,26 @@ impl RawReader {
     }
 
     /// The display size of the video. A song's cover art is a video track to libmpv, but it is
-    /// no film: it neither sizes the window nor gives the song a resolution.
-    pub(crate) fn video_dimensions(&self) -> Result<Option<VideoDimensions>, MpvError> {
+    /// no film: it neither sizes the window nor gives the song a resolution. `left_on_screen`
+    /// is what [`Self::size_on_screen`] said as the file started.
+    pub(crate) fn video_dimensions(
+        &self,
+        left_on_screen: Option<VideoDimensions>,
+    ) -> Result<Option<VideoDimensions>, MpvError> {
         if self
             .get_flag("current-tracks/video/albumart")?
             .unwrap_or(false)
         {
             return Ok(None);
         }
-        display_dimensions(|name| self.get_i64(name))
+        display_dimensions(|name| self.get_i64(name), left_on_screen)
+    }
+
+    /// The size of the picture the renderer holds right now, whichever file it came from.
+    pub(crate) fn size_on_screen(&self) -> Option<VideoDimensions> {
+        rotated_size(&|name| self.get_i64(name), RENDERER_SIZE)
+            .ok()
+            .flatten()
     }
 
     pub fn ab_loop_state(&self) -> Result<AbLoopState, MpvError> {
@@ -3467,28 +3478,43 @@ fn video_adjustment(value: f64) -> f64 {
 /// `width` and `height` can be stored dimensions and `video-dec-params/rotate`
 /// can already be zero before mpv applies rotation and pixel aspect corrections.
 /// Taking that size would spend the window's one initial fit too early (#1179).
+///
+/// The renderer also keeps the last file's picture until this file's first frame. The size
+/// `left_on_screen` by that file says nothing about this one; taking it fitted a film to the
+/// portrait clip played before it.
 fn display_dimensions<E>(
     read: impl Fn(&str) -> Result<Option<i64>, E>,
+    left_on_screen: Option<VideoDimensions>,
 ) -> Result<Option<VideoDimensions>, E> {
-    for (width, height, rotation) in [
-        ("dwidth", "dheight", "video-out-params/rotate"),
-        ("video-params/dw", "video-params/dh", "video-params/rotate"),
-    ] {
-        if let (Some(width), Some(height)) = (read(width)?, read(height)?)
-            && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
-            && width > 0
-            && height > 0
-            && let Some(degrees) = read(rotation)?
-        {
-            return Ok(Some(if degrees.rem_euclid(180) == 90 {
-                VideoDimensions {
-                    width: height,
-                    height: width,
-                }
-            } else {
-                VideoDimensions { width, height }
-            }));
-        }
+    match rotated_size(&read, RENDERER_SIZE)? {
+        Some(size) if Some(size) != left_on_screen => Ok(Some(size)),
+        _ => rotated_size(&read, FILTER_INPUT_SIZE),
+    }
+}
+
+/// Width, height and rotation of the picture the renderer holds.
+const RENDERER_SIZE: [&str; 3] = ["dwidth", "dheight", "video-out-params/rotate"];
+/// Width, height and rotation of the open file's picture as it enters the filters.
+const FILTER_INPUT_SIZE: [&str; 3] = ["video-params/dw", "video-params/dh", "video-params/rotate"];
+
+fn rotated_size<E>(
+    read: &impl Fn(&str) -> Result<Option<i64>, E>,
+    [width, height, rotation]: [&str; 3],
+) -> Result<Option<VideoDimensions>, E> {
+    if let (Some(width), Some(height)) = (read(width)?, read(height)?)
+        && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
+        && width > 0
+        && height > 0
+        && let Some(degrees) = read(rotation)?
+    {
+        return Ok(Some(if degrees.rem_euclid(180) == 90 {
+            VideoDimensions {
+                width: height,
+                height: width,
+            }
+        } else {
+            VideoDimensions { width, height }
+        }));
     }
     Ok(None)
 }
@@ -3885,7 +3911,7 @@ mod tests {
         // container's codec parameters, without a rotation (#1179).
         let before_first_frame = [("width", 3840), ("height", 2160)];
         assert_eq!(
-            display_dimensions(read_properties(&before_first_frame)),
+            display_dimensions(read_properties(&before_first_frame), None),
             Ok(None),
             "a size whose rotation is unknown is not known yet"
         );
@@ -3896,7 +3922,7 @@ mod tests {
             ("video-params/rotate", 270),
         ];
         assert_eq!(
-            display_dimensions(read_properties(&decoded)),
+            display_dimensions(read_properties(&decoded), None),
             Ok(Some(VideoDimensions {
                 width: 2160,
                 height: 3840,
@@ -3913,7 +3939,7 @@ mod tests {
             ("video-params/rotate", 270),
         ];
         assert_eq!(
-            display_dimensions(read_properties(&filtered)),
+            display_dimensions(read_properties(&filtered), None),
             Ok(Some(VideoDimensions {
                 width: 1080,
                 height: 1920,
@@ -3930,14 +3956,20 @@ mod tests {
             ("height", 360),
             ("video-dec-params/rotate", 0),
         ];
-        assert_eq!(display_dimensions(read_properties(&properties)), Ok(None));
+        assert_eq!(
+            display_dimensions(read_properties(&properties), None),
+            Ok(None)
+        );
 
         properties.extend([("video-params/dw", 1280), ("video-params/dh", 360)]);
-        assert_eq!(display_dimensions(read_properties(&properties)), Ok(None));
+        assert_eq!(
+            display_dimensions(read_properties(&properties), None),
+            Ok(None)
+        );
 
         properties.push(("video-params/rotate", 90));
         assert_eq!(
-            display_dimensions(read_properties(&properties)),
+            display_dimensions(read_properties(&properties), None),
             Ok(Some(VideoDimensions {
                 width: 360,
                 height: 1280,
@@ -3961,7 +3993,7 @@ mod tests {
             ],
         ] {
             assert_eq!(
-                display_dimensions(read_properties(&properties)),
+                display_dimensions(read_properties(&properties), None),
                 Ok(Some(VideoDimensions {
                     width: 1920,
                     height: 1080,
@@ -3969,7 +4001,53 @@ mod tests {
                 "{properties:?}"
             );
         }
-        assert_eq!(display_dimensions(read_properties(&[])), Ok(None));
+        assert_eq!(display_dimensions(read_properties(&[]), None), Ok(None));
+    }
+
+    #[test]
+    fn the_last_files_picture_does_not_size_the_file_that_follows_it() {
+        let portrait_clip = Some(VideoDimensions {
+            width: 720,
+            height: 1280,
+        });
+        // The renderer still shows the clip while the film is only being opened.
+        let mut properties = vec![
+            ("dwidth", 720),
+            ("dheight", 1280),
+            ("video-out-params/rotate", 0),
+        ];
+        assert_eq!(
+            display_dimensions(read_properties(&properties), portrait_clip),
+            Ok(None)
+        );
+
+        // The film's first frame reached the filters, not the renderer yet.
+        properties.extend([
+            ("video-params/dw", 1920),
+            ("video-params/dh", 1080),
+            ("video-params/rotate", 0),
+        ]);
+        assert_eq!(
+            display_dimensions(read_properties(&properties), portrait_clip),
+            Ok(Some(VideoDimensions {
+                width: 1920,
+                height: 1080,
+            }))
+        );
+
+        // A second clip of the same shape is still sized, from its own frame.
+        let same_shape = [
+            ("dwidth", 720),
+            ("dheight", 1280),
+            ("video-out-params/rotate", 0),
+            ("video-params/dw", 720),
+            ("video-params/dh", 1280),
+            ("video-params/rotate", 0),
+        ];
+        assert_eq!(
+            display_dimensions(read_properties(&same_shape), portrait_clip),
+            Ok(portrait_clip)
+        );
     }
 
     const REAL_MPV_CASE_ENV: &str = "OKP_REAL_MPV_TEST_CASE";
@@ -4564,10 +4642,11 @@ mod tests {
     }
 
     fn write_codec_neutral_media_fixture(path: &Path) -> VideoDimensions {
-        let dimensions = VideoDimensions {
-            width: 16,
-            height: 9,
-        };
+        write_picture(path, 16, 9)
+    }
+
+    fn write_picture(path: &Path, width: i32, height: i32) -> VideoDimensions {
+        let dimensions = VideoDimensions { width, height };
         let mut ppm = format!("P6\n{} {}\n255\n", dimensions.width, dimensions.height).into_bytes();
         ppm.resize(
             ppm.len() + (dimensions.width * dimensions.height * 3) as usize,
@@ -5130,6 +5209,52 @@ mod tests {
         drop(mpv);
         root.close()
             .expect("dimension fixture directory should be removed");
+    }
+
+    #[test]
+    fn every_file_in_a_row_reports_its_own_size() {
+        if !enter_real_mpv_case(
+            "own-size",
+            "player::tests::every_file_in_a_row_reports_its_own_size",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-own-size");
+        let files = [(64, 36), (36, 64), (32, 18)].map(|(width, height)| {
+            let path = root.path().join(format!("{width}x{height}.ppm"));
+            let size = write_picture(&path, width, height);
+            (path, size)
+        });
+        let options = [
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("image-display-duration".to_owned(), "inf".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options).expect("libmpv");
+        mpv.start_event_pump_without_audio_devices();
+
+        for (path, expected) in files.iter().cycle().take(12) {
+            mpv.load_file(path).expect("picture fixture should load");
+            // The first size after the load is the one the window is fitted to.
+            let (mut loaded, mut first) = (false, None);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while first.is_none() && Instant::now() < deadline {
+                for event in mpv.take_lifecycle_events() {
+                    match event {
+                        MpvEvent::FileLoaded { video_dimensions } => {
+                            loaded = true;
+                            first = first.or(video_dimensions);
+                        }
+                        MpvEvent::VideoReconfig { video_dimensions } if loaded => {
+                            first = first.or(video_dimensions);
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(first, Some(*expected), "{}", path.display());
+        }
     }
 
     /// Half a second of 16-bit mono silence.

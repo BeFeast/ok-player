@@ -1836,11 +1836,12 @@ pub(crate) fn try_pending_playback_preferences(state: &Rc<RefCell<PlayerState>>)
 
     let (result, video_available) = {
         let state = state.borrow();
+        // Not the picture's size: that is known only once a frame was drawn, which can be
+        // after this one chance to restore the choices.
         let video_available = state
             .mpv
             .as_ref()
-            .and_then(Mpv::observed_video_dimensions)
-            .is_some();
+            .is_some_and(|mpv| mpv.observed_audio_metadata().is_none());
         (
             state.mpv.as_ref().map(|mpv| {
                 okp_session::history::apply_mpv_file_choices(mpv, &preferences, video_available)
