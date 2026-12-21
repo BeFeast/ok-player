@@ -8487,7 +8487,7 @@ fn youtube_url_eof_marks_history_finished_and_respects_private_session() {
     }
     history_media_loaded(&state);
 
-    finish_current_progress(&state, Some("okpyt://stream-1"), Some(120.0));
+    finish_current_progress(&state, None, Some("okpyt://stream-1"), Some(120.0));
 
     assert!(
         state.borrow().history.search("").iter().any(|entry| {
@@ -8530,7 +8530,7 @@ fn youtube_url_eof_marks_history_finished_and_respects_private_session() {
     }
     history_media_loaded(&private_state);
 
-    finish_current_progress(&private_state, Some("okpyt://stream-2"), Some(120.0));
+    finish_current_progress(&private_state, None, Some("okpyt://stream-2"), Some(120.0));
 
     assert!(
         !private_state
