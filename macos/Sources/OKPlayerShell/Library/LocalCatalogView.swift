@@ -318,6 +318,12 @@ private struct CatalogFolders: View {
                                         } else if folder.partial == true {
                                             Text("Only part of this folder could be listed.")
                                                 .foregroundStyle(PaletteRole.danger.swiftUI)
+                                            Text(LocalCatalog.partialHelp).font(.caption)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .foregroundStyle(.secondary)
+                                            Button("Check Again") { catalog.refresh() }
+                                                .controlSize(.small).disabled(catalog.busy)
+                                                .accessibilityIdentifier("catalog.recheck")
                                         }
                                         Toggle("Online descriptions", isOn: Binding(
                                             get: { folder.online },

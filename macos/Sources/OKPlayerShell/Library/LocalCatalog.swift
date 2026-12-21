@@ -376,13 +376,20 @@ final class LocalCatalog {
 
     private static let accessHelp = "Reconnect the drive if needed. In System Settings → Privacy & Security → Files & Folders, allow OK Player access, then click Refresh."
 
+    /// A readable folder whose scan skipped something (#1218). This is not an
+    /// access refusal for the folder itself, so it never points at Files & Folders.
+    static let partialHelp = "Some items could not be read: a subfolder OK Player cannot open, a link that leads outside the folder, or more files than one scan lists. Videos that were found are shown. Click Check Again to scan once more."
+
     var folderWarning: String? {
         let affected = affectedFolders
         guard partial || !affected.isEmpty else { return nil }
         guard !privateSession else { return "Some folders could not be fully listed. End Private Session to review folders." }
         let paths = affected.map { ($0.available ? "Incomplete scan: " : "Unavailable: ") + $0.path }
         let summary = paths.isEmpty ? "Some folders could not be fully listed." : paths.joined(separator: "\n")
-        return summary + "\n" + Self.accessHelp
+        var help: [String] = []
+        if affected.contains(where: { !$0.available }) { help.append(Self.accessHelp) }
+        if affected.contains(where: { $0.available }) || affected.isEmpty { help.append(Self.partialHelp) }
+        return ([summary] + help).joined(separator: "\n")
     }
 
     // The catalog currently returns a message rather than a typed error code.
