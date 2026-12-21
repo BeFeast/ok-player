@@ -380,7 +380,7 @@ extension LocalCatalogTests {
         catalog.hidePreview(item)
     }
 
-    func testFolderWarningsIdentifyInaccessibleAndPartiallyScannedGrantsOnly() {
+    func testFolderWarningsIdentifyInaccessibleAndPartiallyScannedGrantsOnly() throws {
         let healthy = LocalCatalogFolder(path: "/Volumes/Ready", online: false, available: true)
         let offline = LocalCatalogFolder(path: "/Volumes/Offline", online: false, available: false)
         let partial = LocalCatalogFolder(path: "/Volumes/Partial", online: false, available: true, partial: true)
@@ -389,6 +389,15 @@ extension LocalCatalogTests {
         })
         catalog.refresh()
         XCTAssertEqual(catalog.affectedFolders.map(\.name), ["Offline", "Partial"])
+        XCTAssertFalse(try XCTUnwrap(catalog.folderWarning).contains(offline.path))
+        catalog.setPrivate(false)
+        catalog.refresh()
+        let warning = try XCTUnwrap(catalog.folderWarning)
+        XCTAssertTrue(warning.contains("Unavailable: " + offline.path))
+        XCTAssertTrue(warning.contains("Incomplete scan: " + partial.path))
+        XCTAssertFalse(warning.contains(healthy.path))
+        XCTAssertTrue(warning.contains("System Settings → Privacy & Security → Files & Folders"))
+        XCTAssertTrue(warning.contains("Refresh"))
     }
 
     @MainActor
@@ -412,6 +421,7 @@ extension LocalCatalogTests {
         try await waitUntilIdle(catalog)
         XCTAssertTrue(try XCTUnwrap(catalog.problem).contains(grant.path))
         XCTAssertFalse(try XCTUnwrap(catalog.problem).contains(item.filename))
+        XCTAssertTrue(try XCTUnwrap(catalog.problem).contains("Files & Folders"))
         catalog.setOnline(true, for: grant)
         try await waitUntilIdle(catalog)
         XCTAssertTrue(try XCTUnwrap(catalog.problem).contains(grant.path))
@@ -620,5 +630,51 @@ extension LocalCatalogTests {
         catalog.remove(grant)
         XCTAssertNil(tile.image)
         catalog.hidePreview(item)
+    }
+}
+
+extension LocalCatalogTests {
+    func testSlowDecodeDoesNotBlockAnotherClipAndUnmountedFrameSurvivesRelaunch() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let slow = root.appendingPathComponent("slow.mov").path
+        let fast = root.appendingPathComponent("fast.mov").path
+        for path in [slow, fast] { try Data("clip".utf8).write(to: URL(fileURLWithPath: path)) }
+        let context = try XCTUnwrap(CGContext(data: nil, width: 16, height: 9, bitsPerComponent: 8,
+                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let frame = try XCTUnwrap(context.makeImage())
+        let cache = root.appendingPathComponent("local-posters-v1", isDirectory: true)
+        let started = expectation(description: "First decoder is busy")
+        let ready = expectation(description: "Second clip is visible before the first finishes")
+        let release = DispatchSemaphore(value: 0)
+        let posters = HistoryPosters(directory: cache, decoder: { path, _ in
+            if path == slow {
+                started.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
+            }
+            return frame
+        })
+        let first = Task { await posters.image(path: slow, duration: 0, privateSession: false) }
+        await fulfillment(of: [started], timeout: 3)
+        let second = Task {
+            let result = await posters.image(path: fast, duration: 0, privateSession: false)
+            XCTAssertEqual(result?.width, 16)
+            ready.fulfill()
+        }
+        await fulfillment(of: [ready], timeout: 3)
+        first.cancel()
+        release.signal()
+        let discarded = await first.value
+        XCTAssertNil(discarded)
+        await second.value
+
+        let reopened = HistoryPosters(directory: cache)
+        for path in [slow, fast] {
+            let hit = await reopened.cachedPreview(path: path, mounted: nil)
+            XCTAssertEqual(hit?.image?.width, 16)
+        }
     }
 }

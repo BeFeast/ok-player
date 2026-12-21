@@ -71,15 +71,17 @@ struct LocalCatalogView: View {
                 }
                 if catalog.busy { ProgressView().controlSize(.small) }
             }
-            if catalog.partial || !catalog.affectedFolders.isEmpty {
-                HStack(alignment: .firstTextBaseline) {
-                    let folders = catalog.affectedFolders
-                    let paths = folders.map(\.path).joined(separator: "\n")
-                    Label(folders.isEmpty ? "Some folders could not be fully listed." :
-                            "Check access to " + folders.map(\.name).joined(separator: ", "),
-                          systemImage: "exclamationmark.triangle")
-                        .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)
-                        .lineLimit(2).help(paths)
+            if let warning = catalog.folderWarning {
+                HStack(alignment: .top) {
+                    ScrollView {
+                        Label(warning, systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 86)
+                    .scrollBounceBehavior(.basedOnSize)
                     if !catalog.privateSession {
                         Button("Review Folders", action: catalog.manageFolders).buttonStyle(.link)
                     }
