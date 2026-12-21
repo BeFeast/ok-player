@@ -39,6 +39,14 @@ call production functions with literal arguments and bind nothing,
 Resolving names against the workspace's `fn` index was measured too and breaks
 the gate's fixture workspaces, which call production names they do not define.
 
+Same-file neutral-named grep helpers (#641) are resolved to a fixpoint: a
+non-method function in the same file whose body reaches a TEXT_METHODS call on
+a parameter (or another same-file grep helper) without calling workspace
+production code or constructing a domain struct literal is treated as an
+inspection rather than production code, both when called inside an assertion
+and when its result is bound to a local. Cross-module helpers stay out of
+reach, matching `file_seeds`.
+
 KNOWN FALSE POSITIVE, not fixed: source text handed to production code as a
 *receiver* is read as inspection, so `assert!(source.parse::<T>().is_ok())` is
 rejected although it runs code. `passed_into_a_call` recognises the argument
@@ -115,6 +123,38 @@ TEXT_METHODS = {
     "ends_with", "split", "splitn", "rsplit", "split_once", "rsplit_once",
     "lines", "chars", "bytes", "len", "count", "nth", "next", "trim",
     "to_string", "to_owned", "as_str", "is_empty", "iter", "collect",
+}
+# Standard Option/Result/Iterator/str combinators that may appear inside a
+# same-file grep helper alongside TEXT_METHODS without running workspace code.
+TEXT_HELPER_CHAIN_METHODS = {
+    "unwrap", "expect", "unwrap_or", "unwrap_or_default", "unwrap_or_else",
+    "is_some", "is_none", "is_ok", "is_err", "ok", "err",
+    "as_ref", "as_deref", "cloned", "copied", "clone",
+    "any", "all", "filter", "map", "filter_map", "find_map", "position",
+    "enumerate", "take", "skip", "rev", "zip", "chain", "flatten", "flat_map",
+    "strip_prefix", "strip_suffix", "trim_start", "trim_end",
+    "trim_matches", "trim_start_matches", "trim_end_matches",
+    "replace", "replacen", "to_lowercase", "to_uppercase",
+    "to_ascii_lowercase", "to_ascii_uppercase", "eq_ignore_ascii_case",
+    "is_ascii", "into_iter", "into_owned",
+    "push", "push_str", "extend", "insert", "get", "first", "last",
+    "checked_add", "checked_sub", "saturating_add", "saturating_sub",
+    "min", "max", "cmp",
+}
+CALL_WITH_TURBOFISH = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:::\s*(?:<[^()]*>|[A-Za-z_][A-Za-z0-9_]*)\s*)*\("
+)
+STRUCT_LITERAL = re.compile(r"\b[A-Z][A-Za-z0-9_]*\s*\{")
+SELF_PARAM = re.compile(
+    r"^(?:&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s*)?)?(?:mut\s+)?self\b"
+)
+# Rust keywords that can precede `(` without being a function call, e.g.
+# `let (_, rest) = ...`, `if (a < b)`, `return (x, y)`.
+RUST_KEYWORDS = {
+    "let", "if", "else", "while", "match", "return", "for", "in", "as",
+    "mut", "ref", "move", "async", "await", "loop", "break", "continue",
+    "where", "fn", "pub", "use", "mod", "type", "impl", "trait", "struct",
+    "enum", "const", "static", "unsafe", "extern",
 }
 # Path heads that name the standard library, its prelude constructors and its
 # primitive types. A call through one of them runs no code of this workspace:
@@ -278,15 +318,37 @@ def statement_spans(body: str, body_mask: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _rhs_runs_workspace_code(
+    rhs: str, tracked: set[str], grep_helpers: set[str] | frozenset[str]
+) -> bool:
+    """Does `rhs` invoke any call outside TEXT_METHODS, std combinators, and grep_helpers?"""
+    for call in CALL_WITH_TURBOFISH.finditer(rhs):
+        head = call.group(1)
+        if head in TEXT_METHODS or head in RUST_KEYWORDS:
+            continue
+        before = rhs[: call.start()].rstrip(" \t\r\n")
+        if not before.endswith("."):
+            if head in INERT_CALL_HEADS or head in grep_helpers or "assert" in head.lower():
+                continue
+            return True
+        if head not in TEXT_HELPER_CHAIN_METHODS:
+            return True
+    return False
+
+
 def source_bindings(
-    body: str, body_mask: str, seeds: set[str]
+    body: str,
+    body_mask: str,
+    seeds: set[str],
+    grep_helpers: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[set[str], set[str], set[str]]:
     """(direct, derived, production) names bound in the body.
 
     Direct names are bound straight from `include_str!` (or from a helper that
     returns source text - see `file_seeds`). Derived names are cut out of a
-    direct one (`window.find(..)`, `playback.split(..)`) and therefore describe
-    the text rather than anything the code did with it.
+    direct one (`window.find(..)`, `playback.split(..)`, or a same-file grep
+    helper) and therefore describe the text rather than anything the code did
+    with it.
 
     Production names are everything else that was bound from a call:
     `let output = Command::new(script)`, `let cues = parse_srt(sample)`. They
@@ -299,7 +361,8 @@ def source_bindings(
     direct, derived, production = set(seeds), set(), set()
 
     def classify_rhs(names: set[str], rhs: str) -> None:
-        if "include_str" in set(IDENT.findall(rhs)):
+        rhs_idents = set(IDENT.findall(rhs))
+        if "include_str" in rhs_idents:
             direct.update(names)
             return
         stripped = rhs.lstrip().lstrip("&*").lstrip()
@@ -317,6 +380,11 @@ def source_bindings(
                 return
             derived.update(names)
             return
+        if grep_helpers and (rhs_idents & grep_helpers):
+            if not _rhs_runs_workspace_code(rhs, direct | derived, grep_helpers):
+                if rhs_idents & (direct | derived):
+                    derived.update(names)
+                return
         if ANY_CALL.search(rhs):
             production.update(names - direct - derived)
 
@@ -379,7 +447,9 @@ def assertions(body: str, body_mask: str) -> list[tuple[str, str, bool]]:
     return args
 
 
-def passed_into_a_call(head: str, tail: str) -> bool:
+def passed_into_a_call(
+    head: str, tail: str, grep_helpers: set[str] | frozenset[str] = frozenset()
+) -> bool:
     """Is this occurrence handed to a function whole, as `parse(sample)`?
 
     Text passed into production code and then asserted on is behaviour, whatever
@@ -395,14 +465,19 @@ def passed_into_a_call(head: str, tail: str) -> bool:
     name = re.search(r"[A-Za-z0-9_]+$", callee)
     if not name:
         return False
-    # `assert_source_contains(source, ..)` is an assertion helper, not production
-    # code the text is being fed to. Helpers that grep under another name are not
-    # detected: telling a grep helper from a parser needs flow analysis, and this
-    # check is a floor against accident, not against a determined author.
-    return "assert" not in name.group(0).lower()
+    # `assert_source_contains(source, ..)` and same-file helpers whose bodies
+    # only inspect text (`grep_helpers`, #641) are not production code.
+    # Cross-module helpers remain out of reach, matching `file_seeds`.
+    callee_name = name.group(0)
+    return "assert" not in callee_name.lower() and callee_name not in grep_helpers
 
 
-def inspects_source_text(arg_mask: str, direct: set[str], derived: set[str]) -> bool:
+def inspects_source_text(
+    arg_mask: str,
+    direct: set[str],
+    derived: set[str],
+    grep_helpers: set[str] | frozenset[str] = frozenset(),
+) -> bool:
     """Does this assertion look *at* source text rather than run code on it?
 
     `source.contains("x")`, `assert_eq!(source, expected)` and `renderer < gtk`
@@ -420,7 +495,7 @@ def inspects_source_text(arg_mask: str, direct: set[str], derived: set[str]) -> 
                 if not call:
                     continue
                 tail = tail[call.end() :]
-            if not passed_into_a_call(head, tail):
+            if not passed_into_a_call(head, tail, grep_helpers):
                 return True
     return False
 
@@ -487,24 +562,27 @@ def receiver_root(arg_mask: str, dot: int) -> str:
 
 
 def runs_workspace_code(
-    arg_mask: str, call: re.Match[str], inert_locals: set[str]
+    arg_mask: str,
+    call: re.Match[str],
+    inert_locals: set[str],
+    grep_helpers: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
     """Could this call run code of the workspace rather than only std on literals?
 
     A path or free call counts unless its head is the standard library
-    (`Some(..)`, `Box::new(..)`, `i32::max(..)`, `std::env::current_dir()`). A
-    method call counts only when its chain starts from a name that is neither
-    inert nor a local bound without a call: `Some(1).unwrap()`, `"x".len()`,
-    `1.max(2)` and `n.max(2)` after `let n = 1;` run nothing of the subject.
-    A chain that starts from a call is decided by that call, which is matched
-    on its own.
+    (`Some(..)`, `Box::new(..)`, `i32::max(..)`, `std::env::current_dir()`) or a
+    same-file grep helper (#641). A method call counts only when its chain starts
+    from a name that is neither inert nor a local bound without a call:
+    `Some(1).unwrap()`, `"x".len()`, `1.max(2)` and `n.max(2)` after `let n = 1;`
+    run nothing of the subject. A chain that starts from a call is decided by
+    that call, which is matched on its own.
     """
     head = call.group(1)
     if head in TEXT_METHODS:
         return False
     before = arg_mask[: call.start()].rstrip(" \t\r\n")
     if not before.endswith("."):
-        return head not in INERT_CALL_HEADS
+        return head not in INERT_CALL_HEADS and head not in grep_helpers
     root = receiver_root(arg_mask, len(before) - 1)
     # A literal (blanked by the mask), a number, or a parenthesised / array
     # expression: whatever calls it holds are matched on their own.
@@ -523,6 +601,7 @@ def is_behavioural_evidence(
     derived: set[str],
     production: set[str],
     inert_locals: set[str] = frozenset(),
+    grep_helpers: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
     """Does this non-grep assertion show that code was actually executed?
 
@@ -549,25 +628,31 @@ def is_behavioural_evidence(
         # is being handed to production code.
         return True
     return any(
-        runs_workspace_code(arg_mask, call, inert_locals)
+        runs_workspace_code(arg_mask, call, inert_locals, grep_helpers)
         for call in ANY_CALL.finditer(arg_mask)
     )
 
 
-def classify(test: TestFn, seeds: set[str]) -> tuple[bool, int, int, bool]:
+def classify(
+    test: TestFn,
+    seeds: set[str],
+    grep_helpers: set[str] | frozenset[str] = frozenset(),
+) -> tuple[bool, int, int, bool]:
     """(is_source_text_only, grep_assertions, behavioural_assertions, uses_source)."""
-    direct, derived, production = source_bindings(test.body, test.body_mask, seeds)
+    direct, derived, production = source_bindings(
+        test.body, test.body_mask, seeds, grep_helpers
+    )
     uses_source = bool(INCLUDE_STR_MACRO.search(test.body_mask)) or bool(
         seeds & set(IDENT.findall(test.body_mask))
     )
     inert_locals = bound_names(test.body_mask) - direct - derived - production
     grep_count = evidence_count = 0
     for _, arg_mask, is_macro in assertions(test.body, test.body_mask):
-        if inspects_source_text(arg_mask, direct, derived):
+        if inspects_source_text(arg_mask, direct, derived, grep_helpers):
             grep_count += 1
             continue
         if not is_behavioural_evidence(
-            arg_mask, direct, derived, production, inert_locals
+            arg_mask, direct, derived, production, inert_locals, grep_helpers
         ):
             continue
         if not is_macro and not (
@@ -664,6 +749,172 @@ def seeds_for(test: TestFn, constants: set[str], helpers: set[str]) -> set[str]:
     return (constants & mentioned) | called
 
 
+def _split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split `text` on `sep` at delimiter depth 0."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(text):
+        if ch in "([<{":
+            depth += 1
+        elif ch in ")]>}":
+            depth = max(0, depth - 1)
+        elif ch == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _parse_fn_params(params_mask: str) -> tuple[bool, set[str]]:
+    """Return `(is_method, parameter_names)` from a masked Rust parameter list."""
+    params: set[str] = set()
+    for raw in _split_top_level(params_mask):
+        part = raw.strip()
+        if not part:
+            continue
+        if SELF_PARAM.match(part):
+            return True, set()
+        pat = part.split(":", 1)[0].strip()
+        pat = re.sub(r"^(?:ref\s+|mut\s+)+", "", pat)
+        for ident in IDENT.findall(pat):
+            if ident not in {"mut", "ref", "_"}:
+                params.add(ident)
+    return False, params
+
+
+def _find_helper_fns(
+    src: str, mask: str, test_starts: set[int]
+) -> list[tuple[str, set[str], str, str]]:
+    """Every non-test, non-method `fn` with a body in the file."""
+    fns: list[tuple[str, set[str], str, str]] = []
+    n = len(mask)
+    for decl in FN_DECL.finditer(mask):
+        name = decl.group(1)
+        i = decl.end()
+        while i < n and mask[i] in " \t\r\n":
+            i += 1
+        if i < n and mask[i] == "<":
+            after_gen = match_delimiter(mask, i, "<", ">")
+            if after_gen == -1:
+                continue
+            i = after_gen
+            while i < n and mask[i] in " \t\r\n":
+                i += 1
+        if i >= n or mask[i] != "(":
+            continue
+        after_params = match_delimiter(mask, i, "(", ")")
+        if after_params == -1:
+            continue
+        params_mask = mask[i + 1 : after_params - 1]
+        is_method, params = _parse_fn_params(params_mask)
+        if is_method:
+            continue
+        brace = mask.find("{", after_params)
+        semi = mask.find(";", after_params)
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        if brace in test_starts:
+            continue
+        end = match_delimiter(mask, brace, "{", "}")
+        if end == -1:
+            continue
+        fns.append((name, params, src[brace:end], mask[brace:end]))
+    return fns
+
+
+def _body_is_grep_helper(
+    params: set[str],
+    body: str,
+    body_mask: str,
+    known_grep_helpers: set[str],
+) -> bool:
+    """True when a same-file helper only inspects its parameter(s) as text.
+
+    A helper that calls production code, parses through receiver syntax
+    (`source.parse()`), or constructs a domain struct literal is production
+    code, not a grep helper.
+    """
+    if not params:
+        return False
+    if STRUCT_LITERAL.search(body_mask):
+        return False
+    direct, derived, production = source_bindings(
+        body, body_mask, params, known_grep_helpers
+    )
+    if production:
+        return False
+    tracked = direct | derived
+
+    # Must reach a TEXT_METHODS call on a parameter/derived local, derive from
+    # a parameter, or pass a parameter/derived local to a known grep helper.
+    tracked_alt = "|".join(re.escape(n) for n in sorted(tracked))
+    methods_alt = "|".join(re.escape(m) for m in sorted(TEXT_METHODS))
+    reaches_text = bool(derived) or bool(
+        re.search(rf"\b(?:{tracked_alt})\s*\.\s*(?:{methods_alt})\s*[(:<]", body_mask)
+    )
+    if not reaches_text and known_grep_helpers:
+        for call in CALL_WITH_TURBOFISH.finditer(body_mask):
+            callee = call.group(1)
+            if callee in known_grep_helpers or "assert" in callee.lower():
+                open_at = call.end() - 1
+                close_at = match_delimiter(body_mask, open_at, "(", ")")
+                if close_at != -1 and (
+                    set(IDENT.findall(body_mask[open_at + 1 : close_at - 1])) & tracked
+                ):
+                    reaches_text = True
+                    break
+    if not reaches_text:
+        return False
+
+    # Reject if any call in the body runs workspace production code.
+    for call in CALL_WITH_TURBOFISH.finditer(body_mask):
+        head = call.group(1)
+        if head in TEXT_METHODS or head in RUST_KEYWORDS:
+            continue
+        before = body_mask[: call.start()].rstrip(" \t\r\n")
+        if not before.endswith("."):
+            if (
+                head in INERT_CALL_HEADS
+                or head in known_grep_helpers
+                or "assert" in head.lower()
+            ):
+                continue
+            return False
+        if head not in TEXT_HELPER_CHAIN_METHODS:
+            return False
+    return True
+
+
+def file_grep_helpers(src: str, mask: str, tests: list[TestFn]) -> set[str]:
+    """Same-file neutral-named helpers whose bodies only inspect text (#641).
+
+    Resolved to a fixpoint so a helper calling another same-file grep helper is
+    also recognised. Same-file only, matching `file_seeds`: a cross-module
+    helper stays out of reach. When a file defines multiple functions with the
+    same name, the name counts only if every definition is a grep helper.
+    """
+    test_starts = {t.start for t in tests}
+    by_name: dict[str, list[tuple[set[str], str, str]]] = {}
+    for name, params, body, body_mask in _find_helper_fns(src, mask, test_starts):
+        by_name.setdefault(name, []).append((params, body, body_mask))
+
+    grep_helpers: set[str] = set()
+    for _ in range(4):
+        before = len(grep_helpers)
+        for name, defs in by_name.items():
+            if name in grep_helpers:
+                continue
+            if all(
+                _body_is_grep_helper(params, body, body_mask, grep_helpers)
+                for params, body, body_mask in defs
+            ):
+                grep_helpers.add(name)
+        if len(grep_helpers) == before:
+            break
+    return grep_helpers
+
+
 def scan(root: Path) -> tuple[list[tuple[str, TestFn, int, int]], set[str], dict[str, int]]:
     """(offenders, keys still bound to source text, how many tests each key hits).
 
@@ -697,12 +948,13 @@ def scan(root: Path) -> tuple[list[tuple[str, TestFn, int, int]], set[str], dict
         constants, helpers = file_seeds(src, mask)
         rel = path.relative_to(root).as_posix()
         tests = find_tests(src, mask)
+        grep_helpers = file_grep_helpers(src, mask, tests)
         for test in tests:
             key = f"{rel}::{test.name}"
             key_counts[key] = key_counts.get(key, 0) + 1
             visible = scoped_source_constants(test, constants, tests)
             only, grep, behav, uses_source = classify(
-                test, seeds_for(test, visible, helpers)
+                test, seeds_for(test, visible, helpers), grep_helpers
             )
             if only:
                 findings.append((rel, test, grep, behav))
