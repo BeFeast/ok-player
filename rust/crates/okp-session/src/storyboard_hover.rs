@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use image::DynamicImage;
-use okp_core::youtube_storyboard_timeline::StoryboardTimeline;
+use okp_core::seek_preview::bgrx_thumbnail;
+use okp_core::youtube_storyboard_timeline::{StoryboardTimeline, TimelineCell};
 
 /// Decoded sheets kept per video. One 160 px sheet is about 1 MB of pixels.
 pub const DEFAULT_SHEET_CAPACITY: usize = 6;
@@ -75,6 +76,22 @@ impl StoryboardCells {
     /// JPEG bytes of the storyboard cell covering `time`, or `None` when the
     /// plan has no cell there or its sheet is unavailable right now.
     pub fn decode(&self, timeline: &StoryboardTimeline, time: f64) -> Option<Vec<u8>> {
+        let (sheet, cell) = self.sheet_for(timeline, time)?;
+        timeline.cell_jpeg(&sheet, cell)
+    }
+
+    /// The same cell as [`Self::decode`], scaled into the canonical 160×90
+    /// BGRx preview surface the session ABI hands to shells (#1357).
+    pub fn frame(&self, timeline: &StoryboardTimeline, time: f64) -> Option<Vec<u8>> {
+        let (sheet, cell) = self.sheet_for(timeline, time)?;
+        Some(bgrx_thumbnail(&timeline.cell_image(&sheet, cell)?))
+    }
+
+    fn sheet_for(
+        &self,
+        timeline: &StoryboardTimeline,
+        time: f64,
+    ) -> Option<(Arc<DynamicImage>, TimelineCell)> {
         let cell = timeline.cell_at(time)?;
         let cached = {
             let mut state = lock(&self.state);
@@ -126,7 +143,16 @@ impl StoryboardCells {
                 image
             }
         };
-        timeline.cell_jpeg(&image, cell)
+        Some((image, cell))
+    }
+
+    /// Forget every sheet and failure. A fetch still running for the old plan
+    /// is discarded when it finishes.
+    pub fn clear(&self) {
+        let mut state = lock(&self.state);
+        state.timeline = None;
+        state.sheets.clear();
+        state.failed.clear();
     }
 
     /// Number of decoded sheets held right now.

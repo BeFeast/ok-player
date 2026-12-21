@@ -1436,6 +1436,51 @@ mod tests {
         assert_eq!(extract_signature_timestamp("var a={posts:99999};"), None);
     }
 
+    /// #1357: the signed-in fast route carries the same validated hover
+    /// storyboard as the guest route and the extractor's formats.
+    #[test]
+    fn signed_reply_keeps_the_validated_storyboard_for_hover_previews() {
+        let id = "aqz-KE-bpKQ";
+        let url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        let base = "https://i.ytimg.com/sb/aqz-KE-bpKQ/storyboard3_L$L/$N.jpg?sqp=fixture";
+        let video_url = "https://v1.googlevideo.com/videoplayback?itag=137";
+        let audio_url = "https://v2.googlevideo.com/videoplayback?itag=251";
+        let mut reply = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": id, "title": "Fixture", "lengthSeconds": "60" },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": 137, "mimeType": "video/mp4", "url": video_url, "height": 1080 },
+                { "itag": 251, "mimeType": "audio/webm", "url": audio_url }
+            ] },
+            "storyboards": { "playerStoryboardSpecRenderer": {
+                "spec": format!("{base}|48#27#100#10#10#0#default#rs$a0|160#90#30#5#5#2000#M$M#rs$a1")
+            } }
+        });
+        let build = |reply: &Value| {
+            let parsed = parse_signed_player_reply(reply, id, false).unwrap();
+            build_resolved_stream(
+                url,
+                id,
+                reply,
+                parsed,
+                video_url.to_owned(),
+                audio_url.to_owned(),
+            )
+        };
+        let stream = build(&reply);
+        let timeline = stream
+            .storyboard_timeline
+            .expect("signed-in Innertube reply must carry hover storyboard");
+        assert_eq!(timeline.cell_start(5.5), Some(4.0));
+
+        // A spec on another host never reaches the worker; playback is unaffected.
+        reply["storyboards"]["playerStoryboardSpecRenderer"]["spec"] =
+            json!("https://evil.example/sb/aqz-KE-bpKQ/L$L/$N.jpg?x|160#90#30#5#5#2000#M$M#rs$x");
+        let stream = build(&reply);
+        assert!(stream.storyboard_timeline.is_none());
+        assert_eq!(stream.duration, Some(60.0));
+    }
+
     #[cfg(unix)]
     mod unix_loopback_tests {
         use super::*;
