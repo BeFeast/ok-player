@@ -271,6 +271,9 @@ jobs:
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/linux-window-regression-smokes.Tests.sh
 
+      - name: Window-geometry compact verdict waits for a settled record
+        run: ./scripts/tests/window-geometry-compact-settle.Tests.sh
+
       - name: Painted-window capture wait recovers only from a late first paint
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/x11-painted-window-wait.Tests.sh

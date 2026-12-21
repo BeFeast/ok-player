@@ -13,6 +13,137 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ISOLATED_XVFB="$ROOT/scripts/run-linux-isolated-xvfb-session.sh"
 ISOLATED_DBUS="$ROOT/scripts/run-linux-isolated-dbus-session.sh"
 
+# Sequence number of the newest published geometry snapshot.
+newest_seq() {
+  awk '
+    index($0, "interaction: geometry part=window ") == 1 {
+      for (i = 1; i <= NF; i++) { split($i, pair, "="); if (pair[1] == "seq") { seq = pair[2] } }
+    }
+    END { print seq }
+  ' "$1"
+}
+
+# Newest value of one key on one part of the geometry record, rounded to whole pixels.
+# When a sequence number is passed as $4, only that snapshot is read, so stale planes
+# from earlier startup transitions cannot leak into a later check.
+field() {
+  awk -v part="$1" -v key="$2" -v want="${4:-}" '
+    index($0, "interaction: geometry part=" part " ") == 1 {
+      seq = ""; found = ""
+      for (i = 1; i <= NF; i++) {
+        split($i, pair, "=")
+        if (pair[1] == "seq") { seq = pair[2] }
+        if (pair[1] == key) { found = pair[2] }
+      }
+      if (want == "" || seq == want) { value = found }
+    }
+    END { if (value == "" || value == "unknown") { print "" } else { printf "%.0f\n", value } }
+  ' "$3"
+}
+
+# Compact mode is entered after the window maps: the app toggles it once media loads and
+# then refits the window, so the first snapshots that show the compact controls can be
+# taken mid-transition, with the drag target still computed from the old layout (#858).
+# A verdict is taken only from a settled snapshot: one that carries the compact play
+# plane, whose window size matches the server's (when a window id is given), and that
+# stayed the newest published snapshot for COMPACT_SETTLE_POLLS consecutive polls. The
+# reporter publishes only on change, so an unchanged newest seq means the layout held.
+# Prints the settled seq; returns 1 when nothing was ever published and 2 when the
+# record kept changing until the deadline.
+COMPACT_SETTLE_POLLS="${COMPACT_SETTLE_POLLS:-10}"
+COMPACT_POLL_INTERVAL="${COMPACT_POLL_INTERVAL:-0.1}"
+COMPACT_DEADLINE_POLLS="${COMPACT_DEADLINE_POLLS:-300}"
+
+wait_for_settled_compact() {
+  local log="$1" window_id="${2:-}"
+  local seq last_seq="" stable=0 seen=0 candidate
+  local play_w play_h record_w record_h server_w server_h
+  for _ in $(seq 1 "$COMPACT_DEADLINE_POLLS"); do
+    if [[ -n "$window_id" ]]; then
+      xdotool mousemove --window "$window_id" 40 40 >/dev/null 2>&1 || true
+    fi
+    seq="$(newest_seq "$log")"
+    if [[ -n "$seq" && "$seq" == "$last_seq" ]]; then
+      stable=$((stable + 1))
+    else
+      stable=0
+      last_seq="$seq"
+    fi
+    candidate=0
+    if [[ -n "$seq" ]]; then
+      play_w="$(field compact-play w "$log" "$seq")"
+      play_h="$(field compact-play h "$log" "$seq")"
+      if [[ -n "$play_w" && "$play_w" -gt 0 && -n "$play_h" && "$play_h" -gt 0 ]]; then
+        seen=1
+        candidate=1
+        if [[ -n "$window_id" ]]; then
+          record_w="$(field window w "$log" "$seq")"
+          record_h="$(field window h "$log" "$seq")"
+          read -r server_w server_h < <(xwininfo -id "$window_id" 2>/dev/null | awk '
+            /^  Width:/ { w = $2 }
+            /^  Height:/ { h = $2 }
+            END { print w, h }
+          ')
+          [[ "$record_w" == "$server_w" && "$record_h" == "$server_h" ]] || candidate=0
+        fi
+      fi
+    fi
+    if (( candidate == 1 && stable >= COMPACT_SETTLE_POLLS )); then
+      printf '%s\n' "$seq"
+      return 0
+    fi
+    sleep "$COMPACT_POLL_INTERVAL"
+  done
+  (( seen == 1 )) && return 2
+  return 1
+}
+
+# Overlap verdict for one compact snapshot. Prints the planes it read as key=value
+# lines; returns 1 when the drag target overlaps the compact play control.
+compact_overlap_verdict() {
+  local log="$1" seq="$2"
+  local px py pw ph dx dy dw dh
+  px="$(field compact-play local-x "$log" "$seq")"
+  py="$(field compact-play local-y "$log" "$seq")"
+  pw="$(field compact-play w "$log" "$seq")"
+  ph="$(field compact-play h "$log" "$seq")"
+  dx="$(field drag-target local-x "$log" "$seq")"
+  dy="$(field drag-target local-y "$log" "$seq")"
+  dw="$(field drag-target w "$log" "$seq")"
+  dh="$(field drag-target h "$log" "$seq")"
+  printf '%s\n' \
+    "compact_seq=${seq}" \
+    "compact_play_plane=${pw}x${ph}+${px},${py}" \
+    "compact_drag_target=${dw}x${dh}+${dx},${dy}"
+  if [[ -n "$dw" && "$dw" -gt 0 && -n "$dh" && "$dh" -gt 0 ]] \
+      && (( dx < px + pw && px < dx + dw && dy < py + ph && py < dy + dh )); then
+    return 1
+  fi
+  return 0
+}
+
+# Settle-then-verdict on an existing log, without a display. The negative controls in
+# scripts/tests/window-geometry-compact-settle.Tests.sh drive this with synthetic logs.
+if [[ "${1:-}" == "--compact-verdict" ]]; then
+  log="${2:?missing log}"
+  if compact_seq="$(wait_for_settled_compact "$log")"; then
+    :
+  else
+    status=$?
+    if (( status == 2 )); then
+      echo "the compact geometry record never settled" >&2
+    else
+      echo "no compact geometry record was published" >&2
+    fi
+    exit 1
+  fi
+  compact_overlap_verdict "$log" "$compact_seq" || {
+    echo "the compact drag target overlaps the compact play control" >&2
+    exit 1
+  }
+  exit 0
+fi
+
 if [[ "${1:-}" == "--inner" ]]; then
   shift
   BINARY="${1:?missing binary}"
@@ -64,34 +195,6 @@ if [[ "${1:-}" == "--inner" ]]; then
     done
     [[ -n "$id" ]] || return 1
     printf '%s\n' "$id"
-  }
-
-  # Sequence number of the newest published geometry snapshot.
-  newest_seq() {
-    awk '
-      index($0, "interaction: geometry part=window ") == 1 {
-        for (i = 1; i <= NF; i++) { split($i, pair, "="); if (pair[1] == "seq") { seq = pair[2] } }
-      }
-      END { print seq }
-    ' "$1"
-  }
-
-  # Newest value of one key on one part of the geometry record, rounded to whole pixels.
-  # When a sequence number is passed as $4, only that snapshot is read, so stale planes
-  # from earlier startup transitions cannot leak into a later check.
-  field() {
-    awk -v part="$1" -v key="$2" -v want="${4:-}" '
-      index($0, "interaction: geometry part=" part " ") == 1 {
-        seq = ""; found = ""
-        for (i = 1; i <= NF; i++) {
-          split($i, pair, "=")
-          if (pair[1] == "seq") { seq = pair[2] }
-          if (pair[1] == key) { found = pair[2] }
-        }
-        if (want == "" || seq == want) { value = found }
-      }
-      END { if (value == "" || value == "unknown") { print "" } else { printf "%.0f\n", value } }
-    ' "$3"
   }
 
   wait_for_marker() {
@@ -350,7 +453,7 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   # Compact mode floats its own controls over the video, the play button in the middle of
   # it. Those planes must be reported too, or the drag target would cover a control.
-  timeout 50s env OKP_DEBUG_INTERACTIONS=1 OKP_START_COMPACT=1 "$BINARY" "$FIXTURE" \
+  timeout 60s env OKP_DEBUG_INTERACTIONS=1 OKP_START_COMPACT=1 "$BINARY" "$FIXTURE" \
     >"$OUT_DIR/compact-app.log" 2>&1 &
   app_pid=$!
   compact_window_id="$(wait_for_window)" || {
@@ -358,50 +461,44 @@ if [[ "${1:-}" == "--inner" ]]; then
     exit 1
   }
   xdotool windowactivate "$compact_window_id" >/dev/null 2>&1 || true
-  compact_ready=0
-  for _ in $(seq 1 160); do
-    xdotool mousemove --window "$compact_window_id" 40 40 >/dev/null 2>&1 || true
-    compact_seq="$(newest_seq "$OUT_DIR/compact-app.log")"
-    if [[ -n "$compact_seq" ]]; then
-      play_w="$(field compact-play w "$OUT_DIR/compact-app.log" "$compact_seq")"
-      play_h="$(field compact-play h "$OUT_DIR/compact-app.log" "$compact_seq")"
-      if [[ -n "$play_w" && "$play_w" -gt 0 && -n "$play_h" && "$play_h" -gt 0 ]]; then
-        compact_ready=1
-        break
-      fi
+  if compact_seq="$(wait_for_settled_compact "$OUT_DIR/compact-app.log" "$compact_window_id")"; then
+    :
+  else
+    status=$?
+    if (( status == 2 )); then
+      echo "the compact geometry record never settled" >&2
+    else
+      echo "no compact geometry record was published" >&2
     fi
-    sleep 0.25
-  done
-  (( compact_ready == 1 )) || {
-    echo "no compact geometry record was published" >&2
-    cat "$OUT_DIR/compact-app.log" >&2
-    exit 1
-  }
-  play_x="$(field compact-play local-x "$OUT_DIR/compact-app.log" "$compact_seq")"
-  play_y="$(field compact-play local-y "$OUT_DIR/compact-app.log" "$compact_seq")"
-  compact_drag_x="$(field drag-target local-x "$OUT_DIR/compact-app.log" "$compact_seq")"
-  compact_drag_y="$(field drag-target local-y "$OUT_DIR/compact-app.log" "$compact_seq")"
-  compact_drag_w="$(field drag-target w "$OUT_DIR/compact-app.log" "$compact_seq")"
-  compact_drag_h="$(field drag-target h "$OUT_DIR/compact-app.log" "$compact_seq")"
-  if [[ -n "$compact_drag_w" && "$compact_drag_w" -gt 0 ]] \
-      && (( compact_drag_x < play_x + play_w && play_x < compact_drag_x + compact_drag_w \
-        && compact_drag_y < play_y + play_h && play_y < compact_drag_y + compact_drag_h )); then
-    echo "the compact drag target overlaps the compact play control" >&2
+    tail -n 60 "$OUT_DIR/compact-app.log" >&2
     exit 1
   fi
+  compact_verdict="$(compact_overlap_verdict "$OUT_DIR/compact-app.log" "$compact_seq")" || {
+    printf '%s\n' "$compact_verdict" >&2
+    echo "the compact drag target overlaps the compact play control" >&2
+    exit 1
+  }
   kill "$app_pid" 2>/dev/null || true
   wait "$app_pid" 2>/dev/null || true
   app_pid=""
 
-  timeout 40s "$BINARY" "$FIXTURE" >"$OUT_DIR/quiet-app.log" 2>&1 &
+  # The quiet run must reach playback before its silence counts: wait for the file-loaded
+  # marker (a plain log line, independent of the geometry diagnostic) instead of a sleep.
+  timeout 40s env OKP_DEBUG_IDLE_RETURN_SMOKE=1 "$BINARY" "$FIXTURE" >"$OUT_DIR/quiet-app.log" 2>&1 &
   app_pid=$!
   quiet_window_id="$(wait_for_window)" || {
     cat "$OUT_DIR/quiet-app.log" >&2
     exit 1
   }
   xdotool windowactivate "$quiet_window_id" >/dev/null 2>&1 || true
-  sleep 3
+  wait_for_marker "$OUT_DIR/quiet-app.log" 'idle-return-smoke: file-loaded' || {
+    echo "the media fixture never loaded for the quiet run" >&2
+    cat "$OUT_DIR/quiet-app.log" >&2
+    exit 1
+  }
   xdotool mousemove --window "$quiet_window_id" "$center_x" "$center_y" click 1
+  # Proving absence needs an observation window; with the diagnostic on, the reporter
+  # samples every 100 ms, so one second covers ten samples after the press.
   sleep 1
   quiet_lines="$(grep -c 'interaction: geometry' "$OUT_DIR/quiet-app.log" || true)"
   (( quiet_lines == 0 )) || {
@@ -426,8 +523,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     "drag_target=${drag_w}x${drag_h}+${drag_x},${drag_y}" \
     "aim_point=${center_x},${center_y}" \
     'aimed_press_reached_video=pass' \
-    "compact_play_plane=${play_w}x${play_h}+${play_x},${play_y}" \
-    "compact_drag_target=${compact_drag_w}x${compact_drag_h}+${compact_drag_x},${compact_drag_y}" \
+    "$compact_verdict" \
     'compact_drag_target_clears_controls=pass' \
     "welcome_plane=${welcome_w}x${welcome_h}+${welcome_x},${welcome_y}" \
     'welcome_surface_owns_the_idle_window=pass' \
