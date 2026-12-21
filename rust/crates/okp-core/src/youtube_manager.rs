@@ -630,6 +630,10 @@ impl YoutubeUserState {
             return false;
         };
         let channel_id = channel_id.filter(|id| is_channel_id(id)).map(str::to_owned);
+        let clears_unviewed = finished
+            && self.manual_viewed.get(video_id).is_some_and(|mark| {
+                mark.state == ViewedOverride::Unviewed && mark.updated_at_unix <= at_unix
+            });
         let metrics = self
             .watch_metrics
             .entry(video_id.to_owned())
@@ -659,6 +663,7 @@ impl YoutubeUserState {
             && ((ratio - peak) * 10_000.).round() < 100.
             && !crossed
             && (!finished || peak >= 1.)
+            && !clears_unviewed
             && (channel_id.is_none() || channel_id == metrics.channel_id)
         {
             return false;
@@ -676,6 +681,15 @@ impl YoutubeUserState {
         metrics.last_watched_at_unix = metrics.last_watched_at_unix.max(at_unix);
         if channel_id.is_some() {
             metrics.channel_id = channel_id;
+        }
+        if clears_unviewed {
+            self.manual_viewed.insert(
+                video_id.to_owned(),
+                ViewedMark {
+                    state: ViewedOverride::Cleared,
+                    updated_at_unix: at_unix,
+                },
+            );
         }
         true
     }

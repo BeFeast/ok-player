@@ -1700,6 +1700,20 @@ pub(crate) fn build_controls(
     screenshot_button.set_tooltip_text(Some("Save frame to Pictures/OK Player (C)"));
     screenshot_button.set_sensitive(false);
 
+    let media_info_button = gtk::Button::builder()
+        .icon_name("okp-dialog-information-symbolic")
+        .build();
+    media_info_button.set_has_frame(false);
+    media_info_button.add_css_class("okp-control-button");
+    media_info_button.add_css_class("okp-icon-button");
+    media_info_button.add_css_class("okp-utility-button");
+    media_info_button.add_css_class("okp-media-info-button");
+    media_info_button.set_tooltip_text(Some("Video Details & Media Information (Ctrl+I)"));
+    media_info_button.update_property(&[gtk::accessible::Property::Label(
+        "Video Details & Media Information",
+    )]);
+    media_info_button.set_sensitive(false);
+
     let fullscreen_button = gtk::Button::builder()
         .icon_name("okp-view-fullscreen-symbolic")
         .build();
@@ -2197,6 +2211,17 @@ pub(crate) fn build_controls(
     screenshot_button
         .connect_clicked(move |_| save_screenshot(&screenshot_state, &screenshot_toast, false));
 
+    let media_info_parent = window.clone();
+    let media_info_state = Rc::clone(&state);
+    let media_info_toast = Rc::clone(&status_toast);
+    media_info_button.connect_clicked(move |_| {
+        open_media_info_window(
+            &media_info_parent,
+            &media_info_state,
+            Rc::clone(&media_info_toast),
+        );
+    });
+
     let fullscreen_parent = window.clone();
     let fullscreen_state = Rc::clone(&state);
     fullscreen_button
@@ -2232,6 +2257,7 @@ pub(crate) fn build_controls(
         panel_divider,
         osc_bar: bar,
         screenshot_button,
+        media_info_button,
         fullscreen_button,
         more_button,
         overflow_collapsed,
@@ -2308,6 +2334,7 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     bar.push(&controls.chapters_button, OscControlId::Chapters);
     bar.push_up_next(&controls.up_next_button);
     bar.push(&controls.screenshot_button, OscControlId::Screenshot);
+    bar.push_media_info_button(&controls.media_info_button);
     bar.push(&controls.fullscreen_button, OscControlId::Fullscreen);
     bar.push(&controls.more_button, OscControlId::Overflow);
 
@@ -2543,14 +2570,25 @@ fn seek_hover_view(
     fraction: f64,
     preview: &SeekHoverPreview,
 ) -> SeekPreviewView {
-    use okp_core::seek_preview::PreviewChapter;
-
-    let path = state.current_file.as_deref();
-    preview.sync_frames(path);
+    preview.sync_frames(seek_hover_source(state));
     let duration = state
         .mpv
         .as_ref()
         .and_then(|mpv| mpv.observed_playback_state().duration);
+    seek_hover_projection(state, duration, fraction, &preview.worker)
+}
+
+/// The tooltip contents at `fraction` of `duration` for the source `worker`
+/// already follows.
+pub(crate) fn seek_hover_projection<F: Send + 'static>(
+    state: &PlayerState,
+    duration: Option<f64>,
+    fraction: f64,
+    worker: &SessionPreviewWorker<F>,
+) -> SeekPreviewView {
+    use okp_core::seek_preview::PreviewChapter;
+
+    let has_frames = seek_hover_source(state).is_some();
     let chapters: Vec<_> = state
         .chapters_snapshot
         .iter()
@@ -2563,12 +2601,33 @@ fn seek_hover_view(
         .collect();
     SeekPreviewView::project_hover(
         has_loaded_media_state(state),
-        path.is_some(),
+        has_frames,
         duration,
         &chapters,
         fraction,
-        &preview.worker,
+        worker,
     )
+}
+
+/// Where hover frames come from: the playing file, else the YouTube storyboard
+/// of the current stream (#1441), else nowhere — a timecode-only tooltip. The
+/// Private Session flag is part of a storyboard source, so toggling it drops
+/// every cached cell.
+pub(crate) fn seek_hover_source(
+    state: &PlayerState,
+) -> Option<okp_core::seek_preview::PreviewSource> {
+    use okp_core::seek_preview::PreviewSource;
+
+    if let Some(path) = state.current_file.as_deref() {
+        return Some(PreviewSource::Local(path.to_owned()));
+    }
+    state
+        .storyboard_timeline
+        .as_ref()
+        .map(|timeline| PreviewSource::Storyboard {
+            timeline: Arc::clone(timeline),
+            private: state.private_session,
+        })
 }
 
 /// Visual smoke hook: pop the seek hover tooltip over the timeline with a

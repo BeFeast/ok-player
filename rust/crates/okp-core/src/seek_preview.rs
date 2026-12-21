@@ -8,10 +8,12 @@
 use std::collections::{HashSet, VecDeque};
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::time_code;
+use crate::youtube_storyboard_timeline::StoryboardTimeline;
 
 /// Canonical decoded seek-preview thumbnail width in pixels.
 pub const PREVIEW_THUMB_WIDTH: usize = 160;
@@ -219,6 +221,12 @@ pub fn project_hover(
 pub enum PreviewSource {
     Local(PathBuf),
     Jellyfin(String),
+    /// A YouTube storyboard plan, kept in memory only. `private` is part of the
+    /// identity, so entering or leaving Private Session drops every cell.
+    Storyboard {
+        timeline: Arc<StoryboardTimeline>,
+        private: bool,
+    },
 }
 
 /// One scheduled thumbnail decode job bound to a source `generation`.
@@ -311,7 +319,7 @@ impl PreviewScheduler {
     pub fn source_path(&self) -> Option<&Path> {
         match self.source.as_ref()? {
             PreviewSource::Local(path) => Some(path),
-            PreviewSource::Jellyfin(_) => None,
+            PreviewSource::Jellyfin(_) | PreviewSource::Storyboard { .. } => None,
         }
     }
 

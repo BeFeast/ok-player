@@ -89,7 +89,20 @@ impl Action {
     }
 }
 
-/// The one thing a link points at.
+/// The target a link names before [`evaluate`] applies a [`PathFlavor`] and converts a
+/// local path into an [`OsString`].
+///
+/// Keeping raw bytes here makes [`interpret`] independent of the host OS: non-UTF-8 POSIX
+/// paths survive parsing on non-Unix builds and are judged by `flavor` in [`evaluate`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ParsedTarget {
+    /// Raw decoded bytes of a local path (`path=` or the path form).
+    Path(Vec<u8>),
+    /// An absolute URL, UTF-8 decoded once.
+    Url(String),
+}
+
+/// The one thing a validated link points at.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     /// A local path. POSIX paths keep their raw bytes, so non-UTF-8 filenames work.
@@ -103,7 +116,7 @@ pub enum Target {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionRequest {
     pub action: Action,
-    pub target: Target,
+    pub target: ParsedTarget,
     /// The start offset in seconds from `t` (or its alias `resume`).
     pub start: Option<f64>,
     /// `t` was present but malformed, so it was dropped; the shell shows a notice.

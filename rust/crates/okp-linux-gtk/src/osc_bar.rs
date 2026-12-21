@@ -5,14 +5,14 @@
 //!
 //! Wide windows (>= 680 px) use two rows:
 //! - Row 1: Elapsed + full-width Seek slider + Duration.
-//! - Row 2: Speed, Subtitles, Audio, Screenshot and More flush left; Play/Pause (plus
-//!   Previous/Next only when > 1 item) strictly centered on the window axis; Volume, the
-//!   Chapters / Up Next panel buttons and Fullscreen on the right.
+//! - Row 2: Speed, Subtitles, Audio, Screenshot, Video Details / Media Information and More
+//!   flush left; Play/Pause (plus Previous/Next only when > 1 item) strictly centered on the
+//!   window axis; Volume, the Chapters / Up Next panel buttons and Fullscreen on the right.
 //!
 //! Narrow windows (< 680 px) keep the same two rows with fewer controls:
 //! - Row 1: Elapsed + full-width Seek slider + Duration.
-//! - Row 2: Chapters, Subtitles and Audio (left), centered Play/Pause, Volume when it
-//!   fits, More + Up Next (right).
+//! - Row 2: Chapters, Subtitles, Audio and Video Details / Media Information when they fit
+//!   (left), centered Play/Pause, Volume when it fits, More + Up Next (right).
 
 use super::*;
 use gtk::graphene;
@@ -43,10 +43,14 @@ const NARROW_ROW_GAP: i32 = 6;
 /// Widest a Chapters / Up Next button gets in a narrow bar, where it shows its icon alone.
 const NARROW_PANEL_BUTTON_WIDTH: i32 = 40;
 
+/// Marker CSS class for the OSC Video Details / Media Information button slot.
+pub(crate) const MEDIA_INFO_SLOT_CSS_CLASS: &str = "okp-osc-slot-media-info";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VideoIIIKind {
     Core(OscControlId),
     MediaInfo,
+    MediaInfoButton,
     PanelDivider,
     UpNext,
 }
@@ -218,7 +222,7 @@ pub(crate) fn plan_video_iii_layout(
             center_right = play_x + play_w + SPACING + next_w;
         }
 
-        // Left of Play, in the order they are reached for: the chapter list, then tracks.
+        // Left of Play, in the order they are reached for: the chapter list, tracks, then details.
         let mut left_cursor = pad_h;
         for (kind, slot_w) in [
             (VideoIIIKind::Core(OscControlId::Chapters), chap_w),
@@ -229,6 +233,10 @@ pub(crate) fn plan_video_iii_layout(
             (
                 VideoIIIKind::Core(OscControlId::Audio),
                 nat_w(VideoIIIKind::Core(OscControlId::Audio)),
+            ),
+            (
+                VideoIIIKind::MediaInfoButton,
+                nat_w(VideoIIIKind::MediaInfoButton),
             ),
         ] {
             if slot_w > 0 && left_cursor + slot_w + SPACING <= center_left {
@@ -433,44 +441,46 @@ pub(crate) fn plan_video_iii_layout(
 
         // More (`...`) stays reachable first; the rest fit in priority order.
         let secondary_priority = [
-            OscControlId::Overflow,
-            OscControlId::Subtitles,
-            OscControlId::Audio,
-            OscControlId::Speed,
-            OscControlId::Screenshot,
+            VideoIIIKind::Core(OscControlId::Overflow),
+            VideoIIIKind::Core(OscControlId::Subtitles),
+            VideoIIIKind::Core(OscControlId::Audio),
+            VideoIIIKind::Core(OscControlId::Speed),
+            VideoIIIKind::MediaInfoButton,
+            VideoIIIKind::Core(OscControlId::Screenshot),
         ];
-        // Display order, left to right: Speed, Subtitles, Audio, Screenshot, More
+        // Display order, left to right: Speed, Subtitles, Audio, Screenshot, Info, More
         let secondary_order = [
-            OscControlId::Speed,
-            OscControlId::Subtitles,
-            OscControlId::Audio,
-            OscControlId::Screenshot,
-            OscControlId::Overflow,
+            VideoIIIKind::Core(OscControlId::Speed),
+            VideoIIIKind::Core(OscControlId::Subtitles),
+            VideoIIIKind::Core(OscControlId::Audio),
+            VideoIIIKind::Core(OscControlId::Screenshot),
+            VideoIIIKind::MediaInfoButton,
+            VideoIIIKind::Core(OscControlId::Overflow),
         ];
 
-        let mut chosen_secondary: Vec<OscControlId> = Vec::new();
+        let mut chosen_secondary: Vec<VideoIIIKind> = Vec::new();
         let mut secondary_total = 0;
-        for id in secondary_priority {
-            let w = nat_w(VideoIIIKind::Core(id));
+        for kind in secondary_priority {
+            let w = nat_w(kind);
             if w == 0 {
                 continue;
             }
             let gap = if chosen_secondary.is_empty() { 0 } else { 6 };
             if secondary_total + gap + w <= left_avail {
                 secondary_total += gap + w;
-                chosen_secondary.push(id);
+                chosen_secondary.push(kind);
             }
         }
 
         let mut sec_cursor = pad_h;
-        for id in secondary_order {
-            if !chosen_secondary.contains(&id) {
+        for kind in secondary_order {
+            if !chosen_secondary.contains(&kind) {
                 continue;
             }
-            let w = nat_w(VideoIIIKind::Core(id));
+            let w = nat_w(kind);
             set_rect(
                 &mut placements,
-                VideoIIIKind::Core(id),
+                kind,
                 VideoIIIRect {
                     x: sec_cursor,
                     y: row2_y,
@@ -694,6 +704,17 @@ impl OscBar {
             .push((child, VideoIIIKind::MediaInfo));
     }
 
+    pub(crate) fn push_media_info_button(&self, child: &impl IsA<gtk::Widget>) {
+        let child = child.clone().upcast::<gtk::Widget>();
+        child.add_css_class(osc_overflow::SLOT_CSS_CLASS);
+        child.add_css_class(MEDIA_INFO_SLOT_CSS_CLASS);
+        child.set_parent(self);
+        self.imp()
+            .children
+            .borrow_mut()
+            .push((child, VideoIIIKind::MediaInfoButton));
+    }
+
     pub(crate) fn push_panel_divider(&self, child: &impl IsA<gtk::Widget>) {
         let child = child.clone().upcast::<gtk::Widget>();
         child.set_parent(self);
@@ -744,6 +765,7 @@ mod tests {
             (VideoIIIKind::Core(OscControlId::Chapters), 92, 30),
             (VideoIIIKind::UpNext, 86, 30),
             (VideoIIIKind::Core(OscControlId::Screenshot), 32, 30),
+            (VideoIIIKind::MediaInfoButton, 32, 30),
             (VideoIIIKind::Core(OscControlId::Fullscreen), 32, 30),
             (VideoIIIKind::Core(OscControlId::Overflow), 32, 30),
         ]
@@ -890,6 +912,10 @@ mod tests {
         assert!(chapters.visible, "Chapters toggle should fit at {width}px");
         assert!(up_next.visible, "Up Next toggle should fit at {width}px");
         assert!(vol.visible, "Volume should fit at {width}px");
+        assert!(
+            placement(&layout, VideoIIIKind::MediaInfoButton).visible,
+            "MediaInfoButton should fit at {width}px"
+        );
         for id in [
             OscControlId::Speed,
             OscControlId::Subtitles,
@@ -912,11 +938,34 @@ mod tests {
         assert!(!layout.narrow);
         let speed = placement(&layout, VideoIIIKind::Core(OscControlId::Speed));
         let subtitles = placement(&layout, VideoIIIKind::Core(OscControlId::Subtitles));
+        let info = placement(&layout, VideoIIIKind::MediaInfoButton);
         let overflow = placement(&layout, VideoIIIKind::Core(OscControlId::Overflow));
         let play = placement(&layout, VideoIIIKind::Core(OscControlId::Play));
         assert_eq!(speed.rect.x, PAD_HORIZONTAL);
         assert_eq!(subtitles.rect.x, speed.rect.x + speed.rect.width + 6);
-        assert!(subtitles.rect.x < overflow.rect.x);
+        assert!(info.visible);
+        assert!(subtitles.rect.x < info.rect.x);
+        assert!(info.rect.x < overflow.rect.x);
         assert!(overflow.rect.x + overflow.rect.width + 20 <= play.rect.x);
+    }
+
+    #[test]
+    fn media_info_button_stays_visible_across_wide_and_standard_narrow_widths_without_overlap() {
+        for width in [680, 928, MAX_WIDE_WIDTH, 1248] {
+            for show_prev_next in [false, true] {
+                let layout =
+                    plan_video_iii_layout(width, 88, &sample_slots(220, 48), show_prev_next);
+                let info = placement(&layout, VideoIIIKind::MediaInfoButton);
+                assert!(
+                    info.visible,
+                    "MediaInfoButton must be visible at wide width {width} (prev_next={show_prev_next})"
+                );
+            }
+        }
+        let narrow_440 = plan_video_iii_layout(440, 88, &sample_slots(200, 52), false);
+        assert!(placement(&narrow_440, VideoIIIKind::MediaInfoButton).visible);
+        let narrow_300 = plan_video_iii_layout(300, 88, &sample_slots(200, 52), false);
+        assert!(!placement(&narrow_300, VideoIIIKind::MediaInfoButton).visible);
+        assert!(placement(&narrow_300, VideoIIIKind::Core(OscControlId::Overflow)).visible);
     }
 }

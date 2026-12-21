@@ -191,7 +191,7 @@ fn should_block_player_shortcuts(command_bar_active: bool, text_input_focused: b
     command_bar_active || text_input_focused
 }
 
-fn focus_owns_space(window: &impl IsA<gtk::Window>) -> bool {
+pub(crate) fn focus_owns_space(window: &impl IsA<gtk::Window>) -> bool {
     if focus_owns_text_input(window) {
         return true;
     }
@@ -228,7 +228,7 @@ pub(crate) fn youtube_control_owns_key(window: &impl IsA<gtk::Window>, key: gdk:
     false
 }
 
-fn handle_player_space(
+pub(crate) fn handle_player_space(
     window: &impl IsA<gtk::Window>,
     latch: &RefCell<KeyPressLatch>,
     key: gdk::Key,

@@ -104,6 +104,11 @@ jobs:
           # act images may put a separate Python before the distro interpreter.
           echo "/usr/bin" >> "$GITHUB_PATH"
 
+      - name: Check workflow script dependencies and path filters
+        run: |
+          /usr/bin/python3 -B scripts/tests/check-workflow-paths.Tests.py
+          /usr/bin/python3 -B scripts/check-workflow-paths.py --root .
+
       - name: Install Linux dependencies
         shell: bash
         run: |

@@ -1,6 +1,7 @@
 //! YouTube's yt-dlp "sb" formats are contact sheets. Pick a single rendition,
 //! group chapters by sheet, then download each needed image just once. Signed
 //! image addresses stay in the resolver. Only individual JPEGs cross the ABI.
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -14,6 +15,9 @@ use crate::{
     youtube_access::youtube_video_id,
 };
 
+// Keep URLs and cell coordinates for later scrolls, without eagerly downloading
+// extra images. The metadata budget is separate from a single fetch/cache.
+const MAX_PLANNED_CHAPTERS: usize = 1024;
 const MAX_SHEETS: usize = 12;
 /// Limit both decoded samples and the corresponding in-memory preview slots.
 pub const MAX_FRAMES: usize = 128;
@@ -76,7 +80,7 @@ pub(crate) struct StoryboardFormat<'a> {
     pub rows: Option<u64>,
     pub fps: Option<f64>,
     pub fragments_len: usize,
-    pub fragment_url: Box<dyn Fn(usize) -> Option<&'a str> + 'a>,
+    pub fragment_url: Box<dyn Fn(usize) -> Option<Cow<'a, str>> + 'a>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -143,11 +147,96 @@ impl Storyboard {
                     fps: format.get("fps").and_then(Value::as_f64),
                     fragments_len: fragments.len(),
                     fragment_url: Box::new(move |idx| {
-                        fragments.get(idx).and_then(|f| f["url"].as_str())
+                        fragments
+                            .get(idx)
+                            .and_then(|f| f["url"].as_str())
+                            .map(Cow::Borrowed)
                     }),
                 })
             }),
         )
+    }
+
+    /// Parse YouTube's Innertube `storyboards.playerStoryboardSpecRenderer.spec`
+    /// string from a `/youtubei/v1/player` reply into a validated [`Storyboard`].
+    /// Live replies and malformed or foreign-host specs return `None` without
+    /// affecting playback or chapters.
+    pub fn from_player_reply(
+        page: &str,
+        reply: &Value,
+        duration: Option<f64>,
+        chapters: &[ResolvedChapter],
+    ) -> Option<Self> {
+        if chapters.is_empty()
+            || reply
+                .pointer("/videoDetails/isLiveContent")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            return None;
+        }
+        let spec = reply
+            .pointer("/storyboards/playerStoryboardSpecRenderer/spec")
+            .and_then(Value::as_str)?;
+        let mut parts = spec.split('|');
+        let raw_base = parts.next()?.trim();
+        if raw_base.is_empty() {
+            return None;
+        }
+        let base_url: Cow<'_, str> = if raw_base.starts_with("//") {
+            Cow::Owned(format!("https:{raw_base}"))
+        } else if raw_base.starts_with('/') {
+            Cow::Owned(format!("https://i.ytimg.com{raw_base}"))
+        } else {
+            Cow::Borrowed(raw_base)
+        };
+        let valid_duration = duration.filter(|d| d.is_finite() && *d > 0.0);
+        let formats = parts.enumerate().filter_map(|(level_idx, raw_level)| {
+            let mut fields = raw_level.split('#');
+            let width = fields.next()?.parse::<u64>().ok().filter(|&v| v > 0)?;
+            let height = fields.next()?.parse::<u64>().ok().filter(|&v| v > 0)?;
+            let frame_count = fields.next()?.parse::<u64>().ok().filter(|&v| v > 0)?;
+            let columns = fields.next()?.parse::<u64>().ok().filter(|&v| v > 0)?;
+            let rows = fields.next()?.parse::<u64>().ok().filter(|&v| v > 0)?;
+            let interval_ms = fields.next()?.parse::<u64>().ok()?;
+            let name = fields.next()?;
+            let sigh = fields.next()?;
+            if fields.next().is_some() || name.is_empty() {
+                return None;
+            }
+            let fps = if let Some(dur) = valid_duration {
+                frame_count as f64 / dur
+            } else if interval_ms > 0 {
+                1000.0 / interval_ms as f64
+            } else {
+                return None;
+            };
+            let per_sheet = columns.checked_mul(rows)?;
+            let fragments_len = usize::try_from(frame_count.div_ceil(per_sheet)).ok()?;
+            let mut template = base_url
+                .replace("$L", &level_idx.to_string())
+                .replace("$N", name);
+            if !sigh.is_empty() {
+                let sep = if template.contains('?') { '&' } else { '?' };
+                template.push(sep);
+                template.push_str("sigh=");
+                template.push_str(sigh);
+            }
+            Some(StoryboardFormat {
+                format_id: Some("sb"),
+                protocol: Some("mhtml"),
+                width: Some(width),
+                height: Some(height),
+                columns: Some(columns),
+                rows: Some(rows),
+                fps: Some(fps),
+                fragments_len,
+                fragment_url: Box::new(move |idx| {
+                    Some(Cow::Owned(template.replace("$M", &idx.to_string())))
+                }),
+            })
+        });
+        Self::parse_iter(page, valid_duration, chapters, formats)
     }
 
     pub(crate) fn parse_iter<'a>(
@@ -189,7 +278,7 @@ impl Storyboard {
             return None;
         }
         let mut groups = BTreeMap::new();
-        for (index, chapter) in chapters.iter().take(MAX_FRAMES).enumerate() {
+        for (index, chapter) in chapters.iter().take(MAX_PLANNED_CHAPTERS).enumerate() {
             let end = chapters.get(index + 1).map(|next| next.start).or(duration);
             let Some(frame) = frame_index(chapter.start, end, fps) else {
                 continue;
@@ -204,15 +293,15 @@ impl Storyboard {
             let Some(url) = url else {
                 continue;
             };
-            if !url.starts_with(prefix) || url.len() > 4096 || url.chars().any(char::is_whitespace)
+            let url_ref = url.as_ref();
+            if !url_ref.starts_with(prefix)
+                || url_ref.len() > 4096
+                || url_ref.chars().any(char::is_whitespace)
             {
                 continue;
             }
-            if groups.len() == MAX_SHEETS && !groups.contains_key(&sheet) {
-                break;
-            }
             let page = groups.entry(sheet).or_insert_with(|| Sheet {
-                url: url.to_owned(),
+                url: url.into_owned(),
                 cells: Vec::new(),
             });
             page.cells
@@ -225,10 +314,51 @@ impl Storyboard {
         })
     }
 
+    /// Select a bounded, memory-only request for rows intersecting the current
+    /// viewport. Keep nearby cells on the same sheet to avoid downloading the
+    /// same image again after a small scroll. Never expose signed sheet URLs.
+    pub fn visible_chapters(
+        &self,
+        first: f64,
+        last: f64,
+        cached: impl Fn(f64) -> bool,
+    ) -> Option<Self> {
+        let mut sheets = Vec::new();
+        let mut remaining = MAX_FRAMES;
+        for sheet in &self.sheets {
+            let Some(start) = sheet
+                .cells
+                .iter()
+                .position(|&(t, _, _)| first <= t && t <= last && !cached(t))
+            else {
+                continue;
+            };
+            let cells: Vec<_> = sheet.cells[start..]
+                .iter()
+                .filter(|&&(time, _, _)| !cached(time))
+                .take(remaining)
+                .copied()
+                .collect();
+            remaining -= cells.len();
+            sheets.push(Sheet {
+                url: sheet.url.clone(),
+                cells,
+            });
+            if remaining == 0 || sheets.len() == MAX_SHEETS {
+                break;
+            }
+        }
+        (!sheets.is_empty()).then_some(Self {
+            width: self.width,
+            height: self.height,
+            sheets,
+        })
+    }
+
     /// Resume after losing a local replay. Frames retain their original
     /// chapter times, so a complete sheet needs no second request.
     pub fn missing_frames(&self, available: &[ChapterFrame]) -> Option<Self> {
-        let mut pending = self.clone();
+        let mut pending = self.visible_chapters(0.0, f64::INFINITY, |_| false)?;
         pending.sheets.retain_mut(|sheet| {
             sheet
                 .cells
@@ -257,7 +387,11 @@ impl Storyboard {
     /// Native shells can receive the JPEG bytes directly, in batches of one
     /// sheet, without going through the session's JSON / base64 encoding.
     pub fn fetch_jpegs(&self, active: impl Fn() -> bool, publish: impl Fn(Vec<(f64, Vec<u8>)>)) {
-        for sheet in &self.sheets {
+        // Non-scrolling callers retain the original single-request limits.
+        let Some(request) = self.visible_chapters(0.0, f64::INFINITY, |_| false) else {
+            return;
+        };
+        for sheet in &request.sheets {
             if !active() {
                 break;
             }
@@ -314,6 +448,57 @@ mod tests {
         parse_yt_dlp_json(&json.to_string(), "https://youtu.be/0123456789a")
             .unwrap()
             .storyboard
+    }
+
+    #[test]
+    fn scroll_to_chapters_beyond_the_first_sheet_and_frame_budgets() {
+        // Ten chapters per sheet. Chapter 149 is beyond both startup budgets.
+        let entry = serde_json::json!({
+            "id": "0123456789a",
+            "duration": 150,
+            "chapters": (0..150).map(|t| serde_json::json!({"start_time":t})).collect::<Vec<_>>(),
+            "formats": [{
+                "format_id":"sb1","protocol":"mhtml","width":16,"height":8,
+                "rows":1,"columns":10,"fps":1.0,
+                "fragments":(0..15).map(|i| serde_json::json!({
+                    "url": format!("https://i.ytimg.com/sb/0123456789a/M{i}.jpg")
+                })).collect::<Vec<_>>()
+            }]
+        });
+        let board =
+            Storyboard::from_mpv_hook("https://youtu.be/0123456789a", &entry.to_string()).unwrap();
+        let late = board
+            .sheets
+            .iter()
+            .find(|sheet| sheet.cells.iter().any(|cell| cell.0 == 149.0))
+            .expect("scrolling to the last chapter must still have a valid sheet");
+        let initial = board.missing_frames(&[]).unwrap();
+        assert_eq!(initial.sheets.len(), MAX_SHEETS);
+        assert!(
+            initial
+                .sheets
+                .iter()
+                .all(|s| s.cells.iter().all(|c| c.0 < 120.0))
+        );
+        let visible = board
+            .visible_chapters(146.0, 149.0, |t| t == 147.0)
+            .unwrap();
+        assert_eq!(visible.sheets.len(), 1);
+        assert_eq!(visible.sheets[0].url, late.url);
+        assert_eq!(
+            visible.sheets[0].cells,
+            [(146.0, 6, 0), (148.0, 8, 0), (149.0, 9, 0)]
+        );
+        assert!(board.visible_chapters(146.0, 149.0, |_| true).is_none());
+        let image = image::RgbImage::from_pixel(160, 8, image::Rgb([80, 120, 40]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let cropped = visible.split(&visible.sheets[0], bytes.get_ref());
+        assert!(
+            cropped
+                .iter()
+                .any(|(time, jpeg)| *time == 149.0 && !jpeg.is_empty())
+        );
     }
 
     #[test]
@@ -491,5 +676,108 @@ mod tests {
             let valid = parse(&entry).storyboard.unwrap();
             assert!(!format!("{valid:?}").contains("secret"));
         }
+    }
+
+    #[test]
+    fn from_player_reply_parses_spec_selects_160px_rendition_and_maps_chapters() {
+        let page = "https://www.youtube.com/watch?v=0123456789a";
+        let chapters = vec![
+            ResolvedChapter {
+                start: 0.0,
+                title: Some("Intro".to_owned()),
+            },
+            ResolvedChapter {
+                start: 50.0,
+                title: Some("Middle".to_owned()),
+            },
+            ResolvedChapter {
+                start: 130.0,
+                title: Some("Later".to_owned()),
+            },
+        ];
+        // duration = 300s, frame_count = 60 => fps = 0.2 (1 frame every 5s)
+        // L2: 160x90, 5x5 = 25 frames/sheet => frames 0..24 on M0, 25..49 on M1
+        // 0s -> frame 1 (col 1, row 0) on M0
+        // 50s -> frame 10 (col 0, row 2) on M0
+        // 130s -> frame 26 (col 1, row 0) on M1
+        let reply = serde_json::json!({
+            "videoDetails": { "videoId": "0123456789a", "lengthSeconds": "300" },
+            "storyboards": {
+                "playerStoryboardSpecRenderer": {
+                    "spec": "https://i.ytimg.com/sb/0123456789a/storyboard3_L$L/$N.jpg?sqp=abc|48#27#100#10#10#0#default#sig0|80#45#60#10#10#5000#M$M#sig1|160#90#60#5#5#5000#M$M#sig2"
+                }
+            }
+        });
+        let board = Storyboard::from_player_reply(page, &reply, Some(300.0), &chapters).unwrap();
+        assert_eq!((board.width, board.height), (160, 90));
+        assert_eq!(board.sheets.len(), 2);
+        assert_eq!(
+            board.sheets[0].url,
+            "https://i.ytimg.com/sb/0123456789a/storyboard3_L2/M0.jpg?sqp=abc&sigh=sig2"
+        );
+        assert_eq!(board.sheets[0].cells, [(0.0, 1, 0), (50.0, 0, 2)]);
+        assert_eq!(
+            board.sheets[1].url,
+            "https://i.ytimg.com/sb/0123456789a/storyboard3_L2/M1.jpg?sqp=abc&sigh=sig2"
+        );
+        assert_eq!(board.sheets[1].cells, [(130.0, 1, 0)]);
+
+        // Path-relative base URL is also accepted when normalized to i.ytimg.com.
+        let rel_reply = serde_json::json!({
+            "storyboards": {
+                "playerStoryboardSpecRenderer": {
+                    "spec": "/sb/0123456789a/storyboard3_L$L/$N.jpg|160#90#60#5#5#5000#M$M#sig2"
+                }
+            }
+        });
+        let rel_board =
+            Storyboard::from_player_reply(page, &rel_reply, Some(300.0), &chapters).unwrap();
+        assert_eq!(
+            rel_board.sheets[0].url,
+            "https://i.ytimg.com/sb/0123456789a/storyboard3_L0/M0.jpg?sigh=sig2"
+        );
+    }
+
+    #[test]
+    fn from_player_reply_rejects_live_foreign_and_malformed_specs() {
+        let page = "https://www.youtube.com/watch?v=0123456789a";
+        let chapters = vec![ResolvedChapter {
+            start: 0.0,
+            title: Some("Intro".to_owned()),
+        }];
+        let valid_spec = "https://i.ytimg.com/sb/0123456789a/storyboard3_L$L/$N.jpg?sqp=abc|160#90#60#5#5#5000#M$M#sig2";
+
+        // Live video must be rejected.
+        let live = serde_json::json!({
+            "videoDetails": { "isLiveContent": true },
+            "storyboards": { "playerStoryboardSpecRenderer": { "spec": valid_spec } }
+        });
+        assert!(Storyboard::from_player_reply(page, &live, Some(300.0), &chapters).is_none());
+
+        // Foreign host or wrong video id must be rejected.
+        for bad_spec in [
+            "https://evil.example/sb/0123456789a/storyboard3_L$L/$N.jpg|160#90#60#5#5#5000#M$M#sig",
+            "https://i.ytimg.com/sb/othervideo1/storyboard3_L$L/$N.jpg|160#90#60#5#5#5000#M$M#sig",
+            "https://i.ytimg.com/sb/0123456789a/storyboard3_L$L/$N.jpg|malformed#only#three",
+            "",
+        ] {
+            let reply = serde_json::json!({
+                "storyboards": { "playerStoryboardSpecRenderer": { "spec": bad_spec } }
+            });
+            assert!(
+                Storyboard::from_player_reply(page, &reply, Some(300.0), &chapters).is_none(),
+                "expected None for {bad_spec}"
+            );
+        }
+
+        // Empty chapters or missing spec degrade cleanly to None.
+        let ok_reply = serde_json::json!({
+            "storyboards": { "playerStoryboardSpecRenderer": { "spec": valid_spec } }
+        });
+        assert!(Storyboard::from_player_reply(page, &ok_reply, Some(300.0), &[]).is_none());
+        assert!(
+            Storyboard::from_player_reply(page, &serde_json::json!({}), Some(300.0), &chapters)
+                .is_none()
+        );
     }
 }

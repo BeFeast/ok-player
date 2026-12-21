@@ -22,6 +22,8 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
     private MpvRenderContext? _render;
 
     private bool _initialized;
+    private bool _initializing;
+    private bool _disposed;
     private bool _renderingHooked;
     private volatile bool _forceRender;
     private TimeSpan _lastRenderTime = TimeSpan.FromSeconds(-1);
@@ -78,19 +80,21 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
     /// <summary>Create the GL/D3D device, swap-chain host, and libmpv engine. Idempotent.</summary>
     public void EnsureInitialized()
     {
-        if (_initialized)
+        if (_disposed || _initialized || _initializing)
             return;
-        _initialized = true; // set early to block re-entrant calls during init
+        _initializing = true; // UI-thread callbacks can re-enter during native and XAML construction
 
         try
         {
             Diag("render init: creating GL interop device (WGL_NV_DX_interop)");
             _device = new GlInteropDevice();
+            if (_disposed) return;
 
             Diag("render init: creating SwapChainPanel");
             _panel = new SwapChainPanel();
             _panel.CompositionScaleChanged += (_, _) => UpdateSwapChainSize();
             Content = _panel;
+            if (_disposed) return;
 
             Diag("render init: creating mpv context");
             _mpv = new MpvContext();
@@ -117,6 +121,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
             ApplyUserConfig(_mpv); // power-user escape hatch — applied last so it can override the soft defaults above
             Diag("render init: mpv_initialize");
             _mpv.Initialize();
+            if (_disposed) return;
             _mpv.RequestLogMessages(OkPlayer.Mpv.Interop.MpvLogLevel.Warn); // surface engine warnings/errors into the log
             // EnsureInitialized runs on the UI thread (Loaded), which is also where the render loop drives mpv.
             // Arm the debug guard so any blocking mpv call mistakenly issued on this thread fails fast.
@@ -125,6 +130,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
             Diag("render init: creating render context (GL)");
             _render = new MpvRenderContext(_mpv, GlInteropDevice.GetProcAddress);
             _render.SetUpdateCallback(() => _forceRender = true);
+            if (_disposed) return;
 
             // SizeChanged often fires before Loaded (before the device existed), so create the swap
             // chain now that the control is laid out; CompositionScaleChanged corrects DPI later.
@@ -134,10 +140,16 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
                 TryCreateSwapChain();
             }
 
+            if (_disposed) return;
             HookRendering();
+            _initialized = true;
             EngineInitFailure = null;
             Diag("render init: done (engine ready)");
             EngineReady?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception) when (_disposed)
+        {
+            // Closing during Loaded abandons init. Do not report a driver failure to a closing window.
         }
         catch (Exception ex)
         {
@@ -146,8 +158,13 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
             Diag("render init FAILED: " + ex);
             EngineInitFailure = ex;
             _initialized = false;
-            TeardownEngine();
             throw;
+        }
+        finally
+        {
+            _initializing = false;
+            if (_disposed || !_initialized)
+                TeardownEngine();
         }
     }
 
@@ -219,7 +236,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
 
     private void OnSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (_device == null || !HasRenderableSize)
+        if (_disposed || _device == null || !HasRenderableSize)
             return;
         if (_swapChain == null)
             TryCreateSwapChain();
@@ -238,7 +255,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
 
     private void UpdateSwapChainSize()
     {
-        if (_swapChain == null || _panel == null)
+        if (_disposed || _swapChain == null || _panel == null)
             return;
         _swapChain.UpdateSize((int)ActualWidth, (int)ActualHeight, ScaleX, ScaleY);
         _forceRender = true;
@@ -255,7 +272,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
 
     private void Draw()
     {
-        if (_swapChain == null || _render == null)
+        if (_disposed || _swapChain == null || _render == null)
             return;
 
         bool hasFrame = (_render.Update() & MpvRenderUpdateFlag.Frame) != 0;
@@ -280,7 +297,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
     public void Open(string pathOrUrl)
     {
         EnsureInitialized();
-        _mpv!.Loadfile(pathOrUrl);
+        if (!_disposed) _mpv?.Loadfile(pathOrUrl);
     }
 
     public void Play() => _mpv?.SetProperty("pause", false);
@@ -363,28 +380,39 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
 
     public void Dispose()
     {
-        TeardownEngine();
-        _initialized = false; // allow a later reload / reparent to re-initialize cleanly
+        if (_disposed) return;
+        _disposed = true;
+        // A re-entrant close must let each constructor publish its handle before we release it.
+        // EnsureInitialized's finally owns rollback in that case, even if construction throws.
+        if (!_initializing) TeardownEngine();
     }
 
     /// <summary>Tear down the engine + GL/D3D resources in dependency order. Every field is
     /// null-checked, so this is safe to call partially and doubles as failed-init rollback.</summary>
     private void TeardownEngine()
     {
+        Diag("render teardown: stopping rendering");
         if (_renderingHooked)
         {
             CompositionTarget.Rendering -= OnRendering; // stop the render loop before freeing resources
             _renderingHooked = false;
         }
+        Diag("render teardown: releasing render context");
         _render?.Dispose();        // free the mpv render context (GL context still current)
         _render = null;
+        Diag("render teardown: releasing swap chain");
         _swapChain?.Dispose();     // release the swap chain COM object + GL framebuffer
         _swapChain = null;
+        // The UI thread owns GL teardown. On final close it is safe to wait here for the
+        // event pump (up to 5 s). MpvContext retains the handle if the pump cannot join.
+        Diag("render teardown: terminating mpv");
         _mpv?.Dispose();           // terminate libmpv
         _mpv = null;
+        Diag("render teardown: releasing interop device");
         _device?.Dispose();        // release the D3D device + close the WGL_NV_DX_interop device
         _device = null;
         _lastRenderTime = TimeSpan.FromSeconds(-1);
+        Diag("render teardown: done");
         // The static shared GL context/window is intentionally retained (single-window app).
     }
 }
