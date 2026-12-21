@@ -187,6 +187,13 @@ impl HistoryStore {
         self.0.retry_read();
     }
 
+    /// Saved metadata title for a URL in watch history, or `None` in Private
+    /// Session or when no usable title was recorded.
+    #[must_use]
+    pub fn saved_url_title(&self, url: &str) -> Option<&str> {
+        self.0.saved_url_title(url)
+    }
+
     /// Wait until every handed-over change is on disk (tests read the file).
     #[cfg(test)]
     pub(crate) fn written(&mut self) {

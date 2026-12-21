@@ -711,12 +711,14 @@ fn start_native_mpv(
     let session_desktop = env::var("XDG_SESSION_DESKTOP").ok();
     let hyprland_signature =
         env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|value| !value.is_empty());
+    let kde_full_session = env::var_os("KDE_FULL_SESSION").is_some_and(|value| !value.is_empty());
     let dmabuf_override = env::var("OKP_WAYLAND_DMABUF").ok();
     let use_dmabuf = okp_core::linux_renderer::use_wayland_dmabuf_output_for_compositor(
         vaapi.is_usable(),
         current_desktop.as_deref(),
         session_desktop.as_deref(),
         hyprland_signature,
+        kde_full_session,
         dmabuf_override.as_deref(),
     );
     match vaapi {
@@ -1533,6 +1535,34 @@ fn install_video_redraw_callback(
     }
 }
 
+/// Whether an engine event can follow mpv's DMA-BUF video output adding or
+/// replacing its subsurface under the native embed parent (#771).
+///
+/// Adding a subsurface is double-buffered on its parent, so mpv's video stays
+/// unmapped until the parent commits again. The VO is created and configured
+/// before libmpv reports a video reconfig, and a playback restart follows the
+/// first frame, so committing on either edge maps the video even when no GTK
+/// surface layout arrives after the VO started.
+pub(crate) fn event_needs_embed_parent_commit(event: &okp_mpv::MpvEvent) -> bool {
+    matches!(
+        event,
+        okp_mpv::MpvEvent::VideoReconfig { .. } | okp_mpv::MpvEvent::PlaybackRestart { .. }
+    )
+}
+
+/// Commit the native embed parent so mpv's pending subsurface requests apply.
+/// Only the DMA-BUF output embeds a subsurface there; GTK thread only.
+pub(crate) fn commit_native_embed_parent(state: &PlayerState) {
+    if state
+        .mpv
+        .as_ref()
+        .is_some_and(okp_mpv::Mpv::uses_wayland_dmabuf)
+        && let Some(plane) = state.native_video_plane.as_ref()
+    {
+        plane.commit_embed_parent();
+    }
+}
+
 /// Ask the GtkGLArea / software video area for one fresh render. A no-op on the
 /// native Wayland path, which has its own render loop.
 pub(crate) fn request_video_redraw(state: &PlayerState) {
@@ -1994,6 +2024,7 @@ pub(crate) fn connect_state_poll(
     let last_poll_started = Cell::new(None);
     // Edges libmpv does not announce through its update callback (#1277).
     let mut redraw_edges = VideoRedrawEdges::default();
+    let mut playback_poster_cache = PlaybackPosterCache::default();
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let recorder = state.borrow().presentation_recorder.clone();
         let started_ns = recorder.as_ref().map(|recorder| {
@@ -2187,25 +2218,28 @@ pub(crate) fn connect_state_poll(
                 docked_chapter.clone_from(&meta_display);
             }
 
-            let poster = if has_media {
-                let mut rows = state_ref.history.welcome_shelf(16);
-                if let okp_core::recents_shelf::WelcomeShelf::Items(ref mut items) = rows {
-                    thumbnails::project_posters(items, state_ref.private_session);
-                    items
-                        .iter()
-                        .find(|item| {
-                            item.source().is_current(
-                                state_ref.current_file.as_deref(),
-                                state_ref.current_url.as_deref(),
-                            )
-                        })
-                        .and_then(|item| item.poster_path.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let poster = playback_poster_cache.resolve(
+                has_media,
+                state_ref.source_generation,
+                thumbnails::posters_finished(),
+                poster_changed,
+                || {
+                    let rows = state_ref.history.welcome_shelf(16);
+                    if let okp_core::recents_shelf::WelcomeShelf::Items(items) = rows {
+                        items
+                            .iter()
+                            .find(|item| {
+                                item.source().is_current(
+                                    state_ref.current_file.as_deref(),
+                                    state_ref.current_url.as_deref(),
+                                )
+                            })
+                            .and_then(thumbnails::lookup_cached_poster)
+                    } else {
+                        None
+                    }
+                },
+            );
             docked_poster.clone_from(&poster);
             if *controls.media_thumb_path.borrow() != poster {
                 *controls.media_thumb_path.borrow_mut() = poster.clone();
@@ -2236,17 +2270,13 @@ pub(crate) fn connect_state_poll(
             };
             let base_position = state.borrow().settings.subtitle_position() as f64;
             let subtitle_position = okp_core::subtitle_lift::apply_to_position(base_position, lift);
-            let position_key = (subtitle_position * 1000.0).round() as i64;
-            if subtitle_position_snapshot.replace(Some(position_key)) != Some(position_key)
-                && let Some(mpv) = state.borrow().mpv.as_ref()
-            {
-                let subtitle_started_ns = recorder.as_ref().map(|_| monotonic_ns());
-                if let Err(error) = mpv.set_subtitle_position(subtitle_position) {
-                    eprintln!("Failed to position subtitles above playback chrome: {error}");
-                }
-                if let (Some(recorder), Some(started_ns)) = (&recorder, subtitle_started_ns) {
-                    recorder.record_slow_gtk_section("set-subtitle-position", started_ns);
-                }
+            if let Some(mpv) = state.borrow().mpv.as_ref() {
+                sync_playback_subtitle_position(
+                    mpv,
+                    &subtitle_position_snapshot,
+                    subtitle_position,
+                    recorder.as_deref(),
+                );
             }
         } else {
             subtitle_position_snapshot.set(None);
@@ -2350,6 +2380,7 @@ pub(crate) fn connect_state_poll(
             controls.next_button.set_sensitive(has_chapters);
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
+            controls.media_info_button.set_sensitive(has_media);
             controls.fullscreen_button.set_sensitive(has_media);
             report_play_button_state(playback.paused);
             controls.play_button.set_icon_name(if playback.paused {
@@ -2364,9 +2395,18 @@ pub(crate) fn connect_state_poll(
                 } else {
                     "Pause (Space)"
                 }));
+            let displayed_speed = {
+                let mut state = state.borrow_mut();
+                if let (Some(pending), Some(observed)) = (state.pending_speed, playback.speed)
+                    && speed_matches(pending, observed)
+                {
+                    state.pending_speed = None;
+                }
+                state.pending_speed.or(playback.speed).unwrap_or(1.0)
+            };
             controls
                 .speed_button
-                .set_label(&format_osc_speed(playback.speed.unwrap_or(1.0)));
+                .set_label(&format_osc_speed(displayed_speed));
             update_fullscreen_button(&controls.fullscreen_button, window.is_fullscreen());
             controls.seek.set_sensitive(has_media && duration > 0.0);
 
@@ -2419,6 +2459,7 @@ pub(crate) fn connect_state_poll(
             controls.next_button.set_sensitive(has_chapters);
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
+            controls.media_info_button.set_sensitive(has_media);
             controls.fullscreen_button.set_sensitive(has_media);
             controls
                 .play_button
@@ -2446,6 +2487,63 @@ pub(crate) fn connect_state_poll(
 
         glib::ControlFlow::Continue
     });
+}
+
+/// Caches the active playback item's poster path across 200 ms state polls so
+/// steady playback does not re-stat the cache directory or wake the idle poster
+/// worker on every tick (#1090).
+#[derive(Default)]
+struct PlaybackPosterCache {
+    key: Option<(u64, u64)>,
+    poster: Option<String>,
+}
+
+impl PlaybackPosterCache {
+    fn resolve<F>(
+        &mut self,
+        has_media: bool,
+        source_generation: u64,
+        posters_finished: u64,
+        poster_changed: bool,
+        lookup: F,
+    ) -> Option<String>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        if !has_media {
+            self.key = None;
+            self.poster = None;
+            return None;
+        }
+        let next_key = (source_generation, posters_finished);
+        if poster_changed || self.key != Some(next_key) {
+            self.key = Some(next_key);
+            self.poster = lookup();
+        }
+        self.poster.clone()
+    }
+}
+
+/// Update `sub-pos` asynchronously when chrome lift or settings change, so an
+/// OSC auto-hide transition never blocks the GTK main thread waiting on libmpv's
+/// core lock (#1090).
+fn sync_playback_subtitle_position(
+    mpv: &Mpv,
+    subtitle_position_snapshot: &Cell<Option<i64>>,
+    subtitle_position: f64,
+    recorder: Option<&PresentationRecorder>,
+) {
+    let position_key = (subtitle_position * 1000.0).round() as i64;
+    if subtitle_position_snapshot.replace(Some(position_key)) == Some(position_key) {
+        return;
+    }
+    let subtitle_started_ns = recorder.map(|_| monotonic_ns());
+    if let Err(error) = mpv.set_subtitle_position_async(subtitle_position) {
+        eprintln!("Failed to position subtitles above playback chrome: {error}");
+    }
+    if let (Some(recorder), Some(started_ns)) = (recorder, subtitle_started_ns) {
+        recorder.record_slow_gtk_section("set-subtitle-position", started_ns);
+    }
 }
 
 fn sync_native_video_background(
@@ -3417,5 +3515,146 @@ mod native_engine_start_tests {
 
         fs::write(dir.path().join("renderD128"), b"render").expect("write renderD128");
         assert!(accessible_dri_render_device_exists(dir.path()));
+    }
+
+    #[test]
+    fn playback_poster_cache_avoids_repeated_lookups_during_steady_playback() {
+        let mut cache = PlaybackPosterCache::default();
+        let mut lookups = 0usize;
+
+        let first = cache.resolve(true, 1, 0, false, || {
+            lookups += 1;
+            Some("/cache/poster-a.jpg".to_owned())
+        });
+        assert_eq!(first.as_deref(), Some("/cache/poster-a.jpg"));
+        assert_eq!(lookups, 1);
+
+        // Steady-state 200 ms polls with unchanged source and poster counter do zero I/O.
+        for _ in 0..20 {
+            let repeated = cache.resolve(true, 1, 0, false, || {
+                lookups += 1;
+                Some("/cache/unexpected.jpg".to_owned())
+            });
+            assert_eq!(repeated.as_deref(), Some("/cache/poster-a.jpg"));
+        }
+        assert_eq!(lookups, 1);
+
+        // URL poster arrival or background poster completion invalidates the cache.
+        let updated = cache.resolve(true, 1, 0, true, || {
+            lookups += 1;
+            Some("/cache/poster-a-ready.jpg".to_owned())
+        });
+        assert_eq!(updated.as_deref(), Some("/cache/poster-a-ready.jpg"));
+        assert_eq!(lookups, 2);
+
+        let after_finish = cache.resolve(true, 1, 1, false, || {
+            lookups += 1;
+            Some("/cache/poster-a-sharp.jpg".to_owned())
+        });
+        assert_eq!(after_finish.as_deref(), Some("/cache/poster-a-sharp.jpg"));
+        assert_eq!(lookups, 3);
+
+        // Source switch and return to idle both invalidate the cache.
+        let next_source = cache.resolve(true, 2, 1, false, || {
+            lookups += 1;
+            None
+        });
+        assert_eq!(next_source, None);
+        assert_eq!(lookups, 4);
+
+        let idle = cache.resolve(false, 2, 1, false, || {
+            lookups += 1;
+            Some("/cache/unused.jpg".to_owned())
+        });
+        assert_eq!(idle, None);
+        assert_eq!(lookups, 4);
+    }
+
+    #[test]
+    fn sync_playback_subtitle_position_updates_mpv_asynchronously_on_chrome_edges() {
+        let mut mpv = Mpv::new().expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        let snapshot = Cell::new(None);
+
+        // Chrome revealed lifts subtitles above the OSC.
+        sync_playback_subtitle_position(&mpv, &snapshot, 88.0, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 88.0).abs() >= 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            mpv.subtitle_position()
+                .ok()
+                .flatten()
+                .is_some_and(|pos| (pos - 88.0).abs() < 0.01)
+        );
+
+        // Chrome auto-hide restores baseline without blocking the main thread.
+        sync_playback_subtitle_position(&mpv, &snapshot, 100.0, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 100.0).abs() >= 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            mpv.subtitle_position()
+                .ok()
+                .flatten()
+                .is_some_and(|pos| (pos - 100.0).abs() < 0.01)
+        );
+        assert_eq!(snapshot.get(), Some(100_000));
+    }
+}
+
+#[cfg(test)]
+mod embed_parent_commit_tests {
+    use super::*;
+    use okp_mpv::{MpvEvent, VideoDimensions};
+
+    #[test]
+    fn a_video_output_that_starts_after_the_last_layout_still_gets_a_parent_commit() {
+        // #771: the only commits of the embed parent used to follow GTK surface
+        // layout. A cold launch whose VO started after the window had settled
+        // left mpv's subsurface unmapped. The reconfig that follows VO creation
+        // must itself commit the parent, with no layout behind it.
+        let cold_launch = [
+            MpvEvent::FileLoaded {
+                video_dimensions: None,
+            },
+            MpvEvent::VideoReconfig {
+                video_dimensions: Some(VideoDimensions {
+                    width: 1920,
+                    height: 1080,
+                }),
+            },
+            MpvEvent::PlaybackRestart { path: None },
+        ];
+        let commits = cold_launch
+            .iter()
+            .filter(|event| event_needs_embed_parent_commit(event))
+            .count();
+        assert_eq!(commits, 2);
+        assert!(event_needs_embed_parent_commit(&MpvEvent::VideoReconfig {
+            video_dimensions: None,
+        }));
+    }
+
+    #[test]
+    fn engine_lifecycle_events_without_a_video_output_do_not_commit() {
+        assert!(!event_needs_embed_parent_commit(&MpvEvent::Shutdown));
+        assert!(!event_needs_embed_parent_commit(&MpvEvent::FileLoaded {
+            video_dimensions: None,
+        }));
     }
 }

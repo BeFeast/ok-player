@@ -173,7 +173,9 @@ impl ShortcutAction {
             Self::Fullscreen => "F",
             Self::EscapeFullscreen => "Escape",
             Self::OpenSettings => "Ctrl+,",
-            Self::ChaptersUpNext | Self::ShowCommands | Self::SpeedUp | Self::SpeedDown => {
+            Self::SpeedUp => "Shift+.",
+            Self::SpeedDown => "Shift+,",
+            Self::ChaptersUpNext | Self::ShowCommands => {
                 unreachable!("macOS-only actions have no Linux shortcut")
             }
         }
@@ -283,22 +285,28 @@ pub const SHORTCUT_ACTIONS: &[ShortcutAction] = &[
     ShortcutAction::Fullscreen,
     ShortcutAction::EscapeFullscreen,
     ShortcutAction::OpenSettings,
-];
-
-const MACOS_SHORTCUT_ACTIONS: &[ShortcutAction] = &[
-    ShortcutAction::ChaptersUpNext,
-    ShortcutAction::ShowCommands,
     ShortcutAction::SpeedUp,
     ShortcutAction::SpeedDown,
 ];
 
+const MACOS_ONLY_SHORTCUT_ACTIONS: &[ShortcutAction] =
+    &[ShortcutAction::ChaptersUpNext, ShortcutAction::ShowCommands];
+
 /// Actions with a binding on this platform, in editor order.
 pub fn shortcut_actions_on(platform: Platform) -> impl Iterator<Item = ShortcutAction> {
-    let extra = match platform {
-        Platform::Linux => &[][..],
-        Platform::MacOs => MACOS_SHORTCUT_ACTIONS,
-    };
-    SHORTCUT_ACTIONS.iter().chain(extra).copied()
+    let (head, mid, tail): (&[ShortcutAction], &[ShortcutAction], &[ShortcutAction]) =
+        match platform {
+            Platform::Linux => (SHORTCUT_ACTIONS, &[], &[]),
+            Platform::MacOs => {
+                let split = SHORTCUT_ACTIONS.len() - 2;
+                (
+                    &SHORTCUT_ACTIONS[..split],
+                    MACOS_ONLY_SHORTCUT_ACTIONS,
+                    &SHORTCUT_ACTIONS[split..],
+                )
+            }
+        };
+    head.iter().chain(mid).chain(tail).copied()
 }
 
 /// One primary plus at most one secondary chord per action.
@@ -569,14 +577,15 @@ fn is_upgrade_shadowable_default(platform: Platform, binding: &ShortcutBinding) 
     matches!(
         binding.action,
         ShortcutAction::SubtitlePreviousCue | ShortcutAction::SubtitleNextCue
+    ) || matches!(
+        (binding.action, binding.chord.key.as_str()),
+        (ShortcutAction::SpeedUp, "period") | (ShortcutAction::SpeedDown, "comma")
     ) || (platform == Platform::MacOs
         && matches!(
             (binding.action, binding.chord.key.as_str()),
             (ShortcutAction::PlayPause, "k")
                 | (ShortcutAction::CopyFrame, "c")
                 | (ShortcutAction::CloseMedia, "w")
-                | (ShortcutAction::SpeedUp, "period")
-                | (ShortcutAction::SpeedDown, "comma")
         ))
 }
 
@@ -1204,6 +1213,8 @@ mod tests {
                 "subtitle-size-up",
                 "subtitle-previous-cue",
                 "subtitle-next-cue",
+                "speed-up",
+                "speed-down",
             ]
         );
         // Toggles, dialogs and item changes: one run per physical press.
@@ -1748,6 +1759,8 @@ play-pause=Ctrl+P
             ("fullscreen", "F"),
             ("escape-fullscreen", "Escape"),
             ("open-settings", "Ctrl+,"),
+            ("speed-up", "Shift+."),
+            ("speed-down", "Shift+,"),
         ]);
 
         assert_eq!(table_labels(&default_bindings()), golden);
@@ -1823,8 +1836,26 @@ play-pause=Ctrl+P
             assert!(action.repeats_while_held());
             assert_eq!(action_for_key(&bindings, key, no_mods()), Some(frame));
             assert_eq!(action_for_key(&bindings, key, ctrl_shift()), None);
-            assert_eq!(action_for_key(&default_bindings(), key, shift()), None);
+            assert_eq!(
+                action_for_key(&default_bindings(), key, shift()).map(ShortcutAction::id),
+                Some(speed)
+            );
         }
+    }
+
+    #[test]
+    fn linux_saved_keys_shadow_speed_defaults() {
+        let bindings =
+            resolved_bindings_from_text("mute=Shift+.\nopen-file=Shift+,", &PortableKeyNames)
+                .expect("older Linux bindings shadow the new speed defaults");
+        assert_eq!(
+            action_for_key(&bindings, "period", shift()),
+            Some(ShortcutAction::Mute)
+        );
+        assert_eq!(
+            action_for_key(&bindings, "comma", shift()),
+            Some(ShortcutAction::OpenFile)
+        );
     }
 
     #[test]

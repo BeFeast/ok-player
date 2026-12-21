@@ -5,6 +5,7 @@ pub mod app;
 pub mod apt_policy;
 pub mod apt_sources;
 pub mod aspect_resize;
+pub mod audio_device_hold;
 pub mod bookmarks;
 pub mod branding;
 pub mod candidate_build;
@@ -129,6 +130,7 @@ pub mod youtube_open;
 pub mod youtube_ranker;
 pub mod youtube_signing;
 pub mod youtube_storyboard;
+pub mod youtube_storyboard_timeline;
 pub mod youtube_stream;
 
 pub use app::{AppIdentity, Platform};

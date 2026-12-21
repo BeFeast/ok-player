@@ -493,7 +493,7 @@ pub(crate) fn about_link_button(label: &str) -> gtk::Button {
 pub(crate) fn about_diagnostics_text(snapshot: &AboutSnapshot) -> String {
     format!(
         "OK Player {} ({})
-Build {} - current
+Build {} - {}
 License {}
 
 Engine
@@ -511,6 +511,7 @@ Host
         snapshot.package_version,
         snapshot.channel,
         snapshot.build,
+        snapshot.build_status,
         snapshot.license,
         snapshot.libmpv,
         snapshot.ffmpeg,

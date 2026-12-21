@@ -86,6 +86,8 @@ jobs:
 
       - name: Source-grep detector tests
         run: python3 -B scripts/tests/check-source-grep-tests.Tests.py
+      - name: Source-grep detector runtime-read and C# tests
+        run: python3 -B scripts/tests/check-source-grep-tests.runtime-reads.Tests.py
 
       - name: AppImage publication and managed install policy
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/linux-appimage.Tests.py
@@ -103,6 +105,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-yaml
           # act images may put a separate Python before the distro interpreter.
           echo "/usr/bin" >> "$GITHUB_PATH"
+
+      - name: Check workflow script dependencies and path filters
+        run: |
+          /usr/bin/python3 -B scripts/tests/check-workflow-paths.Tests.py
+          /usr/bin/python3 -B scripts/check-workflow-paths.py --root .
 
       - name: Install Linux dependencies
         shell: bash
@@ -168,6 +175,11 @@ jobs:
           PYTHONDONTWRITEBYTECODE: 1
         run: python3 scripts/tests/macos-palette.Tests.py
 
+      - name: macOS shard evidence upload retry tests
+        env:
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python3 scripts/tests/macos-shard-upload-retry.Tests.py
+
       - name: macOS bundle version, Info.plist and icon tests
         env:
           PYTHONDONTWRITEBYTECODE: 1
@@ -199,6 +211,8 @@ jobs:
         run: ./scripts/tests/candidate-gate-split.Tests.sh
       - name: Narrow-width seam aiming tests
         run: ./scripts/tests/narrow-width-seam.Tests.sh
+      - name: OSC contrast guard tests
+        run: ./scripts/tests/osc-contrast-guard.Tests.sh
       - name: Lane split policy tests
         run: ./scripts/tests/lane-split.Tests.sh
       - name: Night GUI QA driver policy tests

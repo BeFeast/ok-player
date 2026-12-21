@@ -144,7 +144,7 @@ final class WindowSessionQueryTests: XCTestCase {
         try wave.write(to: file)
 
         let store = client.store
-        func expectStatus(_ target: Status, step: String, action: () -> Void) throws {
+        func expectStatus(_ target: Status, step: String, action: () -> Void) throws -> TimeInterval {
             let reached = expectation(description: "\(step) reached \(target)")
             let before = store.snapshot.timePos ?? 0
             let clock = ProcessInfo.processInfo
@@ -173,16 +173,21 @@ final class WindowSessionQueryTests: XCTestCase {
             guard outcome == .completed else {
                 throw SessionClientError(description: "\(step) failed to reach \(target) (\(outcome))")
             }
+            return try XCTUnwrap(firstStatus) - start
         }
-        try expectStatus(.playing, step: "open") {
+        _ = try expectStatus(.playing, step: "open") {
             client.dispatch(.open(source: MediaSource(kind: .local, location: file.path)))
         }
         let sequence: [(Int, Status)] = [(1, .paused), (2, .playing), (1, .paused), (1, .playing), (2, .paused)]
         for (index, step) in sequence.enumerated() {
             let (count, target) = step
-            try expectStatus(target, step: "release-\(index + 1)-count-\(count)") {
+            let latency = try expectStatus(target, step: "release-\(index + 1)-count-\(count)") {
                 XCTAssertEqual(client.releaseVideoClick(count: count), count == 2)
             }
+            // Bound the first status change, excluding file open and the
+            // subsequent decoder progress check. A two-second stall used to
+            // pass the four-second completion timeout (#1204).
+            XCTAssertLessThan(latency, 1.0, "Click \(count) took \(latency)s to reach \(target)")
         }
     }
 

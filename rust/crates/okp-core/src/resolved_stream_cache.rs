@@ -196,6 +196,7 @@ mod tests {
             referrer: None,
             chapters: Vec::new(),
             storyboard: None,
+            storyboard_timeline: None,
             thumbnail_url: None,
             media_content_length: None,
             audio_content_length: None,
@@ -225,6 +226,34 @@ mod tests {
         );
         assert!(cache.youtube_page(watch, "worst", NOW).is_none());
         assert!(cache.youtube_page(watch, "best", NOW + 60).is_none());
+    }
+
+    /// #1357: a page opened again from the cache keeps its hover storyboard.
+    #[test]
+    fn a_cached_stream_keeps_its_storyboard() {
+        let mut cache = ResolvedStreamCache::default();
+        let mut kept = stream(&googlevideo(NOW + 6 * 3600), None);
+        let page = "https://youtu.be/Tai4Dh1suDY";
+        let reply = serde_json::json!({ "storyboards": { "playerStoryboardSpecRenderer": {
+            "spec": "https://i.ytimg.com/sb/Tai4Dh1suDY/storyboard3_L$L/$N.jpg?sqp=x|160#90#25#5#5#2000#M$M#rs$s"
+        } } });
+        kept.storyboard_timeline =
+            crate::youtube_storyboard_timeline::StoryboardTimeline::from_player_reply(
+                page,
+                &reply,
+                Some(50.0),
+            )
+            .map(std::sync::Arc::new);
+        assert!(kept.storyboard_timeline.is_some());
+        cache.insert(page, "best", kept.clone(), NOW);
+        let again = cache
+            .get(
+                "https://www.youtube.com/watch?v=Tai4Dh1suDY",
+                "best",
+                NOW + 1,
+            )
+            .unwrap();
+        assert_eq!(again.storyboard_timeline, kept.storyboard_timeline);
     }
 
     #[test]

@@ -319,10 +319,18 @@ class Libraries(History):
             if music:
                 albums = parent == self.live["Id"]
                 expected = {"includeItemTypes": "MusicAlbum" if albums else "Audio",
-                            "sortBy": "SortName" if albums else "ParentIndexNumber,IndexNumber,SortName",
-                            "sortOrder": "Ascending"}
+                            "sortBy": ("AlbumArtist,ProductionYear,SortName" if albums
+                                       else "ParentIndexNumber,IndexNumber,SortName"),
+                            "sortOrder": "Ascending,Ascending,Ascending" if albums else "Ascending"}
                 if any(args.pop(key, None) != value for key, value in expected.items()):
                     self.record("invalid-music-query")
+                    self.send_error(400)
+                    return
+            elif parent != self.album["Id"]:
+                # Sortable directories request an explicit server order before
+                # pagination; intrinsically ordered items (like albums) omit it.
+                if args.pop("sortBy", None) != "SortName" or args.pop("sortOrder", None) != "Ascending":
+                    self.record("invalid-page")
                     self.send_error(400)
                     return
             if (args.get("recursive") != ("true" if music else "false") or args.get("limit") != "36"

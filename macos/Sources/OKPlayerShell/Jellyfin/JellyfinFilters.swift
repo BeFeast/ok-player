@@ -178,3 +178,37 @@ struct JellyfinFilters: View {
         .accessibilityIdentifier("jellyfin.year").help("Filter by release year")
     }
 }
+
+/// The server order of a library list, beside its search or filter field.
+/// Lists with an intrinsic order, such as seasons and albums, offer none.
+struct JellyfinLibrarySortPicker: View {
+    let library: JellyfinLibrary
+    let page: JellyfinDirectory
+    var compact = false
+
+    var body: some View {
+        let options = library.sortOptions(for: page)
+        if let current = page.sort, !options.isEmpty {
+            Menu {
+                ForEach(options, id: \.self) { sort in
+                    Button { library.selectSort(sort, for: page) } label: {
+                        if sort == current { Label(sort.label, systemImage: "checkmark") }
+                        else { Text(sort.label) }
+                    }
+                    .help(sort.explanation)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.arrow.down")
+                    if !compact { Text(current.label).lineLimit(1) }
+                    Image(systemName: "chevron.down").font(.caption2.bold())
+                }
+                .foregroundStyle(PaletteRole.text.swiftUI)
+                .frame(height: 28).contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("Sort order").accessibilityValue(current.label)
+            .accessibilityIdentifier("jellyfin.librarySort").help(current.explanation)
+        }
+    }
+}

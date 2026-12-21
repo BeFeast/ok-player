@@ -25,13 +25,129 @@ pub(super) enum Shelf {
     Children(uuid::Uuid, uuid::Uuid, u32),
     // Album covers and audio grants must never authorize video commands.
     Music(uuid::Uuid, uuid::Uuid, u32),
+    // Songs listed by any other directory, such as a playlist. They keep the
+    // server's order and, like Music, only authorize the audio handoff.
+    Tracks(uuid::Uuid, uuid::Uuid, u32),
 }
 
 struct Page {
     generation: u64,
     rows: Vec<Value>,
+    identities: HashMap<String, MovieIdentity>,
     bytes: usize,
     complete: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct MovieIdentity {
+    imdb: Option<String>,
+    tmdb: Option<String>,
+    year: Option<u64>,
+}
+
+impl MovieIdentity {
+    pub(super) fn from_row(row: &Value) -> Option<Self> {
+        let ids = row["ProviderIds"].as_object()?;
+        let digits = |id: &str| {
+            (1..=12).contains(&id.len())
+                && id.bytes().all(|b| b.is_ascii_digit())
+                && id.bytes().any(|b| b != b'0')
+        };
+        let mut imdb: Option<String> = None;
+        let mut tmdb: Option<String> = None;
+        for (name, value) in ids {
+            if name.eq_ignore_ascii_case("imdb") {
+                match value {
+                    Value::Null => {}
+                    Value::String(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if trimmed.len() <= 2
+                            || !trimmed.is_char_boundary(2)
+                            || !trimmed[..2].eq_ignore_ascii_case("tt")
+                            || !digits(&trimmed[2..])
+                        {
+                            return None;
+                        }
+                        let normalized = format!("tt{}", &trimmed[2..]);
+                        if imdb
+                            .as_ref()
+                            .is_some_and(|existing| existing != &normalized)
+                        {
+                            return None;
+                        }
+                        imdb = Some(normalized);
+                    }
+                    _ => return None,
+                }
+            } else if name.eq_ignore_ascii_case("tmdb") {
+                match value {
+                    Value::Null => {}
+                    Value::String(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if !digits(trimmed) {
+                            return None;
+                        }
+                        let normalized = trimmed.trim_start_matches('0').to_owned();
+                        if tmdb
+                            .as_ref()
+                            .is_some_and(|existing| existing != &normalized)
+                        {
+                            return None;
+                        }
+                        tmdb = Some(normalized);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if imdb.is_none() && tmdb.is_none() {
+            return None;
+        }
+        let year = row["ProductionYear"]
+            .as_u64()
+            .filter(|y| (1..=9999).contains(y));
+        Some(Self { imdb, tmdb, year })
+    }
+
+    pub(super) fn key(&self) -> String {
+        let imdb = self.imdb.as_deref().unwrap_or("");
+        let tmdb = self.tmdb.as_deref().unwrap_or("");
+        let year = self.year.unwrap_or_default();
+        let key = format!("{imdb}:{tmdb}:{year}");
+        crate::sha256sums::sha256_hex(key.as_bytes())
+    }
+
+    pub(super) fn compatible(&self, other: &Self) -> bool {
+        if self.year.is_some() && other.year.is_some() && self.year != other.year {
+            return false;
+        }
+        if self.imdb.is_some() && other.imdb.is_some() && self.imdb != other.imdb {
+            return false;
+        }
+        if self.tmdb.is_some() && other.tmdb.is_some() && self.tmdb != other.tmdb {
+            return false;
+        }
+        (self.imdb.is_some() && self.imdb == other.imdb)
+            || (self.tmdb.is_some() && self.tmdb == other.tmdb)
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) {
+        if self.imdb.is_none() {
+            self.imdb = other.imdb.clone();
+        }
+        if self.tmdb.is_none() {
+            self.tmdb = other.tmdb.clone();
+        }
+        if self.year.is_none() {
+            self.year = other.year;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -74,7 +190,16 @@ enum Sort {
 }
 
 pub(super) fn project(row: &Value, browse: bool, visibility: &super::Visibility) -> Option<Value> {
+    project_with_identity(row, browse, visibility).map(|(value, _)| value)
+}
+
+pub(super) fn project_with_identity(
+    row: &Value,
+    browse: bool,
+    visibility: &super::Visibility,
+) -> Option<(Value, Option<MovieIdentity>)> {
     let mut result = item(row)?;
+    let mut identity = None;
     if !visibility.permits_poster(row) {
         result["posterHidden"] = true.into();
     }
@@ -85,8 +210,9 @@ pub(super) fn project(row: &Value, browse: bool, visibility: &super::Visibility)
             result["artwork"] = false.into();
         }
         if result["kind"] == "Movie" {
-            if let Some(key) = movie_key(row) {
-                result["movieKey"] = key.into();
+            if let Some(movie_id) = MovieIdentity::from_row(row) {
+                result["movieKey"] = movie_id.key().into();
+                identity = Some(movie_id);
             }
             if let Some(container) = row["Container"]
                 .as_str()
@@ -118,67 +244,100 @@ pub(super) fn project(row: &Value, browse: bool, visibility: &super::Visibility)
         result["favorite"] = (row["UserData"]["IsFavorite"] == true).into();
         result["backdrop"] = result["backdropTag"].is_string().into();
     }
-    Some(result)
-}
-
-/// A work is a display group only. Never use it to authorize a stream, transfer
-/// a position or establish that two files have the same cut. Require an exact
-/// match of all supplied film IDs and year, even if the titles are identical.
-fn movie_key(row: &Value) -> Option<String> {
-    let ids = &row["ProviderIds"];
-    let digits = |id: &str| {
-        (1..=12).contains(&id.len())
-            && id.bytes().all(|b| b.is_ascii_digit())
-            && id.bytes().any(|b| b != b'0')
-    };
-    let imdb = match &ids["Imdb"] {
-        Value::Null => "",
-        Value::String(s) if s.strip_prefix("tt").is_some_and(digits) => s,
-        _ => return None,
-    };
-    let tmdb = match &ids["Tmdb"] {
-        Value::Null => "",
-        Value::String(s) if digits(s) => s,
-        _ => return None,
-    };
-    if imdb.is_empty() && tmdb.is_empty() {
-        return None;
-    }
-    let year = row["ProductionYear"].as_u64().unwrap_or_default();
-    let key = format!("{imdb}:{tmdb}:{year}");
-    Some(crate::sha256sums::sha256_hex(key.as_bytes()))
+    Some((result, identity))
 }
 
 /// Fold only the rows that this view has already authorized. The stored
 /// pages retain every individual playback ID.
-pub(super) fn group_movies(rows: Vec<Value>) -> Vec<Value> {
-    grouped_cards(rows.into_iter().map(Cow::Owned), Some(&Options::default()))
-        .into_iter()
-        .map(Cow::into_owned)
-        .collect()
-}
-
 fn grouped_cards<'a>(
     rows: impl IntoIterator<Item = Cow<'a, Value>>,
     options: Option<&Options>,
+    identities: &HashMap<&str, &MovieIdentity>,
 ) -> Vec<Cow<'a, Value>> {
-    let mut groups: Vec<Vec<Cow<'a, Value>>> = Vec::new();
-    let mut works = HashMap::new();
+    enum GroupKey {
+        Identity(MovieIdentity),
+        Key,
+        Unique,
+    }
+
+    let mut groups: Vec<(GroupKey, Vec<Cow<'a, Value>>)> = Vec::new();
+    let mut by_imdb: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_tmdb: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+
     for row in rows {
-        let index = match row["movieKey"].as_str() {
-            Some(key) if row["kind"] == "Movie" => {
-                *works.entry(key.to_owned()).or_insert(groups.len())
+        let index = if row["kind"] == "Movie" {
+            if let Some(identity) = row["id"]
+                .as_str()
+                .and_then(|id| identities.get(id).copied())
+            {
+                let mut candidates = Vec::new();
+                if let Some(imdb) = &identity.imdb
+                    && let Some(indices) = by_imdb.get(imdb)
+                {
+                    candidates.extend(indices.iter().copied());
+                }
+                if let Some(tmdb) = &identity.tmdb
+                    && let Some(indices) = by_tmdb.get(tmdb)
+                {
+                    for &idx in indices {
+                        if !candidates.contains(&idx) {
+                            candidates.push(idx);
+                        }
+                    }
+                }
+                candidates.retain(|&idx| {
+                    matches!(&groups[idx].0, GroupKey::Identity(existing) if existing.compatible(identity))
+                });
+                if candidates.len() == 1 {
+                    let idx = candidates[0];
+                    if let GroupKey::Identity(existing) = &mut groups[idx].0 {
+                        let had_imdb = existing.imdb.is_some();
+                        let had_tmdb = existing.tmdb.is_some();
+                        existing.merge(identity);
+                        if !had_imdb && let Some(imdb) = &existing.imdb {
+                            by_imdb.entry(imdb.clone()).or_default().push(idx);
+                        }
+                        if !had_tmdb && let Some(tmdb) = &existing.tmdb {
+                            by_tmdb.entry(tmdb.clone()).or_default().push(idx);
+                        }
+                    }
+                    idx
+                } else {
+                    let idx = groups.len();
+                    if let Some(imdb) = &identity.imdb {
+                        by_imdb.entry(imdb.clone()).or_default().push(idx);
+                    }
+                    if let Some(tmdb) = &identity.tmdb {
+                        by_tmdb.entry(tmdb.clone()).or_default().push(idx);
+                    }
+                    groups.push((GroupKey::Identity(identity.clone()), Vec::new()));
+                    idx
+                }
+            } else if let Some(key) = row["movieKey"].as_str() {
+                if let Some(&idx) = by_key.get(key) {
+                    idx
+                } else {
+                    let idx = groups.len();
+                    by_key.insert(key.to_owned(), idx);
+                    groups.push((GroupKey::Key, Vec::new()));
+                    idx
+                }
+            } else {
+                let idx = groups.len();
+                groups.push((GroupKey::Unique, Vec::new()));
+                idx
             }
-            _ => groups.len(),
+        } else {
+            let idx = groups.len();
+            groups.push((GroupKey::Unique, Vec::new()));
+            idx
         };
-        if index == groups.len() {
-            groups.push(Vec::new());
-        }
-        groups[index].push(row);
+        groups[index].1.push(row);
     }
     groups
         .into_iter()
-        .map(|mut group| {
+        .map(|(group_key, mut group)| {
             if group.len() == 1 {
                 return group.pop().unwrap();
             }
@@ -203,6 +362,9 @@ fn grouped_cards<'a>(
                 0
             };
             let favorite = group.iter().any(|row| row["favorite"] == true);
+            let fallback_year = group
+                .iter()
+                .find_map(|row| row["year"].as_u64().filter(|y| (1..=9999).contains(y)));
             let genres = group
                 .iter()
                 .flat_map(|row| row["genres"].as_array().into_iter().flatten())
@@ -212,6 +374,14 @@ fn grouped_cards<'a>(
             let mut card = group.remove(lead).into_owned();
             if favorite {
                 card["favorite"] = true.into();
+            }
+            if card["year"].is_null()
+                && let Some(year) = fallback_year
+            {
+                card["year"] = year.into();
+            }
+            if let GroupKey::Identity(identity) = group_key {
+                card["movieKey"] = identity.key().into();
             }
             card["genres"] = genres;
             card["copies"] = Value::Array(group.into_iter().map(Cow::into_owned).collect());
@@ -224,7 +394,17 @@ impl Catalogue {
     pub(super) fn update(
         &mut self,
         shelf: Shelf,
+        reply: Value,
+        viewing: &Viewing,
+    ) -> Result<Value, Failure> {
+        self.update_with_identities(shelf, reply, HashMap::new(), viewing)
+    }
+
+    pub(super) fn update_with_identities(
+        &mut self,
+        shelf: Shelf,
         mut reply: Value,
+        mut identities: HashMap<String, MovieIdentity>,
         viewing: &Viewing,
     ) -> Result<Value, Failure> {
         let complete = reply["nextOffset"].is_null();
@@ -232,6 +412,7 @@ impl Catalogue {
         if shelf != Shelf::Single {
             let mut seen = HashSet::new();
             rows.retain(|row| seen.insert(row["id"].clone()));
+            identities.retain(|id, _| seen.contains(&Value::String(id.clone())));
         }
         let keep = |key: Shelf| {
             shelf != Shelf::Single
@@ -239,6 +420,7 @@ impl Catalogue {
                 && key != shelf
                 && !matches!((shelf,key), (Shelf::Children(r,p,0),Shelf::Children(a,b,_)) if (r,p)==(a,b))
                 && !matches!((shelf,key), (Shelf::Music(r,p,0),Shelf::Music(a,b,_)) if (r,p)==(a,b))
+                && !matches!((shelf,key), (Shelf::Tracks(r,p,0),Shelf::Tracks(a,b,_)) if (r,p)==(a,b))
                 && !(shelf == Shelf::Movies(0) && matches!(key, Shelf::Movies(_)))
         };
         // Check before evicting anything. An oversized page must not revoke
@@ -266,13 +448,18 @@ impl Catalogue {
         self.pages.retain(|&key, _| keep(key));
         // A final page can be empty after filtering a denied or duplicate
         // track. Keep the completion marker for the preceding pages.
-        if !rows.is_empty() || (complete && matches!(shelf, Shelf::Music(r,p,1..) if r != p)) {
+        if !rows.is_empty()
+            || (complete
+                && (matches!(shelf, Shelf::Music(r,p,1..) if r != p)
+                    || matches!(shelf, Shelf::Tracks(_, _, 1..))))
+        {
             self.generation += 1;
             self.pages.insert(
                 shelf,
                 Page {
                     generation: self.generation,
                     rows: rows.clone(),
+                    identities,
                     bytes,
                     complete,
                 },
@@ -289,11 +476,81 @@ impl Catalogue {
             && let Some(items) = self.search_items()
         {
             reply["items"] = items;
+        } else if shelf == Shelf::Lookup
+            && let Some(items) = self.lookup_items()
+        {
+            reply["items"] = items;
         }
         if matches!(shelf, Shelf::History | Shelf::Resume | Shelf::Recent) {
             reply["home"] = self.home(viewing);
         }
         Ok(reply)
+    }
+
+    pub(super) fn resolve_folder_movie_key(
+        &self,
+        root: uuid::Uuid,
+        parent: uuid::Uuid,
+        offset: u32,
+        page_keys: &[(String, MovieIdentity)],
+        identity: &MovieIdentity,
+    ) -> String {
+        let mut matched: Option<String> = None;
+        let mut inspect = |key: &str, existing: &MovieIdentity| -> bool {
+            if !existing.compatible(identity) {
+                return true;
+            }
+            match matched.as_deref() {
+                None => {
+                    matched = Some(key.to_owned());
+                    true
+                }
+                Some(prev) if prev == key => true,
+                Some(_) => {
+                    matched = None;
+                    false
+                }
+            }
+        };
+        if offset > 0 {
+            for (_, page) in self
+                .pages
+                .range(Shelf::Children(root, parent, 0)..=Shelf::Children(root, parent, u32::MAX))
+            {
+                for row in &page.rows {
+                    let Some(id) = row["id"].as_str() else {
+                        continue;
+                    };
+                    let Some(key) = row["movieKey"].as_str() else {
+                        continue;
+                    };
+                    let Some(existing) = page.identities.get(id) else {
+                        continue;
+                    };
+                    if !inspect(key, existing) {
+                        return identity.key();
+                    }
+                }
+            }
+        }
+        for (key, existing) in page_keys {
+            if !inspect(key, existing) {
+                return identity.key();
+            }
+        }
+        matched.unwrap_or_else(|| identity.key())
+    }
+
+    fn shelf_identities(&self, predicate: impl Fn(Shelf) -> bool) -> HashMap<&str, &MovieIdentity> {
+        let mut map = HashMap::new();
+        for (&shelf, page) in &self.pages {
+            if predicate(shelf) {
+                for (id, identity) in &page.identities {
+                    map.entry(id.as_str()).or_insert(identity);
+                }
+            }
+        }
+        map
     }
 
     fn rows(&self, shelf: Shelf) -> &[Value] {
@@ -393,33 +650,48 @@ impl Catalogue {
             .collect();
         // Continue is already newest first. Keep its chosen ID even when
         // Recently Added contains another copy with its own resume point.
+        let identities = self.shelf_identities(|s| matches!(s, Shelf::Resume | Shelf::Recent));
         let rows = continuing.into_iter().map(Cow::Owned).chain(recent);
-        let (continuing, recent): (Vec<_>, Vec<_>) = grouped_cards(rows, None)
+        let (continuing, recent): (Vec<_>, Vec<_>) = grouped_cards(rows, None, &identities)
             .into_iter()
             .partition(|row| shown.contains(&row["id"]));
         json!({"continuing":continuing,"recent":recent})
     }
 
-    /// Retain the raw search page so clearing local marks restores exactly
+    /// Retain the raw search/lookup page so clearing local marks restores exactly
     /// what the server provided. Never turn an offer into a viewing.
-    fn search_items(&self) -> Option<Value> {
-        let results = &self.pages.get(&Shelf::Search)?.rows;
+    fn grouped_shelf_items(&self, shelf: Shelf) -> Option<Value> {
+        let page = self.pages.get(&shelf)?;
         let history = self.pages.get(&Shelf::History);
-        let rows = results
+        let identities: HashMap<&str, &MovieIdentity> = page
+            .identities
             .iter()
-            .map(|row| {
-                let badge = history.and_then(|page| {
-                    page.rows.iter().find(|item| {
-                        item["id"] == row["id"]
-                            && item["kind"] == row["kind"]
-                            && item["multiple"] != true
-                            && item["nextEpisode"] != true
-                    })
-                });
-                with_badge(row, badge).into_owned()
-            })
+            .map(|(id, identity)| (id.as_str(), identity))
             .collect();
-        Some(Value::Array(group_movies(rows)))
+        let rows = page.rows.iter().map(|row| {
+            let badge = history.and_then(|page| {
+                page.rows.iter().find(|item| {
+                    item["id"] == row["id"]
+                        && item["kind"] == row["kind"]
+                        && item["multiple"] != true
+                        && item["nextEpisode"] != true
+                })
+            });
+            Cow::Owned(with_badge(row, badge).into_owned())
+        });
+        let grouped = grouped_cards(rows, Some(&Options::default()), &identities)
+            .into_iter()
+            .map(Cow::into_owned)
+            .collect();
+        Some(Value::Array(grouped))
+    }
+
+    fn search_items(&self) -> Option<Value> {
+        self.grouped_shelf_items(Shelf::Search)
+    }
+
+    fn lookup_items(&self) -> Option<Value> {
+        self.grouped_shelf_items(Shelf::Lookup)
     }
 
     pub(super) fn refresh_search(&self, reply: &mut Value) {
@@ -440,7 +712,7 @@ impl Catalogue {
         }
         self.pages
             .iter()
-            .filter(|(key, _)| !matches!(key, Shelf::Music(..)))
+            .filter(|(key, _)| !matches!(key, Shelf::Music(..) | Shelf::Tracks(..)))
             .flat_map(|(_, page)| &page.rows)
             // Folders and photos only grant access to the displayed image.
             .find(|row| row["id"] == id && row["folder"] != true && row["kind"] != "Photo")
@@ -467,6 +739,8 @@ impl Catalogue {
 
     /// Build the queue from the whole issued album in the current profile.
     /// Browsing another album only replaces pages under its own (root, album).
+    /// A directory outside a Music library, such as a playlist, keeps the
+    /// order in which the server listed its songs.
     pub(super) fn music_tracks(
         &self,
         root: uuid::Uuid,
@@ -475,6 +749,9 @@ impl Catalogue {
         let pages = self
             .pages
             .range(Shelf::Music(root, album, 0)..=Shelf::Music(root, album, u32::MAX));
+        if pages.clone().next().is_none() {
+            return self.directory_tracks(root, album);
+        }
         if root == album
             || !pages
                 .clone()
@@ -492,6 +769,32 @@ impl Catalogue {
             return Err(Failure::InvalidRequest);
         }
         tracks.sort_by_key(|track| super::libraries::track_order(track));
+        Ok(tracks)
+    }
+
+    fn directory_tracks(
+        &self,
+        root: uuid::Uuid,
+        parent: uuid::Uuid,
+    ) -> Result<Vec<&Value>, Failure> {
+        let pages = self
+            .pages
+            .range(Shelf::Tracks(root, parent, 0)..=Shelf::Tracks(root, parent, u32::MAX));
+        if !pages
+            .clone()
+            .next_back()
+            .is_some_and(|(_, page)| page.complete)
+        {
+            return Err(Failure::InvalidRequest);
+        }
+        let mut seen = HashSet::new();
+        let tracks = pages
+            .flat_map(|(_, page)| &page.rows)
+            .filter(|row| seen.insert(&row["id"]))
+            .collect::<Vec<_>>();
+        if tracks.is_empty() {
+            return Err(Failure::InvalidRequest);
+        }
         Ok(tracks)
     }
 
@@ -521,14 +824,20 @@ impl Catalogue {
 
     pub(super) fn folder_only(&self, id: &str) -> bool {
         !self.pages.iter().any(|(shelf, page)| {
-            !matches!(shelf, Shelf::Children(..) | Shelf::Music(..))
-                && page.rows.iter().any(|row| row["id"] == id)
+            !matches!(
+                shelf,
+                Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..)
+            ) && page.rows.iter().any(|row| row["id"] == id)
         })
     }
 
     pub(super) fn forget_children(&mut self) {
-        self.pages
-            .retain(|shelf, _| !matches!(shelf, Shelf::Children(..) | Shelf::Music(..)));
+        self.pages.retain(|shelf, _| {
+            !matches!(
+                shelf,
+                Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..)
+            )
+        });
     }
 
     fn movie_cards(&self, options: &Options) -> Vec<Cow<'_, Value>> {
@@ -543,6 +852,7 @@ impl Catalogue {
             .collect();
         // Iterate in server offset order. Pages may overlap after a library
         // refresh, and local sorting must not change the original order.
+        let identities = self.shelf_identities(|s| matches!(s, Shelf::Movies(_)));
         let rows = self
             .pages
             .iter()
@@ -550,7 +860,7 @@ impl Catalogue {
             .flat_map(|(_, page)| &page.rows)
             .filter(|&row| seen.insert(&row["id"]))
             .map(|row| with_badge(row, badges.get(&row["id"]).copied()));
-        grouped_cards(rows, Some(options))
+        grouped_cards(rows, Some(options), &identities)
     }
 
     pub(super) fn discover(&self, options: Options) -> Value {

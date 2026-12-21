@@ -29,9 +29,10 @@ use okp_core::replay_cache::{
 };
 use okp_core::replay_handoff::is_transient_verify_io_error;
 use okp_core::save_export::{
-    SaveExportCancellation, SaveExportError, SaveExportProgress, SaveExportRequest, SaveMediaPlan,
-    SavePickerDecision, SavePickerOutcome, SaveProgressStage, SaveVideoSnapshot, SavedVideo,
-    SavedVideoStore, decide_after_picker, export_saved_video, save_video_title,
+    SAVE_DOWNLOAD_STAGING_PREFIX, SAVE_STAGING_MANIFEST_FILENAME, SaveExportCancellation,
+    SaveExportError, SaveExportProgress, SaveExportRequest, SaveMediaPlan, SavePickerDecision,
+    SavePickerOutcome, SaveProgressStage, SaveStagingJournal, SaveVideoSnapshot, SavedVideo,
+    SavedVideoStore, decide_after_picker, export_saved_video_with_journal, save_video_title,
 };
 use okp_core::screenshot::toast_display_path;
 use serde::{Deserialize, Serialize};
@@ -179,10 +180,26 @@ pub enum SaveVideoEvent {
     },
 }
 
+struct RegisteredDownloadStaging {
+    directory: Option<tempfile::TempDir>,
+    staging_path: PathBuf,
+    journal: Option<Arc<SaveStagingJournal>>,
+}
+
+impl Drop for RegisteredDownloadStaging {
+    fn drop(&mut self) {
+        // Drop TempDir first so the directory is removed before clearing the record.
+        let _ = self.directory.take();
+        if let Some(journal) = self.journal.as_ref() {
+            let _ = journal.unregister(&self.staging_path);
+        }
+    }
+}
+
 enum SaveSourceGuard {
     ReplayCache { _pin: ReplayCachePin },
     PinnedReplay(Box<PinnedReplayCandidate>),
-    DownloadStaging { _directory: tempfile::TempDir },
+    DownloadStaging { _staging: RegisteredDownloadStaging },
 }
 
 struct PreparedJob {
@@ -266,6 +283,7 @@ pub struct PrepareInput {
 /// download or copy to the published file and the remembered URL-to-file mapping.
 pub struct SessionSaveVideo {
     store: Option<SavedVideoStore>,
+    staging_journal: Option<Arc<SaveStagingJournal>>,
     replay_cache: Option<ReplayCache>,
     notify: Notify,
     next_job_id: u64,
@@ -275,9 +293,33 @@ pub struct SessionSaveVideo {
 
 impl SessionSaveVideo {
     pub fn new(data_dir: Option<PathBuf>, notify: Notify) -> Self {
-        let store = data_dir.map(|dir| SavedVideoStore::open_path(dir.join("saved-videos.json")));
+        Self::new_with_privacy(data_dir, false, notify)
+    }
+
+    /// Construct the coordinator and, for non-Private initialization, run
+    /// bounded recovery of any orphaned Save-owned staging artifacts recorded
+    /// by an interrupted previous process.
+    pub fn new_with_privacy(
+        data_dir: Option<PathBuf>,
+        private_at_init: bool,
+        notify: Notify,
+    ) -> Self {
+        let (store, staging_journal) = match data_dir {
+            Some(dir) => {
+                let store = SavedVideoStore::open_path(dir.join("saved-videos.json"));
+                let journal = Arc::new(SaveStagingJournal::open_path(
+                    dir.join(SAVE_STAGING_MANIFEST_FILENAME),
+                ));
+                if !private_at_init {
+                    let _ = journal.recover_orphaned();
+                }
+                (Some(store), Some(journal))
+            }
+            None => (None, None),
+        };
         Self {
             store,
+            staging_journal,
             replay_cache: None,
             notify,
             next_job_id: 1,
@@ -1128,10 +1170,24 @@ impl SessionSaveVideo {
         };
 
         let staging = tempfile::Builder::new()
-            .prefix(".ok-player-save-download-")
+            .prefix(SAVE_DOWNLOAD_STAGING_PREFIX)
             .tempdir_in(&parent_directory)
             .map_err(|error| format!("Could not prepare the destination folder: {error}"))?;
-        let download_target = DownloadTarget::new(staging.path(), "media")
+        let staging_path = staging.path().to_path_buf();
+        let download_journal = if prepared.snapshot.private_at_start {
+            None
+        } else {
+            self.staging_journal.clone()
+        };
+        if let Some(journal) = download_journal.as_ref() {
+            let _ = journal.register_download_dir(&staging_path, &target);
+        }
+        let staging_guard = RegisteredDownloadStaging {
+            directory: Some(staging),
+            staging_path,
+            journal: download_journal,
+        };
+        let download_target = DownloadTarget::new(&staging_guard.staging_path, "media")
             .map_err(|error| format!("Could not prepare the video download: {error}"))?;
         let mut request = MediaDownloadRequest::public_vod(
             prepared.snapshot.original_url.clone(),
@@ -1157,7 +1213,7 @@ impl SessionSaveVideo {
             job_id,
             snapshot: prepared.snapshot,
             source_guard: Some(Arc::new(SaveSourceGuard::DownloadStaging {
-                _directory: staging,
+                _staging: staging_guard,
             })),
             target,
             download,
@@ -1186,6 +1242,11 @@ impl SessionSaveVideo {
         let worker_verify_cancel = Arc::clone(&verify_cancel);
         let source_guard = prepared.source_guard.clone();
         let replay_cache = self.replay_cache.clone();
+        let copy_journal = if prepared.snapshot.private_at_start {
+            None
+        } else {
+            self.staging_journal.clone()
+        };
         let notify = Arc::clone(&self.notify);
         let target = request.target.clone();
         let job_id = prepared.job_id;
@@ -1250,10 +1311,15 @@ impl SessionSaveVideo {
                 }
                 let progress_sender = sender.clone();
                 let progress_notify = Arc::clone(&notify);
-                let result = export_saved_video(request, &worker_cancellation, move |progress| {
-                    let _ = progress_sender.send(CopyEvent::Progress(progress));
-                    progress_notify();
-                });
+                let result = export_saved_video_with_journal(
+                    request,
+                    &worker_cancellation,
+                    copy_journal.as_deref(),
+                    move |progress| {
+                        let _ = progress_sender.send(CopyEvent::Progress(progress));
+                        progress_notify();
+                    },
+                );
                 let outcome = match result {
                     Ok(saved) => CopyOutcome::Saved(saved),
                     Err(err) => CopyOutcome::ExportError(err),
@@ -1586,5 +1652,169 @@ mod tests {
         );
         assert!(!dest.exists(), "tampered bytes must never be exported");
         assert_eq!(cache.stats().unwrap().pinned_count, 0);
+    }
+
+    #[test]
+    fn startup_recovers_interrupted_save_staging_and_preserves_user_files_and_live_saves() {
+        use okp_core::save_export::{
+            SAVE_STAGING_MANIFEST_FILENAME, SAVE_STAGING_MANIFEST_VERSION, SaveStagingKind,
+            SaveStagingManifest, SaveStagingRecord,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let dest_dir = root.path().join("videos");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let orphan_partial = dest_dir.join(".interrupted.mkv.ok-player-dead01.partial");
+        fs::write(&orphan_partial, b"leftover partial").unwrap();
+        let orphan_dl_dir = dest_dir.join(".ok-player-save-download-dead02");
+        fs::create_dir_all(&orphan_dl_dir).unwrap();
+        fs::write(orphan_dl_dir.join("media.mkv.part"), b"leftover dl").unwrap();
+
+        let live_partial = dest_dir.join(".active.mkv.ok-player-live01.partial");
+        fs::write(&live_partial, b"active save").unwrap();
+
+        let user_final = dest_dir.join("interrupted.mkv");
+        fs::write(&user_final, b"user final file").unwrap();
+        let unrelated = dest_dir.join(".interrupted.mkv.other.partial");
+        fs::write(&unrelated, b"unrelated sibling").unwrap();
+
+        #[cfg(unix)]
+        let dead_pid = {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            let _ = child.wait();
+            pid
+        };
+        #[cfg(not(unix))]
+        let dead_pid = 999_999_u32;
+
+        let manifest = SaveStagingManifest {
+            version: SAVE_STAGING_MANIFEST_VERSION,
+            entries: vec![
+                SaveStagingRecord {
+                    staging_path: orphan_partial.clone(),
+                    kind: SaveStagingKind::CopyPartialFile,
+                    target_file_name: "interrupted.mkv".to_owned(),
+                    owner_pid: dead_pid,
+                    created_at_unix: 1,
+                },
+                SaveStagingRecord {
+                    staging_path: orphan_dl_dir.clone(),
+                    kind: SaveStagingKind::DownloadTempDir,
+                    target_file_name: "interrupted.mkv".to_owned(),
+                    owner_pid: dead_pid,
+                    created_at_unix: 1,
+                },
+                SaveStagingRecord {
+                    staging_path: live_partial.clone(),
+                    kind: SaveStagingKind::CopyPartialFile,
+                    target_file_name: "active.mkv".to_owned(),
+                    owner_pid: std::process::id(),
+                    created_at_unix: unix_now_i64(),
+                },
+                SaveStagingRecord {
+                    staging_path: user_final.clone(),
+                    kind: SaveStagingKind::CopyPartialFile,
+                    target_file_name: "interrupted.mkv".to_owned(),
+                    owner_pid: dead_pid,
+                    created_at_unix: 1,
+                },
+            ],
+        };
+        let manifest_path = data_dir.join(SAVE_STAGING_MANIFEST_FILENAME);
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Non-Private startup runs bounded recovery.
+        let _save = SessionSaveVideo::new(Some(data_dir), Arc::new(|| {}));
+
+        assert!(!orphan_partial.exists());
+        assert!(!orphan_dl_dir.exists());
+        assert_eq!(fs::read(&live_partial).unwrap(), b"active save");
+        assert_eq!(fs::read(&user_final).unwrap(), b"user final file");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated sibling");
+        assert!(manifest_path.exists());
+    }
+
+    #[test]
+    fn private_session_never_persists_staging_paths_or_runs_recovery_at_init() {
+        use okp_core::save_export::{
+            SAVE_STAGING_MANIFEST_FILENAME, SAVE_STAGING_MANIFEST_VERSION, SaveStagingKind,
+            SaveStagingManifest, SaveStagingRecord,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("private-data");
+        let dest_dir = root.path().join("videos");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        // Private initialization must not create data_dir or save-staging.json.
+        let mut save =
+            SessionSaveVideo::new_with_privacy(Some(data_dir.clone()), true, Arc::new(|| {}));
+        assert!(!data_dir.exists());
+
+        // Even if an orphaned manifest already exists, private init skips recovery.
+        let existing_data = root.path().join("existing-data");
+        fs::create_dir_all(&existing_data).unwrap();
+        let orphan = dest_dir.join(".priv.mkv.ok-player-dead99.partial");
+        fs::write(&orphan, b"leftover").unwrap();
+        let manifest = SaveStagingManifest {
+            version: SAVE_STAGING_MANIFEST_VERSION,
+            entries: vec![SaveStagingRecord {
+                staging_path: orphan.clone(),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "priv.mkv".to_owned(),
+                owner_pid: 999_999,
+                created_at_unix: 1,
+            }],
+        };
+        fs::write(
+            existing_data.join(SAVE_STAGING_MANIFEST_FILENAME),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let _private_init =
+            SessionSaveVideo::new_with_privacy(Some(existing_data), true, Arc::new(|| {}));
+        assert!(orphan.exists());
+
+        // Running an actual Private Save copy never creates save-staging.json or data_dir.
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let (cache, _cached_path, wav) = seed_cached_wav(root.path(), url);
+        let pinned = cache.pin_for_verification(url, None).unwrap().unwrap();
+        let request = SaveExportRequest::new(url, pinned.path.clone(), dest_dir.join("priv.wav"));
+        let prepared = PreparedJob {
+            job_id: 1,
+            snapshot: Box::new(SaveVideoSnapshot {
+                original_url: url.to_owned(),
+                title: "Private Clip".to_owned(),
+                format_selector: None,
+                private_at_start: true,
+                media: SaveMediaPlan::ReadyCache {
+                    source: pinned.path.clone(),
+                    extension: "wav".to_owned(),
+                },
+            }),
+            source_guard: Some(Arc::new(SaveSourceGuard::PinnedReplay(Box::new(pinned)))),
+            from_cache: true,
+        };
+        save.start_copy(prepared, request)
+            .map_err(|(message, _)| message)
+            .unwrap();
+        let events = wait_terminal_events(&mut save);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, SaveVideoEvent::Saved { .. })),
+            "expected private Save to succeed, got {events:?}"
+        );
+        assert_eq!(fs::read(dest_dir.join("priv.wav")).unwrap(), wav);
+        assert!(!data_dir.exists());
+        assert!(!data_dir.join(SAVE_STAGING_MANIFEST_FILENAME).exists());
     }
 }

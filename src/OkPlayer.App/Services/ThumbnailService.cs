@@ -58,7 +58,10 @@ public sealed class ThumbnailService : IDisposable
             // ComputeFileKey stats the media file (new FileInfo); on a slow/dead network mount (NFS/SMB) that
             // blocks. The gate above may have been free, so the await completed synchronously and we could still
             // be on the caller's UI thread — hop to the thread pool for the stat so an open never freezes the UI.
-            _fileKey = await Task.Run(() => ComputeFileKey(path)).ConfigureAwait(false);
+            // A dead network share may stall the stat. It owns no engine state, so let shutdown
+            // release the gate without waiting for the filesystem or opening another decoder.
+            _fileKey = await Task.Run(() => ComputeFileKey(path)).WaitAsync(_shutdown.Token).ConfigureAwait(false);
+            if (_disposed) return false;
             int gen = ++_generation;
             SeedBucketIndex(_fileKey); // rebuild the in-memory cached-second index from disk for this file
             TeardownEngine();

@@ -406,8 +406,8 @@ mod tests {
             ..PlayerState::default()
         }));
         let messages = ["vd: Failed to initialize a decoder for codec h264".to_owned()];
-        assert!(runtime_decoder_notice(&state, physical.to_str(), &messages).is_some());
-        assert!(runtime_decoder_notice(&state, Some("/stale.mp4"), &messages).is_none());
+        assert!(runtime_decoder_notice(&state, None, physical.to_str(), &messages).is_some());
+        assert!(runtime_decoder_notice(&state, None, Some("/stale.mp4"), &messages).is_none());
         assert!(!fallback_cached_replay_to_url(&state, Some("/stale.mp4")));
         assert!(fallback_cached_replay_to_url(&state, physical.to_str()));
         assert_eq!(state.borrow().current_url.as_deref(), Some(url));
@@ -555,5 +555,89 @@ mod tests {
         );
         assert!(!state.replay_cache.is_downloading());
         assert!(!root.path().join("replay-cache").exists());
+    }
+
+    #[test]
+    fn history_replay_uses_saved_video_title_instead_of_replay_cache_job_filename() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://example.com/episode";
+        let mut settings = settings::SettingsStore::default();
+        settings.set_replay_cache_enabled(true);
+        let path = complete(&root.path().join("replay-cache"), url, None);
+        let history_path = root.path().join("history.json");
+        let mut history = HistoryStore::open_test(history_path);
+        history.record_source_opened(
+            &PlaylistItem::Url(url.into()),
+            Some(120.0),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Set("Explaining Rust Lifetimes".into()),
+        );
+        history.save();
+        history.written();
+
+        let state = Rc::new(RefCell::new(PlayerState {
+            history,
+            settings,
+            replay_cache: ReplayCacheRuntime::without_tool_for_tests(root.path().to_path_buf()),
+            ..PlayerState::default()
+        }));
+
+        assert!(load_history_url(&state, url.into()));
+        assert_eq!(state.borrow().replay_engine_path.as_ref(), Some(&path));
+        assert_eq!(
+            state.borrow().resolved_url_title.as_deref(),
+            Some("Explaining Rust Lifetimes")
+        );
+        assert_eq!(
+            nfo_title::current_media_title(&state.borrow()),
+            "Explaining Rust Lifetimes"
+        );
+        assert!(
+            !nfo_title::current_media_title(&state.borrow()).contains("job-"),
+            "replay cache filename must never leak into the player title"
+        );
+
+        // Even if resolved_url_title is cleared during replay-cache playback,
+        // current_media_title still falls back to saved history title, never job-*.
+        state.borrow_mut().resolved_url_title = None;
+        assert_eq!(
+            nfo_title::current_media_title(&state.borrow()),
+            "Explaining Rust Lifetimes"
+        );
+    }
+
+    #[test]
+    fn resolved_url_title_beats_generic_url_fallback_and_private_session_hides_history_title() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let mut history = HistoryStore::open_test(root.path().join("history.json"));
+        history.record_source_opened(
+            &PlaylistItem::Url(url.into()),
+            Some(45.0),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Set("Persistent History Title".into()),
+        );
+        history.save();
+        history.written();
+
+        let mut state = PlayerState {
+            history,
+            current_url: Some(url.to_owned()),
+            resolved_url_title: Some("Guest Resolved Title".to_owned()),
+            ..PlayerState::default()
+        };
+        assert_eq!(
+            nfo_title::current_media_title(&state),
+            "Guest Resolved Title"
+        );
+
+        // Negative control: Private Session must never leak a persistent history title.
+        state.private_session = true;
+        state.history.set_private(true);
+        state.resolved_url_title = None;
+        assert_ne!(
+            nfo_title::current_media_title(&state),
+            "Persistent History Title"
+        );
     }
 }

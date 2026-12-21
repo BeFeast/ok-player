@@ -225,7 +225,6 @@ const LINUX_CANDIDATE_FEED_URL: &str =
 // `.deb` install is updated by apt out of this repository, so the Updates page
 // points at it instead of at a file the app downloaded.
 const APT_REPOSITORY_URL: &str = "https://befeast.github.io/ok-player/apt";
-#[cfg(test)]
 const SETTINGS_REFERENCE_WIDTH: i32 = 760;
 const SETTINGS_TITLEBAR_HEIGHT: i32 = 42;
 const SETTINGS_RAIL_WIDTH: i32 = 192;
@@ -376,6 +375,10 @@ struct PlayerState {
     /// playable.
     open_nothing_message: &'static str,
     source_generation: u64,
+    /// libmpv `playlist_entry_id` of the current open source, used to reject
+    /// stale asynchronous lifecycle events (`EndFile`, `DecoderWarning`, ...)
+    /// even when libmpv has already cleared `path` (#769).
+    current_engine_entry: Option<i64>,
     initial_window_fit: window_fit::InitialFitState,
     /// The idle geometry the running playback session took the window from, so
     /// leaving playback can give it back instead of leaving the idle surface in
@@ -411,7 +414,11 @@ struct PlayerState {
     storyboard: Option<okp_core::youtube_storyboard::Storyboard>,
     storyboard_frames: HashMap<i64, Vec<u8>>,
     storyboard_fetch_started: bool,
+    storyboard_window: Option<(f64, f64)>,
     storyboard_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Whole-timeline storyboard plan of the current YouTube stream, for the
+    /// seek hover preview (#1441). In memory only; reset with the source.
+    storyboard_timeline: Option<Arc<okp_core::youtube_storyboard_timeline::StoryboardTimeline>>,
     chapters_snapshot: Vec<Chapter>,
     private_session: bool,
     progress_reporter: progress_report::ProgressReporter,
@@ -431,6 +438,7 @@ struct PlayerState {
     /// Resolved stream identity for matching engine events. History keeps the page URL.
     resolved_engine_url: Option<String>,
     resolved_url_title: Option<String>,
+    resolved_youtube: Option<okp_core::youtube_access::YoutubeVideo>,
     url_posters: Option<okp_session::url_poster::SessionUrlPosters>,
     /// A frame is ready but page thumbnail fetching has first claim on the poster.
     deferred_url_poster: bool,
@@ -467,6 +475,9 @@ struct PlayerState {
     /// Latest optimistic UI/shortcut projection awaiting the matching mpv observation.
     /// This prevents the poll loop from rebasing rapid nudges on an older snapshot.
     pending_volume: Option<f64>,
+    /// Latest optimistic playback speed awaiting the matching mpv observation so rapid
+    /// `Shift+>` / `Shift+<` presses step cleanly instead of rebasing on stale reports.
+    pending_speed: Option<f64>,
     /// What the last engine startup made of the saved mpv.conf, for the editor
     /// status line. `None` when every line was applied (#770).
     mpv_conf_startup_problem: Option<String>,
@@ -1056,6 +1067,7 @@ struct Controls {
     panel_divider: gtk::Box,
     osc_bar: crate::osc_bar::OscBar,
     screenshot_button: gtk::Button,
+    media_info_button: gtk::Button,
     fullscreen_button: gtk::Button,
     more_button: gtk::MenuButton,
     // Mirrors the controls the adaptive OscBar folded at the current width for
@@ -2158,7 +2170,11 @@ impl StatusToast {
                 return;
             };
             button.set_sensitive(false);
-            clicked_jobs.request(path, FileRevealPurpose::Screenshot);
+            if !clicked_jobs.request(path, FileRevealPurpose::Screenshot) {
+                // Earlier reveals are still waiting on the desktop; starting another would only
+                // add a worker. The click stays available once one of them returns.
+                button.set_sensitive(true);
+            }
         });
 
         // The thumbnail is the same target as the path: a click on it reveals the saved file.
@@ -2277,8 +2293,16 @@ impl StatusToast {
         let revealer = self.revealer.clone();
         let path_button = self.path_button.clone();
         let reveal_path = Rc::clone(&self.reveal_path);
+        let reveal_jobs = Rc::clone(&self.reveal_jobs);
         let hide_source = Rc::clone(&self.hide_source);
         let source_id = glib::timeout_add_local(dwell, move || {
+            // The reveal the user started from this toast can take longer than the dwell (the
+            // portal deadline alone is longer). Hiding now would make the click look like it did
+            // nothing and then open a folder from nowhere, so the toast stays until the result
+            // replaces it (#658). Every reveal is bounded by its own deadlines.
+            if reveal_jobs.is_awaiting() {
+                return glib::ControlFlow::Continue;
+            }
             revealer.set_reveal_child(false);
             revealer.set_can_target(false);
             revealer.set_sensitive(false);
@@ -2292,8 +2316,13 @@ impl StatusToast {
 
     fn request_file_reveal(&self, path: PathBuf) {
         self.path_button.set_sensitive(false);
-        self.reveal_jobs
-            .request(path, FileRevealPurpose::MediaLocation);
+        if !self
+            .reveal_jobs
+            .request(path, FileRevealPurpose::MediaLocation)
+        {
+            self.path_button.set_sensitive(true);
+            self.show("Still opening a file location");
+        }
     }
 
     fn drain_file_reveal_jobs(&self) {
@@ -2321,12 +2350,32 @@ impl StatusToast {
     }
 }
 
+/// One seek hover frame: a decoded file thumbnail on disk, or a YouTube
+/// storyboard cell that only ever lives in memory (#1441).
+#[derive(Clone, Debug, PartialEq)]
+enum HoverFrame {
+    File(PathBuf),
+    Jpeg(glib::Bytes),
+}
+
+/// Decode a storyboard cell for the hover worker. The result never touches the
+/// disk, so a Private Session hover leaves nothing behind.
+fn storyboard_hover_frame(
+    cells: &okp_session::storyboard_hover::StoryboardCells,
+    timeline: &okp_core::youtube_storyboard_timeline::StoryboardTimeline,
+    time: f64,
+) -> Option<HoverFrame> {
+    cells
+        .decode(timeline, time)
+        .map(|jpeg| HoverFrame::Jpeg(glib::Bytes::from_owned(jpeg)))
+}
+
 struct SeekHoverPreview {
-    worker: SessionPreviewWorker<PathBuf>,
+    worker: SessionPreviewWorker<HoverFrame>,
     root: gtk::Fixed,
     content: gtk::Box,
     thumbnail: gtk::Picture,
-    thumbnail_snapshot: RefCell<Option<PathBuf>>,
+    thumbnail_snapshot: RefCell<Option<HoverFrame>>,
     thumbnail_request_key: RefCell<Option<String>>,
     anchor: Cell<Option<(f64, f64)>>,
     time_label: gtk::Label,
@@ -2366,11 +2415,17 @@ impl SeekHoverPreview {
         root.put(&content, 0.0, 0.0);
 
         Self {
-            worker: SessionPreviewWorker::with_decoder(
-                Arc::new(|| {}),
-                thumbnails::decode_hover_thumbnail,
-                okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
-            ),
+            worker: {
+                let cells = okp_session::storyboard_hover::StoryboardCells::new();
+                SessionPreviewWorker::with_hover_decoders(
+                    Arc::new(|| {}),
+                    |path, time| {
+                        thumbnails::decode_hover_thumbnail(path, time).map(HoverFrame::File)
+                    },
+                    move |timeline, time| storyboard_hover_frame(&cells, timeline, time),
+                    okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
+                )
+            },
             root,
             content,
             thumbnail,
@@ -2400,11 +2455,11 @@ impl SeekHoverPreview {
         if key_changed {
             self.thumbnail.set_visible(false);
             self.thumbnail_snapshot.borrow_mut().take();
-            if let Some(path) = thumbnail_key
+            if let Some(frame) = thumbnail_key
                 .as_deref()
                 .and_then(|key| self.worker.frame(key))
             {
-                self.set_thumbnail(path);
+                self.set_thumbnail(frame);
             }
             self.thumbnail_request_key.replace(thumbnail_key);
         }
@@ -2424,24 +2479,37 @@ impl SeekHoverPreview {
         self.position_at_anchor();
     }
 
-    fn set_thumbnail(&self, path: PathBuf) {
+    fn set_thumbnail(&self, frame: HoverFrame) {
         let mut snapshot = self.thumbnail_snapshot.borrow_mut();
-        if snapshot.as_ref() != Some(&path) {
-            self.thumbnail.set_filename(Some(&path));
-            *snapshot = Some(path);
+        if snapshot.as_ref() != Some(&frame) {
+            match &frame {
+                HoverFrame::File(path) => self.thumbnail.set_filename(Some(path)),
+                HoverFrame::Jpeg(bytes) => match gdk::Texture::from_bytes(bytes) {
+                    Ok(texture) => self.thumbnail.set_paintable(Some(&texture)),
+                    Err(_) => {
+                        snapshot.take();
+                        self.thumbnail.set_visible(false);
+                        return;
+                    }
+                },
+            }
+            *snapshot = Some(frame);
         }
         self.thumbnail.set_visible(true);
     }
 
-    fn sync_frames(&self, path: Option<&Path>) {
-        if self.worker.set_source(path).1 {
+    /// Follow the current hover source: the playing file, else the YouTube
+    /// storyboard plan, else nothing (timecode and chapter only).
+    fn sync_frames(&self, source: Option<okp_core::seek_preview::PreviewSource>) {
+        if self.worker.set_hover_source(source).1 {
+            self.thumbnail_snapshot.borrow_mut().take();
             self.hide();
         }
         for (key, _) in self.worker.drain_ready() {
             if self.thumbnail_request_key.borrow().as_deref() == Some(&key)
-                && let Some(path) = self.worker.frame(&key)
+                && let Some(frame) = self.worker.frame(&key)
             {
-                self.set_thumbnail(path);
+                self.set_thumbnail(frame);
                 self.position_at_anchor();
                 if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                     eprintln!("interaction: seek-thumbnail=shown");
@@ -2662,6 +2730,9 @@ struct AboutSnapshot {
     /// What the shared lifecycle says about the running build, so About and the
     /// Updates page cannot disagree about which version is executing (#660).
     update_status: String,
+    /// Honest build verdict for the diagnostics text: checked-and-equal,
+    /// newer known, or not checked (#1421).
+    build_status: String,
 }
 
 impl AboutSnapshot {
@@ -2695,6 +2766,12 @@ impl AboutSnapshot {
                 || state.linux_update.describe().about_message,
                 |updates| updates.status(),
             ),
+            build_status: if state.signed_appimage.is_some() {
+                okp_core::update_lifecycle::VersionClaim::Unknown
+            } else {
+                state.linux_update.describe().claim
+            }
+            .build_status_label(),
         }
     }
 }

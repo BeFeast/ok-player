@@ -5,6 +5,90 @@ import XCTest
 
 final class BrowserSearchFocusTests: XCTestCase {
     @MainActor
+    func testCommandFEditsMoviesLocalFilesAndHistoryInPlace() throws {
+        _ = NSApplication.shared
+        let app = PlayerApp()
+        let rect = NSRect(x: 0, y: 0, width: 980, height: 640)
+        let controller = PlayerWindowController(contentRect: rect)
+        let window = controller.window
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        app.window = window
+        app.windowBehaviour = controller
+        app.connectBrowser()
+        controller.setLibraryVisible(true)
+        let chrome = app.browser.chrome
+        chrome.selected = .library
+        let library = app.jellyfinLibrary
+        library.loadVerificationCatalogue()
+        library.show(.movies)
+        let catalog = LocalCatalog(send: { _, reply in reply(LocalCatalogReply(folders: [], items: [])) })
+        let host = NSHostingView(rootView: LibraryBrowser(library: library, catalog: catalog, chrome: chrome,
+                                                         close: {}, play: { _, _ in }, enqueue: { _ in }))
+        host.sizingOptions = []
+        host.frame = rect
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+
+        func settle(until ready: () -> Bool) {
+            let deadline = Date().addingTimeInterval(2)
+            repeat {
+                window.contentView?.layoutSubtreeIfNeeded()
+                window.contentView?.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while !ready() && Date() < deadline
+        }
+        func find() throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                                      timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                      characters: "f", charactersIgnoringModifiers: "f",
+                                                      isARepeat: false, keyCode: 3))
+            XCTAssertTrue(window.performKeyEquivalent(with: event))
+        }
+        func edit(_ query: String, read: () -> String) throws {
+            XCTAssertTrue(window.makeFirstResponder(nil))
+            settle { !(window.firstResponder is NSTextView) }
+            try find()
+            settle { window.firstResponder is NSTextView }
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+            editor.insertText(query, replacementRange: editor.selectedRange())
+            settle { read() == query }
+            XCTAssertEqual(read(), query)
+            try find()
+            XCTAssertTrue(window.firstResponder === editor)
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: query.utf16.count))
+            XCTAssertFalse(chrome.searching)
+        }
+
+        try edit("River") { library.query }
+        XCTAssertEqual(library.shelf, .movies)
+        chrome.local = true
+        settle { catalog.loaded }
+        try edit("Forest") { catalog.query }
+        XCTAssertEqual(library.query, "River")
+
+        chrome.selected = .history
+        window.contentView = app.history.welcomeView
+        app.history.present(.history)
+        try edit("Yesterday") { app.history.page.search }
+        XCTAssertEqual(catalog.query, "Forest")
+
+        var unifiedRequests = 0
+        chrome.find = { unifiedRequests += 1 }
+        chrome.selected = .library
+        chrome.librarySource = .playlists
+        window.contentView = host
+        // Empty playlists have no filter. Neither retained grid should accept Find.
+        settle { !(window.firstResponder is NSTextView) }
+        try find()
+        XCTAssertEqual(unifiedRequests, 1)
+        chrome.selected = .home
+        app.history.present(.home)
+        try find()
+        XCTAssertEqual(unifiedRequests, 2)
+    }
+
+    @MainActor
     func testRepeatedFindReturnsToTheSameEditorAndSelectsTheExistingQuery() throws {
         _ = NSApplication.shared
         let chrome = BrowserChrome()

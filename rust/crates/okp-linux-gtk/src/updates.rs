@@ -1764,8 +1764,28 @@ fn continue_after_offer_accepted(state: Rc<RefCell<PlayerState>>, status_toast: 
     let restored = state.borrow().linux_update.lifecycle.state().clone();
     refresh_linux_update_views(&state);
     if continues_without_the_user(&restored) {
+        // Same rule as `start_update_download`: a process without a payload
+        // re-discovers the offer instead of reporting the payload missing.
+        if settle_for_rediscovery(&state) {
+            refresh_linux_update_views(&state);
+            start_update_check_for_ui(state, status_toast, true);
+            return;
+        }
         run_update_download(state, status_toast);
     }
+}
+
+/// When the process holds no payload, leaves the in-flight `Downloading` step
+/// as an unstaged failure so a check is allowed again. Returns whether a
+/// re-discovery is needed (#722).
+pub(crate) fn settle_for_rediscovery(state: &Rc<RefCell<PlayerState>>) -> bool {
+    if !update_needs_rediscovery(state) {
+        return false;
+    }
+    transition_update(state, "download failed", |lifecycle| {
+        lifecycle.download_failed(MISSING_PAYLOAD_REASON)
+    });
+    true
 }
 
 /// Whether the offer has to be discovered again before anything can be

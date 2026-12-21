@@ -37,6 +37,7 @@ unsafe extern "C" {
     ) -> *mut NativePlaneOpaque;
     fn okp_wayland_video_parent(plane: *mut NativePlaneOpaque) -> *mut c_void;
     fn okp_wayland_video_position(plane: *mut NativePlaneOpaque, x: i32, y: i32);
+    fn okp_wayland_video_commit_parent(plane: *mut NativePlaneOpaque);
     fn okp_wayland_video_plane_destroy(plane: *mut NativePlaneOpaque);
     fn okp_wayland_video_plane_make_current(plane: *mut NativePlaneOpaque) -> bool;
     fn okp_wayland_video_plane_release_current(plane: *mut NativePlaneOpaque) -> bool;
@@ -264,6 +265,14 @@ impl NativeVideoPlane {
             }
         });
         Ok(plane)
+    }
+
+    /// Applies mpv's pending subsurface requests on the embed parent (#771).
+    /// GTK thread only, like [`okp_wayland_video_position`].
+    pub(crate) fn commit_embed_parent(&self) {
+        if self.alive.load(Ordering::Acquire) {
+            unsafe { okp_wayland_video_commit_parent(self.pointer.as_ptr()) };
+        }
     }
 
     pub(crate) fn make_current(&self) -> bool {

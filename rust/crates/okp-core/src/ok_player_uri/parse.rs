@@ -1,11 +1,9 @@
 //! Grammar and strict decoding: link text to [`Request`]. No filesystem access and no
 //! judgement of the target beyond its syntax; that is [`super::policy`].
 
-use std::ffi::OsString;
-
 use super::{
-    Action, ActionRequest, MAX_IGNORED_KEYS, MAX_LINK_BYTES, MAX_LOGGED_NAME_CHARS, Reason,
-    Request, SCHEME, Target,
+    Action, ActionRequest, MAX_IGNORED_KEYS, MAX_LINK_BYTES, MAX_LOGGED_NAME_CHARS, ParsedTarget,
+    Reason, Request, SCHEME,
 };
 use crate::time_code;
 
@@ -51,21 +49,6 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
-    }
-}
-
-/// Decoded bytes as an OS path. POSIX keeps raw bytes; elsewhere a path must be UTF-8.
-pub(super) fn os_string_from_bytes(bytes: Vec<u8>) -> Result<OsString, Reason> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        Ok(OsString::from_vec(bytes))
-    }
-    #[cfg(not(unix))]
-    {
-        String::from_utf8(bytes)
-            .map(OsString::from)
-            .map_err(|_| Reason::NonUtf8Path)
     }
 }
 
@@ -219,9 +202,9 @@ fn parse(token: &str, rest: &str) -> Result<Request, Failure> {
             return Err(fail(Reason::MissingTarget));
         }
         RawTarget::Url(value) => {
-            Target::Url(String::from_utf8(value).map_err(|_| fail(Reason::NonUtf8Url))?)
+            ParsedTarget::Url(String::from_utf8(value).map_err(|_| fail(Reason::NonUtf8Url))?)
         }
-        RawTarget::Path(value) => Target::Path(os_string_from_bytes(value).map_err(fail)?),
+        RawTarget::Path(value) => ParsedTarget::Path(value),
     };
 
     Ok(Request::Action(ActionRequest {
@@ -464,5 +447,31 @@ mod tests {
             interpret("  ok-player://open?url=https%3A%2F%2Fh.example%2Fa.mp4\n"),
             Some(Request::Action(_))
         ));
+    }
+
+    #[test]
+    fn interpret_keeps_raw_bytes_for_non_utf8_paths_independent_of_host_os() {
+        for (link, expected) in [
+            (
+                "ok-player://open?path=%2Fmedia%2F%FF.mkv",
+                &b"/media/\xff.mkv"[..],
+            ),
+            ("ok-player://open/media/%FF.mkv", &b"/media/\xff.mkv"[..]),
+            ("ok-player://open?path=C%3A%5C%FF.mkv", &b"C:\\\xff.mkv"[..]),
+        ] {
+            let Some(Request::Action(request)) = interpret(link) else {
+                panic!("{link} must parse without host-OS UTF-8 rejection");
+            };
+            assert_eq!(
+                request.target,
+                ParsedTarget::Path(expected.to_vec()),
+                "{link}"
+            );
+        }
+        // Negative control: non-UTF-8 url= still rejects at parse time.
+        assert_eq!(
+            interpret("ok-player://open?url=%FF").and_then(|request| request.rejection()),
+            Some(Reason::NonUtf8Url)
+        );
     }
 }
