@@ -1044,6 +1044,7 @@ fn trace_range(audio: bool, flight: Flight, phase: &'static str, status: u16) {
     }
     let (role, generation) = match flight {
         Flight::Prewarm => ("head", 0),
+        Flight::TailPrewarm => ("tail", 0),
         Flight::Foreground(g) => ("read", g),
         Flight::Readahead(g) => ("ahead", g),
     };
