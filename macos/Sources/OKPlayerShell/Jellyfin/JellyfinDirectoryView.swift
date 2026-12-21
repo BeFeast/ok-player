@@ -2,7 +2,7 @@ import SwiftUI
 
 extension JellyfinNode {
     var canOpenInDirectory: Bool {
-        folder || video != nil || (kind == "Photo" && artwork == true)
+        folder || video != nil || playableTrack || (kind == "Photo" && artwork == true)
     }
 
     var symbol: String {
@@ -133,7 +133,9 @@ struct JellyfinDirectoryView: View {
                     if layout == .tracks {
                         LazyVStack(spacing: 0) {
                             ForEach(items) { node in
-                                track(node)
+                                MusicTrackRow(library: library, album: page.node, track: node,
+                                              numbered: page.node.kind != "Playlist")
+                                    .buttonStyle(.plain)
                                     .id(node.id)
                                     .onAppear { loadAfter(node, in: items) }
                             }
@@ -198,6 +200,16 @@ struct JellyfinDirectoryView: View {
     }
 
     private var heading: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            titleRow
+            if let message = library.musicError, page.entries.contains(where: \.playableTrack) {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(PaletteRole.danger.swiftUI).lineLimit(2).help(message)
+            }
+        }
+    }
+
+    private var titleRow: some View {
         HStack(alignment: .center, spacing: width < 500 ? 6 : 14) {
             VStack(alignment: .leading, spacing: 4) {
                 if library.folders.count > 1 {
@@ -212,6 +224,19 @@ struct JellyfinDirectoryView: View {
                 JellyfinFavoriteButton(navigator: library.navigator, item: page.node, prefix: "directory.favorite:")
             }
             Spacer(minLength: 0)
+            if page.entries.contains(where: \.playableTrack) {
+                if library.musicLoading {
+                    ProgressView().controlSize(.small).accessibilityLabel("Opening music")
+                }
+                HistoryButton("directory.play", action: { library.playTracks(in: page, from: nil) }) {
+                    Label("Play", systemImage: "play.fill").font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1).fixedSize().padding(.horizontal, 12).frame(height: 31)
+                        .foregroundStyle(PaletteRole.onAccent.swiftUI)
+                        .background(PaletteRole.accent.swiftUI, in: RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain).disabled(library.musicLoading)
+                .accessibilityLabel("Play " + page.node.title).help("Play from the first song")
+            }
             JellyfinLibrarySortPicker(library: library, page: page, compact: width < 665)
             if page.entries.count > 6 || !page.filter.isEmpty {
                 HStack(spacing: 6) {
@@ -268,29 +293,6 @@ struct JellyfinDirectoryView: View {
             }
         }
     }
-
-    private func track(_ node: JellyfinNode) -> some View {
-        HStack(spacing: 12) {
-            if let number = node.number {
-                Text(String(number)).monospacedDigit().foregroundStyle(.secondary).frame(minWidth: 28)
-            } else {
-                Image(systemName: node.symbol).frame(width: 28).foregroundStyle(PaletteRole.link.swiftUI)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(node.title).font(.system(size: 15, weight: .medium)).lineLimit(2)
-                if let artists = node.artists, !artists.isEmpty {
-                    Text(artists.joined(separator: ", ")).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            Spacer(minLength: 4)
-            if let duration = node.duration.flatMap(LocalEditionText.clock) {
-                Text(duration).monospacedDigit().foregroundStyle(.secondary)
-            }
-        }
-        .padding(.vertical, 10).padding(.horizontal, 4).frame(minHeight: 48)
-        .overlay(alignment: .bottom) { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 0.5) }
-        .help(node.title).accessibilityElement(children: .combine)
-    }
 }
 
 private struct DirectoryCard: View {
@@ -301,20 +303,28 @@ private struct DirectoryCard: View {
     let copies: Int
     @State private var hovering = false
 
+    /// The song is the one in the music player, including while paused.
+    private var playing: Bool {
+        node.playableTrack && library.musicTrack === node && library.musicAlbum === page.node
+    }
+
     var body: some View {
         Group {
             if node.canOpenInDirectory {
                 HistoryButton("entry:" + node.id, action: {
                     if node.folder { library.openFolder(node) }
                     else if node.video != nil { library.selectVideo(node) }
-                    else if library.directory === page {
+                    else if node.playableTrack {
+                        if playing { library.toggleMusic() } else { library.playTracks(in: page, from: node) }
+                    } else if library.directory === page {
                         page.photo = node
                         library.directoryArtworkAppeared(node)
                     }
                 }) { content }
                 .buttonStyle(.plain)
                 .onHover { hovering = $0 }
-                .accessibilityHint(node.folder ? "Open folder" : (node.kind == "Photo" ? "Show preview" : "Show details"))
+                .accessibilityHint(node.folder ? "Open folder" : node.playableTrack ? (playing && !library.musicPaused ? "Pause" : "Play")
+                                   : (node.kind == "Photo" ? "Show preview" : "Show details"))
             } else {
                 content
             }
@@ -345,8 +355,12 @@ private struct DirectoryCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     if node.folder { Image(systemName: "folder.fill").font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI) }
+                    if playing {
+                        Image(systemName: library.musicPaused ? "pause.fill" : "waveform").font(.system(size: 12))
+                            .foregroundStyle(PaletteRole.link.swiftUI).accessibilityLabel("Now playing")
+                    }
                     Text(caption.title).font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(hovering ? PaletteRole.link.swiftUI : PaletteRole.text.swiftUI)
+                        .foregroundStyle(hovering || playing ? PaletteRole.link.swiftUI : PaletteRole.text.swiftUI)
                         .multilineTextAlignment(.leading).lineLimit(2)
                 }
                 if caption.title != caption.original {
@@ -405,7 +419,8 @@ private struct DirectoryCard: View {
             }
             .overlay {
                 if !page.listMode && hovering {
-                    Image(systemName: node.folder ? "arrow.right" : (node.kind == "Photo" ? "arrow.up.left.and.arrow.down.right" : "info.circle"))
+                    Image(systemName: node.folder ? "arrow.right" : node.playableTrack ? (playing && !library.musicPaused ? "pause.fill" : "play.fill")
+                          : (node.kind == "Photo" ? "arrow.up.left.and.arrow.down.right" : "info.circle"))
                         .font(.system(size: 19, weight: .semibold)).foregroundStyle(.white)
                         .frame(width: 38, height: 38).background(.black.opacity(0.72), in: Circle())
                         .accessibilityHidden(true)
