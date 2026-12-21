@@ -314,6 +314,11 @@ struct State {
     preview_worker: SessionPreviewWorker,
     /// Last active source observed by `refresh`, to bump preview source generation on transitions.
     last_observed_source: Option<MediaSource>,
+    /// The source the hover preview was last chosen for (#1357).
+    preview_media: Option<MediaSource>,
+    /// The hover storyboard of a public page, by original URL. Kept like the
+    /// chapter plan: a Private Session hides it, a source change drops it.
+    preview_storyboard: Option<(String, okp_core::youtube_storyboard::HoverStoryboard)>,
     /// The engine's latest track list, for karaoke's audio track switch.
     karaoke_tracks: Vec<okp_mpv::Track>,
     /// Monotonic preview-worker counter incremented whenever media source changes or unloads.
@@ -668,6 +673,24 @@ impl Session {
         );
     }
 
+    /// Decode hover frames of every source kind with `decoder` (tests keep
+    /// storyboard sheets off the network).
+    #[cfg(test)]
+    pub(crate) fn set_preview_source_decoder(
+        &self,
+        decoder: impl Fn(&okp_core::seek_preview::PreviewSource, f64) -> Option<Vec<u8>>
+        + Send
+        + 'static,
+    ) {
+        let signal = Arc::clone(&self.shared.signal);
+        let mut state = lock(&self.shared.state);
+        state.preview_worker = crate::seek_details::SessionPreviewWorker::with_source_decoder(
+            Arc::new(move || signal.notify()),
+            decoder,
+            okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn start(
         engine: Box<dyn Engine>,
@@ -913,6 +936,8 @@ impl Session {
                     preview_signal.notify()
                 })),
                 last_observed_source: None,
+                preview_media: None,
+                preview_storyboard: None,
                 karaoke_tracks: Vec::new(),
                 preview_source_generation: 0,
                 screenshots: SessionScreenshots::new(
@@ -1053,6 +1078,7 @@ impl Session {
                             });
                             state.queue.push_once(Event::ReplayCacheChanged {});
                             state.queue.push_once(Event::ChapterFramesChanged {});
+                            state.resync_preview_source();
                         }
                         changed
                     };
@@ -1094,6 +1120,7 @@ impl Session {
                                 state.queue.push_once(Event::ReplayCacheChanged {});
                                 if evicted > 0 {
                                     state.queue.push_once(Event::ChapterFramesChanged {});
+                                    state.resync_preview_source();
                                 }
                                 (prev != *max_bytes, evicted)
                             }
@@ -1144,6 +1171,7 @@ impl Session {
                                 state.queue.push(Event::Notice { text: notice });
                                 state.queue.push_once(Event::ReplayCacheChanged {});
                                 state.queue.push_once(Event::ChapterFramesChanged {});
+                                state.resync_preview_source();
                                 Ok(())
                             }
                             Err(message) => Err(message),
@@ -1787,6 +1815,7 @@ impl Session {
                         state.container_fps,
                         state.ab_loop,
                         state.preview_source_generation,
+                        &state.preview_worker,
                     ),
                 })
             }
@@ -3253,9 +3282,8 @@ impl State {
                     .as_ref()
                     .map(|source| source.location.as_str()),
             );
-            self.preview_source_generation = self
-                .preview_worker
-                .set_media_source(current.source.as_ref());
+            let observed = current.source.clone();
+            self.sync_preview_source(observed.as_ref());
             if current.source.is_none() && self.ab_loop.is_active() {
                 self.ab_loop = AbLoopPoints::default();
             }
@@ -4087,6 +4115,7 @@ impl State {
         }
         self.url_posters.set_private(private);
         self.url_resolver.set_private(private);
+        self.resync_preview_source();
     }
 
     fn sync_url_privacy_with_engine(&mut self, engine: &dyn Engine) {
@@ -4282,11 +4311,82 @@ impl State {
         let PlaylistItem::Url(url) = self.machine.machine().snapshot().source.as_ref()? else {
             return None;
         };
+        self.public_replay_for(url)
+    }
+
+    fn public_replay_for(&self, url: &str) -> Option<PathBuf> {
         if self.url_resolver.account_open(url) || self.resolved_is_live {
             return None;
         }
         let selector = self.url_resolver.replay_format_for(url);
         self.replay_cache.preview_path(url, selector.as_deref())
+    }
+
+    /// Choose where hover frames for `source` come from and tell the worker.
+    fn sync_preview_source(&mut self, source: Option<&MediaSource>) {
+        self.preview_media = source.cloned();
+        self.resync_preview_source();
+    }
+
+    /// A file or a Jellyfin handoff has its own frames. Another stream offers
+    /// the cells of its public YouTube storyboard, else the frames of its
+    /// completed public replay. A Private Session or a guest queue offers
+    /// neither, the same rule as for chapter frames, and leaving it starts
+    /// with an empty sheet cache. A change bumps the preview generation, so a
+    /// frame still being fetched for the previous choice is discarded.
+    fn resync_preview_source(&mut self) {
+        use okp_core::seek_preview::PreviewSource;
+        use okp_core::youtube_storyboard::StoryboardPreview;
+        let preview = self.preview_media.as_ref().and_then(|source| {
+            if source.kind != SourceKind::Url
+                || okp_core::jellyfin::is_direct_play(&source.location)
+            {
+                return crate::seek_details::media_preview_source(source);
+            }
+            if self.history.is_private() || self.playlist.is_guest() || self.resolved_is_live {
+                return None;
+            }
+            if let Some((page, board)) = &self.preview_storyboard
+                && page == &source.location
+            {
+                return Some(PreviewSource::Storyboard(Arc::new(StoryboardPreview::new(
+                    page,
+                    board.clone(),
+                ))));
+            }
+            self.public_replay_for(&source.location)
+                .map(|path| PreviewSource::Replay {
+                    page: source.location.clone(),
+                    path,
+                })
+        });
+        let (generation, changed) = self.preview_worker.set_preview_source(preview);
+        self.preview_source_generation = generation;
+        if changed {
+            self.queue.push_once(Event::SeekDetailsChanged {});
+        }
+    }
+
+    /// Keep the hover storyboard of a public page. The first one stays, so a
+    /// later extractor reply does not reset frames already shown.
+    fn offer_preview_storyboard(
+        &mut self,
+        url: &str,
+        storyboard: Option<&okp_core::youtube_storyboard::Storyboard>,
+    ) {
+        let Some(hover) = storyboard.and_then(okp_core::youtube_storyboard::Storyboard::hover)
+        else {
+            return;
+        };
+        if self
+            .preview_storyboard
+            .as_ref()
+            .is_some_and(|(page, _)| page == url)
+        {
+            return;
+        }
+        self.preview_storyboard = Some((url.to_owned(), hover.clone()));
+        self.resync_preview_source();
     }
 
     fn cancel_handoff_prep(&mut self) {
@@ -4382,6 +4482,7 @@ impl State {
         self.pending_rollback_actions.clear();
         self.pending_commit_handoff = None;
         self.chapter_frames.reset(None);
+        self.preview_storyboard = None;
         self.public_chapter_replay = None;
         self.resolved_engine_url = None;
         self.resolved_title = None;
@@ -4480,12 +4581,17 @@ impl State {
             if let (Some(current), Some(full)) = (&mut self.resolved_youtube, metadata.youtube) {
                 current.update_details(full);
             }
-            if !self.history.is_private()
-                && !self.playlist.is_guest()
-                && metadata.storyboard.is_some()
-            {
-                self.chapter_frames.reset(metadata.storyboard);
-                self.queue.push_once(Event::ChapterFramesChanged {});
+            if !self.history.is_private() && !self.playlist.is_guest() {
+                self.offer_preview_storyboard(&metadata.original_url, metadata.storyboard.as_ref());
+                // A plan for hover alone must not discard visible chapter frames.
+                if metadata
+                    .storyboard
+                    .as_ref()
+                    .is_some_and(okp_core::youtube_storyboard::Storyboard::has_chapter_frames)
+                {
+                    self.chapter_frames.reset(metadata.storyboard);
+                    self.queue.push_once(Event::ChapterFramesChanged {});
+                }
             }
             if !metadata.chapters.is_empty() {
                 engine.apply_resolved_chapters(&metadata.chapters);
@@ -4606,6 +4712,14 @@ impl State {
                 self.resolved_youtube = resolved.youtube.clone();
                 self.resolved_resume_from = completion.resume_from;
                 self.resolved_is_live = resolved.is_live;
+                if !self.history.is_private() && !self.playlist.is_guest() {
+                    self.offer_preview_storyboard(
+                        &completion.original_url,
+                        resolved.storyboard.as_ref(),
+                    );
+                }
+                // A live stream never offers hover frames.
+                self.resync_preview_source();
                 let stream_private =
                     self.history.is_private() || self.playlist.is_guest() || completion.signed_in;
                 let isolated_signed_in =
@@ -5263,6 +5377,7 @@ impl State {
             // once the download has stopped and the file may be available.
             if !self.replay_cache.is_downloading() {
                 self.queue.push_once(Event::ChapterFramesChanged {});
+                self.resync_preview_source();
             }
         }
         self.poll_handoff_prep(isolated);
@@ -6681,9 +6796,11 @@ impl State {
                 });
             }
             self.queue.push_once(Event::ChapterFramesChanged {});
+            self.resync_preview_source();
             self.queue.push_once(Event::ReplayCacheChanged {});
         } else if let Some(cand) = candidate {
             drop(cand);
+            self.resync_preview_source();
         }
 
         let mut preserved = preserved;
@@ -7996,7 +8113,8 @@ impl State {
                 Command::Open { source, .. } => Some(source),
                 _ => None,
             };
-            self.preview_source_generation = self.preview_worker.set_media_source(preview_source);
+            let preview_source = preview_source.cloned();
+            self.sync_preview_source(preview_source.as_ref());
             self.queue.push_once(Event::SeekDetailsChanged {});
         }
         match (outcome, engine_result) {
@@ -11946,6 +12064,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
 
         mod media_information;
         mod playlist;
+        mod seek_preview_storyboard;
         mod youtube_interruptions;
 
         #[test]
