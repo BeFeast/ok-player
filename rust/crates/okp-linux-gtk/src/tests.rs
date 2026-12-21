@@ -3546,7 +3546,7 @@ fn command_lines_with_a_link_become_link_launches_and_others_parse_as_before() {
     assert_eq!(parsed.action, ok_player_uri::Action::Open);
     assert_eq!(
         parsed.target,
-        ok_player_uri::Target::Path("/media/a.mkv".into())
+        ok_player_uri::ParsedTarget::Path(b"/media/a.mkv".to_vec())
     );
     assert_eq!(parsed.start, Some(5.0));
     assert_eq!(link.startup_id.as_deref(), Some("startup-1"));
