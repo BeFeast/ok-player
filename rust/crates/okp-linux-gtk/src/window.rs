@@ -2207,6 +2207,88 @@ unsafe extern "C" {
         mask_return: *mut libc::c_uint,
     ) -> libc::c_int;
     fn XFlush(display: *mut XDisplay) -> libc::c_int;
+    fn XDefaultScreen(display: *mut XDisplay) -> libc::c_int;
+    fn XDisplayWidth(display: *mut XDisplay, screen: libc::c_int) -> libc::c_int;
+    fn XDisplayHeight(display: *mut XDisplay, screen: libc::c_int) -> libc::c_int;
+}
+
+/// How many X11 pixels one GTK application pixel is on this display (#719).
+///
+/// GTK reports its own integer surface scale, but under Xwayland at a fractional desktop
+/// scale that is 1 while the X server works in physical pixels, so a request built from
+/// the GTK scale lands 1/1.5 of the size and position it was meant to be. The X root
+/// window and the monitors GDK reports cover the same desktop, one in X pixels and one in
+/// application pixels, so their ratio is the factor that actually applies. When the two
+/// rectangles disagree between axes (a panned or partially covered root) the ratio says
+/// nothing reliable and the GTK scale is kept.
+pub(crate) fn x11_request_scale(
+    root_size: (i32, i32),
+    monitors_extent: (i32, i32),
+    surface_scale: i32,
+) -> f64 {
+    let fallback = f64::from(surface_scale.max(1));
+    let (root_w, root_h) = root_size;
+    let (logical_w, logical_h) = monitors_extent;
+    if root_w <= 0 || root_h <= 0 || logical_w <= 0 || logical_h <= 0 {
+        return fallback;
+    }
+    let ratio_w = f64::from(root_w) / f64::from(logical_w);
+    let ratio_h = f64::from(root_h) / f64::from(logical_h);
+    if (ratio_w - ratio_h).abs() > 0.02 * ratio_w.max(ratio_h) {
+        return fallback;
+    }
+    let ratio = (ratio_w + ratio_h) / 2.0;
+    if !(1.0..=4.0).contains(&(ratio + 0.01)) || (ratio - fallback).abs() < 0.02 {
+        return fallback;
+    }
+    ratio
+}
+
+/// Convert an application-pixel length to the X11 pixels a request must carry.
+pub(crate) fn to_x11_pixels(value: i32, scale: f64) -> i32 {
+    (f64::from(value) * scale).round() as i32
+}
+
+/// Convert an X11-pixel length back to application pixels.
+pub(crate) fn from_x11_pixels(value: i32, scale: f64) -> i32 {
+    (f64::from(value) / scale).round() as i32
+}
+
+/// The far corner of every monitor GDK reports, in application pixels.
+fn gdk_monitors_extent(display: &gdk::Display) -> (i32, i32) {
+    let monitors = display.monitors();
+    let mut extent = (0, 0);
+    for index in 0..monitors.n_items() {
+        let Some(monitor) = monitors
+            .item(index)
+            .and_then(|item| item.downcast::<gdk::Monitor>().ok())
+        else {
+            continue;
+        };
+        let geometry = monitor.geometry();
+        extent.0 = extent.0.max(geometry.x() + geometry.width());
+        extent.1 = extent.1.max(geometry.y() + geometry.height());
+    }
+    extent
+}
+
+/// The scale an X11 request on `surface` has to use; see [`x11_request_scale`].
+///
+/// # Safety
+/// `xdisplay` must be the live Xlib display behind `display`.
+unsafe fn x11_surface_request_scale(
+    display: &gdk::Display,
+    xdisplay: *mut XDisplay,
+    surface: &gdk::Surface,
+) -> f64 {
+    let screen = unsafe { XDefaultScreen(xdisplay) };
+    let root = unsafe {
+        (
+            XDisplayWidth(xdisplay, screen),
+            XDisplayHeight(xdisplay, screen),
+        )
+    };
+    x11_request_scale(root, gdk_monitors_extent(display), surface.scale_factor())
 }
 
 /// Resize a mapped player toplevel where X11 permits a direct request. Wayland
@@ -2235,11 +2317,12 @@ pub(crate) fn resize_player_window_on_x11(
         if xid == 0 {
             return false;
         }
+        let scale = x11_surface_request_scale(&display, xdisplay, &surface);
         let resized = XResizeWindow(
             xdisplay,
             xid,
-            size.width.max(1) as libc::c_uint,
-            size.height.max(1) as libc::c_uint,
+            to_x11_pixels(size.width, scale).max(1) as libc::c_uint,
+            to_x11_pixels(size.height, scale).max(1) as libc::c_uint,
         );
         XFlush(xdisplay);
         resized != 0
@@ -2256,12 +2339,12 @@ pub(crate) fn current_player_position_on_x11(
         return None;
     }
     let surface = window.surface()?;
-    let scale = surface.scale_factor().max(1);
     unsafe {
         let xdisplay = gdk_x11_display_get_xdisplay(display.to_glib_none().0);
         if xdisplay.is_null() {
             return None;
         }
+        let scale = x11_surface_request_scale(&display, xdisplay, &surface);
         let xid = gdk_x11_surface_get_xid(surface.to_glib_none().0);
         let root = XDefaultRootWindow(xdisplay);
         let mut x = 0;
@@ -2270,8 +2353,8 @@ pub(crate) fn current_player_position_on_x11(
         (xid != 0
             && XTranslateCoordinates(xdisplay, xid, root, 0, 0, &mut x, &mut y, &mut child) != 0)
             .then_some(window_fit::WindowPoint {
-                x: x / scale,
-                y: y / scale,
+                x: from_x11_pixels(x, scale),
+                y: from_x11_pixels(y, scale),
             })
     }
 }
@@ -2286,12 +2369,12 @@ pub(crate) fn current_pointer_position_on_x11(
         return None;
     }
     let surface = window.surface()?;
-    let scale = surface.scale_factor().max(1);
     unsafe {
         let xdisplay = gdk_x11_display_get_xdisplay(display.to_glib_none().0);
         if xdisplay.is_null() {
             return None;
         }
+        let scale = x11_surface_request_scale(&display, xdisplay, &surface);
         let xid = gdk_x11_surface_get_xid(surface.to_glib_none().0);
         let mut root = 0;
         let mut child = 0;
@@ -2313,8 +2396,8 @@ pub(crate) fn current_pointer_position_on_x11(
                 &mut mask,
             ) != 0)
             .then_some(window_fit::WindowPoint {
-                x: root_x / scale,
-                y: root_y / scale,
+                x: from_x11_pixels(root_x, scale),
+                y: from_x11_pixels(root_y, scale),
             })
     }
 }
@@ -2471,15 +2554,17 @@ pub(crate) fn move_resize_player_window_on_x11(
     let Some(surface) = window.surface() else {
         return false;
     };
-    let scale_factor = surface.scale_factor().max(1);
-    let x = position.x.saturating_mul(scale_factor);
-    let y = position.y.saturating_mul(scale_factor);
-
     unsafe {
         let xdisplay = gdk_x11_display_get_xdisplay(display.to_glib_none().0);
         if xdisplay.is_null() {
             return false;
         }
+        // Position and size both travel in X11 pixels; see `x11_request_scale` (#719).
+        let scale = x11_surface_request_scale(&display, xdisplay, &surface);
+        let x = to_x11_pixels(position.x, scale);
+        let y = to_x11_pixels(position.y, scale);
+        let width = to_x11_pixels(size.width, scale).max(1);
+        let height = to_x11_pixels(size.height, scale).max(1);
         let xid = gdk_x11_surface_get_xid(surface.to_glib_none().0);
         if xid == 0 {
             return false;
@@ -2501,8 +2586,8 @@ pub(crate) fn move_resize_player_window_on_x11(
                         (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12),
                         libc::c_long::from(x),
                         libc::c_long::from(y),
-                        libc::c_long::from(size.width),
-                        libc::c_long::from(size.height),
+                        libc::c_long::from(width),
+                        libc::c_long::from(height),
                     ],
                 },
             };
@@ -2516,8 +2601,8 @@ pub(crate) fn move_resize_player_window_on_x11(
                 xid,
                 x,
                 y,
-                size.width.max(1) as libc::c_uint,
-                size.height.max(1) as libc::c_uint,
+                width as libc::c_uint,
+                height as libc::c_uint,
             )
         };
         XFlush(xdisplay);

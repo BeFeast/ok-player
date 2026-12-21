@@ -103,6 +103,34 @@ pub fn companion_content_height(
     content_natural.clamp(floor, cap)
 }
 
+/// The height one companion window has actually presented this session (#719).
+///
+/// The floor [`companion_content_height`] keeps has to be a height that was on screen. A
+/// window opens on a pre-content guess, and seeding the floor from that request would hold
+/// a first page shorter than the guess at a height the reader never saw. This starts at
+/// zero and only ever records heights a fit produced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompanionShownHeight(i32);
+
+impl CompanionShownHeight {
+    /// The tallest height presented so far; zero before the first fit.
+    pub fn get(self) -> i32 {
+        self.0
+    }
+
+    /// Fit `content_natural` inside `work_area_height` and record the result as presented.
+    pub fn fit(
+        &mut self,
+        kind: CompanionWindowKind,
+        content_natural: i32,
+        work_area_height: i32,
+    ) -> i32 {
+        let height = companion_content_height(kind, content_natural, self.0, work_area_height);
+        self.0 = self.0.max(height);
+        height
+    }
+}
+
 /// Whether a companion window's size has stopped being the shell's to choose.
 ///
 /// `applied` is the last size the shell asked for and `observed` is the size the window
@@ -273,5 +301,31 @@ mod tests {
             companion_content_height(CompanionWindowKind::Settings, 900, 900, 600),
             600
         );
+    }
+    #[test]
+    fn a_first_page_shorter_than_the_opening_guess_is_not_held_at_it() {
+        // #719 item 3: the window opens on the 560 px guess before any page exists. That
+        // guess was never presented, so a 520 px first page takes 520, not 560.
+        let guess = companion_window_policy(CompanionWindowKind::Settings)
+            .natural_size
+            .height;
+        assert_eq!(guess, 560);
+        let mut shown = CompanionShownHeight::default();
+        assert_eq!(shown.get(), 0);
+        assert_eq!(shown.fit(CompanionWindowKind::Settings, 520, 1032), 520);
+        assert_eq!(shown.get(), 520);
+    }
+
+    #[test]
+    fn a_presented_height_is_still_the_floor_for_later_pages() {
+        let mut shown = CompanionShownHeight::default();
+        assert_eq!(shown.fit(CompanionWindowKind::Settings, 753, 1032), 753);
+        assert_eq!(shown.fit(CompanionWindowKind::Settings, 520, 1032), 753);
+        assert_eq!(shown.fit(CompanionWindowKind::Settings, 900, 1032), 900);
+        assert_eq!(shown.fit(CompanionWindowKind::Settings, 600, 1032), 900);
+        // A shorter monitor still caps it, and the policy minimum still applies.
+        assert_eq!(shown.fit(CompanionWindowKind::Settings, 600, 600), 600);
+        let mut short = CompanionShownHeight::default();
+        assert_eq!(short.fit(CompanionWindowKind::Settings, 300, 1032), 480);
     }
 }
