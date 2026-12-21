@@ -1368,3 +1368,27 @@ fn a_discarded_queue_does_not_come_back_from_a_write_that_was_still_running() {
         assert!(!pending(saved.root()).exists());
     }
 }
+
+#[test]
+fn an_authorizer_is_asked_whenever_it_arrives_during_the_relaunch() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let document = fs::read(pending(saved.root())).unwrap();
+    // Cover the read, the write-back and the wait that follows them.
+    for step in 0..40 {
+        fs::write(pending(saved.root()), &document).unwrap();
+        let (session, _) = session_at(saved.root());
+        session.dispatch(&Command::RestoreQueue {});
+        std::thread::sleep(Duration::from_micros(step * 250));
+        let (asked, asked_rx) = std::sync::mpsc::channel();
+        session.set_jellyfin_authorizer(Some(Arc::new(move |_| {
+            let _ = asked.send(());
+            None
+        })));
+        assert!(
+            asked_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "never asked when installed after {} us",
+            step * 250
+        );
+    }
+}
