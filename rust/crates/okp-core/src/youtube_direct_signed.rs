@@ -519,7 +519,9 @@ impl DirectSignedPlayer {
                     if stream.title.is_none() {
                         stream.title = next_title;
                     }
-                    adopt_next_chapters(&mut stream, next_chapters);
+                    if stream.chapters.is_empty() && !next_chapters.is_empty() {
+                        stream.chapters = next_chapters;
+                    }
                 }
                 DirectSignedOutcome::Resolved {
                     stream: Box::new(stream),
@@ -1193,19 +1195,6 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-/// Chapters from `/next` arrive after the stream was built. Take them only
-/// when the reply had none, and give them the storyboard's cells (#1129).
-fn adopt_next_chapters(stream: &mut ResolvedUrlStream, chapters: Vec<ResolvedChapter>) {
-    if !stream.chapters.is_empty() || chapters.is_empty() {
-        return;
-    }
-    stream.chapters = chapters;
-    stream.storyboard = stream
-        .storyboard
-        .take()
-        .map(|board| board.with_chapters(&stream.original_url, &stream.chapters, stream.duration));
-}
-
 fn parse_description_chapters(description: &str) -> Vec<ResolvedChapter> {
     let mut parsed: Vec<(f64, String)> = Vec::new();
     for line in description.lines().take(250) {
@@ -1394,9 +1383,7 @@ fn build_resolved_stream(
         .and_then(Value::as_str)
         .and_then(|spec| {
             Storyboard::parse_innertube_spec(original_url, spec, Some(parsed.duration))
-        })
-        // The chapter panel takes its cells from the same grid (#1129).
-        .map(|board| board.with_chapters(original_url, &parsed.chapters, Some(parsed.duration)));
+        });
     ResolvedUrlStream {
         original_url: original_url.to_owned(),
         media_url: video_url,
@@ -1490,83 +1477,6 @@ mod tests {
         );
         assert!(stream.storyboard.is_none());
         assert_eq!(stream.duration, Some(60.0));
-    }
-
-    /// #1129: a fast signed-in open of a video with chapters gives the chapter
-    /// panel storyboard cells, whether the chapters come from the description
-    /// or arrive later from `/next`.
-    #[test]
-    fn signed_reply_chapters_resolve_to_storyboard_cells() {
-        use crate::youtube_storyboard::ChapterFrame;
-        let id = "aqz-KE-bpKQ";
-        let url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
-        let base = "https://i.ytimg.com/sb/aqz-KE-bpKQ/storyboard3_L$L/$N.jpg?sqp=fixture";
-        let video_url = "https://v1.googlevideo.com/videoplayback?itag=137";
-        let audio_url = "https://v2.googlevideo.com/videoplayback?itag=251";
-        let mut reply = json!({
-            "playabilityStatus": { "status": "OK" },
-            "videoDetails": { "videoId": id, "title": "Fixture", "lengthSeconds": "60",
-                "shortDescription": "0:00 Intro\n0:30 Middle" },
-            "streamingData": { "adaptiveFormats": [
-                { "itag": 137, "mimeType": "video/mp4", "url": video_url, "height": 1080 },
-                { "itag": 251, "mimeType": "audio/webm", "url": audio_url }
-            ] },
-            "storyboards": { "playerStoryboardSpecRenderer": {
-                "spec": format!("{base}|160#90#30#5#5#2000#M$M#rs$a1")
-            } }
-        });
-        let build = |reply: &Value| {
-            let parsed = parse_signed_player_reply(reply, id, false).unwrap();
-            build_resolved_stream(
-                url,
-                id,
-                reply,
-                parsed,
-                video_url.to_owned(),
-                audio_url.to_owned(),
-            )
-        };
-        let frames_for = |times: &[f64]| {
-            times
-                .iter()
-                .map(|&time| ChapterFrame {
-                    time,
-                    jpeg: "AA==".to_owned(),
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let stream = build(&reply);
-        assert_eq!(stream.chapters.len(), 2);
-        let board = stream
-            .storyboard
-            .expect("signed reply carries a storyboard");
-        assert!(board.has_chapter_frames());
-        // A cell for each chapter start, and nothing else.
-        assert!(board.missing_frames(&frames_for(&[0.0])).is_some());
-        assert!(board.missing_frames(&frames_for(&[0.0, 30.0])).is_none());
-
-        // Chapters only from `/next`: they arrive after the stream was built.
-        reply["videoDetails"]["shortDescription"] = json!("No chapters here");
-        let mut stream = build(&reply);
-        assert!(stream.chapters.is_empty());
-        assert!(!stream.storyboard.as_ref().unwrap().has_chapter_frames());
-        let next = [0.0, 30.0].map(|start| ResolvedChapter { start, title: None });
-        adopt_next_chapters(&mut stream, next.to_vec());
-        assert_eq!(stream.chapters, next);
-        let board = stream.storyboard.as_ref().unwrap();
-        assert!(board.has_chapter_frames());
-        assert!(board.missing_frames(&frames_for(&[0.0, 30.0])).is_none());
-        assert!(board.hover().is_some());
-
-        // Chapters the reply already had are not replaced by `/next`.
-        let mut stream = build(&reply);
-        stream.chapters = vec![ResolvedChapter {
-            start: 0.0,
-            title: None,
-        }];
-        adopt_next_chapters(&mut stream, next.to_vec());
-        assert_eq!(stream.chapters.len(), 1);
     }
 
     #[cfg(unix)]
