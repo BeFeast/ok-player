@@ -395,7 +395,7 @@ pub(crate) fn open_settings_window_at_page(
         resize_height.fit_to_content();
     });
     auto_height.fit_to_content();
-    connect_settings_geometry_diagnostics(&window, &stack, work_area_height);
+    connect_settings_geometry_diagnostics(&window, &stack);
 
     begin_companion_map_timing(
         &state,
@@ -781,6 +781,11 @@ pub(crate) struct SettingsAutoHeight {
     /// can change while it is open, so each fit re-reads the work area it is actually on.
     opening_work_area_height: i32,
     applied: Cell<window_fit::WindowSize>,
+    /// The tallest height a fit has actually presented this session, zero until the first.
+    ///
+    /// Not inferred from `applied`: before any page exists that holds the policy's guess,
+    /// which was never on screen and must not act as the floor of the first fit (#719).
+    shown_height: Cell<companion_window_core::CompanionShownHeight>,
     taken_over: Cell<bool>,
 }
 
@@ -830,6 +835,7 @@ impl SettingsAutoHeight {
                 width: window.default_width(),
                 height: window.default_height(),
             }),
+            shown_height: Cell::new(Default::default()),
             taken_over: Cell::new(false),
         });
 
@@ -895,15 +901,10 @@ impl SettingsAutoHeight {
         let applied = self.applied.get();
         let width = window.default_width().max(1);
         let (_, natural, _, _) = self.content.measure(gtk::Orientation::Vertical, width);
-        let size = window_fit::WindowSize {
-            width,
-            height: companion_window_core::companion_content_height(
-                CompanionWindowKind::Settings,
-                natural,
-                applied.height,
-                work_area_height,
-            ),
-        };
+        let mut shown = self.shown_height.get();
+        let height = shown.fit(CompanionWindowKind::Settings, natural, work_area_height);
+        self.shown_height.set(shown);
+        let size = window_fit::WindowSize { width, height };
         if size == applied {
             return;
         }
@@ -1712,11 +1713,7 @@ const SETTINGS_GEOMETRY_PROBES: &[(&str, &str)] = &[
 /// Same stream, same grammar and same change-detector shape as the player geometry
 /// diagnostic (#690); a separate `part` namespace because this is a different toplevel and
 /// a harness must never mistake one window's rectangle for the other's.
-pub(crate) fn connect_settings_geometry_diagnostics(
-    window: &gtk::Window,
-    stack: &gtk::Stack,
-    work_area_height: i32,
-) {
+pub(crate) fn connect_settings_geometry_diagnostics(window: &gtk::Window, stack: &gtk::Stack) {
     if env::var_os("OKP_DEBUG_INTERACTIONS").is_none() {
         return;
     }
@@ -1729,7 +1726,7 @@ pub(crate) fn connect_settings_geometry_diagnostics(
         let Some(window) = weak_window.upgrade() else {
             return glib::ControlFlow::Break;
         };
-        let Some(current) = settings_geometry_snapshot(&window, &stack, work_area_height) else {
+        let Some(current) = settings_geometry_snapshot(&window, &stack) else {
             return glib::ControlFlow::Continue;
         };
         let mut previous = previous.borrow_mut();
@@ -1749,11 +1746,13 @@ pub(crate) fn connect_settings_geometry_diagnostics(
 fn settings_geometry_snapshot(
     window: &gtk::Window,
     stack: &gtk::Stack,
-    work_area_height: i32,
 ) -> Option<settings_geometry::SettingsGeometry> {
     if !window.is_mapped() {
         return None;
     }
+    // Per snapshot, from the monitor the window is on now: the same call the height fit
+    // makes, so `work-area-h` is the cap the window was actually fitted to (#719).
+    let work_area_height = settings_window_height_cap(window);
     let width = f64::from(window.width());
     let height = f64::from(window.height());
     if width <= 0.0 || height <= 0.0 {

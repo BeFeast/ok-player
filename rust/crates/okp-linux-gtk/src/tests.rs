@@ -1552,6 +1552,25 @@ fn settings_natural_height_is_capped_inside_the_monitor() {
 }
 
 #[test]
+fn x11_requests_use_the_scale_the_x_server_actually_works_in() {
+    // #719 item 2: Xwayland at 1.5x reports a GTK scale of 1 while the root is physical.
+    let scale = x11_request_scale((2880, 1620), (1920, 1080), 1);
+    assert!((scale - 1.5).abs() < 1e-9, "{scale}");
+    assert_eq!(to_x11_pixels(672, scale), 1008);
+    assert_eq!(to_x11_pixels(760, scale), 1140);
+    assert_eq!(from_x11_pixels(1008, scale), 672);
+    // A plain X11 desktop and an integer GDK_SCALE keep the GTK scale exactly.
+    assert_eq!(x11_request_scale((1920, 1080), (1920, 1080), 1), 1.0);
+    assert_eq!(x11_request_scale((3840, 2160), (1920, 1080), 2), 2.0);
+    // Two heads side by side: the union of the monitors, not one of them.
+    assert_eq!(x11_request_scale((3200, 1080), (3200, 1080), 1), 1.0);
+    // A root the monitors do not describe consistently says nothing reliable.
+    assert_eq!(x11_request_scale((2560, 1080), (1920, 1080), 1), 1.0);
+    assert_eq!(x11_request_scale((0, 0), (1920, 1080), 2), 2.0);
+    assert_eq!(x11_request_scale((1920, 1080), (0, 0), 1), 1.0);
+}
+
+#[test]
 fn the_settings_bottom_band_is_one_measurement_for_both_columns() {
     // The rail's About entry and a page footer are laid out from these numbers, so their
     // rules share a baseline. Their sum is the distance from the bottom of either column
