@@ -6,7 +6,8 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -38,6 +39,15 @@ const EXACT_REVEAL_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// can each stall on a degraded portal, so the deadline covers all of them — otherwise the click
 /// would strand with no feedback and no fallback.
 const PORTAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many reveal workers may be alive at once.
+///
+/// A worker can live for the exact reveal's activation wait plus the whole portal deadline while
+/// holding a session-bus connection and an open descriptor on the media file. Once a newer toast
+/// invalidates it nothing joins it, so repeated clicks on a desktop whose portal never answers
+/// would otherwise pile up threads, connections and descriptors (#658). Past this bound a new
+/// request is refused instead of starting another worker.
+pub(crate) const MAX_IN_FLIGHT_REVEALS: usize = 2;
 
 /// Serial for the portal `handle_token`, which must be unique per request.
 static PORTAL_REQUEST_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -363,7 +373,28 @@ pub(crate) struct FileRevealJobs {
     receiver: mpsc::Receiver<FileRevealJobResult>,
     next_id: Cell<u64>,
     awaited: Cell<Option<u64>>,
+    in_flight: Arc<AtomicUsize>,
     launcher: DesktopFileRevealLauncher,
+}
+
+/// Counts one live reveal worker; dropping it, also on unwind, releases the slot.
+struct InFlightSlot(Arc<AtomicUsize>);
+
+impl InFlightSlot {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < MAX_IN_FLIGHT_REVEALS).then_some(live + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(counter)))
+    }
+}
+
+impl Drop for InFlightSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Default for FileRevealJobs {
@@ -381,38 +412,60 @@ impl FileRevealJobs {
             receiver,
             next_id: Cell::new(0),
             awaited: Cell::new(None),
+            in_flight: Arc::new(AtomicUsize::new(0)),
             launcher,
         }
     }
 
-    pub(crate) fn request(&self, path: PathBuf, purpose: FileRevealPurpose) {
-        drop(self.request_with(path, purpose, self.launcher.clone()));
+    /// Starts a reveal through the desktop launcher. Returns `false` when
+    /// [`MAX_IN_FLIGHT_REVEALS`] workers are still alive and the request was refused.
+    pub(crate) fn request(&self, path: PathBuf, purpose: FileRevealPurpose) -> bool {
+        self.request_with(path, purpose, self.launcher.clone())
+            .is_some()
     }
 
-    /// Starts a reveal on a worker thread and returns its join handle.
+    /// Starts a reveal on a worker thread and returns its join handle, or `None` when
+    /// [`MAX_IN_FLIGHT_REVEALS`] workers are still alive.
     ///
     /// Starting a reveal also makes it the only one whose result will be delivered: whichever
     /// action the user took last owns the feedback, and anything still in flight from before is
-    /// dropped. The handle lets tests order a slow reveal against a newer one deterministically;
-    /// the player drops it and collects results through [`FileRevealJobs::drain`].
+    /// dropped. A refused request changes nothing: the reveal already awaited stays awaited.
+    /// The handle lets tests order a slow reveal against a newer one deterministically; the
+    /// player drops it, collects results through [`FileRevealJobs::drain`], and relies on the
+    /// in-flight bound rather than on joining to keep detached workers finite.
     pub(crate) fn request_with<L>(
         &self,
         path: PathBuf,
         purpose: FileRevealPurpose,
         launcher: L,
-    ) -> thread::JoinHandle<()>
+    ) -> Option<thread::JoinHandle<()>>
     where
         L: FileRevealLauncher + Send + 'static,
     {
+        let slot = InFlightSlot::acquire(&self.in_flight)?;
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1));
         self.awaited.set(Some(id));
         let ticket = FileRevealTicket { id, purpose };
         let sender = self.sender.clone();
-        thread::spawn(move || {
+        Some(thread::spawn(move || {
+            let _slot = slot;
             let result = reveal_file_with(&path, &launcher);
             let _ = sender.send(FileRevealJobResult { ticket, result });
-        })
+        }))
+    }
+
+    /// Whether a reveal the user is waiting on has not reported back yet.
+    ///
+    /// The toast that offered the reveal stays up while this holds, so feedback never arrives
+    /// after the surface the user clicked has gone (#658).
+    pub(crate) fn is_awaiting(&self) -> bool {
+        self.awaited.get().is_some()
+    }
+
+    /// Reveal workers currently alive, awaited or not.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
     }
 
     /// Drops every in-flight reveal, because the toast that would show its feedback is gone.
@@ -1132,6 +1185,7 @@ mod tests {
         let (_directory, path) = existing_file("frame.png");
 
         jobs.request_with(path, FileRevealPurpose::Screenshot, ImmediateLauncher)
+            .expect("reveal started")
             .join()
             .expect("reveal worker");
 
@@ -1148,7 +1202,9 @@ mod tests {
         let (release, launcher) = gated();
 
         // The user reveals a screenshot; the launcher has not returned yet.
-        let pending = jobs.request_with(path, FileRevealPurpose::Screenshot, launcher);
+        let pending = jobs
+            .request_with(path, FileRevealPurpose::Screenshot, launcher)
+            .expect("reveal started");
 
         // A newer screenshot is saved and takes over the toast.
         jobs.invalidate();
@@ -1171,10 +1227,13 @@ mod tests {
         let (release, launcher) = gated();
 
         // The saved-path button starts a reveal that has not returned yet.
-        let pending = jobs.request_with(first, FileRevealPurpose::Screenshot, launcher);
+        let pending = jobs
+            .request_with(first, FileRevealPurpose::Screenshot, launcher)
+            .expect("reveal started");
 
         // The user then invokes the media-location command, without any toast change in between.
         jobs.request_with(second, FileRevealPurpose::MediaLocation, ImmediateLauncher)
+            .expect("newer reveal started")
             .join()
             .expect("newer reveal worker");
 
@@ -1188,5 +1247,94 @@ mod tests {
             "only the reveal the user started last may report back"
         );
         assert_eq!(delivered[0].purpose(), FileRevealPurpose::MediaLocation);
+    }
+
+    #[test]
+    fn a_pending_reveal_is_awaited_until_it_reports_back() {
+        let jobs = FileRevealJobs::default();
+        let (_directory, path) = existing_file("frame.png");
+        let (release, launcher) = gated();
+        assert!(!jobs.is_awaiting());
+
+        let pending = jobs
+            .request_with(path, FileRevealPurpose::Screenshot, launcher)
+            .expect("reveal started");
+        assert!(
+            jobs.is_awaiting(),
+            "the toast must be held open while the reveal it offered is in flight"
+        );
+        assert!(jobs.drain().is_empty());
+        assert!(jobs.is_awaiting(), "nothing reported back yet");
+
+        release.send(()).expect("release the pending reveal");
+        pending.join().expect("reveal worker");
+        assert_eq!(jobs.drain().len(), 1);
+        assert!(
+            !jobs.is_awaiting(),
+            "once the result is delivered the toast may hide again"
+        );
+    }
+
+    #[test]
+    fn an_invalidated_reveal_no_longer_holds_the_toast() {
+        let jobs = FileRevealJobs::default();
+        let (_directory, path) = existing_file("frame.png");
+        let (release, launcher) = gated();
+
+        let pending = jobs
+            .request_with(path, FileRevealPurpose::Screenshot, launcher)
+            .expect("reveal started");
+        jobs.invalidate();
+        assert!(!jobs.is_awaiting());
+
+        release.send(()).expect("release the pending reveal");
+        pending.join().expect("reveal worker");
+    }
+
+    #[test]
+    fn reveal_workers_are_bounded_while_the_desktop_does_not_answer() {
+        let jobs = FileRevealJobs::default();
+        let (_directory, path) = existing_file("frame.png");
+        let mut releases = Vec::new();
+        let mut pending = Vec::new();
+
+        // Every click starts a worker that the silent portal keeps alive.
+        for _ in 0..MAX_IN_FLIGHT_REVEALS {
+            let (release, launcher) = gated();
+            releases.push(release);
+            pending.push(
+                jobs.request_with(path.clone(), FileRevealPurpose::Screenshot, launcher)
+                    .expect("reveal under the bound starts"),
+            );
+            // A newer toast orphans it, as a fresh screenshot would.
+            jobs.invalidate();
+        }
+        assert_eq!(jobs.in_flight(), MAX_IN_FLIGHT_REVEALS);
+
+        let (_unused_release, launcher) = gated();
+        assert!(
+            jobs.request_with(path.clone(), FileRevealPurpose::Screenshot, launcher)
+                .is_none(),
+            "a request past the bound must not start another worker"
+        );
+        assert_eq!(jobs.in_flight(), MAX_IN_FLIGHT_REVEALS);
+        assert!(!jobs.is_awaiting(), "a refused request awaits nothing");
+
+        // One worker finishes and frees its slot, also releasing its bus connection and fd.
+        releases.remove(0).send(()).expect("release one reveal");
+        pending.remove(0).join().expect("released reveal worker");
+        assert_eq!(jobs.in_flight(), MAX_IN_FLIGHT_REVEALS - 1);
+        let started = jobs
+            .request_with(path, FileRevealPurpose::Screenshot, ImmediateLauncher)
+            .expect("a freed slot takes the next reveal");
+        started.join().expect("reveal worker");
+
+        for release in releases {
+            release.send(()).expect("release the remaining reveals");
+        }
+        for worker in pending {
+            worker.join().expect("remaining reveal worker");
+        }
+        assert_eq!(jobs.in_flight(), 0);
     }
 }

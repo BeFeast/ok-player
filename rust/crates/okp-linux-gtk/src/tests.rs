@@ -10168,13 +10168,16 @@ fn a_notice_shown_while_a_reveal_is_pending_keeps_its_text() {
 
         // The user asks for a reveal; the launcher has not returned yet.
         let (release, gate) = mpsc::channel();
-        let pending = toast.reveal_jobs.request_with(
-            path,
-            FileRevealPurpose::Screenshot,
-            GatedRevealLauncher {
-                gate: Mutex::new(gate),
-            },
-        );
+        let pending = toast
+            .reveal_jobs
+            .request_with(
+                path,
+                FileRevealPurpose::Screenshot,
+                GatedRevealLauncher {
+                    gate: Mutex::new(gate),
+                },
+            )
+            .expect("reveal started");
 
         // A diagnostic the user has to read takes over the toast.
         toast.show_notice("Hardware decoding is unavailable");
@@ -10189,6 +10192,49 @@ fn a_notice_shown_while_a_reveal_is_pending_keeps_its_text() {
             "Hardware decoding is unavailable",
             "a reveal completion must not replace a notice the user is reading"
         );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_saved_screenshot_toast_stays_up_while_its_reveal_is_in_flight() {
+    on_gtk_thread(|| {
+        let toast = StatusToast::new();
+        let root = unique_temp_dir("okp-toast-reveal-hold");
+        let path = root.path().join("frame.png");
+        fs::write(&path, b"frame").expect("test screenshot");
+        toast.show_saved_screenshot(&path);
+
+        // The user clicks the saved path; the desktop takes longer than the toast's dwell.
+        let (release, gate) = mpsc::channel();
+        let pending = toast
+            .reveal_jobs
+            .request_with(
+                path,
+                FileRevealPurpose::Screenshot,
+                GatedRevealLauncher {
+                    gate: Mutex::new(gate),
+                },
+            )
+            .expect("reveal started");
+
+        let context = glib::MainContext::default();
+        let past_dwell = Instant::now() + INTERACTIVE_TOAST_DWELL + Duration::from_millis(700);
+        while Instant::now() < past_dwell {
+            while context.iteration(false) {}
+            toast.drain_file_reveal_jobs();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            toast.revealer.reveals_child(),
+            "the toast the user clicked must stay up while the reveal it offered is in flight"
+        );
+        assert_eq!(toast.label.text(), "Saved to");
+
+        release.send(()).expect("release the pending reveal");
+        pending.join().expect("pending reveal worker");
+        assert_eq!(pump_reveal_feedback(&toast), "Opened file location");
+        assert!(toast.revealer.reveals_child());
     });
 }
 

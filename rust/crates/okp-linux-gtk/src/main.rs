@@ -2158,7 +2158,11 @@ impl StatusToast {
                 return;
             };
             button.set_sensitive(false);
-            clicked_jobs.request(path, FileRevealPurpose::Screenshot);
+            if !clicked_jobs.request(path, FileRevealPurpose::Screenshot) {
+                // Earlier reveals are still waiting on the desktop; starting another would only
+                // add a worker. The click stays available once one of them returns.
+                button.set_sensitive(true);
+            }
         });
 
         // The thumbnail is the same target as the path: a click on it reveals the saved file.
@@ -2277,8 +2281,16 @@ impl StatusToast {
         let revealer = self.revealer.clone();
         let path_button = self.path_button.clone();
         let reveal_path = Rc::clone(&self.reveal_path);
+        let reveal_jobs = Rc::clone(&self.reveal_jobs);
         let hide_source = Rc::clone(&self.hide_source);
         let source_id = glib::timeout_add_local(dwell, move || {
+            // The reveal the user started from this toast can take longer than the dwell (the
+            // portal deadline alone is longer). Hiding now would make the click look like it did
+            // nothing and then open a folder from nowhere, so the toast stays until the result
+            // replaces it (#658). Every reveal is bounded by its own deadlines.
+            if reveal_jobs.is_awaiting() {
+                return glib::ControlFlow::Continue;
+            }
             revealer.set_reveal_child(false);
             revealer.set_can_target(false);
             revealer.set_sensitive(false);
@@ -2292,8 +2304,13 @@ impl StatusToast {
 
     fn request_file_reveal(&self, path: PathBuf) {
         self.path_button.set_sensitive(false);
-        self.reveal_jobs
-            .request(path, FileRevealPurpose::MediaLocation);
+        if !self
+            .reveal_jobs
+            .request(path, FileRevealPurpose::MediaLocation)
+        {
+            self.path_button.set_sensitive(true);
+            self.show("Still opening a file location");
+        }
     }
 
     fn drain_file_reveal_jobs(&self) {
