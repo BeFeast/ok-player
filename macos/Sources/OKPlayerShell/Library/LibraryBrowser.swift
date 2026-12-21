@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 struct LibraryBrowser: View {
@@ -34,6 +35,7 @@ struct LibraryBrowser: View {
                 .onChange(of: chrome.local) { _, active in if active { catalog.refreshHistory() } }
             }
         }
+        .environment(\.browserFindRequests, chrome.findRequests.eraseToAnyPublisher())
     }
 }
 
@@ -133,6 +135,22 @@ extension PlayerApp {
 }
 
 extension BrowserChrome {
+    @MainActor func findInPage(in window: NSWindow) {
+        if !searching, let destination {
+            if destination == .history, let field = historyField, field.window === window,
+               !field.isHiddenOrHasHiddenAncestor,
+               field.currentEditor() != nil || window.makeFirstResponder(field),
+               let editor = field.currentEditor() {
+                editor.selectAll(nil)
+                return
+            }
+            let request = BrowserFindRequest(destination: destination, window: window)
+            findRequests.send(request)
+            if request.handled { return }
+        }
+        find()
+    }
+
     /// A second Find belongs to the open popover. Rebuilding the search would
     /// replace its history model and leave the existing query without results.
     @MainActor func presentSearch(_ makeView: () -> AnyView) {

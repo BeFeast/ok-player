@@ -1080,6 +1080,20 @@ pub enum VersionClaim {
     NotApplicable,
 }
 
+impl VersionClaim {
+    /// Short build-status label for diagnostics: "Up to date" only after a
+    /// check found the running build current, "Update available: <v>" when a
+    /// newer one is known, otherwise "Not checked" (or the dev-build note).
+    pub fn build_status_label(&self) -> String {
+        match self {
+            VersionClaim::Current => "Up to date".to_owned(),
+            VersionClaim::Superseded { newer } => format!("Update available: {newer}"),
+            VersionClaim::Unknown => "Not checked".to_owned(),
+            VersionClaim::NotApplicable => "Updates disabled".to_owned(),
+        }
+    }
+}
+
 /// The single action a surface may offer for the current state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UpdateAction {
@@ -4522,6 +4536,26 @@ mod tests {
             );
             assert_eq!(life.describe().claim, VersionClaim::NotApplicable);
         });
+    }
+
+    #[test]
+    fn build_status_label_claims_current_only_after_a_check() {
+        let fresh = UpdateLifecycle::new(InstallKind::AppImage, "1.0.0");
+        assert_eq!(fresh.describe().claim.build_status_label(), "Not checked");
+
+        let mut none = UpdateLifecycle::new(InstallKind::AppImage, "1.0.0");
+        none.start_check().unwrap();
+        none.check_found_none().unwrap();
+        assert_eq!(none.describe().claim.build_status_label(), "Up to date");
+
+        assert_eq!(
+            VersionClaim::Superseded {
+                newer: "1.1.0".into()
+            }
+            .build_status_label(),
+            "Update available: 1.1.0"
+        );
+        assert_eq!(VersionClaim::Unknown.build_status_label(), "Not checked");
     }
 
     /// Invariant: the About surface and the Updates surface read one state, so

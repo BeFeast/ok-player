@@ -81,6 +81,13 @@ impl Viewing {
         visibility.playlist_scope(self.identity.as_deref().filter(|_| !self.private)?)
     }
 
+    /// An opaque key for this account's display preferences, such as a
+    /// library's order. A private session has none, so it persists nothing.
+    pub(super) fn preference_profile(&self) -> Option<String> {
+        let identity = self.identity.as_deref().filter(|_| !self.private)?;
+        Some(digest(&format!("display-preferences\0{identity}")))
+    }
+
     pub(super) fn reset(&mut self) {
         // Keep the worker's cancellation handle and failed opt-outs across a
         // sign-out. Every playback grant and all viewing data are discarded.

@@ -146,6 +146,8 @@ struct State {
     /// The engine's pause flag as last observed. Pause is applied optimistically
     /// on dispatch, so only a change in the engine's report may override it.
     observed_paused: Option<bool>,
+    /// Whether the engine holds the audio device through seeks (#1187).
+    audio_device_hold: okp_core::audio_device_hold::AudioDeviceHold,
     /// libmpv's mute flag as last observed. Mute is engine-global and applied
     /// optimistically on dispatch, so, like pause, only a change in the
     /// engine's report may override it. The first report carries a mute the
@@ -807,6 +809,7 @@ impl Session {
                 queue: Coalescer::new(),
                 armed: true,
                 observed_paused: None,
+                audio_device_hold: okp_core::audio_device_hold::AudioDeviceHold::new(),
                 observed_mute: None,
                 audio_metadata: None,
                 audio,
@@ -7372,7 +7375,8 @@ impl State {
             let url_resolver = &mut self.url_resolver;
             let replay_cache = &mut self.replay_cache;
             let isolated_po_tokens = &self.isolated_po_token_video_ids;
-            machine.dispatch(&core, |resolved, request_id| match &*command {
+            let audio_device_hold = &mut self.audio_device_hold;
+            let mut forward = |resolved: &PlayerCommand, request_id| match &*command {
                 Command::Open {
                     source:
                         MediaSource {
@@ -7612,6 +7616,20 @@ impl State {
                 _ => engine
                     .forward(&command, request_id)
                     .map(|entry| load = entry),
+            };
+            machine.dispatch(&core, |resolved, request_id| {
+                // Take the device back while the output is still silent, before
+                // the resume or the open that starts playing reaches the engine.
+                // An open that restores a paused position leaves the device alone.
+                let starts_playing = match resolved {
+                    PlayerCommand::SetPaused(paused) => !paused,
+                    PlayerCommand::Open(_) => !paused,
+                    _ => false,
+                };
+                if starts_playing && let Some(held) = audio_device_hold.before_playing() {
+                    let _ = engine.set_audio_device_hold(held);
+                }
+                forward(resolved, request_id)
             })
         };
         if let CommandOutcome::Accepted { .. } = outcome
@@ -9078,6 +9096,12 @@ impl State {
                     playback.paused,
                 )));
         }
+        // Release the audio device once playback has settled paused, so a paused
+        // player does not keep the output running (#1187).
+        let settling = self.machine.machine().pause_request().is_some();
+        if let Some(held) = self.audio_device_hold.observe(playback.paused, settling) {
+            let _ = engine.set_audio_device_hold(held);
+        }
         self.machine
             .apply_event(PlayerEvent::Property(PropertyChange::SubtitleDelay(
                 observation.subtitle_delay,
@@ -9434,6 +9458,9 @@ mod tests {
         staged_selection_poll: Mutex<Option<StagedSelectionPoll>>,
         staged_aborted: AtomicUsize,
         staged_commits: Mutex<Vec<LocalHandoffLoad>>,
+        /// Each audio device hold the session applied, with how many commands
+        /// had been forwarded before it.
+        device_holds: Mutex<Vec<(bool, usize)>>,
     }
 
     impl FakeState {
@@ -9476,6 +9503,12 @@ mod tests {
     struct FakeEngine(Arc<FakeState>);
 
     impl Engine for FakeEngine {
+        fn set_audio_device_hold(&self, held: bool) -> Result<(), String> {
+            let forwarded = lock(&self.0.forwarded).len();
+            lock(&self.0.device_holds).push((held, forwarded));
+            Ok(())
+        }
+
         fn forward(&self, command: &Command, request_id: u64) -> Result<Option<i64>, String> {
             lock(&self.0.forwarded).push((command.clone(), request_id));
             if let Some(message) = lock(&self.0.refuse_with).take() {
@@ -11185,6 +11218,7 @@ mod tests {
         }
     }
 
+    mod audio_device_hold;
     mod audio_settings;
     /// Chapters and persistent bookmarks through the session.
     mod chapters;
@@ -12477,9 +12511,42 @@ exit 1"#,
                     }
                 }
             }
-            // The Copy details reason carries the same sanitized text.
-            assert!(!age.detail.contains("SAPISIDsecret1"), "{age:?}");
-            assert!(age.detail.contains("Cookie: [redacted]"), "{age:?}");
+            // The on-screen card message carries the sanitized resolver line (#1251),
+            // while Copy details stays shareable without URLs, IDs, or resolver text (#1312).
+            assert!(age.message.contains("Cookie: [redacted]"), "{age:?}");
+            assert_eq!(
+                gone.source.location,
+                "https://www.youtube.com/watch?v=gone000001"
+            );
+            assert_eq!(
+                age.source.location,
+                "https://www.youtube.com/watch?v=agegate001"
+            );
+            assert_eq!(
+                gone.detail,
+                "OK Player could not open the stream.\nSource: Network stream\nReason: This link does not point to a playable video stream."
+            );
+            assert_eq!(
+                age.detail,
+                "OK Player could not open the stream.\nSource: Network stream\nReason: This site only plays this link for a signed-in account."
+            );
+            for card in [&gone, &age] {
+                for leaked in [
+                    "SAPISIDsecret1",
+                    "Cookie:",
+                    "yt-dlp:",
+                    "gone000001",
+                    "agegate001",
+                    "https://",
+                    "sharetracker",
+                    "MnNlY3JldA",
+                ] {
+                    assert!(
+                        !card.detail.contains(leaked),
+                        "{leaked} leaked into {card:?}"
+                    );
+                }
+            }
         }
 
         #[test]

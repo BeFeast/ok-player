@@ -434,6 +434,17 @@ void okp_wayland_video_position(struct okp_wayland_video_plane *plane, int x, in
     wl_surface_commit(plane->content);
 }
 
+/* GTK thread only. mpv's DMA-BUF output adds its subsurface to `content`
+ * when its video output starts, and adding a subsurface is double-buffered
+ * on the parent: it is not shown until `content` commits again. The only
+ * other commits of `content` follow GTK surface layout, which is usually
+ * over by the time a cold launch's VO starts, so that launch kept a mapped
+ * window with no video (#771). Commit after every VO (re)configuration. */
+void okp_wayland_video_commit_parent(struct okp_wayland_video_plane *plane) {
+    wl_surface_commit(plane->content);
+    wl_display_flush(plane->display);
+}
+
 static void remove_pending_feedback(struct pending_feedback *pending) {
     struct pending_feedback **cursor = &pending->plane->pending_feedback;
     while (*cursor != NULL) {
