@@ -10,6 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use image::{DynamicImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
 use crate::time_code;
@@ -216,6 +217,24 @@ pub fn project_hover(
     }
 }
 
+/// Scale one preview cell into the canonical 160×90 BGRx surface, centred on
+/// black when its aspect differs (a portrait or 4:3 storyboard, for example).
+#[must_use]
+pub fn bgrx_thumbnail(cell: &DynamicImage) -> Vec<u8> {
+    let (width, height) = (PREVIEW_THUMB_WIDTH, PREVIEW_THUMB_HEIGHT);
+    let cell = cell
+        .resize(width as u32, height as u32, FilterType::Triangle)
+        .into_rgb8();
+    let x0 = (width - cell.width() as usize) / 2;
+    let y0 = (height - cell.height() as usize) / 2;
+    let mut pixels = vec![0; width * height * 4];
+    for (x, y, rgb) in cell.enumerate_pixels() {
+        let offset = ((y0 + y as usize) * width + x0 + x as usize) * 4;
+        pixels[offset..offset + 3].copy_from_slice(&[rgb[2], rgb[1], rgb[0]]);
+    }
+    pixels
+}
+
 /// An opaque, one-shot Jellyfin handoff must never be opened as a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewSource {
@@ -227,6 +246,9 @@ pub enum PreviewSource {
         timeline: Arc<StoryboardTimeline>,
         private: bool,
     },
+    /// The completed public replay of a stream, decoded like a local file
+    /// while the stream keeps its own identity (#1357).
+    Replay(PathBuf),
 }
 
 /// One scheduled thumbnail decode job bound to a source `generation`.
@@ -318,7 +340,7 @@ impl PreviewScheduler {
 
     pub fn source_path(&self) -> Option<&Path> {
         match self.source.as_ref()? {
-            PreviewSource::Local(path) => Some(path),
+            PreviewSource::Local(path) | PreviewSource::Replay(path) => Some(path),
             PreviewSource::Jellyfin(_) | PreviewSource::Storyboard { .. } => None,
         }
     }
@@ -451,7 +473,10 @@ impl PreviewScheduler {
                     evicted = Some(oldest);
                 }
             }
-        } else if matches!(self.source, Some(PreviewSource::Local(_))) {
+        } else if matches!(
+            self.source,
+            Some(PreviewSource::Local(_) | PreviewSource::Replay(_))
+        ) {
             // A network failure is transient. The Trickplay source owns
             // its retry timer, so do not poison a tile for this entire film.
             if self.failed.len() == self.capacity {
