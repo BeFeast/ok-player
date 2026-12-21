@@ -122,7 +122,7 @@ impl Original {
 }
 
 pub fn initial_tracks(location: &str) -> Vec<(&'static str, String)> {
-    if saved::is_music(location) {
+    if saved::is_music(location) || music::song(location).is_some() {
         return vec![("vid", "no".into())];
     }
     pending()
@@ -173,7 +173,18 @@ pub fn direct_play_title(location: &str) -> Option<String> {
     if !is_direct_play(location) {
         return None;
     }
-    saved::title(location).or_else(|| pending().get(location).map(|entry| entry.title.clone()))
+    music::song(location)
+        .map(|song| song.title)
+        .or_else(|| saved::title(location))
+        .or_else(|| pending().get(location).map(|entry| entry.title.clone()))
+}
+
+pub fn queued_music_track(location: &str) -> Option<String> {
+    Some(music::song(location)?.item.simple().to_string())
+}
+
+pub fn queued_music_album(location: &str) -> Option<String> {
+    Some(music::song(location)?.album.simple().to_string())
 }
 
 pub(super) fn has_pending_preview(location: &str) -> bool {
@@ -572,7 +583,7 @@ impl DirectStream {
         }
         // Resolve a saved edition only when the decoder reaches that row.
         // Never hold the registry or handoff locks during network access.
-        let saved = saved::open(location);
+        let saved = music::open(location).or_else(|| saved::open(location));
         // Publish the preview lease before releasing the handoff lock. A
         // concurrent capability query sees either the pending or the open item.
         let mut handoffs = pending();

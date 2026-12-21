@@ -47,10 +47,23 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OKP_UPDATE_SOURCE_SHA");
     println!("cargo:rerun-if-env-changed=OKP_FEDORA_RPM");
     watch_git_head();
+    // A new tag changes a development build's version.
+    for tags in ["refs/tags", "packed-refs"] {
+        if let Some(path) = git_path(tags) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 
+    // A packaged build names its version. A development build takes the release line of
+    // the nearest `v<major>.<minor>.<patch>` tag, the way the macOS Info.plist does, and
+    // without tags (a shallow clone, a source tarball) the crate version.
     let version = env::var("OKP_BUILD_VERSION")
-        .or_else(|_| env::var("CARGO_PKG_VERSION"))
-        .unwrap_or_else(|_| "0.0.0-dev".to_owned());
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(nearest_release_tag)
+        .or_else(|| env::var("CARGO_PKG_VERSION").ok())
+        .unwrap_or_else(|| "0.0.0-dev".to_owned());
     println!("cargo:rustc-env=OKP_BUILD_VERSION={version}");
 
     let package_kind = env::var("OKP_PACKAGE_KIND").unwrap_or_else(|_| "development".to_owned());
@@ -125,6 +138,30 @@ fn watch_git_head() {
             }
         }
     }
+}
+
+/// `0.11.0` for a nearest tag `v0.11.0-beta.1`: the release line, without the prerelease.
+fn nearest_release_tag() -> Option<String> {
+    let tag = git_output(&["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"])?;
+    release_line(&tag)
+}
+
+fn release_line(tag: &str) -> Option<String> {
+    let core = tag.strip_prefix('v')?.split(['-', '+']).next()?;
+    let parts: Vec<&str> = core.split('.').collect();
+    (parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+    .then(|| {
+        parts
+            .iter()
+            .map(|part| part.parse::<u64>().map(|n| n.to_string()))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+            .map(|parts| parts.join("."))
+    })
+    .flatten()
 }
 
 fn git_path(name: &str) -> Option<PathBuf> {

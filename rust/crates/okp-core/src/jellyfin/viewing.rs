@@ -345,7 +345,7 @@ impl store::Profile {
         if !visibility.permits(row) {
             return None;
         }
-        let mut item = discover::project(row, true)?;
+        let mut item = discover::project(row, true, visibility)?;
         let remote = item["lastPlayed"].as_u64().unwrap_or(0);
         if let Some(local) = self.latest(id).filter(|m| m.when >= remote) {
             item["lastPlayed"] = local.when.into();
@@ -418,7 +418,7 @@ impl store::Profile {
             {
                 continue;
             }
-            let Some(mut next) = discover::project(row, true) else {
+            let Some(mut next) = discover::project(row, true, visibility) else {
                 continue;
             };
             self.identify(&mut next, id, Some(parent));
@@ -511,7 +511,8 @@ impl Viewing {
         if !visibility.permits(next) {
             return Ok(json!({"items":[]}));
         }
-        let mut projected = discover::project(next, true).ok_or(Failure::InvalidReply)?;
+        let mut projected =
+            discover::project(next, true, visibility).ok_or(Failure::InvalidReply)?;
         profile.identify(&mut projected, next_id, Some(series));
         projected["nextEpisode"] = true.into();
         projected["lastPlayed"] = mark.when.into();

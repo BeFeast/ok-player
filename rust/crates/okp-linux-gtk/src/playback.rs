@@ -961,6 +961,9 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     state.private_session = enabled;
+    if let Some(view) = state.youtube.upgrade() {
+        view.set_private(enabled);
+    }
     state.history.set_private(enabled);
     state.karaoke.set_private(enabled);
     state.url_resolver.set_private(enabled);

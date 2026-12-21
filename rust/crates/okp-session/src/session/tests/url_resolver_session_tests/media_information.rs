@@ -51,7 +51,7 @@ fn youtube_media_information_follows_the_current_load_without_resolving_again() 
         tmp.path(),
         r#"echo 1 >> "$0.calls"
 case "$*" in
-  *fixture0001*) printf '%s\n' '{"id":"fixture0001","title":"First","description":"  First line\n\n第二行  ","url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
+  *fixture0001*) printf '%s\n' '{"id":"fixture0001","title":"First","description":"  First line\n\n第二行  ","channel":"Fixture Channel","upload_date":"20261220","view_count":1234567,"like_count":890,"categories":["Music"],"tags":["live","encore"],"url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
   *) printf '%s\n' '{"id":"fixture0002","description":"  ","url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
 esac"#,
     );
@@ -115,12 +115,29 @@ esac"#,
 fn replay_uses_only_the_current_public_videos_cached_description() {
     use okp_core::media_download::{DownloadJobId, DownloadedMedia};
     use okp_core::replay_cache::ReplayCache;
+    use okp_core::replay_handoff::{
+        CachedMediaMetadata, TrackDescriptor, compute_content_fingerprint,
+    };
 
     let tmp = TestDir::new();
     let first = "https://www.youtube.com/watch?v=fixture0001";
     let second = "https://www.youtube.com/watch?v=fixture0002";
     let cache = ReplayCache::open(tmp.path().join("replay-cache"), 1024 * 1024).unwrap();
-    for (job, url) in [(1, first), (2, second)] {
+    let mut wav = Vec::with_capacity(44 + 16000);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&16036u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&8000u32.to_le_bytes());
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.resize(44 + 16000, 0);
+    for (job, url, vid) in [(1, first, "fixture0001"), (2, second, "fixture0002")] {
         let selector = url_resolver::select_ytdl_format(url, []);
         let staging = cache
             .begin_download_for_format(url, DownloadJobId(job), Some(&selector))
@@ -128,10 +145,32 @@ fn replay_uses_only_the_current_public_videos_cached_description() {
         let path = staging
             .download_target()
             .staging_directory
-            .join("media.mp4");
-        fs::write(&path, b"video").unwrap();
+            .join("media.wav");
+        fs::write(&path, &wav).unwrap();
+        let fp = compute_content_fingerprint(&path).unwrap();
+        let meta = CachedMediaMetadata {
+            video_id: Some(vid.to_owned()),
+            duration_ms: Some(1000),
+            verified_duration_ms: Some(1000),
+            has_video: Some(false),
+            has_audio: Some(true),
+            container_verified: true,
+            audio_tracks: vec![TrackDescriptor {
+                id: 1,
+                lang: Some("eng".to_owned()),
+                ..Default::default()
+            }],
+            availability: Some("public".to_owned()),
+            ..CachedMediaMetadata::default()
+        };
         cache
-            .complete_download(staging, DownloadedMedia::new(path, 5).unwrap(), 1)
+            .complete_download_with_metadata(
+                staging,
+                DownloadedMedia::new(path, wav.len() as u64).unwrap(),
+                1,
+                Some(fp),
+                Some(meta),
+            )
             .unwrap();
     }
     drop(cache);
@@ -151,7 +190,7 @@ fn replay_uses_only_the_current_public_videos_cached_description() {
         write_fake_yt_dlp(
             tmp.path(),
             r#"echo 1 >> "$0.calls"
-echo '{"id":"fixture0001","description":"First video","url":"http://127.0.0.1:9/video.mp4?sig=private"}'"#,
+echo '{"id":"fixture0001","description":"First video","uploader":"First channel","view_count":42,"url":"http://127.0.0.1:9/video.mp4?sig=private"}'"#,
         ),
     );
     let play = |action, entry| {
@@ -195,14 +234,21 @@ echo '{"id":"fixture0001","description":"First video","url":"http://127.0.0.1:9/
     assert!(session.test_prefetching_url(first));
     play(PlaylistAction::Next {}, 2);
     assert_eq!(video()["description"], "First video");
+    assert_eq!(video()["channel"], "First channel");
+    assert_eq!(video()["view_count"], 42);
     assert!(!session.test_prefetching_url(second));
     play(PlaylistAction::Next {}, 3);
     assert_eq!(video()["page_url"], second);
     assert!(video()["description"].is_null());
+    assert!(
+        video()["channel"].is_null(),
+        "no facts carry over to another video"
+    );
     play(PlaylistAction::Previous {}, 4);
     assert_eq!(lock(&engine.resolved_opens).len(), 1);
     assert_eq!(video()["page_url"], first);
     assert_eq!(video()["description"], "First video");
+    assert_eq!(video()["channel"], "First channel");
     for enabled in [true, false] {
         session.dispatch(&Command::History {
             action: HistoryAction::SetPrivate { enabled },

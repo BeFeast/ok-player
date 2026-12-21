@@ -94,6 +94,10 @@ pub(crate) fn begin_companion_map_timing(
         }));
 }
 
+/// The narrowest a Settings window can be tiled: the 440 px column the shell is designed
+/// for, less the compositor's gaps.
+pub(crate) const SETTINGS_NARROW_MIN_WIDTH: i32 = 360;
+
 pub(crate) fn build_companion_window(
     parent: &gtk::ApplicationWindow,
     state: &Rc<RefCell<PlayerState>>,
@@ -103,12 +107,23 @@ pub(crate) fn build_companion_window(
     let policy = companion_window_core::companion_window_policy(kind);
     let restored_size = state.borrow().companion_windows.slot(kind).restored_size;
     let work_area = companion_window_work_area(parent);
-    let size = companion_window_core::companion_window_size(kind, restored_size, work_area);
+    let mut size = companion_window_core::companion_window_size(kind, restored_size, work_area);
+    // Settings opens at the width the Audio page measures, so the first switch to Audio
+    // does not grow and recenter it, but may be tiled as narrow as a phone-width column:
+    // below 640 px its rail folds into a page picker.
+    let (open_width, min_width) = if kind == CompanionWindowKind::Settings {
+        (870, SETTINGS_NARROW_MIN_WIDTH)
+    } else {
+        (policy.minimum_size.width, policy.minimum_size.width)
+    };
+    let min_width = min_width.min(work_area.width);
+    size.width = size.width.max(open_width.min(work_area.width));
     let application = parent
         .application()
         .expect("player window has an application");
     let window = gtk::Window::builder()
         .application(&application)
+        .transient_for(parent)
         .title(title)
         .default_width(size.width)
         .default_height(size.height)
@@ -118,10 +133,7 @@ pub(crate) fn build_companion_window(
         .build();
     window_frame::custom_title(&window);
     window.add_css_class("okp-companion-window");
-    window.set_size_request(
-        policy.minimum_size.width.min(work_area.width),
-        policy.minimum_size.height.min(work_area.height),
-    );
+    window.set_size_request(min_width, policy.minimum_size.height.min(work_area.height));
 
     let placed = Rc::new(Cell::new(false));
     let place_once = Rc::clone(&placed);
@@ -266,45 +278,77 @@ pub(crate) fn connect_captionless_window_drag(
     widget: &impl IsA<gtk::Widget>,
     window: &gtk::Window,
 ) {
-    let gesture = gtk::GestureClick::new();
-    gesture.set_button(gdk::BUTTON_PRIMARY);
-    let drag_window = window.clone();
-    gesture.connect_pressed(move |gesture, n_press, x, y| {
-        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-            eprintln!("interaction: companion-drag pressed");
-        }
-        if n_press == 2 {
-            if drag_window.is_maximized() {
-                drag_window.unmaximize();
-            } else {
-                drag_window.maximize();
+    let root: gtk::Widget = widget.as_ref().clone();
+
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(gdk::BUTTON_PRIMARY);
+    let over_interactive = Rc::new(Cell::new(true));
+    let moving = Rc::new(Cell::new(false));
+    {
+        let root = root.clone();
+        let over_interactive = Rc::clone(&over_interactive);
+        let moving = Rc::clone(&moving);
+        drag.connect_drag_begin(move |_, x, y| {
+            over_interactive.set(crate::window::window_drag_point_is_interactive(&root, x, y));
+            moving.set(false);
+        });
+    }
+    {
+        let drag_window = window.clone();
+        let over_interactive = Rc::clone(&over_interactive);
+        let moving = Rc::clone(&moving);
+        drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+            let context = video_click::WindowDragContext {
+                fullscreen: drag_window.is_fullscreen(),
+                maximized: drag_window.is_maximized(),
+                over_interactive: over_interactive.get(),
+                already_moving: moving.get(),
+            };
+            if video_click::window_drag_action(context, offset_x, offset_y)
+                != video_click::WindowDragAction::BeginMove
+            {
+                return;
             }
+            let Some(device) = gesture.current_event_device() else {
+                return;
+            };
+            let Some(surface) = drag_window.surface() else {
+                return;
+            };
+            let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() else {
+                return;
+            };
+            let (start_x, start_y) = gesture.start_point().unwrap_or((0.0, 0.0));
+            let (x, y) = gesture
+                .current_event()
+                .and_then(|event| event.position())
+                .unwrap_or((start_x + offset_x, start_y + offset_y));
+            moving.set(true);
+            toplevel.begin_move(
+                &device,
+                gesture.current_button() as i32,
+                x,
+                y,
+                gesture.current_event_time(),
+            );
+        });
+    }
+    widget.add_controller(drag);
+
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    let max_window = window.clone();
+    click.connect_pressed(move |_, n_press, x, y| {
+        if n_press != 2 || crate::window::window_drag_point_is_interactive(&root, x, y) {
             return;
         }
-
-        let Some(device) = gesture.current_event_device() else {
-            return;
-        };
-        let Some(surface) = drag_window.surface() else {
-            return;
-        };
-        let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() else {
-            return;
-        };
-
-        let (x, y) = gesture
-            .current_event()
-            .and_then(|event| event.position())
-            .unwrap_or((x, y));
-        toplevel.begin_move(
-            &device,
-            gesture.current_button() as i32,
-            x,
-            y,
-            gesture.current_event_time(),
-        );
+        if max_window.is_maximized() {
+            max_window.unmaximize();
+        } else {
+            max_window.maximize();
+        }
     });
-    widget.add_controller(gesture);
+    widget.add_controller(click);
 }
 
 pub(crate) fn add_companion_window_resize_zones(overlay: &gtk::Overlay, window: &gtk::Window) {

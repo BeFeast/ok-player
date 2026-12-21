@@ -77,6 +77,9 @@ final class ContinueWatchingModel {
     /// Why the shelf could not be read; the first-run card shows meanwhile.
     private(set) var problem: String?
     var dragActive = false
+    /// Mirrors `HistoryIntegration.shelfView` visibility so mounted Home rails
+    /// neither thrash while hidden nor stall after returning from another tab.
+    var shelfVisible = true
 
     private let session: HistorySessionLink
     private let opener: (MediaSource, Double?) -> Void

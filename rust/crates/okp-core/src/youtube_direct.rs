@@ -389,7 +389,8 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             original,
             Some(id),
             details.get("shortDescription").and_then(Value::as_str),
-        ),
+        )
+        .map(|video| video.with_details(page_details(details))),
         duration: details
             .get("lengthSeconds")
             .and_then(Value::as_str)
@@ -416,14 +417,14 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
     })
 }
 
-fn parse_content_length(format: &Value) -> Option<u64> {
+pub(crate) fn parse_content_length(format: &Value) -> Option<u64> {
     format
         .get("contentLength")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter(|len| *len > 0)
 }
 
-fn mime_container_ext(mime: &str) -> Option<String> {
+pub(crate) fn mime_container_ext(mime: &str) -> Option<String> {
     match mime.split(';').next()?.trim() {
         "video/mp4" => Some("mp4".to_owned()),
         "video/webm" => Some("webm".to_owned()),
@@ -433,7 +434,7 @@ fn mime_container_ext(mime: &str) -> Option<String> {
     }
 }
 
-fn is_hdr_format(format: &Value) -> bool {
+pub(crate) fn is_hdr_format(format: &Value) -> bool {
     format
         .pointer("/colorInfo/transferCharacteristics")
         .and_then(Value::as_str)
@@ -445,7 +446,7 @@ fn is_hdr_format(format: &Value) -> bool {
         })
 }
 
-fn video_codec_tier(format: &Value, mime: &str) -> u8 {
+pub(crate) fn video_codec_tier(format: &Value, mime: &str) -> u8 {
     let codecs = mime
         .split(';')
         .find_map(|part| part.trim().strip_prefix("codecs="))
@@ -469,7 +470,7 @@ fn video_codec_tier(format: &Value, mime: &str) -> u8 {
     }
 }
 
-fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
+pub(crate) fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
     let rest = url.strip_prefix("https://")?;
     let (host, _) = rest.split_once('/')?;
     (host_matches_domain(host, domain)
@@ -480,6 +481,33 @@ fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
             .bytes()
             .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'#')))
     .then_some(url)
+}
+
+/// The player reply's `videoDetails` facts the watch page shows (#1328).
+/// The publication date and like count are not part of this reply; the full
+/// extractor supplies them when it finishes.
+fn page_details(details: &Value) -> crate::youtube_access::YoutubeVideoDetails {
+    crate::youtube_access::YoutubeVideoDetails {
+        channel: details
+            .get("author")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        view_count: details
+            .get("viewCount")
+            .and_then(Value::as_str)
+            .and_then(|count| count.parse().ok()),
+        tags: details
+            .get("keywords")
+            .and_then(Value::as_array)
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(|word| word.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -580,7 +608,8 @@ mod tests {
         let mut response = json!({
             "playabilityStatus": { "status": "OK" },
             "videoDetails": { "videoId": id, "title": "Fixture", "lengthSeconds": "60",
-                              "shortDescription": "Guest description" },
+                              "shortDescription": "Guest description", "author": "Fixture Channel",
+                              "viewCount": "1234567", "keywords": ["first", "second"] },
             "streamingData": { "adaptiveFormats": [
                 { "mimeType": "video/mp4", "url": video, "height": 1080, "itag": 399 },
                 { "mimeType": "video/mp4", "url": "https://v1.googlevideo.com/videoplayback?n=challenge", "height": 1080, "fps": 60 },
@@ -592,10 +621,12 @@ mod tests {
         assert_eq!(stream.media_url, video);
         assert_eq!(stream.audio_url.as_deref(), Some(audio));
         assert_eq!(stream.duration, Some(60.0));
-        assert_eq!(
-            stream.youtube.unwrap().description.as_deref(),
-            Some("Guest description")
-        );
+        let page = stream.youtube.unwrap();
+        assert_eq!(page.description.as_deref(), Some("Guest description"));
+        assert_eq!(page.details.channel.as_deref(), Some("Fixture Channel"));
+        assert_eq!(page.details.view_count, Some(1_234_567));
+        assert_eq!(page.details.tags, ["first", "second"]);
+        assert_eq!(page.details.published, None);
         assert!(parse_player_reply(&response, "wrong", url).is_none());
         response["streamingData"]["adaptiveFormats"][3]["drmFamilies"] = json!(["DRM"]);
         assert!(parse_player_reply(&response, id, url).is_none());

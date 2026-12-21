@@ -50,7 +50,10 @@ jobs:
   bridge:
     name: Apple Silicon app (GitHub-hosted)
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    # Matches the 90-minute standard runner ceiling: mac-ci-bridge.py caps wall-clock wait
+    # at 82 minutes (75 min active + queue headroom, 35 min stall limit), leaving 8 minutes
+    # for checkout, artifact download, optional beta publish and Forgejo artifact upload.
+    timeout-minutes: 90
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.beta_source || github.sha }}
       # Empty for a manual run, which builds without the path check.

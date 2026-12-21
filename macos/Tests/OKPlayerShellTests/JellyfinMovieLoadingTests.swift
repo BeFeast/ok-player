@@ -157,6 +157,38 @@ extension JellyfinMovieLoadingTests {
         XCTAssertTrue(library.loading)
     }
 
+    func testVisibleMovieBeyondThePrefetchRequestsItsOwnPoster() throws {
+        var requested: [String] = []
+        var project: ((JellyfinReply) -> Void)?
+        let movies = (0..<7).map { index in
+            JellyfinTitle(id: "film-\(index)", title: "Film \(index)", kind: "Movie", series: nil, overview: nil,
+                          year: 2026, season: nil, episode: nil, duration: 600, position: 0, progress: 0, artwork: true)
+        }
+        let image = try XCTUnwrap(NSImage(systemSymbolName: "film", accessibilityDescription: nil)?.tiffRepresentation)
+        let library = JellyfinLibrary { [self] request, reply in
+            switch request["action"] as? String {
+            case "movies":
+                reply(JellyfinReply(items: movies, page: first))
+            case "discover": project = reply
+            case "artworks":
+                let batch = request["ids"] as? [String] ?? []
+                requested.append(contentsOf: batch)
+                reply(JellyfinReply(images: Dictionary(uniqueKeysWithValues: batch.map { ($0, image) })))
+            default: break
+            }
+        }
+        library.show(.movies)
+        try XCTUnwrap(project)(JellyfinReply(items: movies))
+        XCTAssertEqual(requested, movies.prefix(6).map(\.id))
+        XCTAssertNil(library.posters["film-6"])
+        library.posterAppeared(movies[6])
+        XCTAssertEqual(requested.last, "film-6")
+        XCTAssertNotNil(library.posters["film-6"])
+        let loaded = requested.count
+        library.posterAppeared(movies[6])
+        XCTAssertEqual(requested.count, loaded)
+    }
+
     func testRemovedPosterCannotBeRestoredByAnOlderDownload() throws {
         var complete: ((JellyfinReply) -> Void)?
         let library = JellyfinLibrary { _, reply in complete = reply }

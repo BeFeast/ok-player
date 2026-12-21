@@ -84,7 +84,7 @@ impl Credential {
         let record = Self::decode(encoded).ok_or(Failure::Expired)?;
         let server = Server::new(address)?;
         if server.origin() != record.server {
-            return Err(Failure::InvalidServer);
+            return Err(Failure::SavedServerChanged);
         }
 
         // Check the server UUID at the exact original HTTPS base, including
@@ -92,10 +92,12 @@ impl Credential {
         let mut server = server.with_route(route);
         server.lan.restore(hint);
         let public = server.public_info()?;
-        if id(&public["Id"]) != Some(record.server_id) {
+        if id(&public["Id"]).ok_or(Failure::InvalidReply)? != record.server_id {
             return Err(Failure::SavedServerChanged);
         }
         server.resume_authorization(record.device_id, &record.token)?;
+        // Only a 401 (or disabled/mismatched user payload) proves token revocation.
+        // A 403 can come from a reverse proxy, WAF, or gateway and keeps the grant retryable.
         let user = server.get("/Users/Me", &[])?;
         if id(&user["Id"]) != Some(record.user_id)
             || (!user["ServerId"].is_null() && id(&user["ServerId"]) != Some(record.server_id))

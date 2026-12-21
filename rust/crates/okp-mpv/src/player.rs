@@ -1461,6 +1461,22 @@ pub(crate) fn embedded_pre_init_options(
     ]
 }
 
+/// See [`Mpv::option_screener`]. Options written here never reach a playing
+/// engine: the handle is dropped without `mpv_initialize`.
+pub struct MpvOptionScreener(Mpv);
+
+impl MpvOptionScreener {
+    pub fn check(&self, name: &str, value: &str) -> Result<(), String> {
+        self.0.set_option(name, value).map_err(|error| {
+            let detail = match error {
+                MpvError::LibMpv(code) => error_description(code),
+                other => other.to_string(),
+            };
+            format!("libmpv rejected {name} ({detail}).")
+        })
+    }
+}
+
 impl Mpv {
     pub fn new() -> Result<Self, MpvError> {
         Self::new_with_options("no", &[])
@@ -1473,6 +1489,19 @@ impl Mpv {
     pub fn new_with_options(hwdec: &str, options: &[(String, String)]) -> Result<Self, MpvError> {
         let mut this = Self::new_uninitialized()?;
         this.configure_before_initialize(hwdec, "libmpv", options)?;
+        this.initialize()
+    }
+
+    /// Create a headless libmpv handle (`vo=null`, `hwdec=no`) and disable
+    /// scripting hooks (`load-scripts`, `ytdl`) when the runtime exposes them.
+    /// Bundled no-Lua runtimes (such as macOS) omit those options, so a missing
+    /// option means the hook is already absent.
+    pub fn new_headless_with_options(options: &[(String, String)]) -> Result<Self, MpvError> {
+        let mut this = Self::new_uninitialized()?;
+        this.configure_before_initialize("no", "null", options)?;
+        for name in ["load-scripts", "ytdl"] {
+            this.set_option_if_supported(name, "no")?;
+        }
         this.initialize()
     }
 
@@ -1503,6 +1532,13 @@ impl Mpv {
                 })?;
         }
         Ok(())
+    }
+
+    /// An isolated, never-initialized handle that asks this libmpv build to
+    /// parse one option at a time, so a startup snippet can drop exactly the
+    /// lines libmpv refuses instead of failing engine creation as a whole (#770).
+    pub fn option_screener() -> Result<MpvOptionScreener, MpvError> {
+        Self::new_uninitialized().map(MpvOptionScreener)
     }
 
     pub fn deband_option(&self) -> Result<Option<String>, MpvError> {
@@ -3976,6 +4012,27 @@ mod tests {
         assert_eq!(selector(&mpv).as_deref(), Some(edited));
     }
 
+    #[test]
+    fn option_screener_reports_each_rejected_option_and_accepts_the_rest() {
+        let screener = Mpv::option_screener().expect("libmpv must be loadable for okp-mpv tests");
+        assert_eq!(screener.check("cache", "yes"), Ok(()));
+        assert_eq!(screener.check("msg-level", "all=v"), Ok(()));
+        let invalid = screener
+            .check("cache", "not-a-bool")
+            .expect_err("an unparsable value is refused");
+        assert!(invalid.starts_with("libmpv rejected cache ("), "{invalid}");
+        assert!(
+            !invalid.contains("not-a-bool"),
+            "values stay out: {invalid}"
+        );
+        let unknown = screener
+            .check("okp-no-such-option", "1")
+            .expect_err("an unknown option is refused");
+        assert!(unknown.starts_with("libmpv rejected okp-no-such-option ("));
+        // A refusal does not poison the handle for the lines after it.
+        assert_eq!(screener.check("cache", "no"), Ok(()));
+    }
+
     fn enter_real_mpv_case(case: &str, test_name: &str) -> bool {
         if std::env::var(REAL_MPV_CASE_ENV).as_deref() == Ok(case) {
             return true;
@@ -5727,14 +5784,11 @@ mod tests {
     #[test]
     fn unix_socket_reachability_distinguishes_live_listener_from_missing_and_stale_socket() {
         use std::os::unix::net::UnixListener;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock after unix epoch")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("okp-pw-socket-test-{}-{nanos}", std::process::id()));
+        let dir = socket_test_dir(
+            &[std::env::temp_dir(), std::path::PathBuf::from("/tmp")],
+            "stale-pipewire-0",
+        );
         std::fs::create_dir_all(&dir).expect("create temp dir for socket reachability test");
 
         struct Cleanup(std::path::PathBuf);
@@ -5766,6 +5820,47 @@ mod tests {
         bind_unix_socket_without_listening(&stale_path);
         assert!(stale_path.exists());
         assert!(!any_unix_socket_reachable(&[missing, stale_path]));
+    }
+
+    /// `sockaddr_un.sun_path` on Linux, the terminating NUL included.
+    #[cfg(target_os = "linux")]
+    const SUN_PATH_LEN: usize = 108;
+
+    /// A fresh, not yet created directory under the first of `bases` in which
+    /// `<dir>/<longest_name>` still fits `sun_path`. A build sandbox's long
+    /// `TMPDIR` plus a 7-digit process id and a timestamp can reach 108 bytes,
+    /// and bind() then fails for a reason unrelated to the code under test.
+    #[cfg(target_os = "linux")]
+    fn socket_test_dir(bases: &[std::path::PathBuf], longest_name: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after unix epoch")
+            .as_nanos();
+        let leaf = format!("okp-sock-{}-{:08x}", std::process::id(), nanos as u32);
+        bases
+            .iter()
+            .map(|base| base.join(&leaf))
+            .find(|dir| dir.join(longest_name).as_os_str().len() < SUN_PATH_LEN)
+            .unwrap_or_else(|| panic!("no socket directory short enough among {bases:?}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn socket_test_dir_skips_a_base_that_leaves_no_room_for_the_socket_name() {
+        let long_base = std::env::temp_dir().join("b".repeat(SUN_PATH_LEN));
+        let dir = socket_test_dir(
+            &[long_base, std::path::PathBuf::from("/tmp")],
+            "stale-pipewire-0",
+        );
+        assert!(dir.starts_with("/tmp"), "{}", dir.display());
+        std::fs::create_dir_all(&dir).expect("create short socket test dir");
+        let stale_path = dir.join("stale-pipewire-0");
+        bind_unix_socket_without_listening(&stale_path);
+        let reachable = any_unix_socket_reachable(std::slice::from_ref(&stale_path));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!reachable);
     }
 
     /// Creates a Unix stream socket file at `path` that never accepts connections.
@@ -5815,5 +5910,37 @@ mod tests {
             "expected observed subtitle scale near 1.35, got {}",
             mpv.observed_subtitle_scale()
         );
+    }
+
+    #[test]
+    fn new_headless_with_options_uses_null_vo_and_disables_supported_scripting() {
+        let options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+            ("audio-display".to_owned(), "no".to_owned()),
+            ("idle".to_owned(), "yes".to_owned()),
+        ];
+        let mpv = Mpv::new_headless_with_options(&options)
+            .expect("headless handle must initialize even when scripting options are absent");
+        let reader = RawReader::new(mpv.handle);
+        assert_eq!(
+            reader.get_string("vo").ok().flatten().as_deref(),
+            Some("null")
+        );
+        assert_eq!(
+            reader.get_string("ao").ok().flatten().as_deref(),
+            Some("null")
+        );
+        assert_eq!(
+            reader.get_string("hwdec").ok().flatten().as_deref(),
+            Some("no")
+        );
+        // When this libmpv build includes Lua scripting, both hooks are turned off.
+        if let Ok(Some(ytdl)) = reader.get_string("ytdl") {
+            assert_eq!(ytdl, "no");
+        }
+        if let Ok(Some(load_scripts)) = reader.get_string("load-scripts") {
+            assert_eq!(load_scripts, "no");
+        }
     }
 }

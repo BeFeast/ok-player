@@ -15,15 +15,16 @@ pub mod youtube_playlist;
 #[cfg(test)]
 mod extractor_failure_tests;
 
-use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -54,8 +55,9 @@ pub const OPEN_URL_PLACEHOLDER: &str = "https://example.com/video.mkv";
 /// rejected such videos as "more metadata than OK Player can safely inspect".
 pub(crate) const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const TERM_GRACE: Duration = Duration::from_millis(300);
+const STANDBY_MAX_AGE: Duration = Duration::from_secs(180);
 
 /// How the session discovers or overrides `yt-dlp`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +597,23 @@ pub fn yt_dlp_resolve_args(url: &str, format: &str) -> Vec<String> {
 /// cookies file) placed before the `--` that ends the options.
 #[must_use]
 pub fn yt_dlp_resolve_args_with(url: &str, format: &str, extra: &[String]) -> Vec<String> {
+    let mut args = yt_dlp_common_args(format, extra);
+    args.push("--".to_owned());
+    args.push(url.to_owned());
+    args
+}
+
+/// Build the `yt-dlp` command-line arguments for a pre-warmed standby process
+/// reading the URL from stdin (`--batch-file -`).
+#[must_use]
+pub fn yt_dlp_batch_args_with(format: &str, extra: &[String]) -> Vec<String> {
+    let mut args = yt_dlp_common_args(format, extra);
+    args.push("--batch-file".to_owned());
+    args.push("-".to_owned());
+    args
+}
+
+fn yt_dlp_common_args(format: &str, extra: &[String]) -> Vec<String> {
     let mut args = vec![
         "--no-playlist".to_owned(),
         "--no-warnings".to_owned(),
@@ -606,9 +625,200 @@ pub fn yt_dlp_resolve_args_with(url: &str, format: &str, extra: &[String]) -> Ve
         format.to_owned(),
     ];
     args.extend(extra.iter().cloned());
-    args.push("--".to_owned());
-    args.push(url.to_owned());
     args
+}
+
+/// Exact spawn configuration identity for matching a pre-warmed [`StandbyYtDlp`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandbyKey {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, OsString)>,
+}
+
+/// Shared holder for at most one pre-warmed idle `yt-dlp --batch-file -` worker.
+pub type SharedStandby = Arc<Mutex<Option<StandbyYtDlp>>>;
+
+type PipeResult = io::Result<(Vec<u8>, bool)>;
+
+/// Pre-spawned idle `yt-dlp --batch-file -` process whose Python/ZipDir/plugin
+/// bootstrap already finished before the user pressed Open.
+pub struct StandbyYtDlp {
+    key: StandbyKey,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout_reader: Option<thread::JoinHandle<PipeResult>>,
+    stderr_reader: Option<thread::JoinHandle<PipeResult>>,
+    spawned_at: Instant,
+    consumed: bool,
+}
+
+impl std::fmt::Debug for StandbyYtDlp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandbyYtDlp")
+            .field("consumed", &self.consumed)
+            .field("age_ms", &self.spawned_at.elapsed().as_millis())
+            .finish()
+    }
+}
+
+impl StandbyYtDlp {
+    /// True when `url` can be fed safely as a single line to `--batch-file -`.
+    #[must_use]
+    pub fn is_valid_batch_url(url: &str) -> bool {
+        let trimmed = url.trim();
+        !trimmed.is_empty()
+            && !trimmed.starts_with(['#', ';', ']', '-'])
+            && !url.contains(['\n', '\r', '\0'])
+    }
+
+    /// Spawn a standby `yt-dlp --batch-file -` worker waiting on stdin for one URL.
+    #[must_use]
+    pub fn spawn(key: StandbyKey) -> Option<Self> {
+        let mut command = Command::new(&key.executable);
+        command
+            .args(&key.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (name, value) in &key.env {
+            command.env(name, value);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setpgid(0, 0) is async-signal-safe and isolates the standby
+            // child in its own process group so Drop/cancellation cleans up yt-dlp
+            // and any child helpers.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = crate::process_spawn::spawn(&mut command).ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_reader = thread::spawn(move || read_bounded(stdout_pipe, MAX_STDOUT_BYTES));
+        let stderr_reader = thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
+        Some(Self {
+            key,
+            child,
+            stdin: Some(stdin),
+            stdout_reader: Some(stdout_reader),
+            stderr_reader: Some(stderr_reader),
+            spawned_at: Instant::now(),
+            consumed: false,
+        })
+    }
+
+    /// True if this standby expired or exited on its own and should be reaped.
+    pub fn is_expired_or_dead(&mut self) -> bool {
+        self.spawned_at.elapsed() >= STANDBY_MAX_AGE || !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// True if this standby matches `expected`, is fresh, and is still waiting on stdin.
+    pub fn matches_and_alive(&mut self, expected: &StandbyKey) -> bool {
+        self.key == *expected && !self.is_expired_or_dead()
+    }
+
+    /// Consume the standby worker by feeding `url` + EOF and parsing its JSON output.
+    pub fn resolve_url(
+        mut self,
+        url: &str,
+        format: &str,
+        timeout: Duration,
+        control: &ResolveControl,
+    ) -> Result<ResolvedUrlStream, UrlResolveError> {
+        if control.is_cancelled() {
+            return Err(UrlResolveError::Cancelled);
+        }
+        let pid = self.child.id();
+        #[cfg(unix)]
+        if let Err(error) = control.register_pid(pid) {
+            kill_and_wait_standby(&mut self.child);
+            self.consumed = true;
+            return Err(UrlResolveError::Failed {
+                detail: format!("Could not track yt-dlp process: {error}"),
+            });
+        }
+        let Some(mut stdin) = self.stdin.take() else {
+            #[cfg(unix)]
+            control.clear_pid(pid);
+            kill_and_wait_standby(&mut self.child);
+            self.consumed = true;
+            return Err(UrlResolveError::Failed {
+                detail: "yt-dlp standby pipe already closed.".to_owned(),
+            });
+        };
+        if let Err(error) = stdin
+            .write_all(url.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+        {
+            drop(stdin);
+            #[cfg(unix)]
+            control.clear_pid(pid);
+            kill_and_wait_standby(&mut self.child);
+            self.consumed = true;
+            if control.is_cancelled() {
+                return Err(UrlResolveError::Cancelled);
+            }
+            return Err(UrlResolveError::Failed {
+                detail: format!("yt-dlp standby write failed: {error}"),
+            });
+        }
+        drop(stdin);
+        self.consumed = true;
+        let stdout_reader = self
+            .stdout_reader
+            .take()
+            .expect("stdout_reader present until resolve_url");
+        let stderr_reader = self
+            .stderr_reader
+            .take()
+            .expect("stderr_reader present until resolve_url");
+        let stdout = await_yt_dlp_child(
+            &mut self.child,
+            pid,
+            stdout_reader,
+            stderr_reader,
+            timeout,
+            control,
+        )?;
+        parse_yt_dlp_json_with_format_policy(&stdout, url, format == DEFAULT_YTDL_FORMAT)
+    }
+}
+
+impl Drop for StandbyYtDlp {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if !self.consumed {
+            kill_and_wait_standby(&mut self.child);
+        }
+        if let Some(handle) = self.stdout_reader.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn kill_and_wait_standby(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        // SAFETY: standby child called setpgid(0, 0) in pre_exec.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Run `executable` (`yt-dlp`) off-thread to resolve `url` into playable stream(s).
@@ -632,8 +842,29 @@ pub fn resolve_with_yt_dlp_args(
     control: &Arc<ResolveControl>,
     extra: &[String],
 ) -> Result<ResolvedUrlStream, UrlResolveError> {
+    resolve_with_yt_dlp_args_and_env(executable, url, format, timeout, control, extra, &[])
+}
+
+/// [`resolve_with_yt_dlp_args`] with scoped environment overrides applied only
+/// to the spawned `yt-dlp` process (e.g. an isolated or allowed `DENO_DIR`).
+pub fn resolve_with_yt_dlp_args_and_env(
+    executable: &Path,
+    url: &str,
+    format: &str,
+    timeout: Duration,
+    control: &Arc<ResolveControl>,
+    extra: &[String],
+    extra_env: &[(&str, &OsStr)],
+) -> Result<ResolvedUrlStream, UrlResolveError> {
     let args = yt_dlp_resolve_args_with(url, format, extra);
-    let stdout = run_yt_dlp(executable, &args, timeout, control, MAX_STDOUT_BYTES)?;
+    let stdout = run_yt_dlp_with_env(
+        executable,
+        &args,
+        timeout,
+        control,
+        MAX_STDOUT_BYTES,
+        extra_env,
+    )?;
     parse_yt_dlp_json_with_format_policy(&stdout, url, format == DEFAULT_YTDL_FORMAT)
 }
 
@@ -646,6 +877,17 @@ fn run_yt_dlp(
     control: &ResolveControl,
     stdout_limit: usize,
 ) -> Result<String, UrlResolveError> {
+    run_yt_dlp_with_env(executable, args, timeout, control, stdout_limit, &[])
+}
+
+fn run_yt_dlp_with_env(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    control: &ResolveControl,
+    stdout_limit: usize,
+    extra_env: &[(&str, &OsStr)],
+) -> Result<String, UrlResolveError> {
     if control.is_cancelled() {
         return Err(UrlResolveError::Cancelled);
     }
@@ -656,6 +898,9 @@ fn run_yt_dlp(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
 
     #[cfg(unix)]
     {
@@ -696,24 +941,41 @@ fn run_yt_dlp(
     let stderr_pipe = child.stderr.take();
     let stdout_reader = thread::spawn(move || read_bounded(stdout_pipe, stdout_limit));
     let stderr_reader = thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
+    await_yt_dlp_child(
+        &mut child,
+        pid,
+        stdout_reader,
+        stderr_reader,
+        timeout,
+        control,
+    )
+}
 
+fn await_yt_dlp_child(
+    child: &mut Child,
+    pid: u32,
+    stdout_reader: thread::JoinHandle<PipeResult>,
+    stderr_reader: thread::JoinHandle<PipeResult>,
+    timeout: Duration,
+    control: &ResolveControl,
+) -> Result<String, UrlResolveError> {
     let deadline = Instant::now() + timeout;
     let outcome: Result<ExitStatus, UrlResolveError> = loop {
         if control.is_cancelled() {
-            terminate_child(&mut child, control);
+            terminate_child(child, control);
             break Err(UrlResolveError::Cancelled);
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    terminate_child(&mut child, control);
+                    terminate_child(child, control);
                     break Err(UrlResolveError::TimedOut);
                 }
                 thread::sleep(POLL_INTERVAL);
             }
             Err(error) => {
-                terminate_child(&mut child, control);
+                terminate_child(child, control);
                 break Err(UrlResolveError::Failed {
                     detail: format!("yt-dlp wait failed: {error}"),
                 });
@@ -723,6 +985,8 @@ fn run_yt_dlp(
 
     #[cfg(unix)]
     control.clear_pid(pid);
+    #[cfg(not(unix))]
+    let _ = pid;
 
     let stdout = stdout_reader
         .join()
@@ -822,28 +1086,37 @@ pub fn parse_yt_dlp_json_with_format_policy(
             detail: "yt-dlp returned no stream metadata.".to_owned(),
         });
     }
-    let root: Value = serde_json::from_str(trimmed).map_err(|_| UrlResolveError::Failed {
-        detail: "yt-dlp returned unreadable JSON metadata.".to_owned(),
-    })?;
-    let entry = select_playable_entry(&root).ok_or_else(|| UrlResolveError::NotPlayableMedia {
-        detail: "This link does not contain a playable video or audio stream.".to_owned(),
-    })?;
+    let root = match serde_json::from_str::<RawRootJson>(trimmed) {
+        Ok(RawRootJson::Object(root)) => root,
+        Ok(RawRootJson::NonObject) => {
+            return Err(UrlResolveError::NotPlayableMedia {
+                detail: "This link does not contain a playable video or audio stream.".to_owned(),
+            });
+        }
+        Err(_) => {
+            return Err(UrlResolveError::Failed {
+                detail: "yt-dlp returned unreadable JSON metadata.".to_owned(),
+            });
+        }
+    };
+    let (entry_storage, root_thumbnail, root_thumbnails) = root.into_entry();
+    let Some(entry) = entry_storage else {
+        return Err(UrlResolveError::NotPlayableMedia {
+            detail: "This link does not contain a playable video or audio stream.".to_owned(),
+        });
+    };
 
-    let title = non_empty_string(entry.get("title"));
-    let is_live = entry
-        .get("is_live")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    let title = non_empty_str_slice(entry.title.as_deref());
+    let is_live = entry.is_live.unwrap_or(false)
         || entry
-            .get("live_status")
-            .and_then(Value::as_str)
+            .live_status
+            .as_deref()
             .is_some_and(|status| status.eq_ignore_ascii_case("is_live"));
     let duration = if is_live {
         None
     } else {
         entry
-            .get("duration")
-            .and_then(Value::as_f64)
+            .duration
             .filter(|value| value.is_finite() && *value > 0.0)
     };
     let allow_vod_h264_tie_break = allow_h264_tie_break
@@ -854,17 +1127,61 @@ pub fn parse_yt_dlp_json_with_format_policy(
     let chapters = if is_live {
         Vec::new()
     } else {
-        extract_chapters(entry.get("chapters"))
+        collect_sorted_chapters(
+            entry
+                .chapters
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|chapter| Some((chapter.start_time?, chapter.title.as_deref()))),
+        )
     };
 
     // A playlist page's entry may carry no picture of its own; the page's then stands in.
-    let thumbnail_url = extract_thumbnail(entry).or_else(|| extract_thumbnail(&root));
-    let streams = extract_streams(entry, allow_vod_h264_tie_break)?;
-    let top_headers = entry.get("http_headers");
-    let user_agent = header_value(streams.headers, "User-Agent")
-        .or_else(|| header_value(top_headers, "User-Agent"));
-    let referrer =
-        header_value(streams.headers, "Referer").or_else(|| header_value(top_headers, "Referer"));
+    let thumbnail_url = extract_thumbnail(entry.thumbnail.as_deref(), entry.thumbnails.as_deref())
+        .or_else(|| extract_thumbnail(root_thumbnail.as_deref(), root_thumbnails.as_deref()));
+    let streams = extract_streams(&entry, allow_vod_h264_tie_break)?;
+    let top_headers = entry.http_headers.as_ref();
+    let user_agent = streams
+        .headers
+        .and_then(|h| h.user_agent.clone())
+        .or_else(|| top_headers.and_then(|h| h.user_agent.clone()));
+    let referrer = streams
+        .headers
+        .and_then(|h| h.referer.clone())
+        .or_else(|| top_headers.and_then(|h| h.referer.clone()));
+
+    let storyboard = crate::youtube_storyboard::Storyboard::parse_iter(
+        original_url,
+        duration,
+        &chapters,
+        entry
+            .formats
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|format| {
+                let fragments = format.fragments.as_deref()?;
+                Some(crate::youtube_storyboard::StoryboardFormat {
+                    format_id: format.format_id.as_deref(),
+                    protocol: format.protocol.as_deref(),
+                    width: format.width,
+                    height: format.height,
+                    columns: format.columns,
+                    rows: format.rows,
+                    fps: format.fps.and_then(|f| f.as_f64),
+                    fragments_len: fragments.len(),
+                    fragment_url: Box::new(move |idx| {
+                        fragments
+                            .get(idx)
+                            .and_then(|item| item.as_ref())
+                            .and_then(|item| item.url.as_deref())
+                    }),
+                })
+            }),
+    );
 
     Ok(ResolvedUrlStream {
         original_url: original_url.to_owned(),
@@ -873,14 +1190,15 @@ pub fn parse_yt_dlp_json_with_format_policy(
         title,
         youtube: youtube_access::YoutubeVideo::from_page(
             original_url,
-            entry.get("id").map(|id| id.as_str().unwrap_or_default()),
-            entry.get("description").and_then(Value::as_str),
-        ),
+            entry.id.as_deref(),
+            entry.description.as_deref(),
+        )
+        .map(|video| video.with_details(entry.page_details())),
         duration,
         is_live,
         user_agent,
         referrer,
-        storyboard: crate::youtube_storyboard::Storyboard::parse(original_url, entry, &chapters),
+        storyboard,
         chapters,
         thumbnail_url,
         media_content_length: streams.media_content_length,
@@ -894,22 +1212,24 @@ pub fn parse_yt_dlp_json_with_format_policy(
 /// The poster yt-dlp reports for a page: its `thumbnail`, or else the
 /// `thumbnails` entry it prefers (highest `preference`, then the largest, then
 /// the later one, as yt-dlp sorts best last).
-fn extract_thumbnail(entry: &Value) -> Option<String> {
-    if let Some(url) = playable_network_stream_url(entry.get("thumbnail")) {
+fn extract_thumbnail(
+    direct_thumbnail: Option<&str>,
+    thumbnails: Option<&[Option<RawThumbnail>]>,
+) -> Option<String> {
+    if let Some(url) = playable_network_stream_url_str(direct_thumbnail) {
         return Some(url);
     }
-    let thumbnails = entry.get("thumbnails")?.as_array()?;
-    thumbnails
+    thumbnails?
         .iter()
         .enumerate()
-        .filter_map(|(index, thumbnail)| {
-            let url = playable_network_stream_url(thumbnail.get("url"))?;
-            let preference = thumbnail
-                .get("preference")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let dimension = |key: &str| thumbnail.get(key).and_then(Value::as_u64).unwrap_or(0);
-            let area = dimension("width").saturating_mul(dimension("height"));
+        .filter_map(|(index, item)| {
+            let thumbnail = item.as_ref()?;
+            let url = playable_network_stream_url_str(thumbnail.url.as_deref())?;
+            let preference = thumbnail.preference.unwrap_or(0);
+            let area = thumbnail
+                .width
+                .unwrap_or(0)
+                .saturating_mul(thumbnail.height.unwrap_or(0));
             Some(((preference, area, index), url))
         })
         .max_by_key(|(rank, _)| *rank)
@@ -919,16 +1239,28 @@ fn extract_thumbnail(entry: &Value) -> Option<String> {
 /// Read yt-dlp's `chapters` array: entries with a finite, non-negative
 /// `start_time`, sorted, at most one per start.
 pub(crate) fn extract_chapters(value: Option<&Value>) -> Vec<ResolvedChapter> {
-    let mut chapters: Vec<ResolvedChapter> = value
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|chapter| {
-            let start = chapter.get("start_time").and_then(Value::as_f64)?;
-            (start.is_finite() && start >= 0.0).then(|| ResolvedChapter {
-                start,
-                title: non_empty_string(chapter.get("title")),
-            })
+    collect_sorted_chapters(
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|chapter| {
+                Some((
+                    chapter.get("start_time").and_then(Value::as_f64)?,
+                    chapter.get("title").and_then(Value::as_str),
+                ))
+            }),
+    )
+}
+
+fn collect_sorted_chapters<'a>(
+    items: impl Iterator<Item = (f64, Option<&'a str>)>,
+) -> Vec<ResolvedChapter> {
+    let mut chapters: Vec<ResolvedChapter> = items
+        .filter(|(start, _)| start.is_finite() && *start >= 0.0)
+        .map(|(start, title)| ResolvedChapter {
+            start,
+            title: non_empty_str_slice(title),
         })
         .collect();
     chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -936,25 +1268,10 @@ pub(crate) fn extract_chapters(value: Option<&Value>) -> Vec<ResolvedChapter> {
     chapters
 }
 
-fn select_playable_entry(root: &Value) -> Option<&Value> {
-    if root
-        .get("_type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind.eq_ignore_ascii_case("playlist"))
-    {
-        return root
-            .get("entries")
-            .and_then(Value::as_array)?
-            .iter()
-            .find(|entry| entry.is_object());
-    }
-    root.is_object().then_some(root)
-}
-
 struct ExtractedStreams<'a> {
     media_url: String,
     audio_url: Option<String>,
-    headers: Option<&'a Value>,
+    headers: Option<&'a RawHeaders>,
     media_content_length: Option<u64>,
     audio_content_length: Option<u64>,
     media_ext: Option<String>,
@@ -962,23 +1279,18 @@ struct ExtractedStreams<'a> {
     video_height: Option<u64>,
 }
 
-fn exact_filesize(format: &Value) -> Option<u64> {
-    format
-        .get("filesize")
-        .and_then(Value::as_u64)
-        .filter(|len| *len > 0)
+fn exact_filesize_u64(filesize: Option<u64>) -> Option<u64> {
+    filesize.filter(|len| *len > 0)
 }
 
-fn sanitized_format_ext(format: &Value) -> Option<String> {
-    let ext = format.get("ext").and_then(Value::as_str)?.trim();
+fn sanitized_format_ext_str(ext: Option<&str>) -> Option<String> {
+    let ext = ext?.trim();
     (!ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
         .then(|| ext.to_ascii_lowercase())
 }
 
-fn is_h264_codec(value: Option<&Value>) -> bool {
-    value
-        .and_then(Value::as_str)
-        .is_some_and(|codec| codec.trim().to_ascii_lowercase().starts_with("avc1"))
+fn is_h264_codec_str(value: Option<&str>) -> bool {
+    value.is_some_and(|codec| codec.trim().to_ascii_lowercase().starts_with("avc1"))
 }
 
 fn is_googlevideo_direct(url: &str) -> bool {
@@ -989,48 +1301,49 @@ fn is_googlevideo_direct(url: &str) -> bool {
 /// equal-dynamic-range direct YouTube stream is present in `entry["formats"]`.
 /// Never lowers resolution, framerate, or HDR.
 fn equivalent_h264_video<'a>(
-    entry: &'a Value,
-    selected: &'a Value,
+    entry: &'a RawYtDlpEntry,
+    selected: &'a RawFormat,
     selected_url: &str,
     selected_agent: Option<&str>,
-) -> Option<(String, &'a Value)> {
-    if is_h264_codec(selected.get("vcodec")) || !is_googlevideo_direct(selected_url) {
+) -> Option<(String, &'a RawFormat)> {
+    if is_h264_codec_str(selected.vcodec.as_deref()) || !is_googlevideo_direct(selected_url) {
         return None;
     }
-    let target_height = selected.get("height").and_then(Value::as_u64)?;
-    let target_fps = selected.get("fps").and_then(Value::as_u64);
-    let target_dr = selected
-        .get("dynamic_range")
-        .and_then(Value::as_str)
-        .unwrap_or("SDR");
+    let target_height = selected.height?;
+    let target_fps = selected.fps.and_then(|f| f.as_u64);
+    let target_dr = selected.dynamic_range.as_deref().unwrap_or("SDR");
     entry
-        .get("formats")?
-        .as_array()?
+        .formats
+        .as_deref()?
         .iter()
+        .flatten()
         .filter(|format| {
-            !codec_present(format.get("acodec"))
-                && is_h264_codec(format.get("vcodec"))
-                && !is_non_media_format(format)
-                && format.get("height").and_then(Value::as_u64) == Some(target_height)
-                && (target_fps.is_none() || format.get("fps").and_then(Value::as_u64) == target_fps)
+            !codec_present_str(format.acodec.as_deref())
+                && is_h264_codec_str(format.vcodec.as_deref())
+                && !is_non_media_fields(
+                    format.ext.as_deref(),
+                    format.vcodec.as_deref(),
+                    format.acodec.as_deref(),
+                )
+                && format.height == Some(target_height)
+                && (target_fps.is_none() || format.fps.and_then(|f| f.as_u64) == target_fps)
                 && format
-                    .get("dynamic_range")
-                    .and_then(Value::as_str)
+                    .dynamic_range
+                    .as_deref()
                     .unwrap_or("SDR")
                     .eq_ignore_ascii_case(target_dr)
-                && header_value(format.get("http_headers"), "User-Agent").as_deref()
+                && format
+                    .http_headers
+                    .as_ref()
+                    .and_then(|h| h.user_agent.as_deref())
                     == selected_agent
         })
         .filter_map(|format| {
-            let url = playable_network_stream_url(format.get("url"))?;
+            let url = playable_network_stream_url_str(format.url.as_deref())?;
             if !is_googlevideo_direct(&url) {
                 return None;
             }
-            let rate = format
-                .get("vbr")
-                .or_else(|| format.get("tbr"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+            let rate = format.vbr.or(format.tbr).unwrap_or(0.0);
             Some((rate, url, format))
         })
         .max_by(|left, right| left.0.total_cmp(&right.0))
@@ -1038,21 +1351,25 @@ fn equivalent_h264_video<'a>(
 }
 
 fn extract_streams(
-    entry: &Value,
+    entry: &RawYtDlpEntry,
     allow_h264_tie_break: bool,
 ) -> Result<ExtractedStreams<'_>, UrlResolveError> {
-    if let Some(formats) = entry.get("requested_formats").and_then(Value::as_array) {
-        let mut video: Option<(String, &Value)> = None;
-        let mut audio: Option<(String, &Value)> = None;
-        for format in formats {
-            let Some(url) = playable_network_stream_url(format.get("url")) else {
+    if let Some(formats) = entry.requested_formats.as_deref() {
+        let mut video: Option<(String, &RawFormat)> = None;
+        let mut audio: Option<(String, &RawFormat)> = None;
+        for format in formats.iter().flatten() {
+            let Some(url) = playable_network_stream_url_str(format.url.as_deref()) else {
                 continue;
             };
-            if is_non_media_format(format) {
+            if is_non_media_fields(
+                format.ext.as_deref(),
+                format.vcodec.as_deref(),
+                format.acodec.as_deref(),
+            ) {
                 continue;
             }
-            let has_video = codec_present(format.get("vcodec"));
-            let has_audio = codec_present(format.get("acodec"));
+            let has_video = codec_present_str(format.vcodec.as_deref());
+            let has_audio = codec_present_str(format.acodec.as_deref());
             if has_video && video.is_none() {
                 video = Some((url, format));
             } else if has_audio && audio.is_none() {
@@ -1065,11 +1382,11 @@ fn extract_streams(
             // The engine sends one User-Agent for both streams. A stream bound
             // to another client's agent is refused (HTTP 403, silent playback),
             // so the audio comes from the video's client when it has any.
-            let headers = video_fmt.get("http_headers");
-            let video_agent = header_value(headers, "User-Agent");
+            let headers = video_fmt.http_headers.as_ref();
+            let video_agent = headers.and_then(|h| h.user_agent.as_deref());
             if allow_h264_tie_break
                 && let Some((h264_url, h264_fmt)) =
-                    equivalent_h264_video(entry, video_fmt, &video_url, video_agent.as_deref())
+                    equivalent_h264_video(entry, video_fmt, &video_url, video_agent)
             {
                 video_url = h264_url;
                 video_fmt = h264_fmt;
@@ -1077,10 +1394,13 @@ fn extract_streams(
             let audio = match audio {
                 Some((_, audio_fmt))
                     if video_agent.is_some()
-                        && header_value(audio_fmt.get("http_headers"), "User-Agent")
+                        && audio_fmt
+                            .http_headers
+                            .as_ref()
+                            .and_then(|h| h.user_agent.as_deref())
                             != video_agent =>
                 {
-                    same_agent_audio(entry, video_agent.as_deref()).or(audio)
+                    same_agent_audio(entry, video_agent).or(audio)
                 }
                 other => other,
             };
@@ -1088,27 +1408,25 @@ fn extract_streams(
             return Ok(ExtractedStreams {
                 media_url: video_url,
                 audio_url: separate_audio.as_ref().map(|(url, _)| url.clone()),
-                headers: video_fmt.get("http_headers"),
-                media_content_length: exact_filesize(video_fmt),
+                headers: video_fmt.http_headers.as_ref(),
+                media_content_length: exact_filesize_u64(video_fmt.filesize),
                 audio_content_length: separate_audio
                     .as_ref()
-                    .and_then(|(_, fmt)| exact_filesize(fmt)),
-                media_ext: sanitized_format_ext(video_fmt),
-                audio_ext: separate_audio.and_then(|(_, fmt)| sanitized_format_ext(fmt)),
-                video_height: video_fmt
-                    .get("height")
-                    .and_then(Value::as_u64)
-                    .filter(|height| *height > 0),
+                    .and_then(|(_, fmt)| exact_filesize_u64(fmt.filesize)),
+                media_ext: sanitized_format_ext_str(video_fmt.ext.as_deref()),
+                audio_ext: separate_audio
+                    .and_then(|(_, fmt)| sanitized_format_ext_str(fmt.ext.as_deref())),
+                video_height: video_fmt.height.filter(|height| *height > 0),
             });
         }
         if let Some((audio_url, audio_fmt)) = audio {
             return Ok(ExtractedStreams {
                 media_url: audio_url,
                 audio_url: None,
-                headers: audio_fmt.get("http_headers"),
-                media_content_length: exact_filesize(audio_fmt),
+                headers: audio_fmt.http_headers.as_ref(),
+                media_content_length: exact_filesize_u64(audio_fmt.filesize),
                 audio_content_length: None,
-                media_ext: sanitized_format_ext(audio_fmt),
+                media_ext: sanitized_format_ext_str(audio_fmt.ext.as_deref()),
                 audio_ext: None,
                 video_height: None,
             });
@@ -1118,12 +1436,16 @@ fn extract_streams(
         });
     }
 
-    if is_non_media_format(entry) {
+    if is_non_media_fields(
+        entry.ext.as_deref(),
+        entry.vcodec.as_deref(),
+        entry.acodec.as_deref(),
+    ) {
         return Err(UrlResolveError::NotPlayableMedia {
             detail: "This link does not contain a playable video or audio stream.".to_owned(),
         });
     }
-    let Some(url) = playable_network_stream_url(entry.get("url")) else {
+    let Some(url) = playable_network_stream_url_str(entry.url.as_deref()) else {
         return Err(UrlResolveError::NotPlayableMedia {
             detail: "This link does not contain a playable video or audio stream.".to_owned(),
         });
@@ -1131,71 +1453,64 @@ fn extract_streams(
     Ok(ExtractedStreams {
         media_url: url,
         audio_url: None,
-        headers: entry.get("http_headers"),
-        media_content_length: exact_filesize(entry),
+        headers: entry.http_headers.as_ref(),
+        media_content_length: exact_filesize_u64(entry.filesize),
         audio_content_length: None,
-        media_ext: sanitized_format_ext(entry),
+        media_ext: sanitized_format_ext_str(entry.ext.as_deref()),
         audio_ext: None,
-        video_height: codec_present(entry.get("vcodec"))
-            .then(|| {
-                entry
-                    .get("height")
-                    .and_then(Value::as_u64)
-                    .filter(|height| *height > 0)
-            })
+        video_height: codec_present_str(entry.vcodec.as_deref())
+            .then(|| entry.height.filter(|height| *height > 0))
             .flatten(),
     })
 }
 
 /// The best audio-only format of `entry` whose User-Agent is `agent`.
-fn same_agent_audio<'a>(entry: &'a Value, agent: Option<&str>) -> Option<(String, &'a Value)> {
+fn same_agent_audio<'a>(
+    entry: &'a RawYtDlpEntry,
+    agent: Option<&str>,
+) -> Option<(String, &'a RawFormat)> {
     entry
-        .get("formats")?
-        .as_array()?
+        .formats
+        .as_deref()?
         .iter()
+        .flatten()
         .filter(|format| {
-            !codec_present(format.get("vcodec"))
-                && codec_present(format.get("acodec"))
-                && !is_non_media_format(format)
-                && header_value(format.get("http_headers"), "User-Agent").as_deref() == agent
+            !codec_present_str(format.vcodec.as_deref())
+                && codec_present_str(format.acodec.as_deref())
+                && !is_non_media_fields(
+                    format.ext.as_deref(),
+                    format.vcodec.as_deref(),
+                    format.acodec.as_deref(),
+                )
+                && format
+                    .http_headers
+                    .as_ref()
+                    .and_then(|h| h.user_agent.as_deref())
+                    == agent
         })
         .filter_map(|format| {
-            let url = playable_network_stream_url(format.get("url"))?;
-            let rate = format
-                .get("abr")
-                .or_else(|| format.get("tbr"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+            let url = playable_network_stream_url_str(format.url.as_deref())?;
+            let rate = format.abr.or(format.tbr).unwrap_or(0.0);
             Some((rate, url, format))
         })
         .max_by(|left, right| left.0.total_cmp(&right.0))
         .map(|(_, url, format)| (url, format))
 }
 
-fn is_non_media_format(value: &Value) -> bool {
+fn is_non_media_fields(ext: Option<&str>, vcodec: Option<&str>, acodec: Option<&str>) -> bool {
     const NON_MEDIA_EXTS: &[&str] = &[
         "mhtml", "html", "htm", "jpg", "jpeg", "png", "webp", "gif", "svg", "vtt", "srt", "json",
     ];
-    if value
-        .get("ext")
-        .and_then(Value::as_str)
-        .is_some_and(|ext| NON_MEDIA_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
-    {
+    if ext.is_some_and(|e| NON_MEDIA_EXTS.contains(&e.to_ascii_lowercase().as_str())) {
         return true;
     }
-    let vcodec_none = value
-        .get("vcodec")
-        .and_then(Value::as_str)
-        .is_some_and(|codec| codec.eq_ignore_ascii_case("none"));
-    let acodec_none = value
-        .get("acodec")
-        .and_then(Value::as_str)
-        .is_some_and(|codec| codec.eq_ignore_ascii_case("none"));
+    let vcodec_none = vcodec.is_some_and(|codec| codec.eq_ignore_ascii_case("none"));
+    let acodec_none = acodec.is_some_and(|codec| codec.eq_ignore_ascii_case("none"));
     vcodec_none && acodec_none
 }
 
-fn codec_present(value: Option<&Value>) -> bool {
-    match value.and_then(Value::as_str) {
+fn codec_present_str(value: Option<&str>) -> bool {
+    match value {
         Some(codec) => {
             let trimmed = codec.trim();
             !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none")
@@ -1205,8 +1520,8 @@ fn codec_present(value: Option<&Value>) -> bool {
     }
 }
 
-fn playable_network_stream_url(value: Option<&Value>) -> Option<String> {
-    let raw = value.and_then(Value::as_str)?.trim();
+fn playable_network_stream_url_str(value: Option<&str>) -> Option<String> {
+    let raw = value?.trim();
     let (scheme, rest) = raw.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
@@ -1217,22 +1532,736 @@ fn playable_network_stream_url(value: Option<&Value>) -> Option<String> {
     Some(raw.to_owned())
 }
 
-fn non_empty_string(value: Option<&Value>) -> Option<String> {
+fn non_empty_str_slice(value: Option<&str>) -> Option<String> {
     value
-        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(ToOwned::to_owned)
 }
 
-fn header_value(headers: Option<&Value>, name: &str) -> Option<String> {
-    let map = headers?.as_object()?;
-    map.iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .and_then(|(_, value)| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && !value.contains('\r') && !value.contains('\n'))
-        .map(ToOwned::to_owned)
+enum RawRootJson {
+    Object(Box<RawYtDlpRoot>),
+    NonObject,
+}
+
+impl<'de> Deserialize<'de> for RawRootJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RootVisitor;
+        impl<'de> Visitor<'de> for RootVisitor {
+            type Value = RawRootJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let root =
+                    RawYtDlpRoot::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(RawRootJson::Object(Box::new(root)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawRootJson::NonObject)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawRootJson::NonObject)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawRootJson::NonObject)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawRootJson::NonObject)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawRootJson::NonObject)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawRootJson::NonObject)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawRootJson::NonObject)
+            }
+        }
+        deserializer.deserialize_any(RootVisitor)
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct RawYtDlpRoot {
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    _type: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    entries: Option<Vec<Option<RawYtDlpEntry>>>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    channel: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    uploader: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    upload_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    release_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    view_count: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    like_count: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_string_vec")]
+    categories: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient::opt_string_vec")]
+    tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient::opt_bool")]
+    is_live: Option<bool>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    live_status: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_f64")]
+    duration: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    chapters: Option<Vec<Option<RawChapter>>>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    thumbnail: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    thumbnails: Option<Vec<Option<RawThumbnail>>>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    requested_formats: Option<Vec<Option<RawFormat>>>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    formats: Option<Vec<Option<RawFormat>>>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    ext: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    vcodec: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    acodec: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    filesize: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    height: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_headers")]
+    http_headers: Option<RawHeaders>,
+}
+
+impl RawYtDlpRoot {
+    fn into_entry(
+        self,
+    ) -> (
+        Option<RawYtDlpEntry>,
+        Option<String>,
+        Option<Vec<Option<RawThumbnail>>>,
+    ) {
+        if self
+            ._type
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("playlist"))
+        {
+            let first = self.entries.into_iter().flatten().flatten().next();
+            return (first, self.thumbnail, self.thumbnails);
+        }
+        let entry = RawYtDlpEntry {
+            id: self.id,
+            title: self.title,
+            description: self.description,
+            channel: self.channel,
+            uploader: self.uploader,
+            upload_date: self.upload_date,
+            release_date: self.release_date,
+            view_count: self.view_count,
+            like_count: self.like_count,
+            categories: self.categories,
+            tags: self.tags,
+            is_live: self.is_live,
+            live_status: self.live_status,
+            duration: self.duration,
+            chapters: self.chapters,
+            thumbnail: self.thumbnail,
+            thumbnails: self.thumbnails,
+            requested_formats: self.requested_formats,
+            formats: self.formats,
+            url: self.url,
+            ext: self.ext,
+            vcodec: self.vcodec,
+            acodec: self.acodec,
+            filesize: self.filesize,
+            height: self.height,
+            http_headers: self.http_headers,
+        };
+        (Some(entry), None, None)
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct RawYtDlpEntry {
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    channel: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    uploader: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    upload_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    release_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    view_count: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    like_count: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_string_vec")]
+    categories: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient::opt_string_vec")]
+    tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient::opt_bool")]
+    is_live: Option<bool>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    live_status: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_f64")]
+    duration: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    chapters: Option<Vec<Option<RawChapter>>>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    thumbnail: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    thumbnails: Option<Vec<Option<RawThumbnail>>>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    requested_formats: Option<Vec<Option<RawFormat>>>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    formats: Option<Vec<Option<RawFormat>>>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    ext: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    vcodec: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    acodec: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    filesize: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    height: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_headers")]
+    http_headers: Option<RawHeaders>,
+}
+
+impl RawYtDlpEntry {
+    /// The watch page facts yt-dlp reports besides the streams (#1328).
+    fn page_details(&self) -> youtube_access::YoutubeVideoDetails {
+        youtube_access::YoutubeVideoDetails {
+            channel: self.channel.clone().or_else(|| self.uploader.clone()),
+            published: self
+                .upload_date
+                .clone()
+                .or_else(|| self.release_date.clone()),
+            view_count: self.view_count,
+            like_count: self.like_count,
+            categories: self.categories.clone().unwrap_or_default(),
+            tags: self.tags.clone().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct RawChapter {
+    #[serde(default, deserialize_with = "lenient::opt_f64")]
+    start_time: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    title: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawThumbnail {
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
+    preference: Option<i64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    width: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    height: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawFragment {
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    url: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct RawFps {
+    as_u64: Option<u64>,
+    as_f64: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawFormat {
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    format_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    protocol: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    ext: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    vcodec: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    acodec: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    filesize: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    width: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    height: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    columns: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_u64")]
+    rows: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::opt_fps")]
+    fps: Option<RawFps>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    dynamic_range: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_f64")]
+    vbr: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::opt_f64")]
+    tbr: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::opt_f64")]
+    abr: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::opt_headers")]
+    http_headers: Option<RawHeaders>,
+    #[serde(default, deserialize_with = "lenient::opt_obj_vec")]
+    fragments: Option<Vec<Option<RawFragment>>>,
+}
+
+#[derive(Default)]
+struct RawHeaders {
+    user_agent: Option<String>,
+    referer: Option<String>,
+}
+
+mod lenient {
+    use super::*;
+
+    fn skip_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn skip_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    pub(super) fn opt_string<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(v.to_owned()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                skip_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                skip_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+
+    pub(super) fn opt_bool<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<bool>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<bool>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                skip_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                skip_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+
+    pub(super) fn opt_u64<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<u64>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(u64::try_from(v).ok())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                skip_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                skip_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+
+    pub(super) fn opt_i64<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<i64>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<i64>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(i64::try_from(v).ok())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                skip_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                skip_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+
+    pub(super) fn opt_f64<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<f64>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<f64>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Some(v as f64))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Some(v as f64))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                skip_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                skip_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+
+    pub(super) fn opt_fps<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<RawFps>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<RawFps>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Some(RawFps {
+                    as_u64: Some(v),
+                    as_f64: Some(v as f64),
+                }))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Some(RawFps {
+                    as_u64: u64::try_from(v).ok(),
+                    as_f64: Some(v as f64),
+                }))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(Some(RawFps {
+                    as_u64: None,
+                    as_f64: Some(v),
+                }))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                skip_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                skip_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+
+    pub(super) fn opt_headers<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<RawHeaders>, D::Error> {
+        struct HeaderVal(Option<String>);
+        impl<'de> Deserialize<'de> for HeaderVal {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                opt_string(deserializer).map(HeaderVal)
+            }
+        }
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<RawHeaders>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut headers = RawHeaders::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let clean = |v: Option<String>| {
+                        v.as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
+                            .map(ToOwned::to_owned)
+                    };
+                    if key.eq_ignore_ascii_case("User-Agent") {
+                        let v = map.next_value::<HeaderVal>()?.0;
+                        if headers.user_agent.is_none() {
+                            headers.user_agent = clean(v);
+                        }
+                    } else if key.eq_ignore_ascii_case("Referer") {
+                        let v = map.next_value::<HeaderVal>()?.0;
+                        if headers.referer.is_none() {
+                            headers.referer = clean(v);
+                        }
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(Some(headers))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                skip_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+
+    /// A list's string items; any other value, or item, is absent.
+    pub(super) fn opt_string_vec<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<String>>, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(value.as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        }))
+    }
+
+    pub(super) fn opt_obj_vec<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<Option<T>>>, D::Error> {
+        struct ObjSlot<T>(Option<T>);
+        impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjSlot<T> {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct SlotVisitor<T>(std::marker::PhantomData<T>);
+                impl<'de, T: Deserialize<'de>> Visitor<'de> for SlotVisitor<T> {
+                    type Value = ObjSlot<T>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                        T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                            .map(Some)
+                            .map(ObjSlot)
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                        skip_seq(seq)?;
+                        Ok(ObjSlot(None))
+                    }
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(ObjSlot(None))
+                    }
+                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(ObjSlot(None))
+                    }
+                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(ObjSlot(None))
+                    }
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(ObjSlot(None))
+                    }
+                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(ObjSlot(None))
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(ObjSlot(None))
+                    }
+                }
+                deserializer.deserialize_any(SlotVisitor(std::marker::PhantomData))
+            }
+        }
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = Option<Vec<Option<T>>>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(slot) = seq.next_element::<ObjSlot<T>>()? {
+                    items.push(slot.0);
+                }
+                Ok(Some(items))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                skip_map(map)?;
+                Ok(None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V(std::marker::PhantomData))
+    }
 }
 
 /// Classify a non-zero `yt-dlp` exit from its stderr into a concise, actionable error.
@@ -1777,6 +2806,47 @@ mod tests {
         for other in ["https://youtu.be/fixture0002", "https://example.test/page"] {
             assert!(parse_yt_dlp_json(json, other).unwrap().youtube.is_none());
         }
+    }
+
+    #[test]
+    fn youtube_page_details_come_from_the_playable_entry_and_stay_public() {
+        let json = r#"{
+            "id": "fixture0001",
+            "description": "Full text",
+            "url": "https://media.example/video.mp4",
+            "uploader": "Uploader Name",
+            "upload_date": "20240229",
+            "view_count": 1234567,
+            "like_count": "not a number",
+            "categories": ["Music", 7, null],
+            "tags": ["  live\nset ", "LIVE SET", "https://r1.googlevideo.com/videoplayback", "Encore"]
+        }"#;
+        let page = "https://www.youtube.com/watch?v=fixture0001";
+        let video = parse_yt_dlp_json(json, page).unwrap().youtube.unwrap();
+        let details = &video.details;
+        assert_eq!(details.channel.as_deref(), Some("Uploader Name"));
+        assert_eq!(details.published.as_deref(), Some("2024-02-29"));
+        assert_eq!(details.view_count, Some(1_234_567));
+        assert_eq!(details.like_count, None);
+        assert_eq!(details.categories, ["Music"]);
+        assert_eq!(details.tags, ["live set", "Encore"]);
+
+        let channel_first = json
+            .replace(r#""uploader""#, r#""channel": "Channel Name", "uploader""#)
+            .replace("20240229", "20230229");
+        let video = parse_yt_dlp_json(&channel_first, page)
+            .unwrap()
+            .youtube
+            .unwrap();
+        assert_eq!(video.details.channel.as_deref(), Some("Channel Name"));
+        assert_eq!(video.details.published, None, "2023 had no 29 February");
+        // A page that is not a YouTube video carries no details at all.
+        assert!(
+            parse_yt_dlp_json(json, "https://example.test/page")
+                .unwrap()
+                .youtube
+                .is_none()
+        );
     }
 
     #[test]
@@ -2327,5 +3397,205 @@ exit 1
         .expect("12 MiB of metadata resolves");
         assert_eq!(resolved.title.as_deref(), Some("Long Clip"));
         assert_eq!(resolved.media_url, "http://127.0.0.1:9999/clip.mp4");
+    }
+
+    #[test]
+    fn typed_yt_dlp_parser_handles_non_object_lenient_fields_and_storyboard() {
+        assert!(matches!(
+            parse_yt_dlp_json("null", "https://www.youtube.com/watch?v=abc123"),
+            Err(UrlResolveError::NotPlayableMedia { .. })
+        ));
+        assert!(matches!(
+            parse_yt_dlp_json("[1,2,3]", "https://www.youtube.com/watch?v=abc123"),
+            Err(UrlResolveError::NotPlayableMedia { .. })
+        ));
+
+        let raw = r#"{
+            "id": "fixture0001",
+            "title": "  Chapters & Poster  ",
+            "description": "Public description",
+            "duration": 120.0,
+            "http_headers": {"user-agent": "TopUA", "referer": "https://www.youtube.com/", "extra": 42},
+            "chapters": [
+                {"start_time": 0, "title": "Intro"},
+                "not-an-object",
+                {"start_time": "invalid"},
+                {"start_time": 30, "title": "Main"}
+            ],
+            "thumbnails": [
+                {"url": "https://i.ytimg.com/small.jpg", "width": 120, "height": 90, "preference": 1},
+                {"url": "https://i.ytimg.com/large.jpg", "width": 1280, "height": 720, "preference": 5}
+            ],
+            "formats": [
+                {
+                    "format_id": "sb0",
+                    "protocol": "mhtml",
+                    "width": 160,
+                    "height": 90,
+                    "columns": 5,
+                    "rows": 5,
+                    "fps": 1.0,
+                    "fragments": [{"url": "https://i.ytimg.com/sb/fixture0001/0.jpg"}]
+                }
+            ],
+            "requested_formats": [
+                {"url": "https://r1.googlevideo.com/v", "vcodec": "avc1", "acodec": "none", "height": 1080, "filesize": 1000},
+                {"url": "https://r1.googlevideo.com/a", "vcodec": "none", "acodec": "mp4a", "filesize": 200}
+            ],
+            "subtitles": {"en": [{"url": "https://example.invalid"}]},
+            "heatmap": [{"start_time": 0, "value": 1.0}]
+        }"#;
+        let parsed = parse_yt_dlp_json(raw, "https://www.youtube.com/watch?v=fixture0001")
+            .expect("typed parser handles extra metadata and lenient fields");
+        assert_eq!(parsed.title.as_deref(), Some("Chapters & Poster"));
+        assert_eq!(
+            parsed.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/large.jpg")
+        );
+        assert_eq!(parsed.chapters.len(), 2);
+        assert!(parsed.storyboard.is_some());
+        assert_eq!(parsed.user_agent.as_deref(), Some("TopUA"));
+        assert_eq!(parsed.video_height, Some(1080));
+        assert_eq!(parsed.media_content_length, Some(1000));
+        assert_eq!(parsed.audio_content_length, Some(200));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standby_yt_dlp_resolves_via_stdin_and_kills_process_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("standby-yt-dlp");
+        let pid_file = dir.path().join("standby.pid");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo $$ > '{}'
+if [ "$#" -ge 2 ] && [ "${{#}}" -ge 2 ]; then
+  if ! IFS= read -r line; then
+    sleep 30
+    exit 0
+  fi
+  printf '{{"title":"Batch OK","duration":42,"url":"http://127.0.0.1:9/v.mp4"}}\n'
+fi
+"#,
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key = StandbyKey {
+            executable: script.clone(),
+            args: yt_dlp_batch_args_with(DEFAULT_YTDL_FORMAT, &[]),
+            env: vec![("DENO_NO_UPDATE_CHECK".to_owned(), OsString::from("1"))],
+        };
+        let mut standby = StandbyYtDlp::spawn(key.clone()).expect("spawn standby");
+        assert!(standby.matches_and_alive(&key));
+        let wrong_key = StandbyKey {
+            executable: script.clone(),
+            args: yt_dlp_batch_args_with("best", &[]),
+            env: vec![],
+        };
+        assert!(!standby.matches_and_alive(&wrong_key));
+
+        let control = ResolveControl::new();
+        let resolved = standby
+            .resolve_url(
+                "https://www.youtube.com/watch?v=fixture0001",
+                DEFAULT_YTDL_FORMAT,
+                Duration::from_secs(5),
+                &control,
+            )
+            .expect("standby resolves URL from stdin");
+        assert_eq!(resolved.title.as_deref(), Some("Batch OK"));
+
+        // Dropping an unconsumed standby must terminate the child process promptly.
+        let unconsumed_script = dir.path().join("sleeper");
+        fs::write(
+            &unconsumed_script,
+            format!("#!/bin/sh\necho $$ > '{}'\nsleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&unconsumed_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let sleeper_key = StandbyKey {
+            executable: unconsumed_script,
+            args: vec![],
+            env: vec![],
+        };
+        let sleeper = StandbyYtDlp::spawn(sleeper_key).expect("spawn sleeper");
+        let wait_pid = Instant::now() + Duration::from_secs(2);
+        let pid_str = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file)
+                && !text.trim().is_empty()
+            {
+                break text.trim().to_owned();
+            }
+            assert!(Instant::now() < wait_pid, "sleeper pid not written");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let pid: i32 = pid_str.parse().unwrap();
+        drop(sleeper);
+        // SAFETY: kill(pid, 0) probes whether the process still exists after Drop reaped it.
+        let alive = unsafe { libc::kill(pid, 0) == 0 };
+        assert!(!alive, "dropped standby process {pid} survived Drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standby_yt_dlp_cancellation_kills_in_flight_worker_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow-standby");
+        let pid_file = dir.path().join("slow.pid");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo $$ > '{}'
+IFS= read -r _url || exit 1
+sleep 30
+"#,
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key = StandbyKey {
+            executable: script,
+            args: yt_dlp_batch_args_with(DEFAULT_YTDL_FORMAT, &[]),
+            env: vec![],
+        };
+        let standby = StandbyYtDlp::spawn(key).expect("spawn slow standby");
+        let wait_pid = Instant::now() + Duration::from_secs(2);
+        let pid_str = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file)
+                && !text.trim().is_empty()
+            {
+                break text.trim().to_owned();
+            }
+            assert!(Instant::now() < wait_pid, "slow standby pid not written");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let pid: i32 = pid_str.parse().unwrap();
+        let control = Arc::new(ResolveControl::new());
+        let cancel = Arc::clone(&control);
+        let cancel_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        let outcome = standby.resolve_url(
+            "https://www.youtube.com/watch?v=slow",
+            DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &control,
+        );
+        cancel_thread.join().unwrap();
+        assert_eq!(outcome, Err(UrlResolveError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // SAFETY: kill(pid, 0) checks the process is already reaped after cancel.
+        let alive = unsafe { libc::kill(pid, 0) == 0 };
+        assert!(!alive, "cancelled standby process {pid} still alive");
     }
 }

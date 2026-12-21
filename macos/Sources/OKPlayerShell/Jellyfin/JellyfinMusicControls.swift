@@ -81,7 +81,7 @@ struct MusicTransport: View {
 
     var body: some View {
         let inset: CGFloat = width < 630 ? 10 : 22
-        let wing = max(0, (width - 2 * inset - 134) / 2)
+        let wing = max(0, (width - 2 * inset - (width < 630 ? 122 : 134)) / 2)
         VStack(spacing: 6) {
             Group {
                 if let duration = track.duration, duration.isFinite, duration > 0 {
@@ -90,26 +90,24 @@ struct MusicTransport: View {
                     Text("Duration unavailable").font(.caption).foregroundStyle(PaletteRole.textMuted.swiftUI)
                 }
             }.frame(height: 22)
-            ZStack {
-                HStack(spacing: 0) {
-                    current.frame(width: wing, alignment: .leading)
-                    Spacer(minLength: 0)
-                    HStack(spacing: width < 630 ? 4 : 10) {
-                        if library.musicSession.updateVolume != nil {
-                            MusicVolume(chrome: chrome, library: library, width: wing)
-                        }
-                        queueButton
-                    }
-                    .frame(width: wing, alignment: .trailing)
-                }
+            // Keep the transport centred until the trailing controls need
+            // more room. At phone widths the title yields first.
+            HStack(spacing: 5) {
+                current
                 transport
+                HStack(spacing: 4) {
+                    if library.musicSession.updateVolume != nil {
+                        MusicVolume(chrome: chrome, library: library, width: wing)
+                    }
+                    queueButton
+                }
+                .frame(width: max(134, wing), alignment: .trailing)
             }.frame(height: 48)
         }
         .padding(.horizontal, inset)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(PaletteRole.surface.swiftUI)
         .overlay(alignment: .top) { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 1) }
-        .onAppear { library.albumAppeared(album) }
     }
 
     private var current: some View {
@@ -179,13 +177,12 @@ struct MusicTransport: View {
 
 /// Both decoders take their gain from the primary session. Muting never
 /// writes zero to the user's chosen level.
+@MainActor
 private struct MusicVolume: View {
     let chrome: BrowserChrome
     let library: JellyfinLibrary
     let width: CGFloat
-    @State private var editing = false
-    @State private var text = ""
-    @FocusState private var focused: Bool
+    @State private var field = VolumeReadoutField()
 
     private var volume: VolumeView {
         let level = chrome.level
@@ -204,52 +201,122 @@ private struct MusicVolume: View {
         return "speaker.wave.3.fill"
     }
 
-    private func resetRequested() -> Bool {
+    private func pressSpeaker() {
         guard let event = NSApp.currentEvent, event.modifierFlags.contains(.option),
-              event.type == .leftMouseUp || event.type == .leftMouseDown else { return false }
+              event.type == .leftMouseUp || event.type == .leftMouseDown else {
+            chrome.toggleMute()
+            return
+        }
         library.musicSession.updateVolume?(VolumeView.unityLevel)
-        return true
     }
 
     var body: some View {
         let current = volume
         let mute = chrome.muted ? "Unmute" : "Mute"
+        let tint = (current.muted || current.boosted ? PaletteRole.warning : PaletteRole.text)
+        let trackWidth = width - (width >= 311 ? 202 : 137)
         HStack(spacing: 3) {
-            HistoryButton("music.mute", action: {
-                if !resetRequested() { chrome.toggleMute() }
-            }) {
-                Image(systemName: speaker).frame(width: 27, height: 32).contentShape(Rectangle())
-            }
-            .help(mute + " · Option-click: 100%").accessibilityLabel(mute)
-            .accessibilityValue(chrome.muted ? "Muted" : current.readout)
-            if width >= 216 {
+            MusicSpeaker(symbol: speaker, label: mute, tint: tint, volume: current, action: pressSpeaker)
+                .frame(width: 32, height: 32)
+                .historyBounds("music.mute", action: pressSpeaker)
+            if trackWidth >= 100 {
                 MusicVolumeTrack(volume: current) { library.musicSession.updateVolume?($0) }
-                    .frame(width: min(196, width - (width >= 311 ? 188 : 132)), height: 32)
+                    .frame(width: min(260, trackWidth), height: 32)
                     .historyBounds("music.volume")
             }
-            if editing {
-                TextField("Volume", text: $text).focused($focused).frame(width: 46)
-                    .onAppear { focused = true }
-                    .onSubmit {
-                        if let value = VolumeEntry.level(text.trimmingCharacters(in: CharacterSet(charactersIn: "% "))) {
-                            library.musicSession.updateVolume?(value)
-                        }
-                        editing = false
-                    }
-                    .onExitCommand { editing = false }
-                    .onChange(of: focused) { _, active in if !active { editing = false } }
-            } else {
-                HistoryButton("music.percent", action: {
-                    guard !resetRequested() else { return }
-                    text = VolumeEntry.display(current.readout).number
-                    editing = true
-                }) {
-                    Text(current.readout).monospacedDigit().lineLimit(1).minimumScaleFactor(0.78)
-                        .frame(width: 46, height: 32).contentShape(Rectangle())
-                }
-                .accessibilityLabel("Set volume, " + current.readout)
-                .help("Set volume from 0 to 130% · Option-click: 100%")
+            MusicVolumeEntry(field: field, volume: current, tint: tint) { [weak session = library.musicSession] in
+                session?.updateVolume?($0)
             }
+            .frame(width: 58, height: 32)
+            .historyBounds("music.percent") { field.beginEntry() }
+        }
+    }
+}
+
+private struct MusicSpeaker: NSViewRepresentable {
+    let symbol: String
+    let label: String
+    let tint: PaletteRole
+    let volume: VolumeView
+    let action: () -> Void
+
+    final class Coordinator: NSObject {
+        var action: () -> Void = {}
+        @objc func press(_ sender: NSButton) { action() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = TransportOverlay.iconButton(symbol, label)
+        button.refusesFirstResponder = false
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.press(_:))
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.action = action
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .medium))
+        button.contentTintColor = tint.color
+        button.toolTip = label + " · Option-click: 100%"
+        button.setAccessibilityLabel(label)
+        button.setAccessibilityValueDescription(volume.muted ? "Muted, " + volume.readout : volume.readout)
+    }
+}
+
+/// Keep the main player's field in the key loop even when the track collapses.
+private struct MusicVolumeEntry: NSViewRepresentable {
+    let field: VolumeReadoutField
+    let volume: VolumeView
+    let tint: PaletteRole
+    let update: (Double) -> Void
+
+    func makeNSView(context: Context) -> Entry { Entry(field) }
+
+    func updateNSView(_ view: Entry, context: Context) {
+        field.update(volume)
+        field.textColor = tint.color
+        field.unit.textColor = tint.color
+        field.onCommit = update
+        view.reset = { update(VolumeView.unityLevel) }
+    }
+
+    final class Entry: NSView {
+        let field: VolumeReadoutField
+        var reset: () -> Void = {}
+
+        init(_ field: VolumeReadoutField) {
+            self.field = field
+            super.init(frame: .zero)
+            field.showsValue = true
+            field.onFinish = { [weak field] in field?.window?.makeFirstResponder(nil) }
+            addSubview(field)
+            addSubview(field.unit)
+            toolTip = "Set volume from 0 to 130% · Option-click: 100%"
+        }
+
+        required init?(coder: NSCoder) { fatalError("Use init(_:)") }
+
+        override func layout() {
+            super.layout()
+            let height = ceil(field.intrinsicContentSize.height)
+            let y = bounds.midY - height / 2
+            field.frame = NSRect(x: 0, y: y, width: 42, height: height)
+            field.unit.frame = NSRect(x: 42, y: y, width: 16, height: height)
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let target = super.hitTest(point) else { return nil }
+            return field.currentEditor() == nil ? self : target
+        }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.modifierFlags.contains(.option) { reset() }
+            else { field.beginEntry() }
         }
     }
 }

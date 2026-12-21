@@ -232,7 +232,6 @@ final class JellyfinLibrary {
     @ObservationIgnored private var sessionStore: JellyfinSessionStore?
     @ObservationIgnored private var sessionGeneration = 0
     @ObservationIgnored private var usingSavedLogin = false
-    @ObservationIgnored private var inheritedPrivateLogin = false
     @ObservationIgnored private var pendingSignInWrites = 0
 
     var server = ""
@@ -390,9 +389,11 @@ final class JellyfinLibrary {
     @ObservationIgnored private var account = 0
     @ObservationIgnored private var appliedPrivateLibraries = Set<String>()
     @ObservationIgnored private var imageOrder: [String] = []
+    @ObservationIgnored private var presentedPosters: [UUID: String] = [:]
     @ObservationIgnored private var imageVersions: [String: String] = [:]
     @ObservationIgnored private var waiting: [String] = []
     @ObservationIgnored private var loadingImages = false
+    @ObservationIgnored private var imageRetries: Set<String> = []
     @ObservationIgnored private var requested: Set<String> = []
     @ObservationIgnored private var wideRequests: Set<String> = []
     @ObservationIgnored private var previewing = false
@@ -918,25 +919,29 @@ final class JellyfinLibrary {
         return true
     }
 
-    private func currentHomeMovie(_ movie: JellyfinTitle, for epoch: Int) -> Bool {
-        account == epoch && homeAvailable && movie.kind == "Movie" && recent.contains(movie)
+    // Home refreshes replace the recent rows in place. A mounted card can
+    // still hold the previous snapshot, so identity is the movie ID.
+    private func currentHomeMovie(_ movie: JellyfinTitle, for epoch: Int) -> JellyfinTitle? {
+        guard account == epoch, homeAvailable, movie.kind == "Movie" else { return nil }
+        return recent.first { $0.id == movie.id && $0.kind == "Movie" }
     }
 
     // The first six prefetched titles can all belong to Continue Watching.
     // Resolve each mounted Movies card against the current profile instead.
     func requestHomePoster(_ movie: JellyfinTitle, for epoch: Int) {
-        guard currentHomeMovie(movie, for: epoch) else { return }
-        posterAppeared(movie)
+        guard let current = currentHomeMovie(movie, for: epoch) else { return }
+        posterAppeared(current)
     }
 
     func selectHomeMovie(_ movie: JellyfinTitle, for epoch: Int) -> Bool {
-        guard currentHomeMovie(movie, for: epoch) else { return false }
+        guard currentHomeMovie(movie, for: epoch) != nil else { return false }
         if directory != nil || shelf != .home || !searchTerm.isEmpty || !query.isEmpty {
             show(.home)
         }
-        guard account == epoch, homeAvailable, recent.contains(movie) else { return false }
-        selection = movie
-        return selection == movie
+        guard account == epoch, homeAvailable,
+              let current = recent.first(where: { $0.id == movie.id && $0.kind == "Movie" }) else { return false }
+        selection = current
+        return selection == current
     }
 
     func albumPage(_ album: JellyfinNode) -> JellyfinDirectory? {
@@ -966,7 +971,9 @@ final class JellyfinLibrary {
     }
 
     func albumAppeared(_ album: JellyfinNode) {
-        guard album === musicAlbum || musicGrid?.entries.contains(where: { $0 === album }) == true else { return }
+        guard !applyingVisibility, !previewing, user != nil,
+              album === musicAlbum || musicGrid?.entries.contains(where: { $0 === album }) == true ||
+                (homeAvailable && musicSession.recentAlbums.contains(where: { $0.node === album })) else { return }
         queueImage(album.id, artwork: album.artwork == true, tag: album.artworkTag)
         drainImages()
     }
@@ -1542,6 +1549,30 @@ final class JellyfinLibrary {
         drainImages()
     }
 
+    func setPresentedPoster(_ id: String?, owner: UUID) {
+        presentedPosters[owner] = id
+        trimPosters()
+    }
+
+    private func touchPoster(_ id: String) {
+        imageOrder.removeAll { $0 == id }
+        imageOrder.append(id)
+    }
+
+    // Cache hits move to the end. Only inactive images can be evicted.
+    // If the visible set itself exceeds the budget, trim again on disappearance.
+    private func trimPosters() {
+        guard imageOrder.count > 96 else { return }
+        var inUse = Set(presentedPosters.values)
+        if let playing = musicSession.playing { inUse.insert(playing.node.id) }
+        while imageOrder.count > 96, let index = imageOrder.firstIndex(where: { !inUse.contains($0) }) {
+            let old = imageOrder.remove(at: index)
+            posters.removeValue(forKey: old)
+            requested.remove(old)
+            imageVersions.removeValue(forKey: old)
+        }
+    }
+
     private func queueImage(_ id: String, artwork: Bool, tag: String?) {
         if failedHomePosters.contains(id) { failedHomePosters.remove(id) }
         guard artwork else {
@@ -1550,15 +1581,36 @@ final class JellyfinLibrary {
             imageOrder.removeAll { $0 == id }
             waiting.removeAll { $0 == id }
             requested.remove(id)
+            imageRetries.remove(id)
             return
         }
         if let tag, imageVersions[id] != tag {
+            imageRetries.remove(id)
             imageVersions[id] = tag
             posters.removeValue(forKey: id)
             imageOrder.removeAll { $0 == id }
             if !waiting.contains(id) { requested.remove(id) }
         }
-        if posters[id] == nil && requested.insert(id).inserted { waiting.append(id) }
+        if posters[id] != nil {
+            touchPoster(id)
+        } else if requested.insert(id).inserted {
+            waiting.append(id)
+        }
+    }
+
+    // A partial batch can miss one cover. Give only a still-presented
+    // item one more attempt. Home movies already offer an explicit Retry.
+    private func retryVisibleImage(_ id: String, version: String?) {
+        guard presentedPosters.values.contains(id) || musicAlbum?.id == id else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, epoch = account] in
+            guard let self, epoch == account, !applyingVisibility, user != nil,
+                  imageVersions[id] == version, posters[id] == nil,
+                  presentedPosters.values.contains(id) || musicAlbum?.id == id,
+                  requested.insert(id).inserted else { return }
+            imageRetries.insert(id)
+            waiting.append(id)
+            drainImages()
+        }
     }
 
     private func drainImages() {
@@ -1572,20 +1624,19 @@ final class JellyfinLibrary {
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             loadingImages = false
             for (id, version) in zip(batch, versions) where requested.contains(id) && version == imageVersions[id] {
+                let retried = imageRetries.remove(id) != nil
                 guard let bytes = reply.images?[id], let image = NSImage(data: bytes) else {
                     requested.remove(id)
                     if recent.contains(where: { $0.kind == "Movie" && $0.id == id }) {
                         failedHomePosters.insert(id)
+                    } else if !retried {
+                        retryVisibleImage(id, version: version)
                     }
                     continue
                 }
-                if posters[id] == nil { imageOrder.append(id) }
+                touchPoster(id)
                 posters[id] = image
-                if imageOrder.count > 96 {
-                    let old = imageOrder.removeFirst()
-                    posters.removeValue(forKey: old)
-                    requested.remove(old)
-                }
+                trimPosters()
             }
             drainImages()
         }
@@ -1594,20 +1645,16 @@ final class JellyfinLibrary {
     func signOut() {
         // Cancelling Quick Connect also uses logout but does not remove a saved hint.
         let discard = !privateSession && (user != nil || restoring || canForgetSignIn)
-        // The saved profile belongs to the regular session. Leaving it in
-        // Private must not silently revoke that device on the server.
-        let detach = privateSession && inheritedPrivateLogin && usingSavedLogin
         if discard { hintCache()?.clear() }
         reset()
         if discard { forgetSignIn() }
-        send(["action": detach ? "disconnect" : "logout"]) { _ in }
+        send(["action": "logout"]) { _ in }
     }
 
     private func reset() {
         sessionGeneration += 1
         restoring = false
         usingSavedLogin = false
-        inheritedPrivateLogin = false
         canRetryRestore = false
         needsFreshLogin = false
         sessionNotice = nil
@@ -1680,8 +1727,10 @@ final class JellyfinLibrary {
         failedHomePosters = []
         backdrops = [:]
         imageOrder = []
+        presentedPosters = [:]
         imageVersions = [:]
         waiting = []
+        imageRetries = []
         loadingImages = false
         requested = []
         wideRequests = []
@@ -1910,18 +1959,14 @@ extension JellyfinLibrary {
     func observePlayback(_ snapshot: SessionSnapshot, privateSession guest: Bool, batch: EventBatch? = nil) {
         if guest != privateSession {
             privateSession = guest
-            if let user, !previewing, guest || inheritedPrivateLogin || sessionStore == nil {
-                // An open profile can keep its in-memory connection. Rebuild
-                // visibility without history, reporting or Keychain access in
-                // Private, and restore its regular policy on the way back.
-                inheritedPrivateLogin = guest
+            if let user, !previewing, sessionStore == nil {
                 genre = ""
                 scope = .all
                 shelf = .home
                 applyVisibility(false, user: user)
             } else if sessionStore != nil {
-                // Never let an unfinished restore enter Private or a login
-                // created there leak into the regular profile.
+                // Detach even a fully restored account before entering Private.
+                // Only the regular profile can read and reverify its grant.
                 reset()
                 send(["action": "disconnect"]) { _ in }
                 server = ""

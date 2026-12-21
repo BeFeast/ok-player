@@ -131,12 +131,20 @@ fn repeated_video_keeps_its_mpris_occurrence_and_duration() {
         titled_queue: Some(state.playlist.queue_view(None)),
         ..SidePanelSnapshot::default()
     });
-    assert!(matches!(
-        &entries[0],
-        UpNextEntry::Pinned { row, .. } if row.index == 2 && row.title == "One"
-    ));
+    // Three rows are on screen whole: the playing item is listed once, by its own row,
+    // without a pinned card that would name it a second time.
+    assert!(matches!(&entries[0], UpNextEntry::Heading(_)));
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry, UpNextEntry::Pinned { .. }))
+    );
     assert!(matches!(
         &entries[3],
+        UpNextEntry::Item { row, .. } if row.index == 2 && row.title == "One"
+    ));
+    assert!(matches!(
+        &entries[2],
         UpNextEntry::Item { row, .. } if row.index == 1 && row.title == "Two"
     ));
 }

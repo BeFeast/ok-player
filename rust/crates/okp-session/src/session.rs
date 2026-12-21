@@ -3,12 +3,12 @@
 mod dialogue;
 mod relaunch;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use okp_core::ab_loop::{self, AbLoopPoints};
 use okp_core::history::{HistoryOpenIntent, trash_unloads_current_source};
@@ -27,8 +27,10 @@ use okp_core::playlist::{PlaylistItem, RepeatMode as CoreRepeatMode};
 use okp_core::raw_mpv_config::startup_options;
 use okp_core::replay_cache::{
     DEFAULT_REPLAY_CACHE_CAPACITY_BYTES, MAX_REPLAY_CACHE_CAPACITY_BYTES,
-    MIN_REPLAY_CACHE_CAPACITY_BYTES, ReplayCachePin,
+    MIN_REPLAY_CACHE_CAPACITY_BYTES, PinnedReplayCandidate, QuarantineVersion, ReplayCachePin,
+    ReplayIntegrityVerdict, verify_pinned_candidate,
 };
+use okp_core::replay_handoff::{SelectedTrackIntent, durations_compatible, verify_file_revision};
 use okp_core::screenshot::{
     SavedCaptureContext, ScreenshotMode, default_screenshot_dir, resolve_screenshot_dir,
 };
@@ -42,7 +44,7 @@ use okp_core::subtitle_search::SubtitleSearchSource;
 use okp_core::subtitle_style;
 use okp_core::subtitle_tracks;
 use okp_core::url_resolver::youtube_playlist::{self, FlatPlaylist, PlaylistPage};
-use okp_core::url_resolver::{self, UrlResolveError};
+use okp_core::url_resolver::{self, ResolvedChapter, UrlResolveError};
 use okp_core::video_click::{ClickAction, ClickArbiter};
 use okp_core::video_geometry::{VideoGeometry as VideoTransform, VideoGeometryAction};
 use okp_core::youtube_access::YoutubeVideo;
@@ -58,10 +60,14 @@ use crate::clip_export::{
 };
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
-use crate::engine::{Engine, MpvEngine, Observation};
+use crate::engine::{Engine, MpvEngine, Observation, StagedSelectionPoll};
 use crate::history::{HistoryAction, HistoryActionResult, KaraokeBadges, Report, SessionHistory};
 use crate::integration::{self, LinkOrigin, SessionLinkDispatcher};
 use crate::karaoke::{EngineStep, SessionKaraoke};
+use crate::local_handoff::{
+    self, LocalHandoffLoad, PendingHandoffSubtitles, PendingLocalHandoff, PendingLocalHandoffPhase,
+    PendingSwitchAction, PendingSwitchSeek, PreservedPlaybackState,
+};
 use crate::lyrics::{LyricsAction, SessionLyrics};
 use crate::machine::SessionMachine;
 use crate::open_paths::{self, OpenFormats};
@@ -212,12 +218,53 @@ struct State {
     user_open_serial: u64,
     /// Shared replay-cache policy, storage, background downloads, and coverage.
     replay_cache: SessionReplayCache,
+    /// Wakeup signal shared with async replay verification and pre-probe workers.
+    notify_signal: Arc<Signal>,
     /// Local replay-cache file path currently loaded by libmpv on behalf of `machine.source`.
     replay_engine_path: Option<PathBuf>,
     /// Active pin protecting `replay_engine_path` from eviction or Clear while playing.
     replay_cache_pin: Option<ReplayCachePin>,
+    /// Active candidate identity and quarantine version for post-commit fallback/quarantine.
+    replay_active_candidate: Option<ActiveCachedReplay>,
+    /// Continuously refreshed playback state while playing cached, for clean fallback recovery.
+    cached_playback_state: Option<PreservedPlaybackState>,
+    /// Suppresses one history video geometry overwrite right after rollback restoration.
+    suppress_history_geometry_once: bool,
+    /// Queued switch actions/seeks carried into rollback when handoff recovery opens streaming.
+    pending_rollback_seeks: Vec<PendingSwitchSeek>,
+    pending_rollback_actions: Vec<PendingSwitchAction>,
+    /// Deferred final handoff commit waiting only for external subtitle attach readiness.
+    pending_commit_handoff: Option<PendingCommitHandoff>,
+    /// Per-video PO tokens supplied in this session (isolates matching video opens).
+    isolated_po_token_video_ids: HashMap<String, Instant>,
+    /// Whether exported web-view cookies were provided in this session.
+    webview_cookies_isolated: bool,
+    /// Source generation isolated due to non-empty cookies or account cookie grants.
+    cookies_isolated_generation: Option<u64>,
+    /// Source generation permanently excluded from caching/handoff after any policy flip.
+    policy_tainted_generation: Option<u64>,
+    /// Asynchronous startup verification of a pinned cached replay prior to engine load.
+    pending_open_replay_verify: Option<PendingOpenReplayVerify>,
+    /// Off-thread verification and headless libmpv pre-probe for a mid-session handoff candidate.
+    pending_handoff_prep: Option<PendingHandoffPrep>,
+    /// Asynchronous in-place stream re-verification if new HTTP blocks landed during prep.
+    pending_handoff_reverify: Option<PendingHandoffReverify>,
+    /// Verified and pre-probed handoff candidate waiting on playback stability.
+    prepared_handoff: Option<PreparedHandoff>,
+    /// Tracks whether the user explicitly disabled audio (`aid=no`) on the current source.
+    explicit_audio_off: bool,
     /// Deferred streaming fallback when libmpv rejects a cached local replay file.
-    pending_replay_fallback: Option<String>,
+    pending_replay_fallback: Option<(String, Option<f64>)>,
+    /// In-flight mid-session transition from streaming URL to verified local file.
+    pending_local_handoff: Option<PendingLocalHandoff>,
+    /// Deferred external subtitle selection waiting on `sub-add` after handoff.
+    pending_handoff_subtitles: Option<PendingHandoffSubtitles>,
+    /// Preserved playback state queued across an online fallback after handoff failure.
+    pending_rollback_restore: Option<PreservedPlaybackState>,
+    /// Resolver metadata for the active online stream used to gate local handoff.
+    active_resolved_meta: Option<ActiveResolvedMeta>,
+    /// Guard ensuring at most one in-session handoff attempt per open.
+    local_handoff_attempted: bool,
     /// Deferred fresh resolve for a failed kept stream or an interrupted VOD.
     pending_stream_retry: Option<String>,
     /// An automatic replacement gets no further attempts on this open.
@@ -230,6 +277,10 @@ struct State {
     youtube_handoff: Option<YoutubeHandoff>,
     /// Timestamp of the last accepted seek, used to avoid background cache contention during rapid seeks.
     last_seek_at: Option<Instant>,
+    /// Timestamp when the most recent demuxer seek completed (`seeking` true->false or PlaybackRestart).
+    last_seek_completed_at: Option<Instant>,
+    /// Previous `observation.seeking` sample used to detect seek-completion transitions.
+    observed_seeking: bool,
     /// Monotonic counter incremented on every accepted Open or Close.
     source_generation: u64,
     video_click: ClickArbiter,
@@ -252,6 +303,9 @@ struct State {
     /// value, so a stale report cannot resurrect a loop the session cleared
     /// (or erase one it set). Cleared on source change / unload.
     pending_ab_loop: Option<AbLoopPoints>,
+    /// Grace window preserving a restored A–B loop while the engine's async
+    /// `reset-on-next-file` clear settles ahead of the restore command.
+    pending_ab_loop_restore: Option<(AbLoopPoints, Instant)>,
     /// Accumulated projection across rapid relative seeks / frame steps before the pump updates.
     pending_nav: Option<PendingNav>,
     /// Single-worker seek hover preview scheduler and bounded frame cache.
@@ -272,6 +326,15 @@ struct State {
     save_video: SessionSaveVideo,
 }
 
+#[derive(Clone, Debug, Default)]
+struct ActiveResolvedMeta {
+    url: String,
+    video_height: Option<u64>,
+    duration: Option<f64>,
+    chapters: Vec<ResolvedChapter>,
+    authenticated_or_isolated: bool,
+}
+
 struct PendingSubtitles {
     request_id: u64,
     paths: Vec<String>,
@@ -283,6 +346,168 @@ struct YoutubeHandoff {
     audio: Option<String>,
     refused: bool,
     preparing: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveCachedReplay {
+    format_selector: Option<String>,
+    version: QuarantineVersion,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ForwardLoadOptions {
+    paused: bool,
+    bypass_replay_cache: bool,
+    disarm_replay_cache: bool,
+}
+
+enum OpenReplayVerifyOutcome {
+    Verified,
+    CorruptOrInvalid(String),
+    TrackMismatch(String),
+    TransientIo,
+    Cancelled,
+}
+
+struct PendingCommitHandoff {
+    url: String,
+    format_selector: Option<String>,
+    source_generation: u64,
+    candidate: PinnedReplayCandidate,
+    local_path: PathBuf,
+    expected_revision: okp_core::replay_handoff::FileRevision,
+    candidate_version: QuarantineVersion,
+    preserved: PreservedPlaybackState,
+    pending_seeks: Vec<PendingSwitchSeek>,
+    pending_actions: Vec<PendingSwitchAction>,
+}
+
+struct PendingOpenReplayVerify {
+    url: String,
+    format_selector: Option<String>,
+    resume_from: Option<f64>,
+    request_id: u64,
+    paused: bool,
+    is_private: bool,
+    is_playlist_preload: bool,
+    disarm_replay_cache: bool,
+    source_generation: u64,
+    cancelled: Arc<AtomicBool>,
+    result_rx: std::sync::mpsc::Receiver<(PinnedReplayCandidate, OpenReplayVerifyOutcome)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct PendingHandoffPrep {
+    url: String,
+    format_selector: Option<String>,
+    source_generation: u64,
+    cancelled: Arc<AtomicBool>,
+    result_rx: std::sync::mpsc::Receiver<HandoffPrepResult>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct PreparedHandoff {
+    url: String,
+    format_selector: Option<String>,
+    source_generation: u64,
+    candidate: PinnedReplayCandidate,
+    preprobe: Option<local_handoff::LocalProbedMedia>,
+    prepared_backings: Option<Vec<okp_core::youtube_stream::VerifiedLocalStreamBacking>>,
+}
+
+struct PendingHandoffReverify {
+    prepared: PreparedHandoff,
+    attempts: u8,
+    cancelled: Arc<AtomicBool>,
+    result_rx: std::sync::mpsc::Receiver<
+        Option<Vec<okp_core::youtube_stream::VerifiedLocalStreamBacking>>,
+    >,
+    handle: Option<JoinHandle<()>>,
+}
+
+enum HandoffPrepResult {
+    Verified {
+        candidate: PinnedReplayCandidate,
+        preprobe: Option<local_handoff::LocalProbedMedia>,
+        prepared_backings: Option<Vec<okp_core::youtube_stream::VerifiedLocalStreamBacking>>,
+    },
+    Corrupt {
+        candidate: PinnedReplayCandidate,
+        reason: String,
+    },
+    PreprobeFailed {
+        candidate: PinnedReplayCandidate,
+        reason: String,
+        permanently_unusable: bool,
+    },
+    Transient {
+        candidate: PinnedReplayCandidate,
+        reason: String,
+    },
+    Cancelled {
+        candidate: PinnedReplayCandidate,
+    },
+}
+
+fn candidate_revisions_valid(candidate: &PinnedReplayCandidate) -> bool {
+    if !verify_file_revision(&candidate.path, &candidate.file_revision).unwrap_or(false) {
+        return false;
+    }
+    if let Some(ref companions) = candidate.companion_tracks {
+        return verify_file_revision(&companions.video.path, &companions.video.file_revision)
+            .unwrap_or(false)
+            && verify_file_revision(&companions.audio.path, &companions.audio.file_revision)
+                .unwrap_or(false);
+    }
+    true
+}
+
+fn verify_local_backings_for_candidate(
+    okpyt_targets: &[(String, Option<String>)],
+    candidate: &PinnedReplayCandidate,
+    cancelled: &AtomicBool,
+) -> Option<Vec<okp_core::youtube_stream::VerifiedLocalStreamBacking>> {
+    if okpyt_targets.len() == 1 {
+        let (uri, stream_url) = &okpyt_targets[0];
+        let backing = okp_core::youtube_stream::verify_local_backing_for_uri(
+            uri,
+            &candidate.path,
+            &candidate.file_revision,
+            stream_url.as_deref(),
+            cancelled,
+        )?;
+        return Some(vec![backing]);
+    }
+    if okpyt_targets.len() == 2
+        && let Some(ref companions) = candidate.companion_tracks
+    {
+        let (video_uri, video_stream_url) = &okpyt_targets[0];
+        let (audio_uri, audio_stream_url) = &okpyt_targets[1];
+        let video_backing = okp_core::youtube_stream::verify_local_backing_for_uri(
+            video_uri,
+            &companions.video.path,
+            &companions.video.file_revision,
+            video_stream_url.as_deref(),
+            cancelled,
+        )?;
+        let audio_backing = okp_core::youtube_stream::verify_local_backing_for_uri(
+            audio_uri,
+            &companions.audio.path,
+            &companions.audio.file_revision,
+            audio_stream_url.as_deref(),
+            cancelled,
+        )?;
+        return Some(vec![video_backing, audio_backing]);
+    }
+    None
+}
+
+fn handoff_format_selector(url: &str, selector: Option<&str>) -> Option<String> {
+    selector
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| (!url_resolver::needs_yt_dlp(url)).then(|| "__generic_default__".to_owned()))
 }
 
 /// Wakes the event thread: set by the engine listener, by commands and by
@@ -329,6 +554,16 @@ impl Signal {
 impl Session {
     /// Start libmpv with `config` and the session's event thread.
     pub fn new(config: &SessionConfig) -> Result<Self, String> {
+        Self::new_inner(config, false)
+    }
+
+    #[cfg(feature = "loopback-fixtures")]
+    #[doc(hidden)]
+    pub fn new_with_loopback_okpyt(config: &SessionConfig) -> Result<Self, String> {
+        Self::new_inner(config, true)
+    }
+
+    fn new_inner(config: &SessionConfig, allow_loopback_okpyt: bool) -> Result<Self, String> {
         validate_config(config)?;
         let mut commands = CommandRegistry::new(config.app.platform, &config.shell_commands)?;
         let settings = SettingsStore::open_at(config.config_dir.join("settings.json"));
@@ -354,6 +589,12 @@ impl Session {
                 &decoder_options,
             );
             let plan = policy.plan(settings.hardware_decode_enabled());
+            #[cfg(feature = "loopback-fixtures")]
+            if allow_loopback_okpyt {
+                return MpvEngine::new_with_loopback_okpyt(config, &plan.value, startup)
+                    .map(|engine| (engine, policy));
+            }
+            let _ = allow_loopback_okpyt;
             MpvEngine::new(config, &plan.value, startup).map(|engine| (engine, policy))
         };
         let (engine, decoder_policy) = match engine_with_options(&startup) {
@@ -376,16 +617,16 @@ impl Session {
             Some(config.cache_dir.clone()),
             mpv_options,
         );
-        lock(&session.shared.state)
-            .history
-            .load_snapshot_titles(&config.config_dir);
-        if config.app.platform == okp_core::app::Platform::MacOs {
-            // A passive relaunch should not contact YouTube just to resume
-            // a local file. Guest playback remains available on demand.
-            let prewarm = !okp_core::queue_resume::may_have_pending_queue(&config.config_dir);
-            lock(&session.shared.state)
-                .url_resolver
-                .configure_guest_start(prewarm);
+        let prewarm = !okp_core::queue_resume::may_have_pending_queue(&config.config_dir);
+        {
+            let mut state = lock(&session.shared.state);
+            state.history.load_snapshot_titles(&config.config_dir);
+            state.url_resolver.set_prewarm_managed_tools(prewarm);
+            if config.app.platform == okp_core::app::Platform::MacOs {
+                // A passive relaunch should not contact YouTube just to resume
+                // a local file. Guest playback remains available on demand.
+                state.url_resolver.configure_guest_start(prewarm);
+            }
         }
         session.commands = Mutex::new(commands);
         session.decoder_policy = decoder_policy;
@@ -474,6 +715,7 @@ impl Session {
         let url_signal = Arc::clone(&signal);
         let link_signal = Arc::clone(&signal);
         let replay_signal = Arc::clone(&signal);
+        let notify_signal = Arc::clone(&signal);
         let frames_signal = Arc::clone(&signal);
         let preview_signal = Arc::clone(&signal);
         let screenshot_signal = Arc::clone(&signal);
@@ -621,15 +863,38 @@ impl Session {
                     replay_yt_dlp,
                     Arc::new(move || replay_signal.notify()),
                 ),
+                notify_signal,
                 replay_engine_path: None,
                 replay_cache_pin: None,
+                replay_active_candidate: None,
+                cached_playback_state: None,
+                suppress_history_geometry_once: false,
+                pending_rollback_seeks: Vec::new(),
+                pending_rollback_actions: Vec::new(),
+                pending_commit_handoff: None,
+                isolated_po_token_video_ids: HashMap::new(),
+                webview_cookies_isolated: false,
+                cookies_isolated_generation: None,
+                policy_tainted_generation: None,
+                pending_open_replay_verify: None,
+                pending_handoff_prep: None,
+                pending_handoff_reverify: None,
+                prepared_handoff: None,
+                explicit_audio_off: false,
                 pending_replay_fallback: None,
+                pending_local_handoff: None,
+                pending_handoff_subtitles: None,
+                pending_rollback_restore: None,
+                active_resolved_meta: None,
+                local_handoff_attempted: false,
                 pending_stream_retry: None,
                 stream_recovery_used: false,
                 last_vod_position: None,
                 guest_start: None,
                 youtube_handoff: None,
                 last_seek_at: None,
+                last_seek_completed_at: None,
+                observed_seeking: false,
                 source_generation: 0,
                 video_click: ClickArbiter::new(),
                 click_undo: None,
@@ -639,6 +904,7 @@ impl Session {
                 chapter_detector: ChapterDetector::default(),
                 observed_ab_loop: AbLoopPoints::default(),
                 pending_ab_loop: None,
+                pending_ab_loop_restore: None,
                 pending_nav: None,
                 preview_worker: SessionPreviewWorker::new(Arc::new(move || {
                     preview_signal.notify()
@@ -765,11 +1031,15 @@ impl Session {
                         }
                     };
                     let live_changed = {
+                        let engine = &*self.shared.engine;
                         let mut state = lock(&self.shared.state);
                         let yt_dlp = state.url_resolver.discover();
                         let js_runtime = state.url_resolver.js_runtime_args();
                         state.replay_cache.set_tools(yt_dlp, js_runtime);
                         let changed = state.replay_cache.set_enabled(*enabled);
+                        if !*enabled {
+                            state.handle_policy_flip(engine, "replay cache disabled");
+                        }
                         if changed || saved_changed {
                             state.queue.push(Event::Notice {
                                 text: if *enabled {
@@ -842,6 +1112,7 @@ impl Session {
                 ReplayCacheAction::CancelDownload {} => {
                     let cancelled = {
                         let mut state = lock(&self.shared.state);
+                        state.cancel_handoff_prep();
                         let cancelled = state.replay_cache.cancel_active();
                         if cancelled {
                             state.queue.push(Event::Notice {
@@ -861,6 +1132,9 @@ impl Session {
                 ReplayCacheAction::Clear {} => {
                     let outcome = {
                         let mut state = lock(&self.shared.state);
+                        if state.replay_engine_path.is_none() {
+                            state.cancel_handoff_prep();
+                        }
                         match state.replay_cache.clear() {
                             Ok(notice) => {
                                 state.public_chapter_replay = None;
@@ -1046,7 +1320,7 @@ impl Session {
                 if was_private != private {
                     state.queue.push_once(Event::ChapterFramesChanged {});
                 }
-                state.sync_url_privacy();
+                state.sync_url_privacy_with_engine(engine);
                 DispatchResult::History { result }
             }
             Route::Lyrics(LyricsAction::LoopPhrase {
@@ -1195,6 +1469,59 @@ impl Session {
                     let js_runtime = state.url_resolver.js_runtime_args();
                     if state.replay_cache.set_tools(yt_dlp, js_runtime) {
                         state.queue.push_once(Event::ReplayCacheChanged {});
+                    }
+                    match action {
+                        crate::youtube_access::YoutubeAccessAction::Account { connected } => {
+                            state.cancel_async_replay_work();
+                            if *connected {
+                                state.handle_policy_flip(engine, "youtube account connected");
+                                state.queue.push_once(Event::ReplayCacheChanged {});
+                            }
+                        }
+                        crate::youtube_access::YoutubeAccessAction::PoToken {
+                            video_id,
+                            lifetime_seconds,
+                            session_token,
+                            ..
+                        } => {
+                            let vid = video_id.trim().to_owned();
+                            if !vid.is_empty() {
+                                let expiry = Instant::now()
+                                    + Duration::from_secs((*lifetime_seconds).max(1));
+                                state
+                                    .isolated_po_token_video_ids
+                                    .insert(vid.clone(), expiry);
+                            }
+                            let matches_current = matches!(
+                                state.machine.machine().snapshot().source.as_ref(),
+                                Some(PlaylistItem::Url(url))
+                                    if okp_core::youtube_access::youtube_video_id(url).as_deref()
+                                        == Some(vid.as_str())
+                            );
+                            if matches_current || session_token.is_some() {
+                                state.handle_policy_flip(engine, "youtube po token active");
+                                state.queue.push_once(Event::ReplayCacheChanged {});
+                            }
+                        }
+                        crate::youtube_access::YoutubeAccessAction::Cookies { cookies } => {
+                            if !cookies.is_empty() {
+                                state.webview_cookies_isolated = true;
+                                state.cookies_isolated_generation = Some(state.source_generation);
+                                state.handle_policy_flip(engine, "youtube cookies active");
+                                state.queue.push_once(Event::ReplayCacheChanged {});
+                            } else {
+                                state.webview_cookies_isolated = false;
+                            }
+                        }
+                        crate::youtube_access::YoutubeAccessAction::AccountCookies {
+                            cookies,
+                            ..
+                        } if !cookies.is_empty() => {
+                            state.cookies_isolated_generation = Some(state.source_generation);
+                            state.handle_policy_flip(engine, "youtube account cookies active");
+                            state.queue.push_once(Event::ReplayCacheChanged {});
+                        }
+                        _ => {}
                     }
                     DispatchResult::Applied {}
                 }
@@ -2055,7 +2382,15 @@ impl Session {
                         },
                     };
                 }
-                if let Err(message) = engine.select_secondary_subtitle(*id) {
+                if state.is_handoff_staging() {
+                    state.abort_staging_cleanly(engine);
+                }
+                if state.is_handoff_switching() {
+                    state.queue_switch_action(PendingSwitchAction::SelectSecondarySubtitle {
+                        id: *id,
+                        request_id: 0,
+                    });
+                } else if let Err(message) = engine.select_secondary_subtitle(*id) {
                     return DispatchResult::Subtitles {
                         result: SubtitleActionResult::Failed { message },
                     };
@@ -2063,6 +2398,27 @@ impl Session {
                 state.interrupt_dialogue(engine);
                 state.tracks.set_asked_secondary(*id);
                 state.history.record_secondary_subtitle(*id, Instant::now());
+                if let Some(cached) = &mut state.cached_playback_state {
+                    let sub_track = (*id).and_then(|sec_id| {
+                        snapshot
+                            .tracks
+                            .iter()
+                            .find(|t| t.kind == TrackKind::Subtitle && t.id == sec_id)
+                    });
+                    cached.secondary_subtitle_intent = sub_track
+                        .map(|t| {
+                            SelectedTrackIntent::Match(okp_core::replay_handoff::TrackDescriptor {
+                                id: t.id,
+                                lang: t.lang.clone(),
+                                title: t.title.clone(),
+                                codec: None,
+                                default: false,
+                                external: false,
+                                external_filename: None,
+                            })
+                        })
+                        .unwrap_or(SelectedTrackIntent::Off);
+                }
                 state.queue.push_once(Event::SubtitlesChanged {});
                 let view = subtitles::project_settings_view(
                     lock(&self.settings).as_ref(),
@@ -2680,9 +3036,21 @@ fn event_loop(shared: &Arc<Shared>) {
 
 impl State {
     fn dispatch_player(&mut self, engine: &dyn Engine, command: &Command) -> DispatchResult {
+        self.dispatch_player_with_resume(engine, command, false)
+    }
+
+    fn dispatch_player_with_resume(
+        &mut self,
+        engine: &dyn Engine,
+        command: &Command,
+        replacing_resume: bool,
+    ) -> DispatchResult {
         if matches!(command, Command::Open { .. } | Command::Close {}) {
             self.user_open_serial = self.user_open_serial.wrapping_add(1);
-            if matches!(command, Command::Close {}) && !self.history.is_private() {
+            if matches!(command, Command::Close {})
+                && !self.history.is_private()
+                && !replacing_resume
+            {
                 self.relaunch.discard();
             } else {
                 self.relaunch.cancel();
@@ -2693,7 +3061,7 @@ impl State {
         if matches!(command, Command::Open { .. }) {
             self.new_queue_open(&result);
         } else if matches!(command, Command::Close {}) {
-            self.sync_url_privacy();
+            self.sync_url_privacy_with_engine(engine);
         }
         result
     }
@@ -2715,21 +3083,22 @@ impl State {
         }
         let mut loaded = false;
         for event in events {
-            loaded |= self.reconcile_event(event, &observation);
+            loaded |= self.reconcile_event(engine, event, &observation);
         }
         loaded |= self.check_youtube_transport(engine, &observation, now);
-        if let Some(fallback_url) = self.pending_replay_fallback.take() {
+        if let Some((fallback_url, resume_from)) = self.pending_replay_fallback.take() {
             okp_core::open_trace::mark("replay fallback to stream");
-            self.fallback_cached_replay_to_stream(engine, fallback_url);
+            self.fallback_cached_replay_to_stream(engine, fallback_url, resume_from);
         }
         if let Some(url) = self.pending_stream_retry.take() {
             self.reopen_with_fresh_stream(engine, url);
         }
-        self.reconcile_observation(&observation);
+        self.reconcile_observation(engine, &observation);
+        self.poll_open_replay_verify(engine);
         self.poll_url_resolver(engine);
         self.poll_link_dispatcher(engine);
         self.poll_relaunch(engine);
-        self.poll_replay_cache(&observation);
+        self.poll_replay_cache(engine, &observation);
         if self.chapter_frames.changed() {
             self.queue.push_once(Event::ChapterFramesChanged {});
         }
@@ -2770,7 +3139,7 @@ impl State {
                 .or(self.resolved_title.as_deref())
         };
         // Remembered per-file choices go first, so the open's own tracks win.
-        if loaded {
+        if loaded && !std::mem::take(&mut self.suppress_history_geometry_once) {
             let restored = self
                 .history
                 .remembered_video_geometry()
@@ -2906,9 +3275,12 @@ impl State {
         } else {
             AbLoopPoints::default()
         };
-        if !is_loaded(self.machine.machine().status()) || self.end_failed {
+        if self.is_handoff_switching() {
+            // Keep active A-B loop state steady during brief cutover reload.
+        } else if !is_loaded(self.machine.machine().status()) || self.end_failed {
             self.observed_ab_loop = AbLoopPoints::default();
             self.pending_ab_loop = None;
+            self.pending_ab_loop_restore = None;
             if self.ab_loop.is_active() {
                 self.ab_loop = AbLoopPoints::default();
                 seek_details_changed = true;
@@ -2922,11 +3294,52 @@ impl State {
                 self.pending_ab_loop = None;
                 self.observed_ab_loop = observed_ab;
             }
-        } else if observed_ab != self.observed_ab_loop {
-            self.observed_ab_loop = observed_ab;
-            if observed_ab != self.ab_loop {
-                self.ab_loop = observed_ab;
-                seek_details_changed = true;
+        } else {
+            let ab_approx_eq = |lhs: Option<f64>, rhs: Option<f64>| match (lhs, rhs) {
+                (Some(a), Some(b)) => (a - b).abs() <= 1e-4,
+                (None, None) => true,
+                _ => false,
+            };
+            let mut force_ab_reconcile = false;
+            let ignore_stale_ab_clear =
+                if let Some((expected, deadline)) = self.pending_ab_loop_restore {
+                    if Instant::now() >= deadline {
+                        self.pending_ab_loop_restore = None;
+                        force_ab_reconcile = true;
+                        false
+                    } else if !observed_ab.is_active()
+                        || (expected.b.is_some()
+                            && observed_ab.b.is_none()
+                            && ab_approx_eq(observed_ab.a, expected.a))
+                        || (expected.a.is_some()
+                            && observed_ab.a.is_none()
+                            && ab_approx_eq(observed_ab.b, expected.b))
+                        || (ab_approx_eq(observed_ab.a, expected.a)
+                            && ab_approx_eq(observed_ab.b, expected.b))
+                    {
+                        // Keep the restore guard armed until the short grace
+                        // window expires (or a user A-B action clears it):
+                        // libmpv can deliver a stale pre-reset (A, B) match on
+                        // the FileLoaded tick and emit reset-on-next-file's
+                        // half-cleared (None, B), (None, None), and half-written
+                        // (A', None) moments later.
+                        self.observed_ab_loop = observed_ab;
+                        true
+                    } else {
+                        self.pending_ab_loop_restore = None;
+                        false
+                    }
+                } else {
+                    false
+                };
+            if !ignore_stale_ab_clear
+                && (force_ab_reconcile || observed_ab != self.observed_ab_loop)
+            {
+                self.observed_ab_loop = observed_ab;
+                if observed_ab != self.ab_loop {
+                    self.ab_loop = observed_ab;
+                    seek_details_changed = true;
+                }
             }
         }
         if let Some(phrase) = &mut self.lyrics.practice.phrase {
@@ -2964,6 +3377,7 @@ impl State {
                 Some(GuestStart::Checking(at) | GuestStart::Releasing(at)) => Some(at),
                 _ => None,
             },
+            self.next_replay_wake(now),
         ]
         .into_iter()
         .flatten()
@@ -3005,7 +3419,13 @@ impl State {
                 message,
             };
         }
+        if self.is_handoff_staging() {
+            self.abort_staging_cleanly(engine);
+        }
         self.video_transform = target;
+        if let Some(cached) = &mut self.cached_playback_state {
+            cached.video_transform = target;
+        }
         self.history.record_video_geometry(target, Instant::now());
         self.queue.push(Event::Notice {
             text: video::geometry_notice(action, target),
@@ -3216,6 +3636,9 @@ impl State {
                         message: "Open media first".to_owned(),
                     }
                 } else {
+                    if self.is_handoff_staging() {
+                        self.abort_staging_cleanly(engine);
+                    }
                     match engine.frame_step(*forward, 0) {
                         Ok(()) => {
                             self.seek_generation = self.seek_generation.wrapping_add(1);
@@ -3314,41 +3737,83 @@ impl State {
                         message: "Open media first".to_owned(),
                     }
                 } else {
+                    if self.is_handoff_staging() {
+                        self.abort_staging_cleanly(engine);
+                    }
                     let was_active = self.ab_loop.is_active();
-                    match engine.toggle_ab_loop() {
-                        Ok(updated) => {
-                            self.ab_loop = AbLoopPoints::new(updated.a, updated.b);
-                            self.pending_ab_loop = Some(self.ab_loop);
-                            self.release_phrase(engine);
-                            let notice = ab_loop::format_notice(self.ab_loop, was_active);
-                            if let Some(ref text) = notice {
-                                self.queue.push(Event::Notice { text: text.clone() });
-                            }
-                            self.queue.push_once(Event::SeekDetailsChanged {});
-                            SeekDetailsActionResult::AbLoopUpdated {
-                                ab_loop: Box::new(AbLoopView::project(
-                                    self.ab_loop,
-                                    snapshot.duration,
-                                )),
-                                notice,
-                            }
+                    if self.is_handoff_switching() {
+                        let pos = snapshot.time_pos.unwrap_or(0.0);
+                        self.ab_loop =
+                            ab_loop::next_cycle_state(self.ab_loop, pos, snapshot.duration);
+                        self.pending_ab_loop = None;
+                        self.pending_ab_loop_restore = None;
+                        self.queue_switch_action(PendingSwitchAction::ToggleAbLoop {
+                            request_id: 0,
+                        });
+                        self.release_phrase(engine);
+                        let notice = ab_loop::format_notice(self.ab_loop, was_active);
+                        if let Some(ref text) = notice {
+                            self.queue.push(Event::Notice { text: text.clone() });
                         }
-                        Err(message) => {
-                            self.queue.push(Event::Notice {
-                                text: "Could not update A-B loop".to_owned(),
-                            });
-                            SeekDetailsActionResult::Unavailable { message }
+                        self.queue.push_once(Event::SeekDetailsChanged {});
+                        SeekDetailsActionResult::AbLoopUpdated {
+                            ab_loop: Box::new(AbLoopView::project(self.ab_loop, snapshot.duration)),
+                            notice,
+                        }
+                    } else {
+                        match engine.toggle_ab_loop() {
+                            Ok(updated) => {
+                                self.ab_loop = AbLoopPoints::new(updated.a, updated.b);
+                                self.pending_ab_loop = Some(self.ab_loop);
+                                self.pending_ab_loop_restore = None;
+                                if let Some(cached) = &mut self.cached_playback_state {
+                                    cached.ab_loop = self.ab_loop;
+                                }
+                                self.release_phrase(engine);
+                                let notice = ab_loop::format_notice(self.ab_loop, was_active);
+                                if let Some(ref text) = notice {
+                                    self.queue.push(Event::Notice { text: text.clone() });
+                                }
+                                self.queue.push_once(Event::SeekDetailsChanged {});
+                                SeekDetailsActionResult::AbLoopUpdated {
+                                    ab_loop: Box::new(AbLoopView::project(
+                                        self.ab_loop,
+                                        snapshot.duration,
+                                    )),
+                                    notice,
+                                }
+                            }
+                            Err(message) => {
+                                self.queue.push(Event::Notice {
+                                    text: "Could not update A-B loop".to_owned(),
+                                });
+                                SeekDetailsActionResult::Unavailable { message }
+                            }
                         }
                     }
                 }
             }
             SeekDetailsAction::ClearAbLoop {} => {
-                let was_active = self.ab_loop.is_active();
-                if snapshot.source.is_some() {
-                    let _ = engine.clear_ab_loop();
+                if self.is_handoff_staging() {
+                    self.abort_staging_cleanly(engine);
                 }
-                self.ab_loop = AbLoopPoints::default();
-                self.pending_ab_loop = Some(self.ab_loop);
+                let was_active = self.ab_loop.is_active();
+                if self.is_handoff_switching() {
+                    self.ab_loop = AbLoopPoints::default();
+                    self.pending_ab_loop = None;
+                    self.pending_ab_loop_restore = None;
+                    self.queue_switch_action(PendingSwitchAction::ClearAbLoop { request_id: 0 });
+                } else {
+                    if snapshot.source.is_some() {
+                        let _ = engine.clear_ab_loop();
+                    }
+                    self.ab_loop = AbLoopPoints::default();
+                    self.pending_ab_loop = Some(self.ab_loop);
+                    self.pending_ab_loop_restore = None;
+                }
+                if let Some(cached) = &mut self.cached_playback_state {
+                    cached.ab_loop = AbLoopPoints::default();
+                }
                 self.release_phrase(engine);
                 let notice = ab_loop::format_notice(self.ab_loop, was_active);
                 if let Some(ref text) = notice {
@@ -3416,6 +3881,7 @@ impl State {
             return result;
         }
         self.ab_loop = AbLoopPoints::new(Some(phrase.start), Some(phrase.end));
+        self.pending_ab_loop_restore = None;
         self.lyrics.practice.phrase = Some(phrase);
         self.queue.push_once(Event::SeekDetailsChanged {});
         self.queue.push_once(Event::LyricsChanged {});
@@ -3453,6 +3919,7 @@ impl State {
         }
         self.ab_loop = AbLoopPoints::default();
         self.pending_ab_loop = Some(self.ab_loop);
+        self.pending_ab_loop_restore = None;
         self.release_phrase(engine);
         self.queue.push_once(Event::SeekDetailsChanged {});
         DispatchResult::Applied {}
@@ -3608,12 +4075,204 @@ impl State {
     /// public. Keep its URL work isolated until a new queue replaces it.
     fn sync_url_privacy(&mut self) {
         let private = self.history.is_private() || self.playlist.is_guest();
+        if private {
+            self.policy_tainted_generation = Some(self.source_generation);
+        }
         if self.replay_cache.set_private(private) {
             self.queue.push_once(Event::ReplayCacheChanged {});
             self.queue.push_once(Event::ChapterFramesChanged {});
         }
         self.url_posters.set_private(private);
         self.url_resolver.set_private(private);
+    }
+
+    fn sync_url_privacy_with_engine(&mut self, engine: &dyn Engine) {
+        let private = self.history.is_private() || self.playlist.is_guest();
+        if private {
+            self.handle_policy_flip(engine, "private session enabled");
+        }
+        self.sync_url_privacy();
+    }
+
+    fn effective_last_seek_at(&self) -> Option<Instant> {
+        match (self.last_seek_at, self.last_seek_completed_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn is_policy_tainted_current(&self) -> bool {
+        self.policy_tainted_generation == Some(self.source_generation)
+            || self.cookies_isolated_generation == Some(self.source_generation)
+    }
+
+    fn is_url_po_token_isolated(&self, url: &str) -> bool {
+        let now = Instant::now();
+        self.url_resolver.has_session_po_token()
+            || okp_core::youtube_access::youtube_video_id(url).is_some_and(|vid| {
+                self.isolated_po_token_video_ids
+                    .get(&vid)
+                    .is_some_and(|exp| *exp > now)
+            })
+    }
+
+    fn is_open_policy_isolated(&self, is_private_open: bool, url: Option<&str>) -> bool {
+        !self.replay_cache.is_enabled()
+            || is_private_open
+            || self.is_policy_tainted_current()
+            || self.webview_cookies_isolated
+            || self.url_resolver.has_session_po_token()
+            || url.is_some_and(|u| {
+                self.url_resolver.account_open(u)
+                    || self.url_resolver.signed_retry(u)
+                    || self.is_url_po_token_isolated(u)
+            })
+    }
+
+    fn is_replay_policy_isolated(&self, url: Option<&str>) -> bool {
+        !self.replay_cache.is_enabled()
+            || self.history.is_private()
+            || self.playlist.is_guest()
+            || self.resolved_is_live
+            || self.is_policy_tainted_current()
+            || self.webview_cookies_isolated
+            || self.url_resolver.has_session_po_token()
+            || url.is_some_and(|u| {
+                self.url_resolver.account_open(u)
+                    || self.url_resolver.signed_retry(u)
+                    || self.is_url_po_token_isolated(u)
+                    || self
+                        .active_resolved_meta
+                        .as_ref()
+                        .is_some_and(|m| m.url == u && m.authenticated_or_isolated)
+            })
+    }
+
+    fn is_handoff_staging(&self) -> bool {
+        matches!(
+            self.pending_local_handoff.as_ref().map(|h| &h.phase),
+            Some(PendingLocalHandoffPhase::Staging)
+        )
+    }
+
+    fn is_handoff_switching(&self) -> bool {
+        matches!(
+            self.pending_local_handoff.as_ref().map(|h| &h.phase),
+            Some(PendingLocalHandoffPhase::Switching { .. })
+        )
+    }
+
+    fn abort_staging_cleanly(&mut self, engine: &dyn Engine) {
+        if self.is_handoff_staging() {
+            engine.abort_staged_handoff();
+            if let Some(handoff) = self.pending_local_handoff.take() {
+                drop(handoff.candidate);
+            }
+            self.local_handoff_attempted = true;
+        }
+    }
+
+    fn queue_switch_action(&mut self, action: PendingSwitchAction) {
+        if let Some(handoff) = self.pending_local_handoff.as_mut()
+            && let PendingLocalHandoffPhase::Switching {
+                pending_actions, ..
+            } = &mut handoff.phase
+        {
+            pending_actions.push(action);
+        }
+    }
+
+    fn handle_policy_flip(&mut self, engine: &dyn Engine, reason: &str) {
+        self.policy_tainted_generation = Some(self.source_generation);
+        self.replay_cache.disarm_generation(self.source_generation);
+        self.cancel_async_replay_work();
+        self.abort_staging_cleanly(engine);
+        if let Some(handoff) = self.pending_local_handoff.take() {
+            let (pending_seeks, pending_actions) = match handoff.phase {
+                PendingLocalHandoffPhase::Switching {
+                    pending_seeks,
+                    pending_actions,
+                    ..
+                } => (pending_seeks, pending_actions),
+                PendingLocalHandoffPhase::Staging => (Vec::new(), Vec::new()),
+            };
+            self.recover_local_to_online_stream(
+                engine,
+                handoff.url,
+                handoff.format_selector,
+                Some(handoff.candidate_version),
+                Some(handoff.candidate),
+                false,
+                false,
+                reason,
+                Some(handoff.preserved),
+                pending_seeks,
+                pending_actions,
+            );
+        } else if let Some(commit) = self.pending_commit_handoff.take() {
+            self.recover_local_to_online_stream(
+                engine,
+                commit.url,
+                commit.format_selector,
+                Some(commit.candidate_version),
+                Some(commit.candidate),
+                false,
+                false,
+                reason,
+                Some(commit.preserved),
+                commit.pending_seeks,
+                commit.pending_actions,
+            );
+        }
+    }
+
+    fn snapshot_current_playback_state(
+        &self,
+        engine: &dyn Engine,
+        observation: &Observation,
+        url: &str,
+    ) -> PreservedPlaybackState {
+        let snapshot = self.machine.machine().snapshot();
+        let start_pos = engine
+            .live_handoff_position()
+            .or(observation.playback.time_pos)
+            .or(snapshot.time_pos)
+            .unwrap_or(0.0);
+        let paused = self.machine.machine().status() == PlaybackStatus::Paused;
+        let speed = self
+            .pending_speed
+            .or(observation.playback.speed)
+            .or(snapshot.speed)
+            .unwrap_or(1.0)
+            .clamp(0.25, 4.0);
+        let subtitle_delay = self.tracks.delay(observation.subtitle_delay);
+        let subtitle_scale = observation.subtitle_scale.or_else(|| {
+            let scale = self.tracks.scale();
+            ((scale - okp_core::subtitle_style::DEFAULT_SCALE).abs() > 1e-4).then_some(scale)
+        });
+        let audio_delay = observation.audio_delay;
+        let secondary_sub_id = self
+            .tracks
+            .effective_secondary_subtitle_id(self.queue.published());
+        let active_meta = self.active_resolved_meta.as_ref().filter(|m| m.url == url);
+        let resolved_chapters = active_meta.map(|m| m.chapters.as_slice()).unwrap_or(&[]);
+        let resolved_height = active_meta.and_then(|m| m.video_height);
+        local_handoff::snapshot_playback_state(
+            start_pos,
+            paused,
+            speed,
+            observation,
+            subtitle_delay,
+            subtitle_scale,
+            audio_delay,
+            self.ab_loop,
+            secondary_sub_id,
+            self.resolved_title.as_deref(),
+            resolved_chapters,
+            resolved_height,
+            self.video_transform,
+            self.explicit_audio_off_active(),
+        )
     }
 
     fn current_public_replay(&self) -> Option<PathBuf> {
@@ -3627,7 +4286,98 @@ impl State {
         self.replay_cache.preview_path(url, selector.as_deref())
     }
 
+    fn cancel_handoff_prep(&mut self) {
+        if let Some(mut prep) = self.pending_handoff_prep.take() {
+            prep.cancelled.store(true, Ordering::Release);
+            let _ = prep.handle.take();
+        }
+        if let Some(mut reverify) = self.pending_handoff_reverify.take() {
+            reverify.cancelled.store(true, Ordering::Release);
+            let _ = reverify.handle.take();
+        }
+        self.prepared_handoff = None;
+    }
+
+    fn cancel_async_replay_work(&mut self) {
+        if let Some(verify) = &self.pending_open_replay_verify {
+            verify.cancelled.store(true, Ordering::Release);
+        }
+        self.cancel_handoff_prep();
+    }
+
+    fn clear_all_async_replay_work(&mut self) {
+        if let Some(mut verify) = self.pending_open_replay_verify.take() {
+            verify.cancelled.store(true, Ordering::Release);
+            let _ = verify.handle.take();
+        }
+        self.cancel_handoff_prep();
+    }
+
+    fn shutdown_async_replay_work(&mut self) {
+        if let Some(mut verify) = self.pending_open_replay_verify.take() {
+            verify.cancelled.store(true, Ordering::Release);
+            if let Some(handle) = verify.handle.take() {
+                let _ = handle.join();
+            }
+        }
+        if let Some(mut prep) = self.pending_handoff_prep.take() {
+            prep.cancelled.store(true, Ordering::Release);
+            if let Some(handle) = prep.handle.take() {
+                let _ = handle.join();
+            }
+        }
+        if let Some(mut reverify) = self.pending_handoff_reverify.take() {
+            reverify.cancelled.store(true, Ordering::Release);
+            if let Some(handle) = reverify.handle.take() {
+                let _ = handle.join();
+            }
+        }
+        self.prepared_handoff = None;
+    }
+
+    fn next_replay_wake(&self, now: Instant) -> Option<Instant> {
+        let playing = self.machine.machine().status() == PlaybackStatus::Playing;
+        let staging_wake = (self.is_handoff_staging() || self.pending_handoff_reverify.is_some())
+            .then(|| now + Duration::from_millis(25));
+        let handoff_deadline = self
+            .pending_local_handoff
+            .as_ref()
+            .map(|handoff| handoff.started_at + Duration::from_secs(5));
+        let subs_deadline = self
+            .pending_handoff_subtitles
+            .as_ref()
+            .map(|pending| pending.deadline);
+        let prepared_wake = (self.prepared_handoff.is_some()
+            && !self.local_handoff_attempted
+            && (playing
+                || self
+                    .effective_last_seek_at()
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2))))
+        .then(|| now + Duration::from_millis(200));
+        let scheduler_wake =
+            self.replay_cache
+                .next_scheduler_wake(playing, self.effective_last_seek_at(), now);
+        [
+            staging_wake,
+            handoff_deadline,
+            subs_deadline,
+            prepared_wake,
+            scheduler_wake,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     fn clear_resolved_url(&mut self) {
+        self.clear_all_async_replay_work();
+        self.explicit_audio_off = false;
+        self.replay_active_candidate = None;
+        self.cached_playback_state = None;
+        self.suppress_history_geometry_once = false;
+        self.pending_rollback_seeks.clear();
+        self.pending_rollback_actions.clear();
+        self.pending_commit_handoff = None;
         self.chapter_frames.reset(None);
         self.public_chapter_replay = None;
         self.resolved_engine_url = None;
@@ -3641,6 +4391,14 @@ impl State {
         self.guest_start = None;
         self.youtube_handoff = None;
         self.last_seek_at = None;
+        self.last_seek_completed_at = None;
+        self.observed_seeking = false;
+        self.active_resolved_meta = None;
+        self.local_handoff_attempted = false;
+        self.pending_local_handoff = None;
+        self.pending_handoff_subtitles = None;
+        self.pending_rollback_restore = None;
+        self.pending_ab_loop_restore = None;
     }
 
     fn publish_url_step(&mut self, step: TimedUrlStep) {
@@ -3654,6 +4412,10 @@ impl State {
         if let Some(url) = self
             .url_resolver
             .take_refused_for_queue(self.playlist.is_guest())
+            && !self.stream_recovery_used
+            && self.pending_local_handoff.is_none()
+            && self.pending_commit_handoff.is_none()
+            && self.replay_engine_path.is_none()
         {
             self.reopen_with_fresh_stream(engine, url);
         }
@@ -3713,7 +4475,7 @@ impl State {
                 self.resolved_title = Some(title);
             }
             if let (Some(current), Some(full)) = (&mut self.resolved_youtube, metadata.youtube) {
-                current.update_description(full);
+                current.update_details(full);
             }
             if !self.history.is_private()
                 && !self.playlist.is_guest()
@@ -3724,6 +4486,29 @@ impl State {
             }
             if !metadata.chapters.is_empty() {
                 engine.apply_resolved_chapters(&metadata.chapters);
+            }
+            if metadata.is_live {
+                self.resolved_is_live = true;
+                self.handle_policy_flip(engine, "late metadata reported live stream");
+                self.queue.push_once(Event::ReplayCacheChanged {});
+            }
+            let meta = self
+                .active_resolved_meta
+                .get_or_insert_with(|| ActiveResolvedMeta {
+                    url: metadata.original_url.clone(),
+                    ..ActiveResolvedMeta::default()
+                });
+            if metadata.video_height.is_some() {
+                meta.video_height = metadata.video_height;
+            }
+            if metadata.duration.is_some() {
+                meta.duration = metadata.duration;
+            }
+            if !metadata.chapters.is_empty() {
+                meta.chapters = metadata.chapters.clone();
+            }
+            if metadata.is_live {
+                meta.authenticated_or_isolated = true;
             }
             self.url_posters
                 .fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
@@ -3818,20 +4603,35 @@ impl State {
                 self.resolved_youtube = resolved.youtube.clone();
                 self.resolved_resume_from = completion.resume_from;
                 self.resolved_is_live = resolved.is_live;
-                let private_open =
+                let stream_private =
                     self.history.is_private() || self.playlist.is_guest() || completion.signed_in;
-                let probed_tracks = (!private_open)
-                    .then(|| completion.probed_tracks.take())
-                    .flatten();
-                let check_guest = !private_open
+                let isolated_signed_in =
+                    completion.signed_in && !self.history.is_private() && !self.playlist.is_guest();
+                let policy_isolated = self
+                    .is_replay_policy_isolated(Some(&completion.original_url))
+                    || resolved.is_live
+                    || completion.signed_in;
+                let engine_private = stream_private
+                    || self.webview_cookies_isolated
+                    || self.url_resolver.has_session_po_token()
+                    || self.is_url_po_token_isolated(&completion.original_url);
+                let allow_b3_isolated_signed_probe = isolated_signed_in
+                    && !self.webview_cookies_isolated
+                    && !self.url_resolver.has_session_po_token()
+                    && !self.is_url_po_token_isolated(&completion.original_url);
+                let probed_tracks = completion.probed_tracks.take().filter(|tracks| {
+                    !policy_isolated || (allow_b3_isolated_signed_probe && tracks.is_isolated())
+                });
+                let check_guest = !stream_private
                     && !self.stream_recovery_used
                     && self.url_resolver.checking_guest_start();
                 match engine.start_resolved_url(
                     &resolved,
                     completion.resume_from,
-                    private_open,
+                    engine_private,
                     probed_tracks,
                     check_guest,
+                    self.explicit_audio_off,
                 ) {
                     Ok((entry, target, held)) => {
                         self.guest_start = held.then_some(GuestStart::Loading);
@@ -3845,6 +4645,19 @@ impl State {
                         self.resolved_engine_url = Some(target);
                         okp_core::open_trace::mark(&format!("loadfile accepted entry={entry:?}"));
                         self.load = entry;
+                        if resolved.is_live {
+                            self.handle_policy_flip(engine, "resolved stream is live");
+                        }
+                        self.active_resolved_meta = Some(ActiveResolvedMeta {
+                            url: completion.original_url.clone(),
+                            video_height: resolved.video_height,
+                            duration: resolved.duration,
+                            chapters: resolved.chapters.clone(),
+                            authenticated_or_isolated: policy_isolated,
+                        });
+                        if policy_isolated {
+                            self.replay_cache.disarm_generation(self.source_generation);
+                        }
                     }
                     Err(ref message)
                         if {
@@ -4016,6 +4829,17 @@ impl State {
         self.url_resolver.cancel();
         self.url_resolver.prefetch_queue(None);
         self.link_dispatcher.cancel();
+        self.shutdown_async_replay_work();
+        engine.abort_staged_handoff();
+        engine.abandon_retiring_handoff();
+        self.pending_local_handoff = None;
+        self.pending_commit_handoff = None;
+        self.pending_handoff_subtitles = None;
+        self.pending_rollback_restore = None;
+        self.pending_rollback_seeks.clear();
+        self.pending_rollback_actions.clear();
+        self.replay_active_candidate = None;
+        self.cached_playback_state = None;
         self.replay_cache_pin = None;
         self.replay_cache.shutdown();
         self.clip_export.shutdown();
@@ -4102,24 +4926,29 @@ impl State {
                 let format_selector = url_resolver::needs_yt_dlp(&original_url)
                     .then(|| self.url_resolver.select_format_for(&original_url));
                 let private_at_start = self.history.is_private();
-                let acquired_replay = if private_at_start {
+                let replay_cache_blocked =
+                    private_at_start || self.is_replay_policy_isolated(Some(&original_url));
+                let pinned_replay = if replay_cache_blocked {
                     None
                 } else {
                     self.replay_cache
-                        .acquire(&original_url, format_selector.as_deref())
+                        .pin_replay_for_open(&original_url, format_selector.as_deref())
                 };
                 let yt_dlp_available = self.url_resolver.discover().is_some();
-                let result = self.save_video.prepare(PrepareInput {
-                    original_url,
-                    requested_title: title.clone(),
-                    current_title,
-                    history_title,
-                    format_selector,
-                    private_at_start,
-                    is_live,
-                    yt_dlp_available,
-                    acquired_replay,
-                });
+                let result = self.save_video.prepare_with_pinned(
+                    PrepareInput {
+                        original_url,
+                        requested_title: title.clone(),
+                        current_title,
+                        history_title,
+                        format_selector,
+                        private_at_start,
+                        is_live,
+                        yt_dlp_available,
+                        acquired_replay: None,
+                    },
+                    pinned_replay,
+                );
                 DispatchResult::SaveVideo { result }
             }
             SaveVideoAction::ConfirmDestination { job_id, path } => {
@@ -4170,59 +4999,256 @@ impl State {
             Some(PlaylistItem::Url(url)) => self.url_resolver.replay_format_for(url),
             _ => None,
         };
+        let playing_cached = self.replay_engine_path.is_some()
+            && !self.history.is_private()
+            && !self.playlist.is_guest()
+            && self.replay_cache.is_enabled();
         self.replay_cache.view(
             current_source,
             self.source_generation,
-            self.replay_engine_path.is_some(),
+            playing_cached,
             format_selector.as_deref(),
         )
     }
 
-    fn poll_replay_cache(&mut self, observation: &Observation) {
-        let snapshot = self.machine.machine().snapshot();
-        let current_url = match snapshot.source.as_ref() {
-            Some(PlaylistItem::Url(url)) => Some(url.clone()),
-            _ => None,
+    fn poll_open_replay_verify(&mut self, engine: &dyn Engine) {
+        let recv = match self.pending_open_replay_verify.as_ref() {
+            Some(verify) => verify.result_rx.try_recv(),
+            None => return,
         };
-        // Admission consumes the candidate. Use the playing URL so an active
-        // background transfer also yields when the demuxer runs out of data.
-        let youtube_vod = !self.resolved_is_live
-            && self.replay_engine_path.is_none()
-            && current_url
-                .as_deref()
-                .is_some_and(okp_core::youtube_open::is_youtube_url);
-        let low_cache = |threshold| {
-            observation.playback.cache_duration.is_some_and(|ahead| {
-                let remaining =
-                    snapshot.duration.unwrap_or(f64::INFINITY) - snapshot.time_pos.unwrap_or(0.0);
-                ahead < threshold && ahead + 0.25 < remaining
-            })
+        let outcome = match recv {
+            Ok(outcome) => Some(outcome),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
-        let yielding_to_player = youtube_vod
-            && (self
-                .last_seek_at
-                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5))
-                || observation.waiting_for_playback
-                || observation.buffering
-                || low_cache(5.0));
-        // Keep healthy transfers, manual pauses and a fully buffered tail.
-        // Do not re-arm the download on refill: the next Open can offer it.
-        if youtube_vod
-            && self.machine.machine().status() == PlaybackStatus::Playing
-            && (observation.buffering || (!observation.waiting_for_playback && low_cache(1.0)))
-        {
-            self.replay_cache.yield_to_playback();
+        let Some(mut verify) = self.pending_open_replay_verify.take() else {
+            return;
+        };
+        verify.handle.take();
+        if verify.source_generation != self.source_generation {
+            return;
+        }
+        let policy_blocked = verify.is_private || self.is_replay_policy_isolated(Some(&verify.url));
+        if policy_blocked {
+            drop(outcome);
+            self.start_streaming_after_open_replay_miss(engine, verify);
+            return;
+        }
+        match outcome {
+            Some((candidate, OpenReplayVerifyOutcome::Verified)) => {
+                if !verify_file_revision(&candidate.path, &candidate.file_revision).unwrap_or(false)
+                {
+                    self.replay_cache.quarantine_rejected_candidate(
+                        candidate,
+                        true,
+                        "cached replay file revision changed before open",
+                    );
+                    self.queue.push_once(Event::ReplayCacheChanged {});
+                } else {
+                    let candidate_version = candidate.version();
+                    let effective_selector = verify
+                        .format_selector
+                        .clone()
+                        .or_else(|| candidate.format_selector.clone());
+                    if let Some(verified) = self.replay_cache.confirm_pinned(candidate) {
+                        let loaded = if verify.paused {
+                            engine.open_paused(
+                                &MediaSource::local(&verified.acquired.path),
+                                verify.resume_from.unwrap_or(0.0),
+                            )
+                        } else {
+                            engine
+                                .forward_cached_replay(&verified.acquired.path, verify.resume_from)
+                        };
+                        match loaded {
+                            Ok(entry) => {
+                                self.load = entry;
+                                self.replay_engine_path = Some(verified.acquired.path);
+                                self.replay_cache_pin = Some(verified.acquired.pin);
+                                self.replay_active_candidate = Some(ActiveCachedReplay {
+                                    format_selector: effective_selector.clone(),
+                                    version: candidate_version,
+                                });
+                                self.replay_cache
+                                    .note_acquired(&verify.url, effective_selector);
+                                self.queue.push_once(Event::ReplayCacheChanged {});
+                                return;
+                            }
+                            Err(_) => {
+                                drop(verified);
+                                if let Some(pin_now) = self
+                                    .replay_cache
+                                    .pin_replay_for_open(&verify.url, effective_selector.as_deref())
+                                {
+                                    if pin_now.version() == candidate_version {
+                                        self.replay_cache.quarantine_rejected_candidate(
+                                            pin_now,
+                                            true,
+                                            "engine failed to open verified cached replay",
+                                        );
+                                    } else {
+                                        drop(pin_now);
+                                        self.replay_cache.mark_rejected(
+                                            &verify.url,
+                                            effective_selector.as_deref(),
+                                        );
+                                    }
+                                } else {
+                                    self.replay_cache
+                                        .mark_rejected(&verify.url, effective_selector.as_deref());
+                                }
+                                self.queue.push_once(Event::ReplayCacheChanged {});
+                            }
+                        }
+                    }
+                }
+            }
+            Some((candidate, OpenReplayVerifyOutcome::CorruptOrInvalid(reason))) => {
+                self.replay_cache
+                    .quarantine_rejected_candidate(candidate, true, &reason);
+                self.queue.push_once(Event::ReplayCacheChanged {});
+            }
+            Some((candidate, OpenReplayVerifyOutcome::TrackMismatch(reason))) => {
+                self.replay_cache
+                    .quarantine_rejected_candidate(candidate, false, &reason);
+                verify.disarm_replay_cache = true;
+                self.queue.push_once(Event::ReplayCacheChanged {});
+            }
+            Some((candidate, OpenReplayVerifyOutcome::TransientIo))
+            | Some((candidate, OpenReplayVerifyOutcome::Cancelled)) => {
+                drop(candidate);
+            }
+            None => {}
+        }
+        self.start_streaming_after_open_replay_miss(engine, verify);
+    }
+
+    fn start_streaming_after_open_replay_miss(
+        &mut self,
+        engine: &dyn Engine,
+        verify: PendingOpenReplayVerify,
+    ) {
+        let location = verify.url;
+        let is_private = verify.is_private || self.history.is_private() || self.playlist.is_guest();
+        let policy_isolated = is_private || self.is_replay_policy_isolated(Some(&location));
+        let needs_extractor = url_resolver::needs_yt_dlp(&location);
+        if needs_extractor && self.url_resolver.resolver_expected() {
+            if !verify.is_playlist_preload
+                && self.machine.machine().status() != PlaybackStatus::Idle
+            {
+                engine.stop_for_resolution();
+            }
+            if let Some(video_id) = okp_core::youtube_access::youtube_video_id(&location)
+                && !self.url_resolver.account_open(&location)
+                && self.history.saved_youtube_title(&location).is_none()
+            {
+                self.url_resolver.lookup_title(video_id);
+            }
+            self.url_resolver.start_when_ready(
+                location.clone(),
+                verify.resume_from,
+                verify.request_id,
+            );
+        } else if url_resolver::requires_yt_dlp(&location) {
+            if let Some(line) = crate::url_resolve::extractor_failure_log_line(
+                "Open URL",
+                &UrlResolveError::ToolMissing,
+            ) {
+                eprintln!("{line}");
+            }
+            let diagnostic = url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
+            self.fail_resolved_open(&location, verify.request_id, &diagnostic);
+            return;
+        } else {
+            let source = MediaSource {
+                kind: SourceKind::Url,
+                location: location.clone(),
+                path_bytes: None,
+            };
+            let forward_res = if verify.paused {
+                engine.open_paused(&source, verify.resume_from.unwrap_or(0.0))
+            } else {
+                engine.forward(
+                    &Command::Open {
+                        source: source.clone(),
+                        resume_from: verify.resume_from,
+                        audio_track: None,
+                        subtitle_track: None,
+                    },
+                    verify.request_id,
+                )
+            };
+            match forward_res {
+                Ok(entry) => self.load = entry,
+                Err(message) => {
+                    let diagnostic =
+                        okp_core::playback_failure::PlaybackFailureDiagnostic::application(message);
+                    self.fail_resolved_open(&location, verify.request_id, &diagnostic);
+                    return;
+                }
+            }
+        }
+        if !policy_isolated && !verify.disarm_replay_cache {
+            let yt_dlp = self.url_resolver.discover();
+            let js_runtime = self.url_resolver.js_runtime_args();
+            self.replay_cache.set_tools(yt_dlp, js_runtime);
+            self.replay_cache.offer_stream(
+                location,
+                self.source_generation,
+                verify.format_selector,
+            );
+        } else {
+            self.replay_cache.disarm_generation(self.source_generation);
+        }
+        self.queue.push_once(Event::ReplayCacheChanged {});
+    }
+
+    fn poll_replay_cache(&mut self, engine: &dyn Engine, observation: &Observation) {
+        let (current_url, snapshot_time_pos, snapshot_duration) = {
+            let snapshot = self.machine.machine().snapshot();
+            let current_url = match snapshot.source.as_ref() {
+                Some(PlaylistItem::Url(url)) => Some(url.clone()),
+                _ => None,
+            };
+            (current_url, snapshot.time_pos, snapshot.duration)
+        };
+        let isolated = self.is_replay_policy_isolated(current_url.as_deref())
+            || self.is_unseekable_live(&observation.playback);
+        if isolated {
+            self.replay_cache.disarm_generation(self.source_generation);
+            self.cancel_handoff_prep();
+            self.abort_staging_cleanly(engine);
         }
         let playing = self.machine.machine().status() == PlaybackStatus::Playing
-            && !yielding_to_player
+            && !isolated
             && !self.end_failed
             && !self.url_resolver.is_resolving()
-            && self.replay_engine_path.is_none();
-        let outcome = self.replay_cache.poll(
+            && self.replay_engine_path.is_none()
+            && self.pending_local_handoff.is_none()
+            && self.pending_commit_handoff.is_none();
+        let effective_cache_duration = observation.playback.cache_duration.or_else(|| {
+            (!engine.supports_local_handoff()
+                && !observation.buffering
+                && !observation.waiting_for_playback)
+                .then(|| snapshot_duration.unwrap_or(10.0).max(10.0))
+        });
+        let demand = okp_core::replay_handoff::PlaybackDemand {
+            playing,
+            buffering: observation.buffering,
+            waiting_for_playback: observation.waiting_for_playback,
+            foreground_network_demand: engine.youtube_foreground_demand(),
+            cache_duration: effective_cache_duration,
+            time_pos: snapshot_time_pos,
+            duration: snapshot_duration
+                .or_else(|| self.active_resolved_meta.as_ref().and_then(|m| m.duration)),
+            since_last_seek: self.effective_last_seek_at().map(|at| at.elapsed()),
+            resolving: self.url_resolver.is_resolving(),
+            guest_start_held: self.guest_start.is_some(),
+        };
+        let outcome = self.replay_cache.poll_with_demand(
             self.source_generation,
             current_url.as_deref(),
-            snapshot.duration,
-            playing,
+            &demand,
             self.resolved_is_live,
         );
         for notice in outcome.notices {
@@ -4236,45 +5262,1646 @@ impl State {
                 self.queue.push_once(Event::ChapterFramesChanged {});
             }
         }
+        self.poll_handoff_prep(isolated);
+        self.poll_handoff_reverify(engine, observation, isolated);
+        self.poll_local_handoff_staging(engine, observation);
+        self.maybe_start_local_handoff(engine, observation, current_url.as_deref());
     }
 
-    fn fallback_cached_replay_to_stream(&mut self, engine: &dyn Engine, url: String) {
+    fn poll_handoff_reverify(
+        &mut self,
+        engine: &dyn Engine,
+        observation: &Observation,
+        isolated: bool,
+    ) {
+        let stale = match self.pending_handoff_reverify.as_ref() {
+            Some(reverify) => {
+                reverify.prepared.source_generation != self.source_generation
+                    || self.local_handoff_attempted
+                    || self.replay_engine_path.is_some()
+                    || self.pending_local_handoff.is_some()
+                    || self.pending_commit_handoff.is_some()
+                    || isolated
+                    || self.end_failed
+                    || self.karaoke.view().mode == crate::karaoke::KaraokeMode::Instrumental
+            }
+            None => return,
+        };
+        if stale {
+            if let Some(mut reverify) = self.pending_handoff_reverify.take() {
+                reverify.cancelled.store(true, Ordering::Release);
+                let _ = reverify.handle.take();
+                drop(reverify.prepared.candidate);
+            }
+            self.local_handoff_attempted = true;
+            return;
+        }
+        let recv = match self.pending_handoff_reverify.as_ref() {
+            Some(reverify) => reverify.result_rx.try_recv(),
+            None => return,
+        };
+        let verified = match recv {
+            Ok(verified) => verified,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let Some(mut reverify) = self.pending_handoff_reverify.take() else {
+            return;
+        };
+        reverify.handle.take();
+        if reverify.prepared.source_generation != self.source_generation || isolated {
+            drop(reverify.prepared.candidate);
+            self.local_handoff_attempted = true;
+            return;
+        }
+        match verified {
+            Some(backings) => {
+                self.attempt_in_place_local_commit(
+                    engine,
+                    observation,
+                    reverify.prepared,
+                    backings,
+                    reverify.attempts,
+                );
+            }
+            None => {
+                okp_core::open_trace::mark(
+                    "local handoff rejected reason=in_place_reverify_failed",
+                );
+                drop(reverify.prepared.candidate);
+                self.local_handoff_attempted = true;
+            }
+        }
+    }
+
+    fn poll_handoff_prep(&mut self, isolated: bool) {
+        let stale = match self.pending_handoff_prep.as_ref() {
+            Some(prep) => {
+                prep.source_generation != self.source_generation
+                    || self.local_handoff_attempted
+                    || self.replay_engine_path.is_some()
+                    || self.pending_local_handoff.is_some()
+                    || self.pending_commit_handoff.is_some()
+                    || self.pending_handoff_reverify.is_some()
+                    || isolated
+            }
+            None => return,
+        };
+        if stale {
+            self.cancel_handoff_prep();
+            return;
+        }
+        let recv = match self.pending_handoff_prep.as_ref() {
+            Some(prep) => prep.result_rx.try_recv(),
+            None => return,
+        };
+        let result = match recv {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_handoff_prep = None;
+                self.local_handoff_attempted = true;
+                return;
+            }
+        };
+        let Some(mut prep) = self.pending_handoff_prep.take() else {
+            return;
+        };
+        prep.handle.take();
+        if prep.source_generation != self.source_generation || isolated {
+            return;
+        }
+        match result {
+            HandoffPrepResult::Verified {
+                candidate,
+                preprobe,
+                prepared_backings,
+            } => {
+                self.prepared_handoff = Some(PreparedHandoff {
+                    url: prep.url,
+                    format_selector: prep.format_selector,
+                    source_generation: prep.source_generation,
+                    candidate,
+                    preprobe,
+                    prepared_backings,
+                });
+            }
+            HandoffPrepResult::Corrupt { candidate, reason } => {
+                okp_core::open_trace::mark(&format!(
+                    "local handoff rejected reason=corrupt ({reason})"
+                ));
+                self.replay_cache
+                    .quarantine_rejected_candidate(candidate, true, &reason);
+                self.queue.push_once(Event::ReplayCacheChanged {});
+                self.local_handoff_attempted = true;
+            }
+            HandoffPrepResult::PreprobeFailed {
+                candidate,
+                reason,
+                permanently_unusable,
+            } => {
+                okp_core::open_trace::mark(&format!(
+                    "local handoff rejected reason=preprobe_failed ({reason})"
+                ));
+                if permanently_unusable {
+                    self.replay_cache
+                        .quarantine_rejected_candidate(candidate, true, &reason);
+                    self.queue.push_once(Event::ReplayCacheChanged {});
+                } else {
+                    drop(candidate);
+                }
+                self.local_handoff_attempted = true;
+            }
+            HandoffPrepResult::Transient { candidate, reason } => {
+                okp_core::open_trace::mark(&format!(
+                    "local handoff deferred reason=transient_verify_io ({reason})"
+                ));
+                drop(candidate);
+                self.local_handoff_attempted = true;
+            }
+            HandoffPrepResult::Cancelled { candidate } => {
+                drop(candidate);
+            }
+        }
+    }
+
+    fn explicit_audio_off_active(&self) -> bool {
+        self.explicit_audio_off
+            || matches!(
+                self.pending_tracks
+                    .iter()
+                    .rev()
+                    .find(|(kind, _)| *kind == TrackKind::Audio),
+                Some((_, None))
+            )
+    }
+
+    fn build_active_handoff_facts(
+        &self,
+        engine: &dyn Engine,
+        observation: &Observation,
+        url: &str,
+        expected_selector: Option<String>,
+    ) -> okp_core::replay_handoff::ActivePlaybackFacts {
+        let snapshot = self.machine.machine().snapshot();
+        let live_pos = engine
+            .live_handoff_position()
+            .or(observation.playback.time_pos)
+            .or(snapshot.time_pos);
+        let status = self.machine.machine().status();
+        let active_meta = self.active_resolved_meta.as_ref().filter(|m| m.url == url);
+        let active_isolated = self.is_policy_tainted_current()
+            || self.webview_cookies_isolated
+            || self.url_resolver.account_open(url)
+            || self.url_resolver.signed_retry(url)
+            || self.is_url_po_token_isolated(url)
+            || active_meta.is_some_and(|m| m.authenticated_or_isolated);
+        let secondary_sub_id = self
+            .tracks
+            .effective_secondary_subtitle_id(self.queue.published());
+        let track_intents = local_handoff::extract_active_track_intents(
+            observation,
+            secondary_sub_id,
+            self.explicit_audio_off_active(),
+        );
+        okp_core::replay_handoff::ActivePlaybackFacts {
+            canonical_source_key: okp_core::replay_cache::replay_source_key(url),
+            expected_youtube_video_id: okp_core::youtube_access::youtube_video_id(url),
+            requires_youtube_video_id: okp_core::youtube_open::is_youtube_url(url),
+            format_selector: expected_selector,
+            cache_enabled: self.replay_cache.is_enabled(),
+            private_session: self.history.is_private(),
+            guest_queue: self.playlist.is_guest(),
+            authenticated_or_isolated: active_isolated,
+            is_live: self.resolved_is_live || self.is_unseekable_live(&observation.playback),
+            karaoke_active: self.karaoke.view().mode == crate::karaoke::KaraokeMode::Instrumental,
+            resolving: self.url_resolver.is_resolving(),
+            guest_start_held: self.guest_start.is_some(),
+            playing: status == PlaybackStatus::Playing,
+            paused: status == PlaybackStatus::Paused,
+            waiting_for_playback: observation.waiting_for_playback,
+            buffering: observation.buffering,
+            seeking: observation.seeking,
+            time_pos: live_pos,
+            duration: observation
+                .playback
+                .duration
+                .or(snapshot.duration)
+                .or_else(|| active_meta.and_then(|m| m.duration)),
+            since_last_seek: self.effective_last_seek_at().map(|at| at.elapsed()),
+            active_video_height: observation
+                .video
+                .and_then(|v| u64::try_from(v.height).ok())
+                .or_else(|| active_meta.and_then(|m| m.video_height)),
+            active_video_codec: observation.video_codec.clone(),
+            active_container_fps: observation
+                .playback
+                .container_fps
+                .filter(|fps| fps.is_finite() && *fps > 0.0),
+            active_has_video: observation.video.is_some()
+                || active_meta.is_some_and(|m| m.video_height.is_some()),
+            active_has_audio: track_intents.active_has_audio,
+            active_audio_intent: track_intents.audio_intent,
+            sub_intent: track_intents.subtitle_intent,
+            secondary_sub_intent: track_intents.secondary_subtitle_intent,
+        }
+    }
+
+    fn precheck_handoff_policy_and_identity(
+        active: &okp_core::replay_handoff::ActivePlaybackFacts,
+        candidate_key: &str,
+        candidate_video_id: Option<&str>,
+        candidate_selector: Option<&str>,
+        container_verified: bool,
+    ) -> Result<(), okp_core::replay_handoff::HandoffRejectionReason> {
+        use okp_core::replay_handoff::HandoffRejectionReason;
+        if !active.cache_enabled {
+            return Err(HandoffRejectionReason::CacheDisabled);
+        }
+        if active.private_session {
+            return Err(HandoffRejectionReason::PrivateSession);
+        }
+        if active.guest_queue {
+            return Err(HandoffRejectionReason::GuestQueue);
+        }
+        if active.authenticated_or_isolated {
+            return Err(HandoffRejectionReason::IsolatedSession);
+        }
+        if active.is_live {
+            return Err(HandoffRejectionReason::LiveStream);
+        }
+        if active.karaoke_active {
+            return Err(HandoffRejectionReason::KaraokeActive);
+        }
+        let active_key = active.canonical_source_key.trim();
+        let cand_key = candidate_key.trim();
+        if active_key.is_empty() || cand_key.is_empty() || active_key != cand_key {
+            return Err(HandoffRejectionReason::SourceKeyMismatch);
+        }
+        fn norm(raw: Option<&str>) -> Option<&str> {
+            raw.map(str::trim).filter(|s| !s.is_empty())
+        }
+        let expected_id = norm(active.expected_youtube_video_id.as_deref());
+        let cand_id = norm(candidate_video_id);
+        if active.requires_youtube_video_id || expected_id.is_some() || cand_id.is_some() {
+            if active.requires_youtube_video_id && (expected_id.is_none() || cand_id.is_none()) {
+                return Err(HandoffRejectionReason::IdentityUnknown);
+            }
+            if expected_id != cand_id {
+                return Err(HandoffRejectionReason::VideoIdMismatch);
+            }
+        }
+        let active_fmt = norm(active.format_selector.as_deref());
+        let cand_fmt = norm(candidate_selector);
+        if active_fmt.is_none() || cand_fmt.is_none() || active_fmt != cand_fmt {
+            return Err(HandoffRejectionReason::FormatMismatch);
+        }
+        if !container_verified {
+            return Err(HandoffRejectionReason::UnverifiedContainer);
+        }
+        Ok(())
+    }
+
+    fn maybe_start_local_handoff(
+        &mut self,
+        engine: &dyn Engine,
+        observation: &Observation,
+        current_url: Option<&str>,
+    ) {
+        if !engine.supports_local_handoff()
+            || self.replay_engine_path.is_some()
+            || self.pending_local_handoff.is_some()
+            || self.pending_commit_handoff.is_some()
+            || self.local_handoff_attempted
+            || self.pending_handoff_prep.is_some()
+            || self.pending_handoff_reverify.is_some()
+        {
+            return;
+        }
+        let Some(url) = current_url else {
+            return;
+        };
+        if self.is_replay_policy_isolated(Some(url)) {
+            return;
+        }
+
+        let expected_selector =
+            handoff_format_selector(url, self.url_resolver.replay_format_for(url).as_deref());
+        let active_facts =
+            self.build_active_handoff_facts(engine, observation, url, expected_selector);
+
+        if self.prepared_handoff.is_none() {
+            let Some(ready) = self.replay_cache.take_ready_handoff() else {
+                return;
+            };
+            if ready.source_generation != self.source_generation
+                || okp_core::replay_cache::replay_source_key(&ready.url)
+                    != okp_core::replay_cache::replay_source_key(url)
+            {
+                return;
+            }
+            let cand_selector = handoff_format_selector(url, ready.format_selector.as_deref());
+            let cand_vid = ready.metadata.as_ref().and_then(|m| m.video_id.as_deref());
+            let container_verified = ready
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m.container_verified);
+            if let Err(reason) = Self::precheck_handoff_policy_and_identity(
+                &active_facts,
+                &okp_core::replay_cache::replay_source_key(&ready.url),
+                cand_vid,
+                cand_selector.as_deref(),
+                container_verified,
+            ) {
+                okp_core::open_trace::mark(&format!("local handoff rejected reason={reason:?}"));
+                self.local_handoff_attempted = true;
+                return;
+            }
+            let Some(candidate) = self
+                .replay_cache
+                .pin_candidate_for_handoff(url, ready.format_selector.as_deref())
+            else {
+                okp_core::open_trace::mark("local handoff rejected reason=pin_missing");
+                self.local_handoff_attempted = true;
+                return;
+            };
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_worker = Arc::clone(&cancelled);
+            let signal = Arc::clone(&self.notify_signal);
+            let requires_preprobe = engine.supports_local_preprobe();
+            let okpyt_targets = engine.active_okpyt_targets();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::Builder::new()
+                .name("okp-handoff-prep".to_owned())
+                .spawn(move || {
+                    let result = match verify_pinned_candidate(&candidate, &cancel_worker) {
+                        ReplayIntegrityVerdict::Verified => {
+                            if requires_preprobe {
+                                match local_handoff::probe_local_media_with_mpv_detailed(
+                                    &candidate.path,
+                                    &cancel_worker,
+                                ) {
+                                    Ok(preprobe) => {
+                                        let prepared_backings = verify_local_backings_for_candidate(
+                                            &okpyt_targets,
+                                            &candidate,
+                                            &cancel_worker,
+                                        );
+                                        if cancel_worker.load(Ordering::Acquire) {
+                                            HandoffPrepResult::Cancelled { candidate }
+                                        } else {
+                                            HandoffPrepResult::Verified {
+                                                candidate,
+                                                preprobe: Some(preprobe),
+                                                prepared_backings,
+                                            }
+                                        }
+                                    }
+                                    Err(local_handoff::LocalPreProbeError::Cancelled) => {
+                                        HandoffPrepResult::Cancelled { candidate }
+                                    }
+                                    Err(local_handoff::LocalPreProbeError::Transient(reason)) => {
+                                        HandoffPrepResult::Transient { candidate, reason }
+                                    }
+                                    Err(local_handoff::LocalPreProbeError::InvalidMedia(
+                                        reason,
+                                    )) => HandoffPrepResult::PreprobeFailed {
+                                        candidate,
+                                        reason,
+                                        permanently_unusable: true,
+                                    },
+                                }
+                            } else {
+                                let prepared_backings = verify_local_backings_for_candidate(
+                                    &okpyt_targets,
+                                    &candidate,
+                                    &cancel_worker,
+                                );
+                                if cancel_worker.load(Ordering::Acquire) {
+                                    HandoffPrepResult::Cancelled { candidate }
+                                } else {
+                                    HandoffPrepResult::Verified {
+                                        candidate,
+                                        preprobe: None,
+                                        prepared_backings,
+                                    }
+                                }
+                            }
+                        }
+                        ReplayIntegrityVerdict::Cancelled => {
+                            HandoffPrepResult::Cancelled { candidate }
+                        }
+                        ReplayIntegrityVerdict::CorruptOrInvalid(reason) => {
+                            HandoffPrepResult::Corrupt { candidate, reason }
+                        }
+                        ReplayIntegrityVerdict::TransientIo(reason) => {
+                            HandoffPrepResult::Transient { candidate, reason }
+                        }
+                    };
+                    let _ = tx.send(result);
+                    signal.notify();
+                })
+                .ok();
+            if handle.is_none() {
+                self.local_handoff_attempted = true;
+                return;
+            }
+            self.pending_handoff_prep = Some(PendingHandoffPrep {
+                url: ready.url,
+                format_selector: ready.format_selector,
+                source_generation: ready.source_generation,
+                cancelled,
+                result_rx: rx,
+                handle,
+            });
+            return;
+        }
+
+        let Some(mut prepared) = self.prepared_handoff.take() else {
+            return;
+        };
+        if prepared.source_generation != self.source_generation
+            || okp_core::replay_cache::replay_source_key(&prepared.url)
+                != okp_core::replay_cache::replay_source_key(url)
+        {
+            return;
+        }
+        let cand_selector =
+            handoff_format_selector(&prepared.url, prepared.format_selector.as_deref());
+        let cand_vid = prepared
+            .candidate
+            .metadata
+            .as_ref()
+            .and_then(|m| m.video_id.clone());
+        let container_verified = prepared
+            .candidate
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m.container_verified);
+
+        if active_facts.resolving
+            || active_facts.guest_start_held
+            || (!active_facts.paused
+                && (active_facts.waiting_for_playback || !active_facts.playing))
+            || active_facts.buffering
+            || active_facts.seeking
+        {
+            if let Err(reason) = Self::precheck_handoff_policy_and_identity(
+                &active_facts,
+                &okp_core::replay_cache::replay_source_key(&prepared.url),
+                cand_vid.as_deref(),
+                cand_selector.as_deref(),
+                container_verified,
+            ) {
+                okp_core::open_trace::mark(&format!("local handoff rejected reason={reason:?}"));
+                drop(prepared);
+                self.local_handoff_attempted = true;
+                return;
+            }
+            self.prepared_handoff = Some(prepared);
+            return;
+        }
+
+        let candidate_facts = okp_core::replay_handoff::LocalCandidateFacts {
+            source_key: okp_core::replay_cache::replay_source_key(&prepared.url),
+            candidate_youtube_video_id: cand_vid,
+            format_selector: cand_selector,
+            container_verified,
+            metadata: prepared.candidate.metadata.clone(),
+            probed_by_player: prepared.preprobe.is_some(),
+            probed_duration_secs: prepared.preprobe.as_ref().and_then(|p| p.duration_secs),
+            probed_video_height: prepared.preprobe.as_ref().and_then(|p| p.video_height),
+            probed_video_codec: prepared
+                .preprobe
+                .as_ref()
+                .and_then(|p| p.video_codec.clone()),
+            probed_container_fps: prepared.preprobe.as_ref().and_then(|p| p.container_fps),
+            probed_has_video: prepared.preprobe.as_ref().map(|p| p.has_video),
+            probed_has_audio: prepared.preprobe.as_ref().map(|p| p.has_audio),
+            audio_tracks: prepared
+                .preprobe
+                .as_ref()
+                .map(|p| p.audio_tracks.clone())
+                .unwrap_or_default(),
+            subtitle_tracks: prepared
+                .preprobe
+                .as_ref()
+                .map(|p| p.subtitle_tracks.clone())
+                .unwrap_or_default(),
+        };
+        match okp_core::replay_handoff::evaluate_local_handoff(&active_facts, &candidate_facts) {
+            okp_core::replay_handoff::HandoffDecision::Ready => {}
+            okp_core::replay_handoff::HandoffDecision::Defer(reason) => {
+                okp_core::open_trace::mark(&format!("local handoff deferred reason={reason:?}"));
+                self.prepared_handoff = Some(prepared);
+                return;
+            }
+            okp_core::replay_handoff::HandoffDecision::Reject(reason) => {
+                use okp_core::replay_handoff::HandoffRejectionReason;
+                okp_core::open_trace::mark(&format!("local handoff rejected reason={reason:?}"));
+                match reason {
+                    HandoffRejectionReason::CacheDisabled
+                    | HandoffRejectionReason::PrivateSession
+                    | HandoffRejectionReason::GuestQueue
+                    | HandoffRejectionReason::IsolatedSession
+                    | HandoffRejectionReason::LiveStream
+                    | HandoffRejectionReason::KaraokeActive => {
+                        drop(prepared);
+                    }
+                    HandoffRejectionReason::TrackMismatch => {
+                        self.replay_cache.quarantine_rejected_candidate(
+                            prepared.candidate,
+                            false,
+                            "local handoff candidate tracks incompatible",
+                        );
+                        self.queue.push_once(Event::ReplayCacheChanged {});
+                    }
+                    _ => {
+                        self.replay_cache.quarantine_rejected_candidate(
+                            prepared.candidate,
+                            true,
+                            &format!("local handoff rejected ({reason:?})"),
+                        );
+                        self.queue.push_once(Event::ReplayCacheChanged {});
+                    }
+                }
+                self.local_handoff_attempted = true;
+                return;
+            }
+        }
+
+        if !candidate_revisions_valid(&prepared.candidate) {
+            okp_core::open_trace::mark("local handoff rejected reason=file_revision_changed");
+            self.replay_cache.quarantine_rejected_candidate(
+                prepared.candidate,
+                true,
+                "cached replay file revision changed before staging",
+            );
+            self.queue.push_once(Event::ReplayCacheChanged {});
+            self.local_handoff_attempted = true;
+            return;
+        }
+
+        if let Some(backings) = prepared.prepared_backings.take() {
+            self.attempt_in_place_local_commit(engine, observation, prepared, backings, 0);
+            return;
+        }
+
+        let snapshot_duration = self.machine.machine().snapshot().duration;
+        let preserved = self.snapshot_current_playback_state(engine, observation, url);
+        let chapters_ffmetadata = local_handoff::chapters_to_ffmetadata(
+            &preserved.chapters,
+            active_facts.duration.or(snapshot_duration),
+        );
+        let req = LocalHandoffLoad {
+            local_path: prepared.candidate.path.clone(),
+            start_seconds: preserved.position,
+            paused: preserved.paused,
+            speed: preserved.speed,
+            title: preserved.title.clone(),
+            chapters_ffmetadata,
+            audio_off: matches!(
+                preserved.audio_intent,
+                Some(okp_core::replay_handoff::SelectedTrackIntent::Off)
+            ),
+            subtitle_off: matches!(
+                preserved.subtitle_intent,
+                okp_core::replay_handoff::SelectedTrackIntent::Off
+            ),
+        };
+        let expected_duration_secs = prepared
+            .preprobe
+            .as_ref()
+            .and_then(|p| p.duration_secs)
+            .or_else(|| {
+                prepared
+                    .candidate
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.verified_duration_ms.or(m.duration_ms))
+                    .map(|ms| ms as f64 / 1000.0)
+            })
+            .or(active_facts.duration);
+        let expected_video_codec = prepared
+            .preprobe
+            .as_ref()
+            .and_then(|p| p.video_codec.clone())
+            .or(active_facts.active_video_codec);
+        let expected_container_fps = prepared
+            .preprobe
+            .as_ref()
+            .and_then(|p| p.container_fps)
+            .or(active_facts.active_container_fps);
+
+        okp_core::open_trace::mark(&format!(
+            "local handoff staging begin pos={:.3} speed={:.2}",
+            req.start_seconds, req.speed
+        ));
+        match engine.stage_local_handoff(&req) {
+            Ok(()) => {
+                let expected_revision = prepared.candidate.file_revision;
+                let candidate_version = prepared.candidate.version();
+                let local_path = prepared.candidate.path.clone();
+                let effective_selector = prepared
+                    .format_selector
+                    .or_else(|| prepared.candidate.format_selector.clone());
+                self.pending_local_handoff = Some(PendingLocalHandoff {
+                    url: url.to_owned(),
+                    format_selector: effective_selector,
+                    source_generation: self.source_generation,
+                    candidate: prepared.candidate,
+                    local_path,
+                    expected_revision,
+                    candidate_version,
+                    expected_duration_secs,
+                    expected_video_codec,
+                    expected_container_fps,
+                    req,
+                    started_at: Instant::now(),
+                    preserved,
+                    staging_structural_verified: false,
+                    phase: PendingLocalHandoffPhase::Staging,
+                });
+            }
+            Err(error) => {
+                okp_core::open_trace::mark(&format!("local handoff staging rejected ({error})"));
+                self.replay_cache
+                    .quarantine_rejected_candidate(prepared.candidate, true, &error);
+                self.queue.push_once(Event::ReplayCacheChanged {});
+                self.local_handoff_attempted = true;
+            }
+        }
+    }
+
+    fn attempt_in_place_local_commit(
+        &mut self,
+        engine: &dyn Engine,
+        observation: &Observation,
+        mut prepared: PreparedHandoff,
+        backings: Vec<okp_core::youtube_stream::VerifiedLocalStreamBacking>,
+        attempt: u8,
+    ) {
+        if prepared.source_generation != self.source_generation
+            || self.is_replay_policy_isolated(Some(&prepared.url))
+            || self.end_failed
+            || self.karaoke.view().mode == crate::karaoke::KaraokeMode::Instrumental
+        {
+            drop(prepared.candidate);
+            self.local_handoff_attempted = true;
+            return;
+        }
+        if !candidate_revisions_valid(&prepared.candidate) {
+            okp_core::open_trace::mark("local handoff rejected reason=file_revision_changed");
+            self.replay_cache.quarantine_rejected_candidate(
+                prepared.candidate,
+                true,
+                "cached replay file revision changed before in-place commit",
+            );
+            self.queue.push_once(Event::ReplayCacheChanged {});
+            self.local_handoff_attempted = true;
+            return;
+        }
+        if let Some(dur) = observation
+            .playback
+            .duration
+            .filter(|d| d.is_finite() && *d > 0.0)
+            && let Some(pos) = engine
+                .live_handoff_position()
+                .or(observation.playback.time_pos)
+            && (dur - pos) < 1.0
+        {
+            drop(prepared.candidate);
+            self.local_handoff_attempted = true;
+            return;
+        }
+
+        let is_split = backings.len() == 2;
+        match engine.commit_in_place_local_backings(backings, &prepared.candidate.path) {
+            okp_core::youtube_stream::CommitBackingsOutcome::Committed => {
+                self.finish_in_place_local_commit(engine, observation, prepared, is_split);
+            }
+            okp_core::youtube_stream::CommitBackingsOutcome::NeedsReverify(backings) => {
+                if attempt >= 8 {
+                    okp_core::open_trace::mark(
+                        "local handoff rejected reason=in_place_reverify_exhausted",
+                    );
+                    drop(prepared.candidate);
+                    self.local_handoff_attempted = true;
+                    return;
+                }
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancel_worker = Arc::clone(&cancelled);
+                let signal = Arc::clone(&self.notify_signal);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let handle = std::thread::Builder::new()
+                    .name("okp-handoff-reverify".to_owned())
+                    .spawn(move || {
+                        let verified = okp_core::youtube_stream::reverify_local_backings(
+                            backings,
+                            &cancel_worker,
+                        );
+                        let _ = tx.send(verified);
+                        signal.notify();
+                    })
+                    .ok();
+                if handle.is_none() {
+                    drop(prepared.candidate);
+                    self.local_handoff_attempted = true;
+                    return;
+                }
+                prepared.prepared_backings = None;
+                self.pending_handoff_reverify = Some(PendingHandoffReverify {
+                    prepared,
+                    attempts: attempt + 1,
+                    cancelled,
+                    result_rx: rx,
+                    handle,
+                });
+            }
+            okp_core::youtube_stream::CommitBackingsOutcome::Ineligible => {
+                okp_core::open_trace::mark("local handoff rejected reason=in_place_ineligible");
+                drop(prepared.candidate);
+                self.local_handoff_attempted = true;
+            }
+        }
+    }
+
+    fn finish_in_place_local_commit(
+        &mut self,
+        engine: &dyn Engine,
+        observation: &Observation,
+        prepared: PreparedHandoff,
+        is_split: bool,
+    ) {
+        let preserved = self.snapshot_current_playback_state(engine, observation, &prepared.url);
+        let candidate_version = prepared.candidate.version();
+        let effective_selector = prepared
+            .format_selector
+            .clone()
+            .or_else(|| prepared.candidate.format_selector.clone());
+        if let Some(verified) = self.replay_cache.confirm_pinned(prepared.candidate) {
+            self.url_resolver.cancel();
+            self.replay_cache
+                .note_acquired(&prepared.url, effective_selector.clone());
+            self.replay_engine_path = Some(verified.acquired.path);
+            self.replay_cache_pin = Some(verified.acquired.pin);
+            self.replay_active_candidate = Some(ActiveCachedReplay {
+                format_selector: effective_selector,
+                version: candidate_version,
+            });
+            self.pending_ab_loop_restore = preserved
+                .ab_loop
+                .is_active()
+                .then(|| (preserved.ab_loop, Instant::now() + Duration::from_secs(5)));
+            self.cached_playback_state = Some(preserved);
+            self.resolved_engine_url = None;
+            self.youtube_handoff = None;
+            self.guest_start = None;
+            self.pending_stream_retry = None;
+            self.pending_guest_resume = None;
+            self.local_handoff_attempted = true;
+            okp_core::open_trace::mark(if is_split {
+                "local handoff complete in_place_split"
+            } else {
+                "local handoff complete in_place"
+            });
+            self.queue.push_once(Event::ReplayCacheChanged {});
+            self.queue.push_once(Event::ChapterFramesChanged {});
+        } else {
+            self.local_handoff_attempted = true;
+        }
+    }
+
+    fn poll_local_handoff_staging(&mut self, engine: &dyn Engine, observation: &Observation) {
+        let (
+            handoff_gen,
+            handoff_started_at,
+            handoff_url,
+            active_has_audio,
+            active_has_video,
+            handoff_paused,
+            structural_verified,
+        ) = match self.pending_local_handoff.as_ref() {
+            Some(h) if matches!(h.phase, PendingLocalHandoffPhase::Staging) => (
+                h.source_generation,
+                h.started_at,
+                h.url.clone(),
+                h.preserved.active_has_audio,
+                h.preserved.active_has_video,
+                h.preserved.paused,
+                h.staging_structural_verified,
+            ),
+            _ => return,
+        };
+        if handoff_gen != self.source_generation
+            || self.is_replay_policy_isolated(Some(&handoff_url))
+            || self.end_failed
+            || self.karaoke.view().mode == crate::karaoke::KaraokeMode::Instrumental
+        {
+            self.abort_staging_cleanly(engine);
+            return;
+        }
+        if handoff_started_at.elapsed() >= Duration::from_secs(5) {
+            okp_core::open_trace::mark("local handoff staging timeout");
+            engine.abort_staged_handoff();
+            let handoff = self.pending_local_handoff.take().expect("checked above");
+            self.replay_cache.quarantine_rejected_candidate(
+                handoff.candidate,
+                true,
+                "staged local target timed out before ready",
+            );
+            self.queue.push_once(Event::ReplayCacheChanged {});
+            self.local_handoff_attempted = true;
+            return;
+        }
+        let Some(snap) = engine.poll_staged_handoff() else {
+            self.abort_staging_cleanly(engine);
+            return;
+        };
+        if let Some(Err(reason)) = snap.ended {
+            okp_core::open_trace::mark(&format!("local handoff staging target failed ({reason})"));
+            engine.abort_staged_handoff();
+            let handoff = self.pending_local_handoff.take().expect("checked above");
+            self.replay_cache
+                .quarantine_rejected_candidate(handoff.candidate, true, &reason);
+            self.queue.push_once(Event::ReplayCacheChanged {});
+            self.local_handoff_attempted = true;
+            return;
+        }
+        if !structural_verified {
+            let has_audio_track = snap
+                .tracks
+                .iter()
+                .any(|t| t.kind == okp_mpv::TrackKind::Audio);
+            let ready = snap.entry_loaded
+                && snap.duration.is_some()
+                && (!active_has_audio || has_audio_track)
+                && (snap.playback_restarted
+                    || (handoff_started_at.elapsed() >= Duration::from_millis(250)
+                        && (!active_has_video || (handoff_paused && snap.video_height.is_some()))));
+            if !ready {
+                return;
+            }
+
+            let mut handoff = self.pending_local_handoff.take().expect("checked above");
+            let validation_err = if let (Some(expected_dur), Some(actual_dur)) = (
+                handoff
+                    .expected_duration_secs
+                    .filter(|d| d.is_finite() && *d > 0.0),
+                snap.duration.filter(|d| d.is_finite() && *d > 0.0),
+            ) && !durations_compatible(expected_dur, actual_dur)
+            {
+                Some((
+                    true,
+                    format!("staged duration mismatch ({actual_dur:.2}s vs {expected_dur:.2}s)"),
+                ))
+            } else if handoff.preserved.active_has_audio && !has_audio_track {
+                Some((
+                    true,
+                    "staged target missing expected audio track".to_owned(),
+                ))
+            } else if handoff.preserved.active_has_video {
+                if let (Some(expected_h), Some(actual_h)) = (
+                    handoff.preserved.video_height,
+                    snap.video_height.and_then(|h| u64::try_from(h).ok()),
+                ) && actual_h > 0
+                    && actual_h < expected_h
+                {
+                    Some((
+                        true,
+                        format!("staged video quality downgraded ({actual_h}p < {expected_h}p)"),
+                    ))
+                } else if let (Some(expected_codec), Some(actual_codec)) = (
+                    handoff.expected_video_codec.as_deref(),
+                    snap.video_codec.as_deref(),
+                ) && actual_codec != expected_codec
+                {
+                    Some((
+                        true,
+                        format!("staged video codec mismatch ({actual_codec} != {expected_codec})"),
+                    ))
+                } else if let (Some(expected_fps), Some(actual_fps)) = (
+                    handoff
+                        .expected_container_fps
+                        .filter(|fps| fps.is_finite() && *fps > 0.0),
+                    snap.container_fps
+                        .filter(|fps| fps.is_finite() && *fps > 0.0),
+                ) && (expected_fps - actual_fps).abs() > 1.0_f64.max(expected_fps * 0.05)
+                {
+                    Some((
+                        true,
+                        format!(
+                            "staged container fps mismatch ({actual_fps:.2} != {expected_fps:.2})"
+                        ),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((permanently_unusable, reason)) = validation_err {
+                okp_core::open_trace::mark(&format!("local handoff staging invalid ({reason})"));
+                engine.abort_staged_handoff();
+                self.replay_cache.quarantine_rejected_candidate(
+                    handoff.candidate,
+                    permanently_unusable,
+                    &reason,
+                );
+                self.queue.push_once(Event::ReplayCacheChanged {});
+                self.local_handoff_attempted = true;
+                return;
+            }
+            handoff.staging_structural_verified = true;
+            self.pending_local_handoff = Some(handoff);
+        }
+
+        let mut handoff = self.pending_local_handoff.take().expect("checked above");
+        match engine.poll_staged_selection(&handoff.preserved) {
+            StagedSelectionPoll::Pending => {
+                self.pending_local_handoff = Some(handoff);
+                return;
+            }
+            StagedSelectionPoll::Failed(reason) => {
+                let permanently_unusable =
+                    !reason.contains("track") && !reason.contains("selection");
+                okp_core::open_trace::mark(&format!(
+                    "local handoff staging selection rejected ({reason})"
+                ));
+                engine.abort_staged_handoff();
+                self.replay_cache.quarantine_rejected_candidate(
+                    handoff.candidate,
+                    permanently_unusable,
+                    &reason,
+                );
+                self.queue.push_once(Event::ReplayCacheChanged {});
+                self.local_handoff_attempted = true;
+                return;
+            }
+            StagedSelectionPoll::Ready => {}
+        }
+
+        if self.is_replay_policy_isolated(Some(&handoff.url))
+            || self.karaoke.view().mode == crate::karaoke::KaraokeMode::Instrumental
+        {
+            engine.abort_staged_handoff();
+            drop(handoff.candidate);
+            self.local_handoff_attempted = true;
+            return;
+        }
+        if !candidate_revisions_valid(&handoff.candidate) {
+            engine.abort_staged_handoff();
+            self.replay_cache.quarantine_rejected_candidate(
+                handoff.candidate,
+                true,
+                "cached file revision changed after staging",
+            );
+            self.queue.push_once(Event::ReplayCacheChanged {});
+            self.local_handoff_attempted = true;
+            return;
+        }
+
+        let live_preserved =
+            self.snapshot_current_playback_state(engine, observation, &handoff.url);
+        let live_pos = live_preserved.position;
+        if let Some(dur) = snap.duration.filter(|d| d.is_finite() && *d > 0.0)
+            && (dur - live_pos) < 1.0
+        {
+            engine.abort_staged_handoff();
+            drop(handoff.candidate);
+            self.local_handoff_attempted = true;
+            return;
+        }
+        handoff.preserved.position = live_pos;
+        handoff.preserved.paused = live_preserved.paused;
+        handoff.preserved.speed = live_preserved.speed;
+        handoff.req.start_seconds = live_pos;
+        handoff.req.paused = live_preserved.paused;
+        handoff.req.speed = live_preserved.speed;
+
+        okp_core::open_trace::mark(&format!(
+            "local handoff cutover pos={:.3} speed={:.2}",
+            handoff.req.start_seconds, handoff.req.speed
+        ));
+        let previous_load = self.load;
+        match engine.commit_staged_cutover(&handoff.req) {
+            Ok(target_entry) => {
+                self.load = target_entry;
+                self.local_handoff_attempted = true;
+                handoff.started_at = Instant::now();
+                handoff.phase = PendingLocalHandoffPhase::Switching {
+                    previous_load,
+                    target_entry,
+                    pending_seeks: Vec::new(),
+                    pending_actions: Vec::new(),
+                };
+                self.pending_local_handoff = Some(handoff);
+            }
+            Err(error) => {
+                okp_core::open_trace::mark(&format!("local handoff cutover rejected ({error})"));
+                self.replay_cache
+                    .quarantine_rejected_candidate(handoff.candidate, true, &error);
+                self.queue.push_once(Event::ReplayCacheChanged {});
+                self.local_handoff_attempted = true;
+            }
+        }
+    }
+
+    fn emit_switch_action_err(
+        queue: &mut Coalescer,
+        machine: &mut SessionMachine,
+        req_id: u64,
+        msg: String,
+    ) {
+        if req_id > 0 {
+            queue.push(Event::Error {
+                kind: ErrorKind::CommandFailed,
+                message: msg.clone(),
+                request_id: Some(req_id),
+            });
+            machine.apply_event(PlayerEvent::Reply(CommandReply {
+                request_id: req_id,
+                result: CommandResult::Failed(msg),
+            }));
+        }
+    }
+
+    fn replay_switch_actions_and_seeks(
+        &mut self,
+        engine: &dyn Engine,
+        base_position: f64,
+        pending_actions: Vec<PendingSwitchAction>,
+        pending_seeks: Vec<PendingSwitchSeek>,
+    ) {
+        for action in pending_actions {
+            match action {
+                PendingSwitchAction::SetPaused { paused, request_id } => {
+                    if let Err(err) = engine.forward(&Command::SetPaused { paused }, request_id) {
+                        Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        );
+                    }
+                }
+                PendingSwitchAction::SetSpeed { speed, request_id } => {
+                    let clamped = speed.clamp(0.25, 4.0);
+                    self.pending_speed = Some(clamped);
+                    if let Err(err) =
+                        engine.forward(&Command::SetSpeed { speed: clamped }, request_id)
+                    {
+                        Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        );
+                    }
+                }
+                PendingSwitchAction::SelectTrack {
+                    kind,
+                    id,
+                    request_id,
+                } => {
+                    if kind == TrackKind::Audio {
+                        self.explicit_audio_off = id.is_none();
+                    }
+                    let cmd = Command::SelectTrack { kind, id };
+                    match engine.forward(&cmd, request_id) {
+                        Ok(_) => {
+                            self.tracks.forwarded(&cmd);
+                            if kind == TrackKind::Subtitle {
+                                self.cue_sync = None;
+                                self.queue.push_once(Event::SubtitlesChanged {});
+                            }
+                        }
+                        Err(err) => Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        ),
+                    }
+                }
+                PendingSwitchAction::SelectSecondarySubtitle { id, request_id } => {
+                    match engine.select_secondary_subtitle(id) {
+                        Ok(()) => {
+                            self.tracks.set_asked_secondary(id);
+                            self.history.record_secondary_subtitle(id, Instant::now());
+                            self.queue.push_once(Event::SubtitlesChanged {});
+                        }
+                        Err(err) => Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        ),
+                    }
+                }
+                PendingSwitchAction::AddSubtitle { path, request_id } => {
+                    let cmd = Command::AddSubtitle { path };
+                    if let Err(err) = engine.forward(&cmd, request_id) {
+                        Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        );
+                    } else {
+                        self.cue_sync = None;
+                        self.tracks.forwarded(&cmd);
+                        self.queue.push_once(Event::SubtitlesChanged {});
+                    }
+                }
+                PendingSwitchAction::SetSubtitleDelay {
+                    seconds,
+                    request_id,
+                } => {
+                    let cmd = Command::SetSubtitleDelay { seconds };
+                    if let Err(err) = engine.forward(&cmd, request_id) {
+                        Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        );
+                    } else {
+                        self.tracks.forwarded(&cmd);
+                        self.queue.push_once(Event::SubtitlesChanged {});
+                    }
+                }
+                PendingSwitchAction::SetSubtitleScale { scale, request_id } => {
+                    let cmd = Command::SetSubtitleScale { scale };
+                    if let Err(err) = engine.forward(&cmd, request_id) {
+                        Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        );
+                    } else {
+                        self.tracks.forwarded(&cmd);
+                        self.queue.push_once(Event::SubtitlesChanged {});
+                    }
+                }
+                PendingSwitchAction::SetAudioDelay {
+                    seconds,
+                    request_id,
+                } => {
+                    let cmd = Command::AudioSettings {
+                        action: AudioSettingsAction::SetDelay { seconds },
+                    };
+                    if let Err(err) = engine.forward(&cmd, request_id) {
+                        Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        );
+                    }
+                }
+                PendingSwitchAction::ToggleAbLoop { request_id } => {
+                    if let Err(err) = engine.set_ab_loop_points(self.ab_loop.a, self.ab_loop.b) {
+                        Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        );
+                    }
+                }
+                PendingSwitchAction::ClearAbLoop { request_id } => {
+                    if let Err(err) = engine.clear_ab_loop() {
+                        Self::emit_switch_action_err(
+                            &mut self.queue,
+                            &mut self.machine,
+                            request_id,
+                            err,
+                        );
+                    }
+                    self.ab_loop = AbLoopPoints::default();
+                }
+            }
+        }
+
+        let mut pos = base_position;
+        for seek in pending_seeks {
+            pos = match seek.mode {
+                SeekMode::Absolute => seek.target.unwrap_or(0.0).max(0.0),
+                SeekMode::Relative => (pos + seek.delta).max(0.0),
+            };
+            let cmd = Command::Seek {
+                seconds: pos,
+                mode: SeekMode::Absolute,
+                precision: seek.precision,
+            };
+            if let Err(err) = engine.forward(&cmd, seek.request_id) {
+                Self::emit_switch_action_err(
+                    &mut self.queue,
+                    &mut self.machine,
+                    seek.request_id,
+                    err,
+                );
+            }
+        }
+    }
+
+    fn finish_local_handoff_commit(
+        &mut self,
+        engine: &dyn Engine,
+        observation: &Observation,
+        commit: PendingCommitHandoff,
+    ) {
+        if commit.source_generation != self.source_generation {
+            drop(commit.candidate);
+            engine.abandon_retiring_handoff();
+            return;
+        }
+        if self.is_replay_policy_isolated(Some(&commit.url))
+            || self.karaoke.view().mode == crate::karaoke::KaraokeMode::Instrumental
+        {
+            self.recover_local_to_online_stream(
+                engine,
+                commit.url,
+                commit.format_selector,
+                Some(commit.candidate_version),
+                Some(commit.candidate),
+                false,
+                false,
+                "policy changed prior to final handoff commit",
+                Some(commit.preserved),
+                commit.pending_seeks,
+                commit.pending_actions,
+            );
+            return;
+        }
+        if !verify_file_revision(&commit.local_path, &commit.expected_revision).unwrap_or(false) {
+            self.recover_local_to_online_stream(
+                engine,
+                commit.url,
+                commit.format_selector,
+                Some(commit.candidate_version),
+                Some(commit.candidate),
+                true,
+                true,
+                "cached file revision changed before commit",
+                Some(commit.preserved),
+                commit.pending_seeks,
+                commit.pending_actions,
+            );
+            return;
+        }
+
+        self.replay_switch_actions_and_seeks(
+            engine,
+            commit.preserved.position,
+            commit.pending_actions,
+            commit.pending_seeks,
+        );
+
+        let effective_selector = commit
+            .format_selector
+            .clone()
+            .or_else(|| commit.candidate.format_selector.clone());
+        let Some(verified) = self.replay_cache.confirm_pinned(commit.candidate) else {
+            self.recover_local_to_online_stream(
+                engine,
+                commit.url,
+                effective_selector,
+                Some(commit.candidate_version),
+                None,
+                true,
+                true,
+                "failed to confirm verified replay pin at commit",
+                Some(commit.preserved),
+                Vec::new(),
+                Vec::new(),
+            );
+            return;
+        };
+
+        engine.commit_local_handoff();
+        self.url_resolver.cancel();
+        self.replay_cache
+            .note_acquired(&commit.url, effective_selector.clone());
+        self.replay_engine_path = Some(verified.acquired.path);
+        self.replay_cache_pin = Some(verified.acquired.pin);
+        self.replay_active_candidate = Some(ActiveCachedReplay {
+            format_selector: effective_selector,
+            version: commit.candidate_version,
+        });
+        self.ab_loop = commit.preserved.ab_loop;
+        self.pending_ab_loop_restore = commit.preserved.ab_loop.is_active().then(|| {
+            (
+                commit.preserved.ab_loop,
+                Instant::now() + Duration::from_secs(5),
+            )
+        });
+        self.cached_playback_state = Some(commit.preserved.clone());
+        self.resolved_engine_url = None;
+        self.youtube_handoff = None;
+        self.guest_start = None;
+        self.pending_stream_retry = None;
+        self.pending_guest_resume = None;
+        self.observed_paused = None;
+        let final_pos = observation
+            .playback
+            .time_pos
+            .unwrap_or(commit.preserved.position);
+        okp_core::open_trace::mark(&format!(
+            "local handoff complete pos={final_pos:.3} speed={:.2}",
+            commit.preserved.speed
+        ));
+        self.queue.push_once(Event::ReplayCacheChanged {});
+        self.queue.push_once(Event::ChapterFramesChanged {});
+        self.queue.push_once(Event::SubtitlesChanged {});
+        self.queue.push_once(Event::SeekDetailsChanged {});
+        self.queue.push_once(Event::AudioSettingsChanged {});
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recover_local_to_online_stream(
+        &mut self,
+        engine: &dyn Engine,
+        url: String,
+        format_selector: Option<String>,
+        expected_version: Option<QuarantineVersion>,
+        candidate: Option<PinnedReplayCandidate>,
+        quarantine: bool,
+        permanently_unusable: bool,
+        reason: &str,
+        preserved: Option<PreservedPlaybackState>,
+        mut pending_seeks: Vec<PendingSwitchSeek>,
+        pending_actions: Vec<PendingSwitchAction>,
+    ) {
+        engine.abort_staged_handoff();
+        engine.abandon_retiring_handoff();
+        let had_active_cached = self.replay_engine_path.is_some();
         self.replay_cache_pin = None;
         self.replay_engine_path = None;
-        self.replay_cache.invalidate(&url);
-        self.queue.push_once(Event::ChapterFramesChanged {});
-        self.queue.push(Event::Notice {
-            text: "Cached replay unavailable — streaming instead".to_owned(),
-        });
-        self.queue.push_once(Event::ReplayCacheChanged {});
-        let fallback_cmd = Command::Open {
+        self.pending_handoff_subtitles = None;
+        self.pending_commit_handoff = None;
+        let active_meta = self.replay_active_candidate.take();
+        let effective_selector = format_selector
+            .or_else(|| active_meta.as_ref().and_then(|m| m.format_selector.clone()))
+            .or_else(|| self.url_resolver.replay_format_for(&url));
+        let expected_ver = expected_version.or_else(|| active_meta.as_ref().map(|m| m.version));
+
+        if quarantine {
+            if let Some(cand) = candidate {
+                self.replay_cache
+                    .quarantine_rejected_candidate(cand, permanently_unusable, reason);
+            } else if let Some(pin_now) = self
+                .replay_cache
+                .pin_replay_for_open(&url, effective_selector.as_deref())
+            {
+                if expected_ver.is_none_or(|ver| pin_now.version() == ver) {
+                    self.replay_cache.quarantine_rejected_candidate(
+                        pin_now,
+                        permanently_unusable,
+                        reason,
+                    );
+                } else {
+                    drop(pin_now);
+                    self.replay_cache
+                        .mark_rejected(&url, effective_selector.as_deref());
+                }
+            } else {
+                self.replay_cache
+                    .mark_rejected(&url, effective_selector.as_deref());
+            }
+            if had_active_cached {
+                self.queue.push(Event::Notice {
+                    text: "Cached replay unavailable — streaming instead".to_owned(),
+                });
+            }
+            self.queue.push_once(Event::ChapterFramesChanged {});
+            self.queue.push_once(Event::ReplayCacheChanged {});
+        } else if let Some(cand) = candidate {
+            drop(cand);
+        }
+
+        let mut preserved = preserved;
+        if let Some(ref mut pres) = preserved {
+            let mut pos = pres.position;
+            for seek in &mut pending_seeks {
+                pos = match seek.mode {
+                    SeekMode::Absolute => seek.target.unwrap_or(0.0).max(0.0),
+                    SeekMode::Relative => (pos + seek.delta).max(0.0),
+                };
+                seek.mode = SeekMode::Absolute;
+                seek.target = Some(pos);
+                seek.delta = 0.0;
+            }
+            pres.position = pos;
+            for action in &pending_actions {
+                match action {
+                    PendingSwitchAction::SetPaused { paused, .. } => pres.paused = *paused,
+                    PendingSwitchAction::SetSpeed { speed, .. } => {
+                        pres.speed = speed.clamp(0.25, 4.0)
+                    }
+                    PendingSwitchAction::SelectTrack {
+                        kind: TrackKind::Audio,
+                        id: None,
+                        ..
+                    } => {
+                        pres.audio_intent = Some(SelectedTrackIntent::Off);
+                    }
+                    PendingSwitchAction::SetSubtitleDelay { seconds, .. } => {
+                        pres.subtitle_delay = *seconds
+                    }
+                    PendingSwitchAction::SetSubtitleScale { scale, .. } => {
+                        pres.subtitle_scale = Some(*scale)
+                    }
+                    PendingSwitchAction::SetAudioDelay { seconds, .. } => {
+                        pres.audio_delay = *seconds
+                    }
+                    PendingSwitchAction::ToggleAbLoop { .. } => pres.ab_loop = self.ab_loop,
+                    PendingSwitchAction::ClearAbLoop { .. } => {
+                        pres.ab_loop = AbLoopPoints::default()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let resume_at = preserved.as_ref().map(|p| p.position);
+        let restored_audio_off = preserved
+            .as_ref()
+            .is_some_and(|p| matches!(p.audio_intent, Some(SelectedTrackIntent::Off)));
+
+        let snapshot = self.machine.machine().snapshot();
+        if !matches!(snapshot.source.as_ref(), Some(PlaylistItem::Url(current)) if *current == url)
+        {
+            for seek in pending_seeks {
+                self.queue.push(Event::Error {
+                    kind: ErrorKind::CommandFailed,
+                    message: "Source closed before seek ran".to_owned(),
+                    request_id: Some(seek.request_id),
+                });
+                self.machine.apply_event(PlayerEvent::Reply(CommandReply {
+                    request_id: seek.request_id,
+                    result: CommandResult::Failed("Source closed before seek ran".to_owned()),
+                }));
+            }
+            return;
+        }
+
+        let prev_recovery_used = self.stream_recovery_used;
+        let open_cmd = Command::Open {
             source: MediaSource {
                 kind: SourceKind::Url,
                 location: url,
                 path_bytes: None,
             },
-            resume_from: None,
+            resume_from: resume_at,
             audio_track: None,
             subtitle_track: None,
         };
-        let _ = self.forward_with_intent(engine, &fallback_cmd, HistoryOpenIntent::Automatic, None);
+        okp_core::open_trace::mark("recover local to online stream");
+        let dispatch_res = self.forward_load_with_options(
+            engine,
+            &open_cmd,
+            HistoryOpenIntent::Automatic,
+            None,
+            ForwardLoadOptions {
+                paused: false,
+                bypass_replay_cache: true,
+                disarm_replay_cache: true,
+            },
+            None,
+        );
+        self.stream_recovery_used = prev_recovery_used;
+        self.local_handoff_attempted = true;
+        self.explicit_audio_off = restored_audio_off;
+
+        if matches!(
+            dispatch_res,
+            DispatchResult::Failed { .. } | DispatchResult::Rejected { .. }
+        ) {
+            for seek in pending_seeks.drain(..) {
+                let message = "Stream recovery open failed before seek ran".to_owned();
+                self.queue.push(Event::Error {
+                    kind: ErrorKind::CommandFailed,
+                    message: message.clone(),
+                    request_id: Some(seek.request_id),
+                });
+                self.machine.apply_event(PlayerEvent::Reply(CommandReply {
+                    request_id: seek.request_id,
+                    result: CommandResult::Failed(message),
+                }));
+            }
+            return;
+        }
+
+        if let Some(pres) = preserved {
+            self.ab_loop = pres.ab_loop;
+            self.observed_ab_loop = AbLoopPoints::default();
+            self.pending_speed = Some(pres.speed.clamp(0.25, 4.0));
+            self.video_transform = pres.video_transform;
+            self.suppress_history_geometry_once = true;
+            self.pending_rollback_restore = Some(pres);
+            self.pending_rollback_seeks = pending_seeks;
+            self.pending_rollback_actions = pending_actions;
+        }
     }
 
-    /// Open the page playing now again, from where it is, with a stream
-    /// resolved afresh: YouTube refused the kept stream it started with, or
-    /// the engine could not play it.
-    fn reopen_with_fresh_stream(&mut self, engine: &dyn Engine, url: String) {
+    fn rollback_local_handoff(&mut self, engine: &dyn Engine, handoff: PendingLocalHandoff) {
+        let (pending_seeks, pending_actions) = match handoff.phase {
+            PendingLocalHandoffPhase::Switching {
+                pending_seeks,
+                pending_actions,
+                ..
+            } => (pending_seeks, pending_actions),
+            PendingLocalHandoffPhase::Staging => (Vec::new(), Vec::new()),
+        };
+        self.recover_local_to_online_stream(
+            engine,
+            handoff.url,
+            handoff.format_selector,
+            Some(handoff.candidate_version),
+            Some(handoff.candidate),
+            true,
+            true,
+            "local handoff cutover failed",
+            Some(handoff.preserved),
+            pending_seeks,
+            pending_actions,
+        );
+    }
+
+    fn fallback_cached_replay_to_stream(
+        &mut self,
+        engine: &dyn Engine,
+        url: String,
+        resume_from: Option<f64>,
+    ) {
+        let mut preserved = self.cached_playback_state.take();
+        if let Some(ref mut pres) = preserved
+            && let Some(pos) = resume_from
+        {
+            pres.position = pos;
+        }
+        if preserved.is_none()
+            && (self.explicit_audio_off
+                || self.ab_loop.is_active()
+                || self.pending_speed.is_some()
+                || self.video_transform != VideoTransform::default())
+        {
+            preserved = Some(PreservedPlaybackState {
+                position: resume_from.unwrap_or(0.0),
+                paused: self.machine.machine().status() == PlaybackStatus::Paused,
+                speed: self
+                    .pending_speed
+                    .or(self.machine.machine().snapshot().speed)
+                    .unwrap_or(1.0)
+                    .clamp(0.25, 4.0),
+                video_height: None,
+                active_has_video: self.video_signal.has_video,
+                active_has_audio: true,
+                audio_intent: self.explicit_audio_off.then_some(SelectedTrackIntent::Off),
+                subtitle_intent: SelectedTrackIntent::Off,
+                secondary_subtitle_intent: SelectedTrackIntent::Off,
+                external_subtitles: Vec::new(),
+                subtitle_delay: self.tracks.delay(0.0),
+                subtitle_scale: Some(self.tracks.scale()),
+                audio_delay: self.audio.delay,
+                ab_loop: self.ab_loop,
+                chapters: Vec::new(),
+                title: self.resolved_title.clone(),
+                video_transform: self.video_transform,
+            });
+        }
+        self.recover_local_to_online_stream(
+            engine,
+            url,
+            None,
+            None,
+            None,
+            true,
+            true,
+            "cached replay playback failed",
+            preserved,
+            Vec::new(),
+            Vec::new(),
+        );
+    }
+
+    fn reopen_with_fresh_stream_at(
+        &mut self,
+        engine: &dyn Engine,
+        url: String,
+        resume_from: Option<f64>,
+        consume_stream_recovery: bool,
+    ) {
         okp_core::open_trace::mark("reopen with a fresh stream");
         let snapshot = self.machine.machine().snapshot();
         if !matches!(snapshot.source.as_ref(), Some(PlaylistItem::Url(current)) if *current == url)
         {
             return;
         }
-        let resume_from = snapshot
-            .time_pos
-            .filter(|position| *position > 1.0)
-            .or(self.last_vod_position)
-            .or(self.resolved_resume_from);
+        let prev_recovery_used = self.stream_recovery_used;
         let command = Command::Open {
             source: MediaSource {
                 kind: SourceKind::Url,
@@ -4285,8 +6912,32 @@ impl State {
             audio_track: None,
             subtitle_track: None,
         };
-        let _ = self.forward_with_intent(engine, &command, HistoryOpenIntent::Automatic, None);
-        self.stream_recovery_used = true;
+        let _ = self.forward_load_with_options(
+            engine,
+            &command,
+            HistoryOpenIntent::Automatic,
+            None,
+            ForwardLoadOptions {
+                paused: false,
+                bypass_replay_cache: true,
+                disarm_replay_cache: false,
+            },
+            None,
+        );
+        self.stream_recovery_used = prev_recovery_used || consume_stream_recovery;
+    }
+
+    /// Open the page playing now again, from where it is, with a stream
+    /// resolved afresh: YouTube refused the kept stream it started with, or
+    /// the engine could not play it.
+    fn reopen_with_fresh_stream(&mut self, engine: &dyn Engine, url: String) {
+        let snapshot = self.machine.machine().snapshot();
+        let resume_from = snapshot
+            .time_pos
+            .filter(|position| *position > 1.0)
+            .or(self.last_vod_position)
+            .or(self.resolved_resume_from);
+        self.reopen_with_fresh_stream_at(engine, url, resume_from, true);
     }
 
     fn link_playback_summary(&self) -> PlaybackSummary {
@@ -4591,7 +7242,14 @@ impl State {
         intent: HistoryOpenIntent,
         playlist_request_id: Option<u64>,
     ) -> DispatchResult {
-        self.forward_load(engine, command, intent, playlist_request_id, false, None)
+        self.forward_load_with_options(
+            engine,
+            command,
+            intent,
+            playlist_request_id,
+            ForwardLoadOptions::default(),
+            None,
+        )
     }
 
     fn forward_load(
@@ -4603,6 +7261,29 @@ impl State {
         paused: bool,
         planned: Option<&PlannedOpen>,
     ) -> DispatchResult {
+        self.forward_load_with_options(
+            engine,
+            command,
+            intent,
+            playlist_request_id,
+            ForwardLoadOptions {
+                paused,
+                ..ForwardLoadOptions::default()
+            },
+            planned,
+        )
+    }
+
+    fn forward_load_with_options(
+        &mut self,
+        engine: &dyn Engine,
+        command: &Command,
+        intent: HistoryOpenIntent,
+        playlist_request_id: Option<u64>,
+        load_options: ForwardLoadOptions,
+        planned: Option<&PlannedOpen>,
+    ) -> DispatchResult {
+        let paused = load_options.paused;
         // A page URL's start time (`?t=`, `#t=`) opens the video at that second;
         // the source is the URL without it, so History, posters and yt-dlp see one
         // video. A start the open itself carries (a History resume, a link's `t`)
@@ -4629,26 +7310,61 @@ impl State {
             // Playlist, history and registry commands never reach here.
             return rejected(RejectReason::Malformed);
         };
+        if self.is_handoff_staging()
+            && matches!(
+                *command,
+                Command::Seek { .. }
+                    | Command::SetPaused { .. }
+                    | Command::SetSpeed { .. }
+                    | Command::TogglePause {}
+                    | Command::SelectTrack { .. }
+                    | Command::AddSubtitle { .. }
+                    | Command::SetSubtitleDelay { .. }
+                    | Command::SetSubtitleScale { .. }
+                    | Command::AudioSettings {
+                        action: AudioSettingsAction::SetDelay { .. }
+                    }
+            )
+        {
+            self.abort_staging_cleanly(engine);
+        }
         let mut load = None;
         let mut resolving_url = false;
         let mut resolve_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic> =
             None;
-        let mut acquired_replay: Option<okp_core::replay_cache::AcquiredReplay> = None;
+        struct PinnedOpenReplayCandidate {
+            candidate: PinnedReplayCandidate,
+            location: String,
+            resume_from: Option<f64>,
+            req_id: u64,
+            selector: Option<String>,
+            audio_track: Option<i64>,
+            subtitle_track: Option<i64>,
+            is_playlist_preload: bool,
+            disarm_replay_cache: bool,
+        }
+        let mut pinned_open_replay: Option<PinnedOpenReplayCandidate> = None;
         let mut replay_format_selector: Option<String> = None;
         // A fresh public Open replaces the old queue only *after* forwarding.
         // Navigation, retries and playlist expansion still belong to that queue.
         let is_private = self.history.is_private()
             || (self.playlist.is_guest()
                 && (intent == HistoryOpenIntent::Automatic || playlist_request_id.is_some()));
+        let policy_isolated_base = self.is_open_policy_isolated(is_private, None);
         let prior_status = self.machine.machine().status();
         let current_secondary_id = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
         let mut cleared_secondary = false;
+        let switching_in_flight = self.is_handoff_switching();
+        let mut queued_switch_seek: Option<PendingSwitchSeek> = None;
+        let mut queued_switch_action: Option<PendingSwitchAction> = None;
+        let mut toggled_paused: Option<bool> = None;
         let (outcome, engine_result) = {
             let machine = &mut self.machine;
             let url_resolver = &mut self.url_resolver;
             let replay_cache = &mut self.replay_cache;
+            let isolated_po_tokens = &self.isolated_po_token_video_ids;
             machine.dispatch(&core, |resolved, request_id| match &*command {
                 Command::Open {
                     source:
@@ -4658,7 +7374,8 @@ impl State {
                             path_bytes: None,
                         },
                     resume_from,
-                    ..
+                    audio_track,
+                    subtitle_track,
                 } => {
                     url_resolver.set_private(is_private);
                     replay_cache.set_private(is_private);
@@ -4667,27 +7384,39 @@ impl State {
                     let selector = url_resolver.replay_format_for(location);
                     replay_format_selector = selector.clone();
 
-                    // Any open of a page saved before plays the saved copy: History,
-                    // Open URL, a browser handoff or an `ok-player://` link alike.
-                    if playlist.is_none()
-                        && !is_private
-                        && !url_resolver.account_open(location)
-                        && !url_resolver.signed_retry(location)
-                        && let Some(cached) =
-                            replay_cache.open_replay(location, selector.as_deref())
+                    let url_po_isolated = okp_core::youtube_access::youtube_video_id(location)
+                        .is_some_and(|vid| {
+                            isolated_po_tokens
+                                .get(&vid)
+                                .is_some_and(|exp| *exp > Instant::now())
+                        });
+                    let open_isolated = policy_isolated_base
+                        || url_resolver.account_open(location)
+                        || url_resolver.signed_retry(location)
+                        || url_resolver.has_session_po_token()
+                        || url_po_isolated;
+
+                    // Any open of a page saved before pins the saved copy and verifies its
+                    // integrity asynchronously off-lock before loading it.
+                    if !load_options.bypass_replay_cache
+                        && playlist.is_none()
+                        && !open_isolated
+                        && let Some(candidate) =
+                            replay_cache.pin_replay_for_open(location, selector.as_deref())
                     {
                         url_resolver.cancel();
-                        match engine.forward_cached_replay(&cached.path, *resume_from) {
-                            Ok(entry) => {
-                                load = entry;
-                                acquired_replay = Some(cached);
-                                return Ok(());
-                            }
-                            Err(_) => {
-                                drop(cached);
-                                replay_cache.invalidate(location);
-                            }
-                        }
+                        pinned_open_replay = Some(PinnedOpenReplayCandidate {
+                            candidate,
+                            location: location.clone(),
+                            resume_from: *resume_from,
+                            req_id: playlist_request_id.unwrap_or(request_id),
+                            selector: selector.clone(),
+                            audio_track: *audio_track,
+                            subtitle_track: *subtitle_track,
+                            is_playlist_preload: playlist_request_id.is_some(),
+                            disarm_replay_cache: load_options.disarm_replay_cache,
+                        });
+                        return Ok(());
                     }
 
                     // While the first managed yt-dlp is being installed the
@@ -4775,6 +7504,14 @@ impl State {
                     self.tracks.pending_audio_request = Some(request_id);
                     Ok(())
                 }
+                Command::SelectTrack { kind, id } if switching_in_flight => {
+                    queued_switch_action = Some(PendingSwitchAction::SelectTrack {
+                        kind: *kind,
+                        id: *id,
+                        request_id,
+                    });
+                    Ok(())
+                }
                 Command::SelectTrack {
                     kind: TrackKind::Subtitle,
                     id: Some(track_id),
@@ -4788,30 +7525,151 @@ impl State {
                     }
                     result.map(|entry| load = entry)
                 }
+                Command::Seek {
+                    seconds,
+                    mode,
+                    precision,
+                } if switching_in_flight => {
+                    queued_switch_seek = Some(PendingSwitchSeek {
+                        target: (*mode == SeekMode::Absolute).then_some((*seconds).max(0.0)),
+                        delta: if *mode == SeekMode::Relative {
+                            *seconds
+                        } else {
+                            0.0
+                        },
+                        mode: *mode,
+                        precision: *precision,
+                        request_id,
+                    });
+                    Ok(())
+                }
+                Command::SetPaused { paused } if switching_in_flight => {
+                    queued_switch_action = Some(PendingSwitchAction::SetPaused {
+                        paused: *paused,
+                        request_id,
+                    });
+                    Ok(())
+                }
+                Command::SetSpeed { speed } if switching_in_flight => {
+                    queued_switch_action = Some(PendingSwitchAction::SetSpeed {
+                        speed: *speed,
+                        request_id,
+                    });
+                    Ok(())
+                }
+                Command::AddSubtitle { path } if switching_in_flight => {
+                    queued_switch_action = Some(PendingSwitchAction::AddSubtitle {
+                        path: path.clone(),
+                        request_id,
+                    });
+                    Ok(())
+                }
+                Command::SetSubtitleDelay { seconds } if switching_in_flight => {
+                    queued_switch_action = Some(PendingSwitchAction::SetSubtitleDelay {
+                        seconds: *seconds,
+                        request_id,
+                    });
+                    Ok(())
+                }
+                Command::SetSubtitleScale { scale } if switching_in_flight => {
+                    queued_switch_action = Some(PendingSwitchAction::SetSubtitleScale {
+                        scale: *scale,
+                        request_id,
+                    });
+                    Ok(())
+                }
+                Command::AudioSettings {
+                    action: AudioSettingsAction::SetDelay { seconds },
+                } if switching_in_flight => {
+                    queued_switch_action = Some(PendingSwitchAction::SetAudioDelay {
+                        seconds: *seconds,
+                        request_id,
+                    });
+                    Ok(())
+                }
                 // The core resolved the toggle; the engine sets that flag rather
                 // than cycling its own, which may not include an earlier toggle yet.
-                Command::TogglePause {} => engine
-                    .forward(
-                        &Command::SetPaused {
-                            paused: matches!(resolved, PlayerCommand::SetPaused(true)),
-                        },
-                        request_id,
-                    )
-                    .map(|entry| load = entry),
+                Command::TogglePause {} => {
+                    let paused = matches!(resolved, PlayerCommand::SetPaused(true));
+                    toggled_paused = Some(paused);
+                    if switching_in_flight {
+                        queued_switch_action =
+                            Some(PendingSwitchAction::SetPaused { paused, request_id });
+                        Ok(())
+                    } else {
+                        engine
+                            .forward(&Command::SetPaused { paused }, request_id)
+                            .map(|entry| load = entry)
+                    }
+                }
                 _ => engine
                     .forward(&command, request_id)
                     .map(|entry| load = entry),
             })
         };
+        if let CommandOutcome::Accepted { .. } = outcome
+            && engine_result.is_ok()
+            && let Some(handoff) = &mut self.pending_local_handoff
+            && let PendingLocalHandoffPhase::Switching {
+                pending_seeks,
+                pending_actions,
+                ..
+            } = &mut handoff.phase
+        {
+            if let Some(seek) = queued_switch_seek {
+                pending_seeks.push(seek);
+            }
+            if let Some(action) = queued_switch_action {
+                pending_actions.push(action);
+            }
+        }
         if engine_result.is_ok() {
             self.track_load(&command, outcome, load);
             if matches!(outcome, CommandOutcome::Accepted { .. }) {
                 self.dialogue_command(engine, &command);
-                self.tracks.forwarded(&command);
+                if !switching_in_flight {
+                    self.tracks.forwarded(&command);
+                }
                 if let Command::SetSpeed { speed } = *command {
-                    self.pending_speed = Some(speed.clamp(0.25, 4.0));
+                    let clamped = speed.clamp(0.25, 4.0);
+                    self.pending_speed = Some(clamped);
+                    if let Some(cached) = &mut self.cached_playback_state {
+                        cached.speed = clamped;
+                    }
+                }
+                if let Some(cached) = &mut self.cached_playback_state {
+                    match &*command {
+                        Command::SetPaused { paused } => cached.paused = *paused,
+                        Command::TogglePause {} => {
+                            if let Some(p) = toggled_paused {
+                                cached.paused = p;
+                            }
+                        }
+                        Command::SetSubtitleDelay { seconds } => cached.subtitle_delay = *seconds,
+                        Command::SetSubtitleScale { scale } => cached.subtitle_scale = Some(*scale),
+                        Command::AudioSettings {
+                            action: AudioSettingsAction::SetDelay { seconds },
+                        } => cached.audio_delay = *seconds,
+                        Command::AddSubtitle { path }
+                            if !cached.external_subtitles.iter().any(|p| p == path) =>
+                        {
+                            cached.external_subtitles.push(path.clone());
+                        }
+                        _ => {}
+                    }
                 }
                 match &*command {
+                    Command::SelectTrack {
+                        kind: TrackKind::Audio,
+                        id,
+                    } => {
+                        self.explicit_audio_off = id.is_none();
+                        if let Some(cached) = &mut self.cached_playback_state
+                            && id.is_none()
+                        {
+                            cached.audio_intent = Some(SelectedTrackIntent::Off);
+                        }
+                    }
                     // Invalidate immediately, even before the engine reports the switch.
                     Command::SelectTrack {
                         kind: TrackKind::Subtitle,
@@ -4860,6 +7718,8 @@ impl State {
         {
             // Whatever the engine makes of it, the previous source is gone, and
             // with it any fit still owed to it and any failure it showed.
+            engine.abort_staged_handoff();
+            engine.abandon_retiring_handoff();
             self.source_generation = self.source_generation.wrapping_add(1);
             self.video_click.cancel();
             self.click_undo = None;
@@ -4917,20 +7777,164 @@ impl State {
                         .source
                         .as_ref()
                         .and_then(|item| self.playlist.entry_title(item)),
-                };
+                }
+                .or_else(|| {
+                    pinned_open_replay
+                        .is_some()
+                        .then(|| self.history.saved_youtube_title(&source.location))
+                        .flatten()
+                        .map(str::to_owned)
+                });
                 if let Some(title) = title {
                     self.status.url_title(title);
                     self.queue.push_once(Event::UrlOpenPreviewChanged {});
                 } else if let Some(video_id) = video_id
+                    && pinned_open_replay.is_none()
                     && !self.url_resolver.account_open(&source.location)
                 {
                     self.url_resolver.lookup_title(video_id);
                 }
             }
             if engine_result.is_ok() {
-                if let Some(acquired) = acquired_replay {
-                    self.replay_engine_path = Some(acquired.path);
-                    self.replay_cache_pin = Some(acquired.pin);
+                if let Some(PinnedOpenReplayCandidate {
+                    candidate,
+                    location,
+                    resume_from,
+                    req_id,
+                    selector,
+                    audio_track,
+                    subtitle_track,
+                    is_playlist_preload,
+                    disarm_replay_cache,
+                }) = pinned_open_replay
+                {
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let cancel_worker = Arc::clone(&cancelled);
+                    let signal = Arc::clone(&self.notify_signal);
+                    let requires_preprobe = engine.supports_local_preprobe();
+                    let expected_vid = okp_core::youtube_access::youtube_video_id(&location);
+                    let is_youtube = okp_core::youtube_open::is_youtube_url(&location);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let handle = std::thread::Builder::new()
+                        .name("okp-open-replay-verify".to_owned())
+                        .spawn(move || {
+                            let verdict = match verify_pinned_candidate(&candidate, &cancel_worker) {
+                                ReplayIntegrityVerdict::Verified => {
+                                    if is_youtube
+                                        && candidate.metadata.as_ref().is_none_or(|meta| {
+                                            meta.availability.as_deref() != Some("public")
+                                                || !meta.container_verified
+                                                || meta.video_id.as_deref()
+                                                    != expected_vid.as_deref()
+                                        })
+                                    {
+                                        OpenReplayVerifyOutcome::CorruptOrInvalid(
+                                            "YouTube cached replay failed metadata policy check"
+                                                .to_owned(),
+                                        )
+                                    } else if requires_preprobe {
+                                        match local_handoff::probe_local_media_with_mpv_detailed(
+                                            &candidate.path,
+                                            &cancel_worker,
+                                        ) {
+                                            Ok(probed) => {
+                                                let duration_ok = candidate
+                                                    .metadata
+                                                    .as_ref()
+                                                    .and_then(|m| {
+                                                        m.verified_duration_ms.or(m.duration_ms)
+                                                    })
+                                                    .filter(|&ms| ms > 0)
+                                                    .is_none_or(|expected_ms| {
+                                                        probed.duration_secs.is_some_and(|actual| {
+                                                            durations_compatible(
+                                                                expected_ms as f64 / 1000.0,
+                                                                actual,
+                                                            )
+                                                        })
+                                                    });
+                                                let declared_ok = candidate
+                                                    .metadata
+                                                    .as_ref()
+                                                    .and_then(|m| m.duration_ms)
+                                                    .filter(|&ms| ms > 0)
+                                                    .is_none_or(|declared_ms| {
+                                                        probed.duration_secs.is_some_and(|actual| {
+                                                            durations_compatible(
+                                                                declared_ms as f64 / 1000.0,
+                                                                actual,
+                                                            )
+                                                        })
+                                                    });
+                                                if !duration_ok || !declared_ok {
+                                                    OpenReplayVerifyOutcome::CorruptOrInvalid(
+                                                        "cached replay probed duration mismatch"
+                                                            .to_owned(),
+                                                    )
+                                                } else if let Some(req_aid) = audio_track
+                                                    && !probed
+                                                        .audio_tracks
+                                                        .iter()
+                                                        .any(|t| t.id == req_aid)
+                                                {
+                                                    OpenReplayVerifyOutcome::TrackMismatch(format!(
+                                                        "requested audio track {req_aid} unavailable in cached copy"
+                                                    ))
+                                                } else if let Some(req_sid) = subtitle_track
+                                                    && !probed
+                                                        .subtitle_tracks
+                                                        .iter()
+                                                        .any(|t| t.id == req_sid)
+                                                {
+                                                    OpenReplayVerifyOutcome::TrackMismatch(format!(
+                                                        "requested subtitle track {req_sid} unavailable in cached copy"
+                                                    ))
+                                                } else {
+                                                    OpenReplayVerifyOutcome::Verified
+                                                }
+                                            }
+                                            Err(local_handoff::LocalPreProbeError::Cancelled) => {
+                                                OpenReplayVerifyOutcome::Cancelled
+                                            }
+                                            Err(local_handoff::LocalPreProbeError::Transient(_)) => {
+                                                OpenReplayVerifyOutcome::TransientIo
+                                            }
+                                            Err(local_handoff::LocalPreProbeError::InvalidMedia(
+                                                reason,
+                                            )) => OpenReplayVerifyOutcome::CorruptOrInvalid(reason),
+                                        }
+                                    } else {
+                                        OpenReplayVerifyOutcome::Verified
+                                    }
+                                }
+                                ReplayIntegrityVerdict::Cancelled => {
+                                    OpenReplayVerifyOutcome::Cancelled
+                                }
+                                ReplayIntegrityVerdict::CorruptOrInvalid(reason) => {
+                                    OpenReplayVerifyOutcome::CorruptOrInvalid(reason)
+                                }
+                                ReplayIntegrityVerdict::TransientIo(_) => {
+                                    OpenReplayVerifyOutcome::TransientIo
+                                }
+                            };
+                            let _ = tx.send((candidate, verdict));
+                            signal.notify();
+                        })
+                        .ok();
+                    self.pending_open_replay_verify = Some(PendingOpenReplayVerify {
+                        url: location,
+                        format_selector: selector,
+                        resume_from,
+                        request_id: req_id,
+                        paused,
+                        is_private,
+                        is_playlist_preload,
+                        disarm_replay_cache,
+                        source_generation: self.source_generation,
+                        cancelled,
+                        result_rx: rx,
+                        handle,
+                    });
                 } else if let Command::Open {
                     source:
                         MediaSource {
@@ -4940,16 +7944,21 @@ impl State {
                         },
                     ..
                 } = &*command
-                    && !self.url_resolver.account_open(location)
                 {
-                    let yt_dlp = self.url_resolver.discover();
-                    let js_runtime = self.url_resolver.js_runtime_args();
-                    self.replay_cache.set_tools(yt_dlp, js_runtime);
-                    self.replay_cache.offer_stream(
-                        location.clone(),
-                        self.source_generation,
-                        replay_format_selector,
-                    );
+                    if !load_options.disarm_replay_cache
+                        && !self.is_open_policy_isolated(is_private, Some(location))
+                    {
+                        let yt_dlp = self.url_resolver.discover();
+                        let js_runtime = self.url_resolver.js_runtime_args();
+                        self.replay_cache.set_tools(yt_dlp, js_runtime);
+                        self.replay_cache.offer_stream(
+                            location.clone(),
+                            self.source_generation,
+                            replay_format_selector,
+                        );
+                    } else {
+                        self.replay_cache.disarm_generation(self.source_generation);
+                    }
                 }
             }
             self.queue.push_once(Event::ReplayCacheChanged {});
@@ -4964,6 +7973,7 @@ impl State {
             self.ab_loop = AbLoopPoints::default();
             self.observed_ab_loop = AbLoopPoints::default();
             self.pending_ab_loop = None;
+            self.pending_ab_loop_restore = None;
             let preview_source = match &*command {
                 Command::Open { source, .. } => Some(source),
                 _ => None,
@@ -5115,7 +8125,14 @@ impl State {
         } else {
             HistoryOpenIntent::Explicit
         };
-        let result = self.forward_load(engine, &open.command(), intent, None, false, Some(&open));
+        let result = self.forward_load_with_options(
+            engine,
+            &open.command(),
+            intent,
+            None,
+            ForwardLoadOptions::default(),
+            Some(&open),
+        );
         if let DispatchResult::Accepted { request_id } = result {
             let mut paths = Vec::new();
             for path in open.subtitles() {
@@ -5283,12 +8300,19 @@ impl State {
                 }
             }
             let select = Command::SelectTrack { kind, id };
-            if let Err(message) = engine.forward(&select, 0) {
-                self.queue.push(Event::Error {
-                    kind: ErrorKind::CommandFailed,
-                    message,
-                    request_id: None,
-                });
+            match engine.forward(&select, 0) {
+                Ok(_) => {
+                    if kind == TrackKind::Audio {
+                        self.explicit_audio_off = id.is_none();
+                    }
+                }
+                Err(message) => {
+                    self.queue.push(Event::Error {
+                        kind: ErrorKind::CommandFailed,
+                        message,
+                        request_id: None,
+                    });
+                }
             }
         }
     }
@@ -5315,7 +8339,7 @@ impl State {
         }
     }
 
-    fn accept_loaded(&mut self, observation: &Observation) {
+    fn accept_loaded(&mut self, engine: &dyn Engine, observation: &Observation) {
         self.url_resolver.current_file_loaded();
         self.pending_guest_resume = None;
         self.machine.apply_event(PlayerEvent::Loaded {
@@ -5326,13 +8350,42 @@ impl State {
         // Pause persists across loads in the engine; take its current
         // value for the new media whatever it was before.
         self.observed_paused = None;
+        if let Some(preserved) = self.pending_rollback_restore.take() {
+            let pending_seeks = std::mem::take(&mut self.pending_rollback_seeks);
+            let pending_actions = std::mem::take(&mut self.pending_rollback_actions);
+            self.ab_loop = preserved.ab_loop;
+            self.observed_ab_loop = AbLoopPoints::default();
+            self.pending_ab_loop_restore = preserved
+                .ab_loop
+                .is_active()
+                .then(|| (preserved.ab_loop, Instant::now() + Duration::from_secs(5)));
+            self.explicit_audio_off =
+                matches!(preserved.audio_intent, Some(SelectedTrackIntent::Off));
+            self.suppress_history_geometry_once = true;
+            self.pending_handoff_subtitles = local_handoff::apply_preserved_after_rollback(
+                engine,
+                observation,
+                &preserved,
+                &mut self.tracks,
+                &mut self.pending_speed,
+                &mut self.video_transform,
+            );
+            self.replay_switch_actions_and_seeks(
+                engine,
+                preserved.position,
+                pending_actions,
+                pending_seeks,
+            );
+            if self.pending_handoff_subtitles.is_some() {
+                self.queue.push_once(Event::SubtitlesChanged {});
+            }
+            self.queue.push_once(Event::SeekDetailsChanged {});
+            self.queue.push_once(Event::AudioSettingsChanged {});
+            self.queue.push_once(Event::VideoSettingsChanged {});
+        }
     }
 
-    fn recover_resolved_stream(
-        &mut self,
-        interrupted: bool,
-        diagnostic_messages: &[String],
-    ) -> bool {
+    fn recover_resolved_stream(&mut self, interrupted: bool, refused: bool) -> bool {
         if self.stream_recovery_used || self.resolved_engine_url.is_none() {
             return false;
         }
@@ -5340,11 +8393,7 @@ impl State {
         let Some(PlaylistItem::Url(url)) = core.snapshot().source.as_ref() else {
             return false;
         };
-        let recovery = self.url_resolver.recover_stream(
-            url,
-            interrupted,
-            okp_core::playback_failure::mpv_stream_refusal(diagnostic_messages).is_some(),
-        );
+        let recovery = self.url_resolver.recover_stream(url, interrupted, refused);
         if recovery == StreamRecovery::Guest {
             self.stream_recovery_used = true;
             if core.status().is_active() {
@@ -5379,6 +8428,9 @@ impl State {
         // may be the only wake we get. An unconfirmed user pause still wins.
         let resuming = status == PlaybackStatus::Paused && self.observed_paused == Some(true);
         if !self.stream_recovery_used
+            && self.pending_local_handoff.is_none()
+            && self.pending_commit_handoff.is_none()
+            && self.replay_engine_path.is_none()
             && self.youtube_handoff.is_some()
             && !self.url_resolver.is_resolving()
             && (self.guest_start.is_some()
@@ -5398,7 +8450,7 @@ impl State {
                 return false;
             }
             okp_core::open_trace::mark(&format!("youtube handoff refused {code}"));
-            if self.recover_resolved_stream(true, &[]) {
+            if self.recover_resolved_stream(true, true) {
                 if let Some(active) = &mut self.youtube_handoff {
                     active.refused = true;
                     if self.guest_start.take().is_some() {
@@ -5427,7 +8479,7 @@ impl State {
             return false;
         }
         self.guest_start = None;
-        self.accept_loaded(observation);
+        self.accept_loaded(engine, observation);
         true
     }
 
@@ -5446,16 +8498,159 @@ impl State {
             && premature_vod_end(self.last_vod_position, last_duration, self.last_seek_at)
     }
 
+    fn interrupted_cached_replay(&self, last_duration: Option<f64>) -> bool {
+        let snapshot = self.machine.machine().snapshot();
+        let duration = last_duration
+            .or(snapshot.duration)
+            .or_else(|| self.active_resolved_meta.as_ref().and_then(|m| m.duration));
+        let last_pos = snapshot
+            .time_pos
+            .filter(|position| position.is_finite() && *position >= 0.0)
+            .or(self.last_vod_position);
+        snapshot.status == PlaybackStatus::Playing
+            && !self.resolved_is_live
+            && !self.history.awaiting_play()
+            && self.replay_engine_path.is_some()
+            && matches!(snapshot.source.as_ref(), Some(PlaylistItem::Url(_)))
+            && premature_vod_end(last_pos, duration, self.last_seek_at)
+    }
+
     /// Fold one engine event in. Returns whether it was the current file
     /// finishing its load.
-    fn reconcile_event(&mut self, event: EntryEvent, observation: &Observation) -> bool {
+    fn reconcile_event(
+        &mut self,
+        engine: &dyn Engine,
+        event: EntryEvent,
+        observation: &Observation,
+    ) -> bool {
         let EntryEvent {
             event,
             playlist_entry_id: entry,
         } = event;
         match event {
-            MpvEvent::FileLoaded { .. } => {
+            MpvEvent::FileLoaded { video_dimensions } => {
                 okp_core::open_trace::mark("mpv file-loaded");
+                if self.is_handoff_switching() {
+                    let Some(handoff) = self.pending_local_handoff.as_ref() else {
+                        return false;
+                    };
+                    let target_entry = match &handoff.phase {
+                        PendingLocalHandoffPhase::Switching { target_entry, .. } => *target_entry,
+                        PendingLocalHandoffPhase::Staging => None,
+                    };
+                    let is_target = match target_entry {
+                        Some(target) => entry == Some(target),
+                        None => self.is_current_load(entry),
+                    };
+                    if !is_target {
+                        return false;
+                    }
+                    let mut handoff = self.pending_local_handoff.take().expect("checked above");
+                    let (pending_seeks, pending_actions) = match std::mem::replace(
+                        &mut handoff.phase,
+                        PendingLocalHandoffPhase::Staging,
+                    ) {
+                        PendingLocalHandoffPhase::Switching {
+                            pending_seeks,
+                            pending_actions,
+                            ..
+                        } => (pending_seeks, pending_actions),
+                        PendingLocalHandoffPhase::Staging => (Vec::new(), Vec::new()),
+                    };
+                    if handoff.source_generation != self.source_generation {
+                        drop(handoff.candidate);
+                        engine.abandon_retiring_handoff();
+                        return false;
+                    }
+                    if self.is_replay_policy_isolated(Some(&handoff.url))
+                        || self.karaoke.view().mode == crate::karaoke::KaraokeMode::Instrumental
+                    {
+                        self.recover_local_to_online_stream(
+                            engine,
+                            handoff.url,
+                            handoff.format_selector,
+                            Some(handoff.candidate_version),
+                            Some(handoff.candidate),
+                            false,
+                            false,
+                            "policy changed during handoff switching",
+                            Some(handoff.preserved),
+                            pending_seeks,
+                            pending_actions,
+                        );
+                        return false;
+                    }
+                    if !verify_file_revision(&handoff.local_path, &handoff.expected_revision)
+                        .unwrap_or(false)
+                    {
+                        self.recover_local_to_online_stream(
+                            engine,
+                            handoff.url,
+                            handoff.format_selector,
+                            Some(handoff.candidate_version),
+                            Some(handoff.candidate),
+                            true,
+                            true,
+                            "cached file revision changed during handoff switching",
+                            Some(handoff.preserved),
+                            pending_seeks,
+                            pending_actions,
+                        );
+                        return false;
+                    }
+
+                    let pending_subs = match local_handoff::restore_after_handoff_loaded(
+                        engine,
+                        &handoff,
+                        observation,
+                        video_dimensions,
+                        &mut self.tracks,
+                        &mut self.pending_speed,
+                        &mut self.video_transform,
+                    ) {
+                        Ok(subs) => subs,
+                        Err(reason) => {
+                            okp_core::open_trace::mark(&format!(
+                                "local handoff rollback reason=post_load_validation ({reason})"
+                            ));
+                            let permanently_unusable = !reason.contains("track missing");
+                            self.recover_local_to_online_stream(
+                                engine,
+                                handoff.url,
+                                handoff.format_selector,
+                                Some(handoff.candidate_version),
+                                Some(handoff.candidate),
+                                true,
+                                permanently_unusable,
+                                &reason,
+                                Some(handoff.preserved),
+                                pending_seeks,
+                                pending_actions,
+                            );
+                            return false;
+                        }
+                    };
+
+                    let commit = PendingCommitHandoff {
+                        url: handoff.url,
+                        format_selector: handoff.format_selector,
+                        source_generation: handoff.source_generation,
+                        candidate: handoff.candidate,
+                        local_path: handoff.local_path,
+                        expected_revision: handoff.expected_revision,
+                        candidate_version: handoff.candidate_version,
+                        preserved: handoff.preserved,
+                        pending_seeks,
+                        pending_actions,
+                    };
+                    if let Some(subs) = pending_subs {
+                        self.pending_handoff_subtitles = Some(subs);
+                        self.pending_commit_handoff = Some(commit);
+                    } else {
+                        self.finish_local_handoff_commit(engine, observation, commit);
+                    }
+                    return false;
+                }
                 if self.url_resolver.is_resolving() || !self.is_current_load(entry) {
                     return false;
                 }
@@ -5466,7 +8661,7 @@ impl State {
                     guest.loaded(Instant::now());
                     return false;
                 }
-                self.accept_loaded(observation);
+                self.accept_loaded(engine, observation);
                 return true;
             }
             MpvEvent::EndFile {
@@ -5482,11 +8677,52 @@ impl State {
                     "mpv end-file reason={reason:?} entry={entry:?} load={:?} current={current} error={error:?}",
                     self.load
                 ));
+                if let Some(handoff) = self.pending_local_handoff.as_ref()
+                    && let PendingLocalHandoffPhase::Switching {
+                        previous_load,
+                        target_entry,
+                        ..
+                    } = handoff.phase
+                {
+                    if previous_load.is_some() && entry == previous_load && target_entry != entry {
+                        return false;
+                    }
+                    if (target_entry.is_some() && entry == target_entry) || current {
+                        let handoff = self.pending_local_handoff.take().expect("checked above");
+                        okp_core::open_trace::mark("local handoff rollback reason=target_end_file");
+                        self.rollback_local_handoff(engine, handoff);
+                    }
+                    return false;
+                }
+                if self.pending_commit_handoff.is_some() && current {
+                    let commit = self.pending_commit_handoff.take().expect("checked above");
+                    okp_core::open_trace::mark(
+                        "local handoff rollback reason=commit_wait_end_file",
+                    );
+                    self.recover_local_to_online_stream(
+                        engine,
+                        commit.url,
+                        commit.format_selector,
+                        Some(commit.candidate_version),
+                        Some(commit.candidate),
+                        true,
+                        true,
+                        "local target ended before commit completed",
+                        Some(commit.preserved),
+                        commit.pending_seeks,
+                        commit.pending_actions,
+                    );
+                    return false;
+                }
                 if !current {
                     return false;
                 }
                 self.guest_start = None;
-                let interrupted = reason == EndFileReason::Eof
+                let interrupted_cached = reason == EndFileReason::Eof
+                    && error.is_none()
+                    && self.interrupted_cached_replay(last_duration);
+                let interrupted = !interrupted_cached
+                    && reason == EndFileReason::Eof
                     && error.is_none()
                     && self.interrupted_youtube_vod(last_duration);
                 if interrupted {
@@ -5507,16 +8743,30 @@ impl State {
                     okp_core::open_trace::mark("skip withdrawn saved jellyfin row");
                     error = None;
                 }
-                if error.is_some()
+                if (error.is_some() || interrupted_cached)
                     && self.replay_engine_path.is_some()
                     && let Some(PlaylistItem::Url(url)) =
                         self.machine.machine().snapshot().source.clone()
                 {
-                    self.pending_replay_fallback = Some(url);
+                    if interrupted_cached {
+                        okp_core::open_trace::mark("cached replay premature eof");
+                    }
+                    let resume_from = self
+                        .machine
+                        .machine()
+                        .snapshot()
+                        .time_pos
+                        .filter(|position| *position > 1.0)
+                        .or(self.last_vod_position);
+                    self.pending_replay_fallback = Some((url, resume_from));
                     return false;
                 }
                 if error.is_some()
-                    && self.recover_resolved_stream(interrupted, &diagnostic_messages)
+                    && self.recover_resolved_stream(
+                        interrupted,
+                        okp_core::playback_failure::mpv_stream_refusal(&diagnostic_messages)
+                            .is_some(),
+                    )
                 {
                     return false;
                 }
@@ -5624,7 +8874,12 @@ impl State {
                     self.queue.push_once(Event::KaraokeChanged {});
                 }
             }
-            MpvEvent::PlaybackRestart { .. } => okp_core::open_trace::mark("mpv playback-restart"),
+            MpvEvent::PlaybackRestart { .. } => {
+                okp_core::open_trace::mark("mpv playback-restart");
+                if self.last_seek_at.is_some() {
+                    self.last_seek_completed_at = Some(Instant::now());
+                }
+            }
             MpvEvent::VideoReconfig { .. } => okp_core::open_trace::mark("mpv video-reconfig"),
             MpvEvent::DecoderWarning { .. } => {}
             MpvEvent::ExternalFileFailed {
@@ -5635,6 +8890,9 @@ impl State {
                 // video would play on silent, so resolve the page again (#1273).
                 okp_core::open_trace::mark("mpv external file failed");
                 if !self.stream_recovery_used
+                    && self.pending_local_handoff.is_none()
+                    && self.pending_commit_handoff.is_none()
+                    && self.replay_engine_path.is_none()
                     && !self.url_resolver.is_resolving()
                     && self.is_current_load(entry)
                     && self.resolved_engine_url.is_some()
@@ -5698,7 +8956,7 @@ impl State {
         event_matches_source(Some(source), path)
     }
 
-    fn reconcile_observation(&mut self, observation: &Observation) {
+    fn reconcile_observation(&mut self, engine: &dyn Engine, observation: &Observation) {
         self.tracks
             .observe(observation, is_loaded(self.machine.machine().status()));
         let playback = observation.playback;
@@ -5718,13 +8976,68 @@ impl State {
             self.machine
                 .apply_event(PlayerEvent::Property(PropertyChange::Mute(playback.mute)));
         }
+        if self.observed_seeking && !observation.seeking && self.last_seek_at.is_some() {
+            self.last_seek_completed_at = Some(Instant::now());
+        }
+        self.observed_seeking = observation.seeking;
+        if self.is_handoff_switching() {
+            if let Some(ref handoff) = self.pending_local_handoff
+                && handoff.started_at.elapsed() >= std::time::Duration::from_secs(5)
+            {
+                let handoff = self.pending_local_handoff.take().expect("checked above");
+                okp_core::open_trace::mark("local handoff rollback reason=timeout");
+                self.rollback_local_handoff(engine, handoff);
+            }
+            return;
+        }
         // Until the engine has loaded the current media, its per-file report
         // still describes the previous one.
         if !is_loaded(self.machine.machine().status()) || self.pending_guest_resume.is_some() {
             return;
         }
+        if self.pending_handoff_subtitles.is_some() {
+            match local_handoff::finish_pending_handoff_subtitles(
+                engine,
+                observation,
+                &mut self.pending_handoff_subtitles,
+                &mut self.tracks,
+            ) {
+                Ok(true) => {
+                    self.queue.push_once(Event::SubtitlesChanged {});
+                    if let Some(commit) = self.pending_commit_handoff.take() {
+                        self.finish_local_handoff_commit(engine, observation, commit);
+                    }
+                }
+                Ok(false) => {}
+                Err(reason) => {
+                    if let Some(commit) = self.pending_commit_handoff.take() {
+                        let permanently_unusable = !reason.contains("track");
+                        self.recover_local_to_online_stream(
+                            engine,
+                            commit.url,
+                            commit.format_selector,
+                            Some(commit.candidate_version),
+                            Some(commit.candidate),
+                            true,
+                            permanently_unusable,
+                            &reason,
+                            Some(commit.preserved),
+                            commit.pending_seeks,
+                            commit.pending_actions,
+                        );
+                    }
+                }
+            }
+        }
+        if self.replay_engine_path.is_some()
+            && self.pending_commit_handoff.is_none()
+            && let Some(PlaylistItem::Url(url)) = self.machine.machine().snapshot().source.as_ref()
+        {
+            let refreshed = self.snapshot_current_playback_state(engine, observation, url);
+            self.cached_playback_state = Some(refreshed);
+        }
         if self.machine.machine().status().is_active()
-            && self.resolved_engine_url.is_some()
+            && (self.resolved_engine_url.is_some() || self.replay_engine_path.is_some())
             && !self.is_unseekable_live(&playback)
             && playback.duration.is_some()
             && let Some(at) = playback.time_pos.filter(|at| at.is_finite() && *at >= 0.0)
@@ -5950,7 +9263,7 @@ fn media_info_sheet(
                 if !state.playlist.is_guest()
                     && let Some(cached) = state.url_resolver.replay_youtube(&source.location)
                 {
-                    page.update_description(cached.clone());
+                    page.update_details(cached.clone());
                 }
                 Some(page)
             } else {
@@ -6098,6 +9411,11 @@ mod tests {
         picture_adjustments: Mutex<Vec<(PictureAdjustment, f64)>>,
         decoder_requests: Mutex<Vec<String>>,
         media_info: Mutex<Option<(i64, okp_mpv::MediaInfo)>>,
+        supports_local_handoff: AtomicBool,
+        staged_snapshot: Mutex<Option<crate::engine::StagedHandoffSnapshot>>,
+        staged_selection_poll: Mutex<Option<StagedSelectionPoll>>,
+        staged_aborted: AtomicUsize,
+        staged_commits: Mutex<Vec<LocalHandoffLoad>>,
     }
 
     impl FakeState {
@@ -6228,6 +9546,11 @@ mod tests {
                 a: Some(start),
                 b: Some(end),
             };
+            Ok(())
+        }
+
+        fn set_ab_loop_points(&self, a: Option<f64>, b: Option<f64>) -> Result<(), String> {
+            lock(&self.0.observation).ab_loop = okp_mpv::AbLoopState { a, b };
             Ok(())
         }
 
@@ -6372,6 +9695,33 @@ mod tests {
 
         fn render_destroy(&self) {
             lock(&self.0.render_update).take();
+        }
+
+        fn supports_local_handoff(&self) -> bool {
+            self.0.supports_local_handoff.load(Ordering::SeqCst)
+        }
+
+        fn poll_staged_handoff(&self) -> Option<crate::engine::StagedHandoffSnapshot> {
+            lock(&self.0.staged_snapshot).clone()
+        }
+
+        fn poll_staged_selection(
+            &self,
+            _preserved: &PreservedPlaybackState,
+        ) -> StagedSelectionPoll {
+            lock(&self.0.staged_selection_poll)
+                .clone()
+                .unwrap_or(StagedSelectionPoll::Ready)
+        }
+
+        fn abort_staged_handoff(&self) {
+            self.0.staged_aborted.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn commit_staged_cutover(&self, req: &LocalHandoffLoad) -> Result<Option<i64>, String> {
+            lock(&self.0.staged_commits).push(req.clone());
+            let reports = self.0.report_loads.load(Ordering::SeqCst);
+            Ok(reports.then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1))
         }
     }
 
@@ -10379,10 +13729,35 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
         }
 
         /// A `yt-dlp` stand-in: the probe answers a VOD (or live / playlist when the URL
-        /// says so) and a download writes 1024 bytes. Every download is logged.
+        /// says so) and a download writes a valid 1.0s WAV (16044 bytes). Every download is logged.
         #[cfg(unix)]
         fn fake_yt_dlp(dir: &Path) -> (PathBuf, PathBuf) {
             use std::os::unix::fs::PermissionsExt;
+
+            let sample_rate: u32 = 8000;
+            let channels: u16 = 1;
+            let bits_per_sample: u16 = 16;
+            let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+            let block_align = channels * (bits_per_sample / 8);
+            let data_size = byte_rate;
+            let riff_size = 36 + data_size;
+            let mut wav = Vec::with_capacity((44 + data_size) as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&riff_size.to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&channels.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&byte_rate.to_le_bytes());
+            wav.extend_from_slice(&block_align.to_le_bytes());
+            wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_size.to_le_bytes());
+            wav.resize((44 + data_size) as usize, 0);
+            let wav_path = dir.join("fixture.wav");
+            fs::write(&wav_path, &wav).unwrap();
 
             let executable = dir.join("fake-yt-dlp");
             let log = dir.join("fake-yt-dlp.log");
@@ -10390,24 +13765,30 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                 r#"#!/usr/bin/env bash
 set -eu
 url="${{@: -1}}"
+vid="vod"
+case "$url" in
+  *v=*) vid="${{url##*v=}}"; vid="${{vid%%&*}}" ;;
+esac
 paths=""
 for ((i=1; i<=$#; i++)); do
   if [[ "${{!i}}" == "--dump-single-json" ]]; then
     if [[ "$url" == *"playlist"* ]]; then echo '{{"_type":"playlist","entries":[{{"id":"1"}}]}}'; exit 0; fi
     if [[ "$url" == *"live"* ]]; then echo '{{"id":"live","is_live":true,"live_status":"is_live"}}'; exit 0; fi
-    echo '{{"id":"vod","title":"Fixture VOD","is_live":false}}'
+    echo '{{"id":"'"$vid"'","title":"Fixture VOD","duration":1.0,"availability":"public","is_live":false,"url":"http://127.0.0.1:9/stream.mp4"}}'
     exit 0
   fi
   if [[ "${{!i}}" == "--paths" ]]; then next=$((i+1)); paths="${{!next}}"; fi
 done
 [[ -n "$paths" ]] || exit 1
 echo "$url" >> '{log}'
-out="$paths/media.mp4"
-head -c 1024 /dev/zero > "$out"
-printf 'OKP-PROGRESS\t1024\t1024\t1024\n'
+out="$paths/media.wav"
+cp '{wav}' "$out"
+printf 'OKP-PROGRESS\t16044\t16044\t16044\n'
 printf 'OKP-OUTPUT\t"%s"\n' "$out"
+printf 'OKP-META\t%s\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_live\tnone\n' "$vid"
 "#,
-                log = log.display()
+                log = log.display(),
+                wav = wav_path.display(),
             );
             fs::write(&executable, script).unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
@@ -10629,10 +14010,10 @@ exit 2
                 "Ready for eligible public videos"
             );
 
-            // Configure a tight 1536-byte limit: holds 1 clip (1024 B), evicts on 2nd.
+            // Configure a tight 24000-byte limit: holds 1 clip (16044 B), evicts on 2nd.
             assert_eq!(
                 session.dispatch(&Command::ReplayCache {
-                    action: ReplayCacheAction::SetLimit { max_bytes: 1536 },
+                    action: ReplayCacheAction::SetLimit { max_bytes: 24_000 },
                 }),
                 DispatchResult::Applied {}
             );
@@ -10649,7 +14030,7 @@ exit 2
                 v.status == ReplayCacheStatusKind::Ready && v.entry_count == 1
             }));
             let ready_view = replay_query(&session);
-            assert_eq!(ready_view.used_bytes, 1024);
+            assert_eq!(ready_view.used_bytes, 16_044);
             assert_eq!(
                 ready_view.active_source_state,
                 ReplayCacheSourceState::CachedReady
@@ -10664,8 +14045,12 @@ exit 2
                 session.dispatch(&open_url_cmd(&url_a)),
                 DispatchResult::Accepted { .. }
             ));
-            let opened_plain = forwarded_open_after(&handle, forwarded_before_plain)
-                .expect("a plain reopen reaches the engine");
+            let mut opened_plain = None;
+            assert!(wait_for(|| {
+                opened_plain = forwarded_open_after(&handle, forwarded_before_plain);
+                opened_plain.is_some()
+            }));
+            let opened_plain = opened_plain.expect("a plain reopen reaches the engine");
             assert_eq!(opened_plain.kind, SourceKind::Local);
             let plain_view = replay_query(&session);
             assert_eq!(
@@ -10687,8 +14072,13 @@ exit 2
                 session.dispatch(&history_open_url_cmd(&url_a)),
                 DispatchResult::Accepted { .. }
             ));
-            let opened_local = forwarded_open_after(&handle, forwarded_before)
-                .expect("cached replay open should reach engine as local file");
+            let mut opened_local = None;
+            assert!(wait_for(|| {
+                opened_local = forwarded_open_after(&handle, forwarded_before);
+                opened_local.is_some()
+            }));
+            let opened_local =
+                opened_local.expect("cached replay open should reach engine as local file");
             assert_eq!(opened_local.kind, SourceKind::Local);
             let canonical_cache =
                 fs::canonicalize(&cache_dir).unwrap_or_else(|_| cache_dir.clone());
@@ -10723,7 +14113,7 @@ exit 2
             assert_eq!(replay_query(&session).entry_count, 1);
             assert!(unowned.exists());
 
-            // Release pin by opening clip-b; clip-b downloads and evicts clip-a under 1536 B cap.
+            // Release pin by opening clip-b; clip-b downloads and evicts clip-a under 24000 B cap.
             assert!(matches!(
                 session.dispatch(&open_url_cmd(&url_b)),
                 DispatchResult::Accepted { .. }
@@ -10733,7 +14123,7 @@ exit 2
                 let v = replay_query(&session);
                 v.active_source_state == ReplayCacheSourceState::CachedReady && v.entry_count == 1
             }));
-            assert_eq!(replay_query(&session).used_bytes, 1024);
+            assert_eq!(replay_query(&session).used_bytes, 16_044);
 
             // Reopening evicted clip-a from History falls back to streaming URL.
             let forwarded_before_miss = lock(&handle.forwarded).len();
@@ -10892,10 +14282,9 @@ exit 2
                 session.dispatch(&history_open_url_cmd(url)),
                 DispatchResult::Accepted { .. }
             ));
-            assert_eq!(
-                replay_query(&session).active_source_state,
-                ReplayCacheSourceState::PlayingCached
-            );
+            assert!(wait_for(|| {
+                replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
+            }));
 
             // Simulate libmpv rejecting the corrupted local replay file asynchronously.
             handle.publish_for_loads(
@@ -10942,7 +14331,7 @@ exit 2
                     r#"#!/bin/sh
 case " $* " in
     *" --dump-single-json "*)
-        echo '{"id":"vod","title":"Test","url":"http://127.0.0.1:9/stream.mp4","is_live":false}'
+        echo '{"id":"okvod12345","title":"Test","duration":20.0,"availability":"public","url":"http://127.0.0.1:9/stream.mp4","is_live":false}'
         ;;
     *" --paths "*)
         echo started >> "$0.started"
@@ -10968,7 +14357,13 @@ esac
                     DispatchResult::Accepted { .. }
                 ));
                 assert!(wait_for(|| !lock(&handle.resolved_opens).is_empty()));
-                handle.publish(|obs| obs.playback.cache_duration = Some(10.0), vec![]);
+                handle.publish(
+                    |obs| {
+                        obs.playback.duration = Some(20.0);
+                        obs.playback.cache_duration = Some(12.0);
+                    },
+                    vec![],
+                );
                 play_loaded(&handle, 1);
                 assert!(wait_for(|| started.exists()));
                 assert_eq!(
@@ -11040,13 +14435,14 @@ if [[ "$dump" == "1" ]]; then
     echo '{"id":"live","title":"Fixture Live","url":"http://127.0.0.1:9/live.m3u8","is_live":true,"live_status":"is_live"}'
     exit 0
   fi
-  echo '{"id":"vod","title":"Fixture VOD","url":"http://127.0.0.1:9/stream.mp4","is_live":false}'
+  echo '{"id":"okvod12345","title":"Fixture VOD","duration":1.0,"availability":"public","url":"http://127.0.0.1:9/stream.mp4","is_live":false}'
   exit 0
 fi
 if [[ -n "$paths" ]]; then
-  out="$paths/media.mp4"
-  printf 'fixture-vod-bytes' > "$out"
-  printf 'OKP-PROGRESS\t17\t17\t17\n'
+  out="$paths/media.wav"
+  printf 'RIFF\xa4\x3e\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x80\x3e\x00\x00' > "$out"
+  head -c 16000 /dev/zero >> "$out"
+  printf 'OKP-PROGRESS\t16044\t16044\t16044\n'
   printf 'OKP-OUTPUT\t"%s"\n' "$out"
   exit 0
 fi
@@ -11134,6 +14530,1239 @@ exit 1
                 thread::sleep(Duration::from_millis(60));
                 assert_eq!(replay_query(&session).entry_count, 1);
             }
+        }
+
+        #[test]
+        fn premature_eof_during_cached_replay_falls_back_to_stream() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/premature.mp4";
+            let cache = okp_core::replay_cache::ReplayCache::open(
+                cache_dir.join("replay-cache"),
+                1024 * 1024,
+            )
+            .unwrap();
+            let staging = cache
+                .begin_download(url, okp_core::media_download::DownloadJobId(1))
+                .unwrap();
+            let staged_file = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            fs::write(&staged_file, b"short-cached-vod").unwrap();
+            let cached_path = cache
+                .complete_download(
+                    staging,
+                    okp_core::media_download::DownloadedMedia::new(staged_file, 16).unwrap(),
+                    1,
+                )
+                .unwrap()
+                .path;
+            drop(cache);
+
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+
+            assert!(matches!(
+                session.dispatch(&history_open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| {
+                replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
+            }));
+
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(120.0);
+                    obs.playback.time_pos = Some(25.0);
+                    obs.playback.paused = false;
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| {
+                let snap = session.snapshot();
+                snap.status == Status::Playing && snap.time_pos == Some(25.0)
+            }));
+
+            handle.publish_for_loads(
+                |_| {},
+                vec![(
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Eof,
+                        diagnostic_messages: Vec::new(),
+                        path: Some(cached_path.to_string_lossy().into_owned()),
+                        last_duration: Some(120.0),
+                    },
+                    Some(1),
+                )],
+            );
+
+            assert!(wait_for(|| {
+                lock(&handle.forwarded).iter().any(|(cmd, _)| {
+                    matches!(
+                        cmd,
+                        Command::Open {
+                            source: MediaSource {
+                                kind: SourceKind::Url,
+                                location,
+                                path_bytes: None,
+                            },
+                            resume_from: Some(pos),
+                            ..
+                        } if location == url && (*pos - 25.0).abs() < 1e-6
+                    )
+                })
+            }));
+            assert!(!lock(&session.shared.state).stream_recovery_used);
+        }
+
+        #[test]
+        fn rollback_local_handoff_preserves_stream_recovery_budget() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/budgetkeep1.mp4";
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            play_loaded(&handle, 1);
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+            {
+                let mut state = lock(&session.shared.state);
+                assert!(!state.stream_recovery_used);
+                state.reopen_with_fresh_stream_at(
+                    &*session.shared.engine,
+                    url.to_owned(),
+                    Some(12.0),
+                    false,
+                );
+                assert!(
+                    !state.stream_recovery_used,
+                    "handoff rollback must preserve the #1333 stream recovery budget"
+                );
+                state.reopen_with_fresh_stream_at(
+                    &*session.shared.engine,
+                    url.to_owned(),
+                    Some(15.0),
+                    true,
+                );
+                assert!(
+                    state.stream_recovery_used,
+                    "genuine stream recovery must consume the #1333 budget"
+                );
+                // A subsequent rollback must never restore a previously consumed budget.
+                state.reopen_with_fresh_stream_at(
+                    &*session.shared.engine,
+                    url.to_owned(),
+                    Some(18.0),
+                    false,
+                );
+                assert!(state.stream_recovery_used);
+            }
+            assert!(lock(&handle.forwarded).len() >= 4);
+        }
+
+        #[test]
+        fn policy_isolation_taints_generation_and_overrides_playing_cached_view() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let (yt_dlp, _log) = fake_yt_dlp(root.path());
+            let url = "https://www.youtube.com/watch?v=v3policyiso1";
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            use_yt_dlp(&session, Some(&yt_dlp));
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !lock(&handle.resolved_opens).is_empty()));
+            play_loaded(&handle, 1);
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+            {
+                let mut state = lock(&session.shared.state);
+                state.replay_engine_path = Some(root.path().join("cached.mp4"));
+                assert_eq!(
+                    state.replay_cache_view().active_source_state,
+                    ReplayCacheSourceState::PlayingCached
+                );
+            }
+
+            assert!(matches!(
+                session.dispatch(&Command::History {
+                    action: HistoryAction::SetPrivate { enabled: true },
+                }),
+                DispatchResult::History { .. }
+            ));
+            assert_eq!(
+                replay_query(&session).active_source_state,
+                ReplayCacheSourceState::ExcludedPrivate
+            );
+
+            assert!(matches!(
+                session.dispatch(&Command::History {
+                    action: HistoryAction::SetPrivate { enabled: false },
+                }),
+                DispatchResult::History { .. }
+            ));
+            {
+                let state = lock(&session.shared.state);
+                assert!(state.is_policy_tainted_current());
+                assert!(state.is_replay_policy_isolated(Some(url)));
+            }
+        }
+
+        #[test]
+        fn mid_switching_queued_seek_and_controls_reply_truthfully_on_commit_and_rollback() {
+            let audio_track = okp_mpv::Track {
+                id: 1,
+                kind: okp_mpv::TrackKind::Audio,
+                selected: true,
+                external: false,
+                external_filename: None,
+                default: true,
+                title: Some("English".to_owned()),
+                lang: Some("eng".to_owned()),
+                codec: Some("aac".to_owned()),
+                audio_channels: None,
+            };
+
+            // Sub-case 1: Commit replays queued SetPaused / SetSpeed / Seek (Absolute + Relative)
+            // with exact request_ids, and emits truthful CommandFailed on engine errors.
+            {
+                let root = TestDir::new();
+                let cache_dir = root.path().join("cache");
+                let url = "http://127.0.0.1:9/switchcommit.mp4";
+                let cache = okp_core::replay_cache::ReplayCache::open(
+                    cache_dir.join("replay-cache"),
+                    1024 * 1024,
+                )
+                .unwrap();
+                let staging = cache
+                    .begin_download(url, okp_core::media_download::DownloadJobId(1))
+                    .unwrap();
+                let staged_file = staging
+                    .download_target()
+                    .staging_directory
+                    .join("media.mp4");
+                fs::write(&staged_file, b"cached-commit-vod").unwrap();
+                let cached_path = cache
+                    .complete_download(
+                        staging,
+                        okp_core::media_download::DownloadedMedia::new(staged_file, 17).unwrap(),
+                        1,
+                    )
+                    .unwrap()
+                    .path;
+                drop(cache);
+
+                let (engine, handle) = make_fake_engine();
+                let session = Session::start_with_cache(
+                    engine,
+                    SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                    None,
+                    Some(cache_dir),
+                );
+                {
+                    let mut state = lock(&session.shared.state);
+                    let res = state.forward_load_with_options(
+                        &*session.shared.engine,
+                        &open_url_cmd(url),
+                        HistoryOpenIntent::Automatic,
+                        None,
+                        ForwardLoadOptions {
+                            paused: false,
+                            bypass_replay_cache: true,
+                            disarm_replay_cache: false,
+                        },
+                        None,
+                    );
+                    assert!(matches!(res, DispatchResult::Accepted { .. }));
+                }
+                handle.publish_for_loads(
+                    |obs| {
+                        obs.playback.duration = Some(120.0);
+                        obs.playback.time_pos = Some(20.0);
+                        obs.playback.paused = false;
+                        obs.video = Some(okp_mpv::VideoDimensions {
+                            width: 1920,
+                            height: 1080,
+                        });
+                        obs.tracks = vec![audio_track.clone()];
+                    },
+                    vec![(
+                        MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        Some(1),
+                    )],
+                );
+                assert!(wait_for(|| session.snapshot().status == Status::Playing));
+                let _ = session.drain_events();
+
+                {
+                    let mut state = lock(&session.shared.state);
+                    let candidate = state
+                        .replay_cache
+                        .pin_candidate_for_handoff(url, None)
+                        .expect("pin cached commit candidate");
+                    let rev = candidate.file_revision;
+                    let ver = candidate.version();
+                    let obs = lock(&handle.observation).clone();
+                    let mut preserved =
+                        state.snapshot_current_playback_state(&*session.shared.engine, &obs, url);
+                    preserved.active_has_audio = false;
+                    preserved.active_has_video = false;
+                    preserved.audio_intent = None;
+                    preserved.subtitle_intent = SelectedTrackIntent::Off;
+                    preserved.secondary_subtitle_intent = SelectedTrackIntent::Off;
+                    state.load = Some(2);
+                    state.pending_local_handoff = Some(PendingLocalHandoff {
+                        url: url.to_owned(),
+                        format_selector: None,
+                        source_generation: state.source_generation,
+                        candidate,
+                        local_path: cached_path.clone(),
+                        expected_revision: rev,
+                        candidate_version: ver,
+                        expected_duration_secs: Some(120.0),
+                        expected_video_codec: None,
+                        expected_container_fps: None,
+                        req: LocalHandoffLoad {
+                            local_path: cached_path,
+                            start_seconds: 20.0,
+                            paused: false,
+                            speed: 1.0,
+                            title: None,
+                            chapters_ffmetadata: None,
+                            audio_off: false,
+                            subtitle_off: true,
+                        },
+                        started_at: Instant::now(),
+                        preserved,
+                        staging_structural_verified: true,
+                        phase: PendingLocalHandoffPhase::Switching {
+                            previous_load: Some(1),
+                            target_entry: Some(2),
+                            pending_seeks: Vec::new(),
+                            pending_actions: Vec::new(),
+                        },
+                    });
+                }
+
+                let forwarded_before = lock(&handle.forwarded).len();
+                let pause_req = match session.dispatch(&Command::SetPaused { paused: true }) {
+                    DispatchResult::Accepted { request_id } => request_id,
+                    other => panic!("expected queued pause accepted, got {other:?}"),
+                };
+                let speed_req = match session.dispatch(&Command::SetSpeed { speed: 1.5 }) {
+                    DispatchResult::Accepted { request_id } => request_id,
+                    other => panic!("expected queued speed accepted, got {other:?}"),
+                };
+                let seek1_req = match session.dispatch(&Command::Seek {
+                    seconds: 42.0,
+                    mode: SeekMode::Absolute,
+                    precision: SeekPrecision::Exact,
+                }) {
+                    DispatchResult::Accepted { request_id } => request_id,
+                    other => panic!("expected queued seek1 accepted, got {other:?}"),
+                };
+                let seek2_req = match session.dispatch(&Command::Seek {
+                    seconds: 6.0,
+                    mode: SeekMode::Relative,
+                    precision: SeekPrecision::Exact,
+                }) {
+                    DispatchResult::Accepted { request_id } => request_id,
+                    other => panic!("expected queued seek2 accepted, got {other:?}"),
+                };
+                assert_eq!(
+                    lock(&handle.forwarded).len(),
+                    forwarded_before,
+                    "controls and seeks during Switching must defer instead of hitting stale entry"
+                );
+
+                handle.publish_for_loads(
+                    |obs| {
+                        obs.playback.duration = Some(120.0);
+                        obs.playback.time_pos = Some(20.0);
+                        obs.playback.paused = false;
+                        obs.video = Some(okp_mpv::VideoDimensions {
+                            width: 1920,
+                            height: 1080,
+                        });
+                        obs.tracks = vec![audio_track.clone()];
+                    },
+                    vec![(
+                        MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        Some(2),
+                    )],
+                );
+                assert!(wait_for(|| {
+                    replay_query(&session).active_source_state
+                        == ReplayCacheSourceState::PlayingCached
+                }));
+                let replayed = lock(&handle.forwarded)[forwarded_before..].to_vec();
+                assert!(replayed.iter().any(|(cmd, id)| {
+                    matches!(cmd, Command::SetPaused { paused: true }) && *id == pause_req
+                }));
+                assert!(replayed.iter().any(|(cmd, id)| {
+                    matches!(cmd, Command::SetSpeed { speed } if (*speed - 1.5).abs() < 1e-6)
+                        && *id == speed_req
+                }));
+                assert!(replayed.iter().any(|(cmd, id)| {
+                    matches!(cmd, Command::Seek { seconds, mode: SeekMode::Absolute, .. } if (*seconds - 42.0).abs() < 1e-6)
+                        && *id == seek1_req
+                }));
+                assert!(replayed.iter().any(|(cmd, id)| {
+                    matches!(cmd, Command::Seek { seconds, mode: SeekMode::Absolute, .. } if (*seconds - 48.0).abs() < 1e-6)
+                        && *id == seek2_req
+                }));
+
+                // Engine failure on a queued seek request_id emits truthful Event::Error.
+                handle.publish(
+                    |_| {},
+                    vec![MpvEvent::CommandReply {
+                        request_id: seek2_req,
+                        error: -1,
+                    }],
+                );
+                assert!(wait_for(|| {
+                    session.drain_events().iter().any(|ev| {
+                        matches!(
+                            ev,
+                            Event::Error {
+                                kind: ErrorKind::CommandFailed,
+                                request_id: Some(id),
+                                ..
+                            } if *id == seek2_req
+                        )
+                    })
+                }));
+            }
+
+            // Sub-case 2: Rollback recovers to online stream at accumulated seek position and
+            // replays queued actions/seeks cleanly with exact request_ids and error reporting.
+            {
+                let root = TestDir::new();
+                let cache_dir = root.path().join("cache");
+                let url = "http://127.0.0.1:9/switchrollback.mp4";
+                let cache = okp_core::replay_cache::ReplayCache::open(
+                    cache_dir.join("replay-cache"),
+                    1024 * 1024,
+                )
+                .unwrap();
+                let staging = cache
+                    .begin_download(url, okp_core::media_download::DownloadJobId(2))
+                    .unwrap();
+                let staged_file = staging
+                    .download_target()
+                    .staging_directory
+                    .join("media.mp4");
+                fs::write(&staged_file, b"cached-rollback-vod").unwrap();
+                let cached_path = cache
+                    .complete_download(
+                        staging,
+                        okp_core::media_download::DownloadedMedia::new(staged_file, 19).unwrap(),
+                        1,
+                    )
+                    .unwrap()
+                    .path;
+                drop(cache);
+
+                let (engine, handle) = make_fake_engine();
+                let session = Session::start_with_cache(
+                    engine,
+                    SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                    None,
+                    Some(cache_dir),
+                );
+                {
+                    let mut state = lock(&session.shared.state);
+                    let res = state.forward_load_with_options(
+                        &*session.shared.engine,
+                        &open_url_cmd(url),
+                        HistoryOpenIntent::Automatic,
+                        None,
+                        ForwardLoadOptions {
+                            paused: false,
+                            bypass_replay_cache: true,
+                            disarm_replay_cache: false,
+                        },
+                        None,
+                    );
+                    assert!(matches!(res, DispatchResult::Accepted { .. }));
+                }
+                handle.publish_for_loads(
+                    |obs| {
+                        obs.playback.duration = Some(120.0);
+                        obs.playback.time_pos = Some(30.0);
+                        obs.playback.paused = false;
+                        obs.video = Some(okp_mpv::VideoDimensions {
+                            width: 1920,
+                            height: 1080,
+                        });
+                        obs.tracks = vec![audio_track.clone()];
+                    },
+                    vec![(
+                        MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        Some(1),
+                    )],
+                );
+                assert!(wait_for(|| session.snapshot().status == Status::Playing));
+                let _ = session.drain_events();
+
+                {
+                    let mut state = lock(&session.shared.state);
+                    let candidate = state
+                        .replay_cache
+                        .pin_candidate_for_handoff(url, None)
+                        .expect("pin rollback candidate");
+                    let rev = candidate.file_revision;
+                    let ver = candidate.version();
+                    let obs = lock(&handle.observation).clone();
+                    let mut preserved =
+                        state.snapshot_current_playback_state(&*session.shared.engine, &obs, url);
+                    preserved.position = 30.0;
+                    preserved.active_has_audio = false;
+                    preserved.active_has_video = false;
+                    preserved.audio_intent = None;
+                    preserved.subtitle_intent = SelectedTrackIntent::Off;
+                    preserved.secondary_subtitle_intent = SelectedTrackIntent::Off;
+                    state.load = Some(2);
+                    state.pending_local_handoff = Some(PendingLocalHandoff {
+                        url: url.to_owned(),
+                        format_selector: None,
+                        source_generation: state.source_generation,
+                        candidate,
+                        local_path: cached_path.clone(),
+                        expected_revision: rev,
+                        candidate_version: ver,
+                        expected_duration_secs: Some(120.0),
+                        expected_video_codec: None,
+                        expected_container_fps: None,
+                        req: LocalHandoffLoad {
+                            local_path: cached_path.clone(),
+                            start_seconds: 30.0,
+                            paused: false,
+                            speed: 1.0,
+                            title: None,
+                            chapters_ffmetadata: None,
+                            audio_off: false,
+                            subtitle_off: true,
+                        },
+                        started_at: Instant::now(),
+                        preserved,
+                        staging_structural_verified: true,
+                        phase: PendingLocalHandoffPhase::Switching {
+                            previous_load: Some(1),
+                            target_entry: Some(2),
+                            pending_seeks: Vec::new(),
+                            pending_actions: Vec::new(),
+                        },
+                    });
+                }
+
+                let forwarded_before = lock(&handle.forwarded).len();
+                let rel_seek_req = match session.dispatch(&Command::Seek {
+                    seconds: 5.0,
+                    mode: SeekMode::Relative,
+                    precision: SeekPrecision::Exact,
+                }) {
+                    DispatchResult::Accepted { request_id } => request_id,
+                    other => panic!("expected queued relative seek accepted, got {other:?}"),
+                };
+                assert_eq!(lock(&handle.forwarded).len(), forwarded_before);
+
+                handle.publish_for_loads(
+                    |_| {},
+                    vec![(
+                        MpvEvent::EndFile {
+                            reason: EndFileReason::Error(-1),
+                            diagnostic_messages: vec!["corrupt local target".to_owned()],
+                            path: None,
+                            last_duration: Some(120.0),
+                        },
+                        Some(2),
+                    )],
+                );
+                assert!(wait_for(|| {
+                    lock(&handle.forwarded)[forwarded_before..]
+                        .iter()
+                        .any(|(cmd, _)| {
+                            matches!(
+                                cmd,
+                                Command::Open {
+                                    source: MediaSource {
+                                        kind: SourceKind::Url,
+                                        location,
+                                        path_bytes: None,
+                                    },
+                                    resume_from: Some(pos),
+                                    ..
+                                } if location == url && (*pos - 35.0).abs() < 1e-6
+                            )
+                        })
+                }));
+                assert_ne!(
+                    replay_query(&session).active_source_state,
+                    ReplayCacheSourceState::PlayingCached
+                );
+
+                let recovery_entry = handle.loads.load(Ordering::SeqCst);
+                handle.publish_for_loads(
+                    |obs| {
+                        obs.playback.duration = Some(120.0);
+                        obs.playback.time_pos = Some(35.0);
+                        obs.playback.paused = false;
+                        obs.video = Some(okp_mpv::VideoDimensions {
+                            width: 1920,
+                            height: 1080,
+                        });
+                        obs.tracks = vec![audio_track];
+                    },
+                    vec![(
+                        MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        Some(recovery_entry),
+                    )],
+                );
+                assert!(wait_for(|| {
+                    lock(&handle.forwarded).iter().any(|(cmd, id)| {
+                        matches!(
+                            cmd,
+                            Command::Seek {
+                                seconds,
+                                mode: SeekMode::Absolute,
+                                ..
+                            } if (*seconds - 35.0).abs() < 1e-6
+                        ) && *id == rel_seek_req
+                    })
+                }));
+
+                // Engine failure on the queued seek request_id emits truthful Event::Error.
+                handle.publish(
+                    |_| {},
+                    vec![MpvEvent::CommandReply {
+                        request_id: rel_seek_req,
+                        error: -1,
+                    }],
+                );
+                assert!(wait_for(|| {
+                    session.drain_events().iter().any(|ev| {
+                        matches!(
+                            ev,
+                            Event::Error {
+                                kind: ErrorKind::CommandFailed,
+                                request_id: Some(id),
+                                ..
+                            } if *id == rel_seek_req
+                        )
+                    })
+                }));
+            }
+        }
+
+        #[test]
+        fn pre_commit_last_step_staging_failure_keeps_active_entry_without_reopen() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/stagefail.mp4";
+            let cache = okp_core::replay_cache::ReplayCache::open(
+                cache_dir.join("replay-cache"),
+                1024 * 1024,
+            )
+            .unwrap();
+            let staging = cache
+                .begin_download(url, okp_core::media_download::DownloadJobId(1))
+                .unwrap();
+            let staged_file = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            fs::write(&staged_file, b"cached-stage-fail-vod").unwrap();
+            let cached_path = cache
+                .complete_download(
+                    staging,
+                    okp_core::media_download::DownloadedMedia::new(staged_file, 21).unwrap(),
+                    1,
+                )
+                .unwrap()
+                .path;
+            drop(cache);
+
+            let (engine, handle) = make_fake_engine();
+            handle.supports_local_handoff.store(true, Ordering::SeqCst);
+            let audio_track = okp_mpv::Track {
+                id: 1,
+                kind: okp_mpv::TrackKind::Audio,
+                selected: true,
+                external: false,
+                external_filename: None,
+                default: true,
+                title: None,
+                lang: None,
+                codec: Some("aac".to_owned()),
+                audio_channels: None,
+            };
+            *lock(&handle.staged_snapshot) = Some(crate::engine::StagedHandoffSnapshot {
+                entry_loaded: true,
+                playback_restarted: true,
+                ended: None,
+                duration: Some(120.0),
+                video_height: Some(1080),
+                video_codec: None,
+                container_fps: None,
+                tracks: vec![audio_track.clone()],
+            });
+            *lock(&handle.staged_selection_poll) = Some(StagedSelectionPoll::Pending);
+
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                let res = state.forward_load_with_options(
+                    &*session.shared.engine,
+                    &open_url_cmd(url),
+                    HistoryOpenIntent::Automatic,
+                    None,
+                    ForwardLoadOptions {
+                        paused: false,
+                        bypass_replay_cache: true,
+                        disarm_replay_cache: false,
+                    },
+                    None,
+                );
+                assert!(matches!(res, DispatchResult::Accepted { .. }));
+            }
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(120.0);
+                    obs.playback.time_pos = Some(20.0);
+                    obs.playback.paused = false;
+                    obs.video = Some(okp_mpv::VideoDimensions {
+                        width: 1920,
+                        height: 1080,
+                    });
+                    obs.tracks = vec![audio_track];
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+            let (cand_part1, cand_part2) = {
+                let mut state = lock(&session.shared.state);
+                let c1 = state
+                    .replay_cache
+                    .pin_candidate_for_handoff(url, None)
+                    .expect("pin part 1 staging candidate");
+                let c2 = state
+                    .replay_cache
+                    .pin_candidate_for_handoff(url, None)
+                    .expect("pin part 2 staging candidate");
+                (c1, c2)
+            };
+
+            let seed_staging = |candidate: okp_core::replay_cache::PinnedReplayCandidate,
+                                started_at: Instant| {
+                let mut state = lock(&session.shared.state);
+                state.local_handoff_attempted = false;
+                let rev = candidate.file_revision;
+                let ver = candidate.version();
+                let obs = lock(&handle.observation).clone();
+                let preserved =
+                    state.snapshot_current_playback_state(&*session.shared.engine, &obs, url);
+                state.pending_local_handoff = Some(PendingLocalHandoff {
+                    url: url.to_owned(),
+                    format_selector: None,
+                    source_generation: state.source_generation,
+                    candidate,
+                    local_path: cached_path.clone(),
+                    expected_revision: rev,
+                    candidate_version: ver,
+                    expected_duration_secs: Some(120.0),
+                    expected_video_codec: None,
+                    expected_container_fps: None,
+                    req: LocalHandoffLoad {
+                        local_path: cached_path.clone(),
+                        start_seconds: 20.0,
+                        paused: false,
+                        speed: 1.0,
+                        title: None,
+                        chapters_ffmetadata: None,
+                        audio_off: false,
+                        subtitle_off: false,
+                    },
+                    started_at,
+                    preserved,
+                    staging_structural_verified: false,
+                    phase: PendingLocalHandoffPhase::Staging,
+                });
+            };
+
+            let forwarded_before = lock(&handle.forwarded).len();
+            let resolved_before = lock(&handle.resolved_opens).len();
+            let stopped_before = handle.stopped_for_resolution.load(Ordering::SeqCst);
+            let aborted_before = handle.staged_aborted.load(Ordering::SeqCst);
+
+            // Part 1: Pending keeps PendingLocalHandoff intact while Waiting, then Failed aborts
+            // cleanly without touching the live online stream and quarantines the failed candidate.
+            seed_staging(cand_part1, Instant::now());
+            let _ = replay_query(&session);
+            {
+                let state = lock(&session.shared.state);
+                assert!(
+                    state.is_handoff_staging(),
+                    "Pending staged selection must preserve PendingLocalHandoff across polls"
+                );
+                assert!(
+                    state
+                        .pending_local_handoff
+                        .as_ref()
+                        .is_some_and(|h| h.staging_structural_verified)
+                );
+            }
+            assert_eq!(handle.staged_aborted.load(Ordering::SeqCst), aborted_before);
+            assert!(lock(&handle.staged_commits).is_empty());
+
+            *lock(&handle.staged_selection_poll) = Some(StagedSelectionPoll::Failed(
+                "staged target is missing audio tracks".to_owned(),
+            ));
+            assert!(wait_for(|| {
+                let _ = replay_query(&session);
+                !lock(&session.shared.state).is_handoff_staging()
+            }));
+            assert_eq!(
+                handle.staged_aborted.load(Ordering::SeqCst),
+                aborted_before + 1
+            );
+            assert!(lock(&handle.staged_commits).is_empty());
+            assert_eq!(lock(&handle.forwarded).len(), forwarded_before);
+            assert_eq!(lock(&handle.resolved_opens).len(), resolved_before);
+            assert_eq!(
+                handle.stopped_for_resolution.load(Ordering::SeqCst),
+                stopped_before
+            );
+            assert_eq!(session.snapshot().status, Status::Playing);
+            assert_ne!(
+                replay_query(&session).active_source_state,
+                ReplayCacheSourceState::PlayingCached
+            );
+            assert!(
+                lock(&session.shared.state)
+                    .replay_cache
+                    .pin_candidate_for_handoff(url, None)
+                    .is_none(),
+                "staged selection failure must quarantine failed candidate"
+            );
+
+            // Part 2: 5s staging timeout aborts cleanly without cutover or online reopen.
+            *lock(&handle.staged_selection_poll) = Some(StagedSelectionPoll::Pending);
+            seed_staging(cand_part2, Instant::now() - Duration::from_secs(6));
+            let _ = replay_query(&session);
+            assert!(!lock(&session.shared.state).is_handoff_staging());
+            assert_eq!(
+                handle.staged_aborted.load(Ordering::SeqCst),
+                aborted_before + 2
+            );
+            assert!(lock(&handle.staged_commits).is_empty());
+            assert_eq!(lock(&handle.forwarded).len(), forwarded_before);
+            assert_eq!(lock(&handle.resolved_opens).len(), resolved_before);
+            assert_eq!(
+                handle.stopped_for_resolution.load(Ordering::SeqCst),
+                stopped_before
+            );
+            assert_eq!(session.snapshot().status, Status::Playing);
+        }
+
+        #[test]
+        fn initial_load_seeking_transition_does_not_set_last_seek_completed_at() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/initloadseek.mp4";
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                let res = state.forward_load_with_options(
+                    &*session.shared.engine,
+                    &open_url_cmd(url),
+                    HistoryOpenIntent::Automatic,
+                    None,
+                    ForwardLoadOptions {
+                        paused: false,
+                        bypass_replay_cache: true,
+                        disarm_replay_cache: false,
+                    },
+                    None,
+                );
+                assert!(matches!(res, DispatchResult::Accepted { .. }));
+            }
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(120.0);
+                    obs.playback.time_pos = Some(0.0);
+                    obs.playback.paused = false;
+                    obs.seeking = true;
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| {
+                let status = session.snapshot().status;
+                status == Status::Playing && lock(&session.shared.state).observed_seeking
+            }));
+            handle.publish(
+                |obs| {
+                    obs.seeking = false;
+                },
+                vec![],
+            );
+            assert!(wait_for(|| !lock(&session.shared.state).observed_seeking));
+            {
+                let state = lock(&session.shared.state);
+                assert!(state.effective_last_seek_at().is_none());
+                assert!(state.last_seek_completed_at.is_none());
+            }
+
+            assert!(matches!(
+                session.dispatch(&Command::Seek {
+                    seconds: 10.0,
+                    mode: SeekMode::Absolute,
+                    precision: SeekPrecision::Exact,
+                }),
+                DispatchResult::Accepted { .. } | DispatchResult::Applied {}
+            ));
+            assert!(lock(&session.shared.state).last_seek_at.is_some());
+            handle.publish(
+                |obs| {
+                    obs.seeking = true;
+                    obs.playback.time_pos = Some(10.0);
+                },
+                vec![],
+            );
+            assert!(wait_for(|| lock(&session.shared.state).observed_seeking));
+            handle.publish(
+                |obs| {
+                    obs.seeking = false;
+                },
+                vec![],
+            );
+            assert!(wait_for(|| {
+                lock(&session.shared.state).last_seek_completed_at.is_some()
+            }));
+        }
+
+        #[test]
+        fn ab_loop_restore_survives_stale_pre_reset_match_and_delayed_reset_clear() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/abloop.mp4";
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                let res = state.forward_load_with_options(
+                    &*session.shared.engine,
+                    &open_url_cmd(url),
+                    HistoryOpenIntent::Automatic,
+                    None,
+                    ForwardLoadOptions {
+                        paused: false,
+                        bypass_replay_cache: true,
+                        disarm_replay_cache: true,
+                    },
+                    None,
+                );
+                assert!(matches!(res, DispatchResult::Accepted { .. }));
+            }
+            let expected = AbLoopPoints::new(Some(2.123_456_7), Some(4.987_654_3));
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(120.0);
+                    obs.playback.time_pos = Some(6.0);
+                    obs.playback.paused = false;
+                    // Stale pre-reset A-B loop from the previous file still sitting in the pump.
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: expected.a,
+                        b: expected.b,
+                    };
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+            // Simulate post-rollback A-B loop restore armed on FileLoaded while
+            // the stale pre-reset (A, B) observation is reconciled first, followed
+            // by delayed reset-on-next-file (None, None), half-written (A', None),
+            // and final 6-decimal-rounded (A', B').
+            {
+                let mut state = lock(&session.shared.state);
+                state.ab_loop = expected;
+                state.observed_ab_loop = AbLoopPoints::default();
+                state.pending_ab_loop = None;
+                state.pending_ab_loop_restore =
+                    Some((expected, Instant::now() + Duration::from_secs(2)));
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(state.ab_loop, expected);
+            }
+            handle.publish(
+                |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: None,
+                        b: expected.b,
+                    };
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(
+                    state.ab_loop, expected,
+                    "intermediate half-cleared (None, B) from reset-on-next-file must not drop point A"
+                );
+            }
+            handle.publish(
+                |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState { a: None, b: None };
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(
+                    state.ab_loop, expected,
+                    "delayed reset-on-next-file clear must not wipe restored A-B loop"
+                );
+            }
+            handle.publish(
+                |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: Some(2.123_457),
+                        b: None,
+                    };
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(
+                    state.ab_loop, expected,
+                    "intermediate half-written ab-loop-a must not drop point B"
+                );
+            }
+            handle.publish(
+                |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: Some(2.123_457),
+                        b: Some(4.987_654),
+                    };
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert!(state.ab_loop.a.is_some() && state.ab_loop.b.is_some());
+            }
+            // Explicit user ClearAbLoop still clears immediately during the grace window.
+            assert!(matches!(
+                session.dispatch(&Command::SeekDetails {
+                    action: SeekDetailsAction::ClearAbLoop {},
+                }),
+                DispatchResult::SeekDetails { .. }
+            ));
+            {
+                let state = lock(&session.shared.state);
+                assert!(!state.ab_loop.is_active());
+                assert!(state.pending_ab_loop_restore.is_none());
+            }
+        }
+
+        #[test]
+        fn restore_after_handoff_loaded_reapplies_ab_loop_despite_stale_matching_observation() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/abloop-handoff.mp4";
+            let cache = okp_core::replay_cache::ReplayCache::open(
+                cache_dir.join("replay-cache"),
+                1024 * 1024,
+            )
+            .expect("open replay cache");
+            let staging = cache
+                .begin_download(url, okp_core::media_download::DownloadJobId(1))
+                .expect("staging");
+            let media_path = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            fs::write(&media_path, b"dummy").expect("write staged file");
+            let cached_path = cache
+                .complete_download(
+                    staging,
+                    okp_core::media_download::DownloadedMedia::new(media_path, 5).expect("media"),
+                    1,
+                )
+                .expect("commit")
+                .path;
+            drop(cache);
+
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            let candidate = lock(&session.shared.state)
+                .replay_cache
+                .pin_candidate_for_handoff(url, None)
+                .expect("pin candidate");
+            let preserved_ab = AbLoopPoints::new(Some(1.25), None);
+            let stale_obs = {
+                let mut obs = lock(&handle.observation).clone();
+                obs.playback.duration = Some(30.0);
+                obs.playback.time_pos = Some(3.0);
+                obs.playback.paused = true;
+                obs.playback.speed = Some(1.0);
+                obs.ab_loop = okp_mpv::AbLoopState {
+                    a: preserved_ab.a,
+                    b: preserved_ab.b,
+                };
+                obs
+            };
+            // Simulate libmpv's `reset-on-next-file` already having cleared the
+            // live engine's A-B loop to `(None, None)` while the pump's
+            // `stale_obs` snapshot on `FileLoaded` still reports `(Some(1.25), None)`.
+            lock(&handle.observation).ab_loop = okp_mpv::AbLoopState::default();
+
+            let rev = candidate.file_revision;
+            let ver = candidate.version();
+            let mut preserved = {
+                let mut state = lock(&session.shared.state);
+                state.ab_loop = preserved_ab;
+                state.snapshot_current_playback_state(&*session.shared.engine, &stale_obs, url)
+            };
+            preserved.active_has_audio = false;
+            preserved.active_has_video = false;
+            preserved.audio_intent = None;
+            preserved.subtitle_intent = SelectedTrackIntent::Off;
+            preserved.secondary_subtitle_intent = SelectedTrackIntent::Off;
+            let handoff = PendingLocalHandoff {
+                url: url.to_owned(),
+                format_selector: None,
+                source_generation: 1,
+                candidate,
+                local_path: cached_path.clone(),
+                expected_revision: rev,
+                candidate_version: ver,
+                expected_duration_secs: Some(30.0),
+                expected_video_codec: None,
+                expected_container_fps: None,
+                req: LocalHandoffLoad {
+                    local_path: cached_path,
+                    start_seconds: 3.0,
+                    paused: true,
+                    speed: 1.0,
+                    title: None,
+                    chapters_ffmetadata: None,
+                    audio_off: false,
+                    subtitle_off: false,
+                },
+                started_at: Instant::now(),
+                preserved,
+                staging_structural_verified: true,
+                phase: PendingLocalHandoffPhase::Switching {
+                    previous_load: Some(1),
+                    target_entry: Some(2),
+                    pending_seeks: Vec::new(),
+                    pending_actions: Vec::new(),
+                },
+            };
+
+            let mut tracks = TrackState::default();
+            let mut pending_speed = None;
+            let mut video_transform = VideoTransform::default();
+            let res = local_handoff::restore_after_handoff_loaded(
+                &*session.shared.engine,
+                &handoff,
+                &stale_obs,
+                None,
+                &mut tracks,
+                &mut pending_speed,
+                &mut video_transform,
+            );
+            assert!(
+                res.is_ok(),
+                "restore_after_handoff_loaded failed: {:?}",
+                res.err()
+            );
+            assert_eq!(
+                lock(&handle.observation).ab_loop,
+                okp_mpv::AbLoopState {
+                    a: preserved_ab.a,
+                    b: preserved_ab.b,
+                },
+                "restore_after_handoff_loaded must unconditionally re-apply preserved A-B loop even when stale FileLoaded observation matches"
+            );
         }
     }
 }

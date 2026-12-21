@@ -119,28 +119,46 @@ impl AppImageUpdates {
         result.add_css_class("okp-update-status");
 
         let channel = gtk::DropDown::from_strings(&["Beta", "Stable"]);
+        channel.add_css_class("okp-settings-dropdown");
         channel.update_property(&[gtk::accessible::Property::Label("Release channel")]);
         channel.set_selected(u32::from(
             self.lifecycle.borrow().view().channel == Channel::Stable,
         ));
+        let channel_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        channel_row.add_css_class("okp-settings-row");
         let channel_label = gtk::Label::new(Some("Release channel"));
+        channel_label.add_css_class("okp-info-label");
+        channel_label.set_hexpand(true);
         channel_label.set_xalign(0.0);
-        section.append(&channel_label);
-        section.append(&channel);
+        channel_row.append(&channel_label);
+        channel_row.append(&channel);
+        section.append(&channel_row);
 
-        let automatic = gtk::CheckButton::with_label("Automatic checks");
-        automatic.set_active(state.borrow().settings.auto_check_updates());
+        let automatic_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        automatic_row.add_css_class("okp-settings-switch-row");
+        let automatic_label = gtk::Label::new(Some("Automatic checks"));
+        automatic_label.add_css_class("okp-settings-row-title");
+        automatic_label.set_hexpand(true);
+        automatic_label.set_xalign(0.0);
+        automatic_row.append(&automatic_label);
+        let automatic = settings_switch_button(
+            state.borrow().settings.auto_check_updates(),
+            "Automatic checks",
+        );
         let settings = Rc::downgrade(state);
-        automatic.connect_toggled(move |control| {
+        automatic.connect_clicked(move |button| {
+            let enabled = !button.has_css_class("is-active");
+            set_settings_switch_active(button, enabled);
             if let Some(state) = settings.upgrade() {
                 let mut state = state.borrow_mut();
-                state.settings.set_auto_check_updates(control.is_active());
+                state.settings.set_auto_check_updates(enabled);
                 if let Err(error) = state.settings.save() {
                     eprintln!("Could not save automatic update checks: {error}");
                 }
             }
         });
-        section.append(&automatic);
+        automatic_row.append(&automatic);
+        section.append(&automatic_row);
         section.append(&result);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);

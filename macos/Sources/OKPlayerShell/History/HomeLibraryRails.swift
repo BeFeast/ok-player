@@ -7,12 +7,8 @@ struct HomeLibraryRails: View {
     let width: CGFloat
     let openLibrary: () -> Void
     var excluding: String? = nil
+    var active: Bool = true
     @AppStorage(Riviera.key) private var themed = false
-
-    private struct PosterRequest: Equatable {
-        let epoch: Int
-        let movie: JellyfinTitle
-    }
 
     var body: some View {
         if library.homeAvailable {
@@ -30,7 +26,7 @@ struct HomeLibraryRails: View {
                             card("home.album:" + album.id, title: album.title,
                                  caption: album.musicArtist ?? item.root.title, width: size,
                                  hint: "Open album", action: { show(item) }) {
-                                MusicArt(library: library, album: album).frame(width: size, height: size)
+                                MusicArt(library: library, album: album, active: active).frame(width: size, height: size)
                             }
                         }
                     }
@@ -97,8 +93,7 @@ struct HomeLibraryRails: View {
                 .accessibilityLabel("Retry poster for \(movie.title)")
             }
         }
-        .task(id: PosterRequest(epoch: epoch, movie: movie)) {
-            guard !Task.isCancelled else { return }
+        .jellyfinPoster(library, id: movie.id, tag: movie.artworkTag, artwork: movie.artwork, active: active) {
             library.requestHomePoster(movie, for: epoch)
         }
     }

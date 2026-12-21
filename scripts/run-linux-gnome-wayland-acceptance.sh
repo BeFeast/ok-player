@@ -51,6 +51,21 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# A negative control only proves anything if this run withholds that row's stimulus. A
+# name that is misspelled, or that the --rows selection leaves out, matches no stimulus:
+# every row would then run normally and pass, and the run would look like a successful
+# proof that never happened. Refuse it before anything touches the session (#758).
+if [[ -n "$NEGATIVE_CONTROL" ]]; then
+  if [[ ",$ALL_ROWS," != *",$NEGATIVE_CONTROL,"* ]]; then
+    echo "negative control '$NEGATIVE_CONTROL' is not an automatable row (expected one of: $ALL_ROWS)" >&2
+    exit 64
+  fi
+  if [[ ",$ROWS," != *",$NEGATIVE_CONTROL,"* ]]; then
+    echo "negative control '$NEGATIVE_CONTROL' is not among the selected rows ($ROWS); the run would withhold no stimulus" >&2
+    exit 64
+  fi
+fi
+
 [[ -x "$BINARY" ]] || { echo "missing or non-executable --binary: $BINARY" >&2; exit 64; }
 [[ -f "$FIXTURE" ]] || { echo "missing --fixture: $FIXTURE" >&2; exit 64; }
 [[ -n "$OUT_DIR" ]] || { usage; exit 64; }

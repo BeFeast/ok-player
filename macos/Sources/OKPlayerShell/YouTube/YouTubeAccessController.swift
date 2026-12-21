@@ -26,6 +26,7 @@ final class YouTubeAccessController {
         // Restore the permission synchronously, including for launch-time opens.
         // Only the resolver can ask for the current credentials, outside Private.
         if web.playbackAuthorized {
+            web.prewarmStore()
             _ = dispatch?(.youtubeAccess(action: .account(connected: true)))
         }
     }

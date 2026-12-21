@@ -295,11 +295,24 @@ if [[ "${1:-}" == "--inner" ]]; then
     echo "the welcome surface was not reported as an interactive plane" >&2
     exit 1
   }
-  # The titlebar sits above the welcome canvas, and both take input here. The plane that
-  # owns a point must be the one GTK would deliver the press to, which only holds if the
-  # planes are reported in the order the overlay stacks them.
+  # When idle, either a separate titlebar sits above the welcome canvas or the browse top
+  # bar lives inside welcome (with the video titlebar hidden). The plane that owns a point
+  # in the top strip must match whichever plane GTK actually delivers the press to.
   titlebar_center_x=$((actual_width / 2))
-  titlebar_center_y=$(( "$(field titlebar h "$OUT_DIR/idle-app.log" "$idle_seq")" / 2 ))
+  idle_titlebar_h="$(field titlebar h "$OUT_DIR/idle-app.log" "$idle_seq")"
+  if [[ -n "$idle_titlebar_h" && "$idle_titlebar_h" -gt 0 ]]; then
+    expected_top_owner="titlebar"
+    titlebar_center_y=$((idle_titlebar_h / 2))
+  else
+    idle_topbar_h="$(field idle-footer-0 h "$OUT_DIR/idle-app.log" "$idle_seq")"
+    [[ -n "$idle_topbar_h" && "$idle_topbar_h" -gt 0 ]] || {
+      echo "neither the video titlebar nor the browse top bar published a height while idle" >&2
+      cat "$OUT_DIR/idle-app.log" >&2
+      exit 1
+    }
+    expected_top_owner="idle-footer-0"
+    titlebar_center_y=$((idle_topbar_h / 2))
+  fi
   titlebar_owner=""
   for attempt in $(seq 1 30); do
     xdotool mousemove --window "$idle_window_id" "$((titlebar_center_x + (attempt % 2)))" "$titlebar_center_y"
@@ -312,11 +325,11 @@ if [[ "${1:-}" == "--inner" ]]; then
       }
       END { print value }
     ' "$OUT_DIR/idle-app.log")"
-    [[ "$titlebar_owner" == "titlebar" ]] && break
+    [[ "$titlebar_owner" == "$expected_top_owner" ]] && break
     sleep 0.2
   done
-  [[ "$titlebar_owner" == "titlebar" ]] || {
-    echo "a point on the titlebar was reported as owned by ${titlebar_owner:-nothing}" >&2
+  [[ "$titlebar_owner" == "$expected_top_owner" ]] || {
+    echo "a point on the top strip was reported as owned by ${titlebar_owner:-nothing} (expected ${expected_top_owner})" >&2
     exit 1
   }
 

@@ -151,7 +151,9 @@ pub(crate) fn open_url_dialog(
     let entry = gtk::Entry::new();
     entry.set_placeholder_text(Some(&open_url.placeholder));
     entry.set_activates_default(true);
-    entry.set_width_chars(52);
+    // Room for a long link, without holding the dialog wider than a 440 px column.
+    entry.set_width_chars(28);
+    entry.set_max_width_chars(44);
     let prefetch_state = Rc::clone(&state);
     entry.connect_changed(move |entry| {
         let text = entry.text();
@@ -172,7 +174,7 @@ pub(crate) fn open_url_dialog(
     youtube_hint.add_css_class("okp-info-label");
     youtube_hint.set_xalign(0.0);
     youtube_hint.set_wrap(true);
-    youtube_hint.set_max_width_chars(52);
+    youtube_hint.set_max_width_chars(44);
     if !resolver_available {
         youtube_hint.add_css_class("okp-info-label-muted");
     }

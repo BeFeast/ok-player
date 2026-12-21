@@ -16,6 +16,27 @@ pub(crate) fn custom_title(window: &impl IsA<gtk::Window>) {
     window.set_decorated(wayland);
 }
 
+/// Whether the desktop, not the application, owns the minimize, maximize and close buttons.
+/// Desktops that decorate windows themselves (a tiling compositor's titlebar plugin, for
+/// one) publish an empty `gtk-decoration-layout`, exactly as GTK's own header bars read it.
+pub(crate) fn desktop_draws_window_buttons() -> bool {
+    gtk::Settings::default()
+        .and_then(|settings| settings.gtk_decoration_layout())
+        .is_some_and(|layout| {
+            !okp_core::shell_layout::decoration_layout_has_window_buttons(&layout)
+        })
+}
+
+/// The window buttons the player draws itself: the ones the desktop's decoration layout
+/// lists, or all of them where the toolkit publishes no layout.
+pub(crate) fn application_window_buttons() -> okp_core::shell_layout::WindowButtons {
+    gtk::Settings::default()
+        .and_then(|settings| settings.gtk_decoration_layout())
+        .map_or(okp_core::shell_layout::WindowButtons::ALL, |layout| {
+            okp_core::shell_layout::decoration_layout_window_buttons(&layout)
+        })
+}
+
 /// GTK can own the action buttons in the header, especially on file choosers.
 /// Never replace that header or move its response buttons into the content.
 pub(crate) fn native_title(window: &impl IsA<gtk::Window>) {
@@ -32,6 +53,48 @@ pub(crate) fn command(window: &impl IsA<gtk::Window>) {
         custom_title(window);
     }
     window.add_css_class("okp-command-dialog");
+    sync_command_theme(window);
+    window.connect_map(sync_command_theme);
+}
+
+/// A command dialog (Open URL, Go to Time, Clear History, Export Clip) takes the look of
+/// what it was opened over: the stage's dark glass over a video, the palette's own light
+/// or dark surface over the browse pages.
+fn sync_command_theme(window: &gtk::Window) {
+    let dark = window
+        .transient_for()
+        .and_then(|parent| themed_root(parent.upcast_ref()))
+        .map_or_else(
+            || crate::palette::active_palette().is_dark(),
+            |root| root.has_css_class("is-dark"),
+        );
+    if dark {
+        window.add_css_class("is-dark");
+        window.remove_css_class("is-light");
+    } else {
+        window.add_css_class("is-light");
+        window.remove_css_class("is-dark");
+    }
+}
+
+/// The player's themed root overlay, a few levels under its window.
+fn themed_root(window: &gtk::Widget) -> Option<gtk::Widget> {
+    let mut level = vec![window.clone()];
+    for _ in 0..5 {
+        let mut next = Vec::new();
+        for widget in level {
+            if widget.has_css_class("okp-root") {
+                return Some(widget);
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                child = current.next_sibling();
+                next.push(current);
+            }
+        }
+        level = next;
+    }
+    None
 }
 
 /// Draw on top of opaque content. No layout space or input belongs to the line.

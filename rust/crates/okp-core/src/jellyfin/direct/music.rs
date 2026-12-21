@@ -8,6 +8,40 @@ use std::collections::VecDeque;
 pub(in crate::jellyfin) struct Music {
     scope: Arc<()>,
     handoffs: VecDeque<Handoff>,
+    queued: HashMap<Uuid, String>,
+}
+
+// A playlist can outlive a view and revisit a song. Only retain a lookup key,
+// never a range response or a strong reference to the account.
+#[derive(Clone)]
+pub(super) struct Song {
+    scope: Weak<()>,
+    server: Weak<Server>,
+    pub(super) item: Uuid,
+    pub(super) title: String,
+    pub(super) album: Uuid,
+}
+
+static SONGS: LazyLock<Mutex<HashMap<String, Song>>> = LazyLock::new(Default::default);
+
+pub(super) fn song(location: &str) -> Option<Song> {
+    SONGS.lock().ok()?.get(location).cloned()
+}
+
+impl Drop for Music {
+    fn drop(&mut self) {
+        let mut songs = SONGS.lock().unwrap_or_else(PoisonError::into_inner);
+        for location in self.queued.values() {
+            songs.remove(location);
+        }
+    }
+}
+
+pub(super) fn open(location: &str) -> Option<Pending> {
+    let song = song(location)?;
+    let server = song.server.upgrade()?;
+    let (source, _) = original(&server, song.item, None, song.scope).ok()?;
+    Some(recording(source, &song.title))
 }
 
 pub(super) fn container(raw: &str) -> Option<String> {
@@ -25,6 +59,56 @@ pub(super) fn container(raw: &str) -> Option<String> {
 }
 
 impl Music {
+    pub(in crate::jellyfin) fn queue(
+        &mut self,
+        server: &Arc<Server>,
+        album: Uuid,
+        tracks: Vec<&Value>,
+        ids: Vec<Uuid>,
+    ) -> Result<Value, Failure> {
+        let titles = tracks
+            .into_iter()
+            .filter_map(|row| {
+                Some((
+                    Uuid::parse_str(row["id"].as_str()?).ok()?,
+                    row["title"].as_str()?,
+                ))
+            })
+            .collect::<HashMap<_, _>>();
+        if ids.is_empty()
+            || ids.len() > titles.len()
+            || ids.iter().any(|id| !titles.contains_key(id))
+            || self.queued.len()
+                + ids
+                    .iter()
+                    .filter(|id| !self.queued.contains_key(id))
+                    .count()
+                > 16384
+        {
+            return Err(Failure::InvalidRequest);
+        }
+        let mut songs = SONGS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut streams = Vec::with_capacity(ids.len());
+        for item in ids {
+            let key = self
+                .queued
+                .entry(item)
+                .or_insert_with(|| format!("{PREFIX}{}/Music.audio", Uuid::new_v4().simple()));
+            songs.insert(
+                key.clone(),
+                Song {
+                    scope: Arc::downgrade(&self.scope),
+                    server: Arc::downgrade(server),
+                    item,
+                    album,
+                    title: clean_title(titles[&item]),
+                },
+            );
+            streams.push(key.clone());
+        }
+        Ok(json!({"streams":streams}))
+    }
+
     pub(in crate::jellyfin) fn prepare(
         &mut self,
         server: &Arc<Server>,
@@ -33,69 +117,84 @@ impl Music {
         edition: Option<&str>,
     ) -> Result<Value, Failure> {
         let title = super::super::field(row, "title")?;
-        let info = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
-        let sources = info["MediaSources"]
-            .as_array()
-            .ok_or(Failure::InvalidReply)?;
-        // Do not silently substitute a different edition or play a transcode.
-        let [original] = sources.as_slice() else {
-            return Err(Failure::NoDirectPlay);
-        };
-        let version = direct_source_id(original).ok_or(Failure::NoDirectPlay)?;
-        if edition.is_some_and(|expected| expected != version) {
-            return Err(Failure::NoDirectPlay);
-        }
-        let extension = original["Container"]
-            .as_str()
-            .and_then(container)
-            .ok_or(Failure::NoDirectPlay)?;
-        if !original["MediaStreams"].as_array().is_some_and(|streams| {
-            streams
-                .iter()
-                .any(|s| s["Type"] == "Audio" && s["IsExternal"] != true)
-        }) {
-            return Err(Failure::NoDirectPlay);
-        }
-
-        let probe = server.media_range(item, version, MediaRoute::Music, 0, 0, None)?;
-        let length = content_length(&probe, 0, 0)?;
-        let validator = probe.headers().get("ETag").cloned();
-        read_body(probe, 1)?;
-        let source = Original {
-            grant: Grant::Music(Arc::downgrade(&self.scope)),
-            server: Arc::downgrade(server),
-            item,
-            version: version.into(),
-            item_chapters: false,
-            embedded_audio: true,
-            length,
-            validator,
-        };
+        let (source, extension) = original(server, item, edition, Arc::downgrade(&self.scope))?;
         let location = format!("{PREFIX}{}/Music.{extension}", Uuid::new_v4().simple());
-        pending().insert(
-            location.clone(),
-            Pending {
-                verified_scenes: false,
-                source,
-                subtitles: Vec::new(),
-                audio: Vec::new(),
-                initial: options::Initial {
-                    // Embedded album art must not turn a song into a video window.
-                    options: vec![("vid", "no".into())],
-                    ..Default::default()
-                },
-                title: title
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(300)
-                    .collect(),
-                created: Instant::now(),
-            },
-        );
+        pending().insert(location.clone(), recording(source, title));
         self.handoffs.push_back(Handoff(location.clone(), None));
         if self.handoffs.len() > 2 {
             self.handoffs.pop_front();
         }
         Ok(json!({"stream":location, "canResume":false}))
+    }
+}
+
+fn original(
+    server: &Arc<Server>,
+    item: Uuid,
+    edition: Option<&str>,
+    scope: Weak<()>,
+) -> Result<(Original, String), Failure> {
+    let info = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    let sources = info["MediaSources"]
+        .as_array()
+        .ok_or(Failure::InvalidReply)?;
+    // Do not silently substitute a different edition or play a transcode.
+    let [original] = sources.as_slice() else {
+        return Err(Failure::NoDirectPlay);
+    };
+    let version = direct_source_id(original).ok_or(Failure::NoDirectPlay)?;
+    if edition.is_some_and(|expected| expected != version) {
+        return Err(Failure::NoDirectPlay);
+    }
+    let extension = original["Container"]
+        .as_str()
+        .and_then(container)
+        .ok_or(Failure::NoDirectPlay)?;
+    if !original["MediaStreams"].as_array().is_some_and(|streams| {
+        streams
+            .iter()
+            .any(|s| s["Type"] == "Audio" && s["IsExternal"] != true)
+    }) {
+        return Err(Failure::NoDirectPlay);
+    }
+
+    let probe = server.media_range(item, version, MediaRoute::Music, 0, 0, None)?;
+    let length = content_length(&probe, 0, 0)?;
+    let validator = probe.headers().get("ETag").cloned();
+    read_body(probe, 1)?;
+    let source = Original {
+        grant: Grant::Music(scope),
+        server: Arc::downgrade(server),
+        item,
+        version: version.into(),
+        item_chapters: false,
+        embedded_audio: true,
+        length,
+        validator,
+    };
+    Ok((source, extension))
+}
+
+fn clean_title(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect()
+}
+
+fn recording(source: Original, title: &str) -> Pending {
+    Pending {
+        verified_scenes: false,
+        source,
+        subtitles: Vec::new(),
+        audio: Vec::new(),
+        initial: options::Initial {
+            // Embedded album art must not turn a song into a video window.
+            options: vec![("vid", "no".into())],
+            ..Default::default()
+        },
+        title: clean_title(title),
+        created: Instant::now(),
     }
 }

@@ -22,6 +22,7 @@ mod engine;
 pub mod history;
 pub mod integration;
 pub mod karaoke;
+mod local_handoff;
 pub mod lyrics;
 pub mod machine;
 pub mod media_download;

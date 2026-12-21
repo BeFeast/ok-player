@@ -33,6 +33,7 @@ pub(crate) const CHROME_ICON_PREFIX: &str = "okp-";
 /// (`GtkMenuButton`/`GtkDropDown` arrows) and `process-working` (`GtkSpinner`)
 /// were all found that way; grep alone would have missed them.
 pub(crate) const CHROME_ICONS: &[&str] = &[
+    "okp-arrow-down-up-symbolic",
     "okp-audio-volume-high-symbolic",
     "okp-audio-volume-low-symbolic",
     "okp-audio-volume-muted-symbolic",
@@ -72,6 +73,7 @@ pub(crate) const CHROME_ICONS: &[&str] = &[
     "okp-user-bookmarks-symbolic",
     "okp-video-x-generic-symbolic",
     "okp-view-fullscreen-symbolic",
+    "okp-view-grid-symbolic",
     "okp-view-list-symbolic",
     "okp-view-more-symbolic",
     "okp-view-pin-symbolic",

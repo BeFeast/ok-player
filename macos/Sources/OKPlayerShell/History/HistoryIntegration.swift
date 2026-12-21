@@ -60,6 +60,7 @@ final class HistoryIntegration: NSObject {
         welcomeView.isHidden = true
         firstRun.isHidden = true
         shelfView.isHidden = true
+        welcome.shelfVisible = false
         historyPane.isHidden = true
         for view in [firstRun, shelfView, historyPane] {
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -145,6 +146,7 @@ final class HistoryIntegration: NSObject {
             // AppKit restores ancestor visibility during native fullscreen
             // transitions. Keep every hosted surface independently hidden.
             for view in [shelfView, historyPane, firstRun] where !view.isHidden { view.isHidden = true }
+            welcome.shelfVisible = false
         } else {
             if changed { refreshWelcome() }
             if welcomeView.isHidden { welcomeView.isHidden = false }
@@ -165,7 +167,9 @@ final class HistoryIntegration: NSObject {
         firstRun.isHidden = !showsWelcome || showsInlineHistory || !welcome.isFirstRun
         firstRun.setPrivate(welcome.privateSession)
         firstRun.showProblem(welcome.problem)
-        shelfView.isHidden = !showsWelcome || showsInlineHistory || welcome.isFirstRun
+        let shelfVisible = showsWelcome && !showsInlineHistory && !welcome.isFirstRun
+        shelfView.isHidden = !shelfVisible
+        welcome.shelfVisible = shelfVisible
         historyPane.isHidden = !showsWelcome || !showsInlineHistory
     }
 
@@ -275,6 +279,9 @@ final class HistoryIntegration: NSObject {
     func present(_ section: PlayerSection) {
         setWelcomeShown(section != .library)
         guard showsWelcome else { return }
+        // Inline History keeps the welcome host mounted. Requery on return
+        // even when navigation did not go through the window controller.
+        if section == .home && showsInlineHistory { welcome.refresh() }
         showsInlineHistory = section == .history
         showsHistory = showsInlineHistory
         if showsHistory { historyShown(); page.restoreSelection() }
