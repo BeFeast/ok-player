@@ -95,6 +95,8 @@ jobs:
         run: ./scripts/tests/candidate-gate-split.Tests.sh
       - name: Narrow-width seam aiming tests
         run: ./scripts/tests/narrow-width-seam.Tests.sh
+      - name: OSC contrast guard tests
+        run: ./scripts/tests/osc-contrast-guard.Tests.sh
       - name: Lane split policy tests
         run: ./scripts/tests/lane-split.Tests.sh
       - name: Night GUI QA driver policy tests
