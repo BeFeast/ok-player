@@ -2662,6 +2662,9 @@ struct AboutSnapshot {
     /// What the shared lifecycle says about the running build, so About and the
     /// Updates page cannot disagree about which version is executing (#660).
     update_status: String,
+    /// Honest build verdict for the diagnostics text: checked-and-equal,
+    /// newer known, or not checked (#1421).
+    build_status: String,
 }
 
 impl AboutSnapshot {
@@ -2695,6 +2698,12 @@ impl AboutSnapshot {
                 || state.linux_update.describe().about_message,
                 |updates| updates.status(),
             ),
+            build_status: if state.signed_appimage.is_some() {
+                okp_core::update_lifecycle::VersionClaim::Unknown
+            } else {
+                state.linux_update.describe().claim
+            }
+            .build_status_label(),
         }
     }
 }
