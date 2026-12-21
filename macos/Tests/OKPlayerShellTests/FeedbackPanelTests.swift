@@ -325,6 +325,17 @@ final class FeedbackPanelTests: XCTestCase {
         XCTAssertNil(sent.diagnostics)
     }
 
+    func testUnsavedVideoRemovalDoesNotAccessStoredDraft() {
+        let service = MockFeedbackService()
+        service.videoFailure = FeedbackClient.Failure(message: "Stale draft")
+        guard case .removed(nil) = FeedbackVideoChange.perform(service: service, url: nil, token: nil) else {
+            return XCTFail("An unsaved selection should be removable without a draft")
+        }
+        guard case .failed("Stale draft") = FeedbackVideoChange.perform(service: service, url: nil, token: "old") else {
+            return XCTFail("A saved draft must acknowledge removal")
+        }
+    }
+
     @MainActor
     func testPrivateVideoRemovalRotatesDraftTokenAndPreservesTextAndDiagnosticsOptOut() throws {
         let app = PlayerApp()

@@ -531,27 +531,28 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         setControls(enabled: false)
         status.stringValue = url == nil ? "Removing private video…" : "Checking private video…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result<(FeedbackVideo?, String?), Error> {
-                if let url { return (try service.selectVideo(url), previous) }
-                return (nil, try previous.map { try service.detachVideo($0) })
-            }
-            DispatchQueue.main.async {
-                guard let self, !self.closed else { return }
-                self.sending = false
-                self.setControls(enabled: true)
-                switch result {
-                case .success(let (item, token)):
-                    self.video = item
-                    self.token = token
-                    self.updateVideoButton()
-                    self.status.stringValue = item == nil
-                        ? "Video removed from the draft. Your original is unchanged."
-                        : "Private video attached. A local copy is kept while delivery is pending."
-                case .failure(let error):
-                    self.status.stringValue = error.localizedDescription
-                }
-            }
+            let change = FeedbackVideoChange.perform(service: service, url: url, token: previous)
+            DispatchQueue.main.async { [weak self] in self?.finishVideoChange(change) }
         }
+    }
+
+    private func finishVideoChange(_ change: FeedbackVideoChange) {
+        guard !closed else { return }
+        sending = false
+        setControls(enabled: true)
+        switch change {
+        case .attached(let item):
+            video = item
+            status.stringValue = "Private video attached. A local copy is kept while delivery is pending."
+        case .removed(let updated):
+            video = nil
+            token = updated
+            status.stringValue = "Video removed from the draft. Your original is unchanged."
+        case .failed(let message):
+            status.stringValue = message
+            return
+        }
+        updateVideoButton()
     }
 
     @objc private func showNextScreenshot() {

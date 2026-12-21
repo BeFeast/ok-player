@@ -103,6 +103,24 @@ protocol FeedbackService: Sendable {
     func forget(issue: UInt64) throws
 }
 
+// Keep the throwing work off the UI queue. Only a saved draft needs a new
+// token when its private copy is removed.
+enum FeedbackVideoChange: Sendable {
+    case attached(FeedbackVideo)
+    case removed(String?)
+    case failed(String)
+
+    static func perform(service: FeedbackService, url: URL?, token: String?) -> Self {
+        do {
+            if let url { return .attached(try service.selectVideo(url)) }
+            guard let token else { return .removed(nil) }
+            return .removed(try service.detachVideo(token))
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+}
+
 struct FeedbackClient: FeedbackService, Sendable {
     let directory: String
     var testPort: UInt16 = 0
