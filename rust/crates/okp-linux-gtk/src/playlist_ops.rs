@@ -62,12 +62,13 @@ pub(crate) fn set_local_load_failure(
 pub(crate) fn apply_endfile_error(
     state: &Rc<RefCell<PlayerState>>,
     error: std::ffi::c_int,
+    ended_entry: Option<i64>,
     ended_path: Option<&str>,
     diagnostic_messages: &[String],
 ) {
     eprintln!("libmpv ended the source with error {error}");
     if let Some(marker) =
-        apply_endfile_error_with_marker(state, error, ended_path, diagnostic_messages)
+        apply_endfile_error_with_marker(state, error, ended_entry, ended_path, diagnostic_messages)
     {
         eprintln!("{marker}");
     }
@@ -76,6 +77,7 @@ pub(crate) fn apply_endfile_error(
 pub(crate) fn apply_endfile_error_with_marker(
     state: &Rc<RefCell<PlayerState>>,
     error: std::ffi::c_int,
+    ended_entry: Option<i64>,
     ended_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> Option<String> {
@@ -92,7 +94,7 @@ pub(crate) fn apply_endfile_error_with_marker(
                 &diagnostic,
             )
         });
-    if apply_endfile_diagnostic(state, ended_path, diagnostic) {
+    if apply_endfile_diagnostic(state, ended_entry, ended_path, diagnostic) {
         fatal_marker
     } else {
         None
@@ -101,12 +103,16 @@ pub(crate) fn apply_endfile_error_with_marker(
 
 pub(crate) fn apply_endfile_eof_diagnostic(
     state: &Rc<RefCell<PlayerState>>,
+    ended_entry: Option<i64>,
     ended_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> bool {
-    let Some(marker) =
-        apply_endfile_eof_diagnostic_with_marker(state, ended_path, diagnostic_messages)
-    else {
+    let Some(marker) = apply_endfile_eof_diagnostic_with_marker(
+        state,
+        ended_entry,
+        ended_path,
+        diagnostic_messages,
+    ) else {
         return false;
     };
     eprintln!("{marker}");
@@ -115,6 +121,7 @@ pub(crate) fn apply_endfile_eof_diagnostic(
 
 pub(crate) fn apply_endfile_eof_diagnostic_with_marker(
     state: &Rc<RefCell<PlayerState>>,
+    ended_entry: Option<i64>,
     ended_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> Option<String> {
@@ -126,7 +133,7 @@ pub(crate) fn apply_endfile_eof_diagnostic_with_marker(
         okp_core::playback_failure::DecoderFatalOrigin::EndFileEof,
         &diagnostic,
     );
-    apply_endfile_diagnostic(state, ended_path, diagnostic).then_some(fatal_marker)
+    apply_endfile_diagnostic(state, ended_entry, ended_path, diagnostic).then_some(fatal_marker)
 }
 
 /// Diagnose a decoder message libmpv logged while the source was open.
@@ -140,22 +147,24 @@ pub(crate) fn apply_endfile_eof_diagnostic_with_marker(
 /// runs after libmpv has confirmed the file did not play.
 ///
 /// Returns `None` when the message is benign, when no source is current, or
-/// when the message named a source that has already been superseded - the same
-/// staleness rule `EndFile` diagnostics use, so a late warning cannot be
+/// when the message belongs to a source that has already been superseded - the
+/// same staleness rule `EndFile` diagnostics use, so a late warning cannot be
 /// reported against media the user opened afterwards.
 pub(crate) fn runtime_decoder_notice(
     state: &Rc<RefCell<PlayerState>>,
+    warned_entry: Option<i64>,
     warned_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> Option<okp_core::playback_failure::PlaybackFailureDiagnostic> {
     let (diagnostic, marker) =
-        runtime_decoder_notice_with_marker(state, warned_path, diagnostic_messages)?;
+        runtime_decoder_notice_with_marker(state, warned_entry, warned_path, diagnostic_messages)?;
     eprintln!("{marker}");
     Some(diagnostic)
 }
 
 pub(crate) fn runtime_decoder_notice_with_marker(
     state: &Rc<RefCell<PlayerState>>,
+    warned_entry: Option<i64>,
     warned_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> Option<(
@@ -167,11 +176,41 @@ pub(crate) fn runtime_decoder_notice_with_marker(
         configured_codec_environment(),
     )?;
     current_load_failure_source(state)?;
-    if warned_path.is_some_and(|warned| !current_engine_path_matches(state, warned)) {
+    if is_stale_source_event(state, warned_entry, warned_path) {
         return None;
     }
     let marker = okp_core::playback_failure::format_decoder_notice_marker(&diagnostic);
     Some((diagnostic, marker))
+}
+
+/// Whether an engine lifecycle event carrying `event_entry` belongs to a source
+/// that has already been superseded by a newer engine load (#769).
+pub(crate) fn is_stale_engine_entry(
+    state: &Rc<RefCell<PlayerState>>,
+    event_entry: Option<i64>,
+) -> bool {
+    event_entry
+        .zip(state.borrow().current_engine_entry)
+        .is_some_and(|(event_id, current_id)| event_id < current_id)
+}
+
+/// Whether an asynchronous engine event (`EndFile`, `DecoderWarning`, ...)
+/// belongs to a superseded source. Compares libmpv's `playlist_entry_id`
+/// first so pathless events (when mpv has already cleared `path`) are still
+/// rejected accurately (#769); falls back to path comparison only when entry
+/// ids are unavailable.
+pub(crate) fn is_stale_source_event(
+    state: &Rc<RefCell<PlayerState>>,
+    event_entry: Option<i64>,
+    event_path: Option<&str>,
+) -> bool {
+    if is_stale_engine_entry(state, event_entry) {
+        return true;
+    }
+    if event_entry.is_some() && state.borrow().current_engine_entry.is_some() {
+        return false;
+    }
+    event_path.is_some_and(|path| !current_engine_path_matches(state, path))
 }
 
 /// The source the transport surface would arm Retry for right now, or `None`
@@ -194,6 +233,7 @@ fn current_load_failure_source(
 
 fn apply_endfile_diagnostic(
     state: &Rc<RefCell<PlayerState>>,
+    ended_entry: Option<i64>,
     ended_path: Option<&str>,
     diagnostic: okp_core::playback_failure::PlaybackFailureDiagnostic,
 ) -> bool {
@@ -201,8 +241,7 @@ fn apply_endfile_diagnostic(
         eprintln!("ignoring stale EndFile diagnostic after the source was cleared");
         return false;
     };
-    let stale = ended_path.is_some_and(|ended| !current_engine_path_matches(state, ended));
-    if stale {
+    if is_stale_source_event(state, ended_entry, ended_path) {
         eprintln!(
             "ignoring stale EndFile diagnostic for a superseded source ({})",
             ended_path.unwrap_or_default()
@@ -393,21 +432,25 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
             options.push(("force-media-title", "YouTube".to_owned()));
         }
         load_new_source(&state, |mpv| match path.to_str() {
-            Some(target) => mpv.load_with_file_options(target, &options).map(|_| ()),
-            None => mpv.load_file(&path),
+            Some(target) => mpv.load_with_file_options(target, &options),
+            None => mpv.load_file_async(&path),
         })
     };
-    if matches!(result, Some(Err(_))) {
-        drop(cached);
-        state.borrow_mut().replay_cache.reject(url);
-        open_url_with_intent(
-            state,
-            split,
-            okp_core::history::HistoryOpenIntent::Explicit,
-            true,
-        );
-        return true;
-    }
+    let entry = match result {
+        Some(Err(_)) => {
+            drop(cached);
+            state.borrow_mut().replay_cache.reject(url);
+            open_url_with_intent(
+                state,
+                split,
+                okp_core::history::HistoryOpenIntent::Explicit,
+                true,
+            );
+            return true;
+        }
+        Some(Ok(entry)) => entry,
+        None => None,
+    };
 
     remember_opened_url(
         state,
@@ -418,6 +461,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     );
     {
         let mut state = state.borrow_mut();
+        state.current_engine_entry = entry;
         if let Some(mpv) = state.mpv.as_ref() {
             mpv.set_media_source(None);
         }
@@ -444,7 +488,7 @@ pub(crate) fn load_media_path_internal(
 
     let result = {
         let state = state.borrow();
-        load_new_source(&state, |mpv| mpv.load_file(&path))
+        load_new_source(&state, |mpv| mpv.load_file_async(&path))
     };
 
     match result {
@@ -453,18 +497,28 @@ pub(crate) fn load_media_path_internal(
             eprintln!("Failed to load media '{}': {error}", path.display());
             set_local_load_failure(state, path, format!("libmpv error {error}"));
         }
-        Some(Ok(())) | None => {
+        Some(Ok(entry)) => {
             remember_opened_media_source(
                 state,
                 path.clone(),
                 start,
                 okp_core::history::HistoryOpenIntent::Explicit,
             );
+            state.borrow_mut().current_engine_entry = entry;
             // Listing the file's folder can stall on a sleeping network mount or a folder of
             // thousands of entries, so it never runs here on the UI thread: the session
             // playlist plays the file at once with itself as the only Up Next item and lists
             // the folder on a thread of its own; [`poll_playlist`] folds the rest of the
             // folder in when the listing finishes (#870).
+            follow_open(state, PlaylistItem::Local(path));
+        }
+        None => {
+            remember_opened_media_source(
+                state,
+                path.clone(),
+                start,
+                okp_core::history::HistoryOpenIntent::Explicit,
+            );
             follow_open(state, PlaylistItem::Local(path));
         }
     }
@@ -638,10 +692,10 @@ fn load_media_path_source(
     let result = {
         let state = state.borrow();
         load_new_source(&state, |mpv| match (lane_start, path.to_str()) {
-            (Some(seconds), Some(target)) => mpv
-                .load_with_file_options(target, &[("start", format!("{seconds:.3}"))])
-                .map(|_| ()),
-            _ => mpv.load_file(&path),
+            (Some(seconds), Some(target)) => {
+                mpv.load_with_file_options(target, &[("start", format!("{seconds:.3}"))])
+            }
+            _ => mpv.load_file_async(&path),
         })
     };
 
@@ -652,7 +706,12 @@ fn load_media_path_source(
             set_local_load_failure(state, path, format!("libmpv error {error}"));
             false
         }
-        Some(Ok(())) | None => {
+        Some(Ok(entry)) => {
+            remember_opened_media_source(state, path, start, open_intent(save_previous));
+            state.borrow_mut().current_engine_entry = entry;
+            true
+        }
+        None => {
             remember_opened_media_source(state, path, start, open_intent(save_previous));
             true
         }
@@ -829,13 +888,18 @@ fn load_media_url_source(
         let state = state.borrow();
         load_new_url_source(&state, url, lane_start)
     };
-    if let Some(Err(error)) = result {
-        history_open_refused(state, source);
-        eprintln!("Failed to load URL '{url}': {error}");
-        set_load_failure(state, url.clone(), format!("libmpv error {error}"));
-        return false;
-    }
+    let entry = match result {
+        Some(Err(error)) => {
+            history_open_refused(state, source);
+            eprintln!("Failed to load URL '{url}': {error}");
+            set_load_failure(state, url.clone(), format!("libmpv error {error}"));
+            return false;
+        }
+        Some(Ok(entry)) => entry,
+        None => None,
+    };
     remember_opened_url_source(state, url.clone(), start, split.start, intent);
+    state.borrow_mut().current_engine_entry = entry;
     true
 }
 
@@ -1003,6 +1067,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             if matches!(result, Some(Ok(())))
                 && let Ok(resolved) = completion.outcome
             {
+                state.current_engine_entry = state.resolved_playback.active_entry();
                 state.resolved_engine_url = target;
                 state.resolved_url_title = resolved.title;
                 state.resolved_youtube = resolved.youtube;
@@ -1023,7 +1088,11 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             result
         }
         Err(error) if url_resolver::falls_back_to_direct(error, &url) => {
-            load_new_url_source(&state.borrow(), &url, None)
+            let result = load_new_url_source(&state.borrow(), &url, None);
+            if let Some(Ok(entry)) = result {
+                state.borrow_mut().current_engine_entry = entry;
+            }
+            result.map(|inner| inner.map(|_| ()))
         }
         Err(error) => {
             let mut diagnostic = url_resolver::diagnose_resolve_error(error);
@@ -1137,10 +1206,10 @@ fn fail_url_resolution(
     state.last_load_diagnostic = Some(diagnostic);
 }
 
-fn load_new_source(
+fn load_new_source<T>(
     state: &PlayerState,
-    load: impl FnOnce(&Mpv) -> Result<(), okp_mpv::MpvError>,
-) -> Option<Result<(), okp_mpv::MpvError>> {
+    load: impl FnOnce(&Mpv) -> Result<T, okp_mpv::MpvError>,
+) -> Option<Result<T, okp_mpv::MpvError>> {
     let mpv = state.mpv.as_ref()?;
     crate::load_steps::log_load_step("loadfile-begin");
     let result =
@@ -1181,11 +1250,9 @@ fn load_new_url_source(
     state: &PlayerState,
     url: &str,
     lane_start: Option<f64>,
-) -> Option<Result<(), okp_mpv::MpvError>> {
+) -> Option<Result<Option<i64>, okp_mpv::MpvError>> {
     let options = url_load_file_options(url, lane_start);
-    load_new_source(state, |mpv| {
-        mpv.load_with_file_options(url, &options).map(|_| ())
-    })
+    load_new_source(state, |mpv| mpv.load_with_file_options(url, &options))
 }
 
 pub(crate) fn configured_url_load_options(
@@ -1201,11 +1268,11 @@ pub(crate) fn configured_url_load_options(
     )
 }
 
-pub(crate) fn load_new_source_with_global_subtitle_scale(
+pub(crate) fn load_new_source_with_global_subtitle_scale<T>(
     mpv: &Mpv,
     global_scale: f64,
-    load: impl FnOnce(&Mpv) -> Result<(), okp_mpv::MpvError>,
-) -> Result<(), okp_mpv::MpvError> {
+    load: impl FnOnce(&Mpv) -> Result<T, okp_mpv::MpvError>,
+) -> Result<T, okp_mpv::MpvError> {
     if let Err(error) = mpv.set_subtitle_scale_async(global_scale) {
         eprintln!("Failed to reset subtitle size for new media: {error}");
     }
@@ -1563,7 +1630,7 @@ pub(crate) fn clear_playlist_queue(state: &Rc<RefCell<PlayerState>>) -> bool {
 }
 
 pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
-    let path = {
+    let (path, entry) = {
         let state = state.borrow();
         let Some(path) = state.current_file.clone() else {
             return false;
@@ -1571,15 +1638,19 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         let Some(mpv) = state.mpv.as_ref() else {
             return false;
         };
-        if let Err(error) = mpv.load_file(&path) {
-            eprintln!("Failed to repeat '{}': {error}", path.display());
-            return false;
-        }
-        path
+        let entry = match mpv.load_file_async(&path) {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!("Failed to repeat '{}': {error}", path.display());
+                return false;
+            }
+        };
+        (path, entry)
     };
 
     let source = PlaylistItem::Local(path);
     let mut state = state.borrow_mut();
+    state.current_engine_entry = entry;
     state.pending_resume = None;
     state.pending_preferences = state
         .history
@@ -1700,6 +1771,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.replay_cache.source_changed();
     state.url_history_load_confirmed = false;
     state.source_generation = state.source_generation.wrapping_add(1);
+    state.current_engine_entry = None;
     state.current_video_dimensions = None;
     state
         .initial_window_fit
@@ -2175,6 +2247,7 @@ fn prepare_ready_url_poster(state: &mut PlayerState) {
 /// [#766]: https://github.com/BeFeast/ok-player/issues/766
 pub(crate) fn finish_current_progress(
     state: &Rc<RefCell<PlayerState>>,
+    ended_entry: Option<i64>,
     ended_path: Option<&str>,
     ended_duration: Option<f64>,
 ) {
@@ -2185,7 +2258,7 @@ pub(crate) fn finish_current_progress(
     let Some(_current_source) = current_load_failure_source(state) else {
         return;
     };
-    if ended_path.is_some_and(|ended| !current_engine_path_matches(state, ended)) {
+    if is_stale_source_event(state, ended_entry, ended_path) {
         eprintln!("ignoring stale EndFile completion for a superseded source");
         return;
     }
@@ -2276,6 +2349,7 @@ fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
     if let Some(mpv) = &player.mpv {
         let _ = mpv.stop_sync();
     }
+    player.current_engine_entry = None;
     player.resolved_engine_url = None;
     player.media_load_state = network_media::MediaLoadState::Loading;
     player.last_load_diagnostic = None;

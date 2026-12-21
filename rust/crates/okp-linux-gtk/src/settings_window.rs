@@ -1129,9 +1129,12 @@ fn focus_settings_navigation(
 }
 
 /// Below this width the navigation rail folds into a page picker above the page, as an
-/// Adwaita preferences window folds below 600 px. 640 is the width the shell folds its own
-/// top-bar tabs and the Library's collections at.
-pub(crate) const SETTINGS_RAIL_FOLD_WIDTH: i32 = 640;
+/// Adwaita preferences window folds below 600 px. It is the reference shell's own width:
+/// the rail and the page column are laid out for exactly that much, and the policy never
+/// lets the window be narrower unless the work area is. So the two columns show whenever
+/// they fit, and a display the reference shell does not fit on (a 640 px wide one, a narrow
+/// tile) gets the one-column layout instead of a window clipped off its right edge (#719).
+pub(crate) const SETTINGS_RAIL_FOLD_WIDTH: i32 = SETTINGS_REFERENCE_WIDTH;
 
 pub(crate) fn settings_rail_folds(window_width: i32) -> bool {
     window_width > 0 && window_width < SETTINGS_RAIL_FOLD_WIDTH

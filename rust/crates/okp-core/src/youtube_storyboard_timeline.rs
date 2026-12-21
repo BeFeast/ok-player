@@ -248,6 +248,25 @@ impl StoryboardTimeline {
     /// sample stay on the last cell, negative or non-finite times have none.
     #[must_use]
     pub fn cell_at(&self, time: f64) -> Option<TimelineCell> {
+        let frame = self.frame_at(time)?;
+        let per_sheet = u64::from(self.columns) * u64::from(self.rows);
+        Some(TimelineCell {
+            sheet: usize::try_from(frame / per_sheet).ok()?,
+            column: (frame % u64::from(self.columns)) as u32,
+            row: ((frame / u64::from(self.columns)) % u64::from(self.rows)) as u32,
+        })
+    }
+
+    /// When the cell covering `time` starts, so every time inside one cell
+    /// shares one preview cache key (#1357). [`Self::cell_at`] maps the
+    /// returned time back to the same cell.
+    #[must_use]
+    pub fn cell_start(&self, time: f64) -> Option<f64> {
+        let frame = self.frame_at(time)?;
+        Some(frame as f64 * MICROS / self.micro_fps as f64)
+    }
+
+    fn frame_at(&self, time: f64) -> Option<u64> {
         if !time.is_finite() || time < 0.0 {
             return None;
         }
@@ -258,16 +277,13 @@ impl StoryboardTimeline {
             .unwrap_or(capacity)
             .min(capacity)
             .checked_sub(1)?;
-        let frame = ((time * self.micro_fps as f64) / MICROS).floor();
-        let frame = if frame >= last as f64 {
+        // The epsilon keeps a cell start from `cell_start` on its own cell
+        // despite the rounding of the division there.
+        let frame = ((time * self.micro_fps as f64) / MICROS + 1e-6).floor();
+        Some(if frame >= last as f64 {
             last
         } else {
             frame as u64
-        };
-        Some(TimelineCell {
-            sheet: usize::try_from(frame / per_sheet).ok()?,
-            column: (frame % u64::from(self.columns)) as u32,
-            row: ((frame / u64::from(self.columns)) % u64::from(self.rows)) as u32,
         })
     }
 
@@ -281,20 +297,29 @@ impl StoryboardTimeline {
     /// Crop `cell` out of a decoded sheet and encode it as a JPEG.
     #[must_use]
     pub fn cell_jpeg(&self, sheet: &image::DynamicImage, cell: TimelineCell) -> Option<Vec<u8>> {
+        let image = self.cell_image(sheet, cell)?.to_rgb8();
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 85)
+            .encode_image(&image)
+            .ok()?;
+        Some(data)
+    }
+
+    /// Crop `cell` out of a decoded sheet, or `None` when the sheet is smaller
+    /// than the plan says.
+    #[must_use]
+    pub fn cell_image(
+        &self,
+        sheet: &image::DynamicImage,
+        cell: TimelineCell,
+    ) -> Option<image::DynamicImage> {
         let (w, h) = (self.width, self.height);
         let right = cell.column.checked_add(1)?.checked_mul(w)?;
         let bottom = cell.row.checked_add(1)?.checked_mul(h)?;
         if right > sheet.width() || bottom > sheet.height() {
             return None;
         }
-        let image = sheet
-            .crop_imm(cell.column * w, cell.row * h, w, h)
-            .to_rgb8();
-        let mut data = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 85)
-            .encode_image(&image)
-            .ok()?;
-        Some(data)
+        Some(sheet.crop_imm(cell.column * w, cell.row * h, w, h))
     }
 }
 
@@ -463,5 +488,38 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// #1357: a hover snaps to the start of its cell, and that start maps back
+    /// to the same cell even when the sampling rate is not a whole number.
+    #[test]
+    fn cell_start_is_the_first_time_of_its_cell_and_round_trips() {
+        let plan = StoryboardTimeline::from_player_reply(PAGE, &reply(SPEC), Some(300.0)).unwrap();
+        // One frame every 5 s.
+        assert_eq!(plan.cell_start(0.0), Some(0.0));
+        assert_eq!(plan.cell_start(12.4), Some(10.0));
+        assert_eq!(plan.cell_start(14.999), Some(10.0));
+        assert_eq!(plan.cell_start(15.0), Some(15.0));
+        // Past the end the last cell (frame 59) starts at 295 s.
+        assert_eq!(plan.cell_start(10_000.0), Some(295.0));
+        assert_eq!(plan.cell_start(-1.0), None);
+        assert_eq!(plan.cell_start(f64::NAN), None);
+
+        // 61 frames over 183 s: one every 3 s (a rate of 1/3 fps).
+        let odd = StoryboardTimeline::from_player_reply(
+            PAGE,
+            &reply("https://i.ytimg.com/sb/0123456789a/storyboard3_L$L/$N.jpg?sqp=abc|160#90#61#5#5#3000#M$M#sig"),
+            Some(183.0),
+        )
+        .unwrap();
+        for frame in 0..61u32 {
+            let time = f64::from(frame) * 3.0 + 1.7;
+            let start = odd.cell_start(time).unwrap();
+            assert!(
+                (start - f64::from(frame) * 3.0).abs() < 0.01,
+                "{frame}: {start}"
+            );
+            assert_eq!(odd.cell_at(start), odd.cell_at(time), "frame {frame}");
+        }
     }
 }
