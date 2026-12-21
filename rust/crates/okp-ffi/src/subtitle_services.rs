@@ -1,13 +1,100 @@
 //! The preview belongs to one subtitle window. Serialize all calls on its worker queue.
+//! Only a cancel token may be used from another thread while a request runs.
+use crate::session::OkpSession;
 use okp_core::subtitle_services::SubtitleServices;
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-pub struct OkpSubtitleServices(SubtitleServices);
+pub struct OkpSubtitleServices(Mutex<SubtitleServices>);
+
+/// Stops the running transcription audio fetch or upload of one window.
+pub struct OkpTranscriptionCancel(Arc<AtomicBool>);
+
+fn boxed(services: SubtitleServices) -> *mut OkpSubtitleServices {
+    Box::into_raw(Box::new(OkpSubtitleServices(Mutex::new(services))))
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn okp_subtitle_services_new() -> *mut OkpSubtitleServices {
-    Box::into_raw(Box::new(OkpSubtitleServices(SubtitleServices::default())))
+    boxed(SubtitleServices::default())
+}
+
+/// Bind a new window to the playing YouTube video for a transcription request.
+/// The audio is fetched with the session's extractor, without cookies or a
+/// sign-in. Returns null for anything but a single public video page.
+///
+/// # Safety
+/// `session` must be live for this call. `page` and `title` must be null or
+/// valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_subtitle_services_for_youtube(
+    session: *const OkpSession,
+    page: *const c_char,
+    title: *const c_char,
+) -> *mut OkpSubtitleServices {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    if page.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(page) = (unsafe { CStr::from_ptr(page) }).to_str() else {
+        return ptr::null_mut();
+    };
+    let title = if title.is_null() {
+        ""
+    } else {
+        (unsafe { CStr::from_ptr(title) }).to_str().unwrap_or("")
+    };
+    let tools = session.session().transcription_audio_tools();
+    let audio = Box::new(
+        move |page: &str, staging: &std::path::Path, cancel: &AtomicBool| {
+            tools.fetch(page, staging, cancel)
+        },
+    );
+    SubtitleServices::for_youtube(page, title, audio).map_or(ptr::null_mut(), boxed)
+}
+
+/// A token that stays valid after the window is freed. Free it with
+/// `okp_transcription_cancel_free`.
+///
+/// # Safety
+/// The handle must be null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_subtitle_services_cancel_token(
+    client: *const OkpSubtitleServices,
+) -> *mut OkpTranscriptionCancel {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let flag = client
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .cancel_flag();
+    Box::into_raw(Box::new(OkpTranscriptionCancel(flag)))
+}
+
+/// Callable from any thread, also while a request blocks.
+///
+/// # Safety
+/// The token must be null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_transcription_cancel(token: *const OkpTranscriptionCancel) {
+    if let Some(token) = unsafe { token.as_ref() } {
+        token.0.store(true, Ordering::Release);
+    }
+}
+
+/// # Safety
+/// Pass null or a live token exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_transcription_cancel_free(token: *mut OkpTranscriptionCancel) {
+    if !token.is_null() {
+        drop(unsafe { Box::from_raw(token) });
+    }
 }
 
 /// Bind a new window to the currently open Direct Play edition. The capability
@@ -25,9 +112,7 @@ pub unsafe extern "C" fn okp_subtitle_services_for_stream(
     let Ok(uri) = (unsafe { CStr::from_ptr(location) }).to_str() else {
         return ptr::null_mut();
     };
-    Box::into_raw(Box::new(OkpSubtitleServices(SubtitleServices::for_stream(
-        uri,
-    ))))
+    boxed(SubtitleServices::for_stream(uri))
 }
 
 /// Blocking. Never log requests or replies. Free the reply with `okp_string_free`.
@@ -40,14 +125,18 @@ pub unsafe extern "C" fn okp_subtitle_services_request(
     client: *mut OkpSubtitleServices,
     request_json: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_mut() }) else {
+    let Some(client) = (unsafe { client.as_ref() }) else {
         return ptr::null_mut();
     };
     if request_json.is_null() {
         return ptr::null_mut();
     }
     let request = unsafe { CStr::from_ptr(request_json) }.to_bytes();
-    let reply = client.0.request(request);
+    let reply = client
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .request(request);
     CString::new(reply.to_string()).map_or(ptr::null_mut(), CString::into_raw)
 }
 
@@ -79,6 +168,27 @@ mod tests {
             crate::okp_string_free(reply);
             okp_subtitle_services_free(client);
             okp_subtitle_services_free(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn a_cancel_token_outlives_its_window_and_reaches_the_core_flag() {
+        let client = okp_subtitle_services_new();
+        unsafe {
+            assert!(
+                okp_subtitle_services_for_youtube(ptr::null(), c"x".as_ptr(), ptr::null())
+                    .is_null()
+            );
+            let token = okp_subtitle_services_cancel_token(client);
+            let flag = (*client).0.lock().unwrap().cancel_flag();
+            assert!(!flag.load(Ordering::Acquire));
+            okp_subtitle_services_free(client);
+            okp_transcription_cancel(token);
+            assert!(flag.load(Ordering::Acquire));
+            okp_transcription_cancel(ptr::null());
+            okp_transcription_cancel_free(token);
+            okp_transcription_cancel_free(ptr::null_mut());
+            assert!(okp_subtitle_services_cancel_token(ptr::null()).is_null());
         }
     }
 }

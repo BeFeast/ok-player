@@ -22,6 +22,12 @@ pub struct OkpSession {
     inner: Session,
 }
 
+impl OkpSession {
+    pub(crate) fn session(&self) -> &Session {
+        &self.inner
+    }
+}
+
 /// Called from the session's event thread when a batch of events is ready to
 /// drain. `ctx` is the pointer given to [`okp_session_set_wakeup`].
 pub type OkpSessionWakeup = Option<unsafe extern "C" fn(ctx: *mut c_void)>;

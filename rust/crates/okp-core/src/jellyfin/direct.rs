@@ -159,6 +159,59 @@ pub fn discard_music_stream(location: &str) {
     }
 }
 
+#[derive(Clone)]
+struct HandoffPin {
+    profile: String,
+    item: Uuid,
+    edition: String,
+    server: Weak<Server>,
+}
+
+fn handoff_pins() -> MutexGuard<'static, HashMap<String, HandoffPin>> {
+    static PINS: LazyLock<Mutex<HashMap<String, HandoffPin>>> = LazyLock::new(Mutex::default);
+    PINS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type ResumeRef = (String, Uuid, String);
+
+fn resume_placeholders() -> MutexGuard<'static, HashMap<String, ResumeRef>> {
+    static ROWS: LazyLock<Mutex<HashMap<String, ResumeRef>>> = LazyLock::new(Mutex::default);
+    ROWS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A stand-in for a restored queue row that could not be re-authorized
+/// (no client yet, signed out, or another profile). It grants and opens
+/// nothing, reads as unavailable, and keeps only the credential-free
+/// reference so the next normal quit persists the row again.
+pub(crate) fn resume_placeholder(profile: &str, item: Uuid, edition: &str) -> String {
+    let location = format!("{PREFIX}{}/Unavailable", Uuid::new_v4().simple());
+    resume_placeholders().insert(
+        location.clone(),
+        (profile.to_owned(), item, edition.to_owned()),
+    );
+    location
+}
+
+pub(crate) fn is_resume_placeholder(location: &str) -> bool {
+    is_direct_play(location) && resume_placeholders().contains_key(location)
+}
+
+/// Credential-free `(profile, item, edition)` reference for a live,
+/// non-private `okpjellyfin://` stream in this process.
+pub fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
+    if !is_direct_play(location) {
+        return None;
+    }
+    if let Some(pin) = saved::resume_pin(location) {
+        return Some(pin);
+    }
+    if let Some(pin) = resume_placeholders().get(location) {
+        return Some(pin.clone());
+    }
+    let pin = handoff_pins().get(location)?.clone();
+    (!pin.server.upgrade()?.stopped()).then_some((pin.profile, pin.item, pin.edition))
+}
+
 /// A client owns one unclaimed video handoff and up to two for music.
 /// Once opened, libmpv owns the reader until close.
 pub(super) struct Handoff(String, Option<saved::Pin>);
@@ -166,6 +219,7 @@ pub(super) struct Handoff(String, Option<saved::Pin>);
 impl Drop for Handoff {
     fn drop(&mut self) {
         pending().remove(&self.0);
+        handoff_pins().remove(&self.0);
     }
 }
 
@@ -397,6 +451,19 @@ pub(super) fn prepare(
             created: Instant::now(),
         },
     );
+    if let Ok(policy) = server.visibility()
+        && let Some(profile) = viewing.playlist_profile(&policy)
+    {
+        handoff_pins().insert(
+            location.clone(),
+            HandoffPin {
+                profile,
+                item,
+                edition: selected.id.to_owned(),
+                server: Arc::downgrade(server),
+            },
+        );
+    }
     *handoff = Some(Handoff(
         location,
         Some(saved::Pin::new(item, selected.id, title)),
