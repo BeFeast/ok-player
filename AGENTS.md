@@ -34,7 +34,7 @@ Durations are from Forgejo CI (2026-11-09); local runs not measured.
 
 ## Merge gate
 
-Branch protection on `main` requires «Rust workspace (Linux)» (`.forgejo/workflows/rust.yml`); it also runs the unfinished-work and source-grep gates on the PR title and body, so a body needs real text and no open acceptance block. «Apple Silicon app (GitHub-hosted)» must be green when the change touches the macOS build. Releases are separate from merges and never made by workers. Install/update, packaging, signing and anything that can lose user settings get one async review by another model family.
+Branch protection on `main` requires «Rust workspace (Linux)» (`.forgejo/workflows/rust.yml`); it also runs the unfinished-work and source-grep gates on the PR title and body, so a body needs real text and no open acceptance block. «Apple Silicon app (GitHub-hosted)» blocks a merge only when the pull request changes files under `macos/`. For any other change, shared Rust crates included, merge without waiting for it; it runs again on `main` and must be green there, on the commit being built, before the next Mac build. Shared-crate changes can break only the Mac app (#1451 did), so a red Mac run on `main` is fixed or reverted before that build. Releases are separate from merges and never made by workers. Install/update, packaging, signing and anything that can lose user settings get one async review by another model family.
 
 ## Definition of done
 
