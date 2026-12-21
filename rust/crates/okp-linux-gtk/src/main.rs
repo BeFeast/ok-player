@@ -1057,6 +1057,7 @@ struct Controls {
     panel_divider: gtk::Box,
     osc_bar: crate::osc_bar::OscBar,
     screenshot_button: gtk::Button,
+    media_info_button: gtk::Button,
     fullscreen_button: gtk::Button,
     more_button: gtk::MenuButton,
     // Mirrors the controls the adaptive OscBar folded at the current width for

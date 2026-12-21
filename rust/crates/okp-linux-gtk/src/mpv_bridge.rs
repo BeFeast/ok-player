@@ -2350,6 +2350,7 @@ pub(crate) fn connect_state_poll(
             controls.next_button.set_sensitive(has_chapters);
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
+            controls.media_info_button.set_sensitive(has_media);
             controls.fullscreen_button.set_sensitive(has_media);
             report_play_button_state(playback.paused);
             controls.play_button.set_icon_name(if playback.paused {
@@ -2419,6 +2420,7 @@ pub(crate) fn connect_state_poll(
             controls.next_button.set_sensitive(has_chapters);
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
+            controls.media_info_button.set_sensitive(has_media);
             controls.fullscreen_button.set_sensitive(has_media);
             controls
                 .play_button
