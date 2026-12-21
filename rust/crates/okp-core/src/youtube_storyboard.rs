@@ -262,6 +262,46 @@ impl Storyboard {
         !self.sheets.is_empty()
     }
 
+    /// An Innertube spec carries no chapters, so its plan serves hover alone.
+    /// Once the reply's chapters are known, pick their cells from the same
+    /// validated hover grid, exactly as for an extractor `sb` format (#1129).
+    /// A plan that already has chapter cells, or no hover grid, is unchanged.
+    #[must_use]
+    pub fn with_chapters(
+        self,
+        page: &str,
+        chapters: &[ResolvedChapter],
+        duration: Option<f64>,
+    ) -> Self {
+        if self.has_chapter_frames() || chapters.is_empty() {
+            return self;
+        }
+        let (Some(hover), Some(id)) = (self.hover.as_ref(), youtube_video_id(page)) else {
+            return self;
+        };
+        let prefix = format!("https://i.ytimg.com/sb/{id}/");
+        let format = StoryboardFormat {
+            format_id: Some("sb"),
+            protocol: Some("mhtml"),
+            width: Some(hover.width.into()),
+            height: Some(hover.height.into()),
+            columns: Some(hover.columns.into()),
+            rows: Some(hover.rows.into()),
+            fps: Some(1000.0 / f64::from(hover.interval_ms)),
+            fragments_len: hover.sheets.len(),
+            fragment_url: Box::new(|idx| hover.sheets.get(idx).map(String::as_str)),
+        };
+        let plan = Self::rendition(&format, &prefix, chapters, duration);
+        drop(format);
+        match plan {
+            Some(plan) => Self {
+                hover: self.hover,
+                ..plan
+            },
+            None => self,
+        }
+    }
+
     fn rendition(
         format: &StoryboardFormat<'_>,
         prefix: &str,
@@ -1093,6 +1133,89 @@ mod tests {
         assert!(rgb(&output[0])[0] > 245);
         assert!(rgb(&output[1])[1] > 245);
         assert!(board.split(&board.sheets[0], b"corrupt").is_empty());
+    }
+
+    /// #1129: an Innertube plan has no chapters of its own. Given the reply's
+    /// chapters it picks their cells from the hover grid, sheet by sheet, and
+    /// crops the right cell for each chapter.
+    #[test]
+    fn spec_chapters_resolve_to_cells_of_the_hover_grid() {
+        let page = "https://youtu.be/0123456789a";
+        let parse = || {
+            Storyboard::parse_innertube_spec(
+                page,
+                &spec(&["160#90#60#5#5#2000#M$M#rs$a"]),
+                Some(120.0),
+            )
+            .unwrap()
+        };
+        let chapters = [0.0, 30.0, 60.0, 100.0].map(|start| ResolvedChapter { start, title: None });
+        let board = parse().with_chapters(page, &chapters, Some(120.0));
+        assert!(board.has_chapter_frames());
+        assert_eq!((board.width, board.height), (160, 90));
+        let sheet = |n: u32| {
+            format!(
+                "https://i.ytimg.com/sb/0123456789a/storyboard3_L0/M{n}.jpg?sqp=fixture&sigh=rs$a"
+            )
+        };
+        let plan: Vec<_> = board
+            .sheets
+            .iter()
+            .map(|s| (s.url.clone(), s.cells.clone()))
+            .collect();
+        assert_eq!(
+            plan,
+            [
+                (sheet(0), vec![(0.0, 1, 0), (30.0, 0, 3)]),
+                (sheet(1), vec![(60.0, 0, 1)]),
+                (sheet(2), vec![(100.0, 0, 0)]),
+            ]
+        );
+        // Hover keeps working from the same plan.
+        assert_eq!(board.hover().unwrap().tile_time(5.5), Some(4.0));
+
+        // The first sheet's cells are cut from the decoded image.
+        let image = image::RgbImage::from_fn(800, 450, |x, y| {
+            image::Rgb(if (160..320).contains(&x) && y < 90 {
+                RED
+            } else {
+                BLUE
+            })
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let frames = board.split(&board.sheets[0], bytes.get_ref());
+        let centre = |jpeg: &[u8]| {
+            image::load_from_memory(jpeg)
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(80, 45)
+                .0
+        };
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].0, 0.0);
+        assert!(close_to(centre(&frames[0].1), RED));
+        assert_eq!(frames[1].0, 30.0);
+        assert!(close_to(centre(&frames[1].1), BLUE));
+
+        // No chapters, or a page of another video, leave the hover-only plan.
+        assert!(
+            !parse()
+                .with_chapters(page, &[], Some(120.0))
+                .has_chapter_frames()
+        );
+        assert!(
+            !parse()
+                .with_chapters("https://youtu.be/1123456789a", &chapters, Some(120.0))
+                .has_chapter_frames()
+        );
+        // An existing chapter plan is never replaced.
+        assert_eq!(
+            board
+                .clone()
+                .with_chapters(page, &chapters[..1], Some(120.0)),
+            board
+        );
     }
 
     #[test]
