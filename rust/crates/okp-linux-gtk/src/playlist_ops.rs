@@ -1100,6 +1100,9 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
                 }
             }
             if let Some(storyboard) = metadata.storyboard {
+                if let Some(cancel) = player.storyboard_cancel.take() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
                 player.storyboard = Some(storyboard);
                 player.storyboard_fetch_started = false;
             }

@@ -522,6 +522,14 @@ impl DirectSignedPlayer {
                         stream.chapters = next_chapters;
                     }
                 }
+                if stream.storyboard.is_none() && !stream.chapters.is_empty() {
+                    stream.storyboard = crate::youtube_storyboard::Storyboard::from_player_reply(
+                        original_url,
+                        &reply,
+                        stream.duration,
+                        &stream.chapters,
+                    );
+                }
                 DirectSignedOutcome::Resolved {
                     stream: Box::new(stream),
                     probed_tracks: probed_tracks.map(Box::new),
@@ -2034,6 +2042,154 @@ for line in sys.stdin:
             assert_eq!(stream.chapters[1].start, 95.0);
             assert_eq!(stream.chapters[1].title.as_deref(), Some("Main Topic"));
             assert_eq!(next_hits.load(Ordering::Acquire), 1);
+            assert!(
+                stream.storyboard.is_none(),
+                "negative control: no storyboard spec in player reply must yield None"
+            );
+        }
+
+        #[test]
+        fn direct_signed_extracts_storyboard_for_next_chapters() {
+            let root = okp_test_fixtures::unique_temp_dir("okp-direct-signed-sb");
+            let ejs_cache = root.path().join("yt-ejs-account");
+            let broker = setup_mock_broker(root.path(), &ejs_cache);
+            let player_cache = SignedPlayerCache::default();
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let origin_srv = origin.clone();
+            let stop_srv = Arc::clone(&stop_server);
+            let video_payload = vec![0x11u8; 4096];
+            let audio_payload = vec![0x22u8; 4096];
+
+            let srv = thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                while !stop_srv.load(Ordering::Acquire) {
+                    let (mut sock, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    sock.set_nonblocking(false).unwrap();
+                    let (first_line, _headers, req_body) = read_http_request(&mut sock);
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                    if target == "/iframe_api" {
+                        let body = r#"var url='https:\/\/www.youtube.com\/s\/player\/1ba5f3ca\/www-widgetapi.js';"#;
+                        let _ = write!(
+                            sock,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    } else if target.starts_with("/s/player/1ba5f3ca/") {
+                        let body = "var _yt_player={signatureTimestamp:20438};";
+                        let _ = write!(
+                            sock,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    } else if target.starts_with("/youtubei/v1/player") {
+                        let req_json: Value = serde_json::from_str(&req_body).unwrap();
+                        let vid = req_json["videoId"].as_str().unwrap();
+                        let spec = format!(
+                            "https://i.ytimg.com/sb/{vid}/storyboard3_L$L/$N.jpg?sqp=-oaymwENSDfyq4qpAwIriAEAkqAHAA==|48#27#100#10#10#0#default#rs$sig0|80#45#60#10#10#5000#M$M#rs$sig1|160#90#60#5#5#5000#M$M#rs$sig2"
+                        );
+                        let reply = json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": {
+                                "videoId": vid,
+                                "lengthSeconds": "300"
+                            },
+                            "storyboards": {
+                                "playerStoryboardSpecRenderer": {
+                                    "spec": spec
+                                }
+                            },
+                            "streamingData": {
+                                "adaptiveFormats": [
+                                    {
+                                        "itag": 299,
+                                        "mimeType": "video/mp4; codecs=\"avc1.64002a\"",
+                                        "height": 1080,
+                                        "fps": 60,
+                                        "bitrate": 4000000,
+                                        "contentLength": video_payload.len().to_string(),
+                                        "url": format!("{origin_srv}/videoplayback?id={vid}&n=NV1&mime=video")
+                                    },
+                                    {
+                                        "itag": 251,
+                                        "mimeType": "audio/webm; codecs=\"opus\"",
+                                        "bitrate": 160000,
+                                        "contentLength": audio_payload.len().to_string(),
+                                        "audioTrack": { "audioIsDefault": true },
+                                        "url": format!("{origin_srv}/videoplayback?id={vid}&n=NA1&mime=audio")
+                                    }
+                                ]
+                            }
+                        });
+                        let body = reply.to_string();
+                        let _ = write!(
+                            sock,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    } else if target.starts_with("/youtubei/v1/next") {
+                        let body = json!({
+                            "playerOverlays": {
+                                "chapters": [
+                                    { "chapterRenderer": { "timeRangeStartMillis": "0", "title": { "simpleText": "Intro" } } },
+                                    { "chapterRenderer": { "timeRangeStartMillis": 95000, "title": { "simpleText": "Deep Dive" } } },
+                                    { "chapterRenderer": { "timeRangeStartMillis": 210000, "title": { "simpleText": "Wrap Up" } } }
+                                ]
+                            }
+                        })
+                        .to_string();
+                        let _ = write!(
+                            sock,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    } else if target.starts_with("/videoplayback") {
+                        let payload = if target.contains("mime=audio") {
+                            &audio_payload
+                        } else {
+                            &video_payload
+                        };
+                        let total = payload.len();
+                        let end = total.min(1024) - 1;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            end + 1
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.write_all(&payload[..=end]);
+                    }
+                }
+            });
+
+            let direct = DirectSignedPlayer::for_loopback_test(origin);
+            let out = direct.resolve_vod(
+                "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+                &auth_cookies(),
+                &broker,
+                &player_cache,
+                Some(&ejs_cache),
+                &ResolveControl::new(),
+            );
+            stop_server.store(true, Ordering::Release);
+            srv.join().unwrap();
+            let DirectSignedOutcome::Resolved { stream, .. } = out else {
+                panic!("expected Resolved, got {out:?}");
+            };
+            assert_eq!(stream.chapters.len(), 3);
+            assert!(
+                stream.storyboard.is_some(),
+                "DirectSignedPlayer must extract storyboard when player reply includes storyboard spec and chapters exist"
+            );
         }
 
         #[test]

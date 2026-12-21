@@ -1178,6 +1178,7 @@ pub fn parse_yt_dlp_json_with_format_policy(
                             .get(idx)
                             .and_then(|item| item.as_ref())
                             .and_then(|item| item.url.as_deref())
+                            .map(std::borrow::Cow::Borrowed)
                     }),
                 })
             }),
