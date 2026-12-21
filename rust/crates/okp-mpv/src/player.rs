@@ -538,7 +538,7 @@ impl RawReader {
 
     /// The display size of the video. A song's cover art is a video track to libmpv, but it is
     /// no film: it neither sizes the window nor gives the song a resolution. `left_on_screen`
-    /// is what [`Self::size_on_screen`] said as the file started.
+    /// is what [`Self::size_on_screen`] last said about the file before this one.
     pub(crate) fn video_dimensions(
         &self,
         left_on_screen: Option<VideoDimensions>,
