@@ -119,7 +119,7 @@ pub(crate) fn is_canonical_player_space(key: gdk::Key, modifiers: gdk::ModifierT
         && shortcut_modifiers_from_event(modifiers) == ShortcutModifiers::default()
 }
 
-fn focus_owns_space(window: &impl IsA<gtk::Window>) -> bool {
+pub(crate) fn focus_owns_space(window: &impl IsA<gtk::Window>) -> bool {
     let mut current = gtk::prelude::GtkWindowExt::focus(window);
     while let Some(widget) = current {
         if widget.has_css_class("is-capturing")
@@ -165,7 +165,7 @@ pub(crate) fn youtube_control_owns_key(window: &impl IsA<gtk::Window>, key: gdk:
     false
 }
 
-fn handle_player_space(
+pub(crate) fn handle_player_space(
     window: &impl IsA<gtk::Window>,
     latch: &RefCell<KeyPressLatch>,
     key: gdk::Key,

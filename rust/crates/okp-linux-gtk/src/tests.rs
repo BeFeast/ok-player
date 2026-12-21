@@ -495,6 +495,139 @@ fn player_space_capture_precedes_button_activation_and_preserves_editors() {
 
     let settings = include_str!("settings_window.rs");
     assert!(settings.contains("connect_companion_play_pause_space"));
+    assert!(settings.contains("focus_settings_navigation"));
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn settings_initial_focus_allows_held_space_and_preserves_search_typing() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+
+        open_settings_window(&parent, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(20);
+        let window = existing_companion_window(&state, CompanionWindowKind::Settings).unwrap();
+
+        assert!(
+            !focus_owns_space(&window),
+            "opening Settings must not auto-focus an editable search entry that swallows Space"
+        );
+
+        let latch = RefCell::new(KeyPressLatch::default());
+        let dispatches = Cell::new(0usize);
+        assert_eq!(
+            handle_player_space(
+                &window,
+                &latch,
+                gdk::Key::space,
+                gdk::ModifierType::empty(),
+                || dispatches.set(dispatches.get() + 1),
+            ),
+            Some(glib::Propagation::Stop)
+        );
+        for _ in 0..10 {
+            assert_eq!(
+                handle_player_space(
+                    &window,
+                    &latch,
+                    gdk::Key::space,
+                    gdk::ModifierType::empty(),
+                    || dispatches.set(dispatches.get() + 1),
+                ),
+                Some(glib::Propagation::Stop)
+            );
+        }
+        assert_eq!(
+            dispatches.get(),
+            1,
+            "held Space from Settings must dispatch Play/Pause exactly once"
+        );
+
+        latch.borrow_mut().release();
+        assert_eq!(
+            handle_player_space(
+                &window,
+                &latch,
+                gdk::Key::space,
+                gdk::ModifierType::empty(),
+                || dispatches.set(dispatches.get() + 1),
+            ),
+            Some(glib::Propagation::Stop)
+        );
+        assert_eq!(
+            dispatches.get(),
+            2,
+            "releasing Space must allow the next physical press to dispatch again"
+        );
+        latch.borrow_mut().release();
+
+        // Negative control: explicitly focusing Settings search must still let Space type.
+        let content = window.child().unwrap();
+        let search = descendants_with_class(&content, "okp-settings-search")
+            .into_iter()
+            .next()
+            .expect("Settings search entry exists");
+        assert!(
+            search.grab_focus(),
+            "Settings search entry remains focusable"
+        );
+        settle_main_loop(10);
+        assert!(
+            focus_owns_space(&window),
+            "focused Settings search entry must own Space for typing"
+        );
+        assert_eq!(
+            handle_player_space(
+                &window,
+                &latch,
+                gdk::Key::space,
+                gdk::ModifierType::empty(),
+                || dispatches.set(dispatches.get() + 1),
+            ),
+            Some(glib::Propagation::Proceed)
+        );
+        assert_eq!(
+            dispatches.get(),
+            2,
+            "Space while Settings search is focused must not dispatch Play/Pause"
+        );
+
+        // Warm reopen: closing Settings while search was focused and reopening it must
+        // restore focus to navigation so Space dispatches Play/Pause again.
+        window.set_visible(false);
+        settle_main_loop(10);
+        open_settings_window(&parent, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(20);
+        assert!(
+            !focus_owns_space(&window),
+            "reopening Settings must not leave focus stuck inside the search entry"
+        );
+        assert_eq!(
+            handle_player_space(
+                &window,
+                &latch,
+                gdk::Key::space,
+                gdk::ModifierType::empty(),
+                || dispatches.set(dispatches.get() + 1),
+            ),
+            Some(glib::Propagation::Stop)
+        );
+        assert_eq!(dispatches.get(), 3);
+
+        window.destroy();
+        parent.destroy();
+    });
 }
 
 #[test]
