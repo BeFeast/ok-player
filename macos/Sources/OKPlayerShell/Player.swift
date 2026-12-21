@@ -102,6 +102,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let commands = PlayerCommands()
     lazy var settings = PlayerSettings(updateDefaults: verification == nil && !smoke ? .standard : nil)
     var feedback: FeedbackPanel?
+    var feedbackGeneration: UInt64 = 0
+    private var feedbackTimer: Timer?
     var openURLPanel: OpenURLPanel?
     var goToTimePanel: GoToTimePanel?
     var clipExportPanel: ClipExportPanel?
@@ -398,6 +400,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             application(NSApp, open: [verification.fixture])
         }
         self.client = client
+        if rememberWindow {
+            feedbackTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+                DispatchQueue.main.async { self?.checkFeedbackReleases() }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                self?.checkFeedbackReleases()
+            }
+        }
         connectViewing(sessionConfig)
         if verification == nil && !smoke {
             MainActor.assumeIsolated { cadenceProbe = PlaybackCadenceProbe.startIfRequested(app: self) }
@@ -1072,6 +1082,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Close, then destroy the render context, then free the session.
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
+        feedbackTimer?.invalidate()
+        feedbackTimer = nil
         statusLayer.query = nil
         statusLayer.refresh()
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)

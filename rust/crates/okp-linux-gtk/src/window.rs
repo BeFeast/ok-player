@@ -889,6 +889,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     // primary window first, then release the payload once the media engine is ready. This keeps
     // playback from starting behind an unmapped or transparent toplevel on GNOME/Wayland.
     window.present();
+    if env::var_os("OKP_SKIP_UPDATE_CHECK").is_none() {
+        crate::feedback::install_notices(&window, &state, &status_toast);
+    }
     // A download run offers to install itself; an installed or updated run replaces the stock
     // legacy launcher icon (#1332).
     crate::appimage_install::migrate_launcher_icons_on_startup();

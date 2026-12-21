@@ -266,6 +266,19 @@ final class FeedbackPanelTests: XCTestCase {
             return try handler(shown, fixed)
         }
 
+        private var seen: [FeedbackProgress] = []
+        var displayed: [FeedbackProgress] {
+            lock.lock()
+            defer { lock.unlock() }
+            return seen
+        }
+
+        func releasesSeen(_ shown: [FeedbackProgress]) throws {
+            lock.lock()
+            defer { lock.unlock() }
+            seen.append(contentsOf: shown)
+        }
+
         func forget(issue: UInt64) throws {
             lock.lock(); forgetCalls.append(issue); lock.unlock()
         }
@@ -478,7 +491,7 @@ final class FeedbackPanelTests: XCTestCase {
         // 1) Refresh runs off main thread -> transitions to Available in 1.2.3.
         service.refreshHandler = { _ in available }
         try XCTUnwrap(findButton("Refresh #17")).performClick(nil)
-        spinUntil { panel.history == [available] }
+        spinUntil { panel.history == [available] && service.displayed == [available] }
         XCTAssertFalse(service.sawMainThreadOnNetwork)
         XCTAssertNotNil(findButton("Yes, fixed #17"))
         XCTAssertNotNil(findButton("Still broken #17"))
@@ -497,6 +510,7 @@ final class FeedbackPanelTests: XCTestCase {
         }
         try XCTUnwrap(findButton("Still broken #17")).performClick(nil)
         spinUntil { panel.history == [returned] }
+        XCTAssertEqual(service.displayed, [available])
         XCTAssertNil(findButton("Yes, fixed #17"))
 
         // 4) Remove while a Refresh is in flight forgets locally and discards the late reply.

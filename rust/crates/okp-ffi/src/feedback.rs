@@ -61,6 +61,41 @@ pub unsafe extern "C" fn okp_feedback_submit(
     }
 }
 
+/// Check for unannounced releases off the UI thread. Returns only public progress fields.
+///
+/// # Safety
+/// Directory is a valid NUL-terminated UTF-8 string. Free with okp_feedback_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_feedback_release_notices(
+    directory: *const c_char,
+    test_port: u16,
+) -> *mut c_char {
+    output(
+        unsafe { input(directory) }
+            .and_then(|dir| outbox(dir, test_port).release_notices())
+            .map(|items| json!(items)),
+    )
+}
+
+/// Acknowledge a displayed list of release revisions on this device.
+///
+/// # Safety
+/// Both inputs are NUL-terminated UTF-8 strings. Free with okp_feedback_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_feedback_releases_seen(
+    directory: *const c_char,
+    test_port: u16,
+    shown: *const c_char,
+) -> *mut c_char {
+    output((|| {
+        let dir = unsafe { input(directory) }?;
+        let items: Vec<Progress> = serde_json::from_str(unsafe { input(shown) }?)
+            .map_err(|_| "Invalid feedback status.")?;
+        outbox(dir, test_port).releases_seen(&items)?;
+        Ok(json!(true))
+    })())
+}
+
 /// Refresh an owned receipt by issue number. Blocks during the network request.
 ///
 /// # Safety

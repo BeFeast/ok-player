@@ -69,6 +69,10 @@ pub(super) struct Grant {
     ticket: String,
     created: u64,
     pub progress: Progress,
+    #[serde(default)]
+    checked_at: u64,
+    #[serde(default)]
+    seen_revision: u32,
 }
 
 fn now() -> u64 {
@@ -79,6 +83,10 @@ fn now() -> u64 {
 }
 
 impl Grant {
+    fn unseen(&self) -> bool {
+        self.progress.state == Stage::Available && self.progress.revision != self.seen_revision
+    }
+
     fn valid(&self, time: u64) -> bool {
         self.created > 0
             && self.created <= time
@@ -103,6 +111,14 @@ impl Grant {
 }
 
 impl State {
+    fn unseen_releases(&self) -> Vec<Progress> {
+        self.history
+            .iter()
+            .filter(|g| g.unseen())
+            .map(|g| g.progress.clone())
+            .collect()
+    }
+
     pub(super) fn prune_history(&mut self) {
         let time = now();
         self.history
@@ -121,6 +137,8 @@ impl State {
             report_id,
             ticket: ticket.as_str().unwrap_or_default().to_owned(),
             created: now(),
+            checked_at: 0,
+            seen_revision: 0,
             progress: Progress {
                 issue_number: receipt.issue_number,
                 state: Stage::Received,
@@ -154,7 +172,78 @@ impl State {
 }
 
 impl Outbox {
-    /// Read only on explicit refresh. Opening a draft never contacts the service.
+    /// Check at most three saved receipts per half hour, oldest check first.
+    /// Reserve the batch before I/O so rapid activations, offline launches and
+    /// concurrent windows cannot generate a burst. Never submit a pending draft.
+    pub fn release_notices(&self) -> Result<Vec<Progress>, &'static str> {
+        // A player that has never sent feedback needs no state or lock file.
+        if !self.path.try_exists().map_err(|_| super::LOCAL_ERROR)? {
+            return Ok(Vec::new());
+        }
+        let batch = {
+            let _lock = self.lock()?;
+            let mut state = self.read()?;
+            if state.draft.is_some() || state.history.is_empty() {
+                return Ok(Vec::new());
+            }
+            let time = now();
+            if state
+                .history
+                .iter()
+                .any(|g| g.checked_at <= time && time - g.checked_at < 1800)
+            {
+                return Ok(state.unseen_releases());
+            }
+            let mut grants: Vec<_> = state
+                .history
+                .iter_mut()
+                .filter(|g| g.progress.state != Stage::Verified)
+                .collect();
+            grants.sort_by_key(|g| g.checked_at);
+            let batch: Vec<_> = grants
+                .into_iter()
+                .take(3)
+                .map(|g| {
+                    g.checked_at = time;
+                    g.progress.issue_number
+                })
+                .collect();
+            if batch.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.save(&state)?;
+            batch
+        };
+        for issue in batch {
+            // Each request rechecks local ownership before and after network I/O.
+            // An error keeps the previous progress and never answers a report.
+            let _ = self.refresh_progress(issue);
+        }
+        Ok(self.read()?.unseen_releases())
+    }
+
+    /// Only the foreground presenter can acknowledge what it actually showed.
+    /// Forget, a newer release or a concurrent answer must win over a late ack.
+    pub fn releases_seen(&self, shown: &[Progress]) -> Result<(), &'static str> {
+        if !shown.iter().any(|p| p.state == Stage::Available) {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut state = self.read()?;
+        let mut changed = false;
+        for grant in &mut state.history {
+            if grant.unseen() && shown.contains(&grant.progress) {
+                grant.seen_revision = grant.progress.revision;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&state)?;
+        }
+        Ok(())
+    }
+
+    /// Explicit refresh bypasses the automatic check interval.
     pub fn refresh_progress(&self, issue: u64) -> Result<Progress, &'static str> {
         self.progress(issue, None)
     }
@@ -271,4 +360,54 @@ pub(super) fn read_grants<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<
         .take(MAX_GRANTS)
         .filter_map(|row| serde_json::from_value(row).ok())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_checks_rotate_after_an_outage_without_touching_verified_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let outbox = Outbox::loopback(dir.path(), listener.local_addr().unwrap().port());
+        drop(listener);
+        let mut state = State::default();
+        for issue in 1..=5 {
+            state.history.push(Grant {
+                report_id: Uuid::new_v4(),
+                ticket: "b".repeat(64),
+                created: now(),
+                progress: Progress {
+                    issue_number: issue,
+                    state: if issue == 1 {
+                        Stage::Verified
+                    } else {
+                        Stage::Received
+                    },
+                    revision: if issue == 1 { 3 } else { 0 },
+                    version: (issue == 1).then(|| "1.2.3".to_owned()),
+                },
+                checked_at: 0,
+                seen_revision: 0,
+            });
+        }
+        outbox.save(&state).unwrap();
+        assert!(outbox.release_notices().unwrap().is_empty());
+        let mut state = outbox.read().unwrap();
+        assert_eq!(
+            state.history.iter().filter(|g| g.checked_at != 0).count(),
+            3
+        );
+        assert_eq!(state.history[0].checked_at, 0);
+        assert_eq!(state.history[4].checked_at, 0);
+        for grant in &mut state.history {
+            grant.checked_at = grant.checked_at.saturating_sub(1801);
+        }
+        outbox.save(&state).unwrap();
+        assert!(outbox.release_notices().unwrap().is_empty());
+        let current = outbox.read().unwrap();
+        assert_eq!(current.history[0].checked_at, 0);
+        assert!(current.history[4].checked_at > 0);
+    }
 }

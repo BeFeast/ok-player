@@ -18,8 +18,34 @@ extension FeedbackReport.Metadata {
     }
 }
 
+private func markFeedbackSeen(_ items: [FeedbackProgress], service: any FeedbackService) {
+    guard items.contains(where: { $0.state == .available }) else { return }
+    DispatchQueue.global(qos: .utility).async { try? service.releasesSeen(items) }
+}
+
 @MainActor
 extension PlayerApp {
+    private var canShowFeedbackNotice: Bool {
+        !closing && !shuttingDown && !smoke && verification == nil &&
+        NSApp.isActive && window?.isKeyWindow == true && window?.attachedSheet == nil &&
+        client?.store.privateSession == false && statusLayer.display.allowsToast &&
+        statusLayer.toast.text == nil
+    }
+
+    func checkFeedbackReleases() {
+        guard canShowFeedbackNotice else { return }
+        let generation = feedbackGeneration
+        let service = FeedbackClient(directory: SessionConfig.forApp().configDir)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let items = try? service.releaseNotices(), !items.isEmpty else { return }
+            DispatchQueue.main.async {
+                guard let self, self.canShowFeedbackNotice, self.feedbackGeneration == generation else { return }
+                self.statusLayer.show(toast: "A fix is ready to test. Open Send Feedback → My Feedback.")
+                markFeedbackSeen(items, service: service)
+            }
+        }
+    }
+
     func showFeedback() {
         guard let window, window.attachedSheet == nil else { return }
         let port: UInt16
@@ -37,9 +63,11 @@ extension PlayerApp {
         let client = FeedbackClient(directory: directory, testPort: port)
         do {
             let panel = FeedbackPanel(app: self, client: client, form: try client.form())
+            feedbackGeneration &+= 1
             feedback = panel
             window.beginSheet(panel.window) { [weak self] _ in self?.feedback = nil }
             panel.window.makeFirstResponder(panel.descriptionView)
+            markFeedbackSeen(panel.history, service: client)
         } catch {
             let alert = NSAlert()
             alert.messageText = "Feedback is unavailable"
@@ -452,6 +480,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
                 status.stringValue = Self.changedMessage
             } else {
                 history[index] = updated
+                markFeedbackSeen([updated], service: service)
                 status.stringValue = "Updated: \(Self.formatProgress(updated))"
             }
         case .failure(let error):

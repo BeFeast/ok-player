@@ -101,6 +101,7 @@ protocol FeedbackService: Sendable {
     func refresh(issue: UInt64) throws -> FeedbackProgress
     func answer(_ shown: FeedbackProgress, fixed: Bool) throws -> FeedbackProgress
     func forget(issue: UInt64) throws
+    func releasesSeen(_ shown: [FeedbackProgress]) throws
 }
 
 // Keep the throwing work off the UI queue. Only a saved draft needs a new
@@ -169,6 +170,17 @@ struct FeedbackClient: FeedbackService, Sendable {
         let data = try encoder.encode(Submission(token: token, report: report))
         let input = String(decoding: data, as: UTF8.self)
         return try decode(okp_feedback_submit(directory, testPort, input))
+    }
+
+    func releaseNotices() throws -> [FeedbackProgress] {
+        try decode(okp_feedback_release_notices(directory, testPort))
+    }
+
+    func releasesSeen(_ shown: [FeedbackProgress]) throws {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let input = String(decoding: try encoder.encode(shown), as: UTF8.self)
+        let _: Bool = try decode(okp_feedback_releases_seen(directory, testPort, input))
     }
 
     func refresh(issue: UInt64) throws -> FeedbackProgress {

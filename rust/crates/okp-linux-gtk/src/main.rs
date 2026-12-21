@@ -433,6 +433,7 @@ struct PlayerState {
     /// A frame is ready but page thumbnail fetching has first claim on the poster.
     deferred_url_poster: bool,
     feedback_window: glib::WeakRef<gtk::Window>,
+    feedback_generation: u64,
     linux_update: LinuxUpdateSession,
     signed_appimage: Option<Rc<signed_appimage::AppImageUpdates>>,
     linux_update_views: Vec<LinuxUpdateView>,

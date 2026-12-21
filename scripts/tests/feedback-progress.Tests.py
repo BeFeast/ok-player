@@ -62,12 +62,19 @@ def verify(library, directory):
             issue = c.c_uint64(17)
             assert call("form")["value"]["history"] == [initial]
             assert "error" in call("refresh", c.c_uint64(18))
-            assert call("refresh", issue) == {"value": available}
+            assert call("release_notices") == {"value": [available]}
+            # A hidden window has not presented anything. Reopening recovers
+            # the notice without another request or a new receipt.
+            assert call("release_notices") == {"value": [available]}
+            notices = c.c_char_p(json.dumps([available]).encode())
+            assert call("releases_seen", notices) == {"value": True}
+            assert call("release_notices") == {"value": []}
             shown = c.c_char_p(json.dumps(available).encode())
             assert call("answer", shown, c.c_bool(False)) == {"value": returned}
             assert "error" in call("answer", shown, c.c_bool(True))
             assert "error" in call("refresh", issue)
             assert call("form")["value"]["history"] == []
+            assert call("release_notices") == {"value": []}
             assert ticket not in file.read_text() and report_id not in file.read_text()
             assert not (Path(directory) / "feedback.json").exists()
             assert calls == [dict(action="status"),

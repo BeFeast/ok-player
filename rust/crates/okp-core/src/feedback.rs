@@ -28,7 +28,7 @@ const MAX_SCREENSHOT: usize = oklabs_feedback_wire::MAX_IMAGE;
 const MAX_STATE: u64 = 56 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-pub const PRIVACY: &str = "Your description, app and OS details are public in the issue tracker. All screenshots appear in one public PNG. Name, installation ID, diagnostics and video stay private. Video may contain audio and metadata. Attaching it does not authorize analysis.";
+pub const PRIVACY: &str = "Your description, app and OS details are public in the issue tracker. All screenshots appear in one public PNG. Name, installation ID, diagnostics and video stay private. Video may contain audio and metadata. Attaching it does not authorize analysis. While active, the app checks saved receipts for fixes. Forget a receipt to stop its checks.";
 const UNCERTAIN: &str =
     "Delivery could not be confirmed. Check the OK Player issue tracker before retrying.";
 const LOCAL_ERROR: &str = "Could not save or read feedback on this device.";
@@ -920,6 +920,82 @@ mod tests {
 
     const AVAILABLE: &str =
         r#"{"issue_number":17,"revision":2,"state":"available","version":"1.0-beta"}"#;
+
+    #[test]
+    fn release_notice_survives_reopen_and_only_acknowledges_the_displayed_revision() {
+        let (port, requests, worker) = fixture(vec![
+            ("201 Created", PRIVATE_RECEIPT),
+            ("200 OK", AVAILABLE),
+            (
+                "200 OK",
+                r#"{"issue_number":17,"revision":3,"state":"returned","version":"1.0-beta"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"issue_number":17,"revision":4,"state":"available","version":"1.1"}"#,
+            ),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        assert!(outbox.release_notices().unwrap().is_empty());
+        assert!(!outbox.path.exists());
+        outbox.submit(None, report()).unwrap();
+        let shown = outbox.release_notices().unwrap();
+        assert_eq!(
+            shown,
+            vec![serde_json::from_str::<Progress>(AVAILABLE).unwrap()]
+        );
+        let reopened = Outbox::loopback(dir.path(), port);
+        assert_eq!(reopened.release_notices().unwrap(), shown);
+        reopened.releases_seen(&shown).unwrap();
+        assert!(outbox.release_notices().unwrap().is_empty());
+        assert_eq!(
+            outbox.answer(&shown[0], false).unwrap().state,
+            Stage::Returned
+        );
+        assert!(outbox.release_notices().unwrap().is_empty());
+        let next = reopened.refresh_progress(17).unwrap();
+        outbox.releases_seen(&shown).unwrap();
+        assert_eq!(outbox.release_notices().unwrap(), vec![next]);
+        outbox.forget_receipt(17).unwrap();
+        assert!(reopened.release_notices().unwrap().is_empty());
+        worker.join().unwrap();
+        assert_eq!(requests.try_iter().count(), 4);
+    }
+
+    #[test]
+    fn release_checks_back_off_on_failure_and_leave_pending_reports_alone() {
+        let (port, requests, worker) = fixture(vec![
+            ("201 Created", PRIVATE_RECEIPT),
+            ("503 Service Unavailable", "{}"),
+            (
+                "200 OK",
+                r#"{"issue_number":17,"revision":1,"state":"in-progress"}"#,
+            ),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        outbox.submit(None, report()).unwrap();
+        assert!(outbox.release_notices().unwrap().is_empty());
+        assert!(outbox.release_notices().unwrap().is_empty());
+        assert_eq!(outbox.form().unwrap().history[0].state, Stage::Received);
+        assert_eq!(
+            outbox.refresh_progress(17).unwrap().state,
+            Stage::InProgress
+        );
+        worker.join().unwrap();
+        assert_eq!(requests.try_iter().count(), 3);
+        let mut saved = outbox.read().unwrap();
+        saved.draft = Some(Draft {
+            token: Uuid::new_v4(),
+            report: report(),
+            message: "offline".into(),
+        });
+        outbox.save(&saved).unwrap();
+        let before = std::fs::read(&outbox.path).unwrap();
+        assert!(outbox.release_notices().unwrap().is_empty());
+        assert_eq!(std::fs::read(&outbox.path).unwrap(), before);
+    }
 
     #[test]
     fn conflicting_receipt_warns_without_retrying_or_replacing_private_access() {

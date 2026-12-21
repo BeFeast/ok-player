@@ -263,6 +263,7 @@ impl MyFeedbackSection {
                         .status
                         .set_text(&format!("Updated: {}", format_progress(&updated)));
                     section.rebuild();
+                    mark_seen(section.outbox.clone(), vec![updated]);
                 }
                 RequestOutcome::Error(message) => {
                     section.status.set_text(message);
@@ -347,6 +348,79 @@ pub(super) fn report_metadata(
     }
 }
 
+// Let the core reserve the network budget. The timer only tries while the
+// player is active and releases the window and player on shutdown.
+pub(super) fn install_notices(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<RefCell<PlayerState>>,
+    toast: &Rc<StatusToast>,
+) {
+    let window = window.downgrade();
+    let state = Rc::downgrade(state);
+    let toast = Rc::downgrade(toast);
+    let mut last = None::<Instant>;
+    glib::timeout_add_local(Duration::from_secs(5), move || {
+        let (Some(window), Some(state), Some(toast)) =
+            (window.upgrade(), state.upgrade(), toast.upgrade())
+        else {
+            return glib::ControlFlow::Break;
+        };
+        if !window.is_active() || last.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+            return glib::ControlFlow::Continue;
+        }
+        let player = state.borrow();
+        if player.private_session || player.feedback_window.upgrade().is_some() {
+            return glib::ControlFlow::Continue;
+        }
+        let Some(dir) = player
+            .settings
+            .path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        else {
+            return glib::ControlFlow::Continue;
+        };
+        last = Some(Instant::now());
+        let generation = player.feedback_generation;
+        let outbox = Arc::new(Outbox::new(dir));
+        let worker = outbox.clone();
+        drop(player);
+        let window = window.downgrade();
+        glib::spawn_future_local(async move {
+            let Ok(Ok(items)) = gtk::gio::spawn_blocking(move || worker.release_notices()).await
+            else {
+                return;
+            };
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let player = state.borrow();
+            if window.is_active()
+                && !player.private_session
+                && generation == player.feedback_generation
+            {
+                show_release_notice(&toast, outbox, items);
+            }
+        });
+        glib::ControlFlow::Continue
+    });
+}
+
+fn show_release_notice(toast: &StatusToast, outbox: Arc<Outbox>, items: Vec<Progress>) {
+    if !toast.widget().reveals_child() && !items.is_empty() {
+        toast.show_notice("A fix is ready to test. Open Send Feedback → My Feedback.");
+        mark_seen(outbox, items);
+    }
+}
+
+fn mark_seen(outbox: Arc<Outbox>, items: Vec<Progress>) {
+    if items.iter().any(|item| item.state == Stage::Available) {
+        glib::spawn_future_local(async move {
+            let _ = gtk::gio::spawn_blocking(move || outbox.releases_seen(&items)).await;
+        });
+    }
+}
+
 pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerState>>) {
     if let Some(window) = state.borrow().feedback_window.upgrade() {
         window.present();
@@ -399,7 +473,11 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         .default_width(520)
         .build();
     window_frame::native_title(&window);
-    state.borrow().feedback_window.set(Some(&window));
+    {
+        let mut player = state.borrow_mut();
+        player.feedback_window.set(Some(&window));
+        player.feedback_generation = player.feedback_generation.wrapping_add(1);
+    }
     apply_settings_window_theme(&window, appearance);
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -450,6 +528,8 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
     link.set_halign(gtk::Align::Start);
     link.set_visible(false);
     body.append(&link);
+    let displayed = form.history.clone();
+    let displayed_outbox = outbox.clone();
     let my_feedback = MyFeedbackSection::new(outbox.clone(), form.history, status.clone());
     body.append(&my_feedback.root);
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -651,6 +731,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         }
     });
     window.present();
+    mark_seen(displayed_outbox, displayed);
     text.grab_focus();
 }
 
@@ -704,6 +785,29 @@ mod tests {
             revision,
             version: version.map(str::to_owned),
         }
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn release_toast_keeps_other_notices_and_shows_no_report_details() {
+        crate::tests::on_gtk_thread(|| {
+            let dir = okp_test_fixtures::unique_temp_dir("feedback-release");
+            let outbox = Arc::new(Outbox::loopback(dir.path(), 1));
+            let toast = StatusToast::new();
+            let release = sample_progress(17, Stage::Available, 2, Some("1.2.3"));
+            show_release_notice(&toast, outbox.clone(), vec![]);
+            assert!(!toast.widget().reveals_child());
+            toast.show_notice("Already showing");
+            show_release_notice(&toast, outbox.clone(), vec![release.clone()]);
+            assert_eq!(toast.label.text().as_str(), "Already showing");
+            let clear = StatusToast::new();
+            show_release_notice(&clear, outbox, vec![release]);
+            assert!(clear.widget().reveals_child());
+            assert_eq!(
+                clear.label.text().as_str(),
+                "A fix is ready to test. Open Send Feedback → My Feedback."
+            );
+        });
     }
 
     #[test]
