@@ -106,14 +106,24 @@ pub const fn use_wayland_dmabuf_output(vaapi_display_initializes: bool) -> bool 
 /// Hyprland renders the grandchild `dmabuf-wayland` subsurface beneath GTK's
 /// content origin black while audio advances, whereas the native Wayland/EGL
 /// render plane (still hardware VA-API decoded on the GPU) presents frames
-/// reliably at both integer and fractional scales. `OKP_WAYLAND_DMABUF`
-/// (`0`/`1`, `false`/`true`) can override the compositor policy for testing.
+/// reliably at both integer and fractional scales.
+///
+/// KWin (KDE Plasma) is kept off the DMA-BUF plane as well: with that output mpv
+/// hands the compositor a YUV buffer and KWin does the YUV-to-RGB conversion. The
+/// Wayland image description carries primaries and transfer but no matrix or
+/// range, so on some launches KWin converts a BT.709 clip with the BT.601 default
+/// and the whole picture turns red (#772). On the OpenGL render API mpv converts
+/// the frame itself with the tagged matrix and the compositor only receives RGB.
+///
+/// `OKP_WAYLAND_DMABUF` (`0`/`1`, `false`/`true`) can override the compositor
+/// policy for testing.
 #[must_use]
 pub fn use_wayland_dmabuf_output_for_compositor(
     vaapi_display_initializes: bool,
     current_desktop: Option<&str>,
     session_desktop: Option<&str>,
     hyprland_signature_present: bool,
+    kde_full_session: bool,
     env_override: Option<&str>,
 ) -> bool {
     if !use_wayland_dmabuf_output(vaapi_display_initializes) {
@@ -127,16 +137,26 @@ pub fn use_wayland_dmabuf_output_for_compositor(
             return false;
         }
     }
-    let mentions_hyprland = [current_desktop, session_desktop]
-        .into_iter()
-        .flatten()
-        .any(|value| {
-            value
-                .split(':')
-                .any(|part| part.trim().eq_ignore_ascii_case("hyprland"))
-        });
-    !(hyprland_signature_present || mentions_hyprland)
+    let mentions = |names: &[&str]| {
+        [current_desktop, session_desktop]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                value.split(':').any(|part| {
+                    let part = part.trim();
+                    names.iter().any(|name| part.eq_ignore_ascii_case(name))
+                })
+            })
+    };
+    let hyprland = hyprland_signature_present || mentions(&["hyprland"]);
+    let kwin = kde_full_session || mentions(&KWIN_DESKTOP_NAMES);
+    !(hyprland || kwin)
 }
+
+/// `XDG_CURRENT_DESKTOP` / `XDG_SESSION_DESKTOP` entries that mean KWin composites
+/// the session: `KDE` from Plasma, the session names Plasma's Wayland session files
+/// use, and `KWin` for a bare KWin session.
+const KWIN_DESKTOP_NAMES: [&str; 4] = ["kde", "plasma", "plasmawayland", "kwin"];
 
 /// OpenGL `GL_RENDERER` strings that name CPU rasterizers (Mesa llvmpipe,
 /// softpipe or swrast, SwiftShader). Playback through libmpv's OpenGL VO on
@@ -349,12 +369,14 @@ mod tests {
             Some("Hyprland"),
             None,
             false,
+            false,
             None,
         ));
         assert!(!use_wayland_dmabuf_output_for_compositor(
             true,
             None,
             Some("hyprland"),
+            false,
             false,
             None,
         ));
@@ -363,12 +385,14 @@ mod tests {
             Some("wlroots"),
             None,
             true,
+            false,
             None,
         ));
         assert!(use_wayland_dmabuf_output_for_compositor(
             true,
             Some("GNOME"),
             Some("gnome"),
+            false,
             false,
             None,
         ));
@@ -377,12 +401,14 @@ mod tests {
             Some("Hyprland"),
             None,
             true,
+            false,
             Some("1"),
         ));
         assert!(!use_wayland_dmabuf_output_for_compositor(
             true,
             Some("GNOME"),
             None,
+            false,
             false,
             Some("0"),
         ));
@@ -391,7 +417,60 @@ mod tests {
             Some("GNOME"),
             None,
             false,
+            false,
             Some("1"),
+        ));
+    }
+
+    #[test]
+    #[test]
+    fn wayland_dmabuf_output_is_disabled_on_kwin_unless_overridden() {
+        // Plasma's own desktop names, in either variable, any case, inside a list.
+        for (current, session) in [
+            (Some("KDE"), None),
+            (None, Some("KDE")),
+            (None, Some("plasma")),
+            (None, Some("plasmawayland")),
+            (Some("KWin"), None),
+            (Some("ubuntu:KDE"), None),
+        ] {
+            assert!(
+                !use_wayland_dmabuf_output_for_compositor(
+                    true, current, session, false, false, None
+                ),
+                "KWin must get RGB from mpv, not a YUV plane: {current:?} / {session:?}"
+            );
+        }
+        // KDE_FULL_SESSION alone is enough when the desktop variables are missing.
+        assert!(!use_wayland_dmabuf_output_for_compositor(
+            true, None, None, false, true, None,
+        ));
+        // Names that merely contain the letters do not match.
+        assert!(use_wayland_dmabuf_output_for_compositor(
+            true,
+            Some("kdesktop-like"),
+            Some("gnome"),
+            false,
+            false,
+            None,
+        ));
+        // The testing override still forces the DMA-BUF plane on KWin.
+        assert!(use_wayland_dmabuf_output_for_compositor(
+            true,
+            Some("KDE"),
+            Some("plasma"),
+            false,
+            true,
+            Some("1"),
+        ));
+        // And GNOME keeps zero-copy DMA-BUF output.
+        assert!(use_wayland_dmabuf_output_for_compositor(
+            true,
+            Some("GNOME"),
+            Some("gnome"),
+            false,
+            false,
+            None,
         ));
     }
 

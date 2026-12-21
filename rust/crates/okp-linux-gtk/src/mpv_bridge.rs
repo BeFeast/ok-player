@@ -711,12 +711,14 @@ fn start_native_mpv(
     let session_desktop = env::var("XDG_SESSION_DESKTOP").ok();
     let hyprland_signature =
         env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|value| !value.is_empty());
+    let kde_full_session = env::var_os("KDE_FULL_SESSION").is_some_and(|value| !value.is_empty());
     let dmabuf_override = env::var("OKP_WAYLAND_DMABUF").ok();
     let use_dmabuf = okp_core::linux_renderer::use_wayland_dmabuf_output_for_compositor(
         vaapi.is_usable(),
         current_desktop.as_deref(),
         session_desktop.as_deref(),
         hyprland_signature,
+        kde_full_session,
         dmabuf_override.as_deref(),
     );
     match vaapi {
