@@ -348,10 +348,11 @@ final class PlayerWindowControllerTests: XCTestCase {
 
         // Exercise AppKit hit testing and both halves of the click. Do not
         // pump the run loop between mouseUp and the session assertion (#1204).
-        try drag(from: center, through: [], dispatchThroughWindow: true)
+        XCTAssertTrue(window.contentView?.hitTest(center) === video)
+        try drag(from: center, through: [], clickCount: 1)
         XCTAssertEqual(rules.releases, [1])
         XCTAssertEqual(fullscreenToggles, 0)
-        try drag(from: center, through: [], dispatchThroughWindow: true, clickCount: 2)
+        try drag(from: center, through: [], clickCount: 2)
         XCTAssertEqual(rules.releases, [1, 2])
         XCTAssertEqual(fullscreenToggles, 1)
     }
