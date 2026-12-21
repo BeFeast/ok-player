@@ -470,6 +470,14 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             self?.pointerLeft()
             self?.closeVolume()
         })
+        // A shell failure shows or clears the card with no session event, so the
+        // clocks, Play and seeking follow the card itself (#1155).
+        windowObservers.append(center.addObserver(forName: StatusOverlay.cardVisibilityChanged,
+                                                  object: nil, queue: nil) { [weak self] note in
+            guard let self, !self.suspended,
+                  let status = note.object as? StatusOverlay, status.superview === self.superview else { return }
+            self.refresh()
+        })
     }
 
     func handleWindowInput(_ event: NSEvent) -> Bool {
