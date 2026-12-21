@@ -450,6 +450,29 @@ impl PosterShelf {
         }
     }
 
+    #[cfg(test)]
+    fn is_suspended(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .suspended
+    }
+
+    #[cfg(test)]
+    fn resolve_active_media_poster_for_playback(
+        &self,
+        items: &[HistoryItem],
+        current_file: Option<&Path>,
+        current_url: Option<&str>,
+        _private_session: bool,
+    ) -> Option<String> {
+        items
+            .iter()
+            .find(|item| item.source().is_current(current_file, current_url))
+            .and_then(|item| lookup_cached_poster_in_dir(&self.dir, item))
+    }
+
     /// Resolve one row to a poster path if the cache already holds one, enqueuing bounded
     /// generation for a missing local-video poster. URL posters are captured from successful
     /// playback and are lookup-only here: rendering History never resolves or downloads the
@@ -586,6 +609,71 @@ static POSTER_SHELF: OnceLock<PosterShelf> = OnceLock::new();
 
 fn poster_shelf() -> &'static PosterShelf {
     POSTER_SHELF.get_or_init(|| PosterShelf::production(poster_cache_dir()))
+}
+
+/// Lookup-only poster check for the active playback surface. Never initializes or resumes
+/// the idle `PosterShelf` worker and never enqueues ffmpeg generation (#1090).
+pub(crate) fn lookup_cached_poster(item: &HistoryItem) -> Option<String> {
+    lookup_cached_poster_in_dir(&poster_cache_dir(), item)
+}
+
+fn lookup_cached_poster_in_dir(dir: &Path, item: &HistoryItem) -> Option<String> {
+    if let Some(existing) = item.poster_path.as_deref()
+        && is_nonempty_file(Path::new(existing))
+    {
+        return Some(existing.to_owned());
+    }
+
+    if let Some(fixture) = poster_fixture_dir()
+        && let Some(stem) = Path::new(&item.path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+    {
+        for ext in ["jpg", "png", "webp"] {
+            let candidate = fixture.join(format!("{stem}.{ext}"));
+            if is_nonempty_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    if let PlaylistItem::Url(url) = item.source() {
+        let poster = dir.join(format!("{}.jpg", url_poster_cache_key(&url)));
+        if is_nonempty_file(&poster) {
+            return Some(poster.to_string_lossy().into_owned());
+        }
+        return None;
+    }
+
+    let PlaylistItem::Local(media_path) = item.source() else {
+        return None;
+    };
+    let source = classify_source(&media_path.to_string_lossy());
+    if source == PosterSource::Audio {
+        return resolve_audio_poster(dir, &media_path, false);
+    }
+    if source != PosterSource::LocalVideo {
+        return None;
+    }
+    let metadata = fs::metadata(&media_path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let (modified_secs, modified_nanos) = modified_parts(&metadata);
+    let key = poster_cache_key(&item.path, metadata.len(), modified_secs, modified_nanos);
+    let poster = dir.join(format!("{key}{POSTER_SUFFIX}.jpg"));
+    if is_nonempty_file(&poster) {
+        return Some(poster.to_string_lossy().into_owned());
+    }
+    let sentinel = dir.join(format!("{key}.none"));
+    if sentinel.is_file() {
+        return None;
+    }
+    EARLIER_POSTER_SUFFIXES
+        .iter()
+        .map(|suffix| dir.join(format!("{key}{suffix}.jpg")))
+        .find(|earlier| is_nonempty_file(earlier))
+        .map(|earlier| earlier.to_string_lossy().into_owned())
 }
 
 /// Fill the rows' posters from the cache and enqueue any missing generations. The single entry
@@ -1346,6 +1434,53 @@ mod tests {
         assert!(
             cancel_seen.load(Ordering::Relaxed),
             "the in-flight processor observes the cancellation signal"
+        );
+    }
+
+    #[test]
+    fn playback_poster_lookup_does_not_resume_suspended_shelf_or_enqueue_generation() {
+        let dir = unique_dir("playback-suspended");
+        let active = dir.join("active.mkv");
+        let other = dir.join("other.mkv");
+        touch(&active, b"fake video bytes");
+        touch(&other, b"other video bytes");
+
+        let (shelf, processed) = recording_shelf(dir.clone());
+        shelf.suspend();
+        assert!(shelf.is_suspended());
+
+        let mut items = vec![
+            video_item(&active.to_string_lossy(), 600.0),
+            video_item(&other.to_string_lossy(), 600.0),
+        ];
+        let poster =
+            shelf.resolve_active_media_poster_for_playback(&items, Some(&active), None, false);
+        assert_eq!(poster, None);
+        assert!(
+            shelf.is_suspended(),
+            "playback poll must keep the idle poster shelf suspended"
+        );
+        assert!(
+            processed.recv_timeout(Duration::from_millis(100)).is_err(),
+            "playback poll must not enqueue background poster generation"
+        );
+
+        // Cache hit is still returned while suspended, without resuming generation.
+        let cached = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&active)));
+        touch(&cached, b"sharp jpeg");
+        let poster =
+            shelf.resolve_active_media_poster_for_playback(&items, Some(&active), None, false);
+        assert_eq!(poster.as_deref(), cached.to_str());
+        assert!(shelf.is_suspended());
+        assert!(processed.recv_timeout(Duration::from_millis(100)).is_err());
+
+        // Negative control: resuming and projecting on idle DOES enqueue missing posters.
+        shelf.resume();
+        shelf.project(&mut items, false);
+        assert_eq!(
+            processed.recv_timeout(Duration::from_secs(1)),
+            Ok(other),
+            "idle projection must still enqueue missing posters once resumed"
         );
     }
 }
