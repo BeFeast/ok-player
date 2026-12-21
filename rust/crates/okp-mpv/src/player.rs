@@ -2606,7 +2606,7 @@ impl Mpv {
 
     /// Move subtitles without waiting for the core while the host lays out its controls.
     pub fn set_subtitle_position_async(&self, position: f64) -> Result<(), MpvError> {
-        self.command_async(&["no-osd", "set", "sub-pos", &position.to_string()])
+        self.set_double_async("sub-pos", position.clamp(0.0, 100.0))
     }
 
     /// Apply one curated subtitle appearance preset live. The shell supplies the trusted option
@@ -5909,6 +5909,48 @@ mod tests {
             (mpv.observed_subtitle_scale() - 1.35).abs() < 0.005,
             "expected observed subtitle scale near 1.35, got {}",
             mpv.observed_subtitle_scale()
+        );
+    }
+
+    #[test]
+    fn set_subtitle_position_async_updates_and_clamps_sub_pos() {
+        let mut mpv = Mpv::new().expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.set_subtitle_position_async(82.5)
+            .expect("async subtitle position update should queue");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 82.5).abs() >= 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let observed = mpv.subtitle_position().ok().flatten();
+        assert!(
+            observed.is_some_and(|pos| (pos - 82.5).abs() < 0.01),
+            "expected subtitle position near 82.5, got {observed:?}"
+        );
+
+        mpv.set_subtitle_position_async(125.0)
+            .expect("async clamped subtitle position update should queue");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 82.5).abs() < 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let clamped = mpv.subtitle_position().ok().flatten();
+        assert!(
+            clamped.is_some_and(|pos| (pos - 100.0).abs() < 0.01),
+            "expected out-of-range subtitle position to clamp to 100.0, got {clamped:?}"
         );
     }
 

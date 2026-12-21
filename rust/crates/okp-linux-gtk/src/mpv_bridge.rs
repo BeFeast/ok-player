@@ -1994,6 +1994,7 @@ pub(crate) fn connect_state_poll(
     let last_poll_started = Cell::new(None);
     // Edges libmpv does not announce through its update callback (#1277).
     let mut redraw_edges = VideoRedrawEdges::default();
+    let mut playback_poster_cache = PlaybackPosterCache::default();
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let recorder = state.borrow().presentation_recorder.clone();
         let started_ns = recorder.as_ref().map(|recorder| {
@@ -2187,25 +2188,28 @@ pub(crate) fn connect_state_poll(
                 docked_chapter.clone_from(&meta_display);
             }
 
-            let poster = if has_media {
-                let mut rows = state_ref.history.welcome_shelf(16);
-                if let okp_core::recents_shelf::WelcomeShelf::Items(ref mut items) = rows {
-                    thumbnails::project_posters(items, state_ref.private_session);
-                    items
-                        .iter()
-                        .find(|item| {
-                            item.source().is_current(
-                                state_ref.current_file.as_deref(),
-                                state_ref.current_url.as_deref(),
-                            )
-                        })
-                        .and_then(|item| item.poster_path.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let poster = playback_poster_cache.resolve(
+                has_media,
+                state_ref.source_generation,
+                thumbnails::posters_finished(),
+                poster_changed,
+                || {
+                    let rows = state_ref.history.welcome_shelf(16);
+                    if let okp_core::recents_shelf::WelcomeShelf::Items(items) = rows {
+                        items
+                            .iter()
+                            .find(|item| {
+                                item.source().is_current(
+                                    state_ref.current_file.as_deref(),
+                                    state_ref.current_url.as_deref(),
+                                )
+                            })
+                            .and_then(thumbnails::lookup_cached_poster)
+                    } else {
+                        None
+                    }
+                },
+            );
             docked_poster.clone_from(&poster);
             if *controls.media_thumb_path.borrow() != poster {
                 *controls.media_thumb_path.borrow_mut() = poster.clone();
@@ -2236,17 +2240,13 @@ pub(crate) fn connect_state_poll(
             };
             let base_position = state.borrow().settings.subtitle_position() as f64;
             let subtitle_position = okp_core::subtitle_lift::apply_to_position(base_position, lift);
-            let position_key = (subtitle_position * 1000.0).round() as i64;
-            if subtitle_position_snapshot.replace(Some(position_key)) != Some(position_key)
-                && let Some(mpv) = state.borrow().mpv.as_ref()
-            {
-                let subtitle_started_ns = recorder.as_ref().map(|_| monotonic_ns());
-                if let Err(error) = mpv.set_subtitle_position(subtitle_position) {
-                    eprintln!("Failed to position subtitles above playback chrome: {error}");
-                }
-                if let (Some(recorder), Some(started_ns)) = (&recorder, subtitle_started_ns) {
-                    recorder.record_slow_gtk_section("set-subtitle-position", started_ns);
-                }
+            if let Some(mpv) = state.borrow().mpv.as_ref() {
+                sync_playback_subtitle_position(
+                    mpv,
+                    &subtitle_position_snapshot,
+                    subtitle_position,
+                    recorder.as_deref(),
+                );
             }
         } else {
             subtitle_position_snapshot.set(None);
@@ -2446,6 +2446,63 @@ pub(crate) fn connect_state_poll(
 
         glib::ControlFlow::Continue
     });
+}
+
+/// Caches the active playback item's poster path across 200 ms state polls so
+/// steady playback does not re-stat the cache directory or wake the idle poster
+/// worker on every tick (#1090).
+#[derive(Default)]
+struct PlaybackPosterCache {
+    key: Option<(u64, u64)>,
+    poster: Option<String>,
+}
+
+impl PlaybackPosterCache {
+    fn resolve<F>(
+        &mut self,
+        has_media: bool,
+        source_generation: u64,
+        posters_finished: u64,
+        poster_changed: bool,
+        lookup: F,
+    ) -> Option<String>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        if !has_media {
+            self.key = None;
+            self.poster = None;
+            return None;
+        }
+        let next_key = (source_generation, posters_finished);
+        if poster_changed || self.key != Some(next_key) {
+            self.key = Some(next_key);
+            self.poster = lookup();
+        }
+        self.poster.clone()
+    }
+}
+
+/// Update `sub-pos` asynchronously when chrome lift or settings change, so an
+/// OSC auto-hide transition never blocks the GTK main thread waiting on libmpv's
+/// core lock (#1090).
+fn sync_playback_subtitle_position(
+    mpv: &Mpv,
+    subtitle_position_snapshot: &Cell<Option<i64>>,
+    subtitle_position: f64,
+    recorder: Option<&PresentationRecorder>,
+) {
+    let position_key = (subtitle_position * 1000.0).round() as i64;
+    if subtitle_position_snapshot.replace(Some(position_key)) == Some(position_key) {
+        return;
+    }
+    let subtitle_started_ns = recorder.map(|_| monotonic_ns());
+    if let Err(error) = mpv.set_subtitle_position_async(subtitle_position) {
+        eprintln!("Failed to position subtitles above playback chrome: {error}");
+    }
+    if let (Some(recorder), Some(started_ns)) = (recorder, subtitle_started_ns) {
+        recorder.record_slow_gtk_section("set-subtitle-position", started_ns);
+    }
 }
 
 fn sync_native_video_background(
@@ -3417,5 +3474,104 @@ mod native_engine_start_tests {
 
         fs::write(dir.path().join("renderD128"), b"render").expect("write renderD128");
         assert!(accessible_dri_render_device_exists(dir.path()));
+    }
+
+    #[test]
+    fn playback_poster_cache_avoids_repeated_lookups_during_steady_playback() {
+        let mut cache = PlaybackPosterCache::default();
+        let mut lookups = 0usize;
+
+        let first = cache.resolve(true, 1, 0, false, || {
+            lookups += 1;
+            Some("/cache/poster-a.jpg".to_owned())
+        });
+        assert_eq!(first.as_deref(), Some("/cache/poster-a.jpg"));
+        assert_eq!(lookups, 1);
+
+        // Steady-state 200 ms polls with unchanged source and poster counter do zero I/O.
+        for _ in 0..20 {
+            let repeated = cache.resolve(true, 1, 0, false, || {
+                lookups += 1;
+                Some("/cache/unexpected.jpg".to_owned())
+            });
+            assert_eq!(repeated.as_deref(), Some("/cache/poster-a.jpg"));
+        }
+        assert_eq!(lookups, 1);
+
+        // URL poster arrival or background poster completion invalidates the cache.
+        let updated = cache.resolve(true, 1, 0, true, || {
+            lookups += 1;
+            Some("/cache/poster-a-ready.jpg".to_owned())
+        });
+        assert_eq!(updated.as_deref(), Some("/cache/poster-a-ready.jpg"));
+        assert_eq!(lookups, 2);
+
+        let after_finish = cache.resolve(true, 1, 1, false, || {
+            lookups += 1;
+            Some("/cache/poster-a-sharp.jpg".to_owned())
+        });
+        assert_eq!(after_finish.as_deref(), Some("/cache/poster-a-sharp.jpg"));
+        assert_eq!(lookups, 3);
+
+        // Source switch and return to idle both invalidate the cache.
+        let next_source = cache.resolve(true, 2, 1, false, || {
+            lookups += 1;
+            None
+        });
+        assert_eq!(next_source, None);
+        assert_eq!(lookups, 4);
+
+        let idle = cache.resolve(false, 2, 1, false, || {
+            lookups += 1;
+            Some("/cache/unused.jpg".to_owned())
+        });
+        assert_eq!(idle, None);
+        assert_eq!(lookups, 4);
+    }
+
+    #[test]
+    fn sync_playback_subtitle_position_updates_mpv_asynchronously_on_chrome_edges() {
+        let mut mpv = Mpv::new().expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        let snapshot = Cell::new(None);
+
+        // Chrome revealed lifts subtitles above the OSC.
+        sync_playback_subtitle_position(&mpv, &snapshot, 88.0, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 88.0).abs() >= 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            mpv.subtitle_position()
+                .ok()
+                .flatten()
+                .is_some_and(|pos| (pos - 88.0).abs() < 0.01)
+        );
+
+        // Chrome auto-hide restores baseline without blocking the main thread.
+        sync_playback_subtitle_position(&mpv, &snapshot, 100.0, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 100.0).abs() >= 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            mpv.subtitle_position()
+                .ok()
+                .flatten()
+                .is_some_and(|pos| (pos - 100.0).abs() < 0.01)
+        );
+        assert_eq!(snapshot.get(), Some(100_000));
     }
 }
