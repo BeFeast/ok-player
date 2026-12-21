@@ -6649,6 +6649,43 @@ fn a_failed_restart_recovers_by_re_checking_and_the_button_says_so() {
     );
 }
 
+/// Skip a failed restart, then "Install anyway" on the resumed process: the
+/// download it enters holds no payload, so the shell must re-discover (a check
+/// has to be allowed again) rather than report the payload missing (#722).
+#[test]
+fn install_anyway_on_a_resumed_process_re_discovers_instead_of_failing() {
+    let session = LinuxUpdateSession::resumed(InstallKind::AppImage, Some("99.0.0".to_owned()));
+    let state = Rc::new(RefCell::new(PlayerState {
+        linux_update: session,
+        ..PlayerState::default()
+    }));
+    state
+        .borrow_mut()
+        .linux_update
+        .lifecycle
+        .skip_offer()
+        .expect("the failed restart can be skipped");
+    let restored = state
+        .borrow_mut()
+        .linux_update
+        .lifecycle
+        .install_anyway()
+        .expect("install anyway is accepted")
+        .clone();
+    assert!(continues_without_the_user(&restored));
+
+    assert!(settle_for_rediscovery(&state), "no payload: re-discover");
+    assert!(
+        state
+            .borrow_mut()
+            .linux_update
+            .lifecycle
+            .start_check()
+            .is_ok(),
+        "a check must be possible, not a dead-end Downloading state"
+    );
+}
+
 /// A press does exactly what the projection said it would. The shell drives on
 /// only a step already in flight; a state that offers the user its own control
 /// is left for the user to take. So "Install anyway" over a payload the skip
