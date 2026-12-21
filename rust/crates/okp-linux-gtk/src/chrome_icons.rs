@@ -393,10 +393,7 @@ mod tests {
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
 
-            let app = gtk::Application::builder()
-                .flags(gio::ApplicationFlags::NON_UNIQUE)
-                .build();
-            app.register(None::<&gio::Cancellable>).unwrap();
+            let app = crate::tests::test_application();
             let window = gtk::ApplicationWindow::builder()
                 .application(&app)
                 .default_width(640)

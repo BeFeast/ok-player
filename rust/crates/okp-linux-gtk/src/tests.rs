@@ -504,10 +504,7 @@ fn player_space_capture_precedes_button_activation_and_preserves_editors() {
 fn settings_initial_focus_allows_held_space_and_preserves_search_typing() {
     on_gtk_thread(|| {
         let _css = AppStylesheet::install();
-        let app = gtk::Application::builder()
-            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let app = test_application();
         let parent = gtk::ApplicationWindow::builder().application(&app).build();
         let root = tempfile::tempdir().unwrap();
         let state = Rc::new(RefCell::new(PlayerState {
@@ -1941,10 +1938,7 @@ fn media_info_command_uses_the_companion_window_entry_point() {
 #[ignore = "requires GTK on Wayland or X11"]
 fn long_lived_surfaces_share_non_modal_single_instance_window_semantics() {
     on_gtk_thread(|| {
-        let app = gtk::Application::builder()
-            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let app = test_application();
         let parent = gtk::ApplicationWindow::builder().application(&app).build();
         let state = Rc::new(RefCell::new(PlayerState::default()));
         for kind in [
@@ -9994,10 +9988,7 @@ pub(crate) fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send +
 fn companion_frames_leave_the_content_clickable_and_reserve_wayland_shadows() {
     on_gtk_thread(|| {
         let _css = AppStylesheet::install();
-        let app = gtk::Application::builder()
-            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let app = test_application();
         let parent = gtk::ApplicationWindow::builder().application(&app).build();
         let root = tempfile::tempdir().unwrap();
         let state = Rc::new(RefCell::new(PlayerState {
@@ -11924,12 +11915,28 @@ fn up_next_rows_keep_icon_and_title_in_one_column_whatever_the_lane_shows() {
     });
 }
 
+/// A registered application for the windows of one display-backed test. Each has its own id:
+/// two applications without one export the same object path, so with a session bus present
+/// the second could not register.
+pub(crate) fn test_application() -> gtk::Application {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let app = gtk::Application::builder()
+        .application_id(format!(
+            "{APP_APPLICATION_ID}.Test{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    app
+}
+
 /// The player stylesheet on the test display for as long as the guard lives, so a
 /// display-backed test can lay widgets out under it without leaking it into the next test.
-struct AppStylesheet(gtk::CssProvider);
+pub(crate) struct AppStylesheet(gtk::CssProvider);
 
 impl AppStylesheet {
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         let provider = gtk::CssProvider::new();
         provider.load_from_data(&css::stylesheet());
         gtk::style_context_add_provider_for_display(
@@ -12526,10 +12533,7 @@ fn osc_media_info_button_opens_media_information_for_youtube_playback_and_stays_
     on_gtk_thread(|| {
         register_chrome_icons();
         let _css = AppStylesheet::install();
-        let app = gtk::Application::builder()
-            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let app = test_application();
         let window = gtk::ApplicationWindow::builder()
             .application(&app)
             .default_width(1000)
