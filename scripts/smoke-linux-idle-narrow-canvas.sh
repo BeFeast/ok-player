@@ -46,12 +46,10 @@ IDLE_PLANES=(
   recents-more-0
 )
 
-# Geometry of the Home card grid below the hero, from history_view.rs (HOME_CARD_GAP). The
-# cards share a row (cover_card_tile), so the check works out from the width the cards were
-# given how many columns the shelf has room for, which is the difference between a shelf that
-# uses its width and one that abandons it. The fixture puts four rows in the grid behind the
-# hero row.
-RECENT_GAP=16
+# Geometry of the Home Continue card grid below the lead, from home_view.rs
+# (column_spacing=2; each card carries 6px internal hover padding). The fixture puts four
+# rows in the grid behind the lead row.
+RECENT_GAP=2
 WELCOME_ITEM_LIMIT=4
 
 # The narrowest window a portrait clip can legitimately produce on hardware this player

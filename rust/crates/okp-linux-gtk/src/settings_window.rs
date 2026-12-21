@@ -124,6 +124,10 @@ impl SettingsPageBuilder {
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),
                 ));
+                page.append(&settings_jellyfin_section(
+                    Rc::clone(&self.state),
+                    Rc::clone(&self.status_toast),
+                ));
                 page.append(&settings_replay_cache_section(
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),
@@ -260,7 +264,14 @@ pub(crate) fn open_settings_window_at_page(
     title.add_css_class("okp-settings-titlebar-label");
     title.set_xalign(0.0);
     titlebar.append(&title);
-    root.append(&titlebar);
+    // A desktop that frames windows itself already gives Settings a titlebar with its
+    // buttons; a second row of the same buttons below it reads as a doubled frame.
+    let desktop_framed = window_frame::desktop_draws_window_buttons();
+    if desktop_framed {
+        window.add_css_class("is-desktop-framed");
+    } else {
+        root.append(&titlebar);
+    }
 
     let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     body.add_css_class("okp-settings-body");
@@ -297,19 +308,51 @@ pub(crate) fn open_settings_window_at_page(
     });
     let (rail, search) = settings_nav_rail(&stack, initial_page, Rc::clone(&page_builder));
     connect_settings_search_shortcut(&window, &search);
+    if desktop_framed {
+        let heading = gtk::Label::new(Some("Settings"));
+        heading.add_css_class("okp-settings-rail-heading");
+        heading.set_xalign(0.0);
+        rail.prepend(&heading);
+    }
     let rail_frame = settings_nav_rail_frame(rail, max_body_height.get());
     body.append(&rail_frame);
 
-    stack.set_size_request(SETTINGS_CONTENT_WIDTH, -1);
+    // The page keeps no minimum width of its own: in a narrow tile the rail folds into the
+    // page picker above it and the page takes the window's width.
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.set_hexpand(true);
+    let picker = settings_page_picker(&stack, initial_page, Rc::clone(&page_builder));
+    picker.set_visible(false);
+    column.append(&picker);
     stack.set_hexpand(true);
     stack.set_vexpand(false);
-    body.append(&stack);
+    column.append(&stack);
+    body.append(&column);
     root.append(&body);
+    connect_settings_rail_fold(&window, &rail_frame, &picker, &stack);
 
     let window_overlay = gtk::Overlay::new();
     window_overlay.set_child(Some(&root));
-    window_overlay.add_overlay(&captionless_window_drag_layer(&window));
-    window_overlay.add_overlay(&settings_window_controls(&window));
+    if desktop_framed {
+        // Without its own close button the window still closes from the keyboard. Bubble
+        // phase leaves Escape to a focused search entry first.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Bubble);
+        let escape_window = window.downgrade();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            if key == gdk::Key::Escape && modifiers.is_empty() {
+                if let Some(window) = escape_window.upgrade() {
+                    window.close();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+    } else {
+        window_overlay.add_overlay(&captionless_window_drag_layer(&window));
+        window_overlay.add_overlay(&settings_window_controls(&window));
+    }
     // The titlebar controls include transparent padding right up to the
     // corners. Keep that padding from swallowing a resize gesture.
     add_companion_window_resize_zones(&window_overlay, &window);
@@ -369,9 +412,7 @@ pub(crate) fn resolve_live_appearance(
         _ => match env::var("OKP_IDLE_THEME").ok().as_deref() {
             Some("light") => false,
             Some("dark") => true,
-            _ => gtk::Settings::default()
-                .map(|settings| settings.is_gtk_application_prefer_dark_theme())
-                .unwrap_or(false),
+            _ => gtk_or_portal_dark_theme(),
         },
     };
     if let Some(override_palette) = env_palette_override() {
@@ -423,7 +464,19 @@ pub(crate) fn resolve_live_appearance(
             okp_core::settings::AppearancePalette::Auto => settings.resolve_appearance(system_dark),
         };
     }
-    let resolved = settings.resolve_appearance(system_dark);
+    let effective_dark = match settings_theme_override()
+        .or_else(|| match env::var("OKP_IDLE_THEME").ok().as_deref() {
+            Some("light") => Some(AppearanceTheme::Light),
+            Some("dark") => Some(AppearanceTheme::Dark),
+            _ => None,
+        })
+        .unwrap_or_else(|| settings.appearance_theme())
+    {
+        AppearanceTheme::Light => false,
+        AppearanceTheme::Dark => true,
+        AppearanceTheme::Auto => system_dark,
+    };
+    let resolved = settings.resolve_appearance(effective_dark);
     if settings.appearance_palette() == okp_core::settings::AppearancePalette::BeFeast
         && let Some(theme_override) = settings_theme_override()
     {
@@ -521,23 +574,154 @@ fn settings_theme_override() -> Option<AppearanceTheme> {
 }
 
 pub(crate) fn watch_system_settings_theme(window: &gtk::Window, state: Rc<RefCell<PlayerState>>) {
-    let Some(settings) = gtk::Settings::default() else {
-        return;
-    };
-    let weak_window = window.downgrade();
-    let color_state = Rc::clone(&state);
-    settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
-        if let Some(window) = weak_window.upgrade() {
-            apply_appearance_everywhere(&color_state, Some(&window));
-        }
-    });
+    if let Some(settings) = gtk::Settings::default() {
+        let weak_window = window.downgrade();
+        let color_state = Rc::clone(&state);
+        settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
+            if let Some(window) = weak_window.upgrade() {
+                apply_appearance_everywhere(&color_state, Some(&window));
+            }
+        });
 
-    let weak_window = window.downgrade();
-    settings.connect_gtk_theme_name_notify(move |_| {
-        if let Some(window) = weak_window.upgrade() {
-            apply_appearance_everywhere(&state, Some(&window));
+        let weak_window = window.downgrade();
+        let theme_state = Rc::clone(&state);
+        settings.connect_gtk_theme_name_notify(move |_| {
+            if let Some(window) = weak_window.upgrade() {
+                apply_appearance_everywhere(&theme_state, Some(&window));
+            }
+        });
+    }
+    ensure_portal_color_scheme_watcher(window, state);
+}
+
+static PORTAL_DARK_SCHEME: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-2);
+
+fn query_portal_color_scheme_once() -> Option<bool> {
+    let conn = zbus::blocking::Connection::session().ok()?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Settings"),
+            "ReadOne",
+            &("org.freedesktop.appearance", "color-scheme"),
+        )
+        .ok()?;
+    let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+    let code = u32::try_from(&val).ok()?;
+    match code {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+fn gtk_or_portal_dark_theme() -> bool {
+    if gtk::Settings::default()
+        .map(|settings| settings.is_gtk_application_prefer_dark_theme())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if env::var_os("OKP_GTK_THEME_PREVIEW").is_some() {
+        return false;
+    }
+    let cached = PORTAL_DARK_SCHEME.load(std::sync::atomic::Ordering::Acquire);
+    let known = if cached == -2 {
+        let probed = query_portal_color_scheme_once();
+        let encoded = match probed {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        };
+        let _ = PORTAL_DARK_SCHEME.compare_exchange(
+            -2,
+            encoded,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+        probed
+    } else {
+        match cached {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
         }
+    };
+    known.unwrap_or(false)
+}
+
+fn ensure_portal_color_scheme_watcher(window: &gtk::Window, state: Rc<RefCell<PlayerState>>) {
+    use std::sync::{Mutex, OnceLock};
+    type ThemeListener = Box<dyn Fn() + Send + 'static>;
+    static LISTENERS: OnceLock<Mutex<Vec<ThemeListener>>> = OnceLock::new();
+
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    {
+        let weak_window = window.downgrade();
+        let weak_state = state;
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let Some(win) = weak_window.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            while receiver.try_recv().is_ok() {
+                apply_appearance_everywhere(&weak_state, Some(&win));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    let listeners = LISTENERS.get_or_init(|| {
+        let list = Mutex::new(Vec::<ThemeListener>::new());
+        let _ = std::thread::Builder::new()
+            .name("okp-portal-theme".to_owned())
+            .spawn(move || {
+                let Ok(conn) = zbus::blocking::Connection::session() else {
+                    return;
+                };
+                let Ok(proxy) = zbus::blocking::Proxy::new(
+                    &conn,
+                    "org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.portal.Settings",
+                ) else {
+                    return;
+                };
+                let Ok(iter) = proxy.receive_signal("SettingChanged") else {
+                    return;
+                };
+                for msg in iter {
+                    let Ok((ns, key, val)) = msg
+                        .body()
+                        .deserialize::<(String, String, zbus::zvariant::OwnedValue)>()
+                    else {
+                        continue;
+                    };
+                    if ns == "org.freedesktop.appearance" && key == "color-scheme" {
+                        let code = u32::try_from(&val).unwrap_or(0);
+                        let encoded = match code {
+                            1 => 1,
+                            2 => 0,
+                            _ => -1,
+                        };
+                        PORTAL_DARK_SCHEME.store(encoded, std::sync::atomic::Ordering::Release);
+                        if let Some(list) = LISTENERS.get()
+                            && let Ok(guard) = list.lock()
+                        {
+                            for cb in guard.iter() {
+                                cb();
+                            }
+                        }
+                    }
+                }
+            });
+        list
     });
+    if let Ok(mut guard) = listeners.lock() {
+        guard.push(Box::new(move || {
+            let _ = sender.send(());
+        }));
+    }
 }
 
 pub(crate) fn normalized_settings_page(page: &str) -> Option<SettingsPage> {
@@ -737,7 +921,7 @@ pub(crate) fn settings_scroller<T: IsA<gtk::Widget>>(
     let scroller = gtk::ScrolledWindow::new();
     scroller.add_css_class("okp-settings-scroller");
     scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroller.set_min_content_width(SETTINGS_CONTENT_WIDTH);
+    scroller.set_min_content_width(0);
     scroller.set_max_content_width(-1);
     scroller.set_propagate_natural_width(false);
     scroller.set_max_content_height(max_content_height);
@@ -757,6 +941,9 @@ pub(crate) fn settings_nav_rail_frame(
     frame.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     frame.set_min_content_width(SETTINGS_RAIL_WIDTH);
     frame.set_max_content_width(SETTINGS_RAIL_WIDTH);
+    // The rail keeps its width; the page takes whatever the window has beyond it. (The
+    // search field inside asks to expand, which would otherwise split the extra width.)
+    frame.set_hexpand(false);
     frame.set_propagate_natural_width(false);
     frame.set_max_content_height(max_content_height);
     frame.set_propagate_natural_height(true);
@@ -870,7 +1057,200 @@ pub(crate) fn settings_nav_rail(
         .push((SettingsPage::About, about.clone()));
     append_settings_footer_band(&rail, &about, SettingsFooterSite::Rail);
 
+    // The picker of a narrow window and a deep link change the page too; the rail marks
+    // the page that is showing, whoever opened it.
+    let follow_buttons = Rc::clone(&buttons);
+    stack.connect_visible_child_name_notify(move |stack| {
+        let Some(name) = stack.visible_child_name() else {
+            return;
+        };
+        for (row_page, row) in follow_buttons.borrow().iter() {
+            if row_page.id() == name.as_str() {
+                row.add_css_class("is-selected");
+            } else {
+                row.remove_css_class("is-selected");
+            }
+        }
+    });
+
     (rail, search)
+}
+
+/// Below this width the navigation rail folds into a page picker above the page, as an
+/// Adwaita preferences window folds below 600 px. 640 is the width the shell folds its own
+/// top-bar tabs and the Library's collections at.
+pub(crate) const SETTINGS_RAIL_FOLD_WIDTH: i32 = 640;
+
+pub(crate) fn settings_rail_folds(window_width: i32) -> bool {
+    window_width > 0 && window_width < SETTINGS_RAIL_FOLD_WIDTH
+}
+
+/// Show the rail or the picker for the width the compositor gives the window.
+fn connect_settings_rail_fold(
+    window: &gtk::Window,
+    rail_frame: &gtk::ScrolledWindow,
+    picker: &gtk::Box,
+    stack: &gtk::Stack,
+) {
+    let apply = {
+        let window = window.downgrade();
+        let rail_frame = rail_frame.downgrade();
+        let picker = picker.downgrade();
+        let stack = stack.downgrade();
+        move |width: i32| {
+            let (Some(window), Some(rail_frame), Some(picker), Some(stack)) = (
+                window.upgrade(),
+                rail_frame.upgrade(),
+                picker.upgrade(),
+                stack.upgrade(),
+            ) else {
+                return;
+            };
+            let folds = settings_rail_folds(width);
+            rail_frame.set_visible(!folds);
+            picker.set_visible(folds);
+            if folds {
+                window.add_css_class("is-narrow");
+            } else {
+                window.remove_css_class("is-narrow");
+            }
+            reflow_settings_rows(stack.upcast_ref(), folds);
+        }
+    };
+    apply(window.default_width());
+    // Pages are built when first opened: a page opened in a narrow window reflows too.
+    let page_window = window.downgrade();
+    stack.connect_visible_child_notify(move |stack| {
+        if let (Some(window), Some(page)) = (page_window.upgrade(), stack.visible_child()) {
+            reflow_settings_rows(&page, window.has_css_class("is-narrow"));
+        }
+    });
+    let on_width = apply.clone();
+    window.connect_default_width_notify(move |window| on_width(window.default_width()));
+    window.connect_realize(move |window| {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        let last = Cell::new(-1);
+        let apply = apply.clone();
+        surface.connect_layout(move |_, width, _| {
+            if last.replace(width) != width {
+                let apply = apply.clone();
+                glib::idle_add_local_once(move || apply(width));
+            }
+        });
+    });
+}
+
+/// Whether a row of a Settings page stacks its parts in a narrow window. A label with a
+/// value and its controls beside it (Delay · 0 ms · -50 / +50 / Reset), or a row of
+/// action buttons, needs more than a 440 px column has; one above the other it fits. A
+/// label with a single control beside it (a switch, a button) keeps its row.
+pub(crate) fn settings_row_stacks_when_narrow(classes: &[&str], children: usize) -> bool {
+    if classes.contains(&"okp-settings-action-row") {
+        return children >= 2;
+    }
+    (classes.contains(&"okp-settings-row") || classes.contains(&"okp-shortcut-row"))
+        && children >= 3
+}
+
+fn reflow_settings_rows(root: &gtk::Widget, narrow: bool) {
+    if let Some(row) = root.downcast_ref::<gtk::Box>() {
+        let classes = row.css_classes();
+        let classes: Vec<&str> = classes.iter().map(|class| class.as_str()).collect();
+        let mut children = 0;
+        let mut child = row.first_child();
+        while let Some(current) = child {
+            children += 1;
+            child = current.next_sibling();
+        }
+        let stacked = row.has_css_class("okp-settings-row-stacked");
+        if narrow && !stacked && settings_row_stacks_when_narrow(&classes, children) {
+            row.set_orientation(gtk::Orientation::Vertical);
+            row.add_css_class("okp-settings-row-stacked");
+        } else if !narrow && stacked {
+            row.set_orientation(gtk::Orientation::Horizontal);
+            row.remove_css_class("okp-settings-row-stacked");
+        }
+    }
+    let mut child = root.first_child();
+    while let Some(current) = child {
+        child = current.next_sibling();
+        reflow_settings_rows(&current, narrow);
+    }
+}
+
+/// The narrow window's navigation: one menu button naming the open page, its menu the
+/// rail's pages in the rail's order.
+pub(crate) fn settings_page_picker(
+    stack: &gtk::Stack,
+    selected_page: SettingsPage,
+    page_builder: Rc<SettingsPageBuilder>,
+) -> gtk::Box {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bar.add_css_class("okp-settings-picker-bar");
+
+    let label = gtk::Label::new(Some(selected_page.title()));
+    label.add_css_class("okp-settings-picker-label");
+    label.set_xalign(0.0);
+    let face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    face.append(&label);
+    let chevron = gtk::Image::from_icon_name("okp-pan-down-symbolic");
+    chevron.set_pixel_size(12);
+    face.append(&chevron);
+    let picker = gtk::MenuButton::new();
+    picker.add_css_class("okp-settings-picker");
+    picker.set_has_frame(false);
+    picker.set_child(Some(&face));
+    picker.set_tooltip_text(Some("Settings pages"));
+    picker.update_property(&[gtk::accessible::Property::Label("Settings pages")]);
+
+    let popover = gtk::Popover::new();
+    popover.add_css_class("okp-browse-popover");
+    popover.set_has_arrow(false);
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    list.add_css_class("okp-topbar-menu");
+    let checks = Rc::new(RefCell::new(Vec::<(SettingsPage, gtk::Image)>::new()));
+    let pages = SETTINGS_RAIL_ORDER
+        .into_iter()
+        .chain(std::iter::once(SettingsPage::About));
+    for page in pages {
+        if page == SettingsPage::About {
+            list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        let (row, check) = crate::top_bar::menu_row(page.title(), "", true);
+        check.set_opacity(if page == selected_page { 1.0 } else { 0.0 });
+        checks.borrow_mut().push((page, check));
+        let row_stack = stack.clone();
+        let row_builder = Rc::clone(&page_builder);
+        let row_picker = picker.downgrade();
+        row.connect_clicked(move |_| {
+            row_builder.ensure_page(&row_stack, page);
+            row_stack.set_visible_child_name(page.id());
+            if let Some(picker) = row_picker.upgrade() {
+                picker.popdown();
+            }
+        });
+        list.append(&row);
+    }
+    popover.set_child(Some(&list));
+    picker.set_popover(Some(&popover));
+    bar.append(&picker);
+
+    // Whatever opens a page (the rail, search, a deep link) renames the picker.
+    stack.connect_visible_child_name_notify(move |stack| {
+        let Some(page) = stack
+            .visible_child_name()
+            .and_then(|name| normalized_settings_page(name.as_str()))
+        else {
+            return;
+        };
+        label.set_text(page.title());
+        for (row_page, check) in checks.borrow().iter() {
+            check.set_opacity(if *row_page == page { 1.0 } else { 0.0 });
+        }
+    });
+    bar
 }
 
 pub(crate) fn connect_settings_search_shortcut(window: &gtk::Window, search: &gtk::SearchEntry) {
@@ -1000,13 +1380,14 @@ pub(crate) fn draw_window_control_icon(
         color.blue().into(),
         color.alpha().into(),
     );
-    cr.set_line_width(1.0);
-    cr.set_line_cap(cairo::LineCap::Square);
+    cr.set_line_width(1.4);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
 
     match kind {
         WindowControlKind::Minimize => {
-            cr.move_to(1.0, 5.0);
-            cr.line_to(9.0, 5.0);
+            cr.move_to(1.5, 5.2);
+            cr.line_to(8.5, 5.2);
             let _ = cr.stroke();
         }
         WindowControlKind::Maximize => {
@@ -1014,15 +1395,14 @@ pub(crate) fn draw_window_control_icon(
             let _ = cr.stroke();
         }
         WindowControlKind::Restore => {
-            cr.rectangle(2.7, 1.5, 5.8, 5.8);
+            cr.rectangle(2.8, 1.5, 5.7, 5.7);
             let _ = cr.stroke();
-            cr.move_to(1.5, 2.8);
+            cr.move_to(1.5, 3.0);
             cr.line_to(1.5, 8.5);
-            cr.line_to(7.2, 8.5);
+            cr.line_to(7.0, 8.5);
             let _ = cr.stroke();
         }
         WindowControlKind::Close => {
-            cr.set_line_cap(cairo::LineCap::Round);
             cr.move_to(2.0, 2.0);
             cr.line_to(8.0, 8.0);
             cr.move_to(8.0, 2.0);

@@ -3,10 +3,10 @@
 use std::io;
 use std::process::{Child, Command};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How many times [`spawn`] retries a busy executable.
-const BUSY_RETRIES: u32 = 20;
+/// How long [`spawn`] keeps retrying a busy executable.
+const BUSY_WAIT: Duration = Duration::from_millis(800);
 /// The longest pause between two of those retries.
 const BUSY_MAX_DELAY: Duration = Duration::from_millis(50);
 
@@ -19,17 +19,27 @@ const BUSY_MAX_DELAY: Duration = Duration::from_millis(50);
 /// write descriptor until it execs, because close-on-exec closes it only then.
 /// A freshly installed managed `yt-dlp`, or a test's fake one, hits that
 /// window when other threads start processes at the same time (#1220). The
-/// descriptor goes away within milliseconds, so a short retry succeeds.
-/// Every other error returns at once.
+/// descriptor usually goes away within milliseconds, so a short retry
+/// succeeds. Every other error returns at once.
 pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    spawn_waiting(command, BUSY_WAIT)
+}
+
+/// [`spawn`] with its own bound on the wait for a busy executable.
+///
+/// On a loaded machine the child that inherited the write descriptor can wait
+/// for a CPU longer than [`spawn`]'s 0.8 s before it execs. Background work
+/// with a budget of its own, such as the warm-up right after an install
+/// (#1152), waits through that instead of giving up.
+pub fn spawn_waiting(command: &mut Command, busy_wait: Duration) -> io::Result<Child> {
+    let deadline = Instant::now() + busy_wait;
     let mut delay = Duration::from_millis(1);
-    let mut retries = 0;
     loop {
         match command.spawn() {
-            Err(error) if is_busy(&error) && retries < BUSY_RETRIES => {
-                thread::sleep(delay);
+            Err(error) if is_busy(&error) && Instant::now() < deadline => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(delay.min(left));
                 delay = (delay * 2).min(BUSY_MAX_DELAY);
-                retries += 1;
             }
             result => return result,
         }
@@ -55,7 +65,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
-    use std::time::Instant;
 
     fn script(dir: &Path) -> PathBuf {
         let path = dir.join("busy-script");
@@ -106,5 +115,25 @@ mod tests {
         let _writer = OpenOptions::new().append(true).open(&path).unwrap();
         let error = spawn(&mut Command::new(&path)).map(|_| ()).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ETXTBSY));
+    }
+
+    #[test]
+    fn a_longer_wait_outlasts_a_writer_that_spawn_gives_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path());
+        let writer = OpenOptions::new().append(true).open(&path).unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(BUSY_WAIT + Duration::from_millis(400));
+            drop(writer);
+        });
+        let started = Instant::now();
+        let mut child = spawn_waiting(
+            Command::new(&path).stdout(Stdio::null()),
+            Duration::from_secs(10),
+        )
+        .expect("the executable starts once the writer is gone");
+        assert!(child.wait().unwrap().success());
+        assert!(started.elapsed() > BUSY_WAIT);
+        release.join().unwrap();
     }
 }

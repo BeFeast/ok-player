@@ -16,6 +16,7 @@ const WORKERS: usize = 4;
 #[derive(Default)]
 pub(super) struct Visibility {
     show_adult: bool,
+    filter_movie_posters: bool,
     closed: bool,
     roots: Vec<Value>,
     forbidden: HashSet<Uuid>,
@@ -27,7 +28,9 @@ pub(super) struct Visibility {
 
 fn explicit(value: &str) -> bool {
     let text = value.trim();
-    text.eq_ignore_ascii_case("adult") || text.eq_ignore_ascii_case("xxx")
+    ["adult", "xxx", "nc-17", "erotica", "x", "pornography"]
+        .iter()
+        .any(|label| text.eq_ignore_ascii_case(label))
 }
 
 fn labelled(row: &Value) -> bool {
@@ -74,6 +77,7 @@ impl Visibility {
         }
         let mut policy = Self {
             show_adult,
+            filter_movie_posters: !show_adult,
             ..Self::default()
         };
         for raw in private_libraries {
@@ -176,6 +180,15 @@ impl Visibility {
 
     pub(super) fn restricted(&self) -> bool {
         self.closed || !self.forbidden.is_empty()
+    }
+
+    // Keep posters visible for ordinary cinema (including R-rated and unrated
+    // films) while still hiding artwork for explicitly adult-labelled titles.
+    pub(super) fn permits_poster(&self, row: &Value) -> bool {
+        if !self.filter_movie_posters || row["Type"] != "Movie" {
+            return true;
+        }
+        !labelled(row)
     }
 
     fn eligible(&self, row: &Value) -> bool {

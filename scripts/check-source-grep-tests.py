@@ -23,17 +23,21 @@ That last rule used to read "zero non-grep assertions", which a single
 `assert_eq!(2 + 2, 4);` was enough to satisfy. A comparison between constants is
 not evidence about an implementation.
 
-It is still satisfied by one assertion that *calls* anything outside
-TEXT_METHODS, whether or not the call has anything to do with the subject:
-`assert_eq!(Some(1).unwrap(), 1);` clears a test made entirely of source greps.
-That is the largest hole in this check and it is deliberate. Requiring the call
-to involve the fixture or a binding was measured against the real workspace and
-misclassifies two existing behavioural tests, which assert on production
-functions called with literal arguments and bind nothing:
+The call rule used to be satisfied by one assertion that called anything
+outside TEXT_METHODS: `assert_eq!(Some(1).unwrap(), 1);` cleared a test made
+entirely of source greps (#640). A call now counts only when it could run code
+of this workspace: a path or free call whose head is not the standard library
+(INERT_CALL_HEADS), or a method whose chain starts from a name that is neither
+the standard library nor a local bound without a call. `Some(1).unwrap()`,
+`1.max(2)`, `"a".to_uppercase()` and `std::env::current_dir()` no longer count.
+Names are not resolved, so a call to an undefined `made_up_name()` still
+counts; that is the remaining hole. Requiring the call to involve the fixture
+or a binding was measured and rejected: it misclassifies behavioural tests that
+call production functions with literal arguments and bind nothing,
 `assert_eq!(subtitle_style_label("Contrast"), "High contrast")` and
-`assert_eq!(player_command_registry().iter().filter(..).count(), 1)`. Trading
-those for a hole an author closes with one token is the wrong trade for a check
-whose purpose is to catch accidents.
+`assert_eq!(player_command_registry().iter().filter(..).count(), 1)`.
+Resolving names against the workspace's `fn` index was measured too and breaks
+the gate's fixture workspaces, which call production names they do not define.
 
 KNOWN FALSE POSITIVE, not fixed: source text handed to production code as a
 *receiver* is read as inspection, so `assert!(source.parse::<T>().is_ok())` is
@@ -112,6 +116,24 @@ TEXT_METHODS = {
     "lines", "chars", "bytes", "len", "count", "nth", "next", "trim",
     "to_string", "to_owned", "as_str", "is_empty", "iter", "collect",
 }
+# Path heads that name the standard library, its prelude constructors and its
+# primitive types. A call through one of them runs no code of this workspace:
+# `Some(1)`, `Box::new(2)`, `i32::max(1, 2)`, `std::env::current_dir()`. Without
+# this set, `assert_eq!(Some(1).unwrap(), 1);` beside a wall of source greps was
+# "a call" and cleared the whole test (#640).
+INERT_CALL_HEADS = {
+    "std", "core", "alloc",
+    "Some", "Ok", "Err", "Option", "Result", "Box", "Rc", "Arc", "Cell",
+    "RefCell", "Mutex", "RwLock", "String", "Vec", "VecDeque", "HashMap",
+    "HashSet", "BTreeMap", "BTreeSet", "Default", "From", "Into", "ToString",
+    "Iterator", "IntoIterator", "Path", "PathBuf", "Duration", "Cow",
+    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize",
+    "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+}
+# The leading `a::b::c` of a method chain, with an optional turbofish.
+PATH_HEAD = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*)(?:\s*::\s*(?:<[^()]*>|[A-Za-z_][A-Za-z0-9_]*))*"
+)
 
 
 def mask_literals(src: str) -> str:
@@ -403,8 +425,104 @@ def inspects_source_text(arg_mask: str, direct: set[str], derived: set[str]) -> 
     return False
 
 
+def bound_names(body_mask: str) -> set[str]:
+    """Every name a `let`, a tuple `let` or a `for` binds in the body."""
+    names: set[str] = set()
+    for m in LET_BINDING.finditer(body_mask):
+        names.add(m.group(1))
+    for m in LET_TUPLE.finditer(body_mask):
+        names.update(IDENT.findall(m.group(1)))
+    for m in FOR_BINDING.finditer(body_mask):
+        names.add(m.group(1))
+    return names - {"mut", "ref"}
+
+
+def receiver_root(arg_mask: str, dot: int) -> str:
+    """The expression a method chain starts from, read backwards from its `.`.
+
+    `Some(1).unwrap()` -> `Some(1)`, `recorder.steps().len()` -> `recorder`,
+    `"x".len()` (masked to blanks) -> ``, `(a, b).0.max()` -> `(a, b)`.
+    """
+    i = dot
+    start = dot
+    while True:
+        j = i - 1
+        while j >= 0 and arg_mask[j] in " \t\r\n?":
+            j -= 1
+        if j < 0:
+            return arg_mask[start:dot].strip()
+        if arg_mask[j] in ")]":
+            closer = arg_mask[j]
+            opener = "(" if closer == ")" else "["
+            depth, k = 0, j
+            while k >= 0:
+                if arg_mask[k] == closer:
+                    depth += 1
+                elif arg_mask[k] == opener:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k -= 1
+            if k < 0:
+                return arg_mask[start:dot].strip()
+            j = k - 1
+            # A call or an index: the callee or the indexed value precedes it.
+            while j >= 0 and arg_mask[j] in " \t":
+                j -= 1
+            if j < 0 or not (arg_mask[j].isalnum() or arg_mask[j] in "_>"):
+                start = k
+                i = k
+                if j >= 0 and arg_mask[j] == ".":
+                    i = j
+                    continue
+                return arg_mask[start:dot].strip()
+        # An identifier, a number or a `path::segment`, possibly turbofished.
+        while j >= 0 and (arg_mask[j].isalnum() or arg_mask[j] in "_:<>"):
+            j -= 1
+        start = j + 1
+        if j >= 0 and arg_mask[j] == ".":
+            i = j
+            continue
+        return arg_mask[start:dot].strip()
+
+
+def runs_workspace_code(
+    arg_mask: str, call: re.Match[str], inert_locals: set[str]
+) -> bool:
+    """Could this call run code of the workspace rather than only std on literals?
+
+    A path or free call counts unless its head is the standard library
+    (`Some(..)`, `Box::new(..)`, `i32::max(..)`, `std::env::current_dir()`). A
+    method call counts only when its chain starts from a name that is neither
+    inert nor a local bound without a call: `Some(1).unwrap()`, `"x".len()`,
+    `1.max(2)` and `n.max(2)` after `let n = 1;` run nothing of the subject.
+    A chain that starts from a call is decided by that call, which is matched
+    on its own.
+    """
+    head = call.group(1)
+    if head in TEXT_METHODS:
+        return False
+    before = arg_mask[: call.start()].rstrip(" \t\r\n")
+    if not before.endswith("."):
+        return head not in INERT_CALL_HEADS
+    root = receiver_root(arg_mask, len(before) - 1)
+    # A literal (blanked by the mask), a number, or a parenthesised / array
+    # expression: whatever calls it holds are matched on their own.
+    first = PATH_HEAD.match(root)
+    if not first:
+        return False
+    if root[first.end() :].lstrip().startswith("("):
+        return False  # the chain starts from a call, decided by that call
+    name = first.group(1)
+    return name not in INERT_CALL_HEADS and name not in inert_locals
+
+
 def is_behavioural_evidence(
-    arg_mask: str, direct: set[str], derived: set[str], production: set[str]
+    arg_mask: str,
+    direct: set[str],
+    derived: set[str],
+    production: set[str],
+    inert_locals: set[str] = frozenset(),
 ) -> bool:
     """Does this non-grep assertion show that code was actually executed?
 
@@ -431,7 +549,8 @@ def is_behavioural_evidence(
         # is being handed to production code.
         return True
     return any(
-        call.group(1) not in TEXT_METHODS for call in ANY_CALL.finditer(arg_mask)
+        runs_workspace_code(arg_mask, call, inert_locals)
+        for call in ANY_CALL.finditer(arg_mask)
     )
 
 
@@ -441,12 +560,15 @@ def classify(test: TestFn, seeds: set[str]) -> tuple[bool, int, int, bool]:
     uses_source = bool(INCLUDE_STR_MACRO.search(test.body_mask)) or bool(
         seeds & set(IDENT.findall(test.body_mask))
     )
+    inert_locals = bound_names(test.body_mask) - direct - derived - production
     grep_count = evidence_count = 0
     for _, arg_mask, is_macro in assertions(test.body, test.body_mask):
         if inspects_source_text(arg_mask, direct, derived):
             grep_count += 1
             continue
-        if not is_behavioural_evidence(arg_mask, direct, derived, production):
+        if not is_behavioural_evidence(
+            arg_mask, direct, derived, production, inert_locals
+        ):
             continue
         if not is_macro and not (
             set(IDENT.findall(arg_mask)) & (direct | derived | {"include_str"})

@@ -45,15 +45,15 @@ final class MusicVolumeTests: XCTestCase {
             } while Date() < until
             XCTAssertFalse(window.isVisible)
         }
-        func volumeSlider(_ view: NSView) -> VolumeSliderView? {
-            if let slider = view as? VolumeSliderView { return slider }
+        func find<T: NSView>(_ type: T.Type, in view: NSView, matching: (T) -> Bool = { _ in true }) -> T? {
+            if let match = view as? T, matching(match) { return match }
             for child in view.subviews {
-                if let slider = volumeSlider(child) { return slider }
+                if let match = find(type, in: child, matching: matching) { return match }
             }
             return nil
         }
         settle()
-        let slider = try XCTUnwrap(volumeSlider(root))
+        let slider = try XCTUnwrap(find(VolumeSliderView.self, in: root))
         XCTAssertEqual(slider.accessibilityRole(), .slider)
         XCTAssertEqual(slider.accessibilityValue() as? String, "37%")
         XCTAssertTrue(slider.onThemedSurface)
@@ -65,8 +65,12 @@ final class MusicVolumeTests: XCTestCase {
         settle()
         XCTAssertTrue(slider.accessibilityPerformDecrement())
         XCTAssertEqual(changes, [38, 37])
-        try XCTUnwrap(bar.controls["music.mute"]?.activate)()
+        let speaker = try XCTUnwrap(find(NSButton.self, in: root) { $0.accessibilityLabel() == "Mute" })
+        XCTAssertFalse(speaker.refusesFirstResponder)
+        speaker.performClick(nil)
         settle()
+        XCTAssertEqual(speaker.accessibilityLabel(), "Unmute")
+        XCTAssertEqual(speaker.accessibilityValueDescription(), "Muted, 37%")
         XCTAssertTrue(chrome.muted)
         XCTAssertEqual(chrome.level, 37)
         XCTAssertEqual(slider.volume?.muted, true)
@@ -81,7 +85,7 @@ final class MusicVolumeTests: XCTestCase {
         XCTAssertEqual(changes, [38, 37, 100])
         XCTAssertEqual(slider.volume?.level, 100)
 
-        for width: CGFloat in [800, 620, 440, 390] {
+        for width: CGFloat in [800, 620, 440, 390, 340] {
             window.setContentSize(NSSize(width: width, height: 480))
             settle()
             let mute = try XCTUnwrap(bar.controls["music.mute"])
@@ -96,7 +100,33 @@ final class MusicVolumeTests: XCTestCase {
             XCTAssertEqual(chrome.level, 100)
             XCTAssertNotNil(entry.activate)
         }
-        XCTAssertEqual(changes, [38, 37, 100])
+        let field = try XCTUnwrap(find(VolumeReadoutField.self, in: root))
+        XCTAssertTrue(field.showsValue)
+        XCTAssertEqual(field.unit.stringValue, "%")
+        try XCTUnwrap(bar.controls["music.percent"]?.activate)()
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("37%", replacementRange: editor.selectedRange())
+        XCTAssertEqual(editor.string, "37")
+        XCTAssertTrue(field.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        settle()
+        XCTAssertNil(field.currentEditor())
+        XCTAssertEqual(changes, [38, 37, 100, 37])
+        try XCTUnwrap(bar.controls["music.mute"]?.activate)()
+        for section in [PlayerSection.library, .history, .home] {
+            chrome.selected = section
+            settle()
+            XCTAssertEqual(field.stringValue, "37")
+            XCTAssertTrue(chrome.muted)
+            XCTAssertNotNil(bar.controls["music.mute"]?.activate)
+        }
+        try XCTUnwrap(bar.controls["music.mute"]?.activate)()
+        XCTAssertFalse(chrome.muted)
+        XCTAssertEqual(chrome.level, 37)
+        chrome.updatePlayback(SessionSnapshot(volume: 63.5, mute: true), title: nil)
+        settle()
+        XCTAssertEqual(field.stringValue, "63.5")
+        XCTAssertTrue(chrome.muted)
+        XCTAssertEqual(changes, [38, 37, 100, 37])
         XCTAssertTrue(session.track === song)
         XCTAssertEqual(session.position, 41)
     }

@@ -1763,6 +1763,40 @@ fn one_unrelated_assertion_does_not_launder_a_source_grep() {
     );
 }
 
+/// The #640 shape: a call into the standard library on literals runs nothing
+/// of the subject, so it must not clear the source greps beside it either.
+const CALL_LAUNDERED_SOURCE_GREP_TEST: &str = r#"
+#[test]
+fn renderer_environment_is_selected_before_gtk_initialization() {
+    let source = include_str!("main.rs");
+    assert_eq!(Some(1).unwrap(), 1);
+    assert!(source.contains("configure_linux_renderer_environment();"));
+    assert!(source.contains("VelopackApp::build()"));
+    assert!(source.contains("gtk::init()"));
+}
+"#;
+
+#[test]
+fn one_unrelated_call_does_not_launder_a_source_grep() {
+    let workspace = Workspace::new("okp-gate-call-laundered");
+    workspace.write_tests(CALL_LAUNDERED_SOURCE_GREP_TEST);
+    workspace.write_allowlist("# empty\n");
+
+    let output = workspace.check();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "assert_eq!(Some(1).unwrap(), 1) runs nothing of the subject and must not \
+         clear a test made of source greps:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("renderer_environment_is_selected_before_gtk_initialization"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn laundering_an_allowlisted_test_does_not_turn_its_ledger_entry_stale() {
     let workspace = Workspace::new("okp-gate-ledger-drain");

@@ -86,10 +86,14 @@ fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, F
             .ok_or(Failure::InvalidReply)?
             .clone();
         policy.prepare(server, &rows)?;
-        for row in rows.drain(..) {
+        for mut row in rows.drain(..) {
             let id = Uuid::parse_str(field(&row, "Id")?).map_err(|_| Failure::InvalidReply)?;
             if !chunk.contains(&id) || !policy.permits(&row) || row["IsFolder"] == true {
                 return Err(Failure::Denied);
+            }
+            if !policy.permits_poster(&row) {
+                row["ImageTags"] = Value::Null;
+                row["BackdropImageTags"] = Value::Null;
             }
             if result.insert(id, row).is_some() {
                 return Err(Failure::InvalidReply);

@@ -88,8 +88,17 @@ pub(crate) fn remove_history_source(
     };
 
     match outcome {
-        // The session history's `changed` event rebuilds the pages.
-        Ok(true) => status_toast.show("Removed from history"),
+        Ok(true) => {
+            surface.mark_stale();
+            if let Some(window) = surface
+                .widget()
+                .root()
+                .and_downcast::<gtk::ApplicationWindow>()
+            {
+                surface.refresh(&window, state, Rc::clone(status_toast));
+            }
+            status_toast.show("Removed from history");
+        }
         Ok(false) => {
             // Nothing changed now: the page still listed what was already gone.
             surface.mark_stale();

@@ -785,19 +785,23 @@ impl Playlist {
     /// Retire a source that is no longer available, retaining every other queued item.
     /// Unlike a queue edit, this may remove the playing source after the shell unloads it.
     pub fn remove_unavailable_source(&mut self, source: &PlaylistItem) -> usize {
+        self.remove_unavailable_matching(|item| item == source)
+    }
+
+    /// Retire a batch of unavailable items while keeping the cursor and labels aligned.
+    pub fn remove_unavailable_matching(
+        &mut self,
+        unavailable: impl Fn(&PlaylistItem) -> bool,
+    ) -> usize {
         let before = self.items.len();
-        let current = self.current_index.and_then(|index| {
-            (self.items[index] != *source).then(|| {
-                self.items[..index]
-                    .iter()
-                    .filter(|item| *item != source)
-                    .count()
-            })
+        let keep: Vec<_> = self.items.iter().map(|item| !unavailable(item)).collect();
+        self.current_index = self.current_index.and_then(|index| {
+            keep[index].then(|| keep[..index].iter().filter(|&&present| present).count())
         });
-        let mut rows = self.items.iter();
-        self.labels.retain(|_| rows.next() != Some(source));
-        self.items.retain(|item| item != source);
-        self.current_index = current;
+        let mut rows = keep.iter();
+        self.labels.retain(|_| rows.next() != Some(&false));
+        let mut rows = keep.into_iter();
+        self.items.retain(|_| rows.next().unwrap_or(true));
         if self.items.len() != before {
             self.rebuild_order();
         }
@@ -870,11 +874,7 @@ impl Playlist {
             return;
         }
 
-        for index in (1..self.order.len()).rev() {
-            // Fisher–Yates
-            let swap_with = (next_shuffle_value(&mut self.shuffle_seed) as usize) % (index + 1);
-            self.order.swap(index, swap_with);
-        }
+        shuffle_items(&mut self.order, &mut self.shuffle_seed);
         if let Some(current) = self.current_index {
             // Keep the playing item at the front so it isn't skipped.
             self.order.retain(|&index| index != current);
@@ -884,6 +884,14 @@ impl Playlist {
 
     fn index_of(&self, item: &PlaylistItem) -> Option<usize> {
         self.items.iter().position(|existing| existing == item)
+    }
+}
+
+/// Fisher–Yates order for either a playlist or a one-off shuffled album.
+pub fn shuffle_items<T>(items: &mut [T], seed: &mut u64) {
+    for index in (1..items.len()).rev() {
+        let swap_with = (next_shuffle_value(seed) as usize) % (index + 1);
+        items.swap(index, swap_with);
     }
 }
 

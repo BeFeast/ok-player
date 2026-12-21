@@ -118,12 +118,12 @@ class Clock:
         self.now += seconds
 
 
-def run_bridge(github, remote=None, timeout=3600, download_dir=None):
+def run_bridge(github, remote=None, timeout=3600, download_dir=None, **kwargs):
     clock, lines = Clock(), []
     remote = remote or FakeRemote()
     subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
                             poll_seconds=30, start_timeout=300)
-    passed, report = subject.run(SHA, REF, timeout, download_dir)
+    passed, report = subject.run(SHA, REF, timeout, download_dir, **kwargs)
     return passed, report, lines, remote
 
 
@@ -567,6 +567,230 @@ class GitRemoteTests(unittest.TestCase):
             self.assertEqual(remote.sha_of(REF), second)
             self.assertTrue(remote.delete_if_at(REF, second))
             self.assertIsNone(remote.sha_of(REF))
+
+
+class DeadlineAndProgressTests(unittest.TestCase):
+    """#1154: collect long progressing runs with queue gaps, cancel stalled runs within a bound."""
+
+    def test_long_progressing_run_with_shard_queue_time_is_collected_without_premature_cancellation(self):
+        clock = Clock()
+
+        class TimelineGitHub(FakeGitHub):
+            def __init__(self):
+                super().__init__([("queued", None)], artifact_zip())
+
+            def _state_and_jobs(self):
+                t = clock.now
+                if t < 15 * 60:
+                    step_idx = int(t // 180) + 1
+                    steps = [{"name": f"build-step-{i}", "status": "completed", "conclusion": "success"}
+                             for i in range(1, step_idx)]
+                    steps.append({"name": f"build-step-{step_idx}", "status": "in_progress", "conclusion": None})
+                    return ("in_progress", None), [
+                        {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 10, "steps": steps},
+                    ]
+                if t < 40 * 60:
+                    # 25 minutes of pure shard queue time after build succeeded.
+                    return ("in_progress", None), [
+                        {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "completed", "conclusion": "success", "runner_id": 10,
+                         "steps": [{"name": "Build app", "status": "completed", "conclusion": "success"}]},
+                        {"id": 2, "name": "Verify relocated ZIP at 2× (shard 1/3)",
+                         "status": "queued", "conclusion": None, "runner_id": 0, "steps": []},
+                        {"id": 3, "name": "Verify relocated ZIP at 2× (shard 2/3)",
+                         "status": "queued", "conclusion": None, "runner_id": 0, "steps": []},
+                        {"id": 4, "name": "Verify relocated ZIP at 2× (shard 3/3)",
+                         "status": "queued", "conclusion": None, "runner_id": 0, "steps": []},
+                    ]
+                if t < 62 * 60:
+                    step_idx = int((t - 40 * 60) // 300) + 1
+                    steps = [{"name": f"shard-step-{i}", "status": "completed", "conclusion": "success"}
+                             for i in range(1, step_idx)]
+                    steps.append({"name": f"shard-step-{step_idx}", "status": "in_progress", "conclusion": None})
+                    return ("in_progress", None), [
+                        {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "completed", "conclusion": "success", "runner_id": 10,
+                         "steps": [{"name": "Build app", "status": "completed", "conclusion": "success"}]},
+                        {"id": 2, "name": "Verify relocated ZIP at 2× (shard 1/3)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 21, "steps": steps},
+                        {"id": 3, "name": "Verify relocated ZIP at 2× (shard 2/3)",
+                         "status": "completed", "conclusion": "success", "runner_id": 22,
+                         "steps": [{"name": "Run shard", "status": "completed", "conclusion": "success"}]},
+                        {"id": 4, "name": "Verify relocated ZIP at 2× (shard 3/3)",
+                         "status": "completed", "conclusion": "success", "runner_id": 23,
+                         "steps": [{"name": "Run shard", "status": "completed", "conclusion": "success"}]},
+                    ]
+                if t < 64 * 60:
+                    return ("in_progress", None), [
+                        {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "completed", "conclusion": "success", "runner_id": 10, "steps": []},
+                        {"id": 2, "name": "Verify relocated ZIP at 2× (shard 1/3)",
+                         "status": "completed", "conclusion": "success", "runner_id": 21, "steps": []},
+                        {"id": 5, "name": "Aggregate macOS build and verification",
+                         "status": "in_progress", "conclusion": None, "runner_id": 30,
+                         "steps": [{"name": "Merge evidence", "status": "in_progress", "conclusion": None}]},
+                    ]
+                return ("completed", "success"), [
+                    {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                     "status": "completed", "conclusion": "success", "runner_id": 10, "steps": []},
+                    {"id": 5, "name": "Aggregate macOS build and verification",
+                     "status": "completed", "conclusion": "success", "runner_id": 30, "steps": []},
+                ]
+
+            def _current(self):
+                (status, conclusion), _ = self._state_and_jobs()
+                run = self._run(100, status, conclusion)
+                run["head_sha"] = SHA
+                return run
+
+            def jobs(self, run_id):
+                _, jobs = self._state_and_jobs()
+                return jobs
+
+        github, remote, lines = TimelineGitHub(), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        # Active budget is 60 min, hard wall-clock ceiling is 82 min, stall limit is 35 min.
+        # Total wall-clock is 64 min (> 60 min), but active execution is only 39 min.
+        passed, report = subject.run(SHA, REF, 60 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertTrue(passed, report)
+        self.assertEqual(github.cancelled, [])
+        self.assertIn("Conclusion: success", report)
+        self.assertGreaterEqual(clock.now, 64 * 60)
+        self.assertNotIn(REF, remote.refs)
+
+    def test_stalled_queued_run_is_cancelled_at_stall_deadline(self):
+        clock = Clock()
+
+        class QueuedForeverGitHub(FakeGitHub):
+            def jobs(self, run_id):
+                return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "queued", "conclusion": None, "runner_id": 0, "steps": []}]
+
+        github, remote, lines = QueuedForeverGitHub([("queued", None)]), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 75 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertFalse(passed)
+        self.assertEqual(github.cancelled, [100])
+        self.assertIn("Conclusion: timed out (bridge deadline)", report)
+        self.assertTrue(any("no job or step progress" in line for line in report), report)
+        # Cancelled at ~35 min stall limit, well before the 82 min hard ceiling.
+        self.assertLess(clock.now, 40 * 60)
+
+    def test_stalled_in_progress_run_is_cancelled_at_stall_deadline(self):
+        clock = Clock()
+
+        class HungStepGitHub(FakeGitHub):
+            def jobs(self, run_id):
+                if clock.now < 60:
+                    return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                             "status": "in_progress", "conclusion": None, "runner_id": 10,
+                             "steps": [{"name": "Set up job", "status": "in_progress", "conclusion": None}]}]
+                return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 10,
+                         "steps": [{"name": "Set up job", "status": "completed", "conclusion": "success"},
+                                   {"name": "Build app", "status": "in_progress", "conclusion": None}]}]
+
+        github, remote, lines = HungStepGitHub([("in_progress", None)]), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 75 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertFalse(passed)
+        self.assertEqual(github.cancelled, [100])
+        self.assertIn("Conclusion: timed out (bridge deadline)", report)
+        self.assertTrue(any("no job or step progress" in line for line in report), report)
+        self.assertLess(clock.now, 40 * 60)
+
+    def test_continuously_changing_runaway_run_is_cancelled_at_hard_wall_clock_cap(self):
+        clock = Clock()
+
+        class RunawayGitHub(FakeGitHub):
+            def jobs(self, run_id):
+                step_num = int(clock.now // 300) + 1
+                return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 10,
+                         "steps": [{"name": f"step-{step_num}", "status": "in_progress", "conclusion": None}]}]
+
+        github, remote, lines = RunawayGitHub([("in_progress", None)]), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 90 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertFalse(passed)
+        self.assertEqual(github.cancelled, [100])
+        self.assertIn("Conclusion: timed out (bridge deadline)", report)
+        self.assertTrue(any("wall-clock limit" in line for line in report), report)
+        self.assertLess(clock.now, 84 * 60)
+
+    def test_transient_jobs_api_error_does_not_reset_stall_timer(self):
+        clock = Clock()
+
+        class FlakyJobsGitHub(FakeGitHub):
+            def __init__(self):
+                super().__init__([("in_progress", None)])
+                self.job_calls = 0
+
+            def jobs(self, run_id):
+                self.job_calls += 1
+                if self.job_calls % 2 == 0:
+                    raise bridge.BridgeError("GitHub GET jobs answered 502")
+                return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 10,
+                         "steps": [{"name": "Build app", "status": "in_progress", "conclusion": None}]}]
+
+        github, remote, lines = FlakyJobsGitHub(), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 75 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertFalse(passed)
+        self.assertEqual(github.cancelled, [100])
+        self.assertLess(clock.now, 40 * 60)
+
+    def test_exact_revision_mismatch_in_run_or_artifact_is_rejected(self):
+        wrong_sha = "b" * 40
+
+        class WrongHeadShaGitHub(FakeGitHub):
+            def run(self, run_id):
+                result = super().run(run_id)
+                result["head_sha"] = wrong_sha
+                return result
+
+        github = WrongHeadShaGitHub([("in_progress", None), ("completed", "success")], artifact_zip())
+        passed, report, _, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertTrue(any("expected" in line for line in report), report)
+
+        # Also verify source-sha.txt inside the artifact is checked when present.
+        buffer = io.BytesIO()
+        archive = b"app bytes"
+        digest = hashlib.sha256(archive).hexdigest()
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            bundle.writestr("ok-player-macos-arm64.zip", archive)
+            bundle.writestr("SHA256SUMS.txt", f"{digest}  ok-player-macos-arm64.zip\n")
+            bundle.writestr("source-sha.txt", f"{wrong_sha}\n")
+        github2 = FakeGitHub([("completed", "success")], buffer.getvalue())
+        passed2, report2, _, _ = run_bridge(github2)
+        self.assertFalse(passed2)
+        self.assertTrue(any("source-sha.txt" in line for line in report2), report2)
+
+    def test_workflow_and_bridge_timeout_budgets_fit_runner_ceiling(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        workflow = yaml.safe_load((ROOT / ".forgejo/workflows/macos-pr-check.yml").read_text())
+        wf_timeout = workflow["jobs"]["bridge"]["timeout-minutes"]
+        self.assertGreaterEqual(bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES, 75)
+        self.assertGreater(bridge.DEFAULT_MAX_TIMEOUT_MINUTES, bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES)
+        self.assertLessEqual(bridge.DEFAULT_MAX_TIMEOUT_MINUTES + 5, wf_timeout)
+        self.assertGreaterEqual(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, 35)
+        self.assertLess(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, bridge.DEFAULT_MAX_TIMEOUT_MINUTES)
 
 
 if __name__ == "__main__":

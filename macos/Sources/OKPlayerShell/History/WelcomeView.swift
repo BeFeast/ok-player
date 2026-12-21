@@ -285,8 +285,12 @@ struct WelcomeView: View {
             .compactMap { $0 }.joined(separator: "   ·   ")
     }
 
+    private func playbackLabel(_ entry: HistoryEntry) -> String {
+        entry.resumeFrom == nil ? "Play" : "Resume"
+    }
+
     private func heroActions(_ entry: HistoryEntry, remote: JellyfinTitle?, width: CGFloat, height: CGFloat) -> some View {
-        let label = remote?.multiple == true ? "Choose version" : entry.resumeFrom == nil ? "Play" : "Resume"
+        let label = remote?.multiple == true ? "Choose version" : playbackLabel(entry)
         let radius: CGFloat = width < 620 ? 36 : 42
         let below = riviera && width >= 620 && height >= 280
         return VStack(alignment: .leading, spacing: 8) {
@@ -324,6 +328,7 @@ struct WelcomeView: View {
                 .foregroundStyle(themed ? PaletteRole.onAccent.swiftUI : .black)
                 .background(themed ? Riviera.accent : Color.white, in: Capsule())
                 .contentShape(Capsule())
+                .historyBounds("action:\(label):\(entry.id)")
                 .historyBounds("play:\(entry.id)")
         }
         .fixedSize()
@@ -525,7 +530,7 @@ struct WelcomeView: View {
     private func compactShelf(width: CGFloat, heightLimit: CGFloat) -> some View {
         if let latest = model.entries.first {
             if model.entries.count == 1 {
-                resumeRow(latest, width: width, thumbnail: Self.compactThumbnail)
+                resumeRow(latest, width: width, thumbnail: Self.compactThumbnail, lead: true)
                     .id(latest.id)
                     .onHover { hover($0, over: latest) }
                     .historyBounds("shelf")
@@ -550,6 +555,14 @@ struct WelcomeView: View {
         }
     }
 
+    private func compactAction(_ entry: HistoryEntry) -> some View {
+        let label = playbackLabel(entry)
+        return Text(label)
+            .font(.caption.bold())
+            .fixedSize()
+            .historyBounds("action:\(label):\(entry.id)")
+    }
+
     // The title lives inside the leading poster only when there is no space
     // for a separate caption. Leave its original progress bar unobstructed.
     private func compactLead(_ entry: HistoryEntry, size: CGSize) -> some View {
@@ -563,6 +576,7 @@ struct WelcomeView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .historyBounds("title:\(entry.id)")
                         HStack(spacing: 5) {
+                            compactAction(entry)
                             Text(historyStateText(entry)).font(.caption).monospacedDigit()
                             if entry.hasKaraoke {
                                 KaraokeBadge(compact: true).environment(\.colorScheme, .dark)
@@ -617,7 +631,7 @@ struct WelcomeView: View {
         else if hoveredEntry == entry.id { hoveredEntry = nil }
     }
 
-    private func resumeRow(_ entry: HistoryEntry, width: CGFloat, thumbnail: CGSize, compact: Bool = false) -> some View {
+    private func resumeRow(_ entry: HistoryEntry, width: CGFloat, thumbnail: CGSize, compact: Bool = false, lead: Bool = false) -> some View {
         return HistoryButton(entry.id, action: { model.resume(entry) }) {
             HStack(spacing: compact ? 8 : 12) {
                 artwork(entry, size: thumbnail)
@@ -629,6 +643,7 @@ struct WelcomeView: View {
                         .lineLimit(compact ? 1 : 2)
                         .historyBounds("title:\(entry.id)")
                     HStack(spacing: 8) {
+                        if lead { compactAction(entry) }
                         Text(caption(entry))
                             .font(compact ? .caption : .callout)
                             .monospacedDigit()
@@ -651,7 +666,7 @@ struct WelcomeView: View {
     }
 
     @ViewBuilder private func menu(for entry: HistoryEntry) -> some View {
-        Button(entry.resumeFrom != nil ? "Resume" : "Play", systemImage: "play.fill") { model.resume(entry) }
+        Button(playbackLabel(entry), systemImage: "play.fill") { model.resume(entry) }
         if entry.previewFrom != nil {
             Button("Play short viewing", systemImage: "clock.arrow.circlepath") { model.resume(entry, preview: true) }
         }

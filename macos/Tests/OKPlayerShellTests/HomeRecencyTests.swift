@@ -8,12 +8,17 @@ import XCTest
 final class HomeRecencyTests: XCTestCase {
     @MainActor
     func testFinishedYouTubeVideoLeadsHomeAndHistoryAheadOfOlderJellyfinMovie() throws {
-        try checkFeed(finished: true)
+        try checkFeed(state: .finished, position: 0, resume: nil)
     }
 
     @MainActor
     func testUnfinishedYouTubeVideoLeadsHomeAndHistoryAheadOfOlderJellyfinMovie() throws {
-        try checkFeed(finished: false)
+        try checkFeed(state: .progress, position: 125, resume: 125)
+    }
+
+    @MainActor
+    func testShortYouTubeViewLeadsHomeWithPlayAfterLibraryRefresh() throws {
+        try checkFeed(state: .barely, position: 4, resume: nil)
     }
 
     @MainActor
@@ -85,7 +90,7 @@ final class HomeRecencyTests: XCTestCase {
     }
 
     @MainActor
-    private func checkFeed(finished: Bool) throws {
+    private func checkFeed(state: HistoryState, position: Double, resume: Double?) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let now = Int64(Date().timeIntervalSince1970)
@@ -94,43 +99,46 @@ final class HomeRecencyTests: XCTestCase {
         for (index, url) in urls.enumerated() {
             files[url] = [
                 "title": "YouTube video \(index + 1)", "duration": 600.0,
-                "position": finished ? 0.0 : 125.0, "finished": finished,
+                "position": index == 14 ? position : 0.0, "finished": index != 14 || state == .finished,
                 "updated_at_unix": now - Int64(15 - index) * 600,
             ] as [String: Any]
         }
-        let client = try seededClient(in: root, files: files)
-        defer { client.close() }
         let movie = HistoryCandidate(id: String(repeating: "a", count: 64), title: "Older movie",
                                      category: .movie, position: 960, duration: 7200, finished: false,
                                      updatedAtUnix: now - 2 * 86400)
-        let link = HistorySessionLink(query: { client.query($0) }, dispatch: { client.dispatch($0) },
-                                      candidates: { [movie] }, playRemote: { _, _, _ in
-            XCTFail("The latest video must not open the older movie")
-        })
-        var opened: [MediaSource] = []
-        let home = ContinueWatchingModel(session: link) { source, _ in opened.append(source) }
-        let history = HistoryPageModel(session: link, open: { _, _ in }, reveal: { _ in })
         let expected = Array(urls.reversed()) + ["jellyfin:" + movie.id]
-        for _ in 0..<2 {
-            home.refresh()
-            history.refresh()
-            guard case .sections(let sections) = history.content else { return XCTFail("Missing history") }
+        _ = NSApplication.shared
+        for relaunch in [false, true] {
+            let client = try relaunch ? openClient(in: root) : seededClient(in: root, files: files)
+            defer { client.close() }
+            var candidates = relaunch ? [movie] : []
+            let link = HistorySessionLink(query: { client.query($0) }, dispatch: { client.dispatch($0) },
+                                          candidates: { candidates }, playRemote: { _, _, _ in
+                XCTFail("The latest video must not open the older movie")
+            })
+            var opened: [MediaSource] = []
+            let surfaces = HistoryIntegration(session: link, open: { source, _ in opened.append(source) },
+                                              openFile: {}, posters: HistoryPosters(canDecode: false))
+            let home = surfaces.welcome
+            surfaces.present(.home)
+            XCTAssertEqual(home.entries.map(\.source.location), relaunch ? expected : Array(urls.reversed()))
+            // History receives the refreshed library before Home is shown again.
+            candidates = [movie]
+            surfaces.showHistory()
+            guard case .sections(let sections) = surfaces.page.content else { return XCTFail("Missing history") }
             XCTAssertEqual(sections.flatMap(\.entries).map(\.source.location), expected)
+            surfaces.hideHistory()
             XCTAssertEqual(home.entries.map(\.source.location), expected)
+            let latest = try XCTUnwrap(home.entries.first)
+            XCTAssertEqual(latest.title, "YouTube video 15")
+            XCTAssertEqual(latest.category, .youtube)
+            XCTAssertEqual(latest.state, state)
+            XCTAssertEqual(latest.resumeFrom, resume)
+            XCTAssertEqual(home.recent, resume == nil)
+            XCTAssertEqual(home.entries.last?.resumeFrom, 960)
+            try captureAndPlay(home, latest: latest, compact: relaunch)
+            XCTAssertEqual(opened, [MediaSource(kind: .url, location: urls[14])])
         }
-        let latest = try XCTUnwrap(home.entries.first)
-        XCTAssertEqual(latest.title, "YouTube video 15")
-        XCTAssertEqual(latest.category, .youtube)
-        XCTAssertEqual(latest.state, finished ? .finished : .progress)
-        XCTAssertEqual(latest.resumeFrom, finished ? nil : 125.0)
-        XCTAssertEqual(home.recent, finished)
-        XCTAssertEqual(home.entries.last?.resumeFrom, 960)
-        if let directory = ProcessInfo.processInfo.environment["OKP_HOME_RECENCY_EVIDENCE"] {
-            try captureAndPlay(home, latest: latest, directory: directory)
-        } else {
-            home.resume(latest)
-        }
-        XCTAssertEqual(opened, [MediaSource(kind: .url, location: urls[14])])
     }
 
     @MainActor
@@ -140,6 +148,12 @@ final class HomeRecencyTests: XCTestCase {
         let document: [String: Any] = ["version": 2, "files": files]
         try JSONSerialization.data(withJSONObject: document)
             .write(to: data.appendingPathComponent("history.json"), options: .atomic)
+        return try openClient(in: root)
+    }
+
+    @MainActor
+    private func openClient(in root: URL) throws -> SessionClient {
+        let data = root.appendingPathComponent("data")
         return try SessionClient(config: SessionConfig(
             app: AppIdentity(name: "OK Player", platform: .macos),
             dataDir: data.path, configDir: root.appendingPathComponent("config").path,
@@ -148,9 +162,9 @@ final class HomeRecencyTests: XCTestCase {
     }
 
     @MainActor
-    private func captureAndPlay(_ home: ContinueWatchingModel, latest: HistoryEntry, directory: String) throws {
+    private func captureAndPlay(_ home: ContinueWatchingModel, latest: HistoryEntry, compact: Bool) throws {
         _ = NSApplication.shared
-        let frame = NSRect(x: 0, y: 0, width: 1280, height: 720)
+        let frame = NSRect(x: 0, y: 0, width: compact ? 540 : 1280, height: compact ? 310 : 720)
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
@@ -165,21 +179,31 @@ final class HomeRecencyTests: XCTestCase {
         pane.sizingOptions = []
         pane.frame = root.bounds
         root.addSubview(pane)
-        let until = Date().addingTimeInterval(0.4)
+        let label = latest.resumeFrom == nil ? "Play" : "Resume"
+        let actionID = "action:\(label):\(latest.id)"
+        let until = Date().addingTimeInterval(3)
         repeat {
             root.layoutSubtreeIfNeeded()
             root.displayIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.015))
-        } while Date() < until
+        } while controls[actionID] == nil && Date() < until
         XCTAssertFalse(window.isVisible)
         XCTAssertNotNil(controls["title:" + latest.id])
-        let image = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
-        root.effectiveAppearance.performAsCurrentDrawingAppearance { root.cacheDisplay(in: root.bounds, to: image) }
-        let destination = URL(fileURLWithPath: directory, isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let name = latest.resumeFrom == nil ? "home-play.png" : "home-resume.png"
-        let data = try XCTUnwrap(image.representation(using: .png, properties: [:]))
-        try data.write(to: destination.appendingPathComponent(name), options: .atomic)
+        let previewID = compact ? "thumbnail:" + latest.id : "featured-preview"
+        XCTAssertEqual(controls[previewID]?.frame.isEmpty, false)
+        XCTAssertEqual(controls[actionID]?.frame.isEmpty, false)
+        XCTAssertEqual(controls["featured-preview"] == nil, compact)
+        if let directory = ProcessInfo.processInfo.environment["OKP_HOME_RECENCY_EVIDENCE"] {
+            let image = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+            root.effectiveAppearance.performAsCurrentDrawingAppearance { root.cacheDisplay(in: root.bounds, to: image) }
+            let destination = URL(fileURLWithPath: directory, isDirectory: true)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+            let suffix = compact ? "-compact" : ""
+            let action = latest.state == .barely ? "short" : label.lowercased()
+            let name = "home-\(action)\(suffix).png"
+            let data = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+            try data.write(to: destination.appendingPathComponent(name), options: .atomic)
+        }
         let activate = try XCTUnwrap(controls[latest.id]?.activate)
         activate()
     }

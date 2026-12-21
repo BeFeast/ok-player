@@ -100,6 +100,44 @@ pub const fn use_wayland_dmabuf_output(vaapi_display_initializes: bool) -> bool 
     vaapi_display_initializes
 }
 
+/// Whether the active Wayland compositor is safe for mpv's nested `dmabuf-wayland`
+/// subsurface rather than the direct native Wayland/EGL OpenGL render API.
+///
+/// Hyprland renders the grandchild `dmabuf-wayland` subsurface beneath GTK's
+/// content origin black while audio advances, whereas the native Wayland/EGL
+/// render plane (still hardware VA-API decoded on the GPU) presents frames
+/// reliably at both integer and fractional scales. `OKP_WAYLAND_DMABUF`
+/// (`0`/`1`, `false`/`true`) can override the compositor policy for testing.
+#[must_use]
+pub fn use_wayland_dmabuf_output_for_compositor(
+    vaapi_display_initializes: bool,
+    current_desktop: Option<&str>,
+    session_desktop: Option<&str>,
+    hyprland_signature_present: bool,
+    env_override: Option<&str>,
+) -> bool {
+    if !use_wayland_dmabuf_output(vaapi_display_initializes) {
+        return false;
+    }
+    if let Some(raw) = env_override.map(str::trim) {
+        if raw == "1" || raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("on") {
+            return true;
+        }
+        if raw == "0" || raw.eq_ignore_ascii_case("false") || raw.eq_ignore_ascii_case("off") {
+            return false;
+        }
+    }
+    let mentions_hyprland = [current_desktop, session_desktop]
+        .into_iter()
+        .flatten()
+        .any(|value| {
+            value
+                .split(':')
+                .any(|part| part.trim().eq_ignore_ascii_case("hyprland"))
+        });
+    !(hyprland_signature_present || mentions_hyprland)
+}
+
 /// OpenGL `GL_RENDERER` strings that name CPU rasterizers (Mesa llvmpipe,
 /// softpipe or swrast, SwiftShader). Playback through libmpv's OpenGL VO on
 /// these stacks can intermittently paint a black texture while audio advances
@@ -302,6 +340,59 @@ mod tests {
     fn wayland_dmabuf_output_requires_an_initialized_vaapi_display() {
         assert!(use_wayland_dmabuf_output(true));
         assert!(!use_wayland_dmabuf_output(false));
+    }
+
+    #[test]
+    fn wayland_dmabuf_output_is_disabled_on_hyprland_unless_overridden() {
+        assert!(!use_wayland_dmabuf_output_for_compositor(
+            true,
+            Some("Hyprland"),
+            None,
+            false,
+            None,
+        ));
+        assert!(!use_wayland_dmabuf_output_for_compositor(
+            true,
+            None,
+            Some("hyprland"),
+            false,
+            None,
+        ));
+        assert!(!use_wayland_dmabuf_output_for_compositor(
+            true,
+            Some("wlroots"),
+            None,
+            true,
+            None,
+        ));
+        assert!(use_wayland_dmabuf_output_for_compositor(
+            true,
+            Some("GNOME"),
+            Some("gnome"),
+            false,
+            None,
+        ));
+        assert!(use_wayland_dmabuf_output_for_compositor(
+            true,
+            Some("Hyprland"),
+            None,
+            true,
+            Some("1"),
+        ));
+        assert!(!use_wayland_dmabuf_output_for_compositor(
+            true,
+            Some("GNOME"),
+            None,
+            false,
+            Some("0"),
+        ));
+        assert!(!use_wayland_dmabuf_output_for_compositor(
+            false,
+            Some("GNOME"),
+            None,
+            false,
+            Some("1"),
+        ));
     }
 
     #[test]

@@ -133,7 +133,7 @@ height="$(awk '/Height:/ { print $2; exit }' "$OUT_DIR/window.xwininfo")"
 border="$(awk '/Border width:/ { print $3; exit }' "$OUT_DIR/window.xwininfo")"
 state="$(awk -F': ' '/Map State:/ { print $2; exit }' "$OUT_DIR/window.xwininfo")"
 
-if [[ "$width" != "1120" || "$height" != "680" || "$border" != "0" || "$state" != "IsViewable" ]]; then
+if [[ "$width" != "1280" || "$height" != "800" || "$border" != "0" || "$state" != "IsViewable" ]]; then
   echo "Unexpected main window geometry: ${width}x${height}, border=${border}, state=${state}" >&2
   exit 1
 fi
