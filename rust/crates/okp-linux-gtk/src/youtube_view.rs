@@ -744,24 +744,27 @@ impl YoutubeView {
         let Some(id) = okp_core::youtube_access::youtube_video_id(url) else {
             return;
         };
-        let changed = {
+        let (changed, completed_now) = {
             let mut m = self.data.borrow_mut();
             let channel = m.cache.find_video(&id).and_then(|v| v.channel_id.clone());
+            let was_completed = m.manager.state().is_completed(&id);
             if m.manager
                 .record_playback(&id, channel.as_deref(), pos, duration, finished, now())
             {
                 if !m.save() {
                     self.toast.show("Could not save YouTube progress");
                 }
-                true
+                (true, !was_completed && m.manager.state().is_completed(&id))
             } else {
-                false
+                (false, false)
             }
         };
         if changed {
             self.progress_changed.set(true);
         }
-        if finished
+        // Watching past the completion mark leaves the Unwatched list at once, the same as
+        // playing to the end (#1419): a viewer who stops in the closing credits has watched it.
+        if (finished || completed_now)
             && self.started.get()
             && self.page.is_mapped()
             && self.progress_changed.replace(false)
@@ -1061,6 +1064,30 @@ mod tests {
             assert!(
                 !visible_ids.iter().any(|id| id == "video000002"),
                 "Finished YouTube video must update immediately while YouTube tab is mapped; still visible: {visible_ids:?}"
+            );
+
+            // Stopping in the closing seconds (past the completion mark, no EOF) while the
+            // YouTube tab is mapped also leaves the Unwatched list at once (#1419).
+            let url3 = page.videos[2].watch_url();
+            view.progress(&PlaylistItem::Url(url3.clone()), 50., 100., false);
+            settle_main_loop(5);
+            assert!(
+                view.cards
+                    .borrow()
+                    .iter()
+                    .any(|(_, v)| v.video_id == "video000003")
+            );
+            view.progress(&PlaylistItem::Url(url3), 92., 100., false);
+            settle_main_loop(5);
+            let visible_ids: Vec<String> = view
+                .cards
+                .borrow()
+                .iter()
+                .map(|(_, v)| v.video_id.clone())
+                .collect();
+            assert!(
+                !visible_ids.iter().any(|id| id == "video000003"),
+                "A video watched past the completion mark must leave Unwatched at once; still visible: {visible_ids:?}"
             );
 
             // Negative control: Private Session must not persist watched state to History

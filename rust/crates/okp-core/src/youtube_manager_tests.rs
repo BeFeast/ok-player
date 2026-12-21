@@ -805,3 +805,22 @@ fn finished_playback_clears_older_unviewed_override_and_marks_watched() {
         WatchStatus::Unwatched
     );
 }
+
+#[test]
+fn stopping_past_the_completion_mark_leaves_the_unwatched_list() {
+    use crate::youtube_ranker::{WatchStatus, watch_status};
+
+    let mut manager = YoutubeManager::new(YoutubeUserState::default(), false);
+    let item = video("vidCredits1", "Credits", CH_A);
+    assert!(manager.record_playback(&item.video_id, Some(CH_A), 300.0, 600.0, false, NOW));
+    assert!(!manager.state().is_completed(&item.video_id));
+    assert!(matches!(
+        watch_status(&item, manager.state()),
+        WatchStatus::InProgress { .. }
+    ));
+
+    // Stopped in the closing credits, never reaching the end of the file.
+    assert!(manager.record_playback(&item.video_id, Some(CH_A), 560.0, 600.0, false, NOW + 30));
+    assert!(manager.state().is_completed(&item.video_id));
+    assert_eq!(watch_status(&item, manager.state()), WatchStatus::Viewed);
+}
