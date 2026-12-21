@@ -569,6 +569,12 @@ impl RawReader {
         Ok(self.get_double("sub-scale")?.unwrap_or(1.0))
     }
 
+    /// mpv's `audio-pts`: the audio output clock, which only advances once
+    /// samples reach the device. Read for the opt-in open trace only.
+    pub(crate) fn audio_pts(&self) -> Option<f64> {
+        self.get_double("audio-pts").ok().flatten()
+    }
+
     pub(crate) fn speed(&self) -> Result<f64, MpvError> {
         Ok(self.get_double("speed")?.unwrap_or(1.0))
     }
