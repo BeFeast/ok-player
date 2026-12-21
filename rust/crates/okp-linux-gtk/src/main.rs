@@ -467,6 +467,9 @@ struct PlayerState {
     /// Latest optimistic UI/shortcut projection awaiting the matching mpv observation.
     /// This prevents the poll loop from rebasing rapid nudges on an older snapshot.
     pending_volume: Option<f64>,
+    /// Latest optimistic playback speed awaiting the matching mpv observation so rapid
+    /// `Shift+>` / `Shift+<` presses step cleanly instead of rebasing on stale reports.
+    pending_speed: Option<f64>,
     /// What the last engine startup made of the saved mpv.conf, for the editor
     /// status line. `None` when every line was applied (#770).
     mpv_conf_startup_problem: Option<String>,

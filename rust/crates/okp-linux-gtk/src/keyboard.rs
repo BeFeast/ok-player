@@ -82,9 +82,21 @@ pub(crate) fn shortcut_hint_in(bindings: &[ShortcutBinding], action: ShortcutAct
         .unwrap_or_default()
 }
 
+const XKB_KEYCODE_COMMA: u32 = 59;
+const XKB_KEYCODE_PERIOD: u32 = 60;
+
 pub(crate) fn keyboard_action_for_event(
     settings: &settings::SettingsStore,
     key: gdk::Key,
+    modifiers: gdk::ModifierType,
+) -> Option<ShortcutAction> {
+    keyboard_action_for_key_event(settings, key, 0, modifiers)
+}
+
+pub(crate) fn keyboard_action_for_key_event(
+    settings: &settings::SettingsStore,
+    key: gdk::Key,
+    keycode: u32,
     modifiers: gdk::ModifierType,
 ) -> Option<ShortcutAction> {
     let bindings = resolved_shortcut_bindings(settings).unwrap_or_else(|error| {
@@ -95,23 +107,58 @@ pub(crate) fn keyboard_action_for_event(
         shortcuts::default_bindings()
     });
 
-    let key_name = key.to_lower().name()?;
-    shortcuts::action_for_key(
-        &bindings,
-        key_name.as_str(),
-        shortcut_modifiers_from_event(modifiers),
-    )
+    let mods = shortcut_modifiers_from_event(modifiers);
+    if let Some(key_name) = key.to_lower().name()
+        && let Some(action) = shortcuts::action_for_key(&bindings, key_name.as_str(), mods)
+    {
+        return Some(action);
+    }
+
+    if !mods.ctrl && !mods.alt && !mods.cmd {
+        let shifted = ShortcutModifiers {
+            shift: true,
+            ..mods
+        };
+        if mods.shift {
+            if matches!(
+                key,
+                gdk::Key::greater | gdk::Key::Cyrillic_yu | gdk::Key::Cyrillic_YU
+            ) || keycode == XKB_KEYCODE_PERIOD
+            {
+                return shortcuts::action_for_key(&bindings, "period", mods);
+            }
+            if matches!(
+                key,
+                gdk::Key::less | gdk::Key::Cyrillic_be | gdk::Key::Cyrillic_BE
+            ) || keycode == XKB_KEYCODE_COMMA
+            {
+                return shortcuts::action_for_key(&bindings, "comma", mods);
+            }
+        } else if key == gdk::Key::greater {
+            return shortcuts::action_for_key(&bindings, "period", shifted);
+        } else if key == gdk::Key::less {
+            return shortcuts::action_for_key(&bindings, "comma", shifted);
+        }
+    }
+
+    None
 }
 
 pub(crate) fn shortcut_chord_from_event(
     key: gdk::Key,
     modifiers: gdk::ModifierType,
 ) -> Result<ShortcutChord, &'static str> {
-    let key_name = key.to_lower().name();
-    shortcuts::chord_from_captured_key(
-        key_name.as_deref(),
-        shortcut_modifiers_from_event(modifiers),
-    )
+    let mods = shortcut_modifiers_from_event(modifiers);
+    let key_name = if mods.shift && !mods.ctrl && !mods.alt && !mods.cmd {
+        match key {
+            gdk::Key::greater => Some("period".to_owned()),
+            gdk::Key::less => Some("comma".to_owned()),
+            _ => key.to_lower().name().map(Into::into),
+        }
+    } else {
+        key.to_lower().name().map(Into::into)
+    };
+    shortcuts::chord_from_captured_key(key_name.as_deref(), mods)
 }
 
 pub(crate) fn is_canonical_player_space(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
@@ -119,12 +166,10 @@ pub(crate) fn is_canonical_player_space(key: gdk::Key, modifiers: gdk::ModifierT
         && shortcut_modifiers_from_event(modifiers) == ShortcutModifiers::default()
 }
 
-fn focus_owns_space(window: &impl IsA<gtk::Window>) -> bool {
+fn focus_owns_text_input(window: &impl IsA<gtk::Window>) -> bool {
     let mut current = gtk::prelude::GtkWindowExt::focus(window);
     while let Some(widget) = current {
-        if widget.has_css_class("is-capturing")
-            || (widget.has_css_class("okp-status-toast-path") && widget.is_mapped())
-        {
+        if widget.has_css_class("is-capturing") {
             return true;
         }
         if let Ok(editable) = widget.clone().downcast::<gtk::Editable>()
@@ -135,6 +180,24 @@ fn focus_owns_space(window: &impl IsA<gtk::Window>) -> bool {
         if let Ok(text_view) = widget.clone().downcast::<gtk::TextView>()
             && text_view.is_editable()
         {
+            return true;
+        }
+        current = widget.parent();
+    }
+    false
+}
+
+fn should_block_player_shortcuts(command_bar_active: bool, text_input_focused: bool) -> bool {
+    command_bar_active || text_input_focused
+}
+
+fn focus_owns_space(window: &impl IsA<gtk::Window>) -> bool {
+    if focus_owns_text_input(window) {
+        return true;
+    }
+    let mut current = gtk::prelude::GtkWindowExt::focus(window);
+    while let Some(widget) = current {
+        if widget.has_css_class("okp-status-toast-path") && widget.is_mapped() {
             return true;
         }
         current = widget.parent();
@@ -228,8 +291,11 @@ pub(crate) fn connect_keyboard(
     let space_latch = Rc::new(RefCell::new(KeyPressLatch::default()));
     connect_space_release(&controller, Rc::clone(&space_latch));
     let shortcut_window = window.clone();
-    controller.connect_key_pressed(move |_, key, _, modifiers| {
-        if surface.widget().can_target() && surface.top_bar.command.is_active() {
+    controller.connect_key_pressed(move |_, key, keycode, modifiers| {
+        if should_block_player_shortcuts(
+            surface.widget().can_target() && surface.top_bar.command.is_active(),
+            focus_owns_text_input(&shortcut_window),
+        ) {
             return glib::Propagation::Proceed;
         }
         if surface.widget().can_target()
@@ -263,7 +329,7 @@ pub(crate) fn connect_keyboard(
 
         let action = {
             let state = state.borrow();
-            keyboard_action_for_event(&state.settings, key, modifiers)
+            keyboard_action_for_key_event(&state.settings, key, keycode, modifiers)
         };
 
         match action {
@@ -287,6 +353,16 @@ pub(crate) fn connect_keyboard(
             }
             Some(ShortcutAction::FrameBack) => {
                 frame_step_with_readout(&state, &status_toast, false);
+                glib::Propagation::Stop
+            }
+            Some(ShortcutAction::SpeedUp) => {
+                step_playback_speed(&state, &status_toast, true);
+                log_keyboard_interaction("speed-up");
+                glib::Propagation::Stop
+            }
+            Some(ShortcutAction::SpeedDown) => {
+                step_playback_speed(&state, &status_toast, false);
+                log_keyboard_interaction("speed-down");
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::PreviousItem) => {
@@ -677,5 +753,181 @@ mod tests {
             shortcut_hint_in(&without_open, ShortcutAction::OpenUrl),
             "U"
         );
+    }
+
+    #[test]
+    fn shift_greater_and_less_map_to_speed_shortcuts() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-speed-shortcuts");
+        let settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        let none = gdk::ModifierType::empty();
+
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::greater, shift),
+            Some(ShortcutAction::SpeedUp),
+            "Shift+> must map to SpeedUp"
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::period, shift),
+            Some(ShortcutAction::SpeedUp),
+            "Shift+. must map to SpeedUp"
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::greater, none),
+            Some(ShortcutAction::SpeedUp),
+            "bare > must map to SpeedUp"
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::less, shift),
+            Some(ShortcutAction::SpeedDown),
+            "Shift+< must map to SpeedDown"
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::comma, shift),
+            Some(ShortcutAction::SpeedDown),
+            "Shift+, must map to SpeedDown"
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::less, none),
+            Some(ShortcutAction::SpeedDown),
+            "bare < must map to SpeedDown"
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::Cyrillic_YU, shift),
+            Some(ShortcutAction::SpeedUp),
+            "Cyrillic Shift+Ю must map to SpeedUp"
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::Cyrillic_BE, shift),
+            Some(ShortcutAction::SpeedDown),
+            "Cyrillic Shift+Б must map to SpeedDown"
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::period, none),
+            Some(ShortcutAction::FrameForward),
+            "bare . must stay FrameForward"
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::comma, none),
+            Some(ShortcutAction::FrameBack),
+            "bare , must stay FrameBack"
+        );
+        // Hardware keycode fallback for non-Latin layouts on X11/Wayland.
+        assert_eq!(
+            keyboard_action_for_key_event(
+                &settings,
+                gdk::Key::Arabic_zain,
+                XKB_KEYCODE_PERIOD,
+                shift,
+            ),
+            Some(ShortcutAction::SpeedUp),
+            "Shift + physical period keycode must map to SpeedUp"
+        );
+        assert_eq!(
+            keyboard_action_for_key_event(
+                &settings,
+                gdk::Key::Arabic_waw,
+                XKB_KEYCODE_COMMA,
+                shift,
+            ),
+            Some(ShortcutAction::SpeedDown),
+            "Shift + physical comma keycode must map to SpeedDown"
+        );
+        // Negative controls: extra modifiers do not trigger speed shortcuts.
+        let ctrl_shift = gdk::ModifierType::CONTROL_MASK | shift;
+        let alt_shift = gdk::ModifierType::ALT_MASK | shift;
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::greater, ctrl_shift),
+            None
+        );
+        assert_eq!(
+            keyboard_action_for_event(&settings, gdk::Key::less, alt_shift),
+            None
+        );
+        // Explicit custom binding wins over the Shift+> fallback.
+        let mut custom = settings::SettingsStore::open_at(root.path().join("custom.json"));
+        custom.set_raw_keybindings_config("mute=Shift+greater");
+        assert_eq!(
+            keyboard_action_for_event(&custom, gdk::Key::greater, shift),
+            Some(ShortcutAction::Mute)
+        );
+        assert_eq!(
+            keyboard_action_for_event(&custom, gdk::Key::period, shift),
+            Some(ShortcutAction::SpeedUp)
+        );
+        // Settings shortcut capture normalizes Shift+> / Shift+< to Shift+. / Shift+,.
+        assert_eq!(
+            shortcut_chord_from_event(gdk::Key::greater, shift)
+                .unwrap()
+                .label(),
+            "Shift+."
+        );
+        assert_eq!(
+            shortcut_chord_from_event(gdk::Key::less, shift)
+                .unwrap()
+                .label(),
+            "Shift+,"
+        );
+    }
+
+    #[test]
+    fn stepped_playback_speed_steps_through_presets_and_clamps_at_bounds() {
+        assert_eq!(stepped_playback_speed(0.5, true), Some(0.75));
+        assert_eq!(stepped_playback_speed(0.75, true), Some(1.0));
+        assert_eq!(stepped_playback_speed(1.0, true), Some(1.25));
+        assert_eq!(stepped_playback_speed(1.25, true), Some(1.5));
+        assert_eq!(stepped_playback_speed(1.5, true), Some(2.0));
+        assert_eq!(stepped_playback_speed(2.0, true), None);
+
+        assert_eq!(stepped_playback_speed(2.0, false), Some(1.5));
+        assert_eq!(stepped_playback_speed(1.5, false), Some(1.25));
+        assert_eq!(stepped_playback_speed(1.25, false), Some(1.0));
+        assert_eq!(stepped_playback_speed(1.0, false), Some(0.75));
+        assert_eq!(stepped_playback_speed(0.75, false), Some(0.5));
+        assert_eq!(stepped_playback_speed(0.5, false), None);
+
+        // Intermediate custom speed steps cleanly to the adjacent preset.
+        assert_eq!(stepped_playback_speed(1.1, true), Some(1.25));
+        assert_eq!(stepped_playback_speed(1.1, false), Some(1.0));
+    }
+
+    #[test]
+    fn player_shortcuts_are_blocked_when_text_input_or_command_bar_is_active() {
+        assert!(should_block_player_shortcuts(true, false));
+        assert!(should_block_player_shortcuts(false, true));
+        assert!(should_block_player_shortcuts(true, true));
+        assert!(!should_block_player_shortcuts(false, false));
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn focus_owns_text_input_blocks_shortcuts_in_entries() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::Window::new();
+            let container = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let entry = gtk::Entry::new();
+            let search = gtk::SearchEntry::new();
+            let text_view = gtk::TextView::new();
+            let button = gtk::Button::with_label("Play");
+            container.append(&entry);
+            container.append(&search);
+            container.append(&text_view);
+            container.append(&button);
+            window.set_child(Some(&container));
+            window.present();
+
+            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&entry));
+            assert!(focus_owns_text_input(&window));
+            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&search));
+            assert!(focus_owns_text_input(&window));
+            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&text_view));
+            assert!(focus_owns_text_input(&window));
+            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&button));
+            assert!(!focus_owns_text_input(&window));
+            gtk::prelude::GtkWindowExt::set_focus(&window, gtk::Widget::NONE);
+            assert!(!focus_owns_text_input(&window));
+
+            window.close();
+        });
     }
 }
