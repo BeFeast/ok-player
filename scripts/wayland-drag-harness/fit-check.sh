@@ -111,8 +111,11 @@ mkdir -p "$FIT_ROOT"
 # pwd -P: validate the PHYSICAL directory, so a symlink like
 # some/safe-looking/run -> /tmp cannot smuggle a forbidden root past the case.
 FIT_ROOT="$(cd "$FIT_ROOT" && pwd -P)"
+# HOME is compared physically too: a symlinked HOME would otherwise slip past
+# the "$HOME" arm, since FIT_ROOT above is already canonical.
+HOME_PHYSICAL="$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
 case "$FIT_ROOT" in
-  /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/srv|/sys|/tmp|/usr|/var|/var/tmp|/workspace|"$HOME")
+  /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/srv|/sys|/tmp|/usr|/var|/var/tmp|/workspace|"$HOME"|"$HOME_PHYSICAL")
     echo "refusing unsafe --root $FIT_ROOT: use a dedicated subdirectory (e.g. /var/tmp/okp-fit-check)" >&2
     exit 64 ;;
 esac
@@ -144,8 +147,21 @@ SESSION_ENV=(
 DBUS_PID=""
 SHELL_PID=""
 APP_PID=""
+# Evidence manifest: every file of the run, failed-launch `.attemptN` logs
+# included, so a #627-class launch death stays part of the recorded evidence
+# set instead of a stray file in the run root.
+write_evidence_manifest() {
+  [[ -d "$FIT_ROOT/logs" ]] || return 0
+  (cd "$FIT_ROOT" && find logs layout.txt -maxdepth 1 -type f ! -name evidence.txt 2>/dev/null | LC_ALL=C sort) \
+    >"$FIT_ROOT/logs/evidence.txt" || true
+  local attempts
+  attempts="$(grep -c '\.attempt[0-9]*$' "$FIT_ROOT/logs/evidence.txt" || true)"
+  echo "evidence set: $FIT_ROOT/logs/evidence.txt (${attempts:-0} failed-launch log(s) included)"
+}
+
 cleanup() {
   local status=$?
+  write_evidence_manifest
   [[ -n "$APP_PID" ]] && kill "$APP_PID" 2>/dev/null || true
   [[ -n "$SHELL_PID" ]] && kill "$SHELL_PID" 2>/dev/null || true
   [[ -n "$DBUS_PID" ]] && kill "$DBUS_PID" 2>/dev/null || true
@@ -242,15 +258,33 @@ PY
 echo "logical monitors:"
 sed 's/^/  /' "$FIT_ROOT/layout.txt"
 [[ "$(wc -l <"$FIT_ROOT/layout.txt")" -ge 2 ]] || { echo "expected two logical monitors after setscales" >&2; exit 2; }
+# setscales.py picks the nearest supported scales, so a mutter build without
+# 2.0 / ~1.67 would still "apply" a layout. The verdict is only about the
+# operator layout, so anything else is a harness fault, reported explicitly.
+EXPECTED_LAYOUT=$'1152x648+1920,432\n1920x1080+0,0'
+actual_layout="$(LC_ALL=C sort "$FIT_ROOT/layout.txt")"
+if [[ "$actual_layout" != "$EXPECTED_LAYOUT" ]]; then
+  { echo "HARNESS FAULT: the applied layout is not the operator layout"
+    echo "  expected: $(tr '\n' ' ' <<<"$EXPECTED_LAYOUT")"
+    echo "  actual:   $(tr '\n' ' ' <<<"$actual_layout")"
+  } >&2
+  exit 2
+fi
 
 #------------------------------------------------------------------ fixtures --
 gen_clip() {
   local out="$1" size="$2"
   [[ -f "$out" ]] && return 0
   echo "== generating $size fixture: $out"
-  ffmpeg -hide_banner -loglevel error -y \
-    -f lavfi -i "testsrc2=size=$size:rate=30" -f lavfi -i sine -t 30 \
-    -c:v libx264 -preset ultrafast -crf 30 -c:a aac "$out"
+  # A failed generation (no libx264, full disk) is an environment fault: under
+  # set -e it would exit 1, the app-defect verdict.
+  if ! ffmpeg -hide_banner -loglevel error -y \
+      -f lavfi -i "testsrc2=size=$size:rate=30" -f lavfi -i sine -t 30 \
+      -c:v libx264 -preset ultrafast -crf 30 -c:a aac "$out"; then
+    rm -f "$out"
+    echo "HARNESS FAULT: could not generate the $size fixture $out" >&2
+    exit 2
+  fi
 }
 [[ -n "$CLIP_16X9" ]] || { CLIP_16X9="$FIT_ROOT/clip-16x9.mkv"; gen_clip "$CLIP_16X9" 1920x1080; }
 [[ -n "$CLIP_4K" ]] || { CLIP_4K="$FIT_ROOT/clip-4k.mkv"; gen_clip "$CLIP_4K" 3840x2160; }
