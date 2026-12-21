@@ -9867,6 +9867,28 @@ fn resize_handles_pick_corners_before_edges_and_preserve_nearby_controls() {
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn closed_side_panel_does_not_intercept_an_underlying_action() {
+    fn wait_for_gtk_state(
+        context: &glib::MainContext,
+        timeout: Duration,
+        label: &str,
+        mut condition: impl FnMut() -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if condition() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out after {timeout:?} waiting for {label}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     on_gtk_thread(|| {
         let history_action = gtk::Button::with_label("History actions");
         history_action.set_hexpand(true);
@@ -9900,15 +9922,29 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
         window.present();
 
         let context = glib::MainContext::default();
-        let settle = || {
-            for _ in 0..40 {
-                while context.pending() {
-                    context.iteration(false);
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-        };
-        settle();
+        let max_transition_ms = u64::from(
+            panel_revealer
+                .transition_duration()
+                .max(fade_revealer.transition_duration()),
+        );
+        let state_timeout = Duration::from_millis(max_transition_ms.saturating_mul(4).max(2_000));
+
+        wait_for_gtk_state(
+            &context,
+            state_timeout,
+            "side-panel window to map and allocate",
+            || {
+                window.is_mapped()
+                    && overlay.is_mapped()
+                    && overlay.allocated_width() >= SIDE_PANEL_WIDTH
+                    && overlay.allocated_height() >= 120
+                    && history_action.is_mapped()
+                    && history_action.allocated_width() >= SIDE_PANEL_WIDTH
+                    && history_action.allocated_height() >= 120
+                    && panel_revealer.is_child_revealed() == panel_revealer.reveals_child()
+                    && fade_revealer.is_child_revealed() == fade_revealer.reveals_child()
+            },
+        );
 
         let toggle = gtk::Button::new();
         let user_visible = Rc::new(Cell::new(false));
@@ -9925,7 +9961,20 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
             &chrome,
             true,
         );
-        settle();
+        wait_for_gtk_state(
+            &context,
+            state_timeout,
+            "open side-panel revealers and allocation to settle",
+            || {
+                panel_revealer.reveals_child()
+                    && panel_revealer.is_child_revealed()
+                    && fade_revealer.reveals_child()
+                    && fade_revealer.is_child_revealed()
+                    && panel_action.is_mapped()
+                    && panel_action.allocated_width() >= SIDE_PANEL_WIDTH
+                    && panel_action.allocated_height() >= 120
+            },
+        );
 
         let point_x = f64::from(overlay.allocated_width() - SIDE_PANEL_WIDTH / 2);
         let point_y = 60.0;
@@ -9949,10 +9998,20 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
         );
 
         chrome.show_persistently();
-        settle();
+        wait_for_gtk_state(
+            &context,
+            state_timeout,
+            "closed side-panel revealers to settle",
+            || {
+                panel_revealer.is_child_revealed() == panel_revealer.reveals_child()
+                    && fade_revealer.is_child_revealed() == fade_revealer.reveals_child()
+            },
+        );
         assert!(!panel_revealer.reveals_child());
+        assert!(!panel_revealer.is_child_revealed());
         assert!(!panel_revealer.can_target());
         assert!(!fade_revealer.reveals_child());
+        assert!(!fade_revealer.is_child_revealed());
         assert!(!user_visible.get());
 
         let picked = overlay
@@ -9973,7 +10032,12 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
         );
 
         window.close();
-        settle();
+        wait_for_gtk_state(
+            &context,
+            state_timeout,
+            "side-panel window to unmap after close",
+            || !window.is_mapped(),
+        );
     });
 }
 
