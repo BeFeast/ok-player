@@ -67,7 +67,7 @@ public sealed partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
-            Player.SaveProgress();                 // persist resume position on app close
+            Player.Shutdown(); // Closed may arrive without XAML Unloaded
             _systemMediaControls?.Dispose();
             _systemMediaControls = null;
             App.Settings.Changed -= ApplyAppTheme; // don't keep this closed window rooted
