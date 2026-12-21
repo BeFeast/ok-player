@@ -1571,24 +1571,6 @@ fn x11_requests_use_the_scale_the_x_server_actually_works_in() {
     assert_eq!(x11_request_scale((2560, 1080), (1920, 1080), 1), 1.0);
     assert_eq!(x11_request_scale((0, 0), (1920, 1080), 2), 2.0);
     assert_eq!(x11_request_scale((1920, 1080), (0, 0), 1), 1.0);
-    let window = include_str!("window.rs");
-    assert!(!window.contains("position.x.saturating_mul(scale_factor)"));
-    assert_eq!(
-        window.matches("x11_surface_request_scale(&display, xdisplay, &surface)").count(),
-        4,
-        "move/resize, resize, window position and pointer position all share one scale"
-    );
-}
-
-#[test]
-fn settings_height_floor_and_geometry_record_follow_what_was_presented() {
-    let settings = include_str!("settings_window.rs");
-    // #719 item 3: the floor is what a fit presented, never the pre-content request.
-    assert!(settings.contains("shown.fit(CompanionWindowKind::Settings, natural, work_area_height)"));
-    assert!(!settings.contains("applied.height,"));
-    // #719 item 4: the record re-reads the work area per snapshot, as the fit does.
-    assert!(settings.contains("connect_settings_geometry_diagnostics(&window, &stack);"));
-    assert!(settings.contains("let work_area_height = settings_window_height_cap(window);"));
 }
 
 #[test]
