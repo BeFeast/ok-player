@@ -1511,8 +1511,9 @@ impl MusicSurface {
             let volume = observed
                 .and_then(|s| s.volume)
                 .unwrap_or_else(|| state.settings.volume());
-            let speed = observed
-                .and_then(|s| s.speed)
+            let speed = state
+                .pending_speed
+                .or_else(|| observed.and_then(|s| s.speed))
                 .filter(|s| s.is_finite() && *s > 0.0)
                 .unwrap_or(1.0);
             (volume, speed)

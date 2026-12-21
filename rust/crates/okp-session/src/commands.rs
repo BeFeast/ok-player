@@ -633,8 +633,8 @@ impl CommandRegistry {
 
     fn is_available(&self, id: &str) -> bool {
         SESSION_COMMANDS.contains(&id)
-            || (self.platform == Platform::MacOs
-                && (matches!(id, "speed-up" | "speed-down") || geometry_command(id).is_some()))
+            || matches!(id, "speed-up" | "speed-down")
+            || (self.platform == Platform::MacOs && geometry_command(id).is_some())
             || self.shell_commands.iter().any(|shell| shell == id)
     }
 }
@@ -932,16 +932,18 @@ mod tests {
     }
 
     #[test]
-    fn speed_commands_are_exclusive_to_the_macos_registry() {
+    fn speed_commands_are_available_on_linux_and_macos() {
         let linux = registry(Platform::Linux, &[]);
         let snapshot = playing(SourceKind::Local, "/media/film.mkv");
         let rows = linux.resolve(&snapshot, WindowState::default(), 1);
-        for id in ["speed-up", "speed-down"] {
-            assert!(!rows.iter().any(|row| row.id == id));
-            assert!(matches!(
+        for (id, expected_speed) in [("speed-up", 1.25), ("speed-down", 0.75)] {
+            assert!(rows.iter().any(|row| row.id == id), "{id} missing on Linux");
+            assert_eq!(
                 linux.invocation(id, &snapshot),
-                Invocation::Refuse(RejectReason::UnknownCommand, _)
-            ));
+                Invocation::Run(Command::SetSpeed {
+                    speed: expected_speed,
+                })
+            );
         }
     }
 

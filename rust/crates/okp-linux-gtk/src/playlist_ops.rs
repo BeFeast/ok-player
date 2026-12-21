@@ -249,6 +249,7 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.pending_launch_tracks = None;
     state.next_launch_directives = None;
     state.pending_preferences = None;
+    state.pending_speed = None;
     state.video_transform.reset();
     state.ab_loop = AbLoopState::default();
     state.karaoke.begin_source();

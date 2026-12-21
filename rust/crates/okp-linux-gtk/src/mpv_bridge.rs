@@ -2365,9 +2365,18 @@ pub(crate) fn connect_state_poll(
                 } else {
                     "Pause (Space)"
                 }));
+            let displayed_speed = {
+                let mut state = state.borrow_mut();
+                if let (Some(pending), Some(observed)) = (state.pending_speed, playback.speed)
+                    && speed_matches(pending, observed)
+                {
+                    state.pending_speed = None;
+                }
+                state.pending_speed.or(playback.speed).unwrap_or(1.0)
+            };
             controls
                 .speed_button
-                .set_label(&format_osc_speed(playback.speed.unwrap_or(1.0)));
+                .set_label(&format_osc_speed(displayed_speed));
             update_fullscreen_button(&controls.fullscreen_button, window.is_fullscreen());
             controls.seek.set_sensitive(has_media && duration > 0.0);
 
