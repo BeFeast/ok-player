@@ -22,6 +22,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Compile the actual panel against headless event and resource probes. No WinUI runtime or GPU. -->
+    <Compile Include="..\..\src\OkPlayer.Render\MpvVideoPanel.cs" Link="Render\MpvVideoPanel.cs" />
     <ProjectReference Include="..\..\src\OkPlayer.Core\OkPlayer.Core.csproj" />
   </ItemGroup>
 

@@ -389,7 +389,8 @@ struct JellyfinView: View {
                 Image(systemName: "magnifyingglass")
             }.accessibilityLabel("Focus Jellyfin search")
             TextField("Search movies and episodes", text: $library.query)
-                .textFieldStyle(.plain).focused($searching)
+                .textFieldStyle(.plain)
+                .browserFindTarget(.jellyfin, focus: $searching)
                 .onSubmit { if library.searchTerm != library.query { library.search() } }
                 .task(id: library.query) {
                     guard library.user != nil, library.selection == nil,

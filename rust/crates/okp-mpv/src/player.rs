@@ -661,9 +661,12 @@ impl RawReader {
     }
 
     pub(crate) fn media_info(&self, path: Option<&Path>) -> Result<MediaInfo, MpvError> {
-        let title = path
-            .map(display_path_name)
-            .or_else(|| self.get_string("media-title").ok().flatten())
+        let title = self
+            .get_string("media-title")
+            .ok()
+            .flatten()
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| path.map(display_path_name))
             .unwrap_or_else(|| "Untitled media".to_owned());
         let path_text = path.map(|path| path.display().to_string());
         let mut sections = Vec::new();
@@ -2112,14 +2115,20 @@ impl Mpv {
     }
 
     pub fn load_file(&self, path: &Path) -> Result<(), MpvError> {
+        self.load_file_entry(path).map(|_| ())
+    }
+
+    /// Replace the current media with the local file at `path` and return the
+    /// playlist entry id libmpv assigned to it, when available, to match
+    /// against [`EntryEvent::playlist_entry_id`].
+    pub fn load_file_entry(&self, path: &Path) -> Result<Option<i64>, MpvError> {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load();
         }
         let command = CString::new("loadfile")?;
         let path = path_to_cstring(path)?;
         let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
-
-        check(unsafe { ffi::mpv_command(self.handle.as_ptr(), args.as_ptr()) })
+        self.loadfile_command_entry(&args)
     }
 
     pub fn load_url(&self, url: &str) -> Result<(), MpvError> {
@@ -2159,6 +2168,10 @@ impl Mpv {
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let (_c_args, ptrs) = command_args(&args)?;
+        self.loadfile_command_entry(&ptrs)
+    }
+
+    fn loadfile_command_entry(&self, ptrs: &[*const c_char]) -> Result<Option<i64>, MpvError> {
         let mut result = ffi::mpv_node {
             value: ffi::mpv_node_value { int64: 0 },
             format: ffi::MPV_FORMAT_NONE,
@@ -2168,7 +2181,13 @@ impl Mpv {
         // only in that case.
         let entry = unsafe { node_map_int64(&result, "playlist_entry_id") };
         unsafe { ffi::mpv_free_node_contents(&mut result) };
-        Ok(entry.filter(|id| *id > 0))
+        Ok(entry.filter(|id| *id > 0).or_else(|| {
+            self.reader()
+                .get_i64("playlist/0/id")
+                .ok()
+                .flatten()
+                .filter(|id| *id > 0)
+        }))
     }
 
     pub fn add_subtitle_file(&self, path: &Path) -> Result<(), MpvError> {
@@ -2606,7 +2625,7 @@ impl Mpv {
 
     /// Move subtitles without waiting for the core while the host lays out its controls.
     pub fn set_subtitle_position_async(&self, position: f64) -> Result<(), MpvError> {
-        self.command_async(&["no-osd", "set", "sub-pos", &position.to_string()])
+        self.set_double_async("sub-pos", position.clamp(0.0, 100.0))
     }
 
     /// Apply one curated subtitle appearance preset live. The shell supplies the trusted option
@@ -3722,14 +3741,18 @@ pub(crate) fn audio_devices_from_entries(
 }
 
 pub(crate) fn media_info_with_source(info: Option<MediaInfo>, source: &Path) -> MediaInfo {
+    let source_path = source.display().to_string();
     let mut info = info.unwrap_or_else(|| MediaInfo {
         title: String::new(),
         path: None,
         sections: Vec::new(),
         tracks: Vec::new(),
     });
-    info.title = display_path_name(source);
-    info.path = Some(source.display().to_string());
+    let preserved = info.title.trim();
+    if preserved.is_empty() || preserved == "Untitled media" {
+        info.title = display_path_name(source);
+    }
+    info.path = Some(source_path);
     info
 }
 
@@ -4569,6 +4592,82 @@ mod tests {
             "1\n00:00:00,000 --> 00:00:02,000\nSRT SIDECAR\n",
             "subrip",
         );
+    }
+
+    #[test]
+    fn load_file_entry_stamps_distinct_entry_ids_on_endfile() {
+        if !enter_real_mpv_case(
+            "load-file-entry-id",
+            "player::tests::load_file_entry_stamps_distinct_entry_ids_on_endfile",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-entry-id");
+        let clip_a = root.path().join("a.avi");
+        let clip_b = root.path().join("b.avi");
+        write_codec_neutral_media_fixture(&clip_a);
+        write_codec_neutral_media_fixture(&clip_b);
+
+        let options = vec![
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+        mpv.start_event_pump_without_audio_devices();
+
+        let entry_a = mpv
+            .load_file_entry(&clip_a)
+            .expect("load_file_entry for clip A should succeed")
+            .expect("libmpv should assign a playlist_entry_id for clip A");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut loaded_a = false;
+        while !loaded_a {
+            for event in mpv.take_lifecycle_events_with_entries() {
+                if matches!(event.event, MpvEvent::FileLoaded { .. })
+                    && event.playlist_entry_id == Some(entry_a)
+                {
+                    loaded_a = true;
+                }
+            }
+            if !loaded_a {
+                assert!(Instant::now() < deadline, "clip A failed to load");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let entry_b = mpv
+            .load_file_entry(&clip_b)
+            .expect("load_file_entry for clip B should succeed")
+            .expect("libmpv should assign a playlist_entry_id for clip B");
+        assert!(
+            entry_b > entry_a,
+            "second load must receive a higher playlist_entry_id ({entry_b} > {entry_a})"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_end_a = false;
+        let mut saw_load_b = false;
+        while !(saw_end_a && saw_load_b) {
+            for event in mpv.take_lifecycle_events_with_entries() {
+                match event.event {
+                    MpvEvent::EndFile { .. } if event.playlist_entry_id == Some(entry_a) => {
+                        saw_end_a = true;
+                    }
+                    MpvEvent::FileLoaded { .. } if event.playlist_entry_id == Some(entry_b) => {
+                        saw_load_b = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !(saw_end_a && saw_load_b) {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected EndFile for A ({saw_end_a}) and FileLoaded for B ({saw_load_b})"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     #[test]
@@ -5686,6 +5785,45 @@ mod tests {
     }
 
     #[test]
+    fn media_info_with_source_preserves_embedded_title_and_falls_back_to_filename() {
+        let source = Path::new("/videos/job-1703810-1797788324163213229-ac911207979076d6.mp4");
+        let with_embedded = media_info_with_source(
+            Some(MediaInfo {
+                title: "Quarterly Architecture Review".to_owned(),
+                path: None,
+                sections: Vec::new(),
+                tracks: Vec::new(),
+            }),
+            source,
+        );
+        assert_eq!(with_embedded.title, "Quarterly Architecture Review");
+        assert_eq!(
+            with_embedded.path.as_deref(),
+            Some("/videos/job-1703810-1797788324163213229-ac911207979076d6.mp4")
+        );
+
+        let fallback_none = media_info_with_source(None, source);
+        assert_eq!(
+            fallback_none.title,
+            "job-1703810-1797788324163213229-ac911207979076d6.mp4"
+        );
+
+        let fallback_untitled = media_info_with_source(
+            Some(MediaInfo {
+                title: "Untitled media".to_owned(),
+                path: None,
+                sections: Vec::new(),
+                tracks: Vec::new(),
+            }),
+            source,
+        );
+        assert_eq!(
+            fallback_untitled.title,
+            "job-1703810-1797788324163213229-ac911207979076d6.mp4"
+        );
+    }
+
+    #[test]
     fn embedded_playback_hands_window_dragging_to_the_host_shell() {
         // mpv would otherwise start a toplevel move on a press over the video
         // surface; embedded playback has no toplevel, so that call crashes the
@@ -5909,6 +6047,48 @@ mod tests {
             (mpv.observed_subtitle_scale() - 1.35).abs() < 0.005,
             "expected observed subtitle scale near 1.35, got {}",
             mpv.observed_subtitle_scale()
+        );
+    }
+
+    #[test]
+    fn set_subtitle_position_async_updates_and_clamps_sub_pos() {
+        let mut mpv = Mpv::new().expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.set_subtitle_position_async(82.5)
+            .expect("async subtitle position update should queue");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 82.5).abs() >= 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let observed = mpv.subtitle_position().ok().flatten();
+        assert!(
+            observed.is_some_and(|pos| (pos - 82.5).abs() < 0.01),
+            "expected subtitle position near 82.5, got {observed:?}"
+        );
+
+        mpv.set_subtitle_position_async(125.0)
+            .expect("async clamped subtitle position update should queue");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 82.5).abs() < 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let clamped = mpv.subtitle_position().ok().flatten();
+        assert!(
+            clamped.is_some_and(|pos| (pos - 100.0).abs() < 0.01),
+            "expected out-of-range subtitle position to clamp to 100.0, got {clamped:?}"
         );
     }
 

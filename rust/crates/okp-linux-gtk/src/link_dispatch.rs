@@ -1123,7 +1123,7 @@ mod tests {
             }
             // The engine rejects the source (the camera server was asleep): the window keeps
             // its name for the failure card and Retry, but nothing plays it.
-            apply_endfile_error(&player.state, 7, Some(&engine_path), &[]);
+            apply_endfile_error(&player.state, 7, None, Some(&engine_path), &[]);
             assert_eq!(load_state(&player), network_media::MediaLoadState::Failed);
             let failed_generation = player.generation();
             player.surface.take();
@@ -1167,18 +1167,19 @@ mod tests {
         type Ending = fn(&Rc<RefCell<PlayerState>>, &Path);
         let endings: [(&str, Ending); 3] = [
             ("the load failed", |state, path| {
-                apply_endfile_error(state, 7, path.to_str(), &[]);
+                apply_endfile_error(state, 7, None, path.to_str(), &[]);
             }),
             ("it ended with a decoder failure", |state, path| {
                 assert!(apply_endfile_eof_diagnostic(
                     state,
+                    None,
                     path.to_str(),
                     &["[ffmpeg/video] Decoder not found for codec hevc".to_owned()],
                 ));
             }),
             // What the end-of-file event does for the last item in Up Next.
             ("it played to the end", |state, path| {
-                finish_current_progress(state, path.to_str(), None);
+                finish_current_progress(state, None, path.to_str(), None);
                 assert!(!advance_playlist_on_eof(state));
             }),
         ];

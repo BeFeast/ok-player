@@ -226,50 +226,7 @@ pub(crate) fn chapters_to_ffmetadata(
     chapters: &[ResolvedChapter],
     duration: Option<f64>,
 ) -> Option<String> {
-    if chapters.is_empty() {
-        return None;
-    }
-    let mut text = String::from(";FFMETADATA1\n");
-    for (index, chapter) in chapters.iter().enumerate() {
-        let start_secs = if chapter.start.is_finite() && chapter.start >= 0.0 {
-            chapter.start
-        } else {
-            0.0
-        };
-        let start = (start_secs * 1000.0).round() as u64;
-        let end = chapters
-            .get(index + 1)
-            .map(|next| next.start)
-            .or(duration)
-            .filter(|v| v.is_finite() && *v > start_secs)
-            .map(|end| (end * 1000.0).round() as u64)
-            .filter(|end| *end > start)
-            .unwrap_or(start + 1);
-        text.push_str(&format!(
-            "[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\n"
-        ));
-        if let Some(title) = chapter.title.as_deref() {
-            text.push_str("title=");
-            text.push_str(&escape_ffmetadata(title));
-            text.push('\n');
-        }
-    }
-    Some(text)
-}
-
-fn escape_ffmetadata(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '=' | ';' | '#' | '\\' | '\n' => {
-                escaped.push('\\');
-                escaped.push(character);
-            }
-            '\r' => {}
-            other => escaped.push(other),
-        }
-    }
-    escaped
+    okp_core::url_resolver::chapters_to_ffmetadata(chapters, duration)
 }
 
 fn is_stream_uri(path: &str) -> bool {

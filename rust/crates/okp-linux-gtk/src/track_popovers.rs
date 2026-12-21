@@ -2346,17 +2346,26 @@ pub(crate) fn drain_mpv_events(
         let mpv = player.mpv.as_ref()?;
         player
             .resolved_playback
-            .take_events(mpv, &mut player.url_resolver)
+            .take_entry_events(mpv, &mut player.url_resolver)
     };
 
     let mut auto_fit_dimensions = None;
-    for event in events {
+    for okp_mpv::EntryEvent {
+        event,
+        playlist_entry_id,
+    } in events
+    {
+        if crate::mpv_bridge::event_needs_embed_parent_commit(&event) {
+            crate::mpv_bridge::commit_native_embed_parent(&state.borrow());
+        }
         // During extraction, these belong to the old engine source that was stopped.
-        if state.borrow().url_resolver.is_resolving()
-            && !matches!(
-                event,
-                MpvEvent::CommandReply { .. } | MpvEvent::ScreenshotRawReply { .. }
-            )
+        // Likewise, any lifecycle event stamped with an older libmpv playlist entry id
+        // belongs to a superseded source (#769).
+        if !matches!(
+            event,
+            MpvEvent::CommandReply { .. } | MpvEvent::ScreenshotRawReply { .. }
+        ) && (state.borrow().url_resolver.is_resolving()
+            || is_stale_engine_entry(state, playlist_entry_id))
         {
             continue;
         }
@@ -2368,9 +2377,12 @@ pub(crate) fn drain_mpv_events(
                 // Diagnostic only. The engine logged a decoder problem, not a
                 // failed source, so tell the user what it said and let playback
                 // continue; `EndFile` is what fails a source.
-                if let Some(diagnostic) =
-                    runtime_decoder_notice(state, path.as_deref(), &diagnostic_messages)
-                {
+                if let Some(diagnostic) = runtime_decoder_notice(
+                    state,
+                    playlist_entry_id,
+                    path.as_deref(),
+                    &diagnostic_messages,
+                ) {
                     status_toast.show_notice(&diagnostic.message);
                 }
             }
@@ -2452,14 +2464,23 @@ pub(crate) fn drain_mpv_events(
                 diagnostic_messages,
                 last_duration,
             } if reason.is_eof() => {
-                let failed =
-                    apply_endfile_eof_diagnostic(state, path.as_deref(), &diagnostic_messages);
+                let failed = apply_endfile_eof_diagnostic(
+                    state,
+                    playlist_entry_id,
+                    path.as_deref(),
+                    &diagnostic_messages,
+                );
                 if failed && fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
                 } else if !failed && !handle_interrupted_eof(state, path.as_deref(), last_duration)
                 {
                     if state.borrow().playlist.list().repeat() != RepeatMode::One {
-                        finish_current_progress(state, path.as_deref(), last_duration);
+                        finish_current_progress(
+                            state,
+                            playlist_entry_id,
+                            path.as_deref(),
+                            last_duration,
+                        );
                     }
                     let advanced = advance_playlist_on_eof(state);
                     if env::var_os("OKP_DEBUG_IDLE_RETURN_SMOKE").is_some()
@@ -2487,7 +2508,13 @@ pub(crate) fn drain_mpv_events(
                 } else if !fallback_guest_or_kept_stream(state, path.as_deref())
                     && !retry_refused_stream(state, path.as_deref(), &diagnostic_messages)
                 {
-                    apply_endfile_error(state, error, path.as_deref(), &diagnostic_messages);
+                    apply_endfile_error(
+                        state,
+                        error,
+                        playlist_entry_id,
+                        path.as_deref(),
+                        &diagnostic_messages,
+                    );
                 }
             }
             MpvEvent::AudioGraphFailed { message } => {

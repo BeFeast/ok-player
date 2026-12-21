@@ -278,6 +278,7 @@ impl YoutubeView {
         let weak = Rc::downgrade(&view);
         view.page.connect_map(move |_| {
             if let Some(v) = weak.upgrade() {
+                v.refresh_if_changed();
                 v.restore();
             }
         });
@@ -367,14 +368,18 @@ impl YoutubeView {
         }
         self.render();
     }
+    pub fn refresh_if_changed(self: &Rc<Self>) {
+        if self.started.get() && self.progress_changed.replace(false) {
+            self.render();
+        }
+    }
     pub fn shown(self: &Rc<Self>) {
         if !self.started.replace(true) {
+            self.progress_changed.set(false);
             self.render();
             self.identify(true);
         } else {
-            if self.progress_changed.replace(false) {
-                self.render();
-            }
+            self.refresh_if_changed();
             if !self.busy.get() {
                 self.identify(false);
             }
@@ -726,22 +731,45 @@ impl YoutubeView {
             }
         }
     }
-    pub fn progress(&self, source: &PlaylistItem, pos: f64, duration: f64, finished: bool) {
+    pub fn progress(
+        self: &Rc<Self>,
+        source: &PlaylistItem,
+        pos: f64,
+        duration: f64,
+        finished: bool,
+    ) {
         let PlaylistItem::Url(url) = source else {
             return;
         };
         let Some(id) = okp_core::youtube_access::youtube_video_id(url) else {
             return;
         };
-        let mut m = self.data.borrow_mut();
-        let channel = m.cache.find_video(&id).and_then(|v| v.channel_id.clone());
-        if m.manager
-            .record_playback(&id, channel.as_deref(), pos, duration, finished, now())
-        {
-            self.progress_changed.set(true);
-            if !m.save() {
-                self.toast.show("Could not save YouTube progress");
+        let (changed, completed_now) = {
+            let mut m = self.data.borrow_mut();
+            let channel = m.cache.find_video(&id).and_then(|v| v.channel_id.clone());
+            let was_completed = m.manager.state().is_completed(&id);
+            if m.manager
+                .record_playback(&id, channel.as_deref(), pos, duration, finished, now())
+            {
+                if !m.save() {
+                    self.toast.show("Could not save YouTube progress");
+                }
+                (true, !was_completed && m.manager.state().is_completed(&id))
+            } else {
+                (false, false)
             }
+        };
+        if changed {
+            self.progress_changed.set(true);
+        }
+        // Watching past the completion mark leaves the Unwatched list at once, the same as
+        // playing to the end (#1419): a viewer who stops in the closing credits has watched it.
+        if (finished || completed_now)
+            && self.started.get()
+            && self.page.is_mapped()
+            && self.progress_changed.replace(false)
+        {
+            self.render();
         }
     }
 }
@@ -915,6 +943,188 @@ mod tests {
             view.key(gdk::Key::s);
             assert_eq!(store.load_user_state().unwrap(), saved);
             assert!(view.cards.borrow().is_empty());
+            window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn youtube_video_eof_marks_watched_and_refreshes_youtube_tab() {
+        on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let toast = Rc::new(StatusToast::new());
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(1050)
+                .default_height(640)
+                .build();
+            let surface = build_empty_surface(&window, state.clone(), toast.clone());
+            let view = &surface.youtube;
+            let page = okp_core::youtube_browse::BrowsePage {
+                videos: ["video000001", "video000002", "video000003"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| FeedVideo {
+                        video_id: id.to_owned(),
+                        title: format!("Episode {i}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            view.data
+                .borrow_mut()
+                .page(Some(&FeedKey::Subscriptions), &page, true);
+            window.set_child(Some(surface.widget()));
+            window.present();
+            surface.show_youtube();
+            settle_main_loop(15);
+            assert_eq!(view.cards.borrow().len(), 3);
+
+            // Simulate playing the first YouTube video from the YouTube tab until EOF,
+            // then returning to the idle surface (still on the YouTube tab).
+            let url1 = page.videos[0].watch_url();
+            let source1 = PlaylistItem::Url(url1.clone());
+            {
+                let mut s = state.borrow_mut();
+                s.current_url = Some(url1.clone());
+                s.media_load_state = network_media::MediaLoadState::Playing;
+                s.history.prepare(&source1, None, true);
+                s.history.dispatched(
+                    source1.clone(),
+                    true,
+                    okp_core::history::HistoryOpenIntent::Explicit,
+                );
+            }
+            history_media_loaded(&state);
+            surface.mark_stale();
+            surface.set_has_media(true);
+            settle_main_loop(5);
+
+            finish_current_progress(&state, None, Some(&url1), Some(120.0));
+            clear_loaded_media_state(&state);
+            surface.refresh_when_stale(&window, &state, toast.clone());
+            surface.set_has_media(false);
+            settle_main_loop(10);
+
+            // History persisted the YouTube URL as finished.
+            assert!(
+                state.borrow().history.search("").iter().any(|entry| {
+                    entry.source() == source1
+                        && entry.state_kind == okp_core::history_format::HistoryStateKind::Finished
+                }),
+                "History must mark the YouTube video finished after EOF"
+            );
+            // YoutubeUserState persisted completed = true.
+            let store = view.data.borrow().store.clone();
+            let saved = store.load_user_state().unwrap();
+            assert!(
+                saved
+                    .watch_metrics
+                    .get("video000001")
+                    .is_some_and(|m| m.completed),
+                "YoutubeUserState must persist completed=true after EOF"
+            );
+            // The live YouTube tab (still on default Unwatched filter) must reflect the
+            // watched state without requiring a tab switch.
+            let visible_ids: Vec<String> = view
+                .cards
+                .borrow()
+                .iter()
+                .map(|(_, v)| v.video_id.clone())
+                .collect();
+            assert!(
+                !visible_ids.iter().any(|id| id == "video000001"),
+                "Finished YouTube video must leave the Unwatched feed upon return to YouTube tab; still visible: {visible_ids:?}"
+            );
+
+            // Also verify EOF while the YouTube tab is already mapped (browsing overlay).
+            let url2 = page.videos[1].watch_url();
+            let source2 = PlaylistItem::Url(url2.clone());
+            {
+                let mut s = state.borrow_mut();
+                s.current_url = Some(url2.clone());
+                s.media_load_state = network_media::MediaLoadState::Playing;
+                s.history.prepare(&source2, None, true);
+                s.history.dispatched(
+                    source2.clone(),
+                    true,
+                    okp_core::history::HistoryOpenIntent::Explicit,
+                );
+            }
+            history_media_loaded(&state);
+            finish_current_progress(&state, None, Some(&url2), Some(90.0));
+            clear_loaded_media_state(&state);
+            settle_main_loop(5);
+            let visible_ids: Vec<String> = view
+                .cards
+                .borrow()
+                .iter()
+                .map(|(_, v)| v.video_id.clone())
+                .collect();
+            assert!(
+                !visible_ids.iter().any(|id| id == "video000002"),
+                "Finished YouTube video must update immediately while YouTube tab is mapped; still visible: {visible_ids:?}"
+            );
+
+            // Stopping in the closing seconds (past the completion mark, no EOF) while the
+            // YouTube tab is mapped also leaves the Unwatched list at once (#1419).
+            let url3 = page.videos[2].watch_url();
+            view.progress(&PlaylistItem::Url(url3.clone()), 50., 100., false);
+            settle_main_loop(5);
+            assert!(
+                view.cards
+                    .borrow()
+                    .iter()
+                    .any(|(_, v)| v.video_id == "video000003")
+            );
+            view.progress(&PlaylistItem::Url(url3), 92., 100., false);
+            settle_main_loop(5);
+            let visible_ids: Vec<String> = view
+                .cards
+                .borrow()
+                .iter()
+                .map(|(_, v)| v.video_id.clone())
+                .collect();
+            assert!(
+                !visible_ids.iter().any(|id| id == "video000003"),
+                "A video watched past the completion mark must leave Unwatched at once; still visible: {visible_ids:?}"
+            );
+
+            // Negative control: Private Session must not persist watched state to History
+            // or YoutubeUserState on disk.
+            let saved_before_private = store.load_user_state().unwrap();
+            set_private_session(&mut state.borrow_mut(), true);
+            let url3 = page.videos[2].watch_url();
+            let source3 = PlaylistItem::Url(url3.clone());
+            {
+                let mut s = state.borrow_mut();
+                s.current_url = Some(url3.clone());
+                s.media_load_state = network_media::MediaLoadState::Playing;
+                s.history.prepare(&source3, None, true);
+                s.history.dispatched(
+                    source3.clone(),
+                    true,
+                    okp_core::history::HistoryOpenIntent::Explicit,
+                );
+            }
+            history_media_loaded(&state);
+            finish_current_progress(&state, None, Some(&url3), Some(60.0));
+            clear_loaded_media_state(&state);
+            assert!(
+                !state
+                    .borrow()
+                    .history
+                    .search("")
+                    .iter()
+                    .any(|entry| entry.source() == source3),
+                "Private Session must not persist finished YouTube video in History"
+            );
+            assert_eq!(
+                store.load_user_state().unwrap(),
+                saved_before_private,
+                "Private Session must not persist watched state in YoutubeUserState"
+            );
+
             window.close();
         });
     }

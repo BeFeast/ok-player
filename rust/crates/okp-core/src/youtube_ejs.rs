@@ -2668,9 +2668,10 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN"
             }
 
             let mut overflow = UnixStream::connect(broker.sock_path()).unwrap();
-            overflow
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            // The broker answers 503 and closes right away; on macOS setsockopt on a socket
+            // whose peer already closed fails with EINVAL, so the timeout is best effort
+            // (the 503 is already buffered and the read returns at EOF).
+            let _ = overflow.set_read_timeout(Some(Duration::from_secs(2)));
             let mut resp = String::new();
             overflow.read_to_string(&mut resp).unwrap();
             assert!(resp.starts_with("HTTP/1.1 503 "), "{resp}");

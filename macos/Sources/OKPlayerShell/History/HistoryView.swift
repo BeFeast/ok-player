@@ -4,6 +4,7 @@ import SwiftUI
 struct HistoryView: View {
     let model: HistoryPageModel
     let posters: HistoryPosters
+    var chrome: BrowserChrome? = nil
     var onBounds: ([String: HistoryControl]) -> Void = { _ in }
 
 
@@ -123,7 +124,8 @@ struct HistoryView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            HistorySearchField(text: Binding(get: { model.search }, set: { model.setSearch($0) }))
+            HistorySearchField(text: Binding(get: { model.search }, set: { model.setSearch($0) }),
+                               onCreate: { chrome?.historyField = $0 })
                 .frame(maxWidth: .infinity)
                 .frame(height: 17)
                 .historyBounds("search")
