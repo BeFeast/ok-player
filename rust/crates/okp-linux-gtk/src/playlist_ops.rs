@@ -368,9 +368,33 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     let source = PlaylistItem::Url(url.clone());
     let start = prepare_history_open_at(state, &source, split.start);
     let path = cached.path.clone();
+    let replay_title = {
+        let state = state.borrow();
+        if state.private_session {
+            None
+        } else {
+            state
+                .playlist
+                .entry_title(&source)
+                .or_else(|| state.history.saved_url_title(url).map(str::to_owned))
+        }
+    };
     let result = {
         let state = state.borrow();
-        load_new_source(&state, |mpv| mpv.load_file(&path))
+        let mut options = vec![("ytdl", "no".to_owned())];
+        if let Some(title) = replay_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            options.push(("force-media-title", title.to_owned()));
+        } else if okp_core::youtube_open::is_youtube_url(url) {
+            options.push(("force-media-title", "YouTube".to_owned()));
+        }
+        load_new_source(&state, |mpv| match path.to_str() {
+            Some(target) => mpv.load_with_file_options(target, &options).map(|_| ()),
+            None => mpv.load_file(&path),
+        })
     };
     if matches!(result, Some(Err(_))) {
         drop(cached);
@@ -394,8 +418,9 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     {
         let mut state = state.borrow_mut();
         if let Some(mpv) = state.mpv.as_ref() {
-            mpv.set_media_source(Some(path.clone()));
+            mpv.set_media_source(None);
         }
+        state.resolved_url_title = replay_title;
         state.replay_engine_path = Some(path);
         state.replay_cache_pin = Some(cached.pin);
     }

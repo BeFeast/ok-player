@@ -661,9 +661,12 @@ impl RawReader {
     }
 
     pub(crate) fn media_info(&self, path: Option<&Path>) -> Result<MediaInfo, MpvError> {
-        let title = path
-            .map(display_path_name)
-            .or_else(|| self.get_string("media-title").ok().flatten())
+        let title = self
+            .get_string("media-title")
+            .ok()
+            .flatten()
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| path.map(display_path_name))
             .unwrap_or_else(|| "Untitled media".to_owned());
         let path_text = path.map(|path| path.display().to_string());
         let mut sections = Vec::new();
@@ -3722,14 +3725,18 @@ pub(crate) fn audio_devices_from_entries(
 }
 
 pub(crate) fn media_info_with_source(info: Option<MediaInfo>, source: &Path) -> MediaInfo {
+    let source_path = source.display().to_string();
     let mut info = info.unwrap_or_else(|| MediaInfo {
         title: String::new(),
         path: None,
         sections: Vec::new(),
         tracks: Vec::new(),
     });
-    info.title = display_path_name(source);
-    info.path = Some(source.display().to_string());
+    let preserved = info.title.trim();
+    if preserved.is_empty() || preserved == "Untitled media" {
+        info.title = display_path_name(source);
+    }
+    info.path = Some(source_path);
     info
 }
 
@@ -5683,6 +5690,45 @@ mod tests {
             "BT.2020 non-constant luminance"
         );
         assert_eq!(friendly_color_levels("limited"), "Limited / TV");
+    }
+
+    #[test]
+    fn media_info_with_source_preserves_embedded_title_and_falls_back_to_filename() {
+        let source = Path::new("/videos/job-1703810-1797788324163213229-ac911207979076d6.mp4");
+        let with_embedded = media_info_with_source(
+            Some(MediaInfo {
+                title: "Quarterly Architecture Review".to_owned(),
+                path: None,
+                sections: Vec::new(),
+                tracks: Vec::new(),
+            }),
+            source,
+        );
+        assert_eq!(with_embedded.title, "Quarterly Architecture Review");
+        assert_eq!(
+            with_embedded.path.as_deref(),
+            Some("/videos/job-1703810-1797788324163213229-ac911207979076d6.mp4")
+        );
+
+        let fallback_none = media_info_with_source(None, source);
+        assert_eq!(
+            fallback_none.title,
+            "job-1703810-1797788324163213229-ac911207979076d6.mp4"
+        );
+
+        let fallback_untitled = media_info_with_source(
+            Some(MediaInfo {
+                title: "Untitled media".to_owned(),
+                path: None,
+                sections: Vec::new(),
+                tracks: Vec::new(),
+            }),
+            source,
+        );
+        assert_eq!(
+            fallback_untitled.title,
+            "job-1703810-1797788324163213229-ac911207979076d6.mp4"
+        );
     }
 
     #[test]
