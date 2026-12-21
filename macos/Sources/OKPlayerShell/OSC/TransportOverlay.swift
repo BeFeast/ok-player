@@ -491,6 +491,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         case .leftMouseDragged:
             return consumedPanelPress
         case .leftMouseUp:
+            if consumedPanelPress { updateVolumePointer(at: point, hit: windowHit(at: point)) }
             defer { consumedPanelPress = false }
             return consumedPanelPress
         case .leftMouseDown, .rightMouseDown:
@@ -499,6 +500,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             // when the pointer moves or the panel hides in the meantime.
             let hit = windowHit(at: point)
             if event.type == .leftMouseDown {
+                // A click can be the first event after the window activates.
+                updateVolumePointer(at: point, hit: hit)
                 consumedPanelPress = hit === panel || hit === divider || hit === volumeCapsule ||
                     hit === artwork || hit === titleLabel || hit === detailLabel || hit === elapsedLabel
                 if event.modifierFlags.contains(.option), resetVolume(at: point) {
@@ -527,9 +530,13 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
     /// A scroll over video or the OSC adjusts the session's gain, even with the OSC hidden.
     private func scrolled(_ event: NSEvent, at point: NSPoint) -> Bool {
-        guard surface?.mapped == true, takesScroll(at: point) else { return false }
+        let hit = windowHit(at: point)
+        guard surface?.mapped == true, takesInput(at: point, hit: hit) else { return false }
         let input = ScrollInput(event: event)
-        if input.deltaY != 0 && !input.momentum { noteActivity() }
+        if input.deltaY != 0 && !input.momentum {
+            updateVolumePointer(at: point, hit: hit)
+            noteActivity()
+        }
         if acceptsVolumeWheel, let command = VolumeScrollAccumulator.command(steps: scrollSteps.steps(for: input)) {
             if event.modifierFlags.contains(.shift), case .nudgeVolume(let delta) = command {
                 dispatch?(.nudgeVolume(delta: delta / 10))
@@ -768,6 +775,11 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         dispatch?(.setVolume(volume: VolumeTrack.level(atFraction: fraction, maximum: volume.max)))
     }
 
+    private func updateVolumePointer(at point: NSPoint, hit: NSView?) {
+        volumePointer = surface?.hitTestable == true && hit?.isDescendant(of: panel) == true ? point : nil
+        updateVolumeReadout()
+    }
+
     private func updateVolumeReadout() {
         // A single target covers the speaker, the gap, the slider and the
         // reserved number area. Crossing between them never hides the field.
@@ -797,7 +809,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func closeVolume() {
-        if volumeReadout.currentEditor() != nil || window?.firstResponder === volumeSlider {
+        if volumeReadout.currentEditor() != nil || window?.firstResponder === volumeSlider
+            || window?.firstResponder === muteButton {
             window?.makeFirstResponder(focusReturn)
         }
         volumeSlider.cancelPress()
@@ -874,6 +887,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         previousButton.isEnabled = false
         nextButton.isEnabled = false
         muteButton.toolTip = Self.muteToolTip("Mute")
+        (muteButton as? TransportIconButton)?.onFocusChange = { [weak self] in self?.volumeInteraction($0) }
         scrubber.onScrub = { [weak self] phase, fraction in self?.scrubbed(phase, fraction) }
         scrubber.onAccessibilityStep = { [weak self] command in self?.dispatch?(command) }
         volumeSlider.onFraction = { [weak self] fraction in self?.volumeDragged(to: fraction) }
@@ -1093,6 +1107,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 /// Draws the transport button's highlighted state and keyboard focus.
 private final class TransportIconButton: NSButton {
     var primary = false
+    var onFocusChange: ((Bool) -> Void)?
 
     init() {
         super.init(frame: .zero)
@@ -1146,12 +1161,14 @@ private final class TransportIconButton: NSButton {
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
+        if accepted { onFocusChange?(true) }
         needsDisplay = true
         return accepted
     }
 
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
+        if resigned { onFocusChange?(false) }
         needsDisplay = true
         return resigned
     }
