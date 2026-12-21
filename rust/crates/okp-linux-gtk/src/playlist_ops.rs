@@ -983,6 +983,9 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                     state.storyboard = Some(storyboard);
                     state.storyboard_fetch_started = false;
                 }
+                if resolved.storyboard_timeline.is_some() {
+                    state.storyboard_timeline = resolved.storyboard_timeline;
+                }
                 let private = state.private_session;
                 let posters = state.url_posters.get_or_insert_with(|| {
                     okp_session::url_poster::SessionUrlPosters::new(Some(thumbnails::cache_base()))
@@ -1069,6 +1072,9 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
             if let Some(storyboard) = metadata.storyboard {
                 player.storyboard = Some(storyboard);
                 player.storyboard_fetch_started = false;
+            }
+            if metadata.storyboard_timeline.is_some() {
+                player.storyboard_timeline = metadata.storyboard_timeline;
             }
             let private = player.private_session;
             let posters = player.url_posters.get_or_insert_with(|| {
@@ -1629,13 +1635,14 @@ fn track_selection_id(selection: launch_args::TrackSelection) -> Option<i64> {
     }
 }
 
-fn reset_storyboard_state(state: &mut PlayerState) {
+pub(crate) fn reset_storyboard_state(state: &mut PlayerState) {
     if let Some(cancel) = state.storyboard_cancel.take() {
         cancel.store(true, std::sync::atomic::Ordering::Release);
     }
     state.storyboard = None;
     state.storyboard_frames.clear();
     state.storyboard_fetch_started = false;
+    state.storyboard_timeline = None;
 }
 
 /// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch

@@ -2543,14 +2543,25 @@ fn seek_hover_view(
     fraction: f64,
     preview: &SeekHoverPreview,
 ) -> SeekPreviewView {
-    use okp_core::seek_preview::PreviewChapter;
-
-    let path = state.current_file.as_deref();
-    preview.sync_frames(path);
+    preview.sync_frames(seek_hover_source(state));
     let duration = state
         .mpv
         .as_ref()
         .and_then(|mpv| mpv.observed_playback_state().duration);
+    seek_hover_projection(state, duration, fraction, &preview.worker)
+}
+
+/// The tooltip contents at `fraction` of `duration` for the source `worker`
+/// already follows.
+pub(crate) fn seek_hover_projection<F: Send + 'static>(
+    state: &PlayerState,
+    duration: Option<f64>,
+    fraction: f64,
+    worker: &SessionPreviewWorker<F>,
+) -> SeekPreviewView {
+    use okp_core::seek_preview::PreviewChapter;
+
+    let has_frames = seek_hover_source(state).is_some();
     let chapters: Vec<_> = state
         .chapters_snapshot
         .iter()
@@ -2563,12 +2574,33 @@ fn seek_hover_view(
         .collect();
     SeekPreviewView::project_hover(
         has_loaded_media_state(state),
-        path.is_some(),
+        has_frames,
         duration,
         &chapters,
         fraction,
-        &preview.worker,
+        worker,
     )
+}
+
+/// Where hover frames come from: the playing file, else the YouTube storyboard
+/// of the current stream (#1441), else nowhere — a timecode-only tooltip. The
+/// Private Session flag is part of a storyboard source, so toggling it drops
+/// every cached cell.
+pub(crate) fn seek_hover_source(
+    state: &PlayerState,
+) -> Option<okp_core::seek_preview::PreviewSource> {
+    use okp_core::seek_preview::PreviewSource;
+
+    if let Some(path) = state.current_file.as_deref() {
+        return Some(PreviewSource::Local(path.to_owned()));
+    }
+    state
+        .storyboard_timeline
+        .as_ref()
+        .map(|timeline| PreviewSource::Storyboard {
+            timeline: Arc::clone(timeline),
+            private: state.private_session,
+        })
 }
 
 /// Visual smoke hook: pop the seek hover tooltip over the timeline with a

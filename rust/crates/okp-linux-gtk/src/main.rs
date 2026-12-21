@@ -412,6 +412,9 @@ struct PlayerState {
     storyboard_frames: HashMap<i64, Vec<u8>>,
     storyboard_fetch_started: bool,
     storyboard_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Whole-timeline storyboard plan of the current YouTube stream, for the
+    /// seek hover preview (#1441). In memory only; reset with the source.
+    storyboard_timeline: Option<Arc<okp_core::youtube_storyboard_timeline::StoryboardTimeline>>,
     chapters_snapshot: Vec<Chapter>,
     private_session: bool,
     progress_reporter: progress_report::ProgressReporter,
@@ -2321,12 +2324,32 @@ impl StatusToast {
     }
 }
 
+/// One seek hover frame: a decoded file thumbnail on disk, or a YouTube
+/// storyboard cell that only ever lives in memory (#1441).
+#[derive(Clone, Debug, PartialEq)]
+enum HoverFrame {
+    File(PathBuf),
+    Jpeg(glib::Bytes),
+}
+
+/// Decode a storyboard cell for the hover worker. The result never touches the
+/// disk, so a Private Session hover leaves nothing behind.
+fn storyboard_hover_frame(
+    cells: &okp_session::storyboard_hover::StoryboardCells,
+    timeline: &okp_core::youtube_storyboard_timeline::StoryboardTimeline,
+    time: f64,
+) -> Option<HoverFrame> {
+    cells
+        .decode(timeline, time)
+        .map(|jpeg| HoverFrame::Jpeg(glib::Bytes::from_owned(jpeg)))
+}
+
 struct SeekHoverPreview {
-    worker: SessionPreviewWorker<PathBuf>,
+    worker: SessionPreviewWorker<HoverFrame>,
     root: gtk::Fixed,
     content: gtk::Box,
     thumbnail: gtk::Picture,
-    thumbnail_snapshot: RefCell<Option<PathBuf>>,
+    thumbnail_snapshot: RefCell<Option<HoverFrame>>,
     thumbnail_request_key: RefCell<Option<String>>,
     anchor: Cell<Option<(f64, f64)>>,
     time_label: gtk::Label,
@@ -2366,11 +2389,17 @@ impl SeekHoverPreview {
         root.put(&content, 0.0, 0.0);
 
         Self {
-            worker: SessionPreviewWorker::with_decoder(
-                Arc::new(|| {}),
-                thumbnails::decode_hover_thumbnail,
-                okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
-            ),
+            worker: {
+                let cells = okp_session::storyboard_hover::StoryboardCells::new();
+                SessionPreviewWorker::with_hover_decoders(
+                    Arc::new(|| {}),
+                    |path, time| {
+                        thumbnails::decode_hover_thumbnail(path, time).map(HoverFrame::File)
+                    },
+                    move |timeline, time| storyboard_hover_frame(&cells, timeline, time),
+                    okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
+                )
+            },
             root,
             content,
             thumbnail,
@@ -2400,11 +2429,11 @@ impl SeekHoverPreview {
         if key_changed {
             self.thumbnail.set_visible(false);
             self.thumbnail_snapshot.borrow_mut().take();
-            if let Some(path) = thumbnail_key
+            if let Some(frame) = thumbnail_key
                 .as_deref()
                 .and_then(|key| self.worker.frame(key))
             {
-                self.set_thumbnail(path);
+                self.set_thumbnail(frame);
             }
             self.thumbnail_request_key.replace(thumbnail_key);
         }
@@ -2424,24 +2453,37 @@ impl SeekHoverPreview {
         self.position_at_anchor();
     }
 
-    fn set_thumbnail(&self, path: PathBuf) {
+    fn set_thumbnail(&self, frame: HoverFrame) {
         let mut snapshot = self.thumbnail_snapshot.borrow_mut();
-        if snapshot.as_ref() != Some(&path) {
-            self.thumbnail.set_filename(Some(&path));
-            *snapshot = Some(path);
+        if snapshot.as_ref() != Some(&frame) {
+            match &frame {
+                HoverFrame::File(path) => self.thumbnail.set_filename(Some(path)),
+                HoverFrame::Jpeg(bytes) => match gdk::Texture::from_bytes(bytes) {
+                    Ok(texture) => self.thumbnail.set_paintable(Some(&texture)),
+                    Err(_) => {
+                        snapshot.take();
+                        self.thumbnail.set_visible(false);
+                        return;
+                    }
+                },
+            }
+            *snapshot = Some(frame);
         }
         self.thumbnail.set_visible(true);
     }
 
-    fn sync_frames(&self, path: Option<&Path>) {
-        if self.worker.set_source(path).1 {
+    /// Follow the current hover source: the playing file, else the YouTube
+    /// storyboard plan, else nothing (timecode and chapter only).
+    fn sync_frames(&self, source: Option<okp_core::seek_preview::PreviewSource>) {
+        if self.worker.set_hover_source(source).1 {
+            self.thumbnail_snapshot.borrow_mut().take();
             self.hide();
         }
         for (key, _) in self.worker.drain_ready() {
             if self.thumbnail_request_key.borrow().as_deref() == Some(&key)
-                && let Some(path) = self.worker.frame(&key)
+                && let Some(frame) = self.worker.frame(&key)
             {
-                self.set_thumbnail(path);
+                self.set_thumbnail(frame);
                 self.position_at_anchor();
                 if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                     eprintln!("interaction: seek-thumbnail=shown");
