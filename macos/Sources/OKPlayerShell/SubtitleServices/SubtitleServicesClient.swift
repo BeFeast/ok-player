@@ -22,9 +22,25 @@ struct SubtitleServicesReply: Decodable, Sendable {
     var start, end: Double?
 }
 
+/// Stops the window's running transcription audio fetch or upload. Safe from
+/// the main queue while the client's worker blocks in a request.
+final class TranscriptionCancel: @unchecked Sendable {
+    private let token: OpaquePointer
+
+    init?(_ handle: OpaquePointer?) {
+        guard let handle, let token = okp_subtitle_services_cancel_token(handle) else { return nil }
+        self.token = token
+    }
+
+    func fire() { okp_transcription_cancel(token) }
+
+    deinit { okp_transcription_cancel_free(token) }
+}
+
 /// The handle owns a single preview. Service I/O and sidecar writes stay off the main queue.
 actor SubtitleServicesClient {
     private let handle: OpaquePointer?
+    let canceller: TranscriptionCancel?
 
     init(stream: String? = nil) {
         if let stream {
@@ -32,6 +48,20 @@ actor SubtitleServicesClient {
         } else {
             handle = okp_subtitle_services_new()
         }
+        canceller = TranscriptionCancel(handle)
+    }
+
+    /// The playing YouTube video. The audio is fetched with the session's
+    /// extractor, without the YouTube sign-in or cookies.
+    init(youtube session: OpaquePointer?, page: String, title: String) {
+        if let session, !page.utf8.contains(0), !title.utf8.contains(0) {
+            handle = page.withCString { page in
+                title.withCString { okp_subtitle_services_for_youtube(session, page, $0) }
+            }
+        } else {
+            handle = nil
+        }
+        canceller = TranscriptionCancel(handle)
     }
 
     deinit { if let handle { okp_subtitle_services_free(handle) } }
