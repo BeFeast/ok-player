@@ -245,7 +245,7 @@ final class JellyfinLibrary {
         set {
             // A context menu can outlive the shelf that presented it.
             if let newValue, !containsResult(newValue) && !viewingHistory.contains(newValue)
-                && !lookupResults.contains(newValue) && !containsVideo(newValue) && nextEpisode != newValue { return }
+                && !containsLookup(newValue) && !containsVideo(newValue) && nextEpisode != newValue { return }
             selectedTitle = newValue
         }
     }
@@ -327,15 +327,21 @@ final class JellyfinLibrary {
         results.contains { $0 == item || $0.copies?.contains(item) == true }
     }
 
+    private func containsLookup(_ item: JellyfinTitle) -> Bool {
+        lookupResults.contains { $0 == item || $0.copies?.contains(item) == true }
+    }
+
     func copies(for item: JellyfinTitle) -> [JellyfinTitle] {
         if let directory {
             guard let key = item.movieKey, let files = directory.files[key],
                   files.count > 1, files.contains(item) else { return [] }
             return files
         }
-        guard let card = results.first(where: {
+        let matches: (JellyfinTitle) -> Bool = {
             $0.id == item.id || $0.copies?.contains(where: { $0.id == item.id }) == true
-        }), let copies = card.copies, !copies.isEmpty else { return [] }
+        }
+        guard let card = results.first(where: matches) ?? lookupResults.first(where: matches),
+              let copies = card.copies, !copies.isEmpty else { return [] }
         return [card] + copies
     }
     static let quickPickLimit = 3
@@ -1426,8 +1432,17 @@ final class JellyfinLibrary {
                 // Update its badge in place until the next explicit filter
                 // change, without moving the grid or dismissing movie details.
                 guard let items = reply.items else { return }
-                let currentRows = Dictionary(items.map { ($0.movieKey ?? $0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                results = results.map { currentRows[$0.movieKey ?? $0.id] ?? $0 }
+                var currentRows: [String: JellyfinTitle] = [:]
+                for item in items {
+                    if let key = item.movieKey, currentRows[key] == nil { currentRows[key] = item }
+                    if currentRows[item.id] == nil { currentRows[item.id] = item }
+                    for copy in item.copies ?? [] where currentRows[copy.id] == nil {
+                        currentRows[copy.id] = item
+                    }
+                }
+                results = results.map { item in
+                    item.movieKey.flatMap { currentRows[$0] } ?? currentRows[item.id] ?? item
+                }
                 movieList = results
                 scopeCounts = reply.scopeCounts ?? scopeCounts
                 if scope == .all { genreCounts = reply.genreCounts ?? genreCounts }
@@ -2055,7 +2070,7 @@ extension JellyfinLibrary {
         let selectedCopy = selection == item && copies(for: item).contains { $0.id == item.id }
         guard user != nil, !applyingVisibility, !previewing,
               selectedCopy || containsResult(item) || viewingHistory.contains(item) ||
-              lookupResults.contains(item) || containsVideo(item) else { return }
+              containsLookup(item) || containsVideo(item) else { return }
         var request: [String: Any] = ["action": "enqueue", "id": item.id]
         if selection == item, let chosen, let pin = chosen.revision {
             request["version"] = chosen.id

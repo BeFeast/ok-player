@@ -336,6 +336,8 @@ impl Libraries {
         )?;
         let mut entries = Vec::new();
         let mut catalogue_rows = Vec::new();
+        let mut page_identities = HashMap::new();
+        let mut page_movie_keys = Vec::new();
         let mut grants = Vec::new();
         let mut seen = HashSet::new();
         for row in rows {
@@ -374,7 +376,23 @@ impl Libraries {
                 if node["artwork"] == true {
                     catalogue_rows.push(node.clone());
                 }
-            } else if let Some(video) = discover::project(row, true, visibility) {
+            } else if let Some((mut video, identity)) =
+                discover::project_with_identity(row, true, visibility)
+            {
+                if let Some(identity) = identity {
+                    let resolved_key = catalogue.resolve_folder_movie_key(
+                        root,
+                        parent,
+                        offset,
+                        &page_movie_keys,
+                        &identity,
+                    );
+                    video["movieKey"] = resolved_key.clone().into();
+                    page_movie_keys.push((resolved_key, identity.clone()));
+                    if let Some(video_id) = video["id"].as_str() {
+                        page_identities.insert(video_id.to_owned(), identity);
+                    }
+                }
                 let mut reply = json!({"items":[video]});
                 viewing.redact(&mut reply);
                 node["video"] = reply["items"][0].take();
@@ -398,9 +416,10 @@ impl Libraries {
                 viewing,
             )?;
         } else {
-            catalogue.update(
+            catalogue.update_with_identities(
                 Shelf::Children(root, parent, offset),
                 json!({"items":catalogue_rows}),
+                page_identities,
                 viewing,
             )?;
         }
