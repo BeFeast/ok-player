@@ -40,14 +40,16 @@ case "$COLOR_SCHEME" in
   *) echo "Unsupported OKP_MAIN_WINDOW_COLOR_SCHEME: $COLOR_SCHEME" >&2; exit 2 ;;
 esac
 
-# The Welcome Open action is a filled brand action: the light scheme's accent
-# with onAccent text (css.rs `button.okp-idle-primary-button`) in both schemes.
+# The Home "Open file…" action is the page's one filled button: the active
+# scheme's accent with onAccent text (shell_css.rs `button.okp-start-primary`).
+# Both colors come from brand/palette.json, so a palette change moves the check.
 palette_color() {
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]][sys.argv[3]])' \
     "$ROOT/brand/palette.json" "$1" "$2"
 }
-OPEN_ACCENT="$(palette_color light accent)"
-OPEN_ON_ACCENT="$(palette_color light onAccent)"
+PALETTE_SCHEME="${COLOR_SCHEME:-light}"
+OPEN_ACCENT="$(palette_color "$PALETTE_SCHEME" accent)"
+OPEN_ON_ACCENT="$(palette_color "$PALETTE_SCHEME" onAccent)"
 
 if [[ "${OKP_MAIN_WINDOW_FIT_ONLY:-0}" != "1" ]]; then
   mkdir -p "$OUT_DIR/cache" "$OUT_DIR/runtime"
@@ -174,14 +176,58 @@ fi
 xwininfo -root -tree >"$OUT_DIR/tree.txt"
 xwininfo -id "$window_id" >"$OUT_DIR/window.xwininfo"
 
+# The Home "Open file…" action: the page's one filled button, painted with the
+# active scheme's palette accent and carrying an onAccent label. Find the accent
+# fill inside the start-actions band, then measure fill and label inside its own
+# bounds, so neither a stray accent pixel nor an unlabeled pill passes.
+OPEN_ACTION_BAND_X=24
+OPEN_ACTION_BAND_Y=205
+OPEN_ACTION_BAND="480x80+${OPEN_ACTION_BAND_X}+${OPEN_ACTION_BAND_Y}"
+open_action_measure() {
+  local image="$1" accent_share bbox w h x y fill label
+  accent_share="$(magick "$image" -alpha off -crop "$OPEN_ACTION_BAND" +repage \
+    -fuzz 6% -fill black +opaque "$OPEN_ACCENT" -fill white -opaque "$OPEN_ACCENT" \
+    -format '%[fx:mean]' info:)"
+  if ! awk -v share="$accent_share" 'BEGIN { exit !(share > 0) }'; then
+    echo "accent_share=0 bbox=none fill=0 label=0"
+    return
+  fi
+  bbox="$(magick "$image" -alpha off -crop "$OPEN_ACTION_BAND" +repage \
+    -fuzz 6% -fill white +opaque "$OPEN_ACCENT" -fill black -opaque "$OPEN_ACCENT" \
+    -format '%@' info:)"
+  IFS='x+' read -r w h x y <<<"$bbox"
+  x=$((x + OPEN_ACTION_BAND_X))
+  y=$((y + OPEN_ACTION_BAND_Y))
+  bbox="${w}x${h}+${x}+${y}"
+  fill="$(magick "$image" -alpha off -crop "$bbox" +repage \
+    -fuzz 6% -fill black +opaque "$OPEN_ACCENT" -fill white -opaque "$OPEN_ACCENT" \
+    -format '%[fx:mean]' info:)"
+  label="$(magick "$image" -alpha off -crop "$bbox" +repage \
+    -fuzz 12% -fill black +opaque "$OPEN_ON_ACCENT" -fill white -opaque "$OPEN_ON_ACCENT" \
+    -format '%[fx:mean]' info:)"
+  echo "accent_share=${accent_share} bbox=${bbox} fill=${fill} label=${label}"
+}
+open_action_passes() {
+  local measured="$1"
+  awk -v m="$measured" 'BEGIN {
+    n = split(m, kv, " ")
+    for (i = 1; i <= n; i++) { split(kv[i], p, "="); v[p[1]] = p[2] }
+    if (v["bbox"] == "none") exit 1
+    split(v["bbox"], g, /[x+]/)
+    # A ~137x38 pill at the canonical viewport; allow label and font drift.
+    exit !(g[1] >= 100 && g[1] <= 240 && g[2] >= 30 && g[2] <= 46 \
+      && v["fill"] >= 0.60 && v["label"] >= 0.04 && v["label"] <= 0.35)
+  }'
+}
+
 # Mapping precedes the first media-state projection on a cold portal startup.
-# Wait for the actual Welcome identity rather than accepting a transient black
-# frame as evidence that the idle surface rendered.
+# Wait for the actual Home start card rather than accepting a transient frame
+# as evidence that the idle surface rendered. A capture can stall under Xvfb,
+# so each one is bounded.
 welcome_ready=0
 for _ in $(seq 1 40); do
-  if import -window "$window_id" "$OUT_DIR/window.png" 2>/dev/null; then
-    ready_identity="$(local_contrast "$OUT_DIR/window.png" 300x130+410+230)"
-    if awk -v residual="$ready_identity" 'BEGIN { exit !(residual > 0.015) }'; then
+  if timeout 10s import -window "$window_id" "$OUT_DIR/window.png" 2>/dev/null; then
+    if open_action_passes "$(open_action_measure "$OUT_DIR/window.png")"; then
       welcome_ready=1
       break
     fi
@@ -189,10 +235,10 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 if [[ "$welcome_ready" != "1" ]]; then
-  echo "Timed out waiting for the Welcome canvas to paint" >&2
+  echo "Timed out waiting for the Home start card to paint" >&2
   exit 1
 fi
-import -window root "$OUT_DIR/root.png"
+timeout 10s import -window root "$OUT_DIR/root.png"
 
 width="$(awk '/Width:/ { print $2; exit }' "$OUT_DIR/window.xwininfo")"
 height="$(awk '/Height:/ { print $2; exit }' "$OUT_DIR/window.xwininfo")"
@@ -204,57 +250,75 @@ if [[ "$width" != "1120" || "$height" != "680" || "$border" != "0" || "$state" !
   exit 1
 fi
 
-# The first-run surface owns its own Open actions; the standard playback OSC
+# The idle Home surface owns its own Open actions; the standard playback OSC
 # must not be present before media is loaded. The detector measures local pill
 # and glyph structure rather than absolute brightness, so both approved idle
 # themes remain valid substrates.
-"$IDLE_OSC_ASSERT" "$OUT_DIR/window.png" "Initial Welcome"
+"$IDLE_OSC_ASSERT" "$OUT_DIR/window.png" "Initial Home"
 
 # Regression guard for the old native GTK caption/headerbar. The player owns
-# its caption controls, so the top-center strip must remain structurally empty,
-# not carry a centered system title. Local residuals are theme-independent.
-top_center_residual="$(local_contrast "$OUT_DIR/window.png" 220x36+450+0)"
+# its caption row (section tabs at left, search field right of center), so the
+# strip between them must stay structurally empty, not carry a centered system
+# title. Local residuals are theme-independent.
+top_center_residual="$(local_contrast "$OUT_DIR/window.png" 200x36+380+4)"
 if ! awk -v residual="$top_center_residual" 'BEGIN { exit !(residual < 0.008) }'; then
   echo "Unexpected centered title geometry in main window: residual=${top_center_residual}" >&2
   exit 1
 fi
 
-# The custom caption keeps its brand mark and title at top-left in both themes.
+# The custom caption keeps its section tabs at top-left in both themes.
 top_left_residual="$(local_contrast "$OUT_DIR/window.png" 180x36+0+0)"
 if ! awk -v residual="$top_left_residual" 'BEGIN { exit !(residual > 0.015) }'; then
   echo "Custom top-left caption identity is missing: residual=${top_left_residual}" >&2
   exit 1
 fi
 
-# The centered mark, title, and supporting copy must produce real structure,
-# independent of whether their substrate is light or dark.
-identity_residual="$(local_contrast "$OUT_DIR/window.png" 300x130+410+230)"
+# The start card's mark and title, and its supporting copy, must produce real
+# structure independent of whether their substrate is light or dark.
+identity_residual="$(local_contrast "$OUT_DIR/window.png" 420x120+50+85)"
 if ! awk -v residual="$identity_residual" 'BEGIN { exit !(residual > 0.015) }'; then
-  echo "Empty Welcome identity is missing: residual=${identity_residual}" >&2
+  echo "Home start card identity is missing: residual=${identity_residual}" >&2
   exit 1
 fi
 
-tagline_residual="$(local_contrast "$OUT_DIR/window.png" 260x28+430+332)"
+tagline_residual="$(local_contrast "$OUT_DIR/window.png" 400x24+55+180)"
 if ! awk -v residual="$tagline_residual" 'BEGIN { exit !(residual > 0.01) }'; then
-  echo "Welcome supporting copy is missing: residual=${tagline_residual}" >&2
+  echo "Home supporting copy is missing: residual=${tagline_residual}" >&2
   exit 1
 fi
 
-# The in-canvas Open action keeps the teal label inside the dashed drop target.
-primary_red="$(magick "$OUT_DIR/window.png" -crop 140x24+490+395 -format '%[fx:mean.r]' info:)"
-primary_green="$(magick "$OUT_DIR/window.png" -crop 140x24+490+395 -format '%[fx:mean.g]' info:)"
-if ! awk -v r="$primary_red" -v g="$primary_green" 'BEGIN { exit !(g - r > 0.02) }'; then
-  echo "Primary action accent missing from welcome surface: red=${primary_red} green=${primary_green}" >&2
+# The filled Open action carries the brand/palette.json accent and onAccent
+# label of the active scheme.
+open_action="$(open_action_measure "$OUT_DIR/window.png")"
+printf 'scheme=%s accent=%s on_accent=%s %s\n' "${COLOR_SCHEME:-default}" \
+  "$OPEN_ACCENT" "$OPEN_ON_ACCENT" "$open_action" >"$OUT_DIR/open-action.txt"
+if ! open_action_passes "$open_action"; then
+  echo "Primary Open action is not the palette accent with an onAccent label: ${open_action} accent=${OPEN_ACCENT} on_accent=${OPEN_ON_ACCENT}" >&2
   exit 1
 fi
 
-# The drop guidance and target border remain visible without assuming a text
+# Negative controls on the same capture: the metric must reject the Open action
+# with its accent repainted neutral, and with its onAccent label painted over.
+open_bbox="$(sed -n 's/.* bbox=\([^ ]*\).*/\1/p' <<<"$open_action")"
+magick "$OUT_DIR/window.png" -alpha off -fuzz 6% -fill '#808080' -opaque "$OPEN_ACCENT" \
+  "PNG24:$OUT_DIR/control-no-accent.png"
+magick "$OUT_DIR/window.png" -alpha off -region "$open_bbox" \
+  -fuzz 12% -fill "$OPEN_ACCENT" -opaque "$OPEN_ON_ACCENT" \
+  "PNG24:$OUT_DIR/control-no-label.png"
+for control in no-accent no-label; do
+  control_measure="$(open_action_measure "$OUT_DIR/control-$control.png")"
+  printf 'control=%s %s\n' "$control" "$control_measure" >>"$OUT_DIR/open-action.txt"
+  if open_action_passes "$control_measure"; then
+    echo "Open action negative control ${control} passed: ${control_measure}" >&2
+    exit 1
+  fi
+done
+
+# The shortcut hints under the actions remain visible without assuming a text
 # luminance direction.
-drop_target_residual="$(local_contrast "$OUT_DIR/window.png" 320x100+400+365)"
-drop_hint_residual="$(local_contrast "$OUT_DIR/window.png" 220x24+450+415)"
-if ! awk -v target="$drop_target_residual" -v hint="$drop_hint_residual" \
-  'BEGIN { exit !(target > 0.008 && hint > 0.01) }'; then
-  echo "Welcome drop target or guidance is missing: target=${drop_target_residual} hint=${drop_hint_residual}" >&2
+hint_residual="$(local_contrast "$OUT_DIR/window.png" 420x24+50+276)"
+if ! awk -v hint="$hint_residual" 'BEGIN { exit !(hint > 0.01) }'; then
+  echo "Home shortcut guidance is missing: hint=${hint_residual}" >&2
   exit 1
 fi
 SMOKE
