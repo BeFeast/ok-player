@@ -969,3 +969,56 @@ fn after_a_profile_change_a_local_current_row_resumes_and_jellyfin_rows_stay_una
     drop(jf_b);
     server_thread.join().unwrap();
 }
+
+#[test]
+fn a_new_open_during_jellyfin_authorization_leaves_no_stale_queue_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let viewing = root.join("jf-view");
+    fs::create_dir_all(&viewing).unwrap();
+    let (address, server_thread) = spawn_mock_jellyfin(vec![
+        login_reply(USER_A, "ViewerA", "tok-1"),
+        json!({ "Items": [jellyfin_item_row(ITEM_A, "Feature", EDITION_A)] }),
+    ]);
+    let (mut jf, profile) = sign_in_jellyfin(&address, &viewing, USER_A, "ViewerA", "pw");
+    let streams = prepare_and_activate(&mut jf, &profile, &[(ITEM_A, EDITION_A)]);
+    quit_on(root, vec![url_source(&streams[0])], 0);
+    drop(jf);
+    server_thread.join().unwrap();
+
+    // An authorizer that is still talking to the server when the user opens
+    // something else.
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let slow: JellyfinAuthorizer = Arc::new(move |_| {
+        let _ = entered.send(());
+        let _ = release_rx.lock().unwrap().recv();
+        None
+    });
+    let (session, _) = session_at(root);
+    session.set_jellyfin_authorizer(Some(slow));
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| {
+        session.snapshot();
+        entered_rx.try_recv().is_ok()
+    }));
+    // The document is back on disk while authorization runs.
+    assert!(pending(root).exists());
+    let explicit = url_source("https://media.example.org/explicit.mp4");
+    assert!(matches!(
+        session.dispatch(&Command::Open {
+            source: explicit.clone(),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    assert!(!pending(root).exists());
+    release.send(()).unwrap();
+    assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+    session.snapshot();
+    assert!(!pending(root).exists());
+    assert_eq!(session.snapshot().source, Some(explicit));
+}

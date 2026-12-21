@@ -58,6 +58,10 @@ pub(super) struct Relaunch {
     held: Option<ResumeQueue>,
     // The claimed document is being put back while Jellyfin rows authorize.
     authorizing: bool,
+    // Bumped under its lock when a new open replaces a waiting queue. A
+    // worker publishes the put-back document under the same lock only if
+    // the count is unchanged, so a replaced queue cannot reappear on disk.
+    superseded: Arc<Mutex<u64>>,
     generation: u64,
     // Only a successful new open may release a forgotten queue.
     forgotten: bool,
@@ -100,10 +104,14 @@ impl Relaunch {
     /// A new open replaces a queue that was waiting for an authorizer, so
     /// the document put back for it must not come back on the next launch.
     pub(super) fn supersede(&mut self) {
-        let held = self.held.is_some();
+        let waiting = self.waits_for_jellyfin();
         self.cancel();
-        if held && let Some(profile) = &self.profile {
-            let _ = queue_resume::clear(profile);
+        if waiting {
+            let mut superseded = lock(&self.superseded);
+            *superseded = superseded.wrapping_add(1);
+            if let Some(profile) = &self.profile {
+                let _ = queue_resume::clear(profile);
+            }
         }
     }
 
@@ -272,13 +280,21 @@ impl State {
         };
         let profile = self.relaunch.profile.clone();
         let authorizer = self.relaunch.authorizer.clone();
+        let superseded = Arc::clone(&self.relaunch.superseded);
+        let count = *lock(&superseded);
         let send = self.relaunch.start_read();
         self.relaunch.authorizing = true;
         let result = thread::Builder::new()
             .name("queue-resume-auth".into())
             .spawn(move || {
-                if let Some(profile) = &profile {
-                    let _ = queue_resume::keep(profile, &queue);
+                // Probe and write outside the lock; publish under it.
+                if let Some(profile) = &profile
+                    && let Ok(prepared) = queue_resume::prepare(profile, &queue)
+                {
+                    let superseded = lock(&superseded);
+                    if *superseded == count {
+                        let _ = prepared.commit_if_absent();
+                    }
                 }
                 let read = match authorizer {
                     Some(authorizer) => Read::Authorized {
