@@ -704,13 +704,46 @@ fn a_settings_row_with_a_value_and_controls_stacks_in_a_narrow_window() {
 }
 
 #[test]
-fn the_settings_rail_folds_into_a_page_picker_below_640_px() {
+fn the_settings_rail_folds_into_a_page_picker_below_the_reference_width() {
     assert!(settings_rail_folds(440));
-    assert!(settings_rail_folds(639));
-    assert!(!settings_rail_folds(640));
+    assert!(settings_rail_folds(640));
+    assert!(settings_rail_folds(SETTINGS_REFERENCE_WIDTH - 1));
+    assert!(!settings_rail_folds(SETTINGS_REFERENCE_WIDTH));
     assert!(!settings_rail_folds(870));
     // An unmapped window reports no width yet: keep the rail.
     assert!(!settings_rail_folds(0));
+}
+
+/// A display the reference shell does not fit on (#719): the window is clamped to the work
+/// area, and at that width the rail folds, so nothing holds the window at the two-column
+/// 760 px and its right edge stays on screen. Where the reference fits, both columns stay.
+#[test]
+fn settings_on_a_display_narrower_than_the_reference_folds_its_rail_to_fit() {
+    let settings_width = |width: i32| {
+        companion_window_core::companion_window_size(
+            CompanionWindowKind::Settings,
+            None,
+            window_fit::WindowRect {
+                x: 0,
+                y: 0,
+                width,
+                height: 432,
+            },
+        )
+        .width
+    };
+    for work_area_width in [640, 700, SETTINGS_REFERENCE_WIDTH - 1] {
+        let width = settings_width(work_area_width);
+        assert!(width <= work_area_width, "{width} > {work_area_width}");
+        assert!(settings_rail_folds(width), "two columns at {width}px");
+    }
+    for work_area_width in [SETTINGS_REFERENCE_WIDTH, 1280, 3840] {
+        let width = settings_width(work_area_width);
+        assert_eq!(width, SETTINGS_REFERENCE_WIDTH);
+        assert!(!settings_rail_folds(width));
+        // Folded or not, the columns the window shows add up to no more than it has.
+        assert!(SETTINGS_RAIL_WIDTH + SETTINGS_CONTENT_WIDTH <= width);
+    }
 }
 
 #[test]

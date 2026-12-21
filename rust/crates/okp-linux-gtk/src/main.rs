@@ -225,7 +225,6 @@ const LINUX_CANDIDATE_FEED_URL: &str =
 // `.deb` install is updated by apt out of this repository, so the Updates page
 // points at it instead of at a file the app downloaded.
 const APT_REPOSITORY_URL: &str = "https://befeast.github.io/ok-player/apt";
-#[cfg(test)]
 const SETTINGS_REFERENCE_WIDTH: i32 = 760;
 const SETTINGS_TITLEBAR_HEIGHT: i32 = 42;
 const SETTINGS_RAIL_WIDTH: i32 = 192;
