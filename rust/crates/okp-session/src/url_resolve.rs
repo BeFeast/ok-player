@@ -890,7 +890,8 @@ impl SessionUrlResolver {
         self.streams.len()
     }
 
-    pub(crate) fn replay_youtube(&self, url: &str) -> Option<&youtube_access::YoutubeVideo> {
+    #[must_use]
+    pub fn replay_youtube(&self, url: &str) -> Option<&youtube_access::YoutubeVideo> {
         if self.private {
             return None;
         }

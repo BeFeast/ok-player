@@ -1004,6 +1004,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             {
                 state.resolved_engine_url = target;
                 state.resolved_url_title = resolved.title;
+                state.resolved_youtube = resolved.youtube;
                 if let Some(storyboard) = resolved.storyboard {
                     state.storyboard = Some(storyboard);
                     state.storyboard_fetch_started = false;
@@ -1090,6 +1091,13 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
             }
             if let Some(title) = metadata.title {
                 player.resolved_url_title = Some(title);
+            }
+            if let Some(full) = metadata.youtube {
+                if let Some(current) = &mut player.resolved_youtube {
+                    current.update_details(full);
+                } else {
+                    player.resolved_youtube = Some(full);
+                }
             }
             if let Some(storyboard) = metadata.storyboard {
                 player.storyboard = Some(storyboard);
@@ -1673,6 +1681,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     }
     state.resolved_engine_url = None;
     state.resolved_url_title = None;
+    state.resolved_youtube = None;
     reset_storyboard_state(state);
     state.deferred_url_poster = false;
     state.replay_engine_path = None;
