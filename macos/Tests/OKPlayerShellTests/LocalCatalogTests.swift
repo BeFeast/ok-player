@@ -380,6 +380,29 @@ extension LocalCatalogTests {
         catalog.hidePreview(item)
     }
 
+    /// A readable folder that was only partly listed is not an access refusal:
+    /// the warning explains what can be skipped and offers another scan, without
+    /// sending the user to Files & Folders (#1218).
+    func testPartlyListedFolderExplainsTheSkipAndOffersAnotherScanWithoutBlamingAccess() throws {
+        let partial = LocalCatalogFolder(path: "/Volumes/Partial", online: false, available: true, partial: true)
+        var scans = 0
+        let catalog = LocalCatalog(send: { request, reply in
+            if request["action"] as? String == "scan" { scans += 1 }
+            reply(LocalCatalogReply(folders: [partial], items: [], partial: true))
+        })
+        catalog.setPrivate(false)
+        catalog.refresh()
+        let warning = try XCTUnwrap(catalog.folderWarning)
+        XCTAssertTrue(warning.contains("Incomplete scan: " + partial.path))
+        XCTAssertTrue(warning.contains("Check Again"))
+        XCTAssertTrue(warning.contains("subfolder OK Player cannot open"))
+        XCTAssertFalse(warning.contains("Privacy & Security"),
+                       "A partial scan of a readable folder must not claim a Files & Folders refusal")
+        let before = scans
+        catalog.refresh()
+        XCTAssertEqual(scans, before + 1, "Check Again runs one more scan")
+    }
+
     func testFolderWarningsIdentifyInaccessibleAndPartiallyScannedGrantsOnly() throws {
         let healthy = LocalCatalogFolder(path: "/Volumes/Ready", online: false, available: true)
         let offline = LocalCatalogFolder(path: "/Volumes/Offline", online: false, available: false)
