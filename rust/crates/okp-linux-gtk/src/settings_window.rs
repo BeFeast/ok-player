@@ -1815,10 +1815,13 @@ fn settings_rail_search_planes(root: &gtk::Widget, window: &gtk::Window) -> Vec<
             widget.can_target(),
         ))
     };
-    let mut planes: Vec<geometry::Plane> =
-        plane(settings_geometry::RAIL_SEARCH_PLANE, entry.upcast_ref(), None)
-            .into_iter()
-            .collect();
+    let mut planes: Vec<geometry::Plane> = plane(
+        settings_geometry::RAIL_SEARCH_PLANE,
+        entry.upcast_ref(),
+        None,
+    )
+    .into_iter()
+    .collect();
     let mut icon_seen = false;
     let mut child = entry.first_child();
     while let Some(current) = child {
