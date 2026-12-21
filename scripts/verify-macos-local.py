@@ -1911,11 +1911,18 @@ def feedback_fixture(folder, appearance):
                 mime = BytesParser(policy=policy.default).parsebytes(
                     f"Content-Type: {self.headers['Content-Type']}\r\n\r\n".encode() + data
                 )
-                parts = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
-                         for part in mime.iter_parts()}
-                assert set(parts) == {"text", "kind", "meta", "install_id", "screenshot", "log"}
+                parts = {}
+                for part in mime.iter_parts():
+                    name = part.get_param("name", header="content-disposition")
+                    assert name not in parts
+                    parts[name] = part.get_payload(decode=True)
+                assert set(parts) == {"text", "kind", "meta", "install_id", "report_id", "screenshot", "log"}
+                for name in ("install_id", "report_id"):
+                    identifier = UUID(parts[name].decode())
+                    assert identifier.version == 4 and str(identifier).encode() == parts[name]
+                assert parts["report_id"] != parts["install_id"]
                 assert parts["text"].decode() == f"OK Player verifier — {appearance}"
-                assert parts["kind"] == b"bug" and UUID(parts["install_id"].decode()).version == 4
+                assert parts["kind"] == b"bug"
                 meta = json.loads(parts["meta"])
                 assert set(meta) == {"version", "build", "source", "os", "os_version", "arch", "channel"}
                 assert meta["os"] == "macOS" and meta["arch"] == "aarch64" and len(meta["source"]) == 40

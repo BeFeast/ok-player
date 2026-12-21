@@ -20,6 +20,7 @@ import unittest
 import zipfile
 import zlib
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "verify-macos-shards.py"
@@ -204,6 +205,53 @@ class DiscoveryAndShardingTests(unittest.TestCase):
 
 
 class LocalCheckpointTests(unittest.TestCase):
+    def test_feedback_fixture_accepts_one_private_report_id_and_records_only_public_evidence(self):
+        verifier = shards_mod.load_local_verifier(ROOT)
+        png = snapshot_png(2, 2)
+        install_id = b"07b9c348-e405-482d-ae04-90b577aa7c85"
+        report_id = b"228333ff-6097-4cd5-bac6-955fea5a631e"
+        meta = dict(version="1", build="702", source=SHA, os="macOS", os_version="14",
+                    arch="aarch64", channel="preview")
+        fields = [
+            ("text", "OK Player verifier — light".encode()), ("kind", b"bug"),
+            ("meta", json.dumps(meta).encode()), ("install_id", install_id),
+            ("screenshot", png), ("log", b'{"playback":"paused"}'),
+        ]
+
+        def post(parts, **headers):
+            body = b"".join(
+                f'--test\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+                + value + b"\r\n" for name, value in parts
+            ) + b"--test--\r\n"
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request("POST", "/api/feedback/ok-player", body,
+                             {"Content-Type": "multipart/form-data; boundary=test", **headers})
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        valid = fields + [("report_id", report_id)]
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            with verifier.feedback_fixture(folder, "light") as url:
+                port = urlsplit(url).port
+                status, body = post(valid)
+                self.assertEqual(status, 201)
+                self.assertEqual(json.loads(body)["issue_number"], 123)
+                for ids in ([], [report_id, report_id], [install_id], [b"bad"], [report_id.upper()],
+                            [report_id.replace(b"-4cd5-", b"-1cd5-")]):
+                    with self.subTest(ids=ids):
+                        self.assertEqual(post(fields + [("report_id", value) for value in ids])[0], 400)
+                self.assertEqual(post(valid + [("extra", b"unexpected")])[0], 400)
+                self.assertEqual(post(valid, Authorization="fixture")[0], 400)
+                self.assertEqual(post(valid, Cookie="fixture")[0], 400)
+            self.assertEqual(json.loads((folder / "feedback-loopback.json").read_text()), [{
+                "source_sha": SHA, "build": "702", "issue_number": 123,
+                "screenshot_sha256": hashlib.sha256(png).hexdigest(),
+            }])
+
     def test_shortcuts_keeps_all_checkpoints_across_a_real_relaunch_boundary(self):
         verifier = shards_mod.load_local_verifier(ROOT)
         scenario = ROOT / "macos" / "verification" / "settings-shortcuts.json"
