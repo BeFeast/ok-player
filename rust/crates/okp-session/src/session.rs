@@ -9598,6 +9598,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WAIT_LIMIT;
     use crate::engine::ChangeListener;
     use crate::protocol::{EndReason, SnapshotChange, SourceKind, Status};
     use okp_mpv::{Chapter, VideoDimensions};
@@ -9988,14 +9989,6 @@ mod tests {
         })));
         count
     }
-
-    /// When a test gives up on something that has to happen. A wait ends as
-    /// soon as its condition holds, so a passing test never spends this. It is
-    /// far above what a loaded build host adds to one step (5 s was not: process
-    /// starts and disk syncs alone exceeded it), and below
-    /// [`crate::url_resolve::SHELL_ANSWER_TIMEOUT`], after which the resolver
-    /// goes on by itself and could satisfy a wait for the wrong reason.
-    const WAIT_LIMIT: Duration = Duration::from_secs(40);
 
     /// What the fakes that must not time out give `yt-dlp`: more than
     /// [`WAIT_LIMIT`], and the most the resolver accepts.

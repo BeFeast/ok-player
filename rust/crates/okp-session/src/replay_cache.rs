@@ -2214,7 +2214,7 @@ mod tests {
             } else {
                 cache.set_enabled(false);
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + crate::WAIT_LIMIT;
             while cache.active.is_some() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 cache.poll(1, Some(url), Some(30.0), true, false);
@@ -2346,7 +2346,7 @@ mod tests {
 
         let root = tempfile::tempdir().expect("cache dir");
         let slow = root.path().join("slow-yt-dlp");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::write(&slow, "#!/bin/sh\nsleep 600\n").unwrap();
         std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cache = SessionReplayCache::new(
             Some(root.path().to_path_buf()),
@@ -2442,7 +2442,7 @@ mod tests {
             cache.offer_stream(url.to_owned(), generation, None);
             cache.poll(generation, Some(url), Some(30.0), true, false);
             assert!(cache.is_downloading(), "{url} is probed in the background");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + crate::WAIT_LIMIT;
             while cache.is_downloading() {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -2582,7 +2582,7 @@ if [[ ! -f "$stage/media.wav.part" ]]; then
   printf 'partial-prefix' > "$stage/media.wav.part"
   touch '{marker}'
   trap '' TERM
-  sleep 30
+  sleep 600
 fi
 # Second run sees existing .part, verifies --continue reuse, and produces final wav.
 test -f "$stage/media.wav.part"
@@ -2619,7 +2619,7 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         cache.poll_with_demand(1, Some(url), &steady, false);
         assert!(cache.is_downloading());
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::WAIT_LIMIT;
         while !marker.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2631,7 +2631,7 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
             ..steady.clone()
         };
         cache.poll_with_demand(1, Some(url), &seek_pressure, false);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::WAIT_LIMIT;
         while cache.active.is_some() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
             cache.poll_with_demand(1, Some(url), &seek_pressure, false);
@@ -2647,7 +2647,7 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         std::thread::sleep(Duration::from_millis(40));
         cache.poll_with_demand(1, Some(url), &steady, false);
         assert!(cache.is_downloading());
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::WAIT_LIMIT;
         while cache.is_downloading() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
             cache.poll_with_demand(1, Some(url), &steady, false);
@@ -2764,7 +2764,7 @@ exit 1
             ..PlaybackDemand::default()
         };
         cache.offer_stream(url.to_owned(), 1, None);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::WAIT_LIMIT;
         loop {
             cache.poll_with_demand(1, Some(url), &steady, false);
             if matches!(cache.status, InternalStatus::Error(_)) {
@@ -2838,7 +2838,7 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         assert!(cache.active.is_some());
 
         // Wait until worker finishes and pushes Completed BEFORE session polls drain_events().
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::WAIT_LIMIT;
         while !cache
             .events
             .lock()

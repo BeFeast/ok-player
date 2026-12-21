@@ -521,7 +521,7 @@ mod tests {
     }
 
     fn wait_for_resolve(resolver: &mut SessionUrlResolver) -> ResolveCompletion {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         loop {
             if let Some(done) = resolver.poll() {
                 return done;

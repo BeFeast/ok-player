@@ -2144,7 +2144,7 @@ mod tests {
     }
 
     fn wait_for_terminal(job: &MediaDownloadJob) -> Vec<MediaDownloadEvent> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         let mut received = Vec::new();
         loop {
             received.extend(job.drain_events());
@@ -2416,7 +2416,7 @@ case " $* " in
 esac
 {STAGE_FROM_ARGS}
 printf 'partial' > "$stage/media.mp4.part"
-(trap '' TERM; exec sleep 30) &
+(trap '' TERM; exec sleep 600) &
 printf '%s\n' "$!" > '{}'
 trap '' TERM
 while :; do sleep 1; done
@@ -2430,7 +2430,7 @@ while :; do sleep 1; done
         );
 
         // The shell creates the pid file before it writes the pid: wait for a number.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         let pid: libc::pid_t = loop {
             if let Some(pid) = fs::read_to_string(&descendant_pid)
                 .ok()
@@ -2449,7 +2449,7 @@ while :; do sleep 1; done
         let events = wait_for_terminal(&job);
         assert_eq!(terminal_outcome(&events), &MediaDownloadOutcome::Cancelled);
         assert_eq!(fs::read(&unrelated).expect("unrelated file"), b"keep");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         while process_exists(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -2532,7 +2532,7 @@ while :; do sleep 1; done
             request(root.path(), DownloadContainer::Preserve, 1024),
             program,
         );
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         while !started.exists() {
             assert!(Instant::now() < deadline, "fake download never started");
             thread::sleep(Duration::from_millis(10));

@@ -359,7 +359,7 @@ fn unavailable_jellyfin_handoffs_clear_the_cache_and_never_reach_the_file_decode
     };
     assert_ne!(previous, Some(preview.source_generation));
     assert_eq!(preview.capability, PreviewCapability::LocalThumbnail);
-    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), path);
+    assert_eq!(rx.recv_timeout(WAIT_LIMIT).unwrap(), path);
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
             let n = decode_count_worker.fetch_add(1, Ordering::SeqCst);
             let _ = started_tx.send((path.to_owned(), time));
             if n == 0 || n == 2 {
-                let _ = lock(&release_rx).recv_timeout(Duration::from_secs(2));
+                let _ = lock(&release_rx).recv_timeout(WAIT_LIMIT);
             }
             let tag = (time.round() as u8).saturating_add(10);
             Some(vec![tag; PREVIEW_FRAME_BYTES])
@@ -489,7 +489,7 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
     assert_eq!(p1.chapter_title.as_deref(), Some("Cold Open"));
     assert!(!p1.thumbnail_ready);
     assert_eq!(
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        started_rx.recv_timeout(WAIT_LIMIT).unwrap(),
         ("/media/chaptered.mkv".to_owned(), 3.0)
     );
 
@@ -508,12 +508,12 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
     // Release first decode: worker skips superseded 9s and immediately decodes 15s!
     release_tx.send(()).unwrap();
     assert_eq!(
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        started_rx.recv_timeout(WAIT_LIMIT).unwrap(),
         ("/media/chaptered.mkv".to_owned(), 15.0)
     );
 
     // Wait for latest frame to enter cache.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + WAIT_LIMIT;
     let mut pixels = vec![0u8; PREVIEW_FRAME_BYTES];
     while Instant::now() < deadline {
         if session.copy_preview_frame(&latest_key, &mut pixels) {
@@ -537,7 +537,7 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
     };
     let stale_key = mid.thumbnail_key.expect("stale key");
     assert_eq!(
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        started_rx.recv_timeout(WAIT_LIMIT).unwrap(),
         ("/media/chaptered.mkv".to_owned(), 6.0)
     );
 

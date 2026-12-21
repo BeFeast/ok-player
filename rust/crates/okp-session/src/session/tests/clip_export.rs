@@ -34,7 +34,7 @@ fn wait_for_export<F>(session: &Session, predicate: F) -> ClipExportView
 where
     F: Fn(&ClipExportView) -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + WAIT_LIMIT;
     loop {
         let view = query_clip_export(session, None, None, None);
         if predicate(&view) {
@@ -395,7 +395,7 @@ done
 printf 'PARTIAL_BYTES' > "$last"
 echo "out_time_us=1000000"
 echo "progress=continue"
-sleep 15
+sleep 600
 "#,
     );
     assert_eq!(

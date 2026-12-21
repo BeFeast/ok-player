@@ -126,8 +126,7 @@ mod tests {
     }
 
     fn finish(posters: &SessionUrlPosters) {
-        // The job syncs the poster to disk, which took over 5 s on a busy host.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         while !lock(&posters.state).in_flight.is_empty() {
             assert!(Instant::now() < deadline, "poster job did not finish");
             thread::sleep(Duration::from_millis(5));

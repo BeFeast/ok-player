@@ -3676,6 +3676,7 @@ fn urls_match_for_prefetch(left: &str, right: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::WAIT_LIMIT;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -5314,13 +5315,6 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
             video_height: None,
         }
     }
-
-    /// When a test gives up on a step that has to finish. Most steps here start
-    /// several processes (the fake extractor, a shell standing in for Deno, its
-    /// Python worker), which passed 3 s on loaded CI runners. A wait ends as soon
-    /// as its condition holds. This stays below [`SHELL_ANSWER_TIMEOUT`], after
-    /// which the resolver goes on by itself.
-    const WAIT_LIMIT: Duration = Duration::from_secs(40);
 
     fn wait_for<T>(mut result: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + WAIT_LIMIT;

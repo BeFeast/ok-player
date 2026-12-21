@@ -355,7 +355,7 @@ fn youtube_titles_use_only_matching_saved_labels_outside_private_mode() {
     assert!(history.snapshot_titles.is_none());
     history.act(&HistoryAction::SetPrivate { enabled: false }, &mut queue);
     history.load_snapshot_titles(&config);
-    receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+    receiver.recv_timeout(crate::WAIT_LIMIT).unwrap();
     history.collect(&mut queue);
     assert_eq!(history.saved_youtube_title(keys[0]), Some("Evening"));
     for key in &keys[1..] {
@@ -831,7 +831,7 @@ fn a_slow_disk_never_holds_up_the_session() {
             let _ = harness.session.drain_events();
             let _ = done.send(());
         });
-        let answered = finished.recv_timeout(Duration::from_secs(10)).is_ok();
+        let answered = finished.recv_timeout(crate::WAIT_LIMIT).is_ok();
         // Reading the pipe lets the stuck write through either way.
         let document = fs::read(&temporary).expect("read what the writer wrote");
         (answered, document)

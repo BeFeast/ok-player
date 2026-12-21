@@ -213,7 +213,7 @@ mod tests {
         make: impl Fn() -> HistoryQueryResult,
         expected: &[Option<bool>],
     ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         loop {
             let mut result = make();
             badges_index.annotate(&mut result);
