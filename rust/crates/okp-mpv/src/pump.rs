@@ -29,7 +29,7 @@ use crate::player::{
     AbLoopState, AudioDevice, AudioMetadata, Chapter, EndFileReason, EntryEvent, MediaInfo,
     MpvEvent, PlaybackDiagnostics, PlaybackState, RawReader, SoftwareRotation, Track,
     VideoDimensions, WaylandPresentationFeedback, audio_device_selected,
-    audio_devices_from_entries, end_file_reason, media_info_with_source,
+    audio_devices_from_entries, end_file_reason, media_info_with_source, played_end_reason,
 };
 
 /// Properties the pump observes so mpv wakes it (and refreshes the snapshot)
@@ -707,6 +707,10 @@ fn drain_events(
                 if let Some(id) = ended_entry {
                     shared.entry_floor.fetch_max(id, Ordering::AcqRel);
                 }
+                let picture_played = lifecycle.loaded.is_some()
+                    && lifecycle.loaded == ended_entry
+                    && lock(&shared.snapshot).video_dimensions.is_some();
+                let reason = played_end_reason(reason, picture_played);
                 if lifecycle.loaded == ended_entry {
                     lifecycle.loaded = None;
                     lock(&shared.snapshot).media_info_entry = None;

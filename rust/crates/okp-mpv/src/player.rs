@@ -536,7 +536,15 @@ impl RawReader {
         })
     }
 
+    /// The display size of the video. A song's cover art is a video track to libmpv, but it is
+    /// no film: it neither sizes the window nor gives the song a resolution.
     pub(crate) fn video_dimensions(&self) -> Result<Option<VideoDimensions>, MpvError> {
+        if self
+            .get_flag("current-tracks/video/albumart")?
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
         display_dimensions(|name| self.get_i64(name))
     }
 
@@ -3715,6 +3723,20 @@ fn optional_option_result(code: c_int) -> Result<bool, MpvError> {
     }
 }
 
+/// How a source whose picture played ended. Without an audio device libmpv plays the picture
+/// to its end and only then reports that the audio output never opened. The film was watched,
+/// so that is an end of file; a song with no output has nothing else to play and stays an error.
+pub(crate) fn played_end_reason(reason: EndFileReason, picture_played: bool) -> EndFileReason {
+    match reason {
+        EndFileReason::Error(okp_core::playback_failure::MPV_ERROR_AO_INIT_FAILED)
+            if picture_played =>
+        {
+            EndFileReason::Eof
+        }
+        reason => reason,
+    }
+}
+
 pub(crate) fn end_file_reason(reason: c_int, error: c_int) -> EndFileReason {
     match reason {
         ffi::MPV_END_FILE_REASON_EOF => EndFileReason::Eof,
@@ -5108,6 +5130,138 @@ mod tests {
         drop(mpv);
         root.close()
             .expect("dimension fixture directory should be removed");
+    }
+
+    /// Half a second of 16-bit mono silence.
+    fn write_silent_wav(path: &Path) {
+        const RATE: u32 = 8_000;
+        let samples = vec![0u8; RATE as usize];
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        for value in [1u16, 1] {
+            wav.extend(value.to_le_bytes());
+        }
+        wav.extend(RATE.to_le_bytes());
+        wav.extend((RATE * 2).to_le_bytes());
+        for value in [2u16, 16] {
+            wav.extend(value.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        fs::write(path, wav).expect("wav fixture should be written");
+    }
+
+    #[test]
+    fn a_songs_cover_art_is_not_reported_as_video() {
+        if !enter_real_mpv_case(
+            "cover-art-dimensions",
+            "player::tests::a_songs_cover_art_is_not_reported_as_video",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-cover-art");
+        let song = root.path().join("song.wav");
+        let cover = root.path().join("cover.ppm");
+        write_silent_wav(&song);
+        write_codec_neutral_media_fixture(&cover);
+        let options = [
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+            (
+                "cover-art-files".to_owned(),
+                cover.to_string_lossy().into_owned(),
+            ),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options).expect("libmpv");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&song).expect("song fixture should load");
+
+        let mut dimensions = Vec::new();
+        let mut cover_shown = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !cover_shown {
+            std::thread::sleep(Duration::from_millis(20));
+            cover_shown = mpv.reader().get_i64("dwidth").unwrap() == Some(16);
+        }
+        // Let the pump deliver the reconfigure that announced the cover.
+        std::thread::sleep(Duration::from_millis(200));
+        for event in mpv.take_lifecycle_events() {
+            if let MpvEvent::FileLoaded { video_dimensions }
+            | MpvEvent::VideoReconfig { video_dimensions } = event
+            {
+                dimensions.push(video_dimensions);
+            }
+        }
+
+        assert!(cover_shown, "libmpv must be showing the cover");
+        assert!(!dimensions.is_empty(), "the song must have loaded");
+        assert!(
+            dimensions.iter().all(Option::is_none),
+            "a cover must not size the window: {dimensions:?}"
+        );
+        assert_eq!(mpv.observed_video_dimensions(), None);
+    }
+
+    /// The reason libmpv ends `media` for when no audio output can be opened.
+    fn end_without_audio_output(media: &Path, options: &[(&str, &Path)]) -> EndFileReason {
+        let root = unique_temp_dir("okp-mpv-no-audio-output");
+        // Writing below a directory that does not exist is an audio output that cannot open.
+        let unwritable = root.path().join("missing").join("out.wav");
+        let mut settings = vec![
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "pcm".to_owned()),
+            (
+                "ao-pcm-file".to_owned(),
+                unwritable.to_string_lossy().into_owned(),
+            ),
+            ("image-display-duration".to_owned(), "0.3".to_owned()),
+        ];
+        settings.extend(
+            options
+                .iter()
+                .map(|(name, path)| ((*name).to_owned(), path.to_string_lossy().into_owned())),
+        );
+        let mut mpv = Mpv::new_with_options("no", &settings).expect("libmpv");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(media).expect("fixture should load");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            for event in mpv.take_lifecycle_events() {
+                if let MpvEvent::EndFile { reason, .. } = event {
+                    return reason;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the fixture never ended");
+    }
+
+    #[test]
+    fn without_an_audio_output_a_watched_picture_ends_normally_and_a_song_fails() {
+        if !enter_real_mpv_case(
+            "no-audio-output",
+            "player::tests::without_an_audio_output_a_watched_picture_ends_normally_and_a_song_fails",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-no-audio-media");
+        let picture = root.path().join("picture.ppm");
+        let song = root.path().join("song.wav");
+        write_codec_neutral_media_fixture(&picture);
+        write_silent_wav(&song);
+
+        assert_eq!(
+            end_without_audio_output(&picture, &[("audio-files", &song)]),
+            EndFileReason::Eof
+        );
+        assert_eq!(
+            end_without_audio_output(&song, &[]),
+            EndFileReason::Error(okp_core::playback_failure::MPV_ERROR_AO_INIT_FAILED)
+        );
     }
 
     /// Recording a source is local snapshot projection, not a reason to repeat

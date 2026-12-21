@@ -5,6 +5,9 @@
 //! shells can distinguish a missing system codec from a renderer/GPU failure
 //! without parsing engine text themselves or issuing a blocking property read.
 
+/// libmpv's `MPV_ERROR_AO_INIT_FAILED`: no audio output could be opened.
+pub const MPV_ERROR_AO_INIT_FAILED: i32 = -14;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlaybackFailureKind {
     MissingCodec,
@@ -177,6 +180,16 @@ pub fn diagnose_mpv_failure(
             message: "OK Player could not initialize video output. Check the graphics driver and the current Wayland/X11 session, then retry."
                 .to_owned(),
             detail: format!("Video output or GPU initialization failed (libmpv error {error_code})."),
+        };
+    }
+
+    if error_code == MPV_ERROR_AO_INIT_FAILED {
+        return PlaybackFailureDiagnostic {
+            kind: PlaybackFailureKind::Application,
+            title: "No audio output".to_owned(),
+            message: "OK Player could not open an audio device. Connect or choose one, then retry."
+                .to_owned(),
+            detail: format!("The audio output could not start (libmpv error {error_code})."),
         };
     }
 
@@ -405,6 +418,19 @@ mod tests {
 
     fn messages(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_song_without_an_audio_output_names_the_audio_device() {
+        let diagnostic = diagnose_mpv_failure(
+            MPV_ERROR_AO_INIT_FAILED,
+            &messages(&["cplayer: Could not open/initialize audio device -> no sound."]),
+            CodecEnvironment::System,
+        );
+        assert_eq!(diagnostic.kind, PlaybackFailureKind::Application);
+        assert_eq!(diagnostic.title, "No audio output");
+        assert!(diagnostic.message.contains("audio device"));
+        assert!(diagnostic.detail.contains("-14"));
     }
 
     #[test]
