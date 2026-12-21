@@ -568,6 +568,9 @@ pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<Pla
                     for (key, jpeg) in frames {
                         retain_chapter_frame(&mut state, key, jpeg);
                     }
+                    // On a tall display one viewport may span multiple batches.
+                    // Continue only when a request actually supplied new frames.
+                    state.storyboard_fetch_started = false;
                     dirty = true;
                 }
             }
@@ -596,12 +599,11 @@ fn request_storyboard_page(
     // again after it finishes picks up any intervening scroll without creating
     // a thread per scroll event or retrying a failed download on every tick.
     if state.private_session
-        || (state.storyboard_fetch_started
-            && (state.storyboard_window == Some(range)
-                || state
-                    .storyboard_cancel
-                    .as_ref()
-                    .is_some_and(|token| Arc::strong_count(token) > 1)))
+        || (state.storyboard_fetch_started && state.storyboard_window == Some(range))
+        || state
+            .storyboard_cancel
+            .as_ref()
+            .is_some_and(|token| Arc::strong_count(token) > 1)
     {
         return None;
     }
@@ -1456,6 +1458,13 @@ mod tests {
             assert!(!player.storyboard_frames.contains_key(&0));
             let jpeg = lookup_storyboard_frame(&player.storyboard_frames, 149.0).unwrap();
             let row = chapter_row(&chapter(149), Some(jpeg), true);
+            // Both measurements must include the list's row style and padding.
+            let placeholder = list.row_at_index(150).unwrap();
+            let height = placeholder.measure(gtk::Orientation::Vertical, 360).1;
+            list.remove(&placeholder);
+            list.append(&row);
+            scroller.size_allocate(&gtk::Allocation::new(0, 0, 360, 280), -1);
+            assert_eq!(visible_chapter_times(&list, &actions), Some(bottom));
             let overlay = row.child().unwrap().first_child().unwrap();
             let picture = overlay
                 .first_child()
@@ -1465,13 +1474,7 @@ mod tests {
                 .downcast::<gtk::Picture>()
                 .unwrap();
             assert!(picture.paintable().is_some());
-            assert_eq!(
-                row.measure(gtk::Orientation::Vertical, 360).1,
-                list.row_at_index(150)
-                    .unwrap()
-                    .measure(gtk::Orientation::Vertical, 360)
-                    .1
-            );
+            assert_eq!(row.measure(gtk::Orientation::Vertical, 360).1, height);
             player.private_session = true;
             assert!(request_storyboard_page(&mut player, top).is_none());
         });
