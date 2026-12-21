@@ -6,9 +6,9 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
-use super::parse::{Plus, os_string_from_bytes, percent_decode};
+use super::parse::{Plus, percent_decode};
 use super::probe::{FsKind, FsProbe};
-use super::{Action, ActionRequest, Reason, Target};
+use super::{Action, ActionRequest, ParsedTarget, Reason, Target};
 use crate::media_download::validate_public_http_url;
 use crate::media_formats::{
     SUBTITLE_EXTENSIONS, has_media_extension, percent_decode_lenient, url_last_segment,
@@ -89,16 +89,17 @@ pub fn evaluate(
     probe: &(impl FsProbe + ?Sized),
     flavor: PathFlavor,
 ) -> Result<Validated, Reason> {
-    let path = match &request.target {
-        Target::Url(url) => match url_target(url, flavor)? {
+    let bytes = match &request.target {
+        ParsedTarget::Url(url) => match url_target(url, flavor)? {
             UrlTarget::Remote => {
                 return Ok(validated(request, Target::Url(url.clone())));
             }
-            UrlTarget::LocalFile(path) => path,
+            UrlTarget::LocalFile(bytes) => bytes,
         },
-        Target::Path(path) => path.clone(),
+        ParsedTarget::Path(bytes) => bytes.clone(),
     };
-    check_path_syntax(&path, flavor)?;
+    check_path_syntax_bytes(&bytes, flavor)?;
+    let path = os_string_from_bytes(bytes, flavor)?;
     match probe.probe(Path::new(&path)) {
         FsKind::RegularFile => Ok(validated(request, Target::Path(path))),
         FsKind::Directory => Err(Reason::Directory),
@@ -121,8 +122,8 @@ fn validated(request: &ActionRequest, target: Target) -> Validated {
 enum UrlTarget {
     /// An `http`/`https` URL that passes as-is.
     Remote,
-    /// A local `file:` URL, converted to a path that still has to pass the path rules.
-    LocalFile(OsString),
+    /// A local `file:` URL, decoded to raw path bytes that still have to pass the path rules.
+    LocalFile(Vec<u8>),
 }
 
 fn url_target(url: &str, flavor: PathFlavor) -> Result<UrlTarget, Reason> {
@@ -204,7 +205,7 @@ fn is_uri_scheme(scheme: &str) -> bool {
 /// `file://[localhost]/path` to a path. The `file:` URL's own path is percent-encoded (a
 /// space in it is `%20`), so it is decoded once more, strictly, exactly as a file manager
 /// reads a file URL; the link layer itself still decoded only once.
-fn file_url_path(rest: &str, flavor: PathFlavor) -> Result<OsString, Reason> {
+fn file_url_path(rest: &str, flavor: PathFlavor) -> Result<Vec<u8>, Reason> {
     let Some(after) = rest.strip_prefix("//") else {
         return Err(Reason::InvalidUrl);
     };
@@ -232,7 +233,45 @@ fn file_url_path(rest: &str, flavor: PathFlavor) -> Result<OsString, Reason> {
             }
         }
     }
-    os_string_from_bytes(bytes)
+    Ok(bytes)
+}
+
+/// Convert raw path bytes into a host [`OsString`] according to `flavor`.
+///
+/// Windows paths are always UTF-8 (already verified by [`check_path_syntax_bytes`]).
+/// POSIX paths keep raw bytes on Unix hosts; on non-Unix hosts `OsString` cannot hold
+/// arbitrary non-UTF-8 bytes, so non-UTF-8 POSIX paths reject with [`Reason::NonUtf8Path`]
+/// only after all POSIX syntax checks have passed.
+fn os_string_from_bytes(bytes: Vec<u8>, flavor: PathFlavor) -> Result<OsString, Reason> {
+    match flavor {
+        PathFlavor::Windows => os_string_from_utf8_bytes(bytes),
+        PathFlavor::Posix => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                Ok(OsString::from_vec(bytes))
+            }
+            #[cfg(not(unix))]
+            {
+                os_string_from_utf8_bytes(bytes)
+            }
+        }
+    }
+}
+
+fn os_string_from_utf8_bytes(bytes: Vec<u8>) -> Result<OsString, Reason> {
+    String::from_utf8(bytes)
+        .map(OsString::from)
+        .map_err(|_| Reason::NonUtf8Path)
+}
+
+pub(crate) fn check_path_syntax_bytes(path: &[u8], flavor: PathFlavor) -> Result<(), Reason> {
+    match flavor {
+        PathFlavor::Posix => check_posix_path(path),
+        PathFlavor::Windows => {
+            check_windows_path(std::str::from_utf8(path).map_err(|_| Reason::NonUtf8Path)?)
+        }
+    }
 }
 
 pub(crate) fn check_path_syntax(path: &OsStr, flavor: PathFlavor) -> Result<(), Reason> {
@@ -580,15 +619,23 @@ mod tests {
     fn file_urls_convert_only_when_local() {
         assert_eq!(
             file_url_path("///media/a%20b.mkv", PathFlavor::Posix),
-            Ok(OsString::from("/media/a b.mkv"))
+            Ok(b"/media/a b.mkv".to_vec())
         );
         assert_eq!(
             file_url_path("//LocalHost/media/a.mkv", PathFlavor::Posix),
-            Ok(OsString::from("/media/a.mkv"))
+            Ok(b"/media/a.mkv".to_vec())
         );
         assert_eq!(
             file_url_path("///C:/media/a.mkv", PathFlavor::Windows),
-            Ok(OsString::from(r"C:\media\a.mkv"))
+            Ok(br"C:\media\a.mkv".to_vec())
+        );
+        assert_eq!(
+            file_url_path("///media/%FF.mkv", PathFlavor::Posix),
+            Ok(b"/media/\xff.mkv".to_vec())
+        );
+        assert_eq!(
+            file_url_path("///C:/media/%FF.mkv", PathFlavor::Windows),
+            Ok(b"C:\\media\\\xff.mkv".to_vec())
         );
         assert_eq!(
             file_url_path("//nas/share/a.mkv", PathFlavor::Posix),
@@ -604,6 +651,47 @@ mod tests {
         assert_eq!(
             file_url_path("///a%G1.mkv", PathFlavor::Posix),
             Err(Reason::BadPercentEncoding)
+        );
+    }
+
+    #[test]
+    fn raw_byte_syntax_checks_judge_by_flavor_before_os_string_conversion() {
+        assert_eq!(
+            check_path_syntax_bytes(b"/media/\xff.mkv", PathFlavor::Posix),
+            Ok(())
+        );
+        assert_eq!(
+            check_path_syntax_bytes(b"/dev/\xff.mkv", PathFlavor::Posix),
+            Err(Reason::DevicePath)
+        );
+        assert_eq!(
+            check_path_syntax_bytes(b"/media/\xff.txt", PathFlavor::Posix),
+            Err(Reason::NotMediaFile)
+        );
+        assert_eq!(
+            check_path_syntax_bytes(b"/media/\xff\0.mkv", PathFlavor::Posix),
+            Err(Reason::NulInPath)
+        );
+        assert_eq!(
+            check_path_syntax_bytes(b"C:\\media\\\xff.mkv", PathFlavor::Windows),
+            Err(Reason::NonUtf8Path)
+        );
+        // Negative control: valid UTF-8 Windows path passes.
+        assert_eq!(
+            check_path_syntax_bytes(br"C:\media\a.mkv", PathFlavor::Windows),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn utf8_os_string_conversion_rejects_non_utf8_and_accepts_utf8() {
+        assert_eq!(
+            os_string_from_utf8_bytes(b"/media/\xff.mkv".to_vec()),
+            Err(Reason::NonUtf8Path)
+        );
+        assert_eq!(
+            os_string_from_utf8_bytes(b"/media/a.mkv".to_vec()),
+            Ok(OsString::from("/media/a.mkv"))
         );
     }
 

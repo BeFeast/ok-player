@@ -289,6 +289,9 @@ impl EmptySurface {
                 );
             }
         }
+        if self.page.get() == IdlePage::Youtube {
+            self.youtube.refresh_if_changed();
+        }
     }
 
     pub(crate) fn show_history(

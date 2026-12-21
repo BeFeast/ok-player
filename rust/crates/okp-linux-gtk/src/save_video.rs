@@ -23,14 +23,20 @@ pub(crate) struct SaveVideoSession {
     poller: Option<glib::SourceId>,
 }
 
-impl Default for SaveVideoSession {
-    fn default() -> Self {
+impl SaveVideoSession {
+    pub(crate) fn with_data_dir(data_dir: Option<PathBuf>) -> Self {
         Self {
             // The shell polls the coordinator on its own timer while a job runs.
-            save: SessionSaveVideo::new(saved_video_data_dir(), Arc::new(|| {})),
+            save: SessionSaveVideo::new(data_dir, Arc::new(|| {})),
             progress: None,
             poller: None,
         }
+    }
+}
+
+impl Default for SaveVideoSession {
+    fn default() -> Self {
+        Self::with_data_dir(saved_video_data_dir())
     }
 }
 
@@ -758,5 +764,53 @@ mod tests {
         release.send(()).unwrap();
         main_loop.run();
         assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn gtk_save_session_startup_recovers_orphaned_staging_without_touching_siblings() {
+        use okp_core::save_export::{
+            SAVE_STAGING_MANIFEST_FILENAME, SAVE_STAGING_MANIFEST_VERSION, SaveStagingKind,
+            SaveStagingManifest, SaveStagingRecord,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let dest_dir = root.path().join("downloads");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let orphan = dest_dir.join(".clip.mkv.ok-player-crash1.partial");
+        let final_file = dest_dir.join("clip.mkv");
+        let sibling = dest_dir.join("keep.mkv");
+        fs::write(&orphan, b"orphan").unwrap();
+        fs::write(&final_file, b"final").unwrap();
+        fs::write(&sibling, b"sibling").unwrap();
+
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+
+        let manifest = SaveStagingManifest {
+            version: SAVE_STAGING_MANIFEST_VERSION,
+            entries: vec![SaveStagingRecord {
+                staging_path: orphan.clone(),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "clip.mkv".to_owned(),
+                owner_pid: dead_pid,
+                created_at_unix: 1,
+            }],
+        };
+        fs::write(
+            state_dir.join(SAVE_STAGING_MANIFEST_FILENAME),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let _session = SaveVideoSession::with_data_dir(Some(state_dir.clone()));
+
+        assert!(!orphan.exists());
+        assert_eq!(fs::read(&final_file).unwrap(), b"final");
+        assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
+        assert!(!state_dir.join(SAVE_STAGING_MANIFEST_FILENAME).exists());
     }
 }

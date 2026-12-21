@@ -41,6 +41,7 @@ pub mod seek_details;
 mod session;
 mod settings;
 pub mod status;
+pub mod storyboard_hover;
 pub mod subtitles;
 mod tracks;
 mod transport;

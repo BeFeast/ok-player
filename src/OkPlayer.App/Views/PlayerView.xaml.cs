@@ -76,7 +76,7 @@ public sealed partial class PlayerView : UserControl
     /// <summary>Bookmarks for the current file, shown in the Chapters panel (bound from XAML).</summary>
     public ObservableCollection<BookmarkEntry> Bookmarks { get; } = new();
     private int _previewToken; // ignores stale async thumbnail results
-    private bool _viewUnloaded; // guards against duplicate Unloaded disposing the thumbnail engine twice
+    private bool _viewUnloaded; // Closed and Unloaded share one terminal shutdown
     private int _openGeneration;      // bumps per file open; a stale chapter-warm pass bails on mismatch
     private bool _chapterWarmBusy;     // a chapter-thumbnail warm pass is running (single-flight)
     private bool _chapterWarmDirty;    // the chapter set changed (or a retry is wanted) — re-walk it
@@ -190,21 +190,7 @@ public sealed partial class PlayerView : UserControl
         App.Settings.Changed += OnSettingsChanged; // re-evaluate pause auto-hide when its toggle changes mid-pause
         App.Updates.Changed += OnUpdateStateChanged; // surface a ready update once, as an unobtrusive toast
         OnUpdateStateChanged(); // also catch an update already staged before we subscribed (a prior-session download)
-        Unloaded += (_, _) =>
-        {
-            if (_viewUnloaded) return;
-            _viewUnloaded = true;
-            _saveTimer.Stop();
-            _history.Changed -= OnHistoryChanged; // shared instance outlives the view — don't leak the handler
-            App.Settings.Changed -= OnSettingsChanged; // shared instance outlives the view — don't leak the handler
-            App.Updates.Changed -= OnUpdateStateChanged;
-            _mediaInfoWindow?.Close(); // don't leave the inspector window orphaned when the player tears down
-            _lyricsCts?.Cancel();   // abort + release a lyrics fetch still in flight when the view tears down
-            _lyricsCts?.Dispose();
-            _lyricsCts = null;
-            SaveProgress();
-            System.Threading.Tasks.Task.Run(() => { _thumbs.Dispose(); _posterThumbs.Dispose(); });
-        };
+        Unloaded += (_, _) => Shutdown();
         Vm.PropertyChanged += OnVmPropertyChanged;
         Vm.ToastRequested += ShowToast;
         // Recolour the caption glyphs when the welcome shell flips light<->dark (no effect over video — white wins).
@@ -235,8 +221,47 @@ public sealed partial class PlayerView : UserControl
         Loaded += OnLoaded;
     }
 
+    /// <summary>UI-thread exit path shared by the window and the XAML lifetime fallback.</summary>
+    public void Shutdown()
+    {
+        if (_viewUnloaded) return;
+        _viewUnloaded = true;
+        Log.Step("player shutdown: stopping timers and saving progress");
+        _openGeneration++;
+        _previewToken++;
+        _saveTimer.Stop();
+        _idleTimer.Stop();
+        _toastTimer.Stop();
+        _loadWatchdog.Stop();
+        _history.Changed -= OnHistoryChanged;
+        App.Settings.Changed -= OnSettingsChanged;
+        App.Updates.Changed -= OnUpdateStateChanged;
+        Vm.PropertyChanged -= OnVmPropertyChanged;
+        Vm.ToastRequested -= ShowToast;
+        Vm.EndReached -= OnEndReached;
+        Vm.LoadFailed -= OnLoadFailed;
+        try { SaveProgress(); }
+        catch (Exception ex) { Log.Exception("player shutdown: save progress", ex); }
+
+        Vm.Detach();
+        Video.Dispose();
+        _mediaInfoWindow?.Close();
+        _lyricsCts?.Cancel();
+        _lyricsCts?.Dispose();
+        _lyricsCts = null;
+
+        // The two independent decoders cancel their pending waits and drain off the UI thread.
+        // Their gate holders use ConfigureAwait(false), so neither needs this dispatcher to exit.
+        Log.Step("player shutdown: waiting for thumbnail engines");
+        System.Threading.Tasks.Task.WhenAll(
+            System.Threading.Tasks.Task.Run(_thumbs.Dispose),
+            System.Threading.Tasks.Task.Run(_posterThumbs.Dispose)).GetAwaiter().GetResult();
+        Log.Step("player shutdown: done");
+    }
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        if (_viewUnloaded) return;
         Focus(FocusState.Programmatic);
         SyncSubDelayBox(force: true);
         ApplyMediaPresence();
@@ -633,6 +658,7 @@ public sealed partial class PlayerView : UserControl
     /// WGL_NV_DX_interop (#653). Keep the welcome shell alive and say why playback won't work.</summary>
     private void OnEngineInitFailed(Exception ex)
     {
+        if (_viewUnloaded) return;
         // The lane assertion in windows-package.yml keys on this exact literal: a green run must show
         // the failure handled, not merely a zero exit code.
         Log.Step("engine init failure handled: video output unavailable — " + ex.Message);
@@ -656,6 +682,7 @@ public sealed partial class PlayerView : UserControl
 
     private void OnEngineReady(object? sender, EventArgs e)
     {
+        if (_viewUnloaded) return;
         if (Video.Engine is { } engine)
         {
             Vm.Attach(engine, DispatcherQueue);
@@ -847,7 +874,7 @@ public sealed partial class PlayerView : UserControl
     private void HideChrome()
     {
         // no media / panel-open / already-hidden keep the chrome up; so does pause UNLESS "hide when paused" is on.
-        if (!_chromeVisible || !Vm.HasMedia || _panelOpen || (!Vm.IsPlaying && !PauseHideEnabled))
+        if (_viewUnloaded || !_chromeVisible || !Vm.HasMedia || _panelOpen || (!Vm.IsPlaying && !PauseHideEnabled))
             return;
         // An open flyout/menu (volume, speed, subtitle, audio, overflow) renders in a popup; pointer
         // moves inside it don't reset the idle timer, so pin chrome while any popup is open.
@@ -868,6 +895,7 @@ public sealed partial class PlayerView : UserControl
 
     private void ResetIdleTimer()
     {
+        if (_viewUnloaded) return;
         _idleTimer.Stop();
         if (Vm.HasMedia && !_panelOpen && (Vm.IsPlaying || PauseHideEnabled))
             _idleTimer.Start();
@@ -2389,6 +2417,7 @@ public sealed partial class PlayerView : UserControl
     /// chapter previews instantly. Re-fired on open, on chapter changes, and on panel open.</summary>
     private void WarmChapterThumbnails()
     {
+        if (_viewUnloaded) return;
         _chapterWarmDirty = true;
         if (_chapterWarmBusy)
             return; // a pass is running; it will pick up the dirty flag and re-walk the list
@@ -2562,6 +2591,7 @@ public sealed partial class PlayerView : UserControl
 
     private void ShowToast(string message)
     {
+        if (_viewUnloaded) return;
         ToastText.Text = message;
         ToastShowSb.Begin();
         _toastTimer.Stop();
@@ -2691,6 +2721,7 @@ public sealed partial class PlayerView : UserControl
     /// surfaces a toast (a genuine decode/format failure later arrives as an EndFile(Error) toast).</summary>
     public void OpenMedia(string pathOrUrl, bool fromStart = false)
     {
+        if (_viewUnloaded) return;
         if (!pathOrUrl.Contains("://") &&
             (pathOrUrl.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) ||
              pathOrUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)))

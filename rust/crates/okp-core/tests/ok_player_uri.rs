@@ -9,8 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use okp_core::ok_player_uri::{
-    self, Action, FsKind, FsProbe, LaunchShape, PathFlavor, Plan, PlaybackSummary, QueueMode,
-    Reason, Request, StdFsProbe, Target,
+    self, Action, FsKind, FsProbe, LaunchShape, ParsedTarget, PathFlavor, Plan, PlaybackSummary,
+    QueueMode, Reason, Request, StdFsProbe, Target,
 };
 use serde::Deserialize;
 
@@ -37,6 +37,8 @@ struct Case {
     probed: Option<String>,
     #[serde(default)]
     fill_to_length: Option<usize>,
+    #[serde(default)]
+    unix_only: bool,
     expect: Outcome,
 }
 
@@ -306,6 +308,31 @@ fn every_link_case_yields_its_documented_outcome() {
             assert_eq!(case.input.len(), length, "{}", case.name);
             fill(&mut case.expect.url, &run);
             fill(&mut case.expect.path, &run);
+        }
+
+        if case.unix_only && !cfg!(unix) {
+            // Even on non-Unix hosts, interpret() is host-OS independent and must preserve
+            // raw bytes for non-UTF-8 POSIX path targets.
+            if let Some(expected_hex) = case.expect.path_hex.as_deref() {
+                let parsed = ok_player_uri::interpret(&case.input);
+                let Some(Request::Action(request)) = parsed else {
+                    failures.push(format!(
+                        "{}: unix_only case did not parse on non-unix host: {parsed:?}",
+                        case.name
+                    ));
+                    continue;
+                };
+                if let ParsedTarget::Path(bytes) = &request.target {
+                    let actual_hex = hex(bytes);
+                    if actual_hex != expected_hex {
+                        failures.push(format!(
+                            "{}: unix_only raw bytes mismatch: expected {expected_hex}, got {actual_hex}",
+                            case.name
+                        ));
+                    }
+                }
+            }
+            continue;
         }
 
         let probe = FakeFs::new(case.fs);
