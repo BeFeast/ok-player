@@ -282,6 +282,13 @@ jobs:
           cargo test --workspace --lib --bins "${tests[@]/#/--test=}"
           cargo test --workspace --doc
 
+      # A fresh checkout rebuilds every workspace crate whatever the cache holds, and their
+      # outputs were two thirds of it: 6 of 9.4 GB unpacked by each run.
+      - name: Keep only dependencies in the cache
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        working-directory: rust
+        run: cargo clean -p okp-core -p okp-ffi -p okp-linux-gtk -p okp-mpv -p okp-session -p okp-test-fixtures
+
       # Last, so a pull request never pays for it and a failing main run saves nothing.
       - name: Save Cargo dependencies and build outputs
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}

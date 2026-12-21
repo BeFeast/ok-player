@@ -6,15 +6,16 @@ ci-head-already-passed.py SHA CONTEXT
     the build and tests are evidence about the head commit, not about the description.
 
 ci-head-already-passed.py --merged SHA CONTEXT
-    A push to main. SHA must be a merge commit whose git tree is identical to the tree of
-    the pull request head it merged. Forgejo runs a pull request with the workflow file of
-    its head commit, and that file is part of the tree, so an identical tree means the
-    same source was tested by the same workflow.
+    A push to main. SHA must be the commit that merged a pull request, by any merge style,
+    and its git tree must be identical to the tree of that pull request's head. Forgejo
+    runs a pull request with the workflow file of its head commit, and that file is part
+    of the tree, so an identical tree means the same source was tested by the same
+    workflow.
 
 The newest finished status of CONTEXT on the head decides: only a success is reused.
-Prints `reused=true` or `reused=false` for $GITHUB_OUTPUT. Any doubt (another kind of
-commit, a different tree, an API problem) prints `reused=false`: the run then builds as
-usual, so a failure here can only cost time, never skip evidence.
+Prints `reused=true` or `reused=false` for $GITHUB_OUTPUT. Any doubt (a commit that merged
+no pull request, a different tree, an API problem) prints `reused=false`: the run then
+builds as usual, so a failure here can only cost time, never skip evidence.
 """
 import json
 import os
@@ -36,19 +37,22 @@ def head_passed(statuses, context):
     return False
 
 
-def merged_head(sha, root="."):
-    """The pull request head merged by sha, if main got exactly its tree."""
+def merged_head(sha, get, root="."):
+    """The head of the pull request that sha merged, if that head has the same tree."""
     def git(*args):
         return subprocess.run(["git", "-C", root, *args], check=True, text=True,
                               stdout=subprocess.PIPE).stdout.split()
 
-    commits = git("rev-list", "--parents", "--max-count=1", sha)
-    if len(commits) != 3:
-        raise ValueError(f"{sha} is not a merge of one head")
-    merge_tree, head_tree = git("rev-parse", f"{sha}^{{tree}}", f"{commits[2]}^{{tree}}")
-    if merge_tree != head_tree:
-        raise ValueError(f"tree {merge_tree} is not the merged head's tree {head_tree}")
-    return commits[2]
+    pull = get(f"commits/{sha}/pull")
+    if pull["merged"] is not True or pull["merge_commit_sha"] != sha:
+        raise ValueError(f"{sha} is not the merge commit of a pull request")
+    head = pull["head"]["sha"]
+    # Trees come from git: the Forgejo API reports the commit id as a commit's tree id.
+    git("fetch", "--quiet", "--no-tags", "origin", f"refs/pull/{int(pull['number'])}/head")
+    tree, head_tree = git("rev-parse", f"{sha}^{{tree}}", f"{head}^{{tree}}")
+    if tree != head_tree:
+        raise ValueError(f"tree {tree} is not tree {head_tree} of the merged head {head}")
+    return head
 
 
 def main():
@@ -65,17 +69,22 @@ def main():
             raise ValueError("Forgejo API requires HTTPS")
         if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
             raise ValueError("head is not a full commit id")
+        repository = quote(os.environ["GITHUB_REPOSITORY"])
+
+        def get(path):
+            request = Request(
+                f"{api}/repos/{repository}/{path}",
+                headers={"Authorization": f"token {os.environ['FORGEJO_TOKEN']}"},
+            )
+            with urlopen(request, timeout=30) as response:
+                return json.load(response)
+
         if merged:
-            sha = merged_head(sha)
-        repository = os.environ["GITHUB_REPOSITORY"]
-        request = Request(
-            f"{api}/repos/{quote(repository)}/commits/{sha}/statuses?limit=50",
-            headers={"Authorization": f"token {os.environ['FORGEJO_TOKEN']}"},
-        )
-        with urlopen(request, timeout=30) as response:
-            statuses = json.load(response)
+            sha = merged_head(sha, get)
+        statuses = get(f"commits/{sha}/statuses?limit=50")
         reused = isinstance(statuses, list) and head_passed(statuses, context)
-        print(f"{context} on {sha}: {'reused' if reused else 'no finished success'}", file=sys.stderr)
+        print(f"{context} on {sha}: {'success' if reused else 'no success to reuse'}",
+              file=sys.stderr)
     except Exception as error:  # noqa: BLE001 - fail towards a full build
         print(f"source evidence lookup failed, building: {error}", file=sys.stderr)
         reused = False
