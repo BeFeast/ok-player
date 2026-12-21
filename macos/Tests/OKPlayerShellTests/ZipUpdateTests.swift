@@ -18,6 +18,29 @@ final class ZipUpdateTests: XCTestCase {
         "key": "ok-player/macos/builds/42.8/ok-player-macos-arm64.zip",
     ]
 
+    func testFeedbackUsesTheConfiguredUpdateChannelAndRunningSource() throws {
+        let source = String(repeating: "a", count: 40)
+        var info = ["OKPPackageKind": "ZIP preview", "OKPUpdateSigningMode": "self-signed",
+                    "CFBundleVersion": "42.7", "OKPSourceSHA": source, "OKPSourceRevision": "v1-beta"]
+        let lifecycle = try bridge(path: "OK Player.app", preferences: .init(channel: .stable))
+        let initial = try XCTUnwrap(lifecycle.view())
+        let stable = FeedbackReport.Metadata.current(info: info, updates: initial)
+        XCTAssertEqual(stable.channel, "stable")
+        XCTAssertEqual(stable.build, "42.7")
+        XCTAssertEqual(stable.source, source)
+        XCTAssertTrue(lifecycle.apply("choose", ["channel": "beta"]))
+        let changed = try XCTUnwrap(lifecycle.view())
+        info["OKPSourceRevision"] = "v1"
+        XCTAssertEqual(FeedbackReport.Metadata.current(info: info, updates: changed).channel, "beta")
+        let unavailable = PlayerUpdates(defaults: nil, makeState: { _ in nil })
+        XCTAssertEqual(FeedbackReport.Metadata.current(info: info, updates: unavailable.view).channel, "preview")
+        info["OKPUpdateSigningMode"] = "ad-hoc"
+        XCTAssertEqual(FeedbackReport.Metadata.current(info: info, updates: changed).channel, "preview")
+        info.removeValue(forKey: "OKPPackageKind")
+        info["OKPUpdateSigningMode"] = "self-signed"
+        XCTAssertEqual(FeedbackReport.Metadata.current(info: info, updates: initial).channel, "preview")
+    }
+
     func testOfflineRefreshProjectsFailureAndKeepsTheSameRunningBuildInAbout() throws {
         let lifecycle = try bridge(path: "/Users/test/Downloads/OK Player.app")
         XCTAssertTrue(lifecycle.apply("check", ["now": 100.0, "automatic": false]))

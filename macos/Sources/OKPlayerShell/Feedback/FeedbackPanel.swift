@@ -1,6 +1,23 @@
 import AppKit
 import UniformTypeIdentifiers
 
+extension FeedbackReport.Metadata {
+    static func current(info: [String: Any], updates: ZipUpdateView) -> Self {
+        #if arch(arm64)
+        let architecture = "aarch64"
+        #else
+        let architecture = "x86_64"
+        #endif
+        let signedZip = updates.canConfigure && info["OKPPackageKind"] as? String == "ZIP preview"
+            && info["OKPUpdateSigningMode"] as? String == "self-signed"
+        return Self(version: info["CFBundleShortVersionString"] as? String ?? "unknown",
+                    build: info["CFBundleVersion"] as? String ?? "unknown",
+                    source: info["OKPSourceSHA"] as? String ?? "unknown",
+                    os: "macOS", osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                    arch: architecture, channel: signedZip ? updates.preferences.channel.rawValue : "preview")
+    }
+}
+
 @MainActor
 extension PlayerApp {
     func showFeedback() {
@@ -144,19 +161,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         self.service = service
         self.history = form.history
         token = form.draft?.token
-        let bundle = Bundle.main
-        #if arch(arm64)
-        let architecture = "aarch64"
-        #else
-        let architecture = "x86_64"
-        #endif
-        let revision = bundle.object(forInfoDictionaryKey: "OKPSourceRevision") as? String ?? ""
-        metadata = form.draft?.report.meta ?? .init(
-            version: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
-            build: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
-            source: bundle.object(forInfoDictionaryKey: "OKPSourceSHA") as? String ?? "unknown",
-            os: "macOS", osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-            arch: architecture, channel: revision.contains("-beta") ? "beta" : "preview")
+        metadata = form.draft?.report.meta ?? .current(
+            info: Bundle.main.infoDictionary ?? [:], updates: app.settings.updates.view)
         let playback = app.client?.store.snapshot.status ?? .idle
         let size = app.window.contentView?.bounds.size ?? .zero
         diagnostics = form.draft?.report.diagnostics ?? .init(

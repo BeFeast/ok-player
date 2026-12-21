@@ -69,6 +69,10 @@ impl AppImageUpdates {
         }))
     }
 
+    pub(super) fn feedback_target(&self) -> (&'static str, &'static str) {
+        (UPDATE_SOURCE, self.lifecycle.borrow().view().channel.name())
+    }
+
     pub(crate) fn attach(
         self: &Rc<Self>,
         window: &gtk::ApplicationWindow,
@@ -454,6 +458,52 @@ fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
 mod tests {
     use super::*;
 
+    fn test_updates(root: &Path, helper: PathBuf) -> AppImageUpdates {
+        AppImageUpdates {
+            root: root.to_owned(),
+            helper,
+            build: "184".to_owned(),
+            lifecycle: RefCell::new(AppImageUpdateLifecycle::new(Channel::Beta)),
+            rows: RefCell::new(Vec::new()),
+            about: RefCell::new(Vec::new()),
+            player: RefCell::new(std::rc::Weak::new()),
+        }
+    }
+
+    #[test]
+    fn feedback_metadata_tracks_the_selected_channel_and_preserves_drafts() {
+        let updates = test_updates(Path::new("."), PathBuf::new());
+        let metadata = |saved| crate::feedback::report_metadata(saved, Some(&updates));
+        let beta = metadata(None);
+        assert_eq!(beta.channel, "beta");
+        assert_eq!(beta.source, UPDATE_SOURCE);
+        assert!(
+            !updates
+                .lifecycle
+                .borrow_mut()
+                .choose_channel(Channel::Stable, |_| Err("write failed".into()))
+        );
+        assert_eq!(metadata(None).channel, "beta");
+        assert!(
+            updates
+                .lifecycle
+                .borrow_mut()
+                .choose_channel(Channel::Stable, |_| Ok(()))
+        );
+        assert_eq!(metadata(None).channel, "stable");
+        let mut legacy = crate::feedback::report_metadata(None, None);
+        assert_eq!(legacy.channel, about_display_channel(APP_BUILD_VERSION));
+        assert_eq!(legacy.source, APP_BUILD_SHA);
+        legacy.source = "1234567".into();
+        legacy.build = "old build".into();
+        for saved in [&legacy, &beta] {
+            assert_eq!(
+                serde_json::to_value(metadata(Some(saved))).unwrap(),
+                serde_json::to_value(saved).unwrap()
+            );
+        }
+    }
+
     fn fake_updater(script: &str) -> Child {
         Command::new("/bin/sh")
             .args(["-c", script])
@@ -517,15 +567,7 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
 "#,
             ).unwrap();
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let updates = Rc::new(AppImageUpdates {
-                root: root.path().to_owned(),
-                helper,
-                build: "184".to_owned(),
-                lifecycle: RefCell::new(AppImageUpdateLifecycle::new(Channel::Beta)),
-                rows: RefCell::new(Vec::new()),
-                about: RefCell::new(Vec::new()),
-                player: RefCell::new(std::rc::Weak::new()),
-            });
+            let updates = Rc::new(test_updates(root.path(), helper));
             let player = Rc::new(RefCell::new(PlayerState::default()));
             let _section = updates.section(&player);
             let (result, check, install, skip) = {

@@ -322,6 +322,31 @@ impl MyFeedbackSection {
     }
 }
 
+pub(super) fn report_metadata(
+    saved: Option<&Metadata>,
+    updates: Option<&signed_appimage::AppImageUpdates>,
+) -> Metadata {
+    if let Some(meta) = saved {
+        return meta.clone();
+    }
+    let (source, channel) = match updates {
+        Some(updates) => {
+            let (source, channel) = updates.feedback_target();
+            (source, channel.to_owned())
+        }
+        None => (APP_BUILD_SHA, about_display_channel(APP_BUILD_VERSION)),
+    };
+    Metadata {
+        version: about_display_version(APP_BUILD_VERSION),
+        build: APP_BUILD_VERSION.into(),
+        source: source.into(),
+        os: "linux".into(),
+        os_version: linux_os_label(),
+        arch: std::env::consts::ARCH.into(),
+        channel,
+    }
+}
+
 pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerState>>) {
     if let Some(window) = state.borrow().feedback_window.upgrade() {
         window.present();
@@ -353,15 +378,10 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         network_media::MediaLoadState::Failed => Playback::Error,
     };
     let own_video_plane = source.native_video_plane.is_some();
-    let meta = Metadata {
-        version: about_display_version(APP_BUILD_VERSION),
-        build: APP_BUILD_VERSION.into(),
-        source: APP_BUILD_SHA.into(),
-        os: "linux".into(),
-        os_version: linux_os_label(),
-        arch: std::env::consts::ARCH.into(),
-        channel: about_display_channel(APP_BUILD_VERSION),
-    };
+    let report_meta = report_metadata(
+        form.draft.as_ref().map(|draft| &draft.report.meta),
+        source.signed_appimage.as_deref(),
+    );
     let diagnostics = Diagnostics {
         playback,
         fullscreen: parent.is_fullscreen(),
@@ -445,7 +465,6 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
 
     let token = Rc::new(Cell::new(form.draft.as_ref().map(|draft| draft.token)));
     let mut invalid_gallery = false;
-    let mut report_meta = meta;
     let mut report_diagnostics = Some(diagnostics.clone());
     name.set_text(&form.reporter_name);
     discard.set_visible(token.get().is_some());
@@ -464,7 +483,6 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
                 break;
             }
         }
-        report_meta = draft.report.meta;
         report_diagnostics = draft.report.diagnostics;
     }
 

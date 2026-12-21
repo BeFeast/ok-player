@@ -320,6 +320,9 @@ final class FeedbackPanelTests: XCTestCase {
         }
         XCTAssertEqual(panel.issue?.issueUrl, url)
         let sent = try XCTUnwrap(service.lastReport)
+        XCTAssertEqual(sent.meta.channel, report.meta.channel)
+        XCTAssertEqual(sent.meta.build, report.meta.build)
+        XCTAssertEqual(sent.meta.source, report.meta.source)
         XCTAssertEqual(sent.screenshot, frames[0])
         XCTAssertEqual(sent.extraScreenshots, [frames[2], frames[3]])
         XCTAssertNil(sent.diagnostics)
