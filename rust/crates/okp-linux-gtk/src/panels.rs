@@ -1397,4 +1397,65 @@ mod tests {
         assert_eq!(lookup_storyboard_frame(&frames, 460.0), None);
         assert_eq!(lookup_storyboard_frame(&frames, -1.0), None);
     }
+
+    #[test]
+    fn youtube_storyboard_private_session_discards_in_memory_frames_and_cancels_fetch() {
+        let reply = serde_json::json!({
+            "videoDetails": { "videoId": "0123456789a", "lengthSeconds": "300" },
+            "storyboards": {
+                "playerStoryboardSpecRenderer": {
+                    "spec": "https://i.ytimg.com/sb/0123456789a/storyboard3_L$L/$N.jpg?sqp=abc|160#90#60#5#5#5000#M$M#sig2"
+                }
+            }
+        });
+        let chapters = vec![
+            okp_core::url_resolver::ResolvedChapter {
+                start: 0.0,
+                title: Some("Intro".to_owned()),
+            },
+            okp_core::url_resolver::ResolvedChapter {
+                start: 50.0,
+                title: Some("Middle".to_owned()),
+            },
+        ];
+        let board = okp_core::youtube_storyboard::Storyboard::from_player_reply(
+            "https://www.youtube.com/watch?v=0123456789a",
+            &reply,
+            Some(300.0),
+            &chapters,
+        )
+        .expect("storyboard should parse from player reply");
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut state = PlayerState {
+            storyboard: Some(board),
+            storyboard_fetch_started: true,
+            storyboard_cancel: Some(Arc::clone(&cancel)),
+            ..PlayerState::default()
+        };
+        state
+            .storyboard_frames
+            .insert(thumbnails::chapter_time_key(0.0), vec![0xff, 0xd8, 0xff]);
+        state
+            .storyboard_frames
+            .insert(thumbnails::chapter_time_key(50.0), vec![0xff, 0xd8, 0x00]);
+        assert!(lookup_storyboard_frame(&state.storyboard_frames, 0.0).is_some());
+        assert!(lookup_storyboard_frame(&state.storyboard_frames, 50.0).is_some());
+
+        // Entering Private Session cancels any in-flight worker, clears in-memory frames,
+        // and resets fetch state without touching disk.
+        set_private_session(&mut state, true);
+        assert!(state.private_session);
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!(state.storyboard_frames.is_empty());
+        assert!(!state.storyboard_fetch_started);
+        assert!(state.storyboard.is_some());
+        assert_eq!(lookup_storyboard_frame(&state.storyboard_frames, 0.0), None);
+
+        // Leaving Private Session retains the storyboard plan so thumbnails can refetch.
+        set_private_session(&mut state, false);
+        assert!(!state.private_session);
+        assert!(state.storyboard.is_some());
+        assert!(!state.storyboard_fetch_started);
+    }
 }
