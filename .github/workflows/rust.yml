@@ -72,6 +72,13 @@ jobs:
       - name: Source-grep detector tests
         run: python3 -B scripts/tests/check-source-grep-tests.Tests.py
 
+      - name: Check workflow script dependencies and path filters
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-yaml
+          /usr/bin/python3 -B scripts/tests/check-workflow-paths.Tests.py
+          /usr/bin/python3 -B scripts/check-workflow-paths.py --root .
+
       - name: Browser extension and native host tests
         env:
           PYTHONDONTWRITEBYTECODE: 1
