@@ -226,6 +226,8 @@ jobs:
         run: ./scripts/smoke-linux-osc-narrow-bar.sh
       - name: Chrome icons come out of the binary, not the host icon theme
         run: ./scripts/smoke-linux-chrome-icons.sh
+      - name: Chrome icon inventory and loading spinner resolve from the binary
+        run: ./scripts/smoke-linux-chrome-icon-resolution.sh
       # Named on its own rather than folded into another playback smoke: a file watched
       # to the end reopening near the end (#766) shipped because nothing ever played a
       # file to its end and opened it again.
