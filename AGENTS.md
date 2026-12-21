@@ -25,7 +25,8 @@ Durations are from Forgejo CI (2026-11-09); local runs not measured.
 
 | What | Command | Where | Time |
 |---|---|---|---|
-| Rust format, lint, test | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` in `rust/` | a build host or CI job «Rust workspace (Linux)» (needs GTK4, libadwaita, libmpv dev packages) | whole job: 553–1075 s |
+| Rust format, lint, test | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` in `rust/` | a build host or CI job «Rust workspace (Linux)» (needs GTK4, libadwaita, libmpv dev packages); the job leaves out the test binary `real_mpv_local_handoff` | whole job: 876–908 s (2026-12-21, two green runs) |
+| Display smokes, packaging and updater policy tests, `real_mpv_local_handoff` | `./scripts/smoke-linux-*.sh`, `./scripts/tests/*.Tests.sh`, `cargo test --workspace --test real_mpv_local_handoff` in `rust/` | a build host or CI job «Linux smokes» | whole job: 1737 s (2026-12-21, one run) |
 | Linux shell build | `cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk` | same | (in the job above) |
 | Gate scripts | `python3 scripts/check-unfinished-work.py --root .`, `python3 scripts/check-source-grep-tests.py --root .` | anywhere with Python 3 | not measured |
 | Browser bridge tests | `node --test browser-extension/tests/bridge.test.mjs`, `python3 -m unittest discover -s browser-extension/tests -p 'test_*.py'` | anywhere | not measured |
@@ -35,6 +36,8 @@ Durations are from Forgejo CI (2026-11-09); local runs not measured.
 ## Merge gate
 
 Branch protection on `main` requires «Rust workspace (Linux)» (`.forgejo/workflows/rust.yml`); it also runs the unfinished-work and source-grep gates on the PR title and body, so a body needs real text and no open acceptance block. «Apple Silicon app (GitHub-hosted)» must be green when the change touches the macOS build. Releases are separate from merges and never made by workers. Install/update, packaging, signing and anything that can lose user settings get one async review by another model family.
+
+The required job is only repository gates, rustfmt, Clippy and the workspace tests. Everything slower is in «Linux smokes» of the same workflow: it runs on every push to `main`, and on a pull request only when the change touches the paths listed in the step «Does the change touch what the smokes cover?». It does not block a merge, so a red run on `main` needs an owner. New display, packaging or long playback checks go there, not into the required job. A push to `main` with exactly the tree of the pull request it merged reuses that pull request's green check instead of building again; keep the branch up to date before merging, or `main` pays for a full run.
 
 ## Definition of done
 

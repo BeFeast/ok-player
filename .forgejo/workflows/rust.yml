@@ -48,7 +48,7 @@ jobs:
   rust:
     name: Rust workspace (Linux)
     # The repository variable can point this job at runners fast enough for it.
-    runs-on: [ubuntu-latest, ci-interactive]
+    runs-on: ${{ vars.RUST_CHECK_RUNNER || 'ubuntu-latest' }}
     # Not every runner behind ubuntu-latest honours this: a runner's own job
     # timeout wins when it is shorter, and one of them stops a job at 60
     # minutes, post steps included (#1235). Keep a cold-cache pull request
@@ -108,7 +108,7 @@ jobs:
             ~/.cargo/registry/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-deps-${{ hashFiles('rust/Cargo.lock') }}
           lookup-only: true
 
       # The build and tests below are evidence about the source tree. They run once per
@@ -250,6 +250,8 @@ jobs:
       # the last smoke took over three minutes, long enough to push a green pull
       # request past the runner's deadline (#1235). Use a fixed main- prefix
       # so fallback across lock files cannot restore old refs/pull/... entries.
+      # An entry without "deps" in its key is older and also holds the workspace crates;
+      # it serves as a fallback until main writes a smaller one on that runner.
       - name: Restore Cargo dependencies and build outputs
         if: steps.source-evidence.outputs.reused != 'true'
         id: cargo-cache
@@ -259,7 +261,7 @@ jobs:
             ~/.cargo/registry/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-deps-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
 
       - name: Clippy
@@ -302,9 +304,11 @@ jobs:
 
   smokes:
     name: Linux smokes
+    needs: rust
     # Not a required check. On main it says whether the merged player still works on a
     # display, so a red run there needs an owner.
-    runs-on: [ubuntu-latest, slava]
+    if: github.event_name == 'push' || needs.rust.outputs.smokes == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
       # The file dialog smoke defaults to this compiler and the others to none; a different
@@ -450,7 +454,7 @@ jobs:
             ~/.cargo/registry/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-deps-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
 
       - name: Signed AppImage updater transaction tests
@@ -478,7 +482,6 @@ jobs:
       - name: Toast behaviour under a virtual display
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-toast-behaviour.sh
-        continue-on-error: true
 
       - name: Window geometry diagnostic under a virtual display
         if: steps.source-evidence.outputs.reused != 'true'
