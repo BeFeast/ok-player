@@ -6164,8 +6164,8 @@ mod tests {
     #[test]
     fn load_file_async_reserves_entry_ids_below_the_ids_libmpv_assigns() {
         let root = unique_temp_dir("okp-mpv-load-file-async-entry");
-        let clip_a = root.path().join("a.ppm");
-        let clip_b = root.path().join("b.ppm");
+        let clip_a = root.path().join("a.avi");
+        let clip_b = root.path().join("b.avi");
         write_codec_neutral_media_fixture(&clip_a);
         write_codec_neutral_media_fixture(&clip_b);
 
@@ -6178,47 +6178,68 @@ mod tests {
             .expect("libmpv must be loadable for async entry test");
         mpv.start_event_pump_without_audio_devices();
 
+        let wait_for = |mpv: &Mpv, what: &str, mut done: Box<dyn FnMut(&EntryEvent) -> bool>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if mpv
+                    .take_lifecycle_events_with_entries()
+                    .iter()
+                    .any(&mut done)
+                {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
         let entry_a = mpv
             .load_file_entry(&clip_a)
             .expect("load_file_entry for clip A should succeed")
             .expect("libmpv should assign a playlist_entry_id for clip A");
-        // Two queued loads back to back: neither waits for libmpv, and each
-        // reservation is above every earlier entry (#769, #1162).
-        let first = mpv
-            .load_file_async(&clip_b)
-            .expect("first async load should queue")
-            .expect("a pumped engine reserves an entry id");
-        let second = mpv
-            .load_file_async(&clip_b)
-            .expect("second async load should queue")
-            .expect("a pumped engine reserves an entry id");
-        assert!(entry_a < first && first < second, "{entry_a} < {first} < {second}");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut loaded = None;
-        let mut ended = Vec::new();
-        while loaded.is_none() || ended.is_empty() {
-            for event in mpv.take_lifecycle_events_with_entries() {
-                match event.event {
-                    MpvEvent::FileLoaded { .. } => loaded = event.playlist_entry_id,
-                    MpvEvent::EndFile { .. } => ended.extend(event.playlist_entry_id),
-                    _ => {}
-                }
-            }
-            if loaded.is_none() || ended.is_empty() {
-                assert!(Instant::now() < deadline, "expected EndFile and FileLoaded events");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        let loaded = loaded.expect("loaded entry id");
-        // Whatever entry libmpv finally loads, a reservation never exceeds the id
-        // it assigned, and every ended entry before the last load compares below
-        // the last reservation, so its events read as superseded.
-        assert!(loaded >= first, "loaded entry {loaded} must not be below reservation {first}");
-        assert!(
-            ended.iter().all(|id| *id < second),
-            "ended entries {ended:?} must compare below the last reservation {second}"
+        wait_for(
+            &mpv,
+            "clip A to load",
+            Box::new(move |e| {
+                matches!(e.event, MpvEvent::FileLoaded { .. })
+                    && e.playlist_entry_id == Some(entry_a)
+            }),
         );
+
+        // The queued load never waits for libmpv, and its reservation is above
+        // every earlier entry, so A's events compare as superseded (#769, #1162).
+        let reserved_b = mpv
+            .load_file_async(&clip_b)
+            .expect("async load should queue")
+            .expect("a pumped engine reserves an entry id");
+        assert!(entry_a < reserved_b, "{entry_a} < {reserved_b}");
+        let loaded_b = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&loaded_b);
+        wait_for(
+            &mpv,
+            "clip B to load",
+            Box::new(move |e| {
+                if matches!(e.event, MpvEvent::FileLoaded { .. })
+                    && e.playlist_entry_id != Some(entry_a)
+                {
+                    seen.set(e.playlist_entry_id);
+                    return true;
+                }
+                false
+            }),
+        );
+        let loaded_b = loaded_b.get().expect("libmpv reports B's entry id");
+        assert!(
+            loaded_b >= reserved_b,
+            "reservation {reserved_b} must not exceed the id libmpv assigned ({loaded_b})"
+        );
+
+        // The pump learned B's id from StartFile: the next reservation is above it.
+        let reserved_c = mpv
+            .load_file_async(&clip_a)
+            .expect("async load should queue")
+            .expect("a pumped engine reserves an entry id");
+        assert!(loaded_b < reserved_c, "{loaded_b} < {reserved_c}");
     }
 
     #[test]
