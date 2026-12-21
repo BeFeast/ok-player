@@ -468,14 +468,53 @@ jobs:
         shell: bash
         run: bash scripts/macos-signing-identity.sh cleanup "${OKP_CODESIGN_KEYCHAIN:-}"
 
+      # Artifact creation can time out on GitHub's side after the shard has already
+      # verified everything (#1157). Retry only the upload, under the same name, so a
+      # transient timeout does not discard finished verification or force a rerun.
+      # A permanent failure still fails this job, and the aggregate keeps rejecting
+      # a missing, stale or incomplete shard.
       - name: Upload shard verification evidence
+        id: upload_evidence
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-verify-shard-${{ matrix.shard }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}
           path: ${{ runner.temp }}/shard-output
           if-no-files-found: warn
           retention-days: 1
+
+      - name: Wait before retrying the shard evidence upload
+        if: always() && steps.upload_evidence.outcome == 'failure'
+        shell: bash
+        run: sleep 30
+
+      - name: Retry the shard evidence upload
+        id: upload_evidence_retry
+        if: always() && steps.upload_evidence.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-verify-shard-${{ matrix.shard }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/shard-output
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
+      - name: Wait before the last shard evidence upload
+        if: always() && steps.upload_evidence.outcome == 'failure' && steps.upload_evidence_retry.outcome == 'failure'
+        shell: bash
+        run: sleep 90
+
+      - name: Upload the shard evidence a last time
+        if: always() && steps.upload_evidence.outcome == 'failure' && steps.upload_evidence_retry.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-verify-shard-${{ matrix.shard }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/shard-output
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
 
   aggregate:
     name: Aggregate macOS build and verification

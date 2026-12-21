@@ -168,6 +168,11 @@ jobs:
           PYTHONDONTWRITEBYTECODE: 1
         run: python3 scripts/tests/macos-palette.Tests.py
 
+      - name: macOS shard evidence upload retry tests
+        env:
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python3 scripts/tests/macos-shard-upload-retry.Tests.py
+
       - name: macOS bundle version, Info.plist and icon tests
         env:
           PYTHONDONTWRITEBYTECODE: 1
