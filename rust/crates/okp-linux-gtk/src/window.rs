@@ -2282,7 +2282,12 @@ unsafe fn x11_surface_request_scale(
     surface: &gdk::Surface,
 ) -> f64 {
     let screen = unsafe { XDefaultScreen(xdisplay) };
-    let root = unsafe { (XDisplayWidth(xdisplay, screen), XDisplayHeight(xdisplay, screen)) };
+    let root = unsafe {
+        (
+            XDisplayWidth(xdisplay, screen),
+            XDisplayHeight(xdisplay, screen),
+        )
+    };
     x11_request_scale(root, gdk_monitors_extent(display), surface.scale_factor())
 }
 

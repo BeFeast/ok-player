@@ -1713,10 +1713,7 @@ const SETTINGS_GEOMETRY_PROBES: &[(&str, &str)] = &[
 /// Same stream, same grammar and same change-detector shape as the player geometry
 /// diagnostic (#690); a separate `part` namespace because this is a different toplevel and
 /// a harness must never mistake one window's rectangle for the other's.
-pub(crate) fn connect_settings_geometry_diagnostics(
-    window: &gtk::Window,
-    stack: &gtk::Stack,
-) {
+pub(crate) fn connect_settings_geometry_diagnostics(window: &gtk::Window, stack: &gtk::Stack) {
     if env::var_os("OKP_DEBUG_INTERACTIONS").is_none() {
         return;
     }
@@ -1817,10 +1814,13 @@ fn settings_rail_search_planes(root: &gtk::Widget, window: &gtk::Window) -> Vec<
             widget.can_target(),
         ))
     };
-    let mut planes: Vec<geometry::Plane> =
-        plane(settings_geometry::RAIL_SEARCH_PLANE, entry.upcast_ref(), None)
-            .into_iter()
-            .collect();
+    let mut planes: Vec<geometry::Plane> = plane(
+        settings_geometry::RAIL_SEARCH_PLANE,
+        entry.upcast_ref(),
+        None,
+    )
+    .into_iter()
+    .collect();
     let mut icon_seen = false;
     let mut child = entry.first_child();
     while let Some(current) = child {
