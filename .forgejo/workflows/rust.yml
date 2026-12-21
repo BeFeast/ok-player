@@ -186,6 +186,13 @@ jobs:
           node --test browser-extension/tests/bridge.test.mjs
           python3 -m unittest discover -s browser-extension/tests -p 'test_*.py' -v
 
+      - name: Install Linux dependencies
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: |
+          ./scripts/ci-linux-deps.sh
+          # act images may put a separate Python before the distro interpreter.
+          echo "/usr/bin" >> "$GITHUB_PATH"
+
       - name: macOS shell palette generation tests
         if: steps.source-evidence.outputs.reused != 'true'
         env:
@@ -223,13 +230,6 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: 1
         run: python3 scripts/tests/verify-macos-shards.Tests.py
-
-      - name: Install Linux dependencies
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: |
-          ./scripts/ci-linux-deps.sh
-          # act images may put a separate Python before the distro interpreter.
-          echo "/usr/bin" >> "$GITHUB_PATH"
 
       - name: Check workflow script dependencies and path filters
         if: steps.source-evidence.outputs.reused != 'true'
