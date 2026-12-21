@@ -1556,8 +1556,11 @@ fn about_diagnostics_contains_only_app_engine_and_host_groups() {
         cpu: "x86_64".to_owned(),
         install: "deb".to_owned(),
         update_status: "OK Player 0.1.0-linux-alpha.113 — up to date.".to_owned(),
+        build_status: "Not checked".to_owned(),
     };
     let text = about_diagnostics_text(&snapshot);
+    assert!(text.contains("Build abcdef0 - Not checked"));
+    assert!(!text.contains("- current"));
     assert!(text.contains("\nEngine\n"));
     assert!(text.contains("\nHost\n"));
     assert!(!text.contains("\nUpdates\n"));
