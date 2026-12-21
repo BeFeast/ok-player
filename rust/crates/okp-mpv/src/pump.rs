@@ -873,6 +873,13 @@ fn c_string(pointer: *const libc::c_char) -> String {
 fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64>) {
     let reader = shared.reader;
 
+    // Read the `reset-on-next-file` options before `time-pos`/`duration`.
+    // libmpv unloads the demuxer and only then restores those options, so if
+    // the file ends between these reads the report shows either untouched
+    // options or no loaded file, never cleared options beside a live position.
+    let ab_loop = reader.ab_loop_state().unwrap_or_default();
+    let subtitle_delay = reader.subtitle_delay().unwrap_or(0.0);
+    let audio_delay = reader.audio_delay().unwrap_or(0.0);
     let playback = reader.playback_state().unwrap_or_default();
     if let Some(duration) = playback
         .duration
@@ -882,9 +889,6 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
     }
     let avsync = shared.presentation_log.then(|| reader.avsync()).flatten();
     let playback_diagnostics = reader.playback_diagnostics().unwrap_or_default();
-    let ab_loop = reader.ab_loop_state().unwrap_or_default();
-    let subtitle_delay = reader.subtitle_delay().unwrap_or(0.0);
-    let audio_delay = reader.audio_delay().unwrap_or(0.0);
     let subtitle_scale = reader.subtitle_scale().unwrap_or(1.0);
     let speed = reader.speed().unwrap_or(1.0);
     let secondary_subtitle_id = reader.secondary_subtitle_id().unwrap_or_default();
