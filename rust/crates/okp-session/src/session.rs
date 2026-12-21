@@ -12493,9 +12493,42 @@ exit 1"#,
                     }
                 }
             }
-            // The Copy details reason carries the same sanitized text.
-            assert!(!age.detail.contains("SAPISIDsecret1"), "{age:?}");
-            assert!(age.detail.contains("Cookie: [redacted]"), "{age:?}");
+            // The on-screen card message carries the sanitized resolver line (#1251),
+            // while Copy details stays shareable without URLs, IDs, or resolver text (#1312).
+            assert!(age.message.contains("Cookie: [redacted]"), "{age:?}");
+            assert_eq!(
+                gone.source.location,
+                "https://www.youtube.com/watch?v=gone000001"
+            );
+            assert_eq!(
+                age.source.location,
+                "https://www.youtube.com/watch?v=agegate001"
+            );
+            assert_eq!(
+                gone.detail,
+                "OK Player could not open the stream.\nSource: Network stream\nReason: This link does not point to a playable video stream."
+            );
+            assert_eq!(
+                age.detail,
+                "OK Player could not open the stream.\nSource: Network stream\nReason: This site only plays this link for a signed-in account."
+            );
+            for card in [&gone, &age] {
+                for leaked in [
+                    "SAPISIDsecret1",
+                    "Cookie:",
+                    "yt-dlp:",
+                    "gone000001",
+                    "agegate001",
+                    "https://",
+                    "sharetracker",
+                    "MnNlY3JldA",
+                ] {
+                    assert!(
+                        !card.detail.contains(leaked),
+                        "{leaked} leaked into {card:?}"
+                    );
+                }
+            }
         }
 
         #[test]

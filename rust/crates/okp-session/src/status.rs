@@ -767,6 +767,40 @@ mod tests {
                 assert_eq!(card.detail.lines().count(), 3);
             }
         }
+
+        // Resolver diagnostics keep sign-in explanations without leaking video IDs,
+        // URLs, or `yt-dlp:` lines, while Retry still targets the original URL.
+        let sign_in_url = "https://www.youtube.com/watch?v=agegate001&si=tracker";
+        let sign_in_diag = okp_core::url_resolver::diagnose_resolve_error(
+            &okp_core::url_resolver::UrlResolveError::SignInRequired {
+                detail: "ERROR: [youtube] agegate001: Sign in to confirm your age. Cookie: SAPISID=secret".to_owned(),
+            },
+        );
+        let sign_in_card = FailureCard::new(&PlaylistItem::Url(sign_in_url.into()), &sign_in_diag);
+        assert_eq!(sign_in_card.source.location, sign_in_url);
+        assert_eq!(
+            sign_in_card.detail,
+            "OK Player could not open the stream.\nSource: Network stream\nReason: This site only plays this link for a signed-in account."
+        );
+        for leaked in ["agegate001", "tracker", "https://", "yt-dlp:", "Cookie:"] {
+            assert!(!sign_in_card.detail.contains(leaked), "{sign_in_card:?}");
+        }
+
+        // Decoder failures on network streams preserve the codec explanation without the URL.
+        let stream_url = "https://stream.example.org/live/feed.mkv?token=opaque";
+        let decoder_diag = playback_failure::diagnose_mpv_failure(
+            -13,
+            &["[ffmpeg/video] Decoder not found for codec hevc".to_owned()],
+            CodecEnvironment::System,
+        );
+        let decoder_card = FailureCard::new(&PlaylistItem::Url(stream_url.into()), &decoder_diag);
+        assert_eq!(decoder_card.source.location, stream_url);
+        assert_eq!(decoder_card.kind, FailureKind::MissingCodec);
+        assert!(decoder_card.detail.contains("Source: Network stream"));
+        assert!(decoder_card.detail.contains("codec"));
+        for leaked in ["stream.example.org", "feed.mkv", "token=opaque", "https://"] {
+            assert!(!decoder_card.detail.contains(leaked), "{decoder_card:?}");
+        }
     }
 
     #[test]
