@@ -20,7 +20,7 @@ fail() { printf 'FAIL %s: %s\n' "$1" "$2"; fail_count=$((fail_count + 1)); }
 
 # The block under test, lifted from the smoke so the arithmetic runs without a
 # built binary or a display.
-block="$(sed -n '/^overflow_x="\$(geometry_field osc-overflow-0 local-x)"/,/^echo "overflow=/p' "$SMOKE")"
+block="$(sed -n '/^overflow_x=""$/,/^echo "overflow=/p' "$SMOKE")"
 if [[ -z "$block" ]]; then
   fail "the smoke still derives the overflow entry from published geometry" "block not found"
   exit 1
@@ -32,6 +32,15 @@ if grep -qE 'overflow_x=\$\(\(width' "$SMOKE"; then
     "an edge-relative offset misses the entry once the bar tightens its inset"
 else
   pass "the overflow entry is not computed from the window width"
+fi
+
+# The smoke's own readers, lifted the same way, so the block reads the fixture
+# exactly as it reads a live record.
+eval "$(sed -n '/^geometry_field() {$/,/^}$/p' "$SMOKE")"
+eval "$(sed -n '/^plane_is_current() {$/,/^}$/p' "$SMOKE")"
+if ! declare -F geometry_field >/dev/null || ! declare -F plane_is_current >/dev/null; then
+  fail "the smoke defines geometry_field and plane_is_current" "not found"
+  exit 1
 fi
 
 # Block actually executed; the negative controls below swap in a mutated copy.
@@ -57,14 +66,6 @@ run_case() {
       "$overflow" "$overflow"
   } >"$T/app.log"
 
-  geometry_field() {
-    awk -v part="$1" -v key="$2" '
-      index($0, "interaction: geometry part=" part " ") == 1 {
-        for (i = 1; i <= NF; i++) { split($i, pair, "="); if (pair[1] == key) { value = pair[2] } }
-      }
-      END { if (value == "" || value == "unknown") { print "" } else { printf "%.0f\n", value } }
-    ' "$OUT_DIR/app.log"
-  }
   local width="$WINDOW_WIDTH" out status
   set +e
   out="$(eval "$RUN_BLOCK" 2>&1)"
@@ -111,6 +112,59 @@ WINDOW_WIDTH=900
 run_case "the tightened bar in a wider window" 430 438 8 432 4
 WINDOW_WIDTH=480
 
+# Stale planes (#740). Every publish emits the whole record, so a plane that
+# left the bar keeps only an older sequence in the log. run_stale feeds a seq 3
+# record with play, volume and overflow, then a complete seq 4 record built from
+# the given planes.
+run_stale() {
+  # run_stale <label> <expect: reject|exact output> <seq-4 planes...>
+  local label="$1" want="$2"; shift 2
+  local T; T="$(mktemp -d)"
+  local OUT_DIR="$T" plane
+  {
+    printf 'interaction: geometry part=window reason=configure seq=3 origin=window x=0 y=0 w=480 h=540 scale=1 fullscreen=false maximized=false compact=false\n'
+    printf 'interaction: geometry part=osc-play-0 reason=configure seq=3 local-x=16 local-y=481 w=34 h=34 x=16 y=481 interactive=true\n'
+    printf 'interaction: geometry part=osc-volume-0 reason=configure seq=3 local-x=396 local-y=481 w=34 h=34 x=396 y=481 interactive=true\n'
+    printf 'interaction: geometry part=osc-overflow-0 reason=configure seq=3 local-x=438 local-y=481 w=34 h=34 x=438 y=481 interactive=true\n'
+    printf 'interaction: geometry part=window reason=configure seq=4 origin=window x=0 y=0 w=480 h=540 scale=1 fullscreen=false maximized=false compact=false\n'
+    for plane in "$@"; do
+      case "$plane" in
+        play) printf 'interaction: geometry part=osc-play-0 reason=configure seq=4 local-x=16 local-y=481 w=34 h=34 x=16 y=481 interactive=true\n' ;;
+        volume) printf 'interaction: geometry part=osc-volume-0 reason=configure seq=4 local-x=396 local-y=481 w=34 h=34 x=396 y=481 interactive=true\n' ;;
+        overflow) printf 'interaction: geometry part=osc-overflow-0 reason=configure seq=4 local-x=438 local-y=481 w=34 h=34 x=438 y=481 interactive=true\n' ;;
+      esac
+    done
+  } >"$T/app.log"
+  local width="$WINDOW_WIDTH" out status
+  set +e
+  out="$(eval "$RUN_BLOCK" 2>&1)"
+  status=$?
+  set -e
+  rm -rf "$T"
+  if [[ "$want" == "reject" ]]; then
+    if (( status != 0 )) && [[ "$out" == *"no current osc-overflow rectangle"* ]]; then
+      pass "$label is rejected: ${out}"
+    else
+      fail "$label must fail on the missing overflow entry" "status ${status}: ${out}"
+    fi
+  elif (( status == 0 )) && [[ "$out" == "$want" ]]; then
+    pass "$label aims at the current planes"
+  else
+    fail "$label" "status ${status}: ${out}"
+  fi
+}
+
+# The regression the smoke exists to catch: the settled record dropped the
+# overflow entry. The seq 3 rectangle must not stand in for it.
+run_stale "a settled record without the overflow entry" reject play volume
+# A complete settled record still passes.
+run_stale "a settled record with every plane" \
+  "overflow=438+34 neighbour-right=430 gap=8px seam=432+4" play volume overflow
+# A neighbour that left the bar must not be measured against: the seam is taken
+# from the nearest current control (play), not the stale volume rectangle.
+run_stale "a settled record whose volume control left" \
+  "overflow=438+34 neighbour-right=50 gap=388px seam=242+4" play overflow
+
 # Negative controls: break the rule in a copy of the block and prove the cases
 # above notice. A control that still passes means the cases cannot see the rule.
 control() {
@@ -141,6 +195,32 @@ control "narrow seam threshold" 's/seam_w=2/seam_w=4/'
 control "flush rejection" 's/gap < 4/gap < 0/'
 control "seam centring" 's/\(gap - seam_w\) \/ 2/gap - seam_w/'
 control "neighbour ordering" 's/right > neighbour_right/right < neighbour_right/'
+
+# The stale-plane guards: dropping either must be caught by the two-sequence cases.
+stale_control() {
+  # stale_control <label> <sed-expression>
+  local label="$1" expr="$2" mutated before_pass="$pass_count" before_fail="$fail_count"
+  mutated="$(sed -E "$expr" <<<"$block")"
+  if [[ "$mutated" == "$block" ]]; then
+    fail "control: $label" "the mutation did not change the block"
+    return
+  fi
+  RUN_BLOCK="$mutated"
+  run_stale "control ($label), overflow dropped" reject play volume >/dev/null
+  run_stale "control ($label), volume dropped" \
+    "overflow=438+34 neighbour-right=50 gap=388px seam=242+4" play overflow >/dev/null
+  RUN_BLOCK="$block"
+  local caught=$((fail_count - before_fail))
+  pass_count=$before_pass
+  fail_count=$before_fail
+  if (( caught > 0 )); then
+    pass "control: breaking '$label' is caught"
+  else
+    fail "control: $label" "the broken block still passed every case"
+  fi
+}
+stale_control "current overflow guard" 's/^if plane_is_current osc-overflow-0; then/if true; then/'
+stale_control "current neighbour guard" 's/^  plane_is_current "\$plane" \|\| continue$/  :/'
 
 printf '\n%s passed, %s failed\n' "$pass_count" "$fail_count"
 ((fail_count == 0)) || exit 1
