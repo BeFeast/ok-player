@@ -2664,7 +2664,7 @@ mod tests {
     /// switch that takes 45 ms on an idle host took 460 ms on a loaded runner.
     /// Time spent waiting instead of working must not hide behind the CPU clock,
     /// so a switch that blocks the thread for seconds still fails here.
-    fn gtk_thread_cpu_ms(work: impl FnOnce()) -> u128 {
+    fn gtk_thread_cpu_ms(what: &str, work: impl FnOnce()) -> u128 {
         fn cpu() -> std::time::Duration {
             let mut now = libc::timespec {
                 tv_sec: 0,
@@ -2680,9 +2680,10 @@ mod tests {
         work();
         let used = cpu() - before;
         let wall = wall.elapsed();
+        println!("{what}: {used:?} of CPU in {wall:?}");
         assert!(
             wall < std::time::Duration::from_secs(5),
-            "the switch blocked the GTK thread for {wall:?} ({used:?} of CPU)"
+            "{what} blocked the GTK thread for {wall:?} ({used:?} of CPU)"
         );
         used.as_millis()
     }
@@ -2723,7 +2724,7 @@ mod tests {
             window.set_child(Some(surface.widget()));
             window.present();
 
-            let cold_ms = gtk_thread_cpu_ms(|| {
+            let cold_ms = gtk_thread_cpu_ms("cold History switch, 200 items", || {
                 surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
             });
             assert!(
@@ -2788,10 +2789,9 @@ mod tests {
 
             // Warm tab switch back to History must be near-instant (< 50ms).
             surface.show_welcome();
-            let warm_ms = gtk_thread_cpu_ms(|| {
+            let warm_ms = gtk_thread_cpu_ms("warm History switch, 200 items", || {
                 surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
             });
-            println!("History 200-item switch: cold={cold_ms}ms warm={warm_ms}ms");
             assert!(
                 warm_ms < 100,
                 "warm History switch took {warm_ms}ms (must be < 100ms)"
