@@ -1,4 +1,5 @@
-//! Explicit subtitle imports for a local movie or Jellyfin Direct Play.
+//! Explicit subtitle imports for a local movie or Jellyfin Direct Play, and
+//! transcription requests for the audio of a playing public YouTube video.
 //! A window holds a validated preview or a single-use upload plan.
 //! Credentials and audio never enter replies.
 use crate::{
@@ -8,6 +9,7 @@ use crate::{
         ScribeSubtitleState,
     },
     srt, subtitle_providers, time_code,
+    youtube_access::{YoutubeVideo, is_video_title},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +17,10 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use ureq::http::{HeaderValue, Uri};
@@ -31,6 +37,9 @@ const TOO_LARGE: &str = "The subtitle file exceeds 8 MiB.";
 const SAVE_FAILED: &str =
     "Could not save subtitles beside the media. Check folder permissions and available space.";
 const PREVIEW_FIRST: &str = "Preview the subtitles for this movie first.";
+pub const CANCELED: &str = "Transcription canceled.";
+const LENGTH: &str = "Transcribe a video from one second to four hours long.";
+const AUDIO_STAGING: &str = "Could not prepare the audio for transcription.";
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Deserialize)]
@@ -39,6 +48,8 @@ struct Request {
     media: Option<PathBuf>,
     #[serde(default, deserialize_with = "present")]
     jellyfin: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    youtube: Option<bool>,
     private: bool,
     trusted_ip: Option<std::net::Ipv4Addr>,
     #[serde(flatten)]
@@ -118,12 +129,28 @@ impl Default for Providers {
     }
 }
 
+/// Fetch the audio of a public video page into the given empty staging
+/// directory and return the M4A file inside it. The flag is set on Cancel.
+/// The shell supplies the cookie-free extractor; tests supply a fixture.
+pub type TranscriptionAudio =
+    Box<dyn Fn(&str, &Path, &AtomicBool) -> std::result::Result<PathBuf, &'static str> + Send>;
+
+/// The playing YouTube video. Only its canonical page reaches the extractor and
+/// only the public title, as the upload file name, reaches Scribe.
+struct YouTubeItem {
+    page: String,
+    upload_name: String,
+    audio: TranscriptionAudio,
+}
+
 #[derive(Default)]
 pub struct SubtitleServices {
     providers: Providers,
     preview: Option<Preview>,
     upload: Option<UploadPlan>,
     stream: Option<String>,
+    youtube: Option<YouTubeItem>,
+    cancel: Arc<AtomicBool>,
     releases: Vec<Release>,
 }
 struct Release {
@@ -166,6 +193,31 @@ impl SubtitleServices {
             ..Self::default()
         }
     }
+
+    /// Bind a new window to the playing YouTube video. Returns `None` for
+    /// anything but a single public video page.
+    pub fn for_youtube(page: &str, title: &str, audio: TranscriptionAudio) -> Option<Self> {
+        let page = YoutubeVideo::from_page(page, None, None)?.page_url;
+        Some(Self {
+            youtube: Some(YouTubeItem {
+                page,
+                upload_name: upload_name(title),
+                audio,
+            }),
+            ..Self::default()
+        })
+    }
+
+    /// Set from any thread to stop the running audio fetch or upload.
+    #[must_use]
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    fn canceled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
     fn find(
         &mut self,
         media: Option<PathBuf>,
@@ -262,6 +314,7 @@ impl SubtitleServices {
         Request {
             media,
             jellyfin,
+            youtube,
             private,
             trusted_ip,
             action,
@@ -277,11 +330,22 @@ impl SubtitleServices {
             self.preview = None;
             return Ok(json!({}));
         }
-        // Only the shell knows the active Direct Play handoff. It never enters a request.
-        let media = match (media, jellyfin) {
-            (Some(path), None) if path.is_absolute() && path.is_file() => Some(path),
-            (Some(_), None) => return Err(MEDIA),
-            (None, Some(true)) => None,
+        // Only the shell knows the active Direct Play handoff or video page.
+        // Neither enters a request.
+        let youtube = youtube == Some(true);
+        if youtube != self.youtube.is_some()
+            || (youtube
+                && matches!(
+                    action,
+                    Action::Suggest | Action::Find { .. } | Action::Download { .. }
+                ))
+        {
+            return Err(INVALID);
+        }
+        let media = match (media, jellyfin, youtube) {
+            (Some(path), None, false) if path.is_absolute() && path.is_file() => Some(path),
+            (Some(_), None, false) => return Err(MEDIA),
+            (None, Some(true), false) | (None, None, true) => None,
             _ => return Err(INVALID),
         };
         if self.stream.is_some() && media.is_some() {
@@ -390,6 +454,22 @@ impl SubtitleServices {
                 },
             ) => {
                 let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
+                self.cancel.store(false, Ordering::Release);
+                if youtube {
+                    // The whole video is fetched once; there is no clip interval.
+                    if !(1.0..=14_400.0).contains(&duration) {
+                        return Err(LENGTH);
+                    }
+                    self.upload = Some(UploadPlan {
+                        media: None,
+                        origin: client.base.clone(),
+                        ip: trusted_ip,
+                        start: 0.0,
+                        end: duration,
+                        audio: None,
+                    });
+                    return Ok(json!({"origin":client.base,"start":0.0,"end":duration}));
+                }
                 if media.is_none()
                     && !self
                         .stream
@@ -410,6 +490,24 @@ impl SubtitleServices {
                     audio: None,
                 });
                 return Ok(json!({"origin":client.base,"start":start,"end":end}));
+            }
+            (None, Action::Extract) if youtube => {
+                if private {
+                    return Err(PROTECTED);
+                }
+                let mut plan = pending.filter(|p| p.audio.is_none()).ok_or(INVALID)?;
+                let item = self.youtube.as_ref().ok_or(INVALID)?;
+                if self.canceled() {
+                    return Err(CANCELED);
+                }
+                let staging = tempfile::tempdir().map_err(|_| AUDIO_STAGING)?;
+                let fetched = (item.audio)(&item.page, staging.path(), &self.cancel)?;
+                if self.canceled() {
+                    return Err(CANCELED);
+                }
+                plan.audio = Some(adopt_audio(&fetched, staging.path())?);
+                self.upload = Some(plan);
+                return Ok(json!({"ready":true}));
             }
             (None, Action::Extract) => {
                 if private {
@@ -440,16 +538,21 @@ impl SubtitleServices {
                     (Some(movie), None) if movie != &audio => audio.as_path(),
                     (None, Some(temp))
                         if audio.as_os_str().is_empty()
-                            && self
-                                .stream
-                                .as_deref()
-                                .is_some_and(jellyfin::has_subtitle_audio) =>
+                            && (youtube
+                                || self
+                                    .stream
+                                    .as_deref()
+                                    .is_some_and(jellyfin::has_subtitle_audio)) =>
                     {
                         temp.as_ref()
                     }
                     _ => return Err(REVIEW),
                 };
-                return job_reply(&client.upload(file)?, None);
+                let name = self
+                    .youtube
+                    .as_ref()
+                    .map_or("audio.m4a", |item| item.upload_name.as_str());
+                return job_reply(&client.upload(file, name, &self.cancel)?, None);
             }
             (media, Action::Job { server, token, id }) => {
                 let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
@@ -751,7 +854,7 @@ impl Scribe {
         let uri = base.parse::<Uri>().map_err(|_| SERVER)?;
         let authority = uri.authority().ok_or(SERVER)?;
         let host = authority.host();
-        if uri.scheme_str() != Some("https")
+        if (uri.scheme_str() != Some("https") && !plain_http_for_tests())
             || host.is_empty()
             || base.contains(['\\', '@', '?', '#', '%'])
             || uri.path() != "/"
@@ -808,6 +911,11 @@ impl Scribe {
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(timeout)))
             .timeout_connect(Some(Duration::from_secs(8)));
+        let config = if plain_http_for_tests() {
+            config.proxy(None)
+        } else {
+            config
+        };
         let Some(lan) = &self.lan else {
             return Ok(ureq::Agent::new_with_config(config.build()));
         };
@@ -841,7 +949,7 @@ impl Scribe {
         Self::read(request.call())
     }
 
-    fn upload(&self, audio: &Path) -> Result<Vec<u8>> {
+    fn upload(&self, audio: &Path, name: &str, cancel: &AtomicBool) -> Result<Vec<u8>> {
         const AUDIO: &str = "Could not read the extracted audio. Select a shorter interval.";
         if !audio.is_absolute()
             || !audio.is_file()
@@ -855,11 +963,17 @@ impl Scribe {
             return Err(AUDIO);
         }
         let boundary = format!("okp-{}", uuid::Uuid::new_v4().simple());
-        let (head, tail) = multipart(&boundary);
+        let (head, tail) = multipart(&boundary, name);
         let total = length + (head.len() + tail.len()) as u64;
-        let mut body = io::Cursor::new(head)
-            .chain(file.take(length))
-            .chain(io::Cursor::new(tail));
+        let mut body = Cancelable {
+            inner: io::Cursor::new(head)
+                .chain(file.take(length))
+                .chain(io::Cursor::new(tail)),
+            cancel,
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELED);
+        }
         let mut request = self
             .agent(300)?
             .post(format!("{}/jobs/upload", self.base))
@@ -872,7 +986,12 @@ impl Scribe {
         if let Some(auth) = &self.auth {
             request = request.header("Authorization", auth.clone());
         }
-        Self::read(request.send(ureq::SendBody::from_reader(&mut body)))
+        let reply = request.send(ureq::SendBody::from_reader(&mut body));
+        // A stopped body never completes the upload, so Scribe creates no job.
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELED);
+        }
+        Self::read(reply)
     }
 
     fn read(
@@ -893,6 +1012,23 @@ impl Scribe {
             503 => Err("Scribe is unavailable or audio storage is disabled."),
             _ => Err(BAD_REPLY),
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLAIN_HTTP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests talk to a loopback fake server without TLS. Release builds never do.
+fn plain_http_for_tests() -> bool {
+    #[cfg(test)]
+    {
+        PLAIN_HTTP.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
     }
 }
 
@@ -924,14 +1060,84 @@ fn verify_lan_identity(response: ureq::http::Response<ureq::Body>) -> Result<()>
     }
 }
 
-fn multipart(boundary: &str) -> (String, String) {
+/// Stops the upload body at the next read once Cancel is set.
+struct Cancelable<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read> Read for Cancelable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::other(CANCELED));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// The public video title as an upload file name: no quotes, separators or
+/// control characters, at most 120 characters. Anything that is not a public
+/// title stays anonymous.
+fn upload_name(title: &str) -> String {
+    if !is_video_title(title) {
+        return "audio.m4a".to_owned();
+    }
+    let kept: String = title
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '\\' | '/' | ':' | ';') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name: String = kept
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        "audio.m4a".to_owned()
+    } else {
+        format!("{name}.m4a")
+    }
+}
+
+/// Move the fetched M4A out of its staging directory into a private
+/// temporary file that is removed when the plan ends.
+fn adopt_audio(fetched: &Path, staging: &Path) -> Result<tempfile::TempPath> {
+    let staging = staging.canonicalize().map_err(|_| AUDIO_STAGING)?;
+    let fetched = fetched.canonicalize().map_err(|_| AUDIO_STAGING)?;
+    if fetched.parent() != Some(staging.as_path())
+        || !fetched.is_file()
+        || fetched.extension().is_none_or(|ext| ext != "m4a")
+    {
+        return Err(AUDIO_STAGING);
+    }
+    let target = tempfile::Builder::new()
+        .prefix("okp-transcription-")
+        .suffix(".m4a")
+        .tempfile()
+        .map_err(|_| AUDIO_STAGING)?
+        .into_temp_path();
+    if std::fs::rename(&fetched, &target).is_err() {
+        std::fs::copy(&fetched, &target).map_err(|_| AUDIO_STAGING)?;
+    }
+    Ok(target)
+}
+
+fn multipart(boundary: &str, name: &str) -> (String, String) {
     let mut head = String::new();
     for field in ["summarize", "notify"] {
         head.push_str(&format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\nfalse\r\n"
         ));
     }
-    head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.m4a\"\r\nContent-Type: audio/mp4\r\n\r\n"));
+    head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: audio/mp4\r\n\r\n"));
     (head, format!("\r\n--{boundary}--\r\n"))
 }
 
@@ -1451,7 +1657,7 @@ mod tests {
         assert!(interval("5", "3", 60.0).is_err());
         assert!(interval("0", "61", 60.0).is_err());
         assert!(interval("0", "15000", 18000.0).is_err());
-        let (head, tail) = multipart("example");
+        let (head, tail) = multipart("example", "audio.m4a");
         let fields: Vec<_> = head.split("--example\r\n").skip(1).collect();
         assert_eq!(
             fields,
@@ -1556,5 +1762,349 @@ mod scribe_transport_tests {
                 assert!(reply["transcript"].is_null());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod youtube_transcription_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    const PAGE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL0123456789";
+    const AUDIO: &[u8] = b"fixture-aac-audio";
+
+    /// What the fake Scribe server received: method, path, headers and body.
+    #[derive(Debug)]
+    struct Received {
+        line: String,
+        headers: String,
+        body: Vec<u8>,
+    }
+
+    /// A loopback stand-in for the configured transcription service. It
+    /// answers every request with the given JSON and records what it got.
+    struct FakeScribe {
+        origin: String,
+        received: Arc<Mutex<Vec<Received>>>,
+    }
+
+    impl FakeScribe {
+        fn start(reply: &'static str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&received);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        continue;
+                    }
+                    let mut headers = String::new();
+                    let mut length = 0usize;
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            header.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                        headers.push_str(&header);
+                    }
+                    let mut body = vec![0; length];
+                    let complete = reader.read_exact(&mut body).is_ok();
+                    log.lock().unwrap().push(Received {
+                        line: line.trim_end().to_owned(),
+                        headers,
+                        body,
+                    });
+                    if complete {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                    }
+                }
+            });
+            Self { origin, received }
+        }
+
+        fn requests(&self) -> usize {
+            self.received.lock().unwrap().len()
+        }
+    }
+
+    /// A fixture extractor: writes known audio into the staging directory
+    /// and counts how often it ran.
+    fn fixture_audio(
+        calls: &Arc<AtomicUsize>,
+        pages: &Arc<Mutex<Vec<String>>>,
+    ) -> TranscriptionAudio {
+        let calls = Arc::clone(calls);
+        let pages = Arc::clone(pages);
+        Box::new(move |page, staging, _cancel| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            pages.lock().unwrap().push(page.to_owned());
+            let file = staging.join("audio.m4a");
+            std::fs::write(&file, AUDIO).unwrap();
+            Ok(file)
+        })
+    }
+
+    fn send(client: &mut SubtitleServices, mut action: Value) -> Value {
+        action["youtube"] = json!(true);
+        if action.get("private").is_none() {
+            action["private"] = json!(false);
+        }
+        PLAIN_HTTP.with(|allowed| allowed.set(true));
+        let reply = client.request(action.to_string().as_bytes());
+        PLAIN_HTTP.with(|allowed| allowed.set(false));
+        reply
+    }
+
+    fn prepare(origin: &str) -> Value {
+        json!({"action":"prepare", "server":origin, "token":"fixture", "start":"0", "end":"0", "duration":754.0})
+    }
+
+    fn upload(origin: &str) -> Value {
+        json!({"action":"upload", "server":origin, "token":"fixture", "audio":""})
+    }
+
+    fn window(calls: &Arc<AtomicUsize>, pages: &Arc<Mutex<Vec<String>>>) -> SubtitleServices {
+        SubtitleServices::for_youtube(PAGE, "A Talk: \"Part 1\"/2", fixture_audio(calls, pages))
+            .expect("a public video page")
+    }
+
+    #[test]
+    fn the_request_reaches_scribe_with_the_video_audio_and_title() {
+        let scribe = FakeScribe::start(r#"{"job_id":5,"status":"queued"}"#);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pages = Arc::new(Mutex::new(Vec::new()));
+        let mut client = window(&calls, &pages);
+        let plan = send(&mut client, prepare(&scribe.origin));
+        assert_eq!(
+            plan,
+            json!({"origin":scribe.origin, "start":0.0, "end":754.0})
+        );
+        assert_eq!(scribe.requests(), 0, "review is offline");
+        assert_eq!(
+            send(&mut client, json!({"action":"extract"})),
+            json!({"ready":true})
+        );
+        assert_eq!(
+            pages.lock().unwrap().as_slice(),
+            ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
+            "only the canonical single-video page reaches the extractor"
+        );
+        let reply = send(&mut client, upload(&scribe.origin));
+        assert_eq!(
+            reply,
+            json!({"job":5, "status":"queued", "transcript":null})
+        );
+
+        let received = scribe.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        let request = &received[0];
+        assert_eq!(request.line, "POST /jobs/upload HTTP/1.1");
+        assert!(
+            request
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fixture")
+        );
+        assert!(!request.headers.to_ascii_lowercase().contains("cookie"));
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(body.contains("filename=\"A Talk Part 1 2.m4a\""), "{body}");
+        assert!(
+            request
+                .body
+                .windows(AUDIO.len())
+                .any(|window| window == AUDIO),
+            "the fetched audio is the uploaded file"
+        );
+        assert!(
+            !body.contains("youtube.com"),
+            "the page never reaches Scribe"
+        );
+        drop(received);
+
+        // The plan is single use: a second upload needs a new review.
+        assert_eq!(
+            send(&mut client, upload(&scribe.origin))["error"],
+            "Review the audio and Scribe destination before sending."
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_private_session_sends_nothing_and_fetches_no_audio() {
+        let scribe = FakeScribe::start(r#"{"job_id":5,"status":"queued"}"#);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pages = Arc::new(Mutex::new(Vec::new()));
+        let mut client = window(&calls, &pages);
+        let mut private = prepare(&scribe.origin);
+        private["private"] = json!(true);
+        assert_eq!(send(&mut client, private)["error"], PROTECTED);
+        // Even an armed plan does not survive a private request.
+        send(&mut client, prepare(&scribe.origin));
+        assert_eq!(
+            send(&mut client, json!({"action":"extract", "private":true}))["error"],
+            PROTECTED
+        );
+        let mut private_upload = upload(&scribe.origin);
+        private_upload["private"] = json!(true);
+        assert_eq!(send(&mut client, private_upload)["error"], PROTECTED);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(scribe.requests(), 0);
+    }
+
+    #[test]
+    fn an_unconfigured_route_reports_the_error_before_any_fetch() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pages = Arc::new(Mutex::new(Vec::new()));
+        let mut client = window(&calls, &pages);
+        let mut no_server = prepare("");
+        no_server["token"] = json!("");
+        assert_eq!(send(&mut client, no_server)["error"], SERVER);
+        let mut no_token = prepare("https://scribe.example.invalid");
+        no_token["token"] = json!("");
+        assert_eq!(
+            send(&mut client, no_token)["error"],
+            "Enter a Scribe access token for this server."
+        );
+        assert_eq!(
+            send(&mut client, json!({"action":"extract"}))["error"],
+            INVALID
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // An unreachable service is a clear error, not a hang or a job.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        send(&mut client, prepare(&origin));
+        send(&mut client, json!({"action":"extract"}));
+        assert_eq!(
+            send(&mut client, upload(&origin))["error"],
+            "Could not reach Scribe. Check the server and connection."
+        );
+    }
+
+    #[test]
+    fn cancel_during_the_fetch_or_before_the_upload_sends_nothing() {
+        let scribe = FakeScribe::start(r#"{"job_id":5,"status":"queued"}"#);
+        // Cancel while the audio is being fetched.
+        let mut client = SubtitleServices::for_youtube(
+            PAGE,
+            "A Talk",
+            Box::new(|_, staging, cancel| {
+                let file = staging.join("audio.m4a");
+                std::fs::write(&file, AUDIO).unwrap();
+                cancel.store(true, Ordering::Release);
+                Ok(file)
+            }),
+        )
+        .unwrap();
+        send(&mut client, prepare(&scribe.origin));
+        assert_eq!(
+            send(&mut client, json!({"action":"extract"}))["error"],
+            CANCELED
+        );
+        assert_eq!(
+            send(&mut client, upload(&scribe.origin))["error"],
+            "Review the audio and Scribe destination before sending."
+        );
+        // Cancel after the fetch stops the upload.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pages = Arc::new(Mutex::new(Vec::new()));
+        let mut client = window(&calls, &pages);
+        send(&mut client, prepare(&scribe.origin));
+        assert_eq!(
+            send(&mut client, json!({"action":"extract"})),
+            json!({"ready":true})
+        );
+        client.cancel_flag().store(true, Ordering::Release);
+        assert_eq!(send(&mut client, upload(&scribe.origin))["error"], CANCELED);
+        assert_eq!(
+            scribe.requests(),
+            0,
+            "a canceled transcription never reaches Scribe"
+        );
+        // A new review clears the earlier Cancel, so the same window can send again.
+        send(&mut client, prepare(&scribe.origin));
+        send(&mut client, json!({"action":"extract"}));
+        assert_eq!(send(&mut client, upload(&scribe.origin))["job"], 5);
+        assert_eq!(scribe.requests(), 1);
+    }
+
+    #[test]
+    fn youtube_windows_accept_only_their_own_source_and_scribe_actions() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pages = Arc::new(Mutex::new(Vec::new()));
+        assert!(
+            SubtitleServices::for_youtube(
+                "https://www.youtube.com/playlist?list=PL0123456789",
+                "A",
+                fixture_audio(&calls, &pages)
+            )
+            .is_none()
+        );
+        assert!(
+            SubtitleServices::for_youtube(
+                "https://video.example.test/a.mp4",
+                "A",
+                fixture_audio(&calls, &pages)
+            )
+            .is_none()
+        );
+        let mut client = window(&calls, &pages);
+        for action in [
+            json!({"action":"find", "title":"A", "language":"eng"}),
+            json!({"action":"suggest"}),
+            json!({"action":"download", "id":"x"}),
+        ] {
+            assert_eq!(send(&mut client, action)["error"], INVALID);
+        }
+        let mut jellyfin = prepare("https://scribe.example.invalid");
+        jellyfin["jellyfin"] = json!(true);
+        assert_eq!(send(&mut client, jellyfin)["error"], INVALID);
+        let mut other = SubtitleServices::default();
+        let request = json!({"action":"extract", "youtube":true, "private":false});
+        assert_eq!(
+            other.request(request.to_string().as_bytes())["error"],
+            INVALID
+        );
+        assert_eq!(
+            send(
+                &mut client,
+                json!({"action":"prepare", "server":"https://scribe.example.invalid", "token":"fixture", "start":"0", "end":"0", "duration":20_000.0})
+            )["error"],
+            LENGTH
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn upload_names_keep_only_a_public_title() {
+        assert_eq!(
+            upload_name("Lecture 4: \"Rust\" / Q&A"),
+            "Lecture 4 Rust Q&A.m4a"
+        );
+        assert_eq!(upload_name("שלום עולם"), "שלום עולם.m4a");
+        assert_eq!(upload_name("videoplayback"), "audio.m4a");
+        assert_eq!(
+            upload_name("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            "audio.m4a"
+        );
+        assert_eq!(upload_name("a\r\nContent-Type: x"), "a Content-Type x.m4a");
+        assert_eq!(upload_name(&"x".repeat(300)).chars().count(), 124);
     }
 }

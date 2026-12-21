@@ -140,6 +140,7 @@ impl Default for Snapshot {
 
 #[derive(Default, Clone, Copy)]
 struct RecomputeFlags {
+    restarted: bool,
     tracks: bool,
     chapters: bool,
     media_info: bool,
@@ -149,6 +150,7 @@ struct RecomputeFlags {
 impl RecomputeFlags {
     fn all() -> Self {
         Self {
+            restarted: false,
             tracks: true,
             chapters: true,
             // No media is loaded at startup, so a full metadata walk here only
@@ -187,6 +189,9 @@ struct PumpShared {
     /// allocates entry ids in increasing order, so the next queued load gets at
     /// least `entry_floor + 1` (#769, #1162).
     entry_floor: AtomicI64,
+    /// Opt-in open trace only: when picture and sound start moving after the
+    /// latest playback restart.
+    onset: Mutex<OnsetTrace>,
 }
 
 pub(crate) struct EventPump {
@@ -250,6 +255,7 @@ impl EventPump {
             auto_load_external_subtitles,
             software_rotation,
             entry_floor: AtomicI64::new(0),
+            onset: Mutex::new(OnsetTrace::default()),
         });
 
         for (name, format) in OBSERVED_PROPERTIES {
@@ -666,6 +672,16 @@ fn drain_events(
                 flags.media_info = true;
             }
             ffi::MPV_EVENT_PLAYBACK_RESTART => {
+                if okp_core::open_trace::enabled() {
+                    // Timestamp event receipt before the path lookup. The values
+                    // are from the last published pass, not a synchronous poll.
+                    let previous = {
+                        let snapshot = lock(&shared.snapshot);
+                        CacheTrace::new(&snapshot.playback, &snapshot.playback_diagnostics)
+                    };
+                    previous.mark("mpv restart-previous");
+                    flags.restarted = true;
+                }
                 lifecycle.push(MpvEvent::PlaybackRestart {
                     path: shared.reader.path(),
                 });
@@ -896,6 +912,119 @@ fn c_string(pointer: *const libc::c_char) -> String {
     }
 }
 
+/// The first movement of the picture clock (`time-pos`) and of the audio
+/// output clock (`audio-pts`) after a playback restart. `audio-pts` only
+/// advances once decoded samples are being consumed by the audio device, so
+/// its first step is the app-side audio onset of an open or a seek: an
+/// external audio monitor cannot always attribute the app's sound to it.
+/// Positions themselves are never logged.
+#[derive(Default)]
+struct OnsetTrace {
+    video: Onset,
+    audio: Onset,
+}
+
+#[derive(Default)]
+enum Onset {
+    #[default]
+    Idle,
+    Armed,
+    From(f64),
+}
+
+/// The clock must move by more than this from its first post-restart value;
+/// it rules out float noise and a single re-read of the restart position.
+const ONSET_STEP_SECONDS: f64 = 0.02;
+
+impl Onset {
+    fn observe(&mut self, value: Option<f64>) -> bool {
+        let Some(value) = value.filter(|value| value.is_finite()) else {
+            return false;
+        };
+        match *self {
+            Self::Idle => false,
+            Self::Armed => {
+                *self = Self::From(value);
+                false
+            }
+            Self::From(base) => {
+                let moved = (value - base).abs() > ONSET_STEP_SECONDS;
+                if moved {
+                    *self = Self::Idle;
+                }
+                moved
+            }
+        }
+    }
+}
+
+impl OnsetTrace {
+    fn arm(&mut self) {
+        self.video = Onset::Armed;
+        self.audio = Onset::Armed;
+    }
+
+    fn observe(&mut self, time_pos: Option<f64>, audio_pts: Option<f64>) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        if self.video.observe(time_pos) {
+            labels.push("mpv picture-clock onset");
+        }
+        if self.audio.observe(audio_pts) {
+            labels.push("mpv audio onset");
+        }
+        labels
+    }
+}
+
+// Never include a position, locator or log message in a cache sample.
+// Distinguish missing values (-1) from an empty cache (0).
+struct CacheTrace {
+    paused: bool,
+    seeking: bool,
+    idle: bool,
+    ahead_ms: i64,
+    percent: i64,
+}
+
+impl CacheTrace {
+    fn new(playback: &PlaybackState, diagnostics: &PlaybackDiagnostics) -> Self {
+        Self {
+            paused: diagnostics.paused_for_cache,
+            seeking: diagnostics.seeking,
+            idle: diagnostics.core_idle,
+            ahead_ms: playback
+                .cache_duration
+                .map_or(-1, |s| (s * 1000.0).round() as i64),
+            percent: diagnostics
+                .cache_buffering_state
+                .map_or(-1, |p| p.clamp(0, 100)),
+        }
+    }
+
+    fn changed(&self, previous: &Self) -> bool {
+        // Log every wait transition. While waiting, also show the cache
+        // approaching its restart threshold without logging every packet.
+        self.paused != previous.paused
+            || self.seeking != previous.seeking
+            || self.idle != previous.idle
+            || ((self.paused || self.seeking || self.idle)
+                && (self.ahead_ms.min(2000).div_euclid(250)
+                    != previous.ahead_ms.min(2000).div_euclid(250)
+                    || self.percent.div_euclid(25) != previous.percent.div_euclid(25)))
+    }
+
+    fn mark(&self, label: &'static str) {
+        okp_core::open_trace::mark(&format!(
+            "{label} paused_for_cache={} seeking={} core_idle={} cache_ahead_ms={} cache_percent={}",
+            u8::from(self.paused),
+            u8::from(self.seeking),
+            u8::from(self.idle),
+            self.ahead_ms,
+            self.percent,
+        ));
+    }
+}
+
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
 /// when a change flagged them, so playback ticks stay lightweight.
@@ -926,8 +1055,20 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
     let audio_metadata = flags
         .audio_metadata
         .then(|| reader.audio_metadata().ok().flatten());
+    let mut trace = None;
     {
         let mut snapshot = lock(&shared.snapshot);
+        if okp_core::open_trace::enabled() {
+            let sample = CacheTrace::new(&playback, &playback_diagnostics);
+            if flags.restarted
+                || sample.changed(&CacheTrace::new(
+                    &snapshot.playback,
+                    &snapshot.playback_diagnostics,
+                ))
+            {
+                trace = Some(sample);
+            }
+        }
         snapshot.playback = playback;
         snapshot.playback_diagnostics = playback_diagnostics;
         snapshot.avsync = avsync;
@@ -942,6 +1083,27 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
         }
         if let Some(audio_metadata) = audio_metadata {
             snapshot.audio_metadata = audio_metadata;
+        }
+    }
+
+    if let Some(sample) = trace {
+        sample.mark(if flags.restarted {
+            "mpv restart-current"
+        } else {
+            "mpv cache-state"
+        });
+    }
+    if okp_core::open_trace::enabled() {
+        let audio_pts = reader.audio_pts();
+        let onsets = {
+            let mut onset = lock(&shared.onset);
+            if flags.restarted {
+                onset.arm();
+            }
+            onset.observe(playback.time_pos, audio_pts)
+        };
+        for label in onsets {
+            okp_core::open_trace::mark(label);
         }
     }
 
@@ -1176,6 +1338,62 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn onset_trace_reports_each_clock_once_after_every_restart() {
+        let mut onset = OnsetTrace::default();
+        // Nothing is reported before a restart has armed the trace.
+        assert!(onset.observe(Some(0.0), Some(0.0)).is_empty());
+        assert!(onset.observe(Some(5.0), Some(5.0)).is_empty());
+
+        onset.arm();
+        // The first readings after a restart are the baseline, even far into
+        // the file (a History resume or a seek).
+        assert!(onset.observe(Some(120.0), None).is_empty());
+        // The picture clock moves; audio has not started yet.
+        assert_eq!(
+            onset.observe(Some(120.04), None),
+            ["mpv picture-clock onset"]
+        );
+        assert!(onset.observe(Some(120.08), Some(119.9)).is_empty());
+        // Re-reading the restart value is not an onset.
+        assert!(onset.observe(Some(120.1), Some(119.91)).is_empty());
+        assert_eq!(onset.observe(Some(120.2), Some(120.0)), ["mpv audio onset"]);
+        // Each clock is reported once per restart.
+        assert!(onset.observe(Some(121.0), Some(121.0)).is_empty());
+
+        // A seek re-arms both clocks, also backwards.
+        onset.arm();
+        assert!(onset.observe(Some(30.0), Some(f64::NAN)).is_empty());
+        assert!(onset.observe(Some(30.0), Some(30.0)).is_empty());
+        assert_eq!(
+            onset.observe(Some(30.1), Some(29.9)),
+            ["mpv picture-clock onset", "mpv audio onset"]
+        );
+    }
+
+    #[test]
+    fn cache_trace_distinguishes_a_seek_from_a_refill_and_skips_playback_ticks() {
+        let mut state = PlaybackState::default();
+        let mut diagnostics = PlaybackDiagnostics::default();
+        let playing = CacheTrace::new(&state, &diagnostics);
+        state.cache_duration = Some(1.0);
+        assert!(!CacheTrace::new(&state, &diagnostics).changed(&playing));
+        diagnostics.seeking = true;
+        let seek = CacheTrace::new(&state, &diagnostics);
+        assert!(seek.changed(&playing));
+        diagnostics.paused_for_cache = true;
+        let refill = CacheTrace::new(&state, &diagnostics);
+        assert!(refill.changed(&seek));
+        state.cache_duration = Some(1.02);
+        assert!(!CacheTrace::new(&state, &diagnostics).changed(&refill));
+        state.cache_duration = Some(1.25);
+        let filled = CacheTrace::new(&state, &diagnostics);
+        assert!(filled.changed(&refill));
+        diagnostics.core_idle = true;
+        assert!(CacheTrace::new(&state, &diagnostics).changed(&filled));
+        assert!(playing.changed(&refill));
+    }
 
     #[test]
     fn audio_graph_failures_are_recognised_from_the_engine_log() {

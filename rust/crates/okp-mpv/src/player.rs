@@ -569,6 +569,12 @@ impl RawReader {
         Ok(self.get_double("sub-scale")?.unwrap_or(1.0))
     }
 
+    /// mpv's `audio-pts`: the audio output clock, which only advances once
+    /// samples reach the device. Read for the opt-in open trace only.
+    pub(crate) fn audio_pts(&self) -> Option<f64> {
+        self.get_double("audio-pts").ok().flatten()
+    }
+
     pub(crate) fn speed(&self) -> Result<f64, MpvError> {
         Ok(self.get_double("speed")?.unwrap_or(1.0))
     }
@@ -2650,8 +2656,14 @@ impl Mpv {
     /// Move subtitles without waiting for libmpv's core thread.
     /// Used on the UI thread (including in the state poll before MPRIS updates)
     /// so a busy core cannot stall the window or delay MPRIS status updates (#1162).
+    ///
+    /// Uses `no-osd set sub-pos` rather than `MPV_FORMAT_DOUBLE`: libmpv 0.36
+    /// (bundled on macOS) defines `sub-pos` as an integer option and rejects
+    /// `MPV_FORMAT_DOUBLE` asynchronously with `M_PROPERTY_INVALID_FORMAT`,
+    /// whereas the string command parses cleanly on both mpv 0.36 (for integer
+    /// values) and mpv 0.37+ (for fractional values).
     pub fn set_subtitle_position_async(&self, position: f64) -> Result<(), MpvError> {
-        self.set_double_async("sub-pos", position.clamp(0.0, 100.0))
+        self.command_async(&["no-osd", "set", "sub-pos", &subtitle_position_arg(position)])
     }
 
     /// Apply one curated subtitle appearance preset live. The shell supplies the trusted option
@@ -2854,6 +2866,16 @@ impl Mpv {
             )
         })
     }
+}
+
+fn subtitle_position_arg(position: f64) -> String {
+    let clamped = if position.is_nan() {
+        100.0
+    } else {
+        position.clamp(0.0, 100.0)
+    };
+    let normalized = if clamped == 0.0 { 0.0 } else { clamped };
+    normalized.to_string()
 }
 
 /// Whether observing `audio-device-list` is safe in the current session.
@@ -6077,9 +6099,39 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_position_arg_formats_integers_without_decimal_and_clamps() {
+        assert_eq!(subtitle_position_arg(65.0), "65");
+        assert_eq!(subtitle_position_arg(100.0), "100");
+        assert_eq!(subtitle_position_arg(82.5), "82.5");
+        assert_eq!(subtitle_position_arg(125.0), "100");
+        assert_eq!(subtitle_position_arg(-10.0), "0");
+        assert_eq!(subtitle_position_arg(-0.0), "0");
+        assert_eq!(subtitle_position_arg(f64::NAN), "100");
+    }
+
+    #[test]
     fn set_subtitle_position_async_updates_and_clamps_sub_pos() {
         let mut mpv = Mpv::new().expect("libmpv must be loadable");
         mpv.start_event_pump_without_audio_devices();
+        mpv.set_subtitle_position_async(65.0)
+            .expect("async integer subtitle position update should queue");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 65.0).abs() >= 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let observed_int = mpv.subtitle_position().ok().flatten();
+        assert!(
+            observed_int.is_some_and(|pos| (pos - 65.0).abs() < 0.01),
+            "expected integer subtitle position near 65.0, got {observed_int:?}"
+        );
+
         mpv.set_subtitle_position_async(82.5)
             .expect("async subtitle position update should queue");
 

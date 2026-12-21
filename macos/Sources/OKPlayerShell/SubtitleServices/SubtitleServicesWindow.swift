@@ -8,8 +8,11 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
     private static var panel: SubtitleServicesWindow?
     let model: SubtitleServicesModel
 
-    static func show(player: Player) {
+    /// `transcribe` opens the Create with Scribe page directly. A YouTube video
+    /// always opens there: its window only sends the video's audio to Scribe.
+    static func show(player: Player, transcribe: Bool = false) {
         if let panel, panel.model.active || panel.model.uploading {
+            if transcribe && !panel.model.busy && panel.model.preview == nil { panel.model.page = .generate }
             panel.makeKeyAndOrderFront(nil)
             return
         }
@@ -17,26 +20,33 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
         let current: () -> MediaSource? = { [weak player] in
             guard let snapshot = player?.client?.store.snapshot,
                   snapshot.status == .playing || snapshot.status == .paused,
-                  let source = snapshot.source, source.kind == .local || source.isJellyfinStream else { return nil }
+                  let source = snapshot.source,
+                  source.kind == .local || source.isJellyfinStream || source.isYouTubeVideoPage else { return nil }
             return source
         }
         guard let source = current() else {
             let alert = NSAlert()
-            alert.messageText = "Open a local file or a Jellyfin video"
-            alert.informativeText = "Get Subtitles is available once playback starts, including while paused."
+            alert.messageText = "Open a local file, a Jellyfin video or a YouTube video"
+            alert.informativeText = "Subtitle services are available once playback starts, including while paused."
             if let window = player.window { alert.beginSheetModal(for: window) }
             return
         }
-        let service = SubtitleServicesClient(stream: source.isJellyfinStream ? source.location : nil)
+        let title = player.client?.store.snapshot.title
+        let service = source.isYouTubeVideoPage
+            ? SubtitleServicesClient(youtube: player.client?.handle, page: source.location, title: title ?? "")
+            : SubtitleServicesClient(stream: source.isJellyfinStream ? source.location : nil)
+        let canceller = service.canceller
         let model = SubtitleServicesModel(
-            source: source, mediaTitle: player.client?.store.snapshot.title,
-            duration: player.client?.store.snapshot.duration ?? 0, page: .search, current: { current()?.location },
+            source: source, mediaTitle: title,
+            duration: player.client?.store.snapshot.duration ?? 0,
+            page: transcribe || source.isYouTubeVideoPage ? .generate : .search, current: { current()?.location },
             privacy: { [weak player] in player?.client?.store.privateSession ?? true },
             attach: { [weak player] url in
                 guard case .accepted? = player?.tracks.addSubtitle(url) else { return false }
                 return true
             },
             playbackFiles: player.jellyfinSubtitleFiles, playbackStore: player.client?.store,
+            cancelTranscription: { canceller?.fire() },
             send: { await service.request($0) }
         )
         let directory = URL(fileURLWithPath: SessionConfig.forApp().configDir, isDirectory: true)
@@ -54,7 +64,7 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
         self.model = model
         super.init(contentRect: NSRect(x: 0, y: 0, width: 668, height: 526),
                    styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        title = "Get Subtitles"
+        title = model.isYouTube ? "Transcribe with Scribe" : "Get Subtitles"
         contentMinSize = NSSize(width: 530, height: 395)
         isReleasedWhenClosed = false
         isRestorable = false
@@ -79,9 +89,9 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
 
     private func chooseFile() {
         let picker = NSOpenPanel()
-        let extensions = model.isJellyfin ? ["srt"] : ["srt", "json"]
+        let extensions = model.isStream ? ["srt"] : ["srt", "json"]
         picker.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
-        picker.message = model.isJellyfin ? "Choose a UTF-8 SRT file for this playback."
+        picker.message = model.isStream ? "Choose a UTF-8 SRT file for this playback."
             : "Choose a UTF-8 SRT file or a Scribe segments.json export."
         picker.prompt = "Preview"
         picker.beginSheetModal(for: self) { [weak self] result in
@@ -101,11 +111,11 @@ private struct SubtitleServicesView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label(model.displayName, systemImage: "film")
+                Label(model.displayName, systemImage: model.isYouTube ? "play.rectangle" : "film")
                     .font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 if model.preview == nil {
-                    Button(model.isJellyfin ? "Import SRT…" : "Import SRT or JSON…", action: choose)
+                    Button(model.isStream ? "Import SRT…" : "Import SRT or JSON…", action: choose)
                         .disabled(model.busy || !model.active)
                 }
             }
@@ -118,11 +128,12 @@ private struct SubtitleServicesView: View {
                         preview(value)
                     } else if model.privateSession {
                         Label("Private session", systemImage: "lock.fill").font(.headline)
-                        Text(model.isJellyfin ? "Import a local SRT file. Online services are off."
+                        Text(model.isYouTube ? "Nothing is sent for transcription in a private session."
+                             : model.isJellyfin ? "Import a local SRT file. Online services are off."
                              : "Import a local SRT or Scribe JSON file. Online services are off.")
                     } else {
                         Picker("Source", selection: $model.page) {
-                            ForEach(SubtitleServicesModel.Page.allCases, id: \.self) { page in
+                            ForEach(model.pages, id: \.self) { page in
                                 Text(page.rawValue).tag(page)
                             }
                         }.pickerStyle(.segmented).labelsHidden()
@@ -143,7 +154,7 @@ private struct SubtitleServicesView: View {
                 HStack {
                     ProgressView().controlSize(.small)
                     Text(progress)
-                    if model.extracting { Button("Cancel", action: model.cancelExtraction) }
+                    if model.cancellable { Button("Cancel", action: model.cancelExtraction) }
                 }
             }
             if let problem = model.problem {
@@ -156,7 +167,7 @@ private struct SubtitleServicesView: View {
                 Spacer()
                 if model.preview != nil && model.active {
                     Button("Back", action: model.back).disabled(model.busy)
-                    Button(model.isJellyfin ? "Load" : "Save & Load") { Task { await model.save() } }
+                    Button(model.isStream ? "Load" : "Save & Load") { Task { await model.save() } }
                         .buttonStyle(.borderedProminent).disabled(model.busy)
                 }
             }
@@ -174,13 +185,13 @@ private struct SubtitleServicesView: View {
             }
         }
         .onChange(of: model.page) { _, page in
-            if page == .generate && !model.isJellyfin && model.tracks.isEmpty {
+            if page == .generate && !model.isStream && model.tracks.isEmpty {
                 Task { await model.inspectTracks() }
             }
         }
         .onChange(of: model.active) { _, active in
             if !active { model.cancelExtraction() }
-            if !active && model.isJellyfin { close() }
+            if !active && model.isStream { close() }
         }
         .alert("Send audio and archive it in Scribe?", isPresented: Binding(
             get: { model.confirmation != nil }, set: { if !$0 { model.confirmation = nil } }
@@ -321,7 +332,17 @@ private struct SubtitleServicesView: View {
 
     private var generate: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !model.isJellyfin && model.tracks.isEmpty {
+            if model.isYouTube {
+                Label("YouTube · Audio of the whole video", systemImage: "waveform").font(.headline)
+                Text("OK Player fetches the audio once, without your YouTube sign-in or cookies, and sends only the audio and the video title.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if !model.configured {
+                    Label(SubtitleServicesModel.notConfigured, systemImage: "exclamationmark.circle")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Button("Transcribe with Scribe…") { Task { await model.prepare() } }
+                    .buttonStyle(.borderedProminent).disabled(model.watching != nil || model.duration < 1)
+            } else if !model.isJellyfin && model.tracks.isEmpty {
                 Button("Read Local Audio Tracks") { Task { await model.inspectTracks() } }
                     .disabled(model.duration <= 0)
                 Text("Requires a known duration and an audio track supported by macOS.").font(.caption)
@@ -367,7 +388,8 @@ private struct SubtitleServicesView: View {
                     Text(verbatim: row.text).textSelection(.enabled)
                 }
             }
-            Text(model.isJellyfin ? "Use this SRT for the current playback only. Nothing is uploaded to Jellyfin."
+            Text(model.isYouTube ? "Use this SRT for the current playback only."
+                 : model.isJellyfin ? "Use this SRT for the current playback only. Nothing is uploaded to Jellyfin."
                  : "Save a new SRT beside this movie and select it for playback. Existing files will be kept.")
                 .font(.caption).foregroundStyle(.secondary)
         }

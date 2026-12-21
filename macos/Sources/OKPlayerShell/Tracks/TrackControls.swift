@@ -32,6 +32,7 @@ final class TrackControls: NSObject {
     var openSubtitleSettings: (() -> Void)?
     var openScenes: (() -> Void)?
     var openSubtitleServices: (() -> Void)?
+    var openTranscription: (() -> Void)?
     /// Verification negative control that disables secondary primary-exclusion presentation.
     var verifySecondaryGuardDisabled = false
     /// Holds the transport controls up (true) or lets them hide again (false)
@@ -238,6 +239,9 @@ final class TrackControls: NSObject {
         case .openSubtitleServices:
             dismissPopover()
             openSubtitleServices?()
+        case .openTranscription:
+            dismissPopover()
+            openTranscription?()
         case .openSubtitleSettings:
             dismissPopover()
             openSubtitleSettings?()

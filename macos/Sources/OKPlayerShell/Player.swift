@@ -558,6 +558,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             MainActor.assumeIsolated { SubtitleServicesWindow.show(player: self) }
         }
+        tracks.openTranscription = { [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated { SubtitleServicesWindow.show(player: self, transcribe: true) }
+        }
         tracks.openSubtitleSettings = { [weak self] in
             guard let self else { return }
             self.settings.show(page: .subtitles, rememberFrame: self.verification == nil && !self.smoke)
