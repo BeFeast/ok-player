@@ -75,7 +75,7 @@ struct Active {
     entry: Option<i64>,
     request_id: u64,
     start: Option<GuestStart>,
-    loaded_event: Option<MpvEvent>,
+    loaded_event: Option<EntryEvent>,
     loaded: bool,
     vod: bool,
     paused: bool,
@@ -127,6 +127,11 @@ impl ResolvedPlayback {
     #[must_use]
     pub fn recovering(&self) -> bool {
         self.active.recovering
+    }
+
+    #[must_use]
+    pub fn active_entry(&self) -> Option<i64> {
+        self.active.entry
     }
 
     /// A renewed stream must use the latest position, including any seek
@@ -266,7 +271,19 @@ impl ResolvedPlayback {
     /// Poll on the shell's lifecycle tick. Hold only the speculative guest's
     /// FileLoaded event so History cannot start on an already rejected URL.
     pub fn take_events(&mut self, mpv: &Mpv, resolver: &mut SessionUrlResolver) -> Vec<MpvEvent> {
-        self.fold_events(
+        self.take_entry_events(mpv, resolver)
+            .into_iter()
+            .map(|entry| entry.event)
+            .collect()
+    }
+
+    /// [`Self::take_events`] preserving each event's libmpv `playlist_entry_id`.
+    pub fn take_entry_events(
+        &mut self,
+        mpv: &Mpv,
+        resolver: &mut SessionUrlResolver,
+    ) -> Vec<EntryEvent> {
+        self.fold_entry_events(
             mpv.take_lifecycle_events_with_entries(),
             mpv.observed_playback_state(),
             resolver,
@@ -277,6 +294,7 @@ impl ResolvedPlayback {
         )
     }
 
+    #[cfg(test)]
     fn fold_events(
         &mut self,
         events: Vec<EntryEvent>,
@@ -285,12 +303,25 @@ impl ResolvedPlayback {
         release: impl FnOnce() -> bool,
         stop: impl FnOnce(),
     ) -> Vec<MpvEvent> {
+        self.fold_entry_events(events, playback, resolver, release, stop)
+            .into_iter()
+            .map(|entry| entry.event)
+            .collect()
+    }
+
+    fn fold_entry_events(
+        &mut self,
+        events: Vec<EntryEvent>,
+        playback: PlaybackState,
+        resolver: &mut SessionUrlResolver,
+        release: impl FnOnce() -> bool,
+        stop: impl FnOnce(),
+    ) -> Vec<EntryEvent> {
         self.observe(playback);
         let mut out = Vec::new();
         for entry in events {
-            let event = entry.event;
             let reply = matches!(
-                event,
+                entry.event,
                 MpvEvent::CommandReply { .. } | MpvEvent::ScreenshotRawReply { .. }
             );
             if !reply
@@ -302,16 +333,16 @@ impl ResolvedPlayback {
             {
                 continue;
             }
-            if matches!(event, MpvEvent::FileLoaded { .. }) {
+            if matches!(entry.event, MpvEvent::FileLoaded { .. }) {
                 if let Some(start) = &mut self.active.start {
                     start.loaded(Instant::now());
-                    self.active.loaded_event = Some(event);
+                    self.active.loaded_event = Some(entry);
                     continue;
                 }
                 self.active.loaded = true;
                 resolver.current_file_loaded();
             }
-            out.push(event);
+            out.push(entry);
         }
         self.observe(playback);
         let held = self.active.start.is_some();

@@ -406,8 +406,8 @@ mod tests {
             ..PlayerState::default()
         }));
         let messages = ["vd: Failed to initialize a decoder for codec h264".to_owned()];
-        assert!(runtime_decoder_notice(&state, physical.to_str(), &messages).is_some());
-        assert!(runtime_decoder_notice(&state, Some("/stale.mp4"), &messages).is_none());
+        assert!(runtime_decoder_notice(&state, None, physical.to_str(), &messages).is_some());
+        assert!(runtime_decoder_notice(&state, None, Some("/stale.mp4"), &messages).is_none());
         assert!(!fallback_cached_replay_to_url(&state, Some("/stale.mp4")));
         assert!(fallback_cached_replay_to_url(&state, physical.to_str()));
         assert_eq!(state.borrow().current_url.as_deref(), Some(url));
