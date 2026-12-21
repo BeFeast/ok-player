@@ -184,3 +184,14 @@ relaunches up to twice — keeping the dead launch's log — before the run
 becomes a harness fault.
 App logs stay under `<root>/logs/fit-<clip>-<round>.log` as the geometry
 evidence the issue asks for (x/y/w/h + monitor + workarea, 16:9 and 4K).
+Every run ends by writing `<root>/logs/evidence.txt`, the full evidence set
+to copy into a QA record: the fit logs, the compositor snapshots,
+`layout.txt`, and the failed-launch `.attemptN` logs, so a #627-class launch
+death stays auditable.
+
+The applied layout must be exactly the operator layout (`1920x1080+0,0` and
+`1152x648+1920,432`); `setscales.py` picks the nearest supported scales, so a
+divergent layout is reported as a harness fault, with both layouts printed. A
+fixture that ffmpeg cannot generate is a harness fault too, never exit 1. The
+`--root` guard compares against the physical HOME, so a symlinked HOME cannot
+be passed as a run root.
