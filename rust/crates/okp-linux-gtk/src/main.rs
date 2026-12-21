@@ -376,6 +376,10 @@ struct PlayerState {
     /// playable.
     open_nothing_message: &'static str,
     source_generation: u64,
+    /// libmpv `playlist_entry_id` of the current open source, used to reject
+    /// stale asynchronous lifecycle events (`EndFile`, `DecoderWarning`, ...)
+    /// even when libmpv has already cleared `path` (#769).
+    current_engine_entry: Option<i64>,
     initial_window_fit: window_fit::InitialFitState,
     /// The idle geometry the running playback session took the window from, so
     /// leaving playback can give it back instead of leaving the idle surface in

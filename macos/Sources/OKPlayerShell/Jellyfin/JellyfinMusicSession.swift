@@ -162,16 +162,30 @@ final class JellyfinMusicSession {
         else { ready(page, library: library) }
     }
 
+    /// Whether a start is waiting for every page of this list to arrive.
+    func awaits(_ page: JellyfinDirectory) -> Bool { pending?.1 === page }
+
     func ready(_ page: JellyfinDirectory, library: JellyfinLibrary) {
         guard let (grid, requestedPage, song) = pending, requestedPage === page else { return }
         pending = nil
-        guard page.error == nil, page.nextOffset == nil, let first = song ?? page.entries.first,
-              let index = page.entries.firstIndex(where: { $0 === first }) else {
+        // A playlist or folder can mix videos and subfolders with its songs.
+        // Queue only the songs, in the order the server listed them.
+        let queue: JellyfinDirectory
+        if page.entries.allSatisfy(\.playableTrack) {
+            queue = page
+        } else {
+            let songs = JellyfinDirectory(page.node)
+            songs.entries = page.entries.filter(\.playableTrack)
+            songs.nextOffset = nil
+            queue = songs
+        }
+        guard page.error == nil, page.nextOffset == nil, let first = song ?? queue.entries.first,
+              let index = queue.entries.firstIndex(where: { $0 === first }) else {
             loading = false
             error = page.error ?? "This album has no available songs."
             return
         }
-        library.requestSong(root: grid, album: page.node, track: first) {
+        library.requestSong(root: grid, album: queue.node, track: first) {
             [weak self, weak library, token = request] reply in
             guard let self, let library, token == request else { return }
             loading = false
@@ -192,11 +206,11 @@ final class JellyfinMusicSession {
                 paused = false
                 codec = nil
                 root = grid
-                playing = page
+                playing = queue
                 awaitingPlayback = !library.privateSession
                 level = volume()
                 track = first
-                decoder.open(stream, index: index, count: page.entries.count, silent: silent, volume: level)
+                decoder.open(stream, index: index, count: queue.entries.count, silent: silent, volume: level)
                 poll(library)
                 library.albumAppeared(page.node)
             }
@@ -360,7 +374,9 @@ final class JellyfinMusicSession {
             // failure. Record the album once, after the playback clock moves.
             if awaitingPlayback, !state.paused, let time = state.position, time.isFinite, time > 0 {
                 awaitingPlayback = false
-                if library.homeAvailable, library.libraries.contains(where: { $0 === root.node }) {
+                // Home reopens a recent album through its Music library only.
+                if library.homeAvailable, root.node.collection?.lowercased() == "music",
+                   library.libraries.contains(where: { $0 === root.node }) {
                     recentAlbums.removeAll { $0.node === playing.node }
                     recentAlbums.insert(.init(root: root.node, node: playing.node), at: 0)
                     if recentAlbums.count > 12 { recentAlbums.removeLast() }
@@ -413,6 +429,8 @@ extension JellyfinLibrary {
     func playMusic(_ album: JellyfinNode, from song: JellyfinNode?) {
         if let page = albumPage(album), let grid = musicGrid {
             musicSession.start(page, from: song, in: grid, library: self)
+        } else if let page = directory, page.node === album, musicGrid == nil {
+            playTracks(in: page, from: song)
         } else if let playing = musicSession.playing, playing.node === album, let root = musicSession.root {
             musicSession.start(playing, from: song, in: root, library: self)
         }

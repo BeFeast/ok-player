@@ -20,16 +20,33 @@ use okp_mpv::{AbLoopState, Mpv, MpvError};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{MediaSource, SessionSnapshot, SourceKind, Status};
+use crate::storyboard_hover::StoryboardCells;
 
 /// Expected byte length of one decoded 160×90 BGRx preview frame.
 pub const PREVIEW_FRAME_BYTES: usize = PREVIEW_THUMB_WIDTH * PREVIEW_THUMB_HEIGHT * 4;
 
 /// Only consult the in-process registry on a shell query. Manifest and tile
-/// requests must run outside both the session and scheduler locks.
-fn has_thumbnails(source: &MediaSource) -> bool {
+/// requests must run outside both the session and scheduler locks. A stream
+/// offers frames when the session gave the worker its public storyboard or
+/// completed replay (#1357).
+fn has_thumbnails<F>(source: &MediaSource, worker: &SessionPreviewWorker<F>) -> bool {
     match source.kind {
         SourceKind::Local => !jellyfin::is_direct_play(&source.location),
-        SourceKind::Url => jellyfin::has_trickplay_source(&source.location),
+        SourceKind::Url => {
+            jellyfin::has_trickplay_source(&source.location)
+                || worker.offers_stream_frames(&source.location)
+        }
+    }
+}
+
+/// The preview source a file or Jellyfin handoff has on its own. Any other
+/// stream has none here: only the session knows whether it is public and has
+/// a storyboard or a completed replay.
+pub(crate) fn media_preview_source(source: &MediaSource) -> Option<PreviewSource> {
+    if jellyfin::is_direct_play(&source.location) {
+        (source.kind == SourceKind::Url).then(|| PreviewSource::Jellyfin(source.location.clone()))
+    } else {
+        source.local_path().map(PreviewSource::Local)
     }
 }
 
@@ -156,6 +173,7 @@ impl SeekDetailsView {
         container_fps: Option<f64>,
         ab_loop: AbLoopPoints,
         source_generation: u64,
+        worker: &SessionPreviewWorker,
     ) -> Self {
         let has_media = snapshot.source.is_some();
         let is_url = snapshot
@@ -187,7 +205,10 @@ impl SeekDetailsView {
         };
         let preview_capability = seek_preview::capability(
             has_media && loaded,
-            snapshot.source.as_ref().is_some_and(has_thumbnails),
+            snapshot
+                .source
+                .as_ref()
+                .is_some_and(|source| has_thumbnails(source, worker)),
             duration,
         );
 
@@ -254,22 +275,18 @@ impl SeekPreviewView {
             .collect();
         let mut hover = seek_preview::project_hover(
             has_media,
-            snapshot.source.as_ref().is_some_and(has_thumbnails),
+            snapshot
+                .source
+                .as_ref()
+                .is_some_and(|source| has_thumbnails(source, worker)),
             duration,
             &chapters,
             fraction,
         );
         if hover.thumbnail_time.is_some()
-            && let Some(source) = &snapshot.source
-            && source.kind == SourceKind::Url
+            && let Some(time) = worker.cell_time(hover.time)
         {
-            // Trickplay tiles cover intervals starting at their timestamp.
-            // Before the first manifest arrives, ask for the actual pointer
-            // time, never a rounded local keyframe in the next interval.
-            hover.thumbnail_time = Some(
-                jellyfin::trickplay_time(&source.location, hover.time)
-                    .unwrap_or_else(|| (hover.time * 1000.0).floor() / 1000.0),
-            );
+            hover.thumbnail_time = Some(time);
         }
         Self::schedule(hover, worker)
     }
@@ -342,6 +359,8 @@ struct PreviewWorkerState<F> {
     frames: HashMap<String, F>,
     next_job: Option<PreviewJob>,
     ready_events: Vec<(String, u64)>,
+    /// The stream page a storyboard or replay source belongs to (#1357).
+    stream_page: Option<String>,
     shutdown: bool,
     /// Tests hold the worker back so a queued job stays unstarted.
     #[cfg(test)]
@@ -361,40 +380,42 @@ struct PreviewWorkerShared<F> {
 pub struct SessionPreviewWorker<F = Vec<u8>> {
     shared: Arc<PreviewWorkerShared<F>>,
     thread: Option<JoinHandle<()>>,
+    /// Storyboard sheets of the default decoder, emptied on every source
+    /// change so a Private Session or another video keeps none (#1357).
+    storyboard_cells: Option<Arc<StoryboardCells>>,
 }
 
 impl SessionPreviewWorker {
     pub(crate) fn new(notify_session: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self::with_source_decoder(
+        Self::with_storyboard_cells(notify_session, StoryboardCells::new())
+    }
+
+    /// The default decoders, with storyboard sheets from `storyboard_cells`.
+    /// Sheets live in this worker's memory only (#1357).
+    pub(crate) fn with_storyboard_cells(
+        notify_session: Arc<dyn Fn() + Send + Sync>,
+        storyboard_cells: StoryboardCells,
+    ) -> Self {
+        let storyboard_cells = Arc::new(storyboard_cells);
+        let cells = Arc::clone(&storyboard_cells);
+        let mut worker = Self::with_source_decoder(
             notify_session,
-            |source, time| {
+            move |source, time| {
                 match source {
-                    PreviewSource::Local(path) => okp_mpv::decode_frame_at(path.to_str()?, time),
+                    PreviewSource::Local(path) | PreviewSource::Replay(path) => {
+                        okp_mpv::decode_frame_at(path.to_str()?, time)
+                    }
                     PreviewSource::Jellyfin(location) => {
                         jellyfin::trickplay_preview(location, time)
                     }
-                    // The session ABI hands shells BGRx frames; storyboard cells
-                    // reach the native shells through `with_hover_decoders`.
-                    PreviewSource::Storyboard { .. } => None,
+                    PreviewSource::Storyboard { timeline, .. } => cells.frame(timeline, time),
                 }
                 .filter(|bytes| bytes.len() == PREVIEW_FRAME_BYTES)
             },
             DEFAULT_CACHE_CAPACITY,
-        )
-    }
-
-    /// Track the handoff identity even while libmpv claims it. Eligibility
-    /// is checked at hover time so sign-out and missing manifests take effect.
-    pub(crate) fn set_media_source(&self, source: Option<&MediaSource>) -> u64 {
-        let source = source.and_then(|source| {
-            if jellyfin::is_direct_play(&source.location) {
-                (source.kind == SourceKind::Url)
-                    .then(|| PreviewSource::Jellyfin(source.location.clone()))
-            } else {
-                source.local_path().map(PreviewSource::Local)
-            }
-        });
-        self.set_preview_source(source).0
+        );
+        worker.storyboard_cells = Some(storyboard_cells);
+        worker
     }
 
     /// Copy one cached 160×90 BGRx preview frame into `output`.
@@ -430,7 +451,7 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
         Self::with_source_decoder(
             notify_session,
             move |source, time| match source {
-                PreviewSource::Local(path) => decoder(path, time),
+                PreviewSource::Local(path) | PreviewSource::Replay(path) => decoder(path, time),
                 PreviewSource::Jellyfin(_) | PreviewSource::Storyboard { .. } => None,
             },
             capacity,
@@ -448,7 +469,7 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
         Self::with_source_decoder(
             notify_session,
             move |source, time| match source {
-                PreviewSource::Local(path) => local(path, time),
+                PreviewSource::Local(path) | PreviewSource::Replay(path) => local(path, time),
                 PreviewSource::Storyboard { timeline, .. } => storyboard(timeline, time),
                 PreviewSource::Jellyfin(_) => None,
             },
@@ -462,7 +483,7 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
         self.set_preview_source(source)
     }
 
-    fn with_source_decoder(
+    pub(crate) fn with_source_decoder(
         notify_session: Arc<dyn Fn() + Send + Sync>,
         decoder: impl Fn(&PreviewSource, f64) -> Option<F> + Send + 'static,
         capacity: usize,
@@ -473,6 +494,7 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
                 frames: HashMap::new(),
                 next_job: None,
                 ready_events: Vec::new(),
+                stream_page: None,
                 shutdown: false,
                 #[cfg(test)]
                 held: false,
@@ -485,7 +507,11 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
             .name("okp-seek-preview".to_owned())
             .spawn(move || preview_worker_loop(&worker_shared, decoder))
             .ok();
-        Self { shared, thread }
+        Self {
+            shared,
+            thread,
+            storyboard_cells: None,
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -498,11 +524,32 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
         self.set_preview_source(source_path.map(|path| PreviewSource::Local(path.to_owned())))
     }
 
-    fn set_preview_source(&self, source: Option<PreviewSource>) -> (u64, bool) {
+    /// Switch the active preview source. Track a Jellyfin handoff identity even
+    /// while libmpv claims it: eligibility is checked at hover time, so sign-out
+    /// and missing manifests take effect. Returns `(generation, changed)`.
+    pub(crate) fn set_preview_source(&self, source: Option<PreviewSource>) -> (u64, bool) {
+        self.switch_source(source, None)
+    }
+
+    /// Switch to the storyboard or completed replay of the stream at `page`.
+    /// Only that stream's hover offers its frames (#1357).
+    pub(crate) fn set_stream_preview_source(
+        &self,
+        page: &str,
+        source: PreviewSource,
+    ) -> (u64, bool) {
+        self.switch_source(Some(source), Some(page.to_owned()))
+    }
+
+    fn switch_source(&self, source: Option<PreviewSource>, page: Option<String>) -> (u64, bool) {
         let mut state = lock(&self.shared.state);
+        state.stream_page = page;
         let before = state.scheduler.generation();
         let after = state.scheduler.set_preview_source(source);
         if after != before {
+            if let Some(cells) = &self.storyboard_cells {
+                cells.clear();
+            }
             state.frames.clear();
             state.next_job = None;
             state.ready_events.clear();
@@ -574,6 +621,35 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
 }
 
 impl<F> SessionPreviewWorker<F> {
+    /// Whether the active source gives frames for the stream at `location`:
+    /// its public storyboard or its completed replay.
+    pub fn offers_stream_frames(&self, location: &str) -> bool {
+        let state = lock(&self.shared.state);
+        self.thread.is_some()
+            && state.stream_page.as_deref() == Some(location)
+            && matches!(
+                state.scheduler.source(),
+                Some(PreviewSource::Storyboard { .. } | PreviewSource::Replay(_))
+            )
+    }
+
+    /// The time of the preview cell that shows `time`, for sources made of
+    /// cells. Every pointer position in a cell shares one cache key. Never
+    /// waits for I/O.
+    fn cell_time(&self, time: f64) -> Option<f64> {
+        match lock(&self.shared.state).scheduler.source()? {
+            // Trickplay tiles cover intervals starting at their timestamp.
+            // Before the first manifest arrives, ask for the actual pointer
+            // time, never a rounded local keyframe in the next interval.
+            PreviewSource::Jellyfin(location) => Some(
+                jellyfin::trickplay_time(location, time)
+                    .unwrap_or_else(|| (time * 1000.0).floor() / 1000.0),
+            ),
+            PreviewSource::Storyboard { timeline, .. } => timeline.cell_start(time),
+            PreviewSource::Local(_) | PreviewSource::Replay(_) => None,
+        }
+    }
+
     fn stop(&self) {
         let mut state = lock(&self.shared.state);
         state.shutdown = true;
@@ -690,6 +766,275 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    const PAGE: &str = "https://www.youtube.com/watch?v=0123456789a";
+
+    /// Two 2×1 sheets of 160×90 cells, one cell per 2 s: red | green, blue | white.
+    fn hover_timeline() -> Arc<StoryboardTimeline> {
+        let reply = serde_json::json!({
+            "videoDetails": { "videoId": "0123456789a", "lengthSeconds": "8" },
+            "storyboards": { "playerStoryboardSpecRenderer": { "spec":
+                "https://i.ytimg.com/sb/0123456789a/storyboard3_L$L/$N.jpg?sqp=x|160#90#4#2#1#2000#M$M#rs$s"
+            } }
+        });
+        Arc::new(StoryboardTimeline::from_player_reply(PAGE, &reply, Some(8.0)).unwrap())
+    }
+
+    fn sheet(left: [u8; 3], right: [u8; 3]) -> image::DynamicImage {
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(320, 90, |x, _| {
+            image::Rgb(if x < 160 { left } else { right })
+        }))
+    }
+
+    fn storyboard_source() -> PreviewSource {
+        PreviewSource::Storyboard {
+            timeline: hover_timeline(),
+            private: false,
+        }
+    }
+
+    /// A session worker whose storyboard sheets come from `fetch`, not the network.
+    fn storyboard_worker(
+        fetch: impl Fn(usize) -> Option<image::DynamicImage> + Send + Sync + 'static,
+    ) -> SessionPreviewWorker {
+        SessionPreviewWorker::with_storyboard_cells(
+            Arc::new(|| {}),
+            StoryboardCells::with_fetcher(
+                move |_, sheet| fetch(sheet),
+                crate::storyboard_hover::DEFAULT_SHEET_CAPACITY,
+                crate::storyboard_hover::DEFAULT_RETRY_AFTER,
+            ),
+        )
+    }
+
+    fn counting_worker(
+        fetches: &Arc<std::sync::atomic::AtomicUsize>,
+        online: bool,
+    ) -> SessionPreviewWorker {
+        let fetches = Arc::clone(fetches);
+        storyboard_worker(move |index| {
+            fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            online.then(|| {
+                if index == 0 {
+                    sheet([255, 0, 0], [0, 255, 0])
+                } else {
+                    sheet([0, 0, 255], [255, 255, 255])
+                }
+            })
+        })
+    }
+
+    fn stream_snapshot(location: &str) -> SessionSnapshot {
+        SessionSnapshot {
+            status: Status::Playing,
+            source: Some(MediaSource {
+                kind: SourceKind::Url,
+                location: location.to_owned(),
+                path_bytes: None,
+            }),
+            duration: Some(8.0),
+            time_pos: Some(1.0),
+            ..SessionSnapshot::default()
+        }
+    }
+
+    fn hover_until_ready(
+        worker: &SessionPreviewWorker,
+        snapshot: &SessionSnapshot,
+        fraction: f64,
+    ) -> SeekPreviewView {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let view = SeekPreviewView::project(snapshot, fraction, worker);
+            if view.thumbnail_ready || Instant::now() > deadline {
+                return view;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn centre_rgb(worker: &SessionPreviewWorker, key: &str) -> [u8; 3] {
+        let mut frame = vec![0; PREVIEW_FRAME_BYTES];
+        assert!(worker.copy_frame(key, &mut frame), "frame {key} is cached");
+        let offset = (45 * PREVIEW_THUMB_WIDTH + 80) * 4;
+        [frame[offset + 2], frame[offset + 1], frame[offset]]
+    }
+
+    fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
+        actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) < 24)
+    }
+
+    /// #1357: hovering a YouTube stream's timeline shows the storyboard cell of
+    /// that time, decoded on the worker into the same 160×90 BGRx surface as a
+    /// local file. Every pointer position in one cell shares a frame and each
+    /// sheet is downloaded once.
+    #[test]
+    fn a_youtube_storyboard_gives_the_timeline_hover_its_cell() {
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = counting_worker(&fetches, true);
+        let snapshot = stream_snapshot(PAGE);
+        let plain = SeekDetailsView::project(&snapshot, None, AbLoopPoints::default(), 0, &worker);
+        assert_eq!(plain.preview_capability, PreviewCapability::TimeOnly);
+
+        let (generation, changed) = worker.set_stream_preview_source(PAGE, storyboard_source());
+        assert!(changed);
+        let details = SeekDetailsView::project(
+            &snapshot,
+            None,
+            AbLoopPoints::default(),
+            generation,
+            &worker,
+        );
+        assert_eq!(
+            details.preview_capability,
+            PreviewCapability::LocalThumbnail
+        );
+
+        // 0.3 × 8 s = 2.4 s lies in the cell starting at 2 s: green.
+        let green = hover_until_ready(&worker, &snapshot, 0.3);
+        assert!(green.visible);
+        assert_eq!(green.capability, PreviewCapability::LocalThumbnail);
+        assert_eq!(green.time_label, "00:02");
+        assert_eq!(green.thumbnail_time, Some(2.0));
+        assert!(green.thumbnail_ready);
+        let green_key = green.thumbnail_key.clone().unwrap();
+        assert!(near(centre_rgb(&worker, &green_key), [0, 255, 0]));
+
+        // Same cell: a cache hit without another request.
+        let same = SeekPreviewView::project(&snapshot, 0.36, &worker);
+        assert_eq!(same.thumbnail_key.as_deref(), Some(green_key.as_str()));
+        assert!(same.thumbnail_ready);
+        // Another cell on the same sheet: decoded without downloading it again.
+        let red = hover_until_ready(&worker, &snapshot, 0.1);
+        assert_eq!(red.thumbnail_time, Some(0.0));
+        assert!(near(
+            centre_rgb(&worker, red.thumbnail_key.as_deref().unwrap()),
+            [255, 0, 0]
+        ));
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let white = hover_until_ready(&worker, &snapshot, 0.99);
+        assert_eq!(white.thumbnail_time, Some(6.0));
+        assert!(near(
+            centre_rgb(&worker, white.thumbnail_key.as_deref().unwrap()),
+            [255, 255, 255]
+        ));
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Another page's storyboard never decorates this stream.
+        let other = stream_snapshot("https://www.youtube.com/watch?v=1123456789a");
+        let view = SeekPreviewView::project(&other, 0.3, &worker);
+        assert_eq!(view.capability, PreviewCapability::TimeOnly);
+        assert!(view.thumbnail_key.is_none());
+    }
+
+    /// Without a storyboard, or when its sheets cannot be fetched, the hover
+    /// stays a clean timecode. A frame finished for an earlier source is never
+    /// cached or shown for the next one.
+    #[test]
+    fn a_missing_or_failing_storyboard_degrades_to_time_only_and_stale_frames_are_dropped() {
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = counting_worker(&fetches, false);
+        let snapshot = stream_snapshot(PAGE);
+        worker.set_stream_preview_source(PAGE, storyboard_source());
+        let failed = SeekPreviewView::project(&snapshot, 0.3, &worker);
+        let key = failed.thumbnail_key.clone().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fetches.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(50));
+        let again = SeekPreviewView::project(&snapshot, 0.3, &worker);
+        assert!(again.visible);
+        assert_eq!(again.time_label, "00:02");
+        assert_eq!(again.thumbnail_key.as_deref(), Some(key.as_str()));
+        assert!(!again.thumbnail_ready);
+        assert!(!worker.copy_frame(&key, &mut vec![0; PREVIEW_FRAME_BYTES]));
+
+        // A sheet still downloading when the source changes is discarded.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, release_rx) = (Mutex::new(started_tx), Mutex::new(release_rx));
+        let worker = storyboard_worker(move |_| {
+            let _ = started_tx.lock().unwrap().send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            Some(sheet([0, 0, 255], [255, 255, 255]))
+        });
+        worker.set_stream_preview_source(PAGE, storyboard_source());
+        let pending = SeekPreviewView::project(&snapshot, 0.6, &worker);
+        let stale_key = pending.thumbnail_key.unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker starts the download");
+        let (generation, changed) = worker.set_preview_source(None);
+        assert!(changed);
+        release_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(!worker.copy_frame(&stale_key, &mut vec![0; PREVIEW_FRAME_BYTES]));
+        assert!(worker.drain_ready().is_empty());
+        let time_only = SeekPreviewView::project(&snapshot, 0.6, &worker);
+        assert_eq!(time_only.capability, PreviewCapability::TimeOnly);
+        assert_eq!(time_only.source_generation, generation);
+        assert!(time_only.visible && time_only.thumbnail_key.is_none());
+    }
+
+    /// A stream's completed public replay previews like a local file while the
+    /// stream keeps its identity: frames are decoded from the replay path.
+    #[test]
+    fn a_completed_replay_previews_the_stream_from_its_local_file() {
+        let decoded = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&decoded);
+        let worker = SessionPreviewWorker::with_decoder(
+            Arc::new(|| {}),
+            move |path, time| {
+                log.lock().unwrap().push((path.to_owned(), time));
+                Some(vec![7; PREVIEW_FRAME_BYTES])
+            },
+            8,
+        );
+        let snapshot = stream_snapshot(PAGE);
+        let replay = Path::new("/cache/replay/files/0123.webm");
+        worker.set_stream_preview_source(PAGE, PreviewSource::Replay(replay.to_owned()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let view = loop {
+            let view = SeekPreviewView::project(&snapshot, 0.5, &worker);
+            if view.thumbnail_ready || Instant::now() > deadline {
+                break view;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(view.capability, PreviewCapability::LocalThumbnail);
+        assert!(view.thumbnail_ready);
+        // A local decode uses the ordinary bucket grid, not stream cell times.
+        assert_eq!(view.thumbnail_time, Some(4.0));
+        assert_eq!(decoded.lock().unwrap()[0], (replay.to_owned(), 4.0));
+        assert!(!worker.offers_stream_frames("https://www.youtube.com/watch?v=1123456789a"));
+    }
+
+    /// A clip saved by yt-dlp is an ordinary local file, whatever its name.
+    #[test]
+    fn a_yt_dlp_file_name_previews_as_a_local_file() {
+        let name = "/media/Downloads/Ünïcode ｜ talk (2026) [0123456789a].f399+251.webm";
+        let source = MediaSource {
+            kind: SourceKind::Local,
+            location: name.to_owned(),
+            path_bytes: None,
+        };
+        assert_eq!(
+            media_preview_source(&source),
+            Some(PreviewSource::Local(name.into()))
+        );
+        let worker = SessionPreviewWorker::new(Arc::new(|| {}));
+        assert!(has_thumbnails(&source, &worker));
+        let stream = MediaSource {
+            kind: SourceKind::Url,
+            location: PAGE.to_owned(),
+            path_bytes: None,
+        };
+        assert_eq!(media_preview_source(&stream), None);
     }
 
     /// #1060: the pointer left the scrubber after a hover asked for a frame but before

@@ -7,6 +7,7 @@ mod focus;
 mod identity;
 mod libraries;
 mod music;
+mod playlists;
 mod saved;
 mod sorting;
 mod subtitles;

@@ -666,6 +666,41 @@ mod tests {
         assert!(parse_player_reply(&response, id, url).is_none());
     }
 
+    /// #1357: a direct guest start carries the page's storyboard for timeline
+    /// hover previews instead of leaving every YouTube stream time-only.
+    #[test]
+    fn guest_reply_keeps_the_validated_storyboard_for_hover_previews() {
+        let id = "fixture0001";
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let base = "https://i.ytimg.com/sb/fixture0001/storyboard3_L$L/$N.jpg?sqp=fixture";
+        let mut response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": id, "title": "Fixture", "lengthSeconds": "60" },
+            "streamingData": { "adaptiveFormats": [
+                { "mimeType": "video/mp4", "url": "https://v1.googlevideo.com/videoplayback?itag=137", "height": 1080 },
+                { "mimeType": "audio/webm", "url": "https://v2.googlevideo.com/videoplayback?itag=251" }
+            ] },
+            "storyboards": { "playerStoryboardSpecRenderer": {
+                "spec": format!("{base}|48#27#100#10#10#0#default#rs$a0|160#90#30#5#5#2000#M$M#rs$a1")
+            } }
+        });
+        let stream = parse_player_reply(&response, id, url).unwrap();
+        let timeline = stream.storyboard_timeline.expect("hover storyboard");
+        assert_eq!(timeline.cell_size(), (160, 90));
+        assert_eq!(timeline.cell_start(5.5), Some(4.0));
+        assert!(
+            stream.storyboard.is_none(),
+            "no chapters, no chapter frames"
+        );
+
+        // A spec on another host never reaches the worker; playback is unaffected.
+        response["storyboards"]["playerStoryboardSpecRenderer"]["spec"] =
+            json!("https://evil.example/sb/fixture0001/L$L/$N.jpg?x|160#90#30#5#5#2000#M$M#rs$x");
+        let stream = parse_player_reply(&response, id, url).unwrap();
+        assert!(stream.storyboard_timeline.is_none());
+        assert_eq!(stream.duration, Some(60.0));
+    }
+
     #[test]
     fn guest_prefers_hardware_h264_over_av1_at_same_resolution_and_fps() {
         let id = "fixture0002";
