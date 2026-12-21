@@ -75,6 +75,11 @@ extension PlayerApp {
             return client.dispatch(.history(action: action))
         }
         guard verification == nil, !smoke, PlayerUpdates.restartedFixture == nil else { return }
+        // The sign-in arrives after the launch asked to restore the queue.
+        jellyfinLibrary.signInSettled = { [weak self] in
+            guard let self, let session = client?.handle else { return }
+            jellyfinLibrary.authorizeQueue(session)
+        }
         jellyfinLibrary.lanRoute = { JellyfinLANRoute.load(from: directory) }
         jellyfinLibrary.useConfiguredServerIfEmpty()
         jellyfinLibrary.privateLibraries = { try JellyfinPrivateLibraries.load(from: directory) }
