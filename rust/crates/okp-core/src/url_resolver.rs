@@ -191,33 +191,65 @@ impl ResolvedUrlStream {
     }
 
     /// The chapters as an FFmpeg metadata document, the format libmpv's
-    /// `chapters-file` option reads; `None` without chapters.
+    /// `chapters-file` option reads; `None` without representable chapters.
     pub fn chapters_ffmetadata(&self) -> Option<String> {
-        if self.chapters.is_empty() {
-            return None;
-        }
-        let mut text = String::from(";FFMETADATA1\n");
-        for (index, chapter) in self.chapters.iter().enumerate() {
-            let start = (chapter.start * 1000.0).round() as u64;
-            let end = self
-                .chapters
-                .get(index + 1)
-                .map(|next| next.start)
-                .or(self.duration)
-                .map(|end| (end * 1000.0).round() as u64)
-                .filter(|end| *end > start)
-                .unwrap_or(start + 1);
-            text.push_str(&format!(
-                "[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\n"
-            ));
-            if let Some(title) = chapter.title.as_deref() {
-                text.push_str("title=");
-                text.push_str(&escape_ffmetadata(title));
-                text.push('\n');
-            }
-        }
-        Some(text)
+        chapters_to_ffmetadata(&self.chapters, self.duration)
     }
+}
+
+/// Smallest `f64` strictly above `i64::MAX` (`2^63`, exact in IEEE 754 `f64`).
+/// FFmpeg parses FFmetadata `START`/`END` as signed 64-bit integers (`int64_t`),
+/// and macOS `BookmarkThumbnails` keys thumbnails by `Int64` milliseconds.
+const MAX_EXCLUSIVE_CHAPTER_MILLIS: f64 = 9_223_372_036_854_775_808.0;
+
+/// Checked conversion from finite nonnegative seconds to milliseconds within
+/// the signed 64-bit range shared by FFmetadata and macOS thumbnail cache keys.
+fn checked_seconds_to_millis(seconds: f64) -> Option<u64> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    let millis = (seconds * 1000.0).round();
+    if !(0.0..MAX_EXCLUSIVE_CHAPTER_MILLIS).contains(&millis) {
+        return None;
+    }
+    Some(millis as u64)
+}
+
+/// Format chapters as an FFmpeg metadata document (`;FFMETADATA1`), skipping
+/// chapters whose start timestamp is negative, non-finite, or outside the
+/// representable millisecond range.
+pub fn chapters_to_ffmetadata(
+    chapters: &[ResolvedChapter],
+    duration: Option<f64>,
+) -> Option<String> {
+    let valid: Vec<(u64, Option<&str>)> = chapters
+        .iter()
+        .filter_map(|chapter| {
+            checked_seconds_to_millis(chapter.start).map(|start| (start, chapter.title.as_deref()))
+        })
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let duration_ms = duration.and_then(checked_seconds_to_millis);
+    let mut text = String::from(";FFMETADATA1\n");
+    for (index, &(start, title)) in valid.iter().enumerate() {
+        let end = valid
+            .get(index + 1)
+            .map(|&(next_start, _)| next_start)
+            .or(duration_ms)
+            .filter(|&end| end > start)
+            .unwrap_or_else(|| start.saturating_add(1));
+        text.push_str(&format!(
+            "[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\n"
+        ));
+        if let Some(title) = title {
+            text.push_str("title=");
+            text.push_str(&escape_ffmetadata(title));
+            text.push('\n');
+        }
+    }
+    Some(text)
 }
 
 /// Escape the characters FFmpeg's metadata format treats as syntax.
@@ -3197,6 +3229,139 @@ mod tests {
         )
         .expect("live stream parses");
         assert!(live.chapters.is_empty());
+    }
+
+    #[test]
+    fn chapters_ffmetadata_skips_out_of_range_and_preserves_valid_and_largest_supported() {
+        let original = "https://www.youtube.com/watch?v=abc123";
+        let mut resolved = parse_yt_dlp_json(
+            r#"{"title": "Talk", "duration": 600, "url": "https://cdn.example/video.mp4"}"#,
+            original,
+        )
+        .expect("base stream parses");
+
+        // Largest finite f64 seconds whose rounded milliseconds stay strictly below 2^63.
+        let max_supported_secs = 9_223_372_036_854_774.0_f64;
+        resolved.duration = Some(f64::MAX);
+        resolved.chapters = vec![
+            ResolvedChapter {
+                start: -1.0,
+                title: Some("Negative".to_owned()),
+            },
+            ResolvedChapter {
+                start: f64::NAN,
+                title: Some("NaN".to_owned()),
+            },
+            ResolvedChapter {
+                start: f64::INFINITY,
+                title: Some("PosInf".to_owned()),
+            },
+            ResolvedChapter {
+                start: f64::NEG_INFINITY,
+                title: Some("NegInf".to_owned()),
+            },
+            ResolvedChapter {
+                start: 0.0,
+                title: Some("Intro".to_owned()),
+            },
+            ResolvedChapter {
+                start: 12.5,
+                title: Some("Middle".to_owned()),
+            },
+            ResolvedChapter {
+                start: max_supported_secs,
+                title: Some("MaxSupported".to_owned()),
+            },
+            ResolvedChapter {
+                start: i64::MAX as f64 / 1000.0,
+                title: Some("I64Overflow".to_owned()),
+            },
+            ResolvedChapter {
+                start: u64::MAX as f64 / 1000.0,
+                title: Some("U64Overflow".to_owned()),
+            },
+            ResolvedChapter {
+                start: f64::MAX,
+                title: Some("F64Max".to_owned()),
+            },
+        ];
+
+        assert_eq!(
+            resolved.chapters_ffmetadata().as_deref(),
+            Some(
+                ";FFMETADATA1\n\
+                 [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=12500\ntitle=Intro\n\
+                 [CHAPTER]\nTIMEBASE=1/1000\nSTART=12500\nEND=9223372036854773760\ntitle=Middle\n\
+                 [CHAPTER]\nTIMEBASE=1/1000\nSTART=9223372036854773760\nEND=9223372036854773761\ntitle=MaxSupported\n"
+            )
+        );
+
+        // When every chapter is unrepresentable, export returns None rather than an empty header.
+        resolved.chapters = vec![
+            ResolvedChapter {
+                start: f64::MAX,
+                title: Some("F64Max".to_owned()),
+            },
+            ResolvedChapter {
+                start: u64::MAX as f64 / 1000.0,
+                title: Some("U64Overflow".to_owned()),
+            },
+            ResolvedChapter {
+                start: i64::MAX as f64 / 1000.0,
+                title: Some("I64Overflow".to_owned()),
+            },
+            ResolvedChapter {
+                start: -5.0,
+                title: Some("Negative".to_owned()),
+            },
+            ResolvedChapter {
+                start: f64::NAN,
+                title: Some("NaN".to_owned()),
+            },
+            ResolvedChapter {
+                start: f64::INFINITY,
+                title: Some("Inf".to_owned()),
+            },
+        ];
+        assert_eq!(resolved.chapters_ffmetadata(), None);
+
+        // Out-of-range chapter after a valid chapter does not shadow a valid stream duration.
+        resolved.duration = Some(30.0);
+        resolved.chapters = vec![
+            ResolvedChapter {
+                start: 0.0,
+                title: Some("Intro".to_owned()),
+            },
+            ResolvedChapter {
+                start: f64::MAX,
+                title: Some("Bad".to_owned()),
+            },
+        ];
+        assert_eq!(
+            resolved.chapters_ffmetadata().as_deref(),
+            Some(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=30000\ntitle=Intro\n")
+        );
+
+        // Negative control: normal valid chapters keep exact START/END timestamps unchanged.
+        resolved.duration = Some(25.0);
+        resolved.chapters = vec![
+            ResolvedChapter {
+                start: 0.0,
+                title: Some("First".to_owned()),
+            },
+            ResolvedChapter {
+                start: 10.25,
+                title: Some("Second".to_owned()),
+            },
+        ];
+        assert_eq!(
+            resolved.chapters_ffmetadata().as_deref(),
+            Some(
+                ";FFMETADATA1\n\
+                 [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=10250\ntitle=First\n\
+                 [CHAPTER]\nTIMEBASE=1/1000\nSTART=10250\nEND=25000\ntitle=Second\n"
+            )
+        );
     }
 
     #[test]
