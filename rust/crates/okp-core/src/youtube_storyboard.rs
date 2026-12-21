@@ -664,6 +664,12 @@ impl StoryboardPreview {
         &self.page
     }
 
+    /// The rendition grid this preview serves.
+    #[must_use]
+    pub fn board(&self) -> &HoverStoryboard {
+        &self.board
+    }
+
     /// See [`HoverStoryboard::tile_time`]. Never performs I/O.
     #[must_use]
     pub fn tile_time(&self, seconds: f64) -> Option<f64> {

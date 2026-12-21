@@ -535,9 +535,12 @@ pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<Pla
             .side_panel_snapshot
             .replace(SidePanelSnapshot::default());
     }
-    controls
-        .seek_hover_preview
-        .sync_frames(state.borrow().current_file.as_deref());
+    let state = state.borrow();
+    controls.seek_hover_preview.sync_frames(
+        state.current_file.as_deref(),
+        state.current_url.as_deref(),
+        state.storyboard.as_ref(),
+    );
 }
 
 pub(crate) fn request_chapter_thumbnail_warm(

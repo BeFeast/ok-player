@@ -298,7 +298,14 @@ impl SeekPreviewView {
         fraction: f64,
         worker: &SessionPreviewWorker<F>,
     ) -> Self {
-        let hover = seek_preview::project_hover(has_media, is_local, duration, chapters, fraction);
+        let mut hover =
+            seek_preview::project_hover(has_media, is_local, duration, chapters, fraction);
+        // A storyboard source keys every pointer position in one cell to one frame.
+        if hover.thumbnail_time.is_some()
+            && let Some(time) = worker.cell_time(hover.time)
+        {
+            hover.thumbnail_time = Some(time);
+        }
         Self::schedule(hover, worker)
     }
 
@@ -440,7 +447,9 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
         )
     }
 
-    pub(crate) fn with_source_decoder(
+    /// A decoder that sees the whole preview source, for shells that render
+    /// storyboard cells as well as local frames (#1441).
+    pub fn with_source_decoder(
         notify_session: Arc<dyn Fn() + Send + Sync>,
         decoder: impl Fn(&PreviewSource, f64) -> Option<F> + Send + 'static,
         capacity: usize,
@@ -479,7 +488,7 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
     /// Switch the active preview source. Track a Jellyfin handoff identity even
     /// while libmpv claims it: eligibility is checked at hover time, so sign-out
     /// and missing manifests take effect. Returns `(generation, changed)`.
-    pub(crate) fn set_preview_source(&self, source: Option<PreviewSource>) -> (u64, bool) {
+    pub fn set_preview_source(&self, source: Option<PreviewSource>) -> (u64, bool) {
         let mut state = lock(&self.shared.state);
         let before = state.scheduler.generation();
         let after = state.scheduler.set_preview_source(source);

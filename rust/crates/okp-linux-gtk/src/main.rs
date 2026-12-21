@@ -2321,12 +2321,75 @@ impl StatusToast {
     }
 }
 
+/// One hover thumbnail: a JPEG the local decoder wrote next to the media
+/// cache, or a YouTube storyboard cell that only ever lives in memory (#1441).
+#[derive(Clone, Debug, PartialEq)]
+enum HoverFrame {
+    File(PathBuf),
+    /// 160×90 packed RGB.
+    Rgb(glib::Bytes),
+}
+
+/// Preview worker only. A local file decodes through ffmpeg; a public
+/// YouTube page crops the cell of its storyboard sheet, never touching disk.
+fn decode_hover_frame(
+    source: &okp_core::seek_preview::PreviewSource,
+    seconds: f64,
+) -> Option<HoverFrame> {
+    use okp_core::seek_preview::PreviewSource;
+    match source {
+        PreviewSource::Local(path) | PreviewSource::Replay { path, .. } => {
+            thumbnails::decode_hover_thumbnail(path, seconds).map(HoverFrame::File)
+        }
+        PreviewSource::Storyboard(board) => {
+            let bgrx = board
+                .frame(seconds)
+                .filter(|bytes| bytes.len() == okp_session::seek_details::PREVIEW_FRAME_BYTES)?;
+            let rgb: Vec<u8> = bgrx
+                .chunks_exact(4)
+                .flat_map(|px| [px[2], px[1], px[0]])
+                .collect();
+            Some(HoverFrame::Rgb(glib::Bytes::from_owned(rgb)))
+        }
+        PreviewSource::Jellyfin(_) => None,
+    }
+}
+
+/// What the timeline hover previews: the local file, or else the storyboard
+/// of the YouTube page that plays. `cached` keeps one storyboard preview, and
+/// with it the sheets already downloaded, while the page and grid stay equal.
+fn seek_hover_source(
+    local: Option<&Path>,
+    page: Option<&str>,
+    storyboard: Option<&okp_core::youtube_storyboard::Storyboard>,
+    cached: &mut Option<Arc<okp_core::youtube_storyboard::StoryboardPreview>>,
+) -> Option<okp_core::seek_preview::PreviewSource> {
+    use okp_core::seek_preview::PreviewSource;
+    if let Some(path) = local {
+        return Some(PreviewSource::Local(path.to_owned()));
+    }
+    let (Some(page), Some(hover)) = (page, storyboard.and_then(|board| board.hover())) else {
+        cached.take();
+        return None;
+    };
+    if !cached
+        .as_ref()
+        .is_some_and(|preview| preview.page() == page && preview.board() == hover)
+    {
+        *cached = Some(Arc::new(
+            okp_core::youtube_storyboard::StoryboardPreview::new(page, hover.clone()),
+        ));
+    }
+    cached.clone().map(PreviewSource::Storyboard)
+}
+
 struct SeekHoverPreview {
-    worker: SessionPreviewWorker<PathBuf>,
+    worker: SessionPreviewWorker<HoverFrame>,
+    storyboard: RefCell<Option<Arc<okp_core::youtube_storyboard::StoryboardPreview>>>,
     root: gtk::Fixed,
     content: gtk::Box,
     thumbnail: gtk::Picture,
-    thumbnail_snapshot: RefCell<Option<PathBuf>>,
+    thumbnail_snapshot: RefCell<Option<HoverFrame>>,
     thumbnail_request_key: RefCell<Option<String>>,
     anchor: Cell<Option<(f64, f64)>>,
     time_label: gtk::Label,
@@ -2366,11 +2429,12 @@ impl SeekHoverPreview {
         root.put(&content, 0.0, 0.0);
 
         Self {
-            worker: SessionPreviewWorker::with_decoder(
+            worker: SessionPreviewWorker::with_source_decoder(
                 Arc::new(|| {}),
-                thumbnails::decode_hover_thumbnail,
+                decode_hover_frame,
                 okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
             ),
+            storyboard: RefCell::new(None),
             root,
             content,
             thumbnail,
@@ -2400,11 +2464,11 @@ impl SeekHoverPreview {
         if key_changed {
             self.thumbnail.set_visible(false);
             self.thumbnail_snapshot.borrow_mut().take();
-            if let Some(path) = thumbnail_key
+            if let Some(frame) = thumbnail_key
                 .as_deref()
                 .and_then(|key| self.worker.frame(key))
             {
-                self.set_thumbnail(path);
+                self.set_thumbnail(frame);
             }
             self.thumbnail_request_key.replace(thumbnail_key);
         }
@@ -2424,30 +2488,54 @@ impl SeekHoverPreview {
         self.position_at_anchor();
     }
 
-    fn set_thumbnail(&self, path: PathBuf) {
+    fn set_thumbnail(&self, frame: HoverFrame) {
         let mut snapshot = self.thumbnail_snapshot.borrow_mut();
-        if snapshot.as_ref() != Some(&path) {
-            self.thumbnail.set_filename(Some(&path));
-            *snapshot = Some(path);
+        if snapshot.as_ref() != Some(&frame) {
+            match &frame {
+                HoverFrame::File(path) => self.thumbnail.set_filename(Some(path)),
+                HoverFrame::Rgb(rgb) => {
+                    let width = okp_core::seek_preview::PREVIEW_THUMB_WIDTH;
+                    let height = okp_core::seek_preview::PREVIEW_THUMB_HEIGHT;
+                    let texture = gdk::MemoryTexture::new(
+                        width as i32,
+                        height as i32,
+                        gdk::MemoryFormat::R8g8b8,
+                        rgb,
+                        width * 3,
+                    );
+                    self.thumbnail.set_paintable(Some(&texture));
+                }
+            }
+            *snapshot = Some(frame);
         }
         self.thumbnail.set_visible(true);
     }
 
-    fn sync_frames(&self, path: Option<&Path>) {
-        if self.worker.set_source(path).1 {
+    /// Follow what plays: its local file, or the storyboard of its YouTube page.
+    /// Returns whether the hover has a frame source at all.
+    fn sync_frames(
+        &self,
+        path: Option<&Path>,
+        page: Option<&str>,
+        storyboard: Option<&okp_core::youtube_storyboard::Storyboard>,
+    ) -> bool {
+        let source = seek_hover_source(path, page, storyboard, &mut self.storyboard.borrow_mut());
+        let has_source = source.is_some();
+        if self.worker.set_preview_source(source).1 {
             self.hide();
         }
         for (key, _) in self.worker.drain_ready() {
             if self.thumbnail_request_key.borrow().as_deref() == Some(&key)
-                && let Some(path) = self.worker.frame(&key)
+                && let Some(frame) = self.worker.frame(&key)
             {
-                self.set_thumbnail(path);
+                self.set_thumbnail(frame);
                 self.position_at_anchor();
                 if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                     eprintln!("interaction: seek-thumbnail=shown");
                 }
             }
         }
+        has_source
     }
 
     fn hide(&self) {

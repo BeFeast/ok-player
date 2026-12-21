@@ -2545,8 +2545,11 @@ fn seek_hover_view(
 ) -> SeekPreviewView {
     use okp_core::seek_preview::PreviewChapter;
 
-    let path = state.current_file.as_deref();
-    preview.sync_frames(path);
+    let has_frames = preview.sync_frames(
+        state.current_file.as_deref(),
+        state.current_url.as_deref(),
+        state.storyboard.as_ref(),
+    );
     let duration = state
         .mpv
         .as_ref()
@@ -2563,7 +2566,7 @@ fn seek_hover_view(
         .collect();
     SeekPreviewView::project_hover(
         has_loaded_media_state(state),
-        path.is_some(),
+        has_frames,
         duration,
         &chapters,
         fraction,
