@@ -399,9 +399,14 @@ impl EventPump {
         let mut stored_source = lock(&self.shared.media_source);
         *stored_source = source;
         let mut snapshot = lock(&self.shared.snapshot);
-        snapshot.media_info = stored_source
-            .as_deref()
-            .map(|source| media_info_with_source(snapshot.media_info.take(), source));
+        snapshot.media_info = stored_source.as_deref().map(|source| {
+            let source_path = source.display().to_string();
+            let existing = snapshot
+                .media_info
+                .take()
+                .filter(|info| info.path.as_deref() == Some(source_path.as_str()));
+            media_info_with_source(existing, source)
+        });
     }
 
     /// Stop the wakeup callback and wake the pump so it observes the shutdown
