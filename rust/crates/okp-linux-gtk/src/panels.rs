@@ -583,7 +583,7 @@ pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<Pla
     }
     controls
         .seek_hover_preview
-        .sync_frames(state.borrow().current_file.as_deref());
+        .sync_frames(crate::controls::seek_hover_source(&state.borrow()));
 }
 
 fn request_storyboard_page(

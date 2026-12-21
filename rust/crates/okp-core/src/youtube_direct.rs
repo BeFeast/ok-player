@@ -400,6 +400,16 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         referrer: None,
         chapters: Vec::new(),
         storyboard: None,
+        storyboard_timeline:
+            crate::youtube_storyboard_timeline::StoryboardTimeline::from_player_reply(
+                original,
+                reply,
+                details
+                    .get("lengthSeconds")
+                    .and_then(Value::as_str)
+                    .and_then(|value| value.parse().ok()),
+            )
+            .map(std::sync::Arc::new),
         thumbnail_url,
         media_content_length: parse_content_length(video_fmt),
         audio_content_length: parse_content_length(audio_fmt),

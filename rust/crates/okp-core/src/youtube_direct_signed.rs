@@ -1385,6 +1385,13 @@ fn build_resolved_stream(
         parsed.description.as_deref(),
     )
     .map(|video| video.with_details(crate::youtube_direct::page_details_from_player_reply(reply)));
+    let storyboard_timeline =
+        crate::youtube_storyboard_timeline::StoryboardTimeline::from_player_reply(
+            original_url,
+            reply,
+            Some(parsed.duration),
+        )
+        .map(std::sync::Arc::new);
     ResolvedUrlStream {
         original_url: original_url.to_owned(),
         media_url: video_url,
@@ -1398,6 +1405,7 @@ fn build_resolved_stream(
         chapters: parsed.chapters,
         thumbnail_url: parsed.thumbnail_url,
         storyboard: None,
+        storyboard_timeline,
         media_content_length: parsed.video.content_length,
         audio_content_length: parsed.audio.content_length,
         media_ext: parsed.video.ext,

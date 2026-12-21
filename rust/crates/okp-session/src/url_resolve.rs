@@ -3492,6 +3492,11 @@ fn guest_with_metadata(
     if full.storyboard.is_some() {
         guest.storyboard.clone_from(&full.storyboard);
     }
+    if full.storyboard_timeline.is_some() {
+        guest
+            .storyboard_timeline
+            .clone_from(&full.storyboard_timeline);
+    }
     if full.thumbnail_url.is_some() {
         guest.thumbnail_url.clone_from(&full.thumbnail_url);
     }
@@ -5306,6 +5311,7 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
             referrer: None,
             chapters: Vec::new(),
             storyboard: None,
+            storyboard_timeline: None,
             thumbnail_url: None,
             media_content_length: None,
             audio_content_length: None,
