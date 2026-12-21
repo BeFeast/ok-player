@@ -25,6 +25,9 @@ pub(super) enum Shelf {
     Children(uuid::Uuid, uuid::Uuid, u32),
     // Album covers and audio grants must never authorize video commands.
     Music(uuid::Uuid, uuid::Uuid, u32),
+    // Songs listed by any other directory, such as a playlist. They keep the
+    // server's order and, like Music, only authorize the audio handoff.
+    Tracks(uuid::Uuid, uuid::Uuid, u32),
 }
 
 struct Page {
@@ -417,6 +420,7 @@ impl Catalogue {
                 && key != shelf
                 && !matches!((shelf,key), (Shelf::Children(r,p,0),Shelf::Children(a,b,_)) if (r,p)==(a,b))
                 && !matches!((shelf,key), (Shelf::Music(r,p,0),Shelf::Music(a,b,_)) if (r,p)==(a,b))
+                && !matches!((shelf,key), (Shelf::Tracks(r,p,0),Shelf::Tracks(a,b,_)) if (r,p)==(a,b))
                 && !(shelf == Shelf::Movies(0) && matches!(key, Shelf::Movies(_)))
         };
         // Check before evicting anything. An oversized page must not revoke
@@ -444,7 +448,11 @@ impl Catalogue {
         self.pages.retain(|&key, _| keep(key));
         // A final page can be empty after filtering a denied or duplicate
         // track. Keep the completion marker for the preceding pages.
-        if !rows.is_empty() || (complete && matches!(shelf, Shelf::Music(r,p,1..) if r != p)) {
+        if !rows.is_empty()
+            || (complete
+                && (matches!(shelf, Shelf::Music(r,p,1..) if r != p)
+                    || matches!(shelf, Shelf::Tracks(_, _, 1..))))
+        {
             self.generation += 1;
             self.pages.insert(
                 shelf,
@@ -704,7 +712,7 @@ impl Catalogue {
         }
         self.pages
             .iter()
-            .filter(|(key, _)| !matches!(key, Shelf::Music(..)))
+            .filter(|(key, _)| !matches!(key, Shelf::Music(..) | Shelf::Tracks(..)))
             .flat_map(|(_, page)| &page.rows)
             // Folders and photos only grant access to the displayed image.
             .find(|row| row["id"] == id && row["folder"] != true && row["kind"] != "Photo")
@@ -731,6 +739,8 @@ impl Catalogue {
 
     /// Build the queue from the whole issued album in the current profile.
     /// Browsing another album only replaces pages under its own (root, album).
+    /// A directory outside a Music library, such as a playlist, keeps the
+    /// order in which the server listed its songs.
     pub(super) fn music_tracks(
         &self,
         root: uuid::Uuid,
@@ -739,6 +749,9 @@ impl Catalogue {
         let pages = self
             .pages
             .range(Shelf::Music(root, album, 0)..=Shelf::Music(root, album, u32::MAX));
+        if pages.clone().next().is_none() {
+            return self.directory_tracks(root, album);
+        }
         if root == album
             || !pages
                 .clone()
@@ -756,6 +769,32 @@ impl Catalogue {
             return Err(Failure::InvalidRequest);
         }
         tracks.sort_by_key(|track| super::libraries::track_order(track));
+        Ok(tracks)
+    }
+
+    fn directory_tracks(
+        &self,
+        root: uuid::Uuid,
+        parent: uuid::Uuid,
+    ) -> Result<Vec<&Value>, Failure> {
+        let pages = self
+            .pages
+            .range(Shelf::Tracks(root, parent, 0)..=Shelf::Tracks(root, parent, u32::MAX));
+        if !pages
+            .clone()
+            .next_back()
+            .is_some_and(|(_, page)| page.complete)
+        {
+            return Err(Failure::InvalidRequest);
+        }
+        let mut seen = HashSet::new();
+        let tracks = pages
+            .flat_map(|(_, page)| &page.rows)
+            .filter(|row| seen.insert(&row["id"]))
+            .collect::<Vec<_>>();
+        if tracks.is_empty() {
+            return Err(Failure::InvalidRequest);
+        }
         Ok(tracks)
     }
 
@@ -785,14 +824,20 @@ impl Catalogue {
 
     pub(super) fn folder_only(&self, id: &str) -> bool {
         !self.pages.iter().any(|(shelf, page)| {
-            !matches!(shelf, Shelf::Children(..) | Shelf::Music(..))
-                && page.rows.iter().any(|row| row["id"] == id)
+            !matches!(
+                shelf,
+                Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..)
+            ) && page.rows.iter().any(|row| row["id"] == id)
         })
     }
 
     pub(super) fn forget_children(&mut self) {
-        self.pages
-            .retain(|shelf, _| !matches!(shelf, Shelf::Children(..) | Shelf::Music(..)));
+        self.pages.retain(|shelf, _| {
+            !matches!(
+                shelf,
+                Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..)
+            )
+        });
     }
 
     fn movie_cards(&self, options: &Options) -> Vec<Cow<'_, Value>> {
