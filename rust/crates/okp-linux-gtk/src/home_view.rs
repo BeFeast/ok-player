@@ -1821,6 +1821,7 @@ mod tests {
     #[ignore = "requires GTK on Wayland or X11"]
     fn a_late_poster_does_not_move_the_rows_under_the_lead_and_the_lead_fits_440() {
         crate::tests::on_gtk_thread(|| {
+            let _css = crate::tests::AppStylesheet::install();
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("frame.png");
             let pixels =
@@ -1858,14 +1859,20 @@ mod tests {
                 );
                 assert_eq!(with_art.measure(gtk::Orientation::Vertical, width).1, band);
                 // The picture is the band's background: it adds nothing to the least width
-                // the page can take, so a 440 pixel window is never laid out wider. The
-                // plain variant carries a 64 px glyph tile beside the text, so both fit
-                // inside 440 and the picture variant is never wider than the plain one.
+                // the page can take. The plain variant carries a 64 px glyph tile beside the
+                // text. Each layout has to fit the narrowest page it is used on, less the
+                // page gutters: 440 pixels for the narrow one, and the width where the page
+                // turns narrow for the wide one, or the window could not shrink to it.
+                let room = if home_is_narrow(width) {
+                    440 - 32
+                } else {
+                    okp_core::shell_layout::HOME_NARROW_WIDTH - 48
+                };
                 let least = with_art.measure(gtk::Orientation::Horizontal, -1).0;
                 let plain_least = plain.measure(gtk::Orientation::Horizontal, -1).0;
-                assert!(least <= 440 - 32, "least width {least} at {width}x{height}");
+                assert!(least <= room, "least width {least} at {width}x{height}");
                 assert!(
-                    plain_least <= 440 - 32,
+                    plain_least <= room,
                     "plain least width {plain_least} at {width}x{height}"
                 );
                 assert!(
