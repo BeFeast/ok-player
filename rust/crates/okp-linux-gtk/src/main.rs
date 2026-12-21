@@ -25,7 +25,8 @@ use okp_core::candidate_channel::{
 use okp_core::companion_window::{self as companion_window_core, CompanionWindowKind};
 use okp_core::gapless::{GaplessPlaybackCapability, PlaylistTransitionPath};
 use okp_core::hwdec_policy::{self, HwdecGuard, HwdecPlan, PlaybackSample};
-use okp_core::key_press::KeyPressLatch;
+use okp_core::key_layout::{KeyPress, ShortcutMatch, US_A_KEYCODE, us_key_for_layout};
+use okp_core::key_press::{HeldKey, KeyPressLatch};
 use okp_core::linux_renderer::LinuxRendererMode;
 use okp_core::package_version;
 use okp_core::player_commands::{

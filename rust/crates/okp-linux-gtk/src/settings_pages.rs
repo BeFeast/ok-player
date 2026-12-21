@@ -1798,12 +1798,12 @@ pub(crate) fn connect_shortcut_editor_chip(
     let key_status = status;
     let key_chip = shortcut_editor_chip_for(row, slot);
     let key_controller = gtk::EventControllerKey::new();
-    key_controller.connect_key_pressed(move |_, key, _, modifiers| {
+    key_controller.connect_key_pressed(move |controller, key, keycode, modifiers| {
         if !key_chip.has_css_class("is-capturing") {
             return glib::Propagation::Proceed;
         }
 
-        let chord = match shortcut_chord_from_event(key, modifiers) {
+        let chord = match key_press(controller, key, keycode, modifiers).chord() {
             Ok(chord) => chord,
             Err(message) => {
                 key_status.set_text(message);

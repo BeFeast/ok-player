@@ -434,18 +434,19 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         let cmd_window = window.clone();
         let cmd_state = Rc::clone(&state);
         let cmd_toast = Rc::clone(&status_toast);
-        cmd_keys.connect_key_pressed(move |_, key, _, modifiers| {
+        cmd_keys.connect_key_pressed(move |controller, key, keycode, modifiers| {
+            let press = key_press(controller, key, keycode, modifiers);
             let ctrl_only = modifiers.contains(gdk::ModifierType::CONTROL_MASK)
                 && !modifiers.contains(gdk::ModifierType::ALT_MASK)
                 && !modifiers.contains(gdk::ModifierType::SUPER_MASK);
             if ctrl_only
                 && modifiers.contains(gdk::ModifierType::SHIFT_MASK)
-                && matches!(key, gdk::Key::b | gdk::Key::B)
+                && press.key() == Some("b")
             {
                 crate::feedback::open(&cmd_window, &cmd_state);
                 return glib::Propagation::Stop;
             }
-            if ctrl_only && matches!(key, gdk::Key::k | gdk::Key::K) {
+            if ctrl_only && press.key() == Some("k") {
                 if !cmd_surface.widget().can_target() {
                     cmd_surface.open_browse(
                         cmd_surface.browse_return_page(),
@@ -461,8 +462,10 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             // it is the chord the menu names when the binding is still the bare letter.
             if ctrl_only
                 && !modifiers.contains(gdk::ModifierType::SHIFT_MASK)
-                && matches!(key, gdk::Key::o | gdk::Key::O)
-                && keyboard_action_for_event(&cmd_state.borrow().settings, key, modifiers).is_none()
+                && press.key() == Some("o")
+                && press
+                    .action(&active_shortcut_bindings(&cmd_state.borrow().settings))
+                    .is_none()
             {
                 open_media_dialog(&cmd_window, Rc::clone(&cmd_state), Rc::clone(&cmd_toast));
                 return glib::Propagation::Stop;
@@ -530,12 +533,12 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         let xray_keys = gtk::EventControllerKey::new();
         xray_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let xray_for_key = Rc::clone(&xray_overlay);
-        xray_keys.connect_key_pressed(move |_, key, _, modifiers| {
+        xray_keys.connect_key_pressed(move |controller, key, keycode, modifiers| {
             let ctrl_shift = modifiers.contains(gdk::ModifierType::CONTROL_MASK)
                 && modifiers.contains(gdk::ModifierType::SHIFT_MASK)
                 && !modifiers.contains(gdk::ModifierType::ALT_MASK)
                 && !modifiers.contains(gdk::ModifierType::SUPER_MASK);
-            if ctrl_shift && matches!(key, gdk::Key::j | gdk::Key::J) {
+            if ctrl_shift && key_press(controller, key, keycode, modifiers).key() == Some("j") {
                 xray_for_key.toggle();
                 return glib::Propagation::Stop;
             }

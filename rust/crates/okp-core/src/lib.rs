@@ -30,6 +30,7 @@ pub mod integration;
 pub mod interaction_geometry;
 pub mod jellyfin;
 pub mod karaoke;
+pub mod key_layout;
 pub mod key_press;
 pub mod launch_args;
 pub mod library_navigation;

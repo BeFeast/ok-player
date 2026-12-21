@@ -31,6 +31,15 @@ pub(super) enum Action {
     Search,
 }
 impl Action {
+    /// The action of a key press. The US key in the same place comes first, because a
+    /// Russian or Hebrew layout types `.` or `/` on the key of another action.
+    pub(super) fn pressed(key: gdk::Key, us_key: Option<&str>) -> Option<Self> {
+        us_key
+            .and_then(gdk::Key::from_name)
+            .and_then(Self::key)
+            .or_else(|| Self::key(key))
+    }
+
     pub(super) fn key(key: gdk::Key) -> Option<Self> {
         use Action::*;
         Some(match key {
@@ -332,6 +341,29 @@ mod tests {
             ..FeedVideo::default()
         }
     }
+    #[test]
+    fn triage_keys_work_in_a_layout_without_latin_letters() {
+        for (key, us_key, action) in [
+            (gdk::Key::j, None, Action::Next),
+            (gdk::Key::slash, None, Action::Search),
+            // Russian: J, [ and / type letters or another key's symbol.
+            (gdk::Key::Cyrillic_o, Some("j"), Action::Next),
+            (gdk::Key::Cyrillic_ha, Some("bracketleft"), Action::Rail),
+            (gdk::Key::period, Some("slash"), Action::Search),
+            // Hebrew: Q types a slash.
+            (gdk::Key::slash, Some("q"), Action::Queue),
+            // Shift+= types a plus in both.
+            (gdk::Key::plus, Some("equal"), Action::More),
+        ] {
+            assert_eq!(
+                Action::pressed(key, us_key),
+                Some(action),
+                "{key:?} on {us_key:?}"
+            );
+        }
+        assert_eq!(Action::pressed(gdk::Key::Cyrillic_a, Some("f")), None);
+    }
+
     #[test]
     fn private_switch_discards_signed_replies_and_never_persists_public_search_or_edits() {
         let dir = tempfile::tempdir().unwrap();

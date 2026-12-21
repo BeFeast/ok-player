@@ -624,8 +624,9 @@ impl YoutubeView {
             self.commit();
         }
     }
-    pub fn key(self: &Rc<Self>, key: gdk::Key) -> bool {
-        let Some(a) = Action::key(key) else {
+    /// `us_key` is the US key in the same place, for a layout without Latin letters.
+    pub fn key(self: &Rc<Self>, key: gdk::Key, us_key: Option<&str>) -> bool {
+        let Some(a) = Action::pressed(key, us_key) else {
             return false;
         };
         self.dispatch(a);
@@ -896,9 +897,9 @@ mod tests {
             settle_main_loop(25);
             assert_eq!(surface.page.get(), IdlePage::Youtube);
             assert_eq!(view.cards.borrow().len(), 18);
-            view.key(gdk::Key::j);
+            view.key(gdk::Key::j, None);
             let video = view.cards.borrow()[1].1.clone();
-            view.key(gdk::Key::q);
+            view.key(gdk::Key::q, None);
             let queued = PlaylistItem::Url(video.watch_url());
             assert_eq!(
                 state.borrow().playlist.list().items(),
@@ -906,7 +907,7 @@ mod tests {
             );
             assert_eq!(playlist_item_title(&state.borrow(), &queued), video.title);
             assert_eq!(surface.page.get(), IdlePage::Youtube);
-            view.key(gdk::Key::l);
+            view.key(gdk::Key::l, None);
             assert!(
                 view.data
                     .borrow()
@@ -914,7 +915,7 @@ mod tests {
                     .state()
                     .is_watch_later(&video.video_id)
             );
-            view.key(gdk::Key::z);
+            view.key(gdk::Key::z, None);
             assert!(
                 !view
                     .data
@@ -940,7 +941,7 @@ mod tests {
             assert!(saved.watch_metrics[&video.video_id].completed);
             set_private_session(&mut state.borrow_mut(), true);
             view.progress(&queued, 100., 100., true);
-            view.key(gdk::Key::s);
+            view.key(gdk::Key::s, None);
             assert_eq!(store.load_user_state().unwrap(), saved);
             assert!(view.cards.borrow().is_empty());
             window.close();
