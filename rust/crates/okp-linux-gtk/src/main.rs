@@ -411,6 +411,7 @@ struct PlayerState {
     storyboard: Option<okp_core::youtube_storyboard::Storyboard>,
     storyboard_frames: HashMap<i64, Vec<u8>>,
     storyboard_fetch_started: bool,
+    storyboard_window: Option<(f64, f64)>,
     storyboard_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     chapters_snapshot: Vec<Chapter>,
     private_session: bool,

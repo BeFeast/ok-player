@@ -14,6 +14,9 @@ use crate::{
     youtube_access::youtube_video_id,
 };
 
+// Keep URLs and cell coordinates for later scrolls, without eagerly downloading
+// extra images. The metadata budget is separate from a single fetch/cache.
+const MAX_PLANNED_CHAPTERS: usize = 1024;
 const MAX_SHEETS: usize = 12;
 /// Limit both decoded samples and the corresponding in-memory preview slots.
 pub const MAX_FRAMES: usize = 128;
@@ -189,7 +192,7 @@ impl Storyboard {
             return None;
         }
         let mut groups = BTreeMap::new();
-        for (index, chapter) in chapters.iter().take(MAX_FRAMES).enumerate() {
+        for (index, chapter) in chapters.iter().take(MAX_PLANNED_CHAPTERS).enumerate() {
             let end = chapters.get(index + 1).map(|next| next.start).or(duration);
             let Some(frame) = frame_index(chapter.start, end, fps) else {
                 continue;
@@ -208,9 +211,6 @@ impl Storyboard {
             {
                 continue;
             }
-            if groups.len() == MAX_SHEETS && !groups.contains_key(&sheet) {
-                break;
-            }
             let page = groups.entry(sheet).or_insert_with(|| Sheet {
                 url: url.to_owned(),
                 cells: Vec::new(),
@@ -225,10 +225,51 @@ impl Storyboard {
         })
     }
 
+    /// Select a bounded, memory-only request for rows intersecting the current
+    /// viewport. Keep nearby cells on the same sheet to avoid downloading the
+    /// same image again after a small scroll. Never expose signed sheet URLs.
+    pub fn visible_chapters(
+        &self,
+        first: f64,
+        last: f64,
+        cached: impl Fn(f64) -> bool,
+    ) -> Option<Self> {
+        let mut sheets = Vec::new();
+        let mut remaining = MAX_FRAMES;
+        for sheet in &self.sheets {
+            let Some(start) = sheet
+                .cells
+                .iter()
+                .position(|&(t, _, _)| first <= t && t <= last && !cached(t))
+            else {
+                continue;
+            };
+            let cells: Vec<_> = sheet.cells[start..]
+                .iter()
+                .filter(|&&(time, _, _)| !cached(time))
+                .take(remaining)
+                .copied()
+                .collect();
+            remaining -= cells.len();
+            sheets.push(Sheet {
+                url: sheet.url.clone(),
+                cells,
+            });
+            if remaining == 0 || sheets.len() == MAX_SHEETS {
+                break;
+            }
+        }
+        (!sheets.is_empty()).then_some(Self {
+            width: self.width,
+            height: self.height,
+            sheets,
+        })
+    }
+
     /// Resume after losing a local replay. Frames retain their original
     /// chapter times, so a complete sheet needs no second request.
     pub fn missing_frames(&self, available: &[ChapterFrame]) -> Option<Self> {
-        let mut pending = self.clone();
+        let mut pending = self.visible_chapters(0.0, f64::INFINITY, |_| false)?;
         pending.sheets.retain_mut(|sheet| {
             sheet
                 .cells
@@ -257,7 +298,11 @@ impl Storyboard {
     /// Native shells can receive the JPEG bytes directly, in batches of one
     /// sheet, without going through the session's JSON / base64 encoding.
     pub fn fetch_jpegs(&self, active: impl Fn() -> bool, publish: impl Fn(Vec<(f64, Vec<u8>)>)) {
-        for sheet in &self.sheets {
+        // Non-scrolling callers retain the original single-request limits.
+        let Some(request) = self.visible_chapters(0.0, f64::INFINITY, |_| false) else {
+            return;
+        };
+        for sheet in &request.sheets {
             if !active() {
                 break;
             }
@@ -314,6 +359,57 @@ mod tests {
         parse_yt_dlp_json(&json.to_string(), "https://youtu.be/0123456789a")
             .unwrap()
             .storyboard
+    }
+
+    #[test]
+    fn scroll_to_chapters_beyond_the_first_sheet_and_frame_budgets() {
+        // Ten chapters per sheet. Chapter 149 is beyond both startup budgets.
+        let entry = serde_json::json!({
+            "id": "0123456789a",
+            "duration": 150,
+            "chapters": (0..150).map(|t| serde_json::json!({"start_time":t})).collect::<Vec<_>>(),
+            "formats": [{
+                "format_id":"sb1","protocol":"mhtml","width":16,"height":8,
+                "rows":1,"columns":10,"fps":1.0,
+                "fragments":(0..15).map(|i| serde_json::json!({
+                    "url": format!("https://i.ytimg.com/sb/0123456789a/M{i}.jpg")
+                })).collect::<Vec<_>>()
+            }]
+        });
+        let board =
+            Storyboard::from_mpv_hook("https://youtu.be/0123456789a", &entry.to_string()).unwrap();
+        let late = board
+            .sheets
+            .iter()
+            .find(|sheet| sheet.cells.iter().any(|cell| cell.0 == 149.0))
+            .expect("scrolling to the last chapter must still have a valid sheet");
+        let initial = board.missing_frames(&[]).unwrap();
+        assert_eq!(initial.sheets.len(), MAX_SHEETS);
+        assert!(
+            initial
+                .sheets
+                .iter()
+                .all(|s| s.cells.iter().all(|c| c.0 < 120.0))
+        );
+        let visible = board
+            .visible_chapters(146.0, 149.0, |t| t == 147.0)
+            .unwrap();
+        assert_eq!(visible.sheets.len(), 1);
+        assert_eq!(visible.sheets[0].url, late.url);
+        assert_eq!(
+            visible.sheets[0].cells,
+            [(146.0, 6, 0), (148.0, 8, 0), (149.0, 9, 0)]
+        );
+        assert!(board.visible_chapters(146.0, 149.0, |_| true).is_none());
+        let image = image::RgbImage::from_pixel(160, 8, image::Rgb([80, 120, 40]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let cropped = visible.split(&visible.sheets[0], bytes.get_ref());
+        assert!(
+            cropped
+                .iter()
+                .any(|(time, jpeg)| *time == 149.0 && !jpeg.is_empty())
+        );
     }
 
     #[test]
