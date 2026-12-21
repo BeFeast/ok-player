@@ -5577,19 +5577,23 @@ mod tests {
                 _ => unreachable!(),
             };
 
+            // Refuse the speculative tail request alone; it always starts here.
+            // A seek below can cut off a read somewhere inside the tail, and the
+            // readahead that continues from there must be served: a refusal of
+            // that one is final, as `non_tail_http_refusal_...` checks.
             let (v_url, _, _, v_ranges, v_stop) = spawn_range_server_with_hook(
                 Arc::clone(&payload),
                 true,
                 Arc::new(AtomicUsize::new(0)),
                 None,
-                move |start| (start >= tail_start).then_some(err_reply),
+                move |start| (start == tail_start).then_some(err_reply),
             );
             let (a_url, _, _, a_ranges, a_stop) = spawn_range_server_with_hook(
                 Arc::clone(&payload),
                 true,
                 Arc::new(AtomicUsize::new(0)),
                 None,
-                move |start| (start >= tail_start).then_some(err_reply),
+                move |start| (start == tail_start).then_some(err_reply),
             );
 
             let mut v_spec = test_spec(v_url, false, false);
@@ -5662,7 +5666,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(s, _)| *s >= tail_start)
+                    .filter(|(s, _)| *s == tail_start)
                     .count(),
                 1,
                 "video tail prewarm must not retry after status {status_code}"
@@ -5672,7 +5676,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(s, _)| *s >= tail_start)
+                    .filter(|(s, _)| *s == tail_start)
                     .count(),
                 1,
                 "audio tail prewarm must not retry after status {status_code}"
