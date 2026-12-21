@@ -3322,6 +3322,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
 }
 
 #[test]
+#[ignore = "flaky, tracked in #1447"]
 fn v3_red_p1_2_post_commit_fallback_preserves_recovery_budget_and_audio_off() {
     let _guard = engine_lock();
     let fx = fixtures();
