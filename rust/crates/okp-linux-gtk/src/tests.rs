@@ -12122,7 +12122,17 @@ fn startup_load_and_state_poll_do_not_block_mpris_on_synchronous_mpv_calls() {
         !poll.contains("mpv.set_subtitle_position("),
         "connect_state_poll must not call synchronous mpv.set_subtitle_position before MPRIS updates"
     );
-    assert!(poll.contains("mpv.set_subtitle_position_async("));
+    assert!(poll.contains("sync_playback_subtitle_position("));
+    let subtitle_sync = bridge
+        .split("fn sync_playback_subtitle_position(")
+        .nth(1)
+        .and_then(|source| source.split("\nfn ").next())
+        .expect("sync_playback_subtitle_position source");
+    assert!(
+        !subtitle_sync.contains("mpv.set_subtitle_position("),
+        "sync_playback_subtitle_position must not call synchronous mpv.set_subtitle_position"
+    );
+    assert!(subtitle_sync.contains("mpv.set_subtitle_position_async("));
 
     // The volume smoke script must keep both Playing and Paused MPRIS assertions
     // and isolate XDG_RUNTIME_DIR in its headless Xvfb sessions.
