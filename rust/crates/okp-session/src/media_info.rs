@@ -20,7 +20,8 @@ pub const NO_STREAMS_MESSAGE: &str = "No stream information available";
 /// Shown in the Stats tab when the engine reported no playback diagnostics.
 pub const NO_STATS_MESSAGE: &str = "No playback diagnostics available";
 
-pub(crate) fn is_address(text: &str) -> bool {
+#[must_use]
+pub fn is_address(text: &str) -> bool {
     let text = text.trim();
     text.contains("://")
         || text.starts_with('/')
@@ -29,7 +30,7 @@ pub(crate) fn is_address(text: &str) -> bool {
             .is_some_and(|(_, query)| query.contains('='))
 }
 
-pub(crate) fn remove_network_addresses(info: &mut MediaInfo) {
+pub fn remove_network_addresses(info: &mut MediaInfo) {
     for section in &mut info.sections {
         section
             .rows
@@ -162,6 +163,18 @@ impl MediaInfoSheet {
             stats_empty,
             clipboard_text,
         }
+    }
+
+    /// The verified public YouTube watch page for this sheet, if any.
+    #[must_use]
+    pub fn verified_youtube(&self) -> Option<&okp_core::youtube_access::YoutubeVideo> {
+        let video = self.youtube.as_ref()?;
+        if self.path.as_deref() != Some(video.page_url.as_str()) {
+            return None;
+        }
+        let canonical =
+            okp_core::youtube_access::YoutubeVideo::from_page(&video.page_url, None, None)?;
+        (canonical.page_url == video.page_url).then_some(video)
     }
 }
 

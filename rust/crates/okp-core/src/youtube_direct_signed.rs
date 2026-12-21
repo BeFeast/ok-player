@@ -1375,8 +1375,8 @@ fn build_resolved_stream(
         original_url,
         Some(video_id),
         parsed.description.as_deref(),
-    );
-    let _ = reply;
+    )
+    .map(|video| video.with_details(crate::youtube_direct::page_details_from_player_reply(reply)));
     ResolvedUrlStream {
         original_url: original_url.to_owned(),
         media_url: video_url,
@@ -2060,6 +2060,68 @@ for line in sys.stdin:
             assert_eq!(parsed[1].expires, Some(1_829_160_000));
             assert!(parsed[1].secure);
             assert!(parsed[1].http_only);
+        }
+
+        #[test]
+        fn build_resolved_stream_populates_youtube_watch_page_details() {
+            let reply = json!({
+                "videoDetails": {
+                    "videoId": "aqz-KE-bpKQ",
+                    "title": "Big Buck Bunny",
+                    "author": "Blender Foundation",
+                    "lengthSeconds": "596",
+                    "viewCount": "1234567",
+                    "keywords": ["animation", "blender"],
+                    "shortDescription": "Open movie\nhttps://peach.blender.org"
+                },
+                "microformat": {
+                    "playerMicroformatRenderer": {
+                        "publishDate": "2026-12-20",
+                        "category": "Film & Animation"
+                    }
+                },
+                "streamingData": {
+                    "adaptiveFormats": [
+                        {
+                            "itag": 137,
+                            "url": "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137&mime=video/mp4",
+                            "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                            "width": 1920,
+                            "height": 1080,
+                            "contentLength": "1000000"
+                        },
+                        {
+                            "itag": 140,
+                            "url": "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&mime=audio/mp4",
+                            "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                            "contentLength": "200000"
+                        }
+                    ]
+                }
+            });
+            let parsed = parse_signed_player_reply(&reply, "aqz-KE-bpKQ", false)
+                .expect("signed reply should parse");
+            let stream = build_resolved_stream(
+                "https://youtu.be/aqz-KE-bpKQ?si=tracker",
+                "aqz-KE-bpKQ",
+                &reply,
+                parsed,
+                "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137".to_owned(),
+                "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140".to_owned(),
+            );
+            let yt = stream
+                .youtube
+                .expect("direct signed stream must carry YoutubeVideo");
+            assert_eq!(yt.page_url, "https://www.youtube.com/watch?v=aqz-KE-bpKQ");
+            assert_eq!(
+                yt.description.as_deref(),
+                Some("Open movie\nhttps://peach.blender.org")
+            );
+            assert_eq!(yt.details.channel.as_deref(), Some("Blender Foundation"));
+            assert_eq!(yt.details.published.as_deref(), Some("2026-12-20"));
+            assert_eq!(yt.details.view_count, Some(1_234_567));
+            assert_eq!(yt.details.categories, vec!["Film & Animation"]);
+            assert_eq!(yt.details.tags, vec!["animation", "blender"]);
         }
     }
 }

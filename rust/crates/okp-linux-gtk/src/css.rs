@@ -3293,7 +3293,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         button.okp-media-info-tab {
-            min-width: 137px;
+            min-width: 108px;
             min-height: 30px;
             padding: 0 8px;
             border: none;
@@ -3419,6 +3419,46 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-size: 12.5px;
         }
 
+        .okp-media-info-about-title {
+            color: @okp_light_text;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
+            font-size: 15px;
+            font-weight: 600;
+        }
+
+        .okp-media-info-about-channel {
+            color: rgba(0, 0, 0, 0.62);
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
+            font-size: 12.5px;
+            font-weight: 500;
+        }
+
+        .okp-media-info-about-link-row {
+            margin-top: 4px;
+        }
+
+        .okp-media-info-about-link {
+            color: @okp_light_link;
+            font-family: 'JetBrains Mono', 'Cascadia Mono', monospace;
+            font-size: 11.5px;
+        }
+
+        .okp-media-info-about-description {
+            color: @okp_light_text;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
+            font-size: 12.5px;
+            line-height: 1.45;
+        }
+
+        .okp-media-info-chip {
+            padding: 3px 9px;
+            border-radius: 999px;
+            background: rgba(0, 0, 0, 0.06);
+            color: @okp_light_text;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
+            font-size: 11.5px;
+        }
+
         .okp-media-info-footer {
             padding: 12px 20px;
             border-top: 1px solid rgba(0, 0, 0, 0.07);
@@ -3429,6 +3469,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-size: 11px;
         }
 
+        button.okp-media-info-open-browser,
+        button.okp-media-info-copy-link,
         button.okp-media-info-copy,
         button.okp-media-info-done {
             min-height: 32px;
@@ -3440,12 +3482,22 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
+        button.okp-media-info-copy-link {
+            min-height: 26px;
+            padding: 0 10px;
+            font-size: 11px;
+        }
+
+        button.okp-media-info-open-browser,
+        button.okp-media-info-copy-link,
         button.okp-media-info-copy {
             border: 1px solid rgba(0, 0, 0, 0.08);
             background: rgba(0, 0, 0, 0.05);
             color: @okp_light_text;
         }
 
+        button.okp-media-info-open-browser:hover,
+        button.okp-media-info-copy-link:hover,
         button.okp-media-info-copy:hover {
             background: rgba(0, 0, 0, 0.08);
         }
@@ -3465,6 +3517,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         button.okp-media-info-close:focus-visible,
         button.okp-media-info-tab:focus-visible,
+        button.okp-media-info-open-browser:focus-visible,
+        button.okp-media-info-copy-link:focus-visible,
         button.okp-media-info-copy:focus-visible,
         button.okp-media-info-done:focus-visible {
             outline: none;
@@ -3485,12 +3539,18 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         window.okp-media-info-window.is-dark .okp-media-info-title,
+        window.okp-media-info-window.is-dark .okp-media-info-about-title,
+        window.okp-media-info-window.is-dark .okp-media-info-about-description,
+        window.okp-media-info-window.is-dark .okp-media-info-chip,
         window.okp-media-info-window.is-dark .okp-info-value,
+        window.okp-media-info-window.is-dark button.okp-media-info-open-browser,
+        window.okp-media-info-window.is-dark button.okp-media-info-copy-link,
         window.okp-media-info-window.is-dark button.okp-media-info-copy {
             color: rgba(255, 255, 255, 0.94);
         }
 
         window.okp-media-info-window.is-dark .okp-media-info-subtitle,
+        window.okp-media-info-window.is-dark .okp-media-info-about-channel,
         window.okp-media-info-window.is-dark .okp-media-info-path,
         window.okp-media-info-window.is-dark .okp-info-label,
         window.okp-media-info-window.is-dark .okp-info-track-kind,
@@ -3499,7 +3559,10 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         window.okp-media-info-window.is-dark .okp-media-info-tab-strip,
+        window.okp-media-info-window.is-dark .okp-media-info-chip,
         window.okp-media-info-window.is-dark button.okp-media-info-close,
+        window.okp-media-info-window.is-dark button.okp-media-info-open-browser,
+        window.okp-media-info-window.is-dark button.okp-media-info-copy-link,
         window.okp-media-info-window.is-dark button.okp-media-info-copy {
             background: rgba(255, 255, 255, 0.07);
             border-color: rgba(255, 255, 255, 0.08);
@@ -3517,6 +3580,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         window.okp-media-info-window.is-dark button.okp-media-info-tab.is-active,
+        window.okp-media-info-window.is-dark .okp-media-info-about-link,
         window.okp-media-info-window.is-dark .okp-info-section-title,
         window.okp-media-info-window.is-dark .okp-info-row.is-highlight .okp-info-value,
         window.okp-media-info-window.is-dark .okp-info-track-current {
@@ -3531,7 +3595,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-media-info-window.is-high-contrast .okp-media-info-stack,
         window.okp-media-info-window.is-high-contrast .okp-media-info-scroller,
         window.okp-media-info-window.is-high-contrast .okp-media-info-scroller > viewport,
-        window.okp-media-info-window.is-high-contrast .okp-info-section {
+        window.okp-media-info-window.is-high-contrast .okp-info-section,
+        window.okp-media-info-window.is-high-contrast .okp-media-info-chip {
             background: #000000;
             border-color: #ffffff;
             color: #ffffff;
@@ -3539,6 +3604,10 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         window.okp-media-info-window.is-high-contrast .okp-media-info-title,
         window.okp-media-info-window.is-high-contrast .okp-media-info-subtitle,
+        window.okp-media-info-window.is-high-contrast .okp-media-info-about-title,
+        window.okp-media-info-window.is-high-contrast .okp-media-info-about-channel,
+        window.okp-media-info-window.is-high-contrast .okp-media-info-about-link,
+        window.okp-media-info-window.is-high-contrast .okp-media-info-about-description,
         window.okp-media-info-window.is-high-contrast .okp-media-info-path,
         window.okp-media-info-window.is-high-contrast .okp-info-label,
         window.okp-media-info-window.is-high-contrast .okp-info-value,
@@ -3546,6 +3615,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-media-info-window.is-high-contrast .okp-info-track-kind,
         window.okp-media-info-window.is-high-contrast .okp-media-info-empty,
         window.okp-media-info-window.is-high-contrast button.okp-media-info-tab,
+        window.okp-media-info-window.is-high-contrast button.okp-media-info-open-browser,
+        window.okp-media-info-window.is-high-contrast button.okp-media-info-copy-link,
         window.okp-media-info-window.is-high-contrast button.okp-media-info-copy,
         window.okp-media-info-window.is-high-contrast button.okp-media-info-close {
             color: #ffffff;
