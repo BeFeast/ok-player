@@ -162,7 +162,7 @@ final class SessionProtocolTests: XCTestCase {
         "clip_export/reply-cancelling.json": .clipExport(result: .cancelling(jobId: 1)),
         "clip_export/reply-dismissed.json": .clipExport(result: .dismissed),
         "clip_export/reply-rejected.json": .clipExport(result: .rejected(
-            reason: "Network streams cannot be exported as clips. Open a local file instead."
+            reason: "Live streams cannot be exported as clips: they have no fixed timeline to cut from."
         )),
     ]
 

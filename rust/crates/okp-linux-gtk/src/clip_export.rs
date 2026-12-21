@@ -91,6 +91,7 @@ pub(crate) fn clip_export_source(state: &PlayerState) -> ClipExportSource {
         duration: playback.as_ref().and_then(|playback| playback.duration),
         position: playback.as_ref().and_then(|playback| playback.time_pos),
         title: has_media.then(|| current_media_title(state)),
+        network: None,
     }
 }
 
@@ -806,14 +807,29 @@ mod tests {
             ),
             ClipExportActionResult::Configured {}
         );
-        let online = ClipExportSource {
+        // A direct media URL is read over HTTP(S); a site page needs a
+        // replay copy this shell does not describe, and says so.
+        let direct = ClipExportSource {
             url: Some("https://example.test/v.mp4".to_owned()),
             loaded: true,
             duration: Some(30.0),
             ..ClipExportSource::default()
         };
         let view = runtime.view(
-            &online,
+            &direct,
+            AbLoopPoints::default(),
+            Some("00:02"),
+            Some("00:05"),
+            ClipExportFormat::VideoClip,
+        );
+        assert!(view.source_eligible, "{:?}", view.source_reason);
+        assert!(view.range_ready);
+        let page = ClipExportSource {
+            url: Some("https://example.test/watch?v=demo".to_owned()),
+            ..direct
+        };
+        let view = runtime.view(
+            &page,
             AbLoopPoints::default(),
             Some("00:02"),
             Some("00:05"),
@@ -821,7 +837,10 @@ mod tests {
         );
         assert!(!view.source_eligible);
         assert!(!view.range_ready);
-        assert!(view.source_reason.is_some());
+        assert_eq!(
+            view.source_reason.as_deref(),
+            Some(okp_core::clip_export::NetworkClipBlock::ReplayCopyUnavailable.reason())
+        );
 
         let local = ClipExportSource {
             local_path: Some(PathBuf::from("/media/Demo Clip.mkv")),

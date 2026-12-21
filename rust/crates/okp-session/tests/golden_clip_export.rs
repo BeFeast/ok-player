@@ -116,8 +116,9 @@ fn every_clip_export_command_and_reply_matches_its_fixture() {
     golden(
         "reply-rejected.json",
         reply(ClipExportActionResult::Rejected {
-            reason: "Network streams cannot be exported as clips. Open a local file instead."
-                .to_owned(),
+            reason:
+                "Live streams cannot be exported as clips: they have no fixed timeline to cut from."
+                    .to_owned(),
         }),
     );
 }

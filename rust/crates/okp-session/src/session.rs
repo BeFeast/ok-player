@@ -56,7 +56,8 @@ use crate::chapters::{
     self, ChapterDetector, ChaptersAction, ChaptersActionResult, ChaptersView, DetectOutcome,
 };
 use crate::clip_export::{
-    ClipExportAction, ClipExportActionResult, ClipExportSource, SessionClipExport,
+    ClipExportAction, ClipExportActionResult, ClipExportSource, NetworkClipFacts, ReplayCopyState,
+    SessionClipExport,
 };
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
@@ -1800,7 +1801,7 @@ impl Session {
                 view: state
                     .clip_export
                     .view(
-                        &ClipExportSource::from_snapshot(snapshot),
+                        &state.clip_export_source(snapshot),
                         state.ab_loop,
                         start_text.as_deref(),
                         end_text.as_deref(),
@@ -3971,7 +3972,7 @@ impl State {
                     _ => crate::clip_export::ClipExportAudio::Original,
                 };
                 let res = self.clip_export.start_with_audio(
-                    &ClipExportSource::from_snapshot(&snapshot),
+                    &self.clip_export_source(&snapshot),
                     *start_seconds,
                     *end_seconds,
                     *format,
@@ -3985,7 +3986,7 @@ impl State {
             }
             ClipExportAction::Render(request) => {
                 let res = self.clip_export.render(
-                    &ClipExportSource::from_snapshot(&snapshot),
+                    &self.clip_export_source(&snapshot),
                     self.source_generation,
                     request,
                 );
@@ -4273,6 +4274,48 @@ impl State {
             self.video_transform,
             self.explicit_audio_off_active(),
         )
+    }
+
+    /// The loaded media as clip export sees it, with what only the session
+    /// knows about an online source: live, account playback, and its replay copy.
+    fn clip_export_source(&self, snapshot: &SessionSnapshot) -> ClipExportSource {
+        let mut source = ClipExportSource::from_snapshot(snapshot);
+        let Some(url) = source.url.as_deref() else {
+            return source;
+        };
+        let private = self.history.is_private() || self.replay_cache.is_private();
+        // The same copy chapter frames may decode: never across a Private
+        // Session, and an isolated guest queue only reuses its own load's copy.
+        let replay_copy = if private || self.resolved_is_live || !self.replay_cache.is_enabled() {
+            None
+        } else if self.playlist.is_guest() {
+            self.public_chapter_replay
+                .clone()
+                .filter(|path| path.is_file())
+        } else {
+            self.current_public_replay()
+        };
+        let key = okp_core::replay_cache::replay_source_key(url);
+        let replay = if private {
+            ReplayCopyState::Private
+        } else if !self.replay_cache.is_enabled() {
+            ReplayCopyState::Disabled
+        } else if self
+            .replay_cache
+            .armed_url()
+            .is_some_and(|armed| okp_core::replay_cache::replay_source_key(armed) == key)
+        {
+            ReplayCopyState::Saving
+        } else {
+            ReplayCopyState::Unavailable
+        };
+        source.network = Some(NetworkClipFacts {
+            live: self.resolved_is_live,
+            account: self.url_resolver.account_open(url),
+            replay_copy,
+            replay,
+        });
+        source
     }
 
     fn current_public_replay(&self) -> Option<PathBuf> {

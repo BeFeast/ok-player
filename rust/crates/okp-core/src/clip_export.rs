@@ -240,15 +240,209 @@ pub fn clip_export_eligibility(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClipExportSourceKind {
     None,
-    Local { duration_seconds: Option<f64> },
-    Network,
+    /// FFmpeg reads a local file: the opened file, a staged Jellyfin excerpt,
+    /// or the replay copy of an online video.
+    Local {
+        duration_seconds: Option<f64>,
+    },
+    /// FFmpeg reads the selected range from a direct HTTP(S) media URL.
+    Stream {
+        duration_seconds: Option<f64>,
+    },
+    /// An online source clip export cannot read, and why.
+    Network(NetworkClipBlock),
+}
+
+/// Why clip export cannot read the open network stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkClipBlock {
+    /// A live or unseekable stream: it has no fixed timeline to cut from.
+    Live,
+    /// A protocol other than HTTP(S), such as RTSP, RTMP, SRT or SMB.
+    UnsupportedProtocol,
+    /// The address carries a user name or password. FFmpeg would receive it
+    /// on its command line, where other processes can read it.
+    EmbeddedCredentials,
+    /// Playback uses the signed-in account; only public videos are exported.
+    AccountStream,
+    /// A site page (YouTube and similar) has no replay copy in a Private Session.
+    PrivateSession,
+    /// A site page has no replay copy because the Replay Cache is off.
+    ReplayCacheOff,
+    /// The replay copy of this site page is still being saved.
+    AwaitingReplayCopy,
+    /// No replay copy exists for this site page and none is being saved.
+    ReplayCopyUnavailable,
+}
+
+impl NetworkClipBlock {
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Live => {
+                "Live streams cannot be exported as clips: they have no fixed timeline to cut from."
+            }
+            Self::UnsupportedProtocol => {
+                "Clip export reads HTTP and HTTPS streams only. This stream uses another protocol."
+            }
+            Self::EmbeddedCredentials => {
+                "This stream address contains a user name or password, so clip export does not read it."
+            }
+            Self::AccountStream => {
+                "This video plays through your signed-in account. Clip export reads public videos only."
+            }
+            Self::PrivateSession => {
+                "Clips from this site are cut from its replay copy, which a Private Session does not keep."
+            }
+            Self::ReplayCacheOff => {
+                "Clips from this site are cut from its replay copy. Turn on Replay Cache in Settings and reopen the video."
+            }
+            Self::AwaitingReplayCopy => {
+                "Clips from this site are cut from its replay copy, which is still being saved. Try again when it finishes."
+            }
+            Self::ReplayCopyUnavailable => {
+                "Clips from this site are cut from its replay copy, and none could be saved for this video."
+            }
+        }
+    }
+}
+
+/// What the session knows about the open online source, beyond its URL.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkClipFacts {
+    /// The resolver reported a live stream.
+    pub live: bool,
+    /// The stream plays through the signed-in account.
+    pub account: bool,
+    /// A verified local replay copy of this source.
+    pub replay_copy: Option<PathBuf>,
+    /// Why no replay copy exists yet, when there is none.
+    pub replay: ReplayCopyState,
+}
+
+/// Replay Cache state for an online source that has no replay copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReplayCopyState {
+    #[default]
+    Unavailable,
+    Private,
+    Disabled,
+    Saving,
+}
+
+/// How clip export reads an online source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkClipAccess {
+    /// Cut from the local replay copy; no network access.
+    ReplayCopy(PathBuf),
+    /// FFmpeg reads the selected range from this direct media URL.
+    Stream(String),
+    Blocked(NetworkClipBlock),
+}
+
+/// Decide how clip export can read the online source at `url`. No I/O.
+///
+/// A replay copy wins over the network. A direct media URL (its last path
+/// segment names a media file) is read over HTTP(S). A site page such as a
+/// YouTube watch URL is only cut from its replay copy: its playback URLs are
+/// signed, short-lived and belong to the resolver.
+#[must_use]
+pub fn network_clip_access(url: &str, facts: &NetworkClipFacts) -> NetworkClipAccess {
+    if facts.live {
+        return NetworkClipAccess::Blocked(NetworkClipBlock::Live);
+    }
+    if let Some(copy) = facts.replay_copy.clone() {
+        return NetworkClipAccess::ReplayCopy(copy);
+    }
+    if facts.account {
+        return NetworkClipAccess::Blocked(NetworkClipBlock::AccountStream);
+    }
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return NetworkClipAccess::Blocked(NetworkClipBlock::UnsupportedProtocol);
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return NetworkClipAccess::Blocked(NetworkClipBlock::UnsupportedProtocol);
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return NetworkClipAccess::Blocked(NetworkClipBlock::EmbeddedCredentials);
+    }
+    if url != url.trim() || url.chars().any(char::is_whitespace) || authority.is_empty() {
+        return NetworkClipAccess::Blocked(NetworkClipBlock::UnsupportedProtocol);
+    }
+    if crate::media_formats::is_direct_media_url(url) {
+        return NetworkClipAccess::Stream(url.to_owned());
+    }
+    NetworkClipAccess::Blocked(match facts.replay {
+        ReplayCopyState::Private => NetworkClipBlock::PrivateSession,
+        ReplayCopyState::Disabled => NetworkClipBlock::ReplayCacheOff,
+        ReplayCopyState::Saving => NetworkClipBlock::AwaitingReplayCopy,
+        ReplayCopyState::Unavailable => NetworkClipBlock::ReplayCopyUnavailable,
+    })
+}
+
+/// Protocols FFmpeg may use while reading a direct media URL. `file`, `pipe`,
+/// `concat` and every other local or nested protocol stay closed.
+pub const STREAM_PROTOCOL_WHITELIST: &str = "http,https,tcp,tls,crypto";
+/// Give up on a stalled stream read instead of hanging the export (µs).
+const STREAM_READ_TIMEOUT_MICROS: &str = "30000000";
+
+/// Point an FFmpeg/ffprobe argument vector built for a local input at `url`,
+/// limited to HTTP(S) and bounded by a read timeout.
+#[must_use]
+pub fn stream_input_args(mut args: Vec<String>, url: &str) -> Vec<String> {
+    let Some(input) = args.iter().position(|arg| arg == "-i") else {
+        return args;
+    };
+    if let Some(value) = args.get_mut(input + 1) {
+        url.clone_into(value);
+    }
+    args.splice(
+        input..input,
+        [
+            "-protocol_whitelist",
+            STREAM_PROTOCOL_WHITELIST,
+            "-rw_timeout",
+            STREAM_READ_TIMEOUT_MICROS,
+        ]
+        .map(str::to_owned),
+    );
+    args
+}
+
+/// Remove the stream address from an FFmpeg diagnostic before it reaches the
+/// UI: signed query strings and tokens must not be shown or copied.
+#[must_use]
+pub fn redact_stream_failure(message: &str, url: &str) -> String {
+    let message = if url.is_empty() {
+        message.to_owned()
+    } else {
+        message.replace(url, "the stream")
+    };
+    // FFmpeg also names redirect targets and segment URLs. Any word that
+    // looks like an address goes, keeping only a trailing separator.
+    message
+        .split(' ')
+        .map(|word| {
+            if !word.contains("://") {
+                return word.to_owned();
+            }
+            let suffix = if word.ends_with(':') || word.ends_with(',') {
+                &word[word.len() - 1..]
+            } else {
+                ""
+            };
+            format!("the stream{suffix}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Source-level eligibility independent of a particular start/end selection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClipExportSourceEligibility {
     NoMedia,
-    UnsupportedNetworkSource,
+    UnsupportedNetworkSource(NetworkClipBlock),
     UnknownDuration,
     SourceTooShort {
         duration_seconds: f64,
@@ -280,11 +474,8 @@ impl ClipExportSourceEligibility {
     #[must_use]
     pub fn reason(self) -> Option<String> {
         match self {
-            Self::NoMedia => Some("Open a local media file to export a clip.".to_owned()),
-            Self::UnsupportedNetworkSource => Some(
-                "Network streams cannot be exported as clips. Open a local file instead."
-                    .to_owned(),
-            ),
+            Self::NoMedia => Some("Open a video or audio file to export a clip.".to_owned()),
+            Self::UnsupportedNetworkSource(block) => Some(block.reason().to_owned()),
             Self::UnknownDuration => {
                 Some("Cannot export a clip from media with an unknown duration.".to_owned())
             }
@@ -309,10 +500,11 @@ pub fn evaluate_source_eligibility(
 ) -> ClipExportSourceEligibility {
     let duration_seconds = match source {
         ClipExportSourceKind::None => return ClipExportSourceEligibility::NoMedia,
-        ClipExportSourceKind::Network => {
-            return ClipExportSourceEligibility::UnsupportedNetworkSource;
+        ClipExportSourceKind::Network(block) => {
+            return ClipExportSourceEligibility::UnsupportedNetworkSource(block);
         }
-        ClipExportSourceKind::Local { duration_seconds } => duration_seconds,
+        ClipExportSourceKind::Local { duration_seconds }
+        | ClipExportSourceKind::Stream { duration_seconds } => duration_seconds,
     };
 
     let Some(duration_seconds) = duration_seconds.filter(|value| value.is_finite() && *value > 0.0)
@@ -1256,12 +1448,42 @@ mod tests {
     #[test]
     fn source_eligibility_explains_network_unknown_short_and_missing_ffmpeg() {
         let net = evaluate_source_eligibility(
-            ClipExportSourceKind::Network,
+            ClipExportSourceKind::Network(NetworkClipBlock::Live),
             ClipExportTooling::Available,
             LIMITS,
         );
-        assert_eq!(net, ClipExportSourceEligibility::UnsupportedNetworkSource);
-        assert!(net.reason().unwrap().contains("Network streams"));
+        assert_eq!(
+            net,
+            ClipExportSourceEligibility::UnsupportedNetworkSource(NetworkClipBlock::Live)
+        );
+        assert_eq!(
+            net.reason().as_deref(),
+            Some(NetworkClipBlock::Live.reason())
+        );
+
+        let stream = evaluate_source_eligibility(
+            ClipExportSourceKind::Stream {
+                duration_seconds: Some(42.0),
+            },
+            ClipExportTooling::Available,
+            LIMITS,
+        );
+        assert_eq!(
+            stream,
+            ClipExportSourceEligibility::Eligible {
+                duration_seconds: 42.0
+            }
+        );
+        assert_eq!(
+            evaluate_source_eligibility(
+                ClipExportSourceKind::Stream {
+                    duration_seconds: Some(42.0)
+                },
+                ClipExportTooling::MissingFfmpeg,
+                LIMITS,
+            ),
+            ClipExportSourceEligibility::MissingTooling
+        );
 
         let unknown = evaluate_source_eligibility(
             ClipExportSourceKind::Local {
@@ -1304,6 +1526,158 @@ mod tests {
         );
         assert!(ok.is_eligible());
         assert_eq!(ok.reason(), None);
+    }
+
+    #[test]
+    fn network_access_prefers_the_replay_copy_reads_direct_urls_and_explains_the_rest() {
+        let public = NetworkClipFacts::default();
+        let direct = "https://media.example.test/films/Demo%20Clip.MP4?token=abc";
+        assert_eq!(
+            network_clip_access(direct, &public),
+            NetworkClipAccess::Stream(direct.to_owned())
+        );
+        assert_eq!(
+            network_clip_access("http://media.example.test/a/b.mkv", &public),
+            NetworkClipAccess::Stream("http://media.example.test/a/b.mkv".to_owned())
+        );
+
+        let copy = PathBuf::from("replay/abc.mp4");
+        let cached = NetworkClipFacts {
+            replay_copy: Some(copy.clone()),
+            ..NetworkClipFacts::default()
+        };
+        let page = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        assert_eq!(
+            network_clip_access(page, &cached),
+            NetworkClipAccess::ReplayCopy(copy.clone())
+        );
+        assert_eq!(
+            network_clip_access(direct, &cached),
+            NetworkClipAccess::ReplayCopy(copy)
+        );
+
+        let blocked = |url: &str, facts: NetworkClipFacts| match network_clip_access(url, &facts) {
+            NetworkClipAccess::Blocked(block) => block,
+            other => panic!("{url} should be blocked, got {other:?}"),
+        };
+        let live = NetworkClipFacts {
+            live: true,
+            replay_copy: Some(PathBuf::from("stale.mp4")),
+            ..NetworkClipFacts::default()
+        };
+        assert_eq!(blocked(direct, live), NetworkClipBlock::Live);
+        let account = NetworkClipFacts {
+            account: true,
+            ..NetworkClipFacts::default()
+        };
+        assert_eq!(blocked(page, account), NetworkClipBlock::AccountStream);
+        for url in [
+            "rtsp://camera.example.test/live.mp4",
+            "smb://nas/share/movie.mkv",
+            "okp-internal",
+        ] {
+            assert_eq!(
+                blocked(url, NetworkClipFacts::default()),
+                NetworkClipBlock::UnsupportedProtocol,
+                "{url}"
+            );
+        }
+        assert_eq!(
+            blocked(
+                "https://user:secret@media.example.test/a.mp4",
+                NetworkClipFacts::default()
+            ),
+            NetworkClipBlock::EmbeddedCredentials
+        );
+        for (state, block) in [
+            (ReplayCopyState::Private, NetworkClipBlock::PrivateSession),
+            (ReplayCopyState::Disabled, NetworkClipBlock::ReplayCacheOff),
+            (
+                ReplayCopyState::Saving,
+                NetworkClipBlock::AwaitingReplayCopy,
+            ),
+            (
+                ReplayCopyState::Unavailable,
+                NetworkClipBlock::ReplayCopyUnavailable,
+            ),
+        ] {
+            let facts = NetworkClipFacts {
+                replay: state,
+                ..NetworkClipFacts::default()
+            };
+            assert_eq!(blocked(page, facts), block);
+        }
+
+        // Every explanation is specific; none is the old blanket refusal.
+        let reasons: std::collections::HashSet<_> = [
+            NetworkClipBlock::Live,
+            NetworkClipBlock::UnsupportedProtocol,
+            NetworkClipBlock::EmbeddedCredentials,
+            NetworkClipBlock::AccountStream,
+            NetworkClipBlock::PrivateSession,
+            NetworkClipBlock::ReplayCacheOff,
+            NetworkClipBlock::AwaitingReplayCopy,
+            NetworkClipBlock::ReplayCopyUnavailable,
+        ]
+        .map(NetworkClipBlock::reason)
+        .into_iter()
+        .collect();
+        assert_eq!(reasons.len(), 8);
+    }
+
+    #[test]
+    fn stream_input_reads_only_http_with_a_timeout_and_failures_hide_the_address() {
+        let selection = ClipExportSelection {
+            start_seconds: 2.0,
+            end_seconds: 5.0,
+        };
+        let url = "https://cdn.example.test/v.mp4?sig=SECRET";
+        let args = stream_input_args(
+            build_encode_args(
+                Path::new("placeholder"),
+                selection,
+                ClipExportFormat::VideoClip,
+                Path::new("out.partial.mp4"),
+            ),
+            url,
+        );
+        let input = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[input + 1], url);
+        assert!(!args.iter().any(|a| a == "placeholder"));
+        let whitelist = args
+            .iter()
+            .position(|a| a == "-protocol_whitelist")
+            .unwrap();
+        assert!(whitelist < input);
+        assert_eq!(args[whitelist + 1], "http,https,tcp,tls,crypto");
+        let timeout = args.iter().position(|a| a == "-rw_timeout").unwrap();
+        assert!(timeout < input);
+        // Seeking stays an input option, so FFmpeg requests the range, not the whole file.
+        let seek = args.iter().position(|a| a == "-ss").unwrap();
+        assert!(seek < input);
+        assert_eq!(args.last().map(String::as_str), Some("out.partial.mp4"));
+
+        let probe = stream_input_args(build_color_probe_args(Path::new("placeholder")), url);
+        assert_eq!(
+            probe[probe.iter().position(|a| a == "-i").unwrap() + 1],
+            url
+        );
+
+        assert_eq!(
+            redact_stream_failure(&format!("{url}: Server returned 403 Forbidden"), url),
+            "the stream: Server returned 403 Forbidden"
+        );
+        assert_eq!(
+            redact_stream_failure(
+                "Redirecting to HTTPS://other.example.test/x?token=t, failed",
+                url
+            ),
+            "Redirecting to the stream, failed"
+        );
+        assert_eq!(
+            redact_stream_failure("Invalid data found when processing input", url),
+            "Invalid data found when processing input"
+        );
     }
 
     #[test]

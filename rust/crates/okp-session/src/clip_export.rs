@@ -25,8 +25,11 @@ use okp_core::ab_loop::AbLoopPoints;
 use okp_core::clip_export::{
     self, ClipExportFormat, ClipExportLimits, ClipExportSelection, ClipExportSourceEligibility,
     ClipExportSourceKind, ClipExportTooling, ClipExporterConfig, ClipExporterMode,
+    NetworkClipAccess, NetworkClipBlock,
 };
-pub use okp_core::clip_export::{ClipEdits, ClipExportAudio, ClipFrameSteps};
+pub use okp_core::clip_export::{
+    ClipEdits, ClipExportAudio, ClipFrameSteps, NetworkClipFacts, ReplayCopyState,
+};
 use okp_core::jellyfin::{self, ClipSource};
 use serde::{Deserialize, Serialize};
 use tempfile::TempPath;
@@ -228,6 +231,9 @@ pub struct ClipExportSource {
     pub position: Option<f64>,
     /// The title the player shows, if any; the file name stands in otherwise.
     pub title: Option<String>,
+    /// What the player knows about an online source. `None` describes a public
+    /// stream with no replay copy, which is all a shell without one can say.
+    pub network: Option<NetworkClipFacts>,
 }
 
 impl ClipExportSource {
@@ -252,7 +258,27 @@ impl ClipExportSource {
             duration: snapshot.duration,
             position: snapshot.time_pos,
             title: snapshot.title.clone(),
+            network: None,
         }
+    }
+
+    /// How clip export reads this online source; `None` for local media and
+    /// Jellyfin, which have their own readers.
+    #[must_use]
+    pub fn network_access(&self) -> Option<NetworkClipAccess> {
+        if self.local_path.is_some() {
+            return None;
+        }
+        let url = self.url.as_deref()?;
+        if jellyfin::is_direct_play(url) {
+            return None;
+        }
+        Some(clip_export::network_clip_access(
+            url,
+            self.network
+                .as_ref()
+                .unwrap_or(&NetworkClipFacts::default()),
+        ))
     }
 }
 
@@ -490,7 +516,7 @@ impl SessionClipExport {
             source_eligible: source_eligibility.is_eligible(),
             source_reason: if matches!(
                 source_eligibility,
-                ClipExportSourceEligibility::UnsupportedNetworkSource
+                ClipExportSourceEligibility::UnsupportedNetworkSource(_)
             ) && source.url.as_deref().is_some_and(jellyfin::is_direct_play)
             {
                 source
@@ -655,10 +681,27 @@ impl SessionClipExport {
             };
         };
 
-        // Only pass a local path to FFmpeg. Even a comparison has its own
-        // temporary file and never consumes the playback reader's cursor.
+        // Only pass a local path or a direct HTTP(S) media URL to FFmpeg. Even a
+        // comparison has its own temporary file and never consumes the playback
+        // reader's cursor.
+        let mut stream = None;
         let (source_path, remote) = if let Some(path) = source.local_path.clone() {
             (path, None)
+        } else if let Some(access) = source.network_access() {
+            match access {
+                NetworkClipAccess::ReplayCopy(path) => (path, None),
+                NetworkClipAccess::Stream(url) => {
+                    stream = Some(url);
+                    // FFmpeg's input is replaced with the URL; this only names
+                    // something that can never equal a destination.
+                    (PathBuf::from("network-stream"), None)
+                }
+                NetworkClipAccess::Blocked(block) => {
+                    return ClipExportActionResult::Rejected {
+                        reason: block.reason().into(),
+                    };
+                }
+            }
         } else {
             let Some(movie) = source.url.as_deref().and_then(ClipSource::current) else {
                 return ClipExportActionResult::Rejected {
@@ -707,6 +750,7 @@ impl SessionClipExport {
         let plan = ExportPlan {
             source: source_path,
             remote,
+            stream,
             transport_origin: None,
             selection,
             format,
@@ -958,6 +1002,31 @@ impl Drop for SessionClipExport {
 }
 
 fn source_kind_for(source: &ClipExportSource) -> ClipExportSourceKind {
+    let loaded_duration = || {
+        source
+            .loaded
+            .then_some(source.duration)
+            .flatten()
+            .filter(|value| value.is_finite() && *value > 0.0)
+    };
+    match source.network_access() {
+        None => {}
+        // A stream the engine plays without a length is live or unseekable.
+        Some(NetworkClipAccess::Stream(_)) if source.loaded && loaded_duration().is_none() => {
+            return ClipExportSourceKind::Network(NetworkClipBlock::Live);
+        }
+        Some(NetworkClipAccess::Stream(_)) => {
+            return ClipExportSourceKind::Stream {
+                duration_seconds: loaded_duration(),
+            };
+        }
+        Some(NetworkClipAccess::ReplayCopy(_)) => {
+            return ClipExportSourceKind::Local {
+                duration_seconds: loaded_duration(),
+            };
+        }
+        Some(NetworkClipAccess::Blocked(block)) => return ClipExportSourceKind::Network(block),
+    }
     if source.local_path.is_some()
         || source
             .url
@@ -974,7 +1043,8 @@ fn source_kind_for(source: &ClipExportSource) -> ClipExportSourceKind {
         };
         ClipExportSourceKind::Local { duration_seconds }
     } else if source.url.is_some() {
-        ClipExportSourceKind::Network
+        // A Jellyfin location without a live grant; the view explains it.
+        ClipExportSourceKind::Network(NetworkClipBlock::UnsupportedProtocol)
     } else {
         ClipExportSourceKind::None
     }
@@ -1016,6 +1086,8 @@ fn strip_extension(title: &str) -> String {
 struct ExportPlan {
     source: PathBuf,
     remote: Option<(ClipSource, tempfile::NamedTempFile)>,
+    /// A direct HTTP(S) media URL FFmpeg reads in place of `source`.
+    stream: Option<String>,
     transport_origin: Option<f64>,
     selection: ClipExportSelection,
     format: ClipExportFormat,
@@ -1031,6 +1103,9 @@ impl ExportPlan {
     }
 
     fn local_input(&self, mut args: Vec<String>) -> Vec<String> {
+        if let Some(url) = &self.stream {
+            return clip_export::stream_input_args(args, url);
+        }
         if let Some((movie, _)) = &self.remote {
             if let Some(origin) = self.transport_origin {
                 // A truncated transport excerpt must not silently export an
@@ -1060,7 +1135,27 @@ impl ExportPlan {
         args
     }
 
+    /// FFmpeg diagnostics name the URL they failed on. Keep a signed or
+    /// tokenised stream address out of the job view.
+    fn redact(&self, error: WorkerError) -> WorkerError {
+        match (error, &self.stream) {
+            (WorkerError::Failed(message), Some(url)) => {
+                WorkerError::Failed(clip_export::redact_stream_failure(&message, url))
+            }
+            (other, _) => other,
+        }
+    }
+
     fn input_color(
+        &self,
+        ffmpeg: &Path,
+        control: &Arc<ExportControl>,
+    ) -> Result<Option<clip_export::ClipInputColor>, WorkerError> {
+        self.probe_input_color(ffmpeg, control)
+            .map_err(|error| self.redact(error))
+    }
+
+    fn probe_input_color(
         &self,
         ffmpeg: &Path,
         control: &Arc<ExportControl>,
@@ -1158,6 +1253,19 @@ impl ExportPlan {
     }
 
     fn encode(
+        &self,
+        input: Option<clip_export::ClipInputColor>,
+        ffmpeg: &Path,
+        staged: &Path,
+        preview: bool,
+        control: &Arc<ExportControl>,
+        on_progress: impl FnMut(Option<f64>, Option<u8>) + Send + 'static,
+    ) -> Result<(), WorkerError> {
+        self.encode_input(input, ffmpeg, staged, preview, control, on_progress)
+            .map_err(|error| self.redact(error))
+    }
+
+    fn encode_input(
         &self,
         input: Option<clip_export::ClipInputColor>,
         ffmpeg: &Path,

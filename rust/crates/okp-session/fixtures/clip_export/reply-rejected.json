@@ -4,7 +4,7 @@
     "clip_export": {
       "result": {
         "rejected": {
-          "reason": "Network streams cannot be exported as clips. Open a local file instead."
+          "reason": "Live streams cannot be exported as clips: they have no fixed timeline to cut from."
         }
       }
     }

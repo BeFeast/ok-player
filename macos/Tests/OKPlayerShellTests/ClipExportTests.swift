@@ -171,12 +171,12 @@ final class ClipExportTests: XCTestCase {
         _ = NSApplication.shared
         var current = ClipExportView(
             sourceEligible: false,
-            sourceReason: "Network streams cannot be exported as clips. Open a local file instead.",
+            sourceReason: "Live streams cannot be exported as clips: they have no fixed timeline to cut from.",
             ffmpegAvailable: true,
             sourceTitle: "stream.mp4",
             sourceDuration: 18.0,
             rangeReady: false,
-            rangeReason: "Network streams cannot be exported as clips. Open a local file instead.",
+            rangeReason: "Live streams cannot be exported as clips: they have no fixed timeline to cut from.",
             suggestedFilename: "stream.mp4",
             format: .videoClip,
             job: ClipExportJobView()

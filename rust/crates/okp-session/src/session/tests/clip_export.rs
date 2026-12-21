@@ -1,9 +1,13 @@
 use super::*;
-use crate::clip_export::ClipExportAudio;
+use crate::clip_export::{
+    ClipExportAudio, ClipExportSource, NetworkClipFacts, ReplayCopyState, SessionClipExport,
+};
 use crate::protocol::{
     ClipExportAction, ClipExportActionResult, ClipExportFormat, ClipExportJobState, ClipExportView,
     ClipExporterMode, SeekDetailsAction,
 };
+use okp_core::ab_loop::AbLoopPoints;
+use okp_core::clip_export::NetworkClipBlock;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -100,6 +104,305 @@ fn open_loaded_local(session: &Session, fake: &Arc<FakeState>, path: &Path, dura
     let _ = session.snapshot();
 }
 
+fn open_loaded_url(session: &Session, fake: &Arc<FakeState>, url: &str, duration: Option<f64>) {
+    assert!(matches!(
+        session.dispatch(&Command::Open {
+            source: MediaSource {
+                kind: SourceKind::Url,
+                location: url.to_owned(),
+                path_bytes: None
+            },
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    fake.publish(
+        |obs| {
+            obs.playback.duration = duration;
+            obs.playback.time_pos = Some(4.0);
+            obs.playback.paused = true;
+        },
+        vec![MpvEvent::FileLoaded {
+            video_dimensions: None,
+        }],
+    );
+    let _ = session.snapshot();
+}
+
+/// A fake FFmpeg that records every invocation, one argument per line, and
+/// either writes a 3-second clip or fails the way FFmpeg reports an HTTP error.
+#[cfg(unix)]
+fn recording_ffmpeg(dir: &Path, name: &str, fail_with: Option<&str>) -> (PathBuf, PathBuf) {
+    let log = dir.join(format!("{name}.args"));
+    let failure = fail_with.map_or_else(String::new, |line| format!("echo '{line}' >&2\nexit 1\n"));
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> '{log}'
+printf '%s\n' '--' >> '{log}'
+if [ "$5" = "-i" ] && [ "$7" = "-f" ] && [ "$8" = "null" ]; then
+  echo "out_time_us=3000000"
+  echo "progress=end"
+  exit 0
+fi
+{failure}for arg in "$@"; do
+  last="$arg"
+done
+printf 'NETWORK_CLIP' > "$last"
+echo "out_time_us=3000000"
+echo "progress=end"
+exit 0
+"#,
+        log = log.display(),
+    );
+    (write_executable_script(dir, name, &script), log)
+}
+
+/// Each recorded invocation's arguments.
+fn recorded_runs(log: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .split("--\n")
+        .filter(|run| !run.is_empty())
+        .map(|run| run.lines().map(str::to_owned).collect())
+        .collect()
+}
+
+fn input_of(run: &[String]) -> &str {
+    let at = run.iter().position(|arg| arg == "-i").expect("an input");
+    &run[at + 1]
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_http_stream_exports_the_selected_range_without_opening_a_local_file() {
+    let fake = Arc::new(FakeState::default());
+    let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
+    let root = tempfile::tempdir().unwrap();
+    let url = "https://media.example.test/films/demo.mp4?sig=SECRET123";
+    let (ffmpeg, log) = recording_ffmpeg(root.path(), "ffmpeg", None);
+    assert_eq!(
+        dispatch_clip_export(
+            &session,
+            ClipExportAction::Configure {
+                mode: ClipExporterMode::Executable,
+                executable: Some(ffmpeg.to_string_lossy().into_owned()),
+            },
+        ),
+        ClipExportActionResult::Configured {}
+    );
+    open_loaded_url(&session, &fake, url, Some(30.0));
+
+    let view = query_clip_export(&session, Some("00:02"), Some("00:05"), None);
+    assert!(view.source_eligible, "{:?}", view.source_reason);
+    assert!(view.range_ready, "{}", view.range_reason);
+    assert_eq!(view.source_reason, None);
+    assert_eq!(view.source_duration, Some(30.0));
+
+    let dest = root.path().join("stream clip.mp4");
+    assert!(matches!(
+        dispatch_clip_export(
+            &session,
+            ClipExportAction::StartForSource {
+                source_generation: view.source_generation.unwrap(),
+                start_seconds: 2.0,
+                end_seconds: 5.0,
+                format: ClipExportFormat::VideoClip,
+                destination: dest.to_string_lossy().into_owned(),
+                audio: ClipExportAudio::Original,
+            },
+        ),
+        ClipExportActionResult::Started { .. }
+    ));
+    let done = wait_for_export(&session, |v| !v.job.state.is_active());
+    assert_eq!(
+        done.job.state,
+        ClipExportJobState::Completed,
+        "{:?}",
+        done.job
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"NETWORK_CLIP");
+    assert!(partials_in(root.path()).is_empty());
+
+    let runs = recorded_runs(&log);
+    let encode = &runs[0];
+    assert_eq!(input_of(encode), url);
+    let whitelist = encode
+        .iter()
+        .position(|arg| arg == "-protocol_whitelist")
+        .expect("the stream input is restricted");
+    assert_eq!(encode[whitelist + 1], "http,https,tcp,tls,crypto");
+    let seek = encode.iter().position(|arg| arg == "-ss").unwrap();
+    assert_eq!(encode[seek + 1], "2.000");
+    // The duration check reads the local result, never the network again.
+    assert_eq!(runs.len(), 2);
+    assert_ne!(input_of(&runs[1]), url);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_stream_read_explains_itself_without_the_signed_address() {
+    let fake = Arc::new(FakeState::default());
+    let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
+    let root = tempfile::tempdir().unwrap();
+    let url = "https://media.example.test/films/demo.mp4?sig=SECRET123";
+    let (ffmpeg, _) = recording_ffmpeg(
+        root.path(),
+        "ffmpeg",
+        Some(&format!(
+            "{url}: Server returned 403 Forbidden (access denied)"
+        )),
+    );
+    let _ = dispatch_clip_export(
+        &session,
+        ClipExportAction::Configure {
+            mode: ClipExporterMode::Executable,
+            executable: Some(ffmpeg.to_string_lossy().into_owned()),
+        },
+    );
+    open_loaded_url(&session, &fake, url, Some(30.0));
+    let dest = root.path().join("denied.mp4");
+    assert!(matches!(
+        dispatch_clip_export(
+            &session,
+            ClipExportAction::Start {
+                start_seconds: 2.0,
+                end_seconds: 5.0,
+                format: ClipExportFormat::VideoClip,
+                destination: dest.to_string_lossy().into_owned(),
+            },
+        ),
+        ClipExportActionResult::Started { .. }
+    ));
+    let failed = wait_for_export(&session, |v| v.job.state == ClipExportJobState::Failed);
+    let detail = failed.job.detail_message.unwrap();
+    assert_eq!(
+        detail,
+        "the stream: Server returned 403 Forbidden (access denied)"
+    );
+    assert!(!dest.exists());
+    assert!(partials_in(root.path()).is_empty());
+}
+
+#[test]
+fn live_unsupported_and_private_network_sources_each_say_why() {
+    let fake = Arc::new(FakeState::default());
+    let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
+    let reason = |session: &Session| {
+        let view = query_clip_export(session, Some("00:02"), Some("00:05"), None);
+        assert!(!view.source_eligible && !view.range_ready);
+        view.source_reason.unwrap()
+    };
+
+    // A direct stream that plays without a length is live or unseekable.
+    open_loaded_url(&session, &fake, "https://media.example.test/live.ts", None);
+    assert_eq!(reason(&session), NetworkClipBlock::Live.reason());
+
+    open_loaded_url(
+        &session,
+        &fake,
+        "rtsp://camera.example.test/stream",
+        Some(30.0),
+    );
+    assert_eq!(
+        reason(&session),
+        NetworkClipBlock::UnsupportedProtocol.reason()
+    );
+
+    assert!(matches!(
+        session.dispatch(&Command::History {
+            action: HistoryAction::SetPrivate { enabled: true },
+        }),
+        DispatchResult::History { .. }
+    ));
+    open_loaded_url(
+        &session,
+        &fake,
+        "https://video.example.test/watch?v=demo",
+        Some(30.0),
+    );
+    assert_eq!(reason(&session), NetworkClipBlock::PrivateSession.reason());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_online_video_with_a_replay_copy_is_cut_from_the_local_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let copy = root.path().join("replay-copy.mp4");
+    fs::write(&copy, b"replay bytes").unwrap();
+    let (ffmpeg, log) = recording_ffmpeg(root.path(), "ffmpeg", None);
+    let mut export = SessionClipExport::new(Arc::new(|| {}));
+    let _ = export.configure(
+        ClipExporterMode::Executable,
+        Some(ffmpeg.to_string_lossy().into_owned()),
+    );
+    let page = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    let mut source = ClipExportSource {
+        url: Some(page.to_owned()),
+        loaded: true,
+        duration: Some(212.0),
+        position: Some(30.0),
+        title: Some("Demo Video".to_owned()),
+        network: Some(NetworkClipFacts {
+            replay: ReplayCopyState::Saving,
+            ..NetworkClipFacts::default()
+        }),
+        ..ClipExportSource::default()
+    };
+    let view = export.view(&source, AbLoopPoints::default(), None, None, None);
+    assert!(!view.source_eligible);
+    assert_eq!(
+        view.source_reason.as_deref(),
+        Some(NetworkClipBlock::AwaitingReplayCopy.reason())
+    );
+
+    source.network.as_mut().unwrap().replay_copy = Some(copy.clone());
+    let view = export.view(&source, AbLoopPoints::default(), None, None, None);
+    assert!(view.source_eligible, "{:?}", view.source_reason);
+    assert!(view.range_ready);
+    assert_eq!(view.suggested_filename, "Demo Video 00-30 to 00-40.mp4");
+
+    // The copy itself is never a valid destination.
+    assert!(matches!(
+        export.start(
+            &source,
+            30.0,
+            33.0,
+            ClipExportFormat::VideoClip,
+            &copy.to_string_lossy()
+        ),
+        ClipExportActionResult::Rejected { .. }
+    ));
+    let dest = root.path().join("from replay.mp4");
+    assert!(matches!(
+        export.start(
+            &source,
+            30.0,
+            33.0,
+            ClipExportFormat::VideoClip,
+            &dest.to_string_lossy()
+        ),
+        ClipExportActionResult::Started { .. }
+    ));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while export.job().state.is_active() {
+        assert!(Instant::now() < deadline, "export did not finish");
+        thread::sleep(Duration::from_millis(20));
+        let _ = export.poll();
+    }
+    assert_eq!(export.job().state, ClipExportJobState::Completed);
+    assert_eq!(fs::read(&dest).unwrap(), b"NETWORK_CLIP");
+    assert_eq!(fs::read(&copy).unwrap(), b"replay bytes");
+    let runs = recorded_runs(&log);
+    assert_eq!(input_of(&runs[0]), copy.to_string_lossy());
+    assert!(
+        !runs[0]
+            .iter()
+            .any(|arg| arg == "-protocol_whitelist" || arg.contains("youtube"))
+    );
+}
+
 #[test]
 fn plain_exports_reject_media_replaced_while_the_save_picker_was_open() {
     let fake = Arc::new(FakeState::default());
@@ -153,42 +456,24 @@ fn ineligible_sources_and_missing_tooling_explain_why_and_refuse_start() {
     let idle = query_clip_export(&session, None, None, None);
     assert!(!idle.source_eligible);
     assert!(!idle.range_ready);
-    assert!(idle.source_reason.unwrap().contains("local media"));
+    assert!(idle.source_reason.unwrap().contains("video or audio file"));
 
-    // 2. Network stream explains why export is unavailable.
-    assert!(matches!(
-        session.dispatch(&Command::Open {
-            source: MediaSource {
-                kind: SourceKind::Url,
-                location: "https://example.test/stream.mp4".to_owned(),
-                path_bytes: None
-            },
-            resume_from: None,
-            audio_track: None,
-            subtitle_track: None,
-        }),
-        DispatchResult::Accepted { .. }
-    ));
-    fake.publish(
-        |obs| {
-            obs.playback.duration = Some(30.0);
-            obs.playback.time_pos = Some(4.0);
-            obs.playback.paused = false;
-        },
-        vec![MpvEvent::FileLoaded {
-            video_dimensions: None,
-        }],
+    // 2. A site page without a replay copy explains why export is unavailable.
+    open_loaded_url(
+        &session,
+        &fake,
+        "https://example.test/watch?v=demo",
+        Some(30.0),
     );
     let net_view = query_clip_export(&session, Some("00:02"), Some("00:05"), None);
     assert!(!net_view.source_eligible);
     assert!(!net_view.range_ready);
+    let reason = net_view.source_reason.unwrap();
     assert!(
-        net_view
-            .source_reason
-            .as_deref()
-            .unwrap()
-            .contains("Network streams")
+        reason.starts_with("Clips from this site are cut from its replay copy"),
+        "{reason}"
     );
+    assert_eq!(net_view.range_reason, reason);
 
     let rejected = dispatch_clip_export(
         &session,
