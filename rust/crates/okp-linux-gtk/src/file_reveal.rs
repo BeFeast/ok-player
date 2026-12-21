@@ -383,7 +383,7 @@ struct InFlightSlot(Arc<AtomicUsize>);
 impl InFlightSlot {
     fn acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
         counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
                 (live < MAX_IN_FLIGHT_REVEALS).then_some(live + 1)
             })
             .ok()

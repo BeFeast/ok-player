@@ -4639,6 +4639,12 @@ printf 'OKP-META\tv3race11111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             }),
             "expected paused handoff commit"
         );
+        // A slow runner can let the stream outrun its fetched prefix before the
+        // commit; the premature-EOF recovery then resolves once more. Only a
+        // resolve after the commit would come from the retiring URI's late 403.
+        let resolves_at_commit = fs::read_to_string(&resolve_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
         // Dispatch queued relative seek around/after commit; must succeed without stale request_id Error.
         let seek_req = match session.dispatch(&Command::Seek {
             seconds: 2.0,
@@ -4688,7 +4694,7 @@ printf 'OKP-META\tv3race11111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             fs::read_to_string(&resolve_log)
                 .map(|s| s.lines().count())
                 .unwrap_or(0),
-            1,
+            resolves_at_commit,
             "late 403 on retiring okpyt:// must never force re-resolve after commit"
         );
 
