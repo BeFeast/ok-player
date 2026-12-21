@@ -2241,7 +2241,7 @@ pub(crate) fn connect_state_poll(
                 && let Some(mpv) = state.borrow().mpv.as_ref()
             {
                 let subtitle_started_ns = recorder.as_ref().map(|_| monotonic_ns());
-                if let Err(error) = mpv.set_subtitle_position(subtitle_position) {
+                if let Err(error) = mpv.set_subtitle_position_async(subtitle_position) {
                     eprintln!("Failed to position subtitles above playback chrome: {error}");
                 }
                 if let (Some(recorder), Some(started_ns)) = (&recorder, subtitle_started_ns) {

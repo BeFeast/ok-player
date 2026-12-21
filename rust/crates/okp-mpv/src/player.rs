@@ -2122,6 +2122,20 @@ impl Mpv {
         check(unsafe { ffi::mpv_command(self.handle.as_ptr(), args.as_ptr()) })
     }
 
+    /// Queue a local `loadfile` without waiting for libmpv's core thread.
+    /// Used on the UI thread during startup and interactive opens so a busy
+    /// core cannot block the GTK main loop or delay MPRIS status updates (#1162).
+    pub fn load_file_async(&self, path: &Path) -> Result<(), MpvError> {
+        if let Some(pump) = self.pump.as_ref() {
+            pump.begin_media_load();
+        }
+        let command = CString::new("loadfile")?;
+        let path = path_to_cstring(path)?;
+        let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
+
+        check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), 0, args.as_ptr()) })
+    }
+
     pub fn load_url(&self, url: &str) -> Result<(), MpvError> {
         self.load_url_with_ytdl_format(url, None)
     }
@@ -2604,9 +2618,11 @@ impl Mpv {
         )
     }
 
-    /// Move subtitles without waiting for the core while the host lays out its controls.
+    /// Move subtitles without waiting for libmpv's core thread.
+    /// Used on the UI thread (including in the state poll before MPRIS updates)
+    /// so a busy core cannot stall the window or delay MPRIS status updates (#1162).
     pub fn set_subtitle_position_async(&self, position: f64) -> Result<(), MpvError> {
-        self.command_async(&["no-osd", "set", "sub-pos", &position.to_string()])
+        self.set_double_async("sub-pos", position.clamp(0.0, 100.0))
     }
 
     /// Apply one curated subtitle appearance preset live. The shell supplies the trusted option
@@ -5909,6 +5925,98 @@ mod tests {
             (mpv.observed_subtitle_scale() - 1.35).abs() < 0.005,
             "expected observed subtitle scale near 1.35, got {}",
             mpv.observed_subtitle_scale()
+        );
+    }
+
+    #[test]
+    fn set_subtitle_position_async_clamps_and_updates_property() {
+        let mut mpv = Mpv::new().expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.set_subtitle_position_async(82.5)
+            .expect("async subtitle position update should queue");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|value| (value - 82.5).abs() >= 0.05)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let observed = mpv
+            .subtitle_position()
+            .expect("subtitle position should be readable")
+            .expect("subtitle position should be present");
+        assert!(
+            (observed - 82.5).abs() < 0.05,
+            "expected subtitle position near 82.5, got {observed}"
+        );
+
+        // Negative control / boundary clamp: values above 100 must clamp to 100.
+        mpv.set_subtitle_position_async(175.0)
+            .expect("out-of-range async subtitle position should clamp and queue");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|value| (value - 100.0).abs() >= 0.05)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let clamped = mpv
+            .subtitle_position()
+            .expect("clamped subtitle position should be readable")
+            .expect("clamped subtitle position should be present");
+        assert!(
+            (clamped - 100.0).abs() < 0.05,
+            "expected clamped subtitle position near 100.0, got {clamped}"
+        );
+    }
+
+    #[test]
+    fn load_file_async_loads_local_fixture_and_rejects_nul_path() {
+        let root = unique_temp_dir("okp-mpv-load-file-async");
+        let media = root.path().join("movie.ppm");
+        write_codec_neutral_media_fixture(&media);
+
+        let options = [
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options)
+            .expect("libmpv must be loadable for async load test");
+        mpv.start_event_pump_without_audio_devices();
+
+        // Negative control: a path containing an interior NUL is rejected synchronously.
+        assert!(
+            mpv.load_file_async(Path::new("bad\0clip.mkv")).is_err(),
+            "interior NUL path must fail validation"
+        );
+
+        mpv.load_file_async(&media)
+            .expect("async loadfile should queue for a valid local path");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_file_loaded = false;
+        while Instant::now() < deadline {
+            for event in mpv.take_lifecycle_events() {
+                if matches!(event, MpvEvent::FileLoaded { .. }) {
+                    saw_file_loaded = true;
+                }
+            }
+            if saw_file_loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_file_loaded,
+            "expected FileLoaded event after load_file_async"
         );
     }
 
