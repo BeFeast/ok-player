@@ -167,7 +167,8 @@ pub(crate) fn is_canonical_player_space(key: gdk::Key, modifiers: gdk::ModifierT
 }
 
 fn focus_owns_text_input(window: &impl IsA<gtk::Window>) -> bool {
-    let mut current = gtk::prelude::GtkWindowExt::focus(window);
+    // A field inside a closed popover can keep the window's focus, but nobody is typing there.
+    let mut current = gtk::prelude::GtkWindowExt::focus(window).filter(|focus| focus.is_mapped());
     while let Some(widget) = current {
         if widget.has_css_class("is-capturing") {
             return true;

@@ -932,7 +932,7 @@ pub(crate) const SHELL_CSS: &str = "
         button.okp-player-xray-button, button.okp-player-feedback-button {
             min-height: 28px;
             padding: 0 11px;
-            margin-end: 6px;
+            margin-right: 6px;
             border-radius: 999px;
             border: 1px solid rgba(255, 255, 255, 0.24);
             background: rgba(16, 20, 28, 0.62);

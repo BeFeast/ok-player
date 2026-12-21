@@ -496,6 +496,7 @@ pub(crate) fn load_media_path_internal(
             history_open_refused(state, source);
             eprintln!("Failed to load media '{}': {error}", path.display());
             set_local_load_failure(state, path, format!("libmpv error {error}"));
+            present_new_media(state);
         }
         Some(Ok(entry)) => {
             remember_opened_media_source(
@@ -564,10 +565,38 @@ fn history_open_refused(state: &Rc<RefCell<PlayerState>>, source: PlaylistItem) 
 
 /// An open the playlist did not plan (History, a link, the launch of one file) replaces Up Next.
 fn follow_open(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem) {
-    let mut state = state.borrow_mut();
-    state.playlist.followed_open(item, OpenOutcome::Opened);
-    let state = &mut *state;
-    forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
+    {
+        let mut state = state.borrow_mut();
+        state.playlist.followed_open(item, OpenOutcome::Opened);
+        let state = &mut *state;
+        forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
+    }
+    present_new_media(state);
+}
+
+/// Something new was opened: play it, on the player rather than behind a browse page.
+fn present_new_media(state: &Rc<RefCell<PlayerState>>) {
+    {
+        let mut state = state.borrow_mut();
+        state.player_open_serial = state.player_open_serial.wrapping_add(1);
+    }
+    play_chosen_media(state);
+}
+
+/// The engine keeps `pause` from one file to the next, so media picked while another was
+/// paused sat on its first frame. A step to the next or previous item does keep the pause,
+/// and `pause=yes` in the user's mpv.conf still opens everything paused.
+fn play_chosen_media(state: &Rc<RefCell<PlayerState>>) {
+    let state = state.borrow();
+    let opens_paused = configured_raw_mpv_options(&state.settings)
+        .iter()
+        .any(|(name, value)| name == "pause" && value != "no");
+    if !opens_paused
+        && let Some(mpv) = state.mpv.as_ref()
+        && let Err(error) = mpv.set_paused(false)
+    {
+        eprintln!("Failed to start the opened media: {error}");
+    }
 }
 
 /// Fold finished reads into Up Next and play what they, or an end of file, call for: the
@@ -659,6 +688,7 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         load_playlist_item(state, open.item().clone(), !open.is_automatic())
     };
     let subtitles = open.subtitles().to_vec();
+    let new_media = open.opens_new_queue();
     {
         let mut state = state.borrow_mut();
         let outcome = if loaded {
@@ -672,6 +702,9 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     }
     if loaded && !subtitles.is_empty() {
         load_selected_subtitles(state, subtitles);
+    }
+    if new_media {
+        present_new_media(state);
     }
     loaded
 }
@@ -1602,7 +1635,11 @@ pub(crate) fn navigate_playlist(state: &Rc<RefCell<PlayerState>>, direction: isi
 /// reached where it was picked.
 pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
     let open = state.borrow().playlist.jump(index);
-    open.is_some_and(|open| play_planned(state, open))
+    let played = open.is_some_and(|open| play_planned(state, open));
+    if played {
+        play_chosen_media(state);
+    }
+    played
 }
 
 /// The current file reached its end: the session playlist decides what follows. While a chooser

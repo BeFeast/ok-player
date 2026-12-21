@@ -416,9 +416,10 @@ mod tests {
             window.present();
 
             overlay.update(
-                network_media::MediaLoadState::Loading,
-                true,
-                false,
+                CanvasLayers {
+                    cue: Some(CanvasCue::Loading),
+                    ..CanvasLayers::default()
+                },
                 false,
                 None,
                 None,

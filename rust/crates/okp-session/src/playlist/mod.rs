@@ -254,6 +254,12 @@ impl PlannedOpen {
         self.automatic && self.resume_from == Some(0.0)
     }
 
+    /// Whether this replaces Up Next: the user opened something new instead of stepping
+    /// through what was queued.
+    pub fn opens_new_queue(&self) -> bool {
+        !matches!(self.effect, Effect::Cursor(_))
+    }
+
     /// External subtitles to load onto the item once it is open.
     pub fn subtitles(&self) -> &[PathBuf] {
         &self.subtitles

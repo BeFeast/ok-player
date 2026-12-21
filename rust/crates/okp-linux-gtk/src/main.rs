@@ -22,6 +22,7 @@ use okp_core::candidate_channel::{
     self, CandidateAppImage, CandidateAppImageCheck, CandidateFeed, CandidateInstallLane,
     CandidateUpdate, CandidateUpdateRoute,
 };
+use okp_core::canvas_layers::{self, CanvasCue, CanvasInputs, CanvasLayers, CanvasOwner};
 use okp_core::companion_window::{self as companion_window_core, CompanionWindowKind};
 use okp_core::gapless::{GaplessPlaybackCapability, PlaylistTransitionPath};
 use okp_core::hwdec_policy::{self, HwdecGuard, HwdecPlan, PlaybackSample};
@@ -402,6 +403,9 @@ struct PlayerState {
     /// automatic advances do not count. A link that arrived before the latest such open never
     /// replaces what plays (#849): the user's later choice wins.
     window_open_serial: u64,
+    /// Counts the opens that replace what plays, wherever they came from. The engine poll
+    /// brings the player forward over the browse pages when it changes.
+    player_open_serial: u64,
     /// Set while the launch queue applies a request, so the opens it makes are not counted
     /// as the user's own (see `window_open_serial`).
     applying_launch: bool,
@@ -1403,6 +1407,24 @@ impl EmptySurface {
         self.has_active_media.get() && self.browsing_overlay.get()
     }
 
+    /// Which surface owns the window, for the layers drawn over the canvas. An album's own
+    /// pages show its state; every other browse page belongs to nothing that is playing.
+    fn canvas_owner(&self, compact: bool) -> CanvasOwner {
+        if self.is_browsing_overlay() {
+            if self.music_owns.get()
+                && matches!(self.page.get(), IdlePage::Music | IdlePage::NowPlaying)
+            {
+                CanvasOwner::MusicPage
+            } else {
+                CanvasOwner::BrowsePage
+            }
+        } else if compact {
+            CanvasOwner::MiniPlayer
+        } else {
+            CanvasOwner::Player
+        }
+    }
+
     /// The browse page a video returns to: the one it was opened from. Now Playing is a
     /// music page; without an album it would be an empty stage, so Home stands in.
     fn browse_return_page(&self) -> IdlePage {
@@ -1723,23 +1745,19 @@ impl MediaStateOverlay {
         &self.revealer
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn update(
         &self,
-        load_state: network_media::MediaLoadState,
-        has_media: bool,
-        paused: bool,
+        layers: CanvasLayers,
         can_retry: bool,
         loading_text: Option<&str>,
         failure: Option<&okp_core::playback_failure::PlaybackFailureDiagnostic>,
         details: Option<&str>,
     ) {
-        let state = match load_state {
-            network_media::MediaLoadState::Failed => Some("error"),
-            network_media::MediaLoadState::Loading if has_media => Some("loading"),
-            network_media::MediaLoadState::Playing if has_media && paused => Some("paused"),
-            _ => None,
-        };
+        let state = layers.cue.map(|cue| match cue {
+            CanvasCue::Failed => "error",
+            CanvasCue::Loading => "loading",
+            CanvasCue::Paused => "paused",
+        });
 
         if state != Some("loading")
             && let Some(pending) = self.loading_reveal.borrow_mut().take()
@@ -1750,6 +1768,14 @@ impl MediaStateOverlay {
             let was = self.stack.visible_child_name();
             self.stack.set_visible_child_name(state);
             let is_error = state == "error";
+            // Shrunk to the card, the overlay leaves the page around it usable.
+            let align = if layers.cue_blocks_canvas {
+                gtk::Align::Fill
+            } else {
+                gtk::Align::Center
+            };
+            self.revealer.set_halign(align);
+            self.revealer.set_valign(align);
             self.revealer.set_sensitive(is_error);
             self.revealer.set_can_target(is_error);
             if state == "loading" && !self.revealer.reveals_child() {
