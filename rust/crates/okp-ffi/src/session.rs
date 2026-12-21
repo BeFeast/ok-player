@@ -8,13 +8,15 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
+use std::sync::Arc;
 
-use okp_session::Session;
 use okp_session::protocol::{
     RejectReason, dispatch_rejection_json, empty_event_batch_json, query_rejection_json,
 };
+use okp_session::{JellyfinAuthorizer, Session};
 
 use crate::c_text::copy_text;
+use crate::jellyfin::OkpJellyfin;
 
 /// Opaque session handle. Create with [`okp_session_new`], release with
 /// [`okp_session_free`].
@@ -87,6 +89,35 @@ pub unsafe extern "C" fn okp_session_dispatch(
         _ => dispatch_rejection_json(RejectReason::InvalidArgument),
     };
     into_c_string(reply)
+}
+
+/// Let the session authorize the Jellyfin rows of a restored queue with
+/// `client`. Call it when the client becomes ready (after a sign-in and its
+/// `visibility` reply) and when it is known to be signed out. It may come
+/// after `restore_queue`. The session asks on its own worker and does not keep
+/// a freed client alive. A null `client` removes the previous one.
+///
+/// # Safety
+/// `session` and `client` must each be null or live. May overlap
+/// `okp_jellyfin_request`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_session_set_jellyfin(
+    session: *const OkpSession,
+    client: *const OkpJellyfin,
+) {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return;
+    };
+    let authorizer = unsafe { client.as_ref() }.map(|client| {
+        let client = Arc::downgrade(&client.client);
+        let authorizer: JellyfinAuthorizer = Arc::new(move |refs| {
+            let client = client.upgrade()?;
+            let mut client = client.lock().ok()?;
+            client.authorize_resume_pins(refs)
+        });
+        authorizer
+    });
+    session.inner.set_jellyfin_authorizer(authorizer);
 }
 
 /// Commit a video release and return whether the shell should toggle fullscreen.

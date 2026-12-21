@@ -8,12 +8,15 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use common::{CHAPTER_TITLES, engine_lock, headless_config, wait_for, write_media_fixture};
+use common::{
+    CHAPTER_TITLES, engine_lock, headless_config, tone_fixture, wait_for, write_media_fixture,
+};
 use okp_ffi::{
+    OkpJellyfin, OkpSession, okp_jellyfin_free, okp_jellyfin_new, okp_jellyfin_request,
     okp_session_dispatch, okp_session_drain_events, okp_session_free, okp_session_new,
     okp_session_query, okp_session_render, okp_session_render_create, okp_session_render_destroy,
-    okp_session_render_report_swap, okp_session_render_update, okp_session_set_wakeup,
-    okp_string_free,
+    okp_session_render_report_swap, okp_session_render_update, okp_session_set_jellyfin,
+    okp_session_set_wakeup, okp_string_free,
 };
 use okp_session::protocol::{
     DispatchReply, DispatchResult, Event, EventBatch, QueryReply, QueryResult, RejectReason,
@@ -239,4 +242,166 @@ fn a_render_context_is_refused_without_an_update_callback() {
     }
     root.close()
         .expect("the temporary directory should be removed");
+}
+
+/// Answers Jellyfin requests with `replies` in order.
+fn jellyfin_server(replies: Vec<serde_json::Value>) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut input = BufReader::new(&socket);
+            let mut length = 0;
+            for line in input.by_ref().lines().map(Result::unwrap) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            input.read_exact(&mut vec![0; length]).unwrap();
+            let body = reply.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (address, worker)
+}
+
+fn jellyfin(client: *mut OkpJellyfin, request: &serde_json::Value) -> serde_json::Value {
+    let reply = take(unsafe { okp_jellyfin_request(client, c_json(request).as_ptr()) });
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert!(reply.get("error").is_none(), "{reply}");
+    reply
+}
+
+/// A client signed in to `server`; also its playlist profile.
+fn signed_in(server: &str, directory: &std::path::Path) -> (*mut OkpJellyfin, String) {
+    let client = okp_jellyfin_new();
+    jellyfin(
+        client,
+        &json!({"action": "login", "server": server, "username": "Viewer", "password": "pw"}),
+    );
+    let reply = jellyfin(
+        client,
+        &json!({"action": "visibility", "show_adult": true, "private_libraries": [],
+                "viewing": {"directory": directory}}),
+    );
+    let profile = reply["playlistProfile"].as_str().unwrap().to_owned();
+    (client, profile)
+}
+
+fn dispatch(session: *const OkpSession, command: serde_json::Value) -> DispatchResult {
+    let command = c_json(&json!({"schema_version": 1, "command": command}));
+    let reply = take(unsafe { okp_session_dispatch(session, command.as_ptr()) });
+    serde_json::from_str::<DispatchReply>(&reply)
+        .unwrap()
+        .result
+}
+
+fn row_titles(session: *const OkpSession) -> Vec<String> {
+    let query = c_json(&json!({"schema_version": 1, "query": {"queue_view": {}}}));
+    let reply = take(unsafe { okp_session_query(session, query.as_ptr()) });
+    match serde_json::from_str::<QueryReply>(&reply).unwrap().result {
+        QueryResult::QueueView { view } => view.rows.into_iter().map(|row| row.title).collect(),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+#[test]
+fn a_shell_hands_its_jellyfin_client_to_a_session_that_already_restored_the_queue() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-c-abi-jellyfin");
+    write_media_fixture(root.path());
+    let media = tone_fixture(root.path());
+    let viewing = root.path().join("viewing");
+    std::fs::create_dir_all(&viewing).unwrap();
+    let sign_in = json!({"User": {"Id": "00000000000000000000000000000001", "Name": "Viewer"},
+                         "ServerId": "00000000000000000000000000000002", "AccessToken": "token"});
+    let items = json!({"Items": [{
+        "Id": "000000000000000000000000000000a1", "Name": "Feature", "Type": "Movie",
+        "MediaSources": [{"Id": "cut-a", "Protocol": "File", "Container": "mkv",
+                          "SupportsDirectPlay": true, "Size": 1024}]}]});
+    let (server, worker) =
+        jellyfin_server(vec![sign_in.clone(), items.clone(), sign_in.clone(), items]);
+    let config = c_json(&serde_json::to_value(headless_config(root.path())).unwrap());
+    let start = || {
+        let session = unsafe { okp_session_new(config.as_ptr(), ptr::null_mut(), 0) };
+        assert!(!session.is_null());
+        session
+    };
+
+    let (client, profile) = signed_in(&server, &viewing);
+    let batch = jellyfin(
+        client,
+        &json!({"action": "prepareplaylist", "sources": [{"kind": "jellyfin", "profile": profile,
+                "item": "00000000-0000-0000-0000-0000000000a1", "edition": "cut-a"}]}),
+    );
+    jellyfin(
+        client,
+        &json!({"action": "activateplaylist", "batch": batch["playlistBatch"]}),
+    );
+    let session = start();
+    let opened = dispatch(
+        session,
+        json!({"playlist": {"action": {"open_saved": {"index": 0, "sources": [
+            {"kind": "local", "location": media},
+            {"kind": "url", "location": batch["playlistStreams"][0]}]}}}}),
+    );
+    assert!(
+        matches!(opened, DispatchResult::Accepted { .. }),
+        "{opened:?}"
+    );
+    let query = c_json(&json!({"schema_version": 1, "query": {"snapshot": {}}}));
+    let paused = |session: *const OkpSession| {
+        wait_for(|| {
+            let reply = take(unsafe { okp_session_query(session, query.as_ptr()) });
+            matches!(
+                serde_json::from_str::<QueryReply>(&reply).unwrap().result,
+                QueryResult::Snapshot { snapshot }
+                    if snapshot.status == okp_session::protocol::Status::Paused
+                        && snapshot.time_pos.is_some()
+            )
+        })
+    };
+    assert!(paused(session));
+    dispatch(session, json!({"close_for_quit": {}}));
+    unsafe {
+        okp_session_free(session);
+        okp_jellyfin_free(client);
+    }
+
+    // Launch: the queue restores first, the sign-in arrives later.
+    let session = start();
+    assert_eq!(
+        dispatch(session, json!({"restore_queue": {}})),
+        DispatchResult::Applied {}
+    );
+    assert!(paused(session));
+    assert_eq!(row_titles(session)[1], "Jellyfin item unavailable");
+    let (client, _) = signed_in(&server, &viewing);
+    unsafe {
+        okp_session_set_jellyfin(ptr::null(), client);
+        okp_session_set_jellyfin(session, client);
+    }
+    assert!(
+        wait_for(|| row_titles(session)[1] == "Feature"),
+        "{:?}",
+        row_titles(session)
+    );
+    // The session outlives the client, and does not need it to be detached.
+    unsafe {
+        okp_jellyfin_free(client);
+        okp_session_set_jellyfin(session, ptr::null());
+        okp_session_free(session);
+    }
+    worker.join().unwrap();
+    root.close().expect("fixture directory is removed");
 }

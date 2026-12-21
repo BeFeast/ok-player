@@ -4,12 +4,12 @@ use okp_core::jellyfin::{Jellyfin, ReportCancellation};
 use okp_core::seek_preview::{PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH};
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const FRAME_BYTES: usize = PREVIEW_THUMB_WIDTH * PREVIEW_THUMB_HEIGHT * 4;
 
 pub struct OkpJellyfin {
-    client: Mutex<Jellyfin>,
+    pub(crate) client: Arc<Mutex<Jellyfin>>,
     reports: ReportCancellation,
 }
 
@@ -19,7 +19,7 @@ pub extern "C" fn okp_jellyfin_new() -> *mut OkpJellyfin {
     let client = Jellyfin::default();
     Box::into_raw(Box::new(OkpJellyfin {
         reports: client.report_cancellation(),
-        client: Mutex::new(client),
+        client: Arc::new(Mutex::new(client)),
     }))
 }
 
