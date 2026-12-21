@@ -57,5 +57,5 @@ pub use commands::{CommandRegistry, WindowState};
 pub use machine::SessionMachine;
 pub use playlist::FOLDER_SCAN_LIMIT;
 pub use protocol::SCHEMA_VERSION;
-pub use session::{RenderUpdate, Session, Wakeup};
+pub use session::{JellyfinAuthorizer, RenderUpdate, Session, Wakeup};
 pub use tracks::SUBTITLE_SCALE_STEP;

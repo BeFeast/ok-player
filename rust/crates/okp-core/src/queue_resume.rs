@@ -1,18 +1,23 @@
 //! One normal quit, one subsequent launch. The caller owns private mode,
 //! resume preferences, explicit launch arguments and starting paused.
+use crate::jellyfin;
 use crate::playlist::{Playlist, PlaylistItem, RepeatMode};
 use crate::playlist_library::PlaylistSource;
+use crate::url_resolver::{self, UrlRoute};
 use crate::youtube_access::YoutubeVideo;
+use crate::youtube_open;
 use serde::{Deserialize, Serialize, de};
 use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
+use uuid::Uuid;
 
 const STATE: &str = "queue-resume.json";
 const LOCAL_VERSION: u32 = 1;
 const MIXED_VERSION: u32 = 2;
+const NETWORK_VERSION: u32 = 3;
 const WATCH: &str = "https://www.youtube.com/watch?v=";
 const MAX_ENTRIES: usize = 10_000;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -32,13 +37,342 @@ pub struct ResumeQueue {
     pub playback: Option<Playback>,
 }
 
-/// Local files use the original bare path representation. A video has
-/// exactly one field, never a URL, title, profile or decoder handoff.
+/// Local files use the original bare path representation. Network entries
+/// persist only credential-free references, never auth tokens, passwords,
+/// headers, titles or live decoder handoffs.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Entry {
     Local(PathBuf),
     YouTube(Video),
+    Jellyfin(JellyfinEntry),
+    Smb(SmbEntry),
+    Http(HttpEntry),
+}
+
+/// Credential-free Jellyfin reference bound to the active viewing profile.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JellyfinRef {
+    pub profile: String,
+    pub item: Uuid,
+    pub edition: String,
+}
+
+impl JellyfinRef {
+    pub fn to_playlist_source(&self) -> PlaylistSource {
+        PlaylistSource::Jellyfin {
+            profile: self.profile.clone(),
+            item: self.item,
+            edition: self.edition.clone(),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.to_playlist_source().valid()
+    }
+
+    /// An unavailable, non-granting row that still persists this reference
+    /// on the next normal quit.
+    pub fn unavailable_row(&self) -> String {
+        jellyfin::resume_placeholder(&self.profile, self.item, &self.edition)
+    }
+}
+
+/// Persisted Jellyfin row wrapper (`{"jellyfin": {...}}`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct JellyfinEntry {
+    jellyfin: JellyfinRef,
+}
+
+impl JellyfinEntry {
+    pub fn reference(&self) -> &JellyfinRef {
+        &self.jellyfin
+    }
+
+    fn capture(url: &str) -> Option<Self> {
+        let (profile, item, edition) = jellyfin::resume_pin(url)?;
+        let reference = JellyfinRef {
+            profile,
+            item,
+            edition,
+        };
+        reference.valid().then_some(Self {
+            jellyfin: reference,
+        })
+    }
+}
+
+/// Persisted SMB share path without username or password (`{"smb": "smb://..."}`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SmbEntry {
+    smb: String,
+}
+
+impl SmbEntry {
+    pub fn url(&self) -> &str {
+        &self.smb
+    }
+
+    fn capture(url: &str) -> Option<Self> {
+        sanitize_smb(url, true).map(|smb| Self { smb })
+    }
+
+    fn validate_stored(url: &str) -> Option<Self> {
+        sanitize_smb(url, false).map(|smb| Self { smb })
+    }
+}
+
+/// Persisted direct HTTP(S) media URL without credentials, tokens or headers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct HttpEntry {
+    http: String,
+}
+
+impl HttpEntry {
+    pub fn url(&self) -> &str {
+        &self.http
+    }
+
+    fn capture(url: &str) -> Option<Self> {
+        sanitize_http(url, true).map(|http| Self { http })
+    }
+
+    fn validate_stored(url: &str) -> Option<Self> {
+        sanitize_http(url, false).map(|http| Self { http })
+    }
+}
+
+// Percent-decode until stable, so `api%5Fkey` and `api%255Fkey` read as
+// `api_key`. `None` when the text is still encoded after the bounded passes.
+fn fully_decoded(text: &str) -> Option<String> {
+    let mut current = text.to_owned();
+    for _ in 0..4 {
+        let next = String::from_utf8_lossy(&crate::media_formats::percent_decode_lenient(&current))
+            .into_owned();
+        if next == current {
+            return Some(current);
+        }
+        current = next;
+    }
+    None
+}
+
+fn contains_credential_marker(text: &str) -> bool {
+    let Some(decoded) = fully_decoded(text) else {
+        return true;
+    };
+    let lower = decoded.to_ascii_lowercase();
+    [
+        "bearer ",
+        "authorization:",
+        "cookie:",
+        "cookie=",
+        "x-emby-token",
+        "password=",
+        "passwd=",
+        "secret=",
+        "credential=",
+        "api_key=",
+        "apikey=",
+        "token=",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn valid_host_port(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.is_empty() {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    !host.is_empty()
+        && !host.contains(':')
+        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn sanitize_smb(url: &str, strip_userinfo: bool) -> Option<String> {
+    if url.len() > MAX_PATH_BYTES
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url.contains('?')
+        || url.contains('#')
+    {
+        return None;
+    }
+    let rest = if strip_userinfo {
+        let (scheme, rest) = url.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("smb") {
+            return None;
+        }
+        rest
+    } else {
+        url.strip_prefix("smb://")?
+    };
+    let (authority, path) = rest.split_once('/')?;
+    if path.is_empty() || path.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    let host_port = if strip_userinfo {
+        authority.rsplit_once('@').map_or(authority, |(_, h)| h)
+    } else {
+        if authority.contains('@') {
+            return None;
+        }
+        authority
+    };
+    if !valid_host_port(host_port) {
+        return None;
+    }
+    let normalized = format!("smb://{host_port}/{path}");
+    if normalized.len() > MAX_PATH_BYTES || contains_credential_marker(&normalized) {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn sensitive_query_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "secret"
+            | "sig"
+            | "signature"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "pass"
+            | "cookie"
+            | "session"
+            | "sessionid"
+            | "sid"
+            | "jwt"
+            | "bearer"
+            | "credential"
+            | "credentials"
+            | "expires"
+            | "expire"
+            | "exp"
+            | "policy"
+            | "key-pair-id"
+            | "hdnts"
+            | "hdnea"
+            | "hmac"
+            | "hash"
+            | "sas"
+            | "sv"
+            | "se"
+            | "sp"
+            | "sr"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "x-emby-token"
+            | "mediabrowser"
+    ) || [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "auth",
+        "signature",
+        "credential",
+        "cookie",
+        "apikey",
+        "api_key",
+        "session",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn sanitize_http(url: &str, normalize_scheme: bool) -> Option<String> {
+    if url.len() > MAX_PATH_BYTES
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url.contains('#')
+        || contains_credential_marker(url)
+    {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme_lower = if normalize_scheme {
+        if scheme.eq_ignore_ascii_case("http") {
+            "http"
+        } else if scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            return None;
+        }
+    } else if scheme == "http" || scheme == "https" {
+        scheme
+    } else {
+        return None;
+    };
+    let normalized = format!("{scheme_lower}://{rest}");
+    if youtube_open::is_youtube_url(&normalized)
+        || url_resolver::url_route(&normalized) != UrlRoute::Direct
+    {
+        return None;
+    }
+    let (before_query, query) = match rest.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path) = before_query.split_once('/')?;
+    if path.is_empty() || authority.contains('@') || !valid_host_port(authority) {
+        return None;
+    }
+    let host = youtube_open::url_host(&normalized)?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if youtube_open::host_matches_domain(&host, "googlevideo.com") {
+        return None;
+    }
+    if let Some(query) = query {
+        if query.is_empty() {
+            return None;
+        }
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=')?;
+            // Match the key a server reads, not its spelling in the URL.
+            let key = fully_decoded(key)?;
+            if key.is_empty() || value.is_empty() || key.contains('%') || sensitive_query_key(&key)
+            {
+                return None;
+            }
+        }
+    }
+    Some(normalized)
 }
 
 /// Only capture and the bounded reader can create a video. This keeps
@@ -98,7 +432,8 @@ fn share_parameters_only(url: &str) -> bool {
     })
 }
 
-/// Forgetting a video must also cover the same page queued under a share link.
+/// Forgetting a source must also cover the same YouTube page queued under a
+/// share link or the same SMB share queued with stripped userinfo.
 pub fn contains_source(list: &Playlist, source: &PlaylistItem) -> bool {
     if list.items().contains(source) {
         return true;
@@ -106,34 +441,89 @@ pub fn contains_source(list: &Playlist, source: &PlaylistItem) -> bool {
     let PlaylistItem::Url(url) = source else {
         return false;
     };
-    let Some(removed) = YoutubeVideo::from_page(url, None, None) else {
-        return false;
-    };
-    list.items().iter().any(|item| {
-        matches!(item, PlaylistItem::Url(page) if YoutubeVideo::from_page(page, None, None)
-            .is_some_and(|video| video.page_url == removed.page_url))
-    })
+    if let Some(removed) = YoutubeVideo::from_page(url, None, None) {
+        return list.items().iter().any(|item| {
+            matches!(item, PlaylistItem::Url(page) if YoutubeVideo::from_page(page, None, None)
+                .is_some_and(|video| video.page_url == removed.page_url))
+        });
+    }
+    if let Some(removed) = sanitize_smb(url, true) {
+        return list.items().iter().any(|item| {
+            matches!(item, PlaylistItem::Url(other) if sanitize_smb(other, true).as_deref() == Some(removed.as_str()))
+        });
+    }
+    false
 }
 
 impl Entry {
     pub fn local_path(&self) -> Option<&Path> {
         match self {
             Self::Local(path) => Some(path),
-            Self::YouTube(_) => None,
+            Self::YouTube(_) | Self::Jellyfin(_) | Self::Smb(_) | Self::Http(_) => None,
+        }
+    }
+
+    pub fn jellyfin_ref(&self) -> Option<&JellyfinRef> {
+        match self {
+            Self::Jellyfin(entry) => Some(entry.reference()),
+            _ => None,
+        }
+    }
+
+    pub fn smb_url(&self) -> Option<&str> {
+        match self {
+            Self::Smb(entry) => Some(entry.url()),
+            _ => None,
+        }
+    }
+
+    pub fn http_url(&self) -> Option<&str> {
+        match self {
+            Self::Http(entry) => Some(entry.url()),
+            _ => None,
         }
     }
 
     fn capture(item: &PlaylistItem) -> Option<Self> {
         match item {
             PlaylistItem::Local(path) => Some(Self::Local(path.clone())),
-            PlaylistItem::Url(url) => Video::capture(url).map(Self::YouTube),
+            PlaylistItem::Url(url) => {
+                if jellyfin::is_direct_play(url) {
+                    JellyfinEntry::capture(url).map(Self::Jellyfin)
+                } else if youtube_open::is_youtube_url(url) {
+                    Video::capture(url).map(Self::YouTube)
+                } else if url.len() >= 6 && url[..6].eq_ignore_ascii_case("smb://") {
+                    SmbEntry::capture(url).map(Self::Smb)
+                } else if url.split_once("://").is_some_and(|(scheme, _)| {
+                    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+                }) {
+                    HttpEntry::capture(url).map(Self::Http)
+                } else {
+                    None
+                }
+            }
         }
     }
 
-    fn into_item(self) -> PlaylistItem {
+    fn into_item(self) -> Option<PlaylistItem> {
         match self {
-            Self::Local(path) => PlaylistItem::Local(path),
-            Self::YouTube(video) => PlaylistItem::Url(video.page()),
+            Self::Local(path) => Some(PlaylistItem::Local(path)),
+            Self::YouTube(video) => Some(PlaylistItem::Url(video.page())),
+            Self::Smb(entry) => Some(PlaylistItem::Url(entry.smb)),
+            Self::Http(entry) => Some(PlaylistItem::Url(entry.http)),
+            Self::Jellyfin(_) => None,
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Local(path) => path.as_os_str().len(),
+            Self::YouTube(video) => video.youtube_id.len(),
+            Self::Jellyfin(entry) => {
+                entry.jellyfin.profile.len() + 36 + entry.jellyfin.edition.len()
+            }
+            Self::Smb(entry) => entry.smb.len(),
+            Self::Http(entry) => entry.http.len(),
         }
     }
 }
@@ -146,30 +536,57 @@ impl<'de> Deserialize<'de> for Entry {
             type Value = Entry;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a local path or YouTube video ID")
+                f.write_str("a local path or credential-free network entry")
             }
 
             fn visit_str<E: de::Error>(self, path: &str) -> Result<Entry, E> {
                 Ok(Entry::Local(path.into()))
             }
 
-            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Entry, M::Error> {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct StoredId {
-                    youtube_id: String,
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Entry, M::Error> {
+                let key: String = map
+                    .next_key()?
+                    .ok_or_else(|| de::Error::custom("empty entry object"))?;
+                let entry = match key.as_str() {
+                    "youtube_id" => {
+                        let youtube_id: String = map.next_value()?;
+                        let video = Video { youtube_id };
+                        // A suffix on a valid ID must invalidate the entire document.
+                        if video.youtube_id.len() != 11
+                            || YoutubeVideo::from_page(&video.page(), Some(&video.youtube_id), None)
+                                .is_none()
+                        {
+                            return Err(de::Error::custom("invalid video ID"));
+                        }
+                        Entry::YouTube(video)
+                    }
+                    "jellyfin" => {
+                        let reference: JellyfinRef = map.next_value()?;
+                        if !reference.valid() {
+                            return Err(de::Error::custom("invalid Jellyfin reference"));
+                        }
+                        Entry::Jellyfin(JellyfinEntry {
+                            jellyfin: reference,
+                        })
+                    }
+                    "smb" => {
+                        let url: String = map.next_value()?;
+                        let entry = SmbEntry::validate_stored(&url)
+                            .ok_or_else(|| de::Error::custom("invalid SMB entry"))?;
+                        Entry::Smb(entry)
+                    }
+                    "http" => {
+                        let url: String = map.next_value()?;
+                        let entry = HttpEntry::validate_stored(&url)
+                            .ok_or_else(|| de::Error::custom("invalid HTTP entry"))?;
+                        Entry::Http(entry)
+                    }
+                    _ => return Err(de::Error::custom("unknown queue entry key")),
+                };
+                if map.next_key::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("unexpected extra field in queue entry"));
                 }
-                let StoredId { youtube_id } =
-                    StoredId::deserialize(de::value::MapAccessDeserializer::new(map))?;
-                let video = Video { youtube_id };
-                // A suffix on a valid ID must invalidate the entire document.
-                if video.youtube_id.len() != 11
-                    || YoutubeVideo::from_page(&video.page(), Some(&video.youtube_id), None)
-                        .is_none()
-                {
-                    return Err(de::Error::custom("invalid video ID"));
-                }
-                Ok(Entry::YouTube(video))
+                Ok(entry)
             }
         }
         deserializer.deserialize_any(Row)
@@ -208,7 +625,8 @@ struct Document<'a> {
     paths: Cow<'a, [Entry]>,
     index: usize,
     position: f64,
-    current: Fingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current: Option<Fingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     playback: Option<Playback>,
 }
@@ -284,9 +702,67 @@ fn open_regular(path: &Path) -> io::Result<Option<(File, fs::Metadata)>> {
 }
 
 impl ResumeQueue {
-    /// Only a local file can be opened paused without resolving a URL.
+    /// Local path of the current occurrence, when it is a local file.
     pub fn current_path(&self) -> Option<&Path> {
         self.entries.get(self.index)?.local_path()
+    }
+
+    /// Credential-free Jellyfin references in queue order.
+    pub fn jellyfin_refs(&self) -> Vec<JellyfinRef> {
+        self.entries
+            .iter()
+            .filter_map(Entry::jellyfin_ref)
+            .cloned()
+            .collect()
+    }
+
+    /// One unavailable, non-granting row per Jellyfin reference, in queue
+    /// order. Used when the rows cannot be re-authorized at restore time.
+    pub fn unavailable_jellyfin_rows(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(Entry::jellyfin_ref)
+            .map(JellyfinRef::unavailable_row)
+            .collect()
+    }
+
+    /// True when the current occurrence is a Jellyfin row.
+    pub fn current_is_jellyfin(&self) -> bool {
+        matches!(self.entries.get(self.index), Some(Entry::Jellyfin(_)))
+    }
+
+    /// True when any row requires profile-bound Jellyfin re-authorization.
+    pub fn has_jellyfin(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Jellyfin(_)))
+    }
+
+    /// Resolve the current occurrence to a playable item using freshly
+    /// authorized `okpjellyfin://` stream URIs (in queue order). Returns `None`
+    /// for a YouTube cursor or an unavailable/unauthorized Jellyfin cursor so
+    /// relaunch never substitutes a replacement row.
+    pub fn current_source(&self, jellyfin_streams: &[String]) -> Option<PlaylistItem> {
+        let entry = self.entries.get(self.index)?;
+        match entry {
+            Entry::Local(path) => Some(PlaylistItem::Local(path.clone())),
+            Entry::Smb(smb) => Some(PlaylistItem::Url(smb.smb.clone())),
+            Entry::Http(http) => Some(PlaylistItem::Url(http.http.clone())),
+            Entry::YouTube(_) => None,
+            Entry::Jellyfin(_) => {
+                let jf_index = self.entries[..self.index]
+                    .iter()
+                    .filter(|e| matches!(e, Entry::Jellyfin(_)))
+                    .count();
+                let stream = jellyfin_streams.get(jf_index)?;
+                if !jellyfin::is_direct_play(stream)
+                    || jellyfin::is_unavailable_playlist_stream(stream)
+                {
+                    return None;
+                }
+                Some(PlaylistItem::Url(stream.clone()))
+            }
+        }
     }
 
     fn version(&self) -> u32 {
@@ -296,24 +772,42 @@ impl ResumeQueue {
             .all(|entry| matches!(entry, Entry::Local(_)))
         {
             LOCAL_VERSION
-        } else {
+        } else if self
+            .entries
+            .iter()
+            .all(|entry| matches!(entry, Entry::Local(_) | Entry::YouTube(_)))
+        {
             MIXED_VERSION
+        } else {
+            NETWORK_VERSION
         }
     }
 
     /// Never silently drop an unsupported row or change a duplicate's index.
     pub fn capture(list: &Playlist, position: f64) -> Option<Self> {
-        if list.len() > MAX_ENTRIES || !matches!(list.current(), Some(PlaylistItem::Local(_))) {
+        if list.len() > MAX_ENTRIES {
+            return None;
+        }
+        let current = list.current()?;
+        if let PlaylistItem::Url(url) = current
+            && jellyfin::is_unavailable_playlist_stream(url)
+        {
+            return None;
+        }
+        let index = list.current_index()?;
+        let entries: Vec<Entry> = list
+            .items()
+            .iter()
+            .map(Entry::capture)
+            .collect::<Option<_>>()?;
+        // A YouTube page cannot be opened paused without resolving a URL.
+        if matches!(entries.get(index), None | Some(Entry::YouTube(_))) {
             return None;
         }
         Some(Self {
-            index: list.current_index()?,
+            index,
             position,
-            entries: list
-                .items()
-                .iter()
-                .map(Entry::capture)
-                .collect::<Option<_>>()?,
+            entries,
             playback: Some(Playback {
                 repeat: list.repeat(),
                 auto_advance: list.auto_advance(),
@@ -324,15 +818,50 @@ impl ResumeQueue {
 
     /// Restore the visible rows and the actual traversal independently.
     pub fn restore(self, list: &mut Playlist) -> bool {
-        if self.current_path().is_none()
-            || self
-                .playback
-                .as_ref()
-                .is_some_and(|p| !p.valid(self.entries.len()))
+        self.restore_with_jellyfin(list, Vec::new())
+    }
+
+    /// Restore the visible rows and traversal using freshly authorized
+    /// `okpjellyfin://` stream URIs (one per [`Entry::Jellyfin`] in order).
+    pub fn restore_with_jellyfin(self, list: &mut Playlist, jellyfin_streams: Vec<String>) -> bool {
+        if self
+            .playback
+            .as_ref()
+            .is_some_and(|p| !p.valid(self.entries.len()))
         {
             return false;
         }
-        let items: Vec<_> = self.entries.into_iter().map(Entry::into_item).collect();
+        let jf_count = self
+            .entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Jellyfin(_)))
+            .count();
+        if jellyfin_streams.len() != jf_count
+            || !jellyfin_streams
+                .iter()
+                .all(|url| jellyfin::is_direct_play(url))
+            || self.current_source(&jellyfin_streams).is_none()
+        {
+            return false;
+        }
+        let mut grants = jellyfin_streams.into_iter();
+        let mut items = Vec::with_capacity(self.entries.len());
+        for entry in self.entries {
+            match entry {
+                Entry::Jellyfin(_) => {
+                    let Some(stream) = grants.next() else {
+                        return false;
+                    };
+                    items.push(PlaylistItem::Url(stream));
+                }
+                other => {
+                    let Some(item) = other.into_item() else {
+                        return false;
+                    };
+                    items.push(item);
+                }
+            }
+        }
         let current = items[self.index].clone();
         list.reset(items, &current);
         list.set_current_index(self.index);
@@ -344,12 +873,16 @@ impl ResumeQueue {
         true
     }
 
-    // Check the entire list before probing just the current occurrence.
-    // Earlier and future entries may live on disconnected volumes.
-    fn fingerprint(&self) -> io::Result<Fingerprint> {
-        let current = self.current_path().ok_or(ErrorKind::InvalidInput)?;
-        if self.entries.len() > MAX_ENTRIES
-            || (self.playback.is_none() && self.version() == MIXED_VERSION)
+    // Check the entire list before probing just the current occurrence (when
+    // local). Earlier and future entries may live on disconnected volumes.
+    fn fingerprint(&self) -> io::Result<Option<Fingerprint>> {
+        let current = self
+            .entries
+            .get(self.index)
+            .ok_or(ErrorKind::InvalidInput)?;
+        if matches!(current, Entry::YouTube(_))
+            || self.entries.len() > MAX_ENTRIES
+            || (self.playback.is_none() && self.version() != LOCAL_VERSION)
             || self
                 .playback
                 .as_ref()
@@ -359,34 +892,58 @@ impl ResumeQueue {
             return Err(ErrorKind::InvalidInput.into());
         }
         let mut remaining = MAX_BYTES;
-        for path in self.entries.iter().filter_map(Entry::local_path) {
-            let len = path.as_os_str().len();
-            if len > MAX_PATH_BYTES
-                || len > remaining
-                || path.components().any(|c| c == Component::ParentDir)
-                || path
-                    .file_name()
-                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
-                || !(PlaylistSource::Local {
-                    path: path.to_owned(),
-                })
-                .valid()
-            {
+        for entry in &self.entries {
+            let len = entry.byte_len();
+            if len > MAX_PATH_BYTES || len > remaining {
                 return Err(ErrorKind::InvalidInput.into());
+            }
+            match entry {
+                Entry::Local(path) => {
+                    if path.components().any(|c| c == Component::ParentDir)
+                        || path
+                            .file_name()
+                            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+                        || !(PlaylistSource::Local {
+                            path: path.to_owned(),
+                        })
+                        .valid()
+                    {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                }
+                Entry::YouTube(_) => {}
+                Entry::Jellyfin(jf) => {
+                    if !jf.jellyfin.valid() {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                }
+                Entry::Smb(smb) => {
+                    if SmbEntry::validate_stored(&smb.smb).is_none() {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                }
+                Entry::Http(http) => {
+                    if HttpEntry::validate_stored(&http.http).is_none() {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                }
             }
             remaining -= len;
         }
+        let Entry::Local(current_path) = current else {
+            return Ok(None);
+        };
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let (_, meta) = open_regular(current)?.ok_or(ErrorKind::InvalidInput)?;
-        Ok(Fingerprint {
+        let (_, meta) = open_regular(current_path)?.ok_or(ErrorKind::InvalidInput)?;
+        Ok(Some(Fingerprint {
             size: meta.len(),
             modified: meta.modified()?,
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
             #[cfg(windows)]
             created: meta.created()?,
-        })
+        }))
     }
 }
 
@@ -423,6 +980,20 @@ impl PreparedSave {
         self.staged.persist(self.path).map_err(|e| e.error)?;
         Ok(())
     }
+
+    /// Publish only when no newer document was saved in the meantime.
+    pub fn commit_if_absent(self) -> io::Result<()> {
+        self.staged
+            .persist_noclobber(self.path)
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+/// Put a claimed queue back while it waits for something the relaunch
+/// cannot do yet (Jellyfin re-authorization). Never replaces a newer save.
+pub fn keep(config_dir: &Path, queue: &ResumeQueue) -> io::Result<()> {
+    prepare(config_dir, queue)?.commit_if_absent()
 }
 
 pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSave> {
@@ -708,7 +1279,9 @@ mod tests {
             "https://www.youtube.com/watch?v=SameVideo01#token=secret",
             "https://r1.googlevideo.com/videoplayback?sig=secret",
             "https://example.org/file.mp4?X-Amz-Signature=secret",
-            "https://example.org/video.mp4",
+            "https://user:pass@example.org/video.mp4",
+            "https://example.org/video.mp4?token=secret",
+            "https://example.org/watch",
             "okpverified://handoff/file.mp4",
             "okpjellyfin://session/file.mp4",
             "https://example.org/Videos/item/stream?api_key=private",
@@ -1084,5 +1657,191 @@ mod tests {
         queue.entries = vec![Entry::Local(alias)];
         assert!(save(config, &queue).is_err());
         assert_eq!(take(config).unwrap(), None);
+    }
+
+    #[test]
+    fn network_rows_strip_smb_credentials_and_reject_auth_tokens_and_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let state = config.join(STATE);
+        let smb_with_creds = PlaylistItem::Url(
+            "smb://mediauser:top-secret-pass@nas.example:445/share/movie.mkv".into(),
+        );
+        let http_clean = PlaylistItem::Url("https://media.example.org/streams/clip.mp4".into());
+        let mut list = Playlist::from_items(
+            vec![smb_with_creds, http_clean.clone()],
+            Some(&http_clean),
+            false,
+        );
+        list.set_current_index(0);
+        let queue = ResumeQueue::capture(&list, 77.0).unwrap();
+        save(config, &queue).unwrap();
+        let raw = fs::read_to_string(&state).unwrap();
+        for secret in ["mediauser", "top-secret-pass", "@"] {
+            assert!(!raw.contains(secret), "leaked {secret} in {raw}");
+        }
+        let doc = read_document(config);
+        assert_eq!(doc["version"], NETWORK_VERSION);
+        assert!(doc.get("current").is_none());
+        assert_eq!(
+            doc["paths"][0],
+            json!({"smb": "smb://nas.example:445/share/movie.mkv"})
+        );
+        assert_eq!(
+            doc["paths"][1],
+            json!({"http": "https://media.example.org/streams/clip.mp4"})
+        );
+        let restored = take(config).unwrap().expect("network queue");
+        assert_eq!(restored, queue);
+        assert_eq!(
+            restored.current_source(&[]),
+            Some(PlaylistItem::Url(
+                "smb://nas.example:445/share/movie.mkv".into()
+            ))
+        );
+
+        // Tampered network rows carrying credentials, tokens, headers, or a
+        // forged local fingerprint must be rejected and consumed.
+        for bad_row in [
+            json!({"smb": "smb://user:pass@nas.example/share/movie.mkv"}),
+            json!({"smb": "smb://nas.example/share/../escape.mkv"}),
+            json!({"smb": "smb://nas.example/share/movie.mkv?token=secret"}),
+            json!({"smb": "smb://nas.example/share/movie.mkv", "password": "secret"}),
+            json!({"http": "https://user:pass@media.example.org/clip.mp4"}),
+            json!({"http": "https://media.example.org/clip.mp4?token=secret"}),
+            json!({"http": "https://media.example.org/clip.mp4?X-Amz-Signature=sig"}),
+            json!({"http": "https://media.example.org/clip.mp4#token=secret"}),
+            json!({"http": "https://r1.googlevideo.com/videoplayback.mp4"}),
+            json!({"http": "https://media.example.org/clip.mp4", "headers": {"Authorization": "Bearer x"}}),
+            json!({"jellyfin": {"profile": "short", "item": Uuid::new_v4(), "edition": "cut"}}),
+            json!({"jellyfin": {"profile": "a".repeat(64), "item": Uuid::nil(), "edition": "cut"}}),
+            json!({"jellyfin": {"profile": "a".repeat(64), "item": Uuid::new_v4(), "edition": "cut", "token": "secret"}}),
+        ] {
+            let mut bad = doc.clone();
+            bad["paths"][0] = bad_row.clone();
+            fs::write(&state, bad.to_string()).unwrap();
+            assert_eq!(take(config).unwrap(), None, "{bad_row}");
+            assert!(!state.exists());
+        }
+    }
+
+    #[test]
+    fn percent_encoded_credential_keys_are_rejected_on_capture_and_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let state = config.join(STATE);
+        let encoded = [
+            "https://media.example.org/clip.mp4?api%5Fkey=abc",
+            "https://media.example.org/clip.mp4?%74oken=abc",
+            "https://media.example.org/clip.mp4?%54OKEN=abc",
+            "https://media.example.org/clip.mp4?Api%5fKey=abc",
+            "https://media.example.org/clip.mp4?api%255Fkey=abc",
+            "https://media.example.org/clip.mp4?x%2Damz%2Dsignature=abc",
+            "https://media.example.org/clip.mp4?quality=hd&%73ig=abc",
+        ];
+        let current = PlaylistItem::Url("https://media.example.org/current.mp4".into());
+        for url in encoded {
+            let row = PlaylistItem::Url(url.into());
+            let mut list = Playlist::from_items(vec![current.clone(), row], Some(&current), false);
+            list.set_current_index(0);
+            assert_eq!(ResumeQueue::capture(&list, 5.0), None, "captured {url}");
+        }
+
+        // An ordinary encoded key or value still persists.
+        let plain =
+            PlaylistItem::Url("https://media.example.org/clip.mp4?file%20name=a%20b".into());
+        let mut list = Playlist::from_items(vec![current.clone(), plain], Some(&current), false);
+        list.set_current_index(0);
+        let queue = ResumeQueue::capture(&list, 5.0).expect("plain query");
+        save(config, &queue).unwrap();
+        let doc = read_document(config);
+        for url in encoded {
+            let mut bad = doc.clone();
+            bad["paths"][1] = json!({ "http": url });
+            fs::write(&state, bad.to_string()).unwrap();
+            assert_eq!(take(config).unwrap(), None, "loaded {url}");
+            assert!(!state.exists());
+        }
+        let mut bad = doc.clone();
+        bad["paths"][1] = json!({"smb": "smb://nas.example/share/%74oken=abc.mkv"});
+        fs::write(&state, bad.to_string()).unwrap();
+        assert_eq!(take(config).unwrap(), None);
+    }
+
+    #[test]
+    fn unavailable_jellyfin_rows_never_play_but_persist_their_reference_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let reference = JellyfinRef {
+            profile: "a".repeat(64),
+            item: Uuid::new_v4(),
+            edition: "cut".into(),
+        };
+        let local = config.join("local.flac");
+        fs::write(&local, b"local").unwrap();
+        let saved = ResumeQueue {
+            entries: vec![
+                Entry::Local(local.clone()),
+                Entry::Jellyfin(JellyfinEntry {
+                    jellyfin: reference.clone(),
+                }),
+            ],
+            index: 0,
+            position: 9.0,
+            playback: Some(Playback {
+                repeat: RepeatMode::Off,
+                auto_advance: true,
+                order: Vec::new(),
+            }),
+        };
+        let rows = saved.unavailable_jellyfin_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(jellyfin::is_direct_play(&rows[0]));
+        assert!(jellyfin::is_unavailable_playlist_stream(&rows[0]));
+        assert_eq!(jellyfin::direct_play_title(&rows[0]), None);
+
+        let mut list = Playlist::default();
+        assert!(saved.clone().restore_with_jellyfin(&mut list, rows.clone()));
+        assert_eq!(list.items()[1], PlaylistItem::Url(rows[0].clone()));
+        // The next quit writes the same reference, never the stand-in URI.
+        let again = ResumeQueue::capture(&list, 9.0).expect("recaptured");
+        assert_eq!(again.jellyfin_refs(), vec![reference.clone()]);
+        save(config, &again).unwrap();
+        assert!(
+            !fs::read_to_string(config.join(STATE))
+                .unwrap()
+                .contains("okpjellyfin://")
+        );
+        assert_eq!(take(config).unwrap(), Some(again));
+
+        // An unavailable current row is never a resume target.
+        let mut current = saved.clone();
+        current.index = 1;
+        assert_eq!(current.current_source(&rows), None);
+        list.set_current_index(1);
+        assert_eq!(ResumeQueue::capture(&list, 9.0), None);
+    }
+
+    #[test]
+    fn keep_puts_a_claimed_queue_back_without_replacing_a_newer_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let older = fixture(config);
+        keep(config, &older).unwrap();
+        assert_eq!(take(config).unwrap(), Some(older.clone()));
+
+        let mut newer = older.clone();
+        newer.position = 99.0;
+        save(config, &newer).unwrap();
+        assert!(keep(config, &older).is_err());
+        assert_eq!(take(config).unwrap(), Some(newer));
+    }
+
+    #[test]
+    fn contains_source_matches_smb_rows_regardless_of_inline_userinfo() {
+        let with_creds = PlaylistItem::Url("smb://alice:secret@nas.example/media/song.flac".into());
+        let clean = PlaylistItem::Url("smb://nas.example/media/song.flac".into());
+        let list = Playlist::from_items(vec![with_creds], None, false);
+        assert!(contains_source(&list, &clean));
     }
 }

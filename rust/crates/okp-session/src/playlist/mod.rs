@@ -1170,10 +1170,11 @@ impl SessionPlaylist {
     pub(crate) fn restored(
         &mut self,
         queue: okp_core::queue_resume::ResumeQueue,
+        jellyfin_streams: Vec<String>,
         history: &crate::history::SessionHistory,
     ) {
         self.closed();
-        queue.restore(&mut self.list);
+        queue.restore_with_jellyfin(&mut self.list, jellyfin_streams);
         // The handoff only carries public IDs. Build the profile's title
         // index once, and only for a queue containing videos.
         let mut titles = std::cell::LazyCell::new(|| history.visible_youtube_titles());

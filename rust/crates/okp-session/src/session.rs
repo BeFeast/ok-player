@@ -2,6 +2,7 @@
 
 mod dialogue;
 mod relaunch;
+pub use relaunch::JellyfinAuthorizer;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -3094,6 +3095,8 @@ impl State {
                 && !replacing_resume
             {
                 self.relaunch.discard();
+            } else if matches!(command, Command::Open { .. }) {
+                self.relaunch.supersede();
             } else {
                 self.relaunch.cancel();
             }
@@ -7548,7 +7551,7 @@ impl State {
             let mut forward = |resolved: &PlayerCommand, request_id| match &*command {
                 Command::Open {
                     source:
-                        MediaSource {
+                        source @ MediaSource {
                             kind: SourceKind::Url,
                             location,
                             path_bytes: None,
@@ -7642,9 +7645,15 @@ impl State {
                         Err(message)
                     } else {
                         url_resolver.cancel();
-                        engine
-                            .forward(&command, request_id)
-                            .map(|entry| load = entry)
+                        if paused && let Some(seconds) = *resume_from {
+                            engine
+                                .open_paused(source, seconds)
+                                .map(|entry| load = entry)
+                        } else {
+                            engine
+                                .forward(&command, request_id)
+                                .map(|entry| load = entry)
+                        }
                     }
                 }
                 Command::Open {
