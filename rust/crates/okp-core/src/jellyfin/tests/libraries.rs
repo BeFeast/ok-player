@@ -222,7 +222,7 @@ fn music_grid_pages_are_scoped_to_the_selected_library_and_reuse_versioned_artwo
     for fragment in [
         "recursive=true",
         "includeItemTypes=MusicAlbum",
-        "sortBy=SortName",
+        "sortBy=AlbumArtist%2CProductionYear%2CSortName",
         "enableUserData=false",
     ] {
         assert!(requests[2].line.contains(fragment), "{fragment}");
@@ -728,4 +728,37 @@ fn browsing_folders_cannot_revoke_a_separately_issued_library_root() {
     assert_eq!(result["entries"].as_array().unwrap().len(), 1);
     let log = calls.join().unwrap();
     assert!(log[3].line.contains(&format!("parentId={:032x}", 2)));
+}
+
+#[test]
+fn folder_pages_assign_same_movie_key_for_partial_provider_copies_and_split_remakes() {
+    let movies = root(2, "Cinema", "movies");
+    let mut copy_a = child(2, 10, "Dune", "Movie");
+    copy_a["ProductionYear"] = json!(2021);
+    copy_a["ProviderIds"] = json!({"Imdb": "tt1160419", "Tmdb": "438631"});
+    let mut copy_b = child(2, 11, "Dune", "Movie");
+    copy_b["ProductionYear"] = json!(2021);
+    copy_b["ProviderIds"] = json!({"tmdb": "00438631"});
+    let mut remake = child(2, 12, "Dune", "Movie");
+    remake["ProductionYear"] = json!(1984);
+    remake["ProviderIds"] = json!({"Imdb": "tt0087182", "Tmdb": "841"});
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![movies]),
+        body(&json!({"Items": [copy_a], "StartIndex": 0, "TotalRecordCount": 3}).to_string()),
+        body(
+            &json!({"Items": [copy_b, remake], "StartIndex": 1, "TotalRecordCount": 3}).to_string(),
+        ),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let first = children(&mut client, 2, 2, 0);
+    let second = children(&mut client, 2, 2, 1);
+    let key_a = first["entries"][0]["video"]["movieKey"].as_str().unwrap();
+    let key_b = second["entries"][0]["video"]["movieKey"].as_str().unwrap();
+    let key_remake = second["entries"][1]["video"]["movieKey"].as_str().unwrap();
+    assert_eq!(key_a, key_b);
+    assert_ne!(key_a, key_remake);
+    calls.join().unwrap();
 }

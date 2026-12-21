@@ -80,6 +80,8 @@ struct JellyfinReply: Decodable {
     var libraries: [JellyfinNode]?
     var entries: [JellyfinNode]?
     var nextOffset: Int?
+    var sortable: Bool?
+    var preferenceProfile: String?
     var accessDenied: Bool?
     var items: [JellyfinTitle]?
     var home: JellyfinHome?
@@ -245,7 +247,7 @@ final class JellyfinLibrary {
         set {
             // A context menu can outlive the shelf that presented it.
             if let newValue, !containsResult(newValue) && !viewingHistory.contains(newValue)
-                && !lookupResults.contains(newValue) && !containsVideo(newValue) && nextEpisode != newValue { return }
+                && !containsLookup(newValue) && !containsVideo(newValue) && nextEpisode != newValue { return }
             selectedTitle = newValue
         }
     }
@@ -327,15 +329,21 @@ final class JellyfinLibrary {
         results.contains { $0 == item || $0.copies?.contains(item) == true }
     }
 
+    private func containsLookup(_ item: JellyfinTitle) -> Bool {
+        lookupResults.contains { $0 == item || $0.copies?.contains(item) == true }
+    }
+
     func copies(for item: JellyfinTitle) -> [JellyfinTitle] {
         if let directory {
             guard let key = item.movieKey, let files = directory.files[key],
                   files.count > 1, files.contains(item) else { return [] }
             return files
         }
-        guard let card = results.first(where: {
+        let matches: (JellyfinTitle) -> Bool = {
             $0.id == item.id || $0.copies?.contains(where: { $0.id == item.id }) == true
-        }), let copies = card.copies, !copies.isEmpty else { return [] }
+        }
+        guard let card = results.first(where: matches) ?? lookupResults.first(where: matches),
+              let copies = card.copies, !copies.isEmpty else { return [] }
         return [card] + copies
     }
     static let quickPickLimit = 3
@@ -555,6 +563,7 @@ final class JellyfinLibrary {
         let connection = JellyfinConnection()
         self.init(send: connection.send)
         cancelPendingObservations = connection.cancelPendingObservations
+        sortStore = JellyfinSortStore(defaults: .standard)
     }
     init(send: @escaping Send) { self.send = send }
 
@@ -825,6 +834,7 @@ final class JellyfinLibrary {
             }
             if let hint, !guest { hintCache()?.save(hint) }
             user = name
+            preferenceProfile = guest ? nil : reply.preferenceProfile
             viewingAvailable = !guest && reply.viewing == true
             playlistProfile = viewingAvailable ? reply.playlistProfile : nil
             viewingWritable = viewingAvailable && reply.writable == true
@@ -868,6 +878,43 @@ final class JellyfinLibrary {
     }
     let musicSession = JellyfinMusicSession()
     @ObservationIgnored private var albumPages: [ObjectIdentifier: JellyfinDirectory] = [:]
+    /// Persists library orders. Without a store a choice lasts for the session.
+    @ObservationIgnored var sortStore: JellyfinSortStore?
+    @ObservationIgnored private var preferenceProfile: String?
+    @ObservationIgnored private var sessionSorts: [String: JellyfinSort] = [:]
+
+    private func isMusic(_ node: JellyfinNode) -> Bool { node.collection?.lowercased() == "music" }
+
+    /// This account's order for a library: the choice made in this session,
+    /// then the saved one, then the library's default.
+    func preferredSort(for root: JellyfinNode) -> JellyfinSort {
+        let options = isMusic(root) ? JellyfinSort.music : JellyfinSort.directory
+        if let chosen = sessionSorts[root.id] { return chosen }
+        if !privateSession, let preferenceProfile,
+           let saved = sortStore?.sort(profile: preferenceProfile, library: root.id), options.contains(saved) {
+            return saved
+        }
+        return options[0]
+    }
+
+    /// The orders offered for a list on screen. Seasons, playlists and album
+    /// tracks keep their own order and offer none.
+    func sortOptions(for page: JellyfinDirectory) -> [JellyfinSort] {
+        guard page.sort != nil, page.sortable == true, let root = folders.first,
+              page === musicGrid || (page === directory && !isMusic(root.node)) else { return [] }
+        return isMusic(root.node) ? JellyfinSort.music : JellyfinSort.directory
+    }
+
+    func selectSort(_ sort: JellyfinSort, for page: JellyfinDirectory) {
+        guard user != nil, !applyingVisibility, let root = folders.first, page.sort != sort,
+              sortOptions(for: page).contains(sort) else { return }
+        sessionSorts[root.node.id] = sort
+        if !privateSession, let preferenceProfile {
+            sortStore?.save(sort, profile: preferenceProfile, library: root.node.id)
+        }
+        page.restart(sort)
+        fetchChildren(page, in: root)
+    }
 
     /// A Home card holds this profile's exact route, never a reusable server ID.
     final class HomeItem: Identifiable {
@@ -906,7 +953,7 @@ final class JellyfinLibrary {
         openLibrary(item.root)
         guard folders.first?.node === item.root else { return false }
         if album {
-            guard let grid = musicGrid, grid.entries.contains(where: { $0 === item.node }) else { return false }
+            guard let grid = musicGrid, grid.holds(item.node) else { return false }
             if !item.node.matchesMusicSearch(grid.filter) { grid.filter = "" }
             openAlbum(item.node)
             return directory?.node === item.node
@@ -942,7 +989,7 @@ final class JellyfinLibrary {
     }
 
     func albumPage(_ album: JellyfinNode) -> JellyfinDirectory? {
-        guard let grid = musicGrid, grid.entries.contains(where: { $0 === album }),
+        guard let grid = musicGrid, grid.holds(album),
               album.kind == "MusicAlbum", album.folder else { return nil }
         let key = ObjectIdentifier(album)
         if let existing = albumPages[key] { return existing }
@@ -964,7 +1011,7 @@ final class JellyfinLibrary {
 
     func albumAppeared(_ album: JellyfinNode) {
         guard !applyingVisibility, !previewing, user != nil,
-              album === musicAlbum || musicGrid?.entries.contains(where: { $0 === album }) == true ||
+              album === musicAlbum || musicGrid?.holds(album) == true ||
                 (homeAvailable && musicSession.recentAlbums.contains(where: { $0.node === album })) else { return }
         queueImage(album.id, artwork: album.artwork == true, tag: album.artworkTag)
         drainImages()
@@ -973,7 +1020,7 @@ final class JellyfinLibrary {
     func requestSong(root: JellyfinDirectory, album: JellyfinNode, track: JellyfinNode,
                      completion: @escaping (JellyfinReply) -> Void) {
         guard user != nil, !applyingVisibility, libraries.contains(where: { $0 === root.node }),
-              root.entries.contains(where: { $0 === album }),
+              root.holds(album),
               let page = albumPages[ObjectIdentifier(album)], page.nextOffset == nil,
               page.entries.contains(where: { $0 === track }) else {
             completion(JellyfinReply(error: "This song is no longer available."))
@@ -1016,7 +1063,8 @@ final class JellyfinLibrary {
             folders = path
             return
         }
-        let page = JellyfinDirectory(node)
+        let root = folders.first?.node ?? node
+        let page = JellyfinDirectory(node, sort: preferredSort(for: root))
         folders.append(page)
         loadMore(page)
     }
@@ -1033,7 +1081,7 @@ final class JellyfinLibrary {
         guard let root = folders.first, user != nil, !applyingVisibility else { return }
         let grid = musicGrid
         let album = albumPages[ObjectIdentifier(page.node)] === page &&
-            grid?.entries.contains(where: { $0 === page.node }) == true
+            grid?.holds(page.node) == true
         guard directory === page || grid === page || album else { return }
         fetchChildren(page, in: root)
     }
@@ -1044,8 +1092,10 @@ final class JellyfinLibrary {
         page.loading = true
         page.error = nil
         var request: [String: Any] = ["action": "children", "root": root.node.id, "parent": page.node.id, "offset": offset]
-        if root.node.collection?.lowercased() == "music" { request["music"] = true }
-        send(request) { [weak self, weak root, weak page, epoch = account] reply in
+        if isMusic(root.node) { request["music"] = true }
+        // Album tracks always arrive in Disc -> Track order.
+        if !album, let sort = page.sort { request["sort"] = sort.rawValue }
+        send(request) { [weak self, weak root, weak page, epoch = account, generation = page.generation] reply in
             guard let self, account == epoch else { return }
             if reply.expired == true { reset(); problem = reply.error; return }
             if reply.accessDenied == true {
@@ -1060,6 +1110,8 @@ final class JellyfinLibrary {
             // The core advances the cursor when it returns a page. Finish a
             // hidden path's own request once, but never revive a popped folder.
             guard let root, let page else { return }
+            // A page requested before the order changed belongs to another list.
+            guard page.generation == generation else { return }
             let path = folders.first === root ? folders : savedPaths[ObjectIdentifier(root.node)]
             guard path?.first === root,
                   path?.contains(where: { $0 === page }) == true || albumPages[ObjectIdentifier(page.node)] === page
@@ -1072,6 +1124,7 @@ final class JellyfinLibrary {
             }
             page.append(entries)
             page.nextOffset = reply.nextOffset
+            if let sortable = reply.sortable { page.sortable = sortable }
             if album, page.nextOffset != nil {
                 fetchChildren(page, in: root)
             } else if album {
@@ -1426,8 +1479,17 @@ final class JellyfinLibrary {
                 // Update its badge in place until the next explicit filter
                 // change, without moving the grid or dismissing movie details.
                 guard let items = reply.items else { return }
-                let currentRows = Dictionary(items.map { ($0.movieKey ?? $0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                results = results.map { currentRows[$0.movieKey ?? $0.id] ?? $0 }
+                var currentRows: [String: JellyfinTitle] = [:]
+                for item in items {
+                    if let key = item.movieKey, currentRows[key] == nil { currentRows[key] = item }
+                    if currentRows[item.id] == nil { currentRows[item.id] = item }
+                    for copy in item.copies ?? [] where currentRows[copy.id] == nil {
+                        currentRows[copy.id] = item
+                    }
+                }
+                results = results.map { item in
+                    item.movieKey.flatMap { currentRows[$0] } ?? currentRows[item.id] ?? item
+                }
                 movieList = results
                 scopeCounts = reply.scopeCounts ?? scopeCounts
                 if scope == .all { genreCounts = reply.genreCounts ?? genreCounts }
@@ -1648,6 +1710,9 @@ final class JellyfinLibrary {
 
     private func clearCatalogue() {
         clearDirectories()
+        // Another account or privacy mode must not inherit a library's order.
+        preferenceProfile = nil
+        sessionSorts = [:]
         revision += 1
         account += 1
         invalidateViewing()
@@ -2055,7 +2120,7 @@ extension JellyfinLibrary {
         let selectedCopy = selection == item && copies(for: item).contains { $0.id == item.id }
         guard user != nil, !applyingVisibility, !previewing,
               selectedCopy || containsResult(item) || viewingHistory.contains(item) ||
-              lookupResults.contains(item) || containsVideo(item) else { return }
+              containsLookup(item) || containsVideo(item) else { return }
         var request: [String: Any] = ["action": "enqueue", "id": item.id]
         if selection == item, let chosen, let pin = chosen.revision {
             request["version"] = chosen.id

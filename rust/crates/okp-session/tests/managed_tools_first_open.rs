@@ -4,7 +4,8 @@
 //! still being installed waits for them instead of being refused.
 //!
 //! This file runs as its own process with `PATH` pointed at an empty folder,
-//! so discovery sees a host without `yt-dlp` whatever the test machine has.
+//! and `HOME` at the same folder, so discovery sees a host without `yt-dlp`
+//! whatever the test machine has.
 #![cfg(unix)]
 
 use std::fs;
@@ -30,8 +31,13 @@ fn host_without_yt_dlp() {
     EMPTY.get_or_init(|| {
         let dir = unique_temp_dir("okp-no-system-tools");
         // SAFETY: every test in this process calls this first and sets the
-        // same value under the `OnceLock`; nothing reads `PATH` before it.
-        unsafe { std::env::set_var("PATH", dir.path()) };
+        // same values under the `OnceLock`; nothing reads `PATH` or `HOME`
+        // before it. On macOS discovery also searches `$HOME/.local/bin`, so
+        // `HOME` points at the same empty folder.
+        unsafe {
+            std::env::set_var("PATH", dir.path());
+            std::env::set_var("HOME", dir.path());
+        }
         dir
     });
 }

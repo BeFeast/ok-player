@@ -5,6 +5,7 @@ pub mod app;
 pub mod apt_policy;
 pub mod apt_sources;
 pub mod aspect_resize;
+pub mod audio_device_hold;
 pub mod bookmarks;
 pub mod branding;
 pub mod candidate_build;

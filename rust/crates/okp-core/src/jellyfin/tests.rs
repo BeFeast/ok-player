@@ -8,6 +8,7 @@ mod identity;
 mod libraries;
 mod music;
 mod saved;
+mod sorting;
 mod subtitles;
 mod trickplay;
 mod viewing;

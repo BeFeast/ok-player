@@ -11,7 +11,48 @@ const MAX_FOLDERS: usize = 65_536;
 struct Folder {
     virtual_parent: bool,
     music: bool,
-    next: Option<(u32, bool)>,
+    /// Seasons, series, playlists and albums have an intrinsic item order.
+    ordered: bool,
+    next: Option<(u32, bool, Option<Sort>)>,
+}
+
+/// A library order is applied by the server before pagination, so every
+/// page continues one global order and no page is re-sorted by the client.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Sort {
+    AlbumArtistYear,
+    AlbumArtistNewest,
+    AlbumArtistTitle,
+    Title,
+    Year,
+    DateAdded,
+}
+
+impl Sort {
+    fn album_only(self) -> bool {
+        matches!(
+            self,
+            Sort::AlbumArtistYear | Sort::AlbumArtistNewest | Sort::AlbumArtistTitle
+        )
+    }
+
+    fn query(self) -> (&'static str, &'static str) {
+        match self {
+            Sort::AlbumArtistYear => (
+                "AlbumArtist,ProductionYear,SortName",
+                "Ascending,Ascending,Ascending",
+            ),
+            Sort::AlbumArtistNewest => (
+                "AlbumArtist,ProductionYear,SortName",
+                "Ascending,Descending,Ascending",
+            ),
+            Sort::AlbumArtistTitle => ("AlbumArtist,SortName", "Ascending,Ascending"),
+            Sort::Title => ("SortName", "Ascending"),
+            Sort::Year => ("ProductionYear,SortName", "Descending,Ascending"),
+            Sort::DateAdded => ("DateCreated,SortName", "Descending,Ascending"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -28,6 +69,8 @@ pub(super) struct Page {
     offset: u32,
     #[serde(default)]
     music: bool,
+    #[serde(default)]
+    sort: Option<Sort>,
 }
 
 fn id(row: &Value) -> Option<Uuid> {
@@ -46,6 +89,13 @@ fn virtual_folder(row: &Value) -> bool {
             row["CollectionType"].as_str(),
             Some("boxsets" | "playlists" | "folders")
         )
+}
+
+fn ordered_folder(row: &Value) -> bool {
+    matches!(
+        row["Type"].as_str(),
+        Some("Series" | "Season" | "Playlist" | "MusicAlbum")
+    )
 }
 
 fn folder(row: &Value) -> bool {
@@ -168,6 +218,7 @@ impl Libraries {
                     music: row["CollectionType"]
                         .as_str()
                         .is_some_and(|s| s.eq_ignore_ascii_case("music")),
+                    ordered: false,
                     next: None,
                 },
             );
@@ -187,18 +238,32 @@ impl Libraries {
             parent,
             offset,
             music,
+            sort,
         }: Page,
     ) -> Result<Value, Failure> {
         let key = (root, parent);
         let scope = *self.folders.get(&key).ok_or(Failure::InvalidRequest)?;
+        let albums = music && root == parent;
+        let songs = music && root != parent;
+        // Album tracks keep Disc -> Track order whatever the grid shows.
+        // A mode for another collection is a stale or confused request.
+        let sort = if albums {
+            Some(sort.unwrap_or(Sort::AlbumArtistYear))
+        } else if songs || scope.ordered {
+            None
+        } else if sort.is_some_and(Sort::album_only) {
+            return Err(Failure::InvalidRequest);
+        } else {
+            sort
+        };
+        // A page continues only the cursor issued for the same order. A reply
+        // for an order the shell has since replaced cannot extend its list.
         if !visibility.not_denied(parent)
-            || (offset != 0 && Some((offset, music)) != scope.next)
+            || (offset != 0 && Some((offset, music, sort)) != scope.next)
             || (music && !scope.music)
         {
             return Err(Failure::InvalidRequest);
         }
-        let albums = music && root == parent;
-        let songs = music && root != parent;
         let parent_id = parent.simple().to_string();
         let start = offset.to_string();
         let limit = PAGE_SIZE.to_string();
@@ -228,18 +293,15 @@ impl Libraries {
         ];
         let kind = if albums { "MusicAlbum" } else { "Audio" };
         if music {
+            query.push(("includeItemTypes", kind));
+        }
+        if songs {
             query.extend([
-                ("includeItemTypes", kind),
-                (
-                    "sortBy",
-                    if albums {
-                        "SortName"
-                    } else {
-                        "ParentIndexNumber,IndexNumber,SortName"
-                    },
-                ),
+                ("sortBy", "ParentIndexNumber,IndexNumber,SortName"),
                 ("sortOrder", "Ascending"),
             ]);
+        } else if let Some((by, order)) = sort.map(Sort::query) {
+            query.extend([("sortBy", by), ("sortOrder", order)]);
         }
         let page = server.get("/Items", &query);
         let page = match page {
@@ -336,6 +398,8 @@ impl Libraries {
         )?;
         let mut entries = Vec::new();
         let mut catalogue_rows = Vec::new();
+        let mut page_identities = HashMap::new();
+        let mut page_movie_keys = Vec::new();
         let mut grants = Vec::new();
         let mut seen = HashSet::new();
         for row in rows {
@@ -366,6 +430,7 @@ impl Libraries {
                     Folder {
                         virtual_parent: scope.virtual_parent || virtual_folder(row),
                         music: albums,
+                        ordered: scope.ordered || ordered_folder(row),
                         next: None,
                     },
                 ));
@@ -374,7 +439,23 @@ impl Libraries {
                 if node["artwork"] == true {
                     catalogue_rows.push(node.clone());
                 }
-            } else if let Some(video) = discover::project(row, true, visibility) {
+            } else if let Some((mut video, identity)) =
+                discover::project_with_identity(row, true, visibility)
+            {
+                if let Some(identity) = identity {
+                    let resolved_key = catalogue.resolve_folder_movie_key(
+                        root,
+                        parent,
+                        offset,
+                        &page_movie_keys,
+                        &identity,
+                    );
+                    video["movieKey"] = resolved_key.clone().into();
+                    page_movie_keys.push((resolved_key, identity.clone()));
+                    if let Some(video_id) = video["id"].as_str() {
+                        page_identities.insert(video_id.to_owned(), identity);
+                    }
+                }
                 let mut reply = json!({"items":[video]});
                 viewing.redact(&mut reply);
                 node["video"] = reply["items"][0].take();
@@ -398,9 +479,10 @@ impl Libraries {
                 viewing,
             )?;
         } else {
-            catalogue.update(
+            catalogue.update_with_identities(
                 Shelf::Children(root, parent, offset),
                 json!({"items":catalogue_rows}),
+                page_identities,
                 viewing,
             )?;
         }
@@ -410,16 +492,17 @@ impl Libraries {
                 .and_modify(|old| {
                     old.music |= grant.music;
                     old.virtual_parent |= grant.virtual_parent;
+                    old.ordered |= grant.ordered;
                 })
                 .or_insert(grant);
         }
         self.folders.insert(
             key,
             Folder {
-                next: next.map(|n| (n, music)),
+                next: next.map(|n| (n, music, sort)),
                 ..scope
             },
         );
-        Ok(json!({"entries":entries, "nextOffset":next}))
+        Ok(json!({"entries":entries, "nextOffset":next, "sortable":!(songs || scope.ordered)}))
     }
 }

@@ -44,6 +44,7 @@ struct LocalCatalogView: View {
             HStack(spacing: 12) {
                 TextField("Find a title or file", text: $catalog.query)
                     .textFieldStyle(.roundedBorder)
+                    .browserFindTarget(.local)
                     .accessibilityLabel("Search videos on this Mac")
                     .accessibilityIdentifier("catalog.search")
                 Button(action: catalog.refresh) { Image(systemName: "arrow.clockwise") }
@@ -70,15 +71,17 @@ struct LocalCatalogView: View {
                 }
                 if catalog.busy { ProgressView().controlSize(.small) }
             }
-            if catalog.partial || !catalog.affectedFolders.isEmpty {
-                HStack(alignment: .firstTextBaseline) {
-                    let folders = catalog.affectedFolders
-                    let paths = folders.map(\.path).joined(separator: "\n")
-                    Label(folders.isEmpty ? "Some folders could not be fully listed." :
-                            "Check access to " + folders.map(\.name).joined(separator: ", "),
-                          systemImage: "exclamationmark.triangle")
-                        .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)
-                        .lineLimit(2).help(paths)
+            if let warning = catalog.folderWarning {
+                HStack(alignment: .top) {
+                    ScrollView {
+                        Label(warning, systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 86)
+                    .scrollBounceBehavior(.basedOnSize)
                     if !catalog.privateSession {
                         Button("Review Folders", action: catalog.manageFolders).buttonStyle(.link)
                     }
@@ -153,6 +156,7 @@ struct LocalCatalogView: View {
             if let enqueue { Button("Play Next") { catalog.open(item, perform: enqueue) } }
             Button("Show Details") { catalog.select(item) }
             Button("Show in Finder") { reveal(item) }
+            Button("Copy Path") { LocalFilePath.copy(item.source) }
             if catalog.previews[item.path]?.failed == true {
                 Button("Retry Preview") { catalog.retryPreview(item) }
             }
@@ -196,12 +200,21 @@ struct LocalCatalogView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(item.title).font(.title.bold()).lineLimit(3)
                         if let year = item.year { Text(String(year)).foregroundStyle(.secondary) }
-                        Text(verbatim: item.path).font(.callout).foregroundStyle(.secondary)
-                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled).accessibilityIdentifier("catalog.path")
-                        Button("Show in Finder") { reveal(item) }
-                            .buttonStyle(.link).disabled(catalog.busy)
-                            .accessibilityIdentifier("catalog.reveal")
+                        if let path = LocalFilePath.display(item.source) {
+                            Text(verbatim: path).font(.callout).foregroundStyle(.secondary)
+                                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled).help(path)
+                                .accessibilityLabel("Path")
+                                .accessibilityValue(path)
+                                .accessibilityIdentifier("catalog.path")
+                            HStack(spacing: 14) {
+                                Button("Show in Finder") { reveal(item) }
+                                    .disabled(catalog.busy)
+                                    .accessibilityIdentifier("catalog.reveal")
+                                Button("Copy Path") { LocalFilePath.copy(item.source) }
+                                    .accessibilityIdentifier("catalog.copy-path")
+                            }.buttonStyle(.link)
+                        }
                         if let mark = catalog.mark(for: item) {
                             Text(LocalEditionText.caption(mark)).font(.callout).monospacedDigit()
                         }
@@ -316,6 +329,12 @@ private struct CatalogFolders: View {
                                         } else if folder.partial == true {
                                             Text("Only part of this folder could be listed.")
                                                 .foregroundStyle(PaletteRole.danger.swiftUI)
+                                            Text(LocalCatalog.partialHelp).font(.caption)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .foregroundStyle(.secondary)
+                                            Button("Check Again") { catalog.refresh() }
+                                                .controlSize(.small).disabled(catalog.busy)
+                                                .accessibilityIdentifier("catalog.recheck")
                                         }
                                         Toggle("Online descriptions", isOn: Binding(
                                             get: { folder.online },

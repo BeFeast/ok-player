@@ -328,10 +328,10 @@ def exercise_loopback(name, video, port):
     elif name == "unified-libraries":
         lib = fixture["Libraries"]
 
-        def page(node, private=False, offset=0, music=""):
+        def page(node, private=False, offset=0, music="", sort="&sortBy=SortName&sortOrder=Ascending"):
             request(f"Items?parentId={node['Id']}&startIndex={offset}&limit=36&enableTotalRecordCount=true"
                     f"&collapseBoxSetItems=false&recursive={str(bool(music)).lower()}"
-                    f"&enableUserData={str(not (private or music)).lower()}{music}")
+                    f"&enableUserData={str(not (private or music)).lower()}{music}{sort}")
 
         views = "UserViews?includeExternalContent=false"
         ancestry = f"Items/{lib.studio['Id']}/Ancestors"
@@ -344,10 +344,15 @@ def exercise_loopback(name, video, port):
                 page(lib.vinyl)
                 request(ancestry)
                 page(lib.studio)
-                page(lib.album)
-                page(lib.album, offset=36)
-                page(lib.live, music="&includeItemTypes=MusicAlbum&sortBy=SortName&sortOrder=Ascending")
-                page(lib.stage, music="&includeItemTypes=Audio&sortBy=ParentIndexNumber,IndexNumber,SortName&sortOrder=Ascending")
+                page(lib.album, sort="")
+                page(lib.album, offset=36, sort="")
+                page(lib.live,
+                     music="&includeItemTypes=MusicAlbum&sortBy=AlbumArtist,ProductionYear,SortName"
+                           "&sortOrder=Ascending,Ascending,Ascending",
+                     sort="")
+                page(lib.stage,
+                     music="&includeItemTypes=Audio&sortBy=ParentIndexNumber,IndexNumber,SortName&sortOrder=Ascending",
+                     sort="")
             page(lib.cinema)
             if viewer == "Viewer":
                 film = lib.pages[lib.cinema["Id"]][1][0]["Id"]

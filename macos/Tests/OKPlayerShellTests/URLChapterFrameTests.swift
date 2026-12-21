@@ -142,7 +142,12 @@ final class URLChapterFrameTests: XCTestCase {
 
     func testBookmarkThumbnailCacheKeySkipsOutOfRangeAndPreservesValidAndLargestSupported() throws {
         let thumbnails = BookmarkThumbnails()
-        let samplePath = "/movie-chapter-timestamp-test.mp4"
+        // The cache key fingerprints a real file, so the fixture must exist on disk.
+        let sampleURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("movie-chapter-timestamp-test-\(UUID().uuidString).mp4")
+        try Data("okp".utf8).write(to: sampleURL)
+        defer { try? FileManager.default.removeItem(at: sampleURL) }
+        let samplePath = sampleURL.path
 
         // Negative control: normal valid timestamps preserve exact millisecond cache keys.
         XCTAssertEqual(BookmarkThumbnails.cacheMillis(for: 0.0), 0)
