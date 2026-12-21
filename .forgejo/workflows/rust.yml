@@ -87,6 +87,9 @@ jobs:
       - name: AppImage publication and managed install policy
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/linux-appimage.Tests.py
 
+      - name: Signed release evidence for feedback
+        run: python3 -B scripts/tests/feedback-release.Tests.py
+
       - name: Browser extension and native host tests
         env:
           PYTHONDONTWRITEBYTECODE: 1
