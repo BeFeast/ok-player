@@ -27,7 +27,7 @@ use libc::{c_char, c_void};
 use crate::ffi;
 use crate::player::{
     AbLoopState, AudioDevice, AudioMetadata, Chapter, EndFileReason, EntryEvent, MediaInfo,
-    MpvEvent, PlaybackDiagnostics, PlaybackState, RawReader, SoftwareRotation, Track,
+    MpvError, MpvEvent, PlaybackDiagnostics, PlaybackState, RawReader, SoftwareRotation, Track,
     VideoDimensions, WaylandPresentationFeedback, audio_device_selected,
     audio_devices_from_entries, end_file_reason, media_info_with_source,
 };
@@ -378,12 +378,26 @@ impl EventPump {
         self.shared.entry_floor.fetch_max(id, Ordering::AcqRel);
     }
 
-    /// Reserve the lowest entry id a load queued now can receive: one above
-    /// every id known or reserved so far. libmpv only ever hands out larger ids,
-    /// so events of earlier entries compare below it (#769) while the queued
-    /// load never waits for libmpv's core thread (#1162).
-    pub(crate) fn reserve_next_entry(&self) -> i64 {
-        self.shared.entry_floor.fetch_add(1, Ordering::AcqRel) + 1
+    /// Queue a load with `send` and return the lowest entry id it can receive:
+    /// one above every id known or reserved so far. libmpv only ever hands out
+    /// larger ids, so events of earlier entries compare below it (#769) while
+    /// the queued load never waits for libmpv's core thread (#1162).
+    ///
+    /// The id is reserved before `send` runs. libmpv can start the file, and this
+    /// pump can record its id, before `send` returns; a reservation taken after
+    /// that would be one above the load's own id, and every event of the source
+    /// would read as superseded.
+    pub(crate) fn queue_load(
+        &self,
+        send: impl FnOnce() -> Result<(), MpvError>,
+    ) -> Result<i64, MpvError> {
+        let entry = self.shared.entry_floor.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Err(error) = send() {
+            // Nothing was queued: the next load gets this id.
+            self.shared.entry_floor.fetch_sub(1, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(entry)
     }
 
     pub(crate) fn begin_media_load(&self) {

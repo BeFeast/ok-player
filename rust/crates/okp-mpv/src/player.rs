@@ -2153,8 +2153,12 @@ impl Mpv {
         let path = path_to_cstring(path)?;
         let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
 
-        check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), 0, args.as_ptr()) })?;
-        Ok(self.pump.as_ref().map(EventPump::reserve_next_entry))
+        let send =
+            || check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), 0, args.as_ptr()) });
+        match self.pump.as_ref() {
+            Some(pump) => pump.queue_load(send).map(Some),
+            None => send().map(|()| None),
+        }
     }
 
     pub fn load_url(&self, url: &str) -> Result<(), MpvError> {
@@ -6292,6 +6296,49 @@ mod tests {
             .expect("async load should queue")
             .expect("a pumped engine reserves an entry id");
         assert!(loaded_b < reserved_c, "{loaded_b} < {reserved_c}");
+    }
+
+    /// On a busy machine the engine can start a queued file before the thread that queued
+    /// it runs again. The load must still recognise the events of its own file.
+    #[test]
+    fn a_file_that_starts_before_its_load_call_returns_is_not_superseded() {
+        let root = unique_temp_dir("okp-mpv-load-starts-first");
+        let clip = root.path().join("clip.avi");
+        write_codec_neutral_media_fixture(&clip);
+        let options = [
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options).expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        let pump = mpv.pump.as_ref().expect("the event pump is running");
+
+        let refused = pump.queue_load(|| Err(MpvError::MissingRenderContext));
+        assert!(refused.is_err());
+
+        let path = path_to_cstring(&clip).unwrap();
+        let args = [c"loadfile".as_ptr(), path.as_ptr(), ptr::null()];
+        let mut started = None;
+        let reserved = pump
+            .queue_load(|| {
+                check(unsafe { ffi::mpv_command_async(mpv.handle.as_ptr(), 0, args.as_ptr()) })?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while started.is_none() {
+                    assert!(Instant::now() < deadline, "the clip never loaded");
+                    std::thread::sleep(Duration::from_millis(5));
+                    started = mpv
+                        .take_lifecycle_events_with_entries()
+                        .into_iter()
+                        .find(|entry| matches!(entry.event, MpvEvent::FileLoaded { .. }))
+                        .and_then(|entry| entry.playlist_entry_id);
+                }
+                Ok(())
+            })
+            .expect("the load is queued");
+
+        // Equal, not just at most: the refused load above gave its id back.
+        assert_eq!(Some(reserved), started);
     }
 
     #[test]
