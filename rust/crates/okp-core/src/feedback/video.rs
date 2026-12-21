@@ -3,7 +3,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::io::Seek;
 
-const MAX_BYTES: u64 = 90_000_000;
+const MAX_BYTES: u64 = oklabs_feedback_wire::MAX_VIDEO;
 const INVALID: &str = "Choose a local MP4, MOV or WebM recording up to 90 MB.";
 const CHANGED: &str =
     "The recording is missing or changed. Remove it or choose the original again.";

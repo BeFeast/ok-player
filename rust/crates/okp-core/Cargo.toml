@@ -11,6 +11,7 @@ loopback-fixtures = []
 signed-updates = ["dep:sequoia-openpgp"]
 
 [dependencies]
+oklabs-feedback-wire = { path = "../oklabs-feedback-wire", version = "=1.0.0" }
 base64 = "0.22.1"
 encoding_rs = "=0.8.35"
 image.workspace = true

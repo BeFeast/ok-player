@@ -5,6 +5,8 @@ mod video;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use history::{Grant, WireReceipt};
 pub use history::{Progress, Stage};
+pub use oklabs_feedback_wire::Kind;
+use oklabs_feedback_wire::{DeliveryState, Field, ReportId, RetryAfter, Target};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -15,9 +17,13 @@ use std::{
 use uuid::Uuid;
 pub use video::Video;
 
-const ENDPOINT: &str = "https://pomoi.co/api/feedback/ok-player";
+const TARGET: Target<'static> = Target {
+    app: "ok-player",
+    repository: "BeFeast/ok-player",
+};
+#[cfg(test)]
 const ISSUE_BASE: &str = "https://git.oklabs.uk/BeFeast/ok-player/issues/";
-const MAX_SCREENSHOT: usize = 8 * 1024 * 1024;
+const MAX_SCREENSHOT: usize = oklabs_feedback_wire::MAX_IMAGE;
 // Four original PNGs plus the exact upload, base64-encoded, and room for receipts.
 const MAX_STATE: u64 = 56 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -28,14 +34,6 @@ const UNCERTAIN: &str =
 const LOCAL_ERROR: &str = "Could not save or read feedback on this device.";
 const BUSY: &str = "Feedback is being sent from another window.";
 const STALE: &str = "The saved feedback has changed. Reopen Feedback before trying again.";
-
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    #[default]
-    Bug,
-    Feature,
-}
 
 /// Deliberately limited to build and platform data. Playback details are private.
 #[derive(Clone, Deserialize, Serialize)]
@@ -129,6 +127,8 @@ pub struct Draft {
 
 #[derive(Default, Deserialize, Serialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "DeliveryState::is_draft")]
+    delivery: DeliveryState,
     // Private to the local outbox. The UI token rotates on each attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     report_id: Option<Uuid>,
@@ -190,7 +190,7 @@ impl Outbox {
     pub fn new(config_dir: &Path) -> Self {
         Self {
             path: config_dir.join("feedback.json"),
-            endpoint: ENDPOINT.into(),
+            endpoint: TARGET.endpoint().expect("valid built-in feedback target"),
         }
     }
 
@@ -222,6 +222,7 @@ impl Outbox {
         if state.draft.as_ref().map(|draft| draft.token) != Some(token) {
             return Err(STALE);
         }
+        state.delivery = DeliveryState::Draft;
         state.report_id = None;
         state.upload_png = None;
         state.draft = None;
@@ -244,16 +245,20 @@ impl Outbox {
                 "The name must contain at most 128 characters and no control characters.".into(),
             );
         }
-        let meta =
-            serde_json::to_vec(&report.meta).map_err(|_| "Could not prepare system details.")?;
         let log = report
             .diagnostics
             .as_ref()
-            .and_then(|data| serde_json::to_vec_pretty(data).ok());
+            .and_then(|data| serde_json::to_string_pretty(data).ok());
         let _lock = self.lock()?;
         let mut state = self.read()?;
         if state.draft.as_ref().map(|draft| draft.token) != token {
             return Err(STALE.into());
+        }
+        if state.draft.is_some() && state.delivery.check_retry().is_err() {
+            return Err(SendFailure {
+                message: "The feedback service is rate limited. Your report is saved. Try again later.",
+                token,
+            });
         }
         let install_id = *state.install_id.get_or_insert_with(Uuid::new_v4);
         state.reporter_name = name.to_owned();
@@ -264,15 +269,15 @@ impl Outbox {
             state.report_id = None;
         }
         let report_id = *state.report_id.get_or_insert_with(Uuid::new_v4);
-        if report_id == install_id
-            || report_id.get_version_num() != 4
-            || report_id.get_variant() != uuid::Variant::RFC4122
-        {
+        let Some(key) = ReportId::parse(&report_id.to_string())
+            .ok()
+            .filter(|_| report_id != install_id)
+        else {
             return Err(SendFailure {
                 message: "The saved retry key is invalid. Copy the report and check the issue tracker before using Discard draft to start over.",
                 token,
             });
-        }
+        };
         let same_gallery = state.draft.as_ref().is_some_and(|d| {
             d.report.screenshot == report.screenshot
                 && d.report.extra_screenshots == report.extra_screenshots
@@ -290,19 +295,28 @@ impl Outbox {
                 .as_ref()
                 .map(|png| gallery::Upload::new(&report, png))
         };
-        let (boundary, body) = multipart(
-            &report,
-            &meta,
-            screenshot.as_deref(),
-            log.as_deref(),
-            install_id,
-            report_id,
-        );
+        let fields = oklabs_feedback_wire::Report {
+            target: TARGET,
+            report_id: Some(key),
+            install_id: Some(install_id),
+            reporter_name: Some(name),
+            text: &report.text,
+            title: None,
+            kind: report.kind,
+            meta: serde_json::to_value(&report.meta)
+                .map_err(|_| "Could not prepare system details.")?,
+            screenshot: screenshot.as_deref(),
+            log: log.as_deref(),
+        }
+        .fields()
+        .map_err(|_| "Check the feedback details and attachment limits before sending.")?;
+        let (boundary, body) = multipart(fields, report.video.as_ref());
         self.recover_videos(&state)?;
         let previous = state.video_id;
         let video = self.stage_video(&state, &report)?;
         state.video_id = video.as_ref().map(|(id, _)| *id);
         let token = Uuid::new_v4();
+        state.delivery = DeliveryState::Uncertain;
         state.draft = Some(Draft {
             token,
             report,
@@ -314,9 +328,15 @@ impl Outbox {
             return Err(e.into());
         }
         self.remove_video(previous);
-        match self.post(&boundary, &body, video.map(|(_, file)| file)) {
+        match self.post(
+            &boundary,
+            &body,
+            video.map(|(_, file)| file),
+            &mut state.delivery,
+        ) {
             Ok(response) => {
                 let receipt = state.remember(response, report_id);
+                state.delivery = DeliveryState::Draft;
                 state.report_id = None;
                 state.upload_png = None;
                 state.draft = None;
@@ -403,6 +423,7 @@ impl Outbox {
         boundary: &str,
         body: &[u8],
         video: Option<File>,
+        delivery: &mut DeliveryState,
     ) -> Result<WireReceipt, &'static str> {
         let request = self
             .agent(Duration::from_secs(if video.is_some() { 240 } else { 45 }))
@@ -435,8 +456,9 @@ impl Outbox {
                 let wire: WireReceipt = serde_json::from_slice(&bytes).map_err(|_| UNCERTAIN)?;
                 let receipt = &wire.receipt;
                 if bytes.len() > 4096
-                    || receipt.issue_number == 0
-                    || receipt.issue_url != format!("{ISSUE_BASE}{}", receipt.issue_number)
+                    || TARGET
+                        .validate_issue(receipt.issue_number, &receipt.issue_url)
+                        .is_err()
                 {
                     return Err(UNCERTAIN);
                 }
@@ -452,6 +474,13 @@ impl Outbox {
                 "An earlier version of this draft was received. Check the issue tracker before discarding or starting a new report.",
             ),
             429 => {
+                *delivery = DeliveryState::RateLimited(
+                    response
+                        .headers()
+                        .get("Retry-After")
+                        .and_then(|header| header.to_str().ok())
+                        .and_then(RetryAfter::parse),
+                );
                 Err("The feedback service is rate limited. Your report was saved. Try again later.")
             }
             503 => Err("The feedback service is temporarily unavailable. Your report was saved."),
@@ -470,14 +499,7 @@ impl Drop for OutboxLock {
     }
 }
 
-fn multipart(
-    report: &Report,
-    meta: &[u8],
-    png: Option<&[u8]>,
-    log: Option<&[u8]>,
-    install_id: Uuid,
-    report_id: Uuid,
-) -> (String, Vec<u8>) {
+fn multipart(fields: Vec<Field<'_>>, video: Option<&Video>) -> (String, Vec<u8>) {
     let boundary = format!("okp-{}", Uuid::new_v4());
     let mut bytes = Vec::new();
     let mut part = |name: &str, file: Option<(&str, &str)>, data: &[u8]| {
@@ -493,32 +515,16 @@ fn multipart(
         bytes.extend_from_slice(data);
         bytes.extend_from_slice(b"\r\n");
     };
-    part("text", None, report.text.as_bytes());
-    part(
-        "kind",
-        None,
-        match report.kind {
-            Kind::Bug => b"bug",
-            Kind::Feature => b"fr",
-        },
-    );
-    part("meta", None, meta);
-    part("report_id", None, report_id.to_string().as_bytes());
-    part("install_id", None, install_id.to_string().as_bytes());
-    if !report.reporter_name.trim().is_empty() {
-        part(
-            "reporter_name",
-            None,
-            report.reporter_name.trim().as_bytes(),
-        );
+    for field in fields {
+        match field {
+            Field::Text(name, text) => part(name, None, text.as_bytes()),
+            Field::Screenshot(bytes) => {
+                part("screenshot", Some(("screenshot.png", "image/png")), bytes)
+            }
+            Field::Log(log) => part("log", Some(("log.txt", "text/plain")), log.as_bytes()),
+        }
     }
-    if let Some(png) = png {
-        part("screenshot", Some(("screenshot.png", "image/png")), png);
-    }
-    if let Some(log) = log {
-        part("log", Some(("log.txt", "text/plain")), log);
-    }
-    if let Some(video) = &report.video {
+    if let Some(video) = video {
         let (name, mime) = video.part();
         write!(bytes, "--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n").expect("Vec write");
     } else {
@@ -1197,6 +1203,55 @@ mod tests {
     }
 
     #[test]
+    fn shared_contract_rejects_oversized_metadata_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), 0);
+        let mut input = report();
+        input.meta.source = "a".repeat(16385);
+        let failure = outbox.submit(None, input).err().unwrap();
+        assert!(failure.token.is_none());
+        assert!(outbox.form().unwrap().draft.is_none());
+    }
+
+    #[test]
+    fn shared_contract_preserves_retry_after_when_reopening_a_legacy_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, requests, worker) =
+            fixture(vec![("429 Too Many Requests\r\nRetry-After: 3600", "{}")]);
+        let outbox = Outbox::loopback(dir.path(), port);
+        let token = Uuid::new_v4();
+        let original = report();
+        let legacy = serde_json::json!({
+            "reporter_name":"", "draft":{"token":token, "message":"Pending", "report":original}
+        });
+        fs::write(&outbox.path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let draft = outbox.form().unwrap().draft.unwrap();
+        let first = outbox.submit(Some(token), draft.report).err().unwrap();
+        let (headers, body) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+        let saved = fs::read(&outbox.path).unwrap();
+        let reopened = Outbox::loopback(dir.path(), port);
+        let draft = reopened.form().unwrap().draft.unwrap();
+        assert_eq!(first.token, Some(draft.token));
+        let blocked = reopened.submit(first.token, draft.report).err().unwrap();
+        assert_eq!(blocked.token, first.token);
+        assert!(blocked.message.contains("rate limited"));
+        assert_eq!(fs::read(&outbox.path).unwrap(), saved);
+        assert_eq!(
+            field(&headers, &body, "report_id"),
+            reopened
+                .read()
+                .unwrap()
+                .report_id
+                .unwrap()
+                .to_string()
+                .as_bytes()
+        );
+        reopened.discard(draft.token).unwrap();
+        assert!(reopened.form().unwrap().draft.is_none());
+    }
+
+    #[test]
     fn damaged_retry_key_preserves_discard_handle_without_creating_another_issue() {
         let dir = tempfile::tempdir().unwrap();
         let outbox = Outbox::loopback(dir.path(), 0);
@@ -1204,6 +1259,7 @@ mod tests {
         let id = Uuid::new_v4();
         outbox
             .save(&State {
+                delivery: DeliveryState::Draft,
                 upload_png: None,
                 video_id: None,
                 history: Vec::new(),

@@ -557,6 +557,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -2203,6 +2204,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oklabs-feedback-wire"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "okp-core"
 version = "0.1.0"
 dependencies = [
@@ -2211,6 +2223,7 @@ dependencies = [
  "image",
  "libc",
  "lofty",
+ "oklabs-feedback-wire",
  "okp-test-fixtures",
  "roxmltree",
  "sequoia-openpgp",

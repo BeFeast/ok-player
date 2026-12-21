@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/oklabs-feedback-wire",
     "crates/okp-core",
     "crates/okp-ffi",
     "crates/okp-linux-gtk",

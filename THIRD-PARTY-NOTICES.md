@@ -182,3 +182,10 @@ bundled GPL components (mpv, FFmpeg) is available from the upstream projects lin
 Windows builds and their build scripts are published at <https://github.com/zhongfly/mpv-winbuild>
 and <https://sourceforge.net/projects/mpv-player-windows/>, and the standalone `ffmpeg.exe` build
 and its build scripts at <https://github.com/BtbN/FFmpeg-Builds>.
+
+## oklabs-feedback-wire 1.0.0
+
+The native feedback client includes the [MIT-licensed contract](rust/crates/oklabs-feedback-wire/LICENSE)
+from BeFeast/okilum, revision `e336117d003763b3e90571ed8907128c2db5949e`.
+The copy supports offline builds. To verify it against a local clone containing
+that revision, run `python3 scripts/check-feedback-wire.py PATH_TO_OKILUM`.
