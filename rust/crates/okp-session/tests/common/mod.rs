@@ -112,9 +112,14 @@ pub fn write_tone(path: &Path, seconds: u32) {
     fs::write(path, bytes).expect("the WAV fixture should be written");
 }
 
-/// Poll `condition` until it holds or five seconds pass.
+/// When a test gives up on something that has to happen. A wait ends as soon as
+/// its condition holds, so this only has to be far above what a loaded build
+/// host adds to one engine or disk step.
+pub const WAIT_LIMIT: Duration = Duration::from_secs(40);
+
+/// Poll `condition` until it holds or [`WAIT_LIMIT`] passes.
 pub fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT_LIMIT;
     while Instant::now() < deadline {
         if condition() {
             return true;

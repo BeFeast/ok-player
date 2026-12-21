@@ -10,6 +10,8 @@ fn session_at(root: &Path) -> (Session, Arc<FakeState>) {
         SessionHistory::open(&root.join("data")),
         Some(SettingsStore::open_at(root.join("settings.json"))),
     );
+    // These tests check what a quit saves, not how fast the disk syncs it.
+    session.set_quit_save_timeout(WAIT_LIMIT);
     (session, engine)
 }
 
@@ -461,9 +463,13 @@ fn relaunch_timeout_cannot_publish_a_late_save() {
 }
 
 fn check_late_save(has_previous: bool) {
+    use crate::session::relaunch::QUIT_SAVE_TIMEOUT;
+    // A quit gives up on a hung volume within seconds.
+    const _: () = assert!(QUIT_SAVE_TIMEOUT.as_millis() < 3_000);
     let dir = tempfile::tempdir().unwrap();
     let queue = fixture(dir.path());
     let (session, engine) = session_at(dir.path());
+    session.set_quit_save_timeout(QUIT_SAVE_TIMEOUT);
     open_queue(&session, &engine, &queue);
     let pending = dir.path().join("queue-resume.json");
     let before = has_previous.then(|| {
@@ -472,10 +478,10 @@ fn check_late_save(has_previous: bool) {
     });
     let (release, wait) = std::sync::mpsc::channel();
     let (finished, done) = std::sync::mpsc::channel();
-    let began = Instant::now();
     let result = session.close_preparing(move |profile, snapshot| {
-        // A simulated slow media volume. Never leave a runaway test thread.
-        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A simulated slow media volume, held until the test releases it after
+        // the quit. Never leave a runaway test thread.
+        wait.recv_timeout(WAIT_LIMIT).unwrap();
         let staged = queue_resume::prepare(profile, snapshot);
         finished.send(staged.is_ok()).unwrap();
         staged
@@ -487,7 +493,12 @@ fn check_late_save(has_previous: bool) {
             ..
         }
     ));
-    assert!(began.elapsed() < Duration::from_secs(3));
+    // The volume is still held, so the quit returned without waiting for it.
+    assert_eq!(
+        done.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty),
+        "the quit waited for the slow volume"
+    );
     assert_eq!(session.snapshot().status, Status::Idle);
     drop(session);
     let after = fs::read(pending);
@@ -495,7 +506,7 @@ fn check_late_save(has_previous: bool) {
     newer.index = 1;
     queue_resume::save(dir.path(), &newer).unwrap();
     release.send(()).unwrap();
-    assert!(done.recv_timeout(Duration::from_secs(3)).unwrap());
+    assert!(done.recv_timeout(WAIT_LIMIT).unwrap());
     assert_eq!(queue_resume::take(dir.path()).unwrap(), Some(newer));
     if let Some(before) = before {
         assert_eq!(after.unwrap(), before);

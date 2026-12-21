@@ -9989,8 +9989,20 @@ mod tests {
         count
     }
 
+    /// When a test gives up on something that has to happen. A wait ends as
+    /// soon as its condition holds, so a passing test never spends this. It is
+    /// far above what a loaded build host adds to one step (5 s was not: process
+    /// starts and disk syncs alone exceeded it), and below
+    /// [`crate::url_resolve::SHELL_ANSWER_TIMEOUT`], after which the resolver
+    /// goes on by itself and could satisfy a wait for the wrong reason.
+    const WAIT_LIMIT: Duration = Duration::from_secs(40);
+
+    /// What the fakes that must not time out give `yt-dlp`: more than
+    /// [`WAIT_LIMIT`], and the most the resolver accepts.
+    const UNHURRIED_RESOLVE_MS: u64 = 100_000;
+
     fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT_LIMIT;
         while Instant::now() < deadline {
             if condition() {
                 return true;
@@ -11539,7 +11551,7 @@ mod tests {
                 session.dispatch(&Command::ConfigureUrlResolver {
                     mode: UrlResolverMode::System,
                     executable: None,
-                    timeout_ms: Some(5000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 }),
                 DispatchResult::Applied {}
             );
@@ -11930,17 +11942,18 @@ exit 1"#,
             let dir = TestDir::new();
             // Keep one PID across the shell and sleep so the test can observe
             // reaping without depending on how the shell handles signal traps.
+            // It outlasts every wait, so only Cancel can end it.
             let fake = write_fake_yt_dlp(
                 dir.path(),
                 r#"printf '%s\n' "$$" > "$0.pid"
-exec sleep 30"#,
+exec sleep 600"#,
             );
             let (session, engine) = fake_session();
             assert_eq!(
                 session.dispatch(&Command::ConfigureUrlResolver {
                     mode: UrlResolverMode::Executable,
                     executable: Some(fake),
-                    timeout_ms: Some(30_000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 }),
                 DispatchResult::Applied {}
             );
@@ -12107,7 +12120,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 session.dispatch(&Command::ConfigureUrlResolver {
                     mode: UrlResolverMode::Executable,
                     executable: Some(fake),
-                    timeout_ms: Some(5000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 }),
                 DispatchResult::Applied {}
             );
@@ -12171,7 +12184,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 session.dispatch(&Command::ConfigureUrlResolver {
                     mode: UrlResolverMode::Executable,
                     executable: Some(fake),
-                    timeout_ms: Some(5000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 }),
                 DispatchResult::Applied {}
             );
@@ -12288,7 +12301,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 session.dispatch(&Command::ConfigureUrlResolver {
                     mode: UrlResolverMode::Executable,
                     executable: Some(fake),
-                    timeout_ms: Some(5000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 }),
                 DispatchResult::Applied {}
             );
@@ -12350,7 +12363,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
             session.dispatch(&Command::ConfigureUrlResolver {
                 mode: UrlResolverMode::Executable,
                 executable: Some(fake),
-                timeout_ms: Some(5000),
+                timeout_ms: Some(UNHURRIED_RESOLVE_MS),
             });
             let url = "https://www.youtube.com/watch?v=LZNGC4dc8jM";
             let failed = || {
@@ -12477,7 +12490,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 session.dispatch(&Command::ConfigureUrlResolver {
                     mode: UrlResolverMode::Executable,
                     executable: Some(fake),
-                    timeout_ms: Some(5000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 }),
                 DispatchResult::Applied {}
             );
@@ -12549,7 +12562,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 session.dispatch(&Command::ConfigureUrlResolver {
                     mode: UrlResolverMode::Executable,
                     executable: Some(fake),
-                    timeout_ms: Some(5000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 }),
                 DispatchResult::Applied {}
             );
@@ -12574,7 +12587,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 session.dispatch(&Command::ConfigureUrlResolver {
                     mode: UrlResolverMode::Executable,
                     executable: Some(fake),
-                    timeout_ms: Some(5000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 }),
                 DispatchResult::Applied {}
             );
@@ -13166,7 +13179,7 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                 session.dispatch(&Command::ConfigureUrlResolver {
                     mode: UrlResolverMode::Executable,
                     executable: Some(fake),
-                    timeout_ms: Some(5000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 }),
                 DispatchResult::Applied {}
             );
@@ -13991,7 +14004,7 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                 }),
                 DispatchResult::Applied {}
             );
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + WAIT_LIMIT;
             let view = loop {
                 let view = service(&session);
                 if view.connection != KaraokeConnectionState::Testing || Instant::now() > deadline {
@@ -14087,7 +14100,7 @@ printf 'OKP-META\t%s\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_live\tnon
                 Some(path) => Command::ConfigureUrlResolver {
                     mode: okp_core::url_resolver::UrlResolverMode::Executable,
                     executable: Some(path.to_string_lossy().into_owned()),
-                    timeout_ms: Some(5_000),
+                    timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                 },
                 None => Command::ConfigureUrlResolver {
                     mode: okp_core::url_resolver::UrlResolverMode::Missing,
@@ -14612,7 +14625,7 @@ case " $* " in
         ;;
     *" --paths "*)
         echo started >> "$0.started"
-        exec sleep 30
+        exec sleep 600
         ;;
     *) exit 1 ;;
 esac
@@ -14744,7 +14757,7 @@ exit 1
                     session.dispatch(&Command::ConfigureUrlResolver {
                         mode: okp_core::url_resolver::UrlResolverMode::Executable,
                         executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
-                        timeout_ms: Some(5_000),
+                        timeout_ms: Some(UNHURRIED_RESOLVE_MS),
                     }),
                     DispatchResult::Applied {}
                 );
