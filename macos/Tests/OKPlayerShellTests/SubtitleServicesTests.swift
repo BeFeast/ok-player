@@ -589,4 +589,133 @@ extension SubtitleServicesTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertTrue(replies.isEmpty)
     }
+
+    private final class ModelBox { var model: SubtitleServicesModel? }
+
+    private static let youtube = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    @MainActor
+    private func youtubeModel(privacy: @escaping () -> Bool = { false }, cancels: @escaping () -> Void = {},
+                              send: @escaping SubtitleServicesModel.Request) -> SubtitleServicesModel {
+        let source = Self.youtube
+        return SubtitleServicesModel(
+            source: source, mediaTitle: "A Talk", duration: 754, page: .generate, current: { source.location },
+            privacy: privacy, attach: { _ in false }, cancelTranscription: cancels, send: send
+        )
+    }
+
+    @MainActor
+    func testYouTubeTranscriptionSendsOnlyTheYouTubeSourceAndFollowsTheJob() async throws {
+        var actions: [String] = []
+        let model = youtubeModel { data in
+            let request = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            XCTAssertEqual(request["youtube"] as? Bool, true)
+            XCTAssertNil(request["media"])
+            XCTAssertNil(request["jellyfin"])
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("youtube.com"),
+                           "the page stays in the core")
+            let action = request["action"] as? String ?? ""
+            actions.append(action)
+            switch action {
+            case "prepare":
+                XCTAssertEqual(request["duration"] as? Double, 754)
+                XCTAssertEqual(request["token"] as? String, "fixture")
+                return .init(origin: "https://scribe.example.invalid", start: 0, end: 754)
+            case "extract": return .init(ready: true)
+            case "upload":
+                XCTAssertEqual(request["audio"] as? String, "")
+                return .init(job: 5, status: "queued")
+            default: XCTFail(action); return .init()
+            }
+        }
+        XCTAssertTrue(model.isYouTube)
+        XCTAssertEqual(model.pages, [.generate, .scribe])
+        XCTAssertEqual(model.displayName, "A Talk")
+        await model.search()
+        await model.suggest()
+        XCTAssertTrue(actions.isEmpty, "a YouTube window never searches subtitle providers")
+        model.server = "https://scribe.example.invalid"
+        model.token = "fixture"
+        await model.prepare()
+        let plan = try XCTUnwrap(model.confirmation)
+        XCTAssertEqual(plan.label, "Audio of this YouTube video")
+        await model.generate(plan)
+        XCTAssertEqual(actions, ["prepare", "extract", "upload"])
+        XCTAssertEqual(model.job, "5")
+        XCTAssertEqual(model.watching, 5)
+        XCTAssertNil(model.problem)
+    }
+
+    @MainActor
+    func testYouTubeTranscriptionInAPrivateSessionSendsNothing() async {
+        var requests = 0
+        let model = youtubeModel(privacy: { true }) { _ in requests += 1; return .init() }
+        model.server = "https://scribe.example.invalid"
+        model.token = "fixture"
+        await model.prepare()
+        XCTAssertNil(model.confirmation)
+        await model.generate(.init(origin: "https://scribe.example.invalid", choice: nil, start: 0, end: 754, youtube: true))
+        XCTAssertEqual(requests, 0)
+    }
+
+    @MainActor
+    func testYouTubeTranscriptionWithoutAConfiguredRouteShowsTheError() async {
+        var requests = 0
+        let model = youtubeModel { _ in requests += 1; return .init() }
+        XCTAssertFalse(model.configured)
+        await model.prepare()
+        XCTAssertEqual(model.problem, SubtitleServicesModel.notConfigured)
+        XCTAssertNil(model.confirmation)
+        XCTAssertEqual(requests, 0)
+    }
+
+    @MainActor
+    func testCancelDuringTheYouTubeAudioFetchStopsTheCoreAndNeverUploads() async throws {
+        var actions: [String] = []
+        var cancels = 0
+        var cancellableDuringUpload: Bool?
+        let box = ModelBox()
+        let model = youtubeModel(cancels: { cancels += 1 }) { data in
+            let request = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let action = request["action"] as? String ?? ""
+            actions.append(action)
+            switch action {
+            case "prepare": return .init(origin: "https://scribe.example.invalid", start: 0, end: 754)
+            case "extract":
+                if actions.filter({ $0 == "extract" }).count == 1 {
+                    await MainActor.run { box.model?.cancelExtraction() }
+                    return .init(error: SubtitleServicesModel.canceled)
+                }
+                return .init(ready: true)
+            case "discard":
+                XCTAssertEqual(request["youtube"] as? Bool, true)
+                return .init()
+            case "upload":
+                cancellableDuringUpload = await MainActor.run { box.model?.cancellable }
+                await MainActor.run { box.model?.cancelExtraction() }
+                return .init(error: SubtitleServicesModel.canceled)
+            default: XCTFail(action); return .init()
+            }
+        }
+        box.model = model
+        model.server = "https://scribe.example.invalid"
+        model.token = "fixture"
+        await model.prepare()
+        let first = try XCTUnwrap(model.confirmation)
+        await model.generate(first)
+        XCTAssertEqual(actions, ["prepare", "extract", "discard"])
+        XCTAssertEqual(cancels, 1, "Cancel reaches the running core fetch")
+        XCTAssertEqual(model.job, "")
+
+        // Cancel while the audio is being sent: the upload ends without a job.
+        await model.prepare()
+        let second = try XCTUnwrap(model.confirmation)
+        await model.generate(second)
+        XCTAssertEqual(Array(actions.suffix(3)), ["prepare", "extract", "upload"])
+        XCTAssertEqual(cancellableDuringUpload, true)
+        XCTAssertEqual(cancels, 2)
+        XCTAssertEqual(model.problem, SubtitleServicesModel.canceled)
+        XCTAssertNil(model.watching)
+        XCTAssertEqual(model.job, "")
+    }
 }

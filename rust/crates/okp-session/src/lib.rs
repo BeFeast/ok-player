@@ -43,6 +43,7 @@ mod settings;
 pub mod status;
 pub mod storyboard_hover;
 pub mod subtitles;
+pub mod transcription_audio;
 mod tracks;
 mod transport;
 pub mod url_poster;

@@ -1,3 +1,4 @@
+import COKPCore
 import Foundation
 import Observation
 
@@ -14,8 +15,12 @@ final class SubtitleServicesModel {
         let origin: String
         let choice: SubtitleAudio.Choice?
         let start, end: Double
-        var label: String { choice?.label ?? "Jellyfin default audio" }
+        var youtube = false
+        var label: String { choice?.label ?? (youtube ? "Audio of this YouTube video" : "Jellyfin default audio") }
     }
+
+    static let notConfigured = "Scribe is not configured. Enter the server address and an access token, or set up the trusted network route."
+    static let canceled = "Transcription canceled."
 
     typealias Request = (Data) async -> SubtitleServicesReply
     typealias ServerRequest = @MainActor (String, Int32) async -> JellyfinSubtitleReply?
@@ -23,6 +28,10 @@ final class SubtitleServicesModel {
     private let source: MediaSource
     let displayName: String
     var isJellyfin: Bool { source.isJellyfinStream }
+    /// A YouTube window only transcribes; subtitle searches stay with files and Jellyfin.
+    let isYouTube: Bool
+    var isStream: Bool { isJellyfin || isYouTube }
+    var pages: [Page] { isYouTube ? [.generate, .scribe] : Page.allCases }
     let duration: Double
     var page: Page
     var title: String { didSet { if oldValue != title { releases = nil } } }
@@ -74,13 +83,17 @@ final class SubtitleServicesModel {
     private let serverRequest: ServerRequest
     private let playbackFiles: JellyfinSubtitleFiles
     private let playbackStore: SessionStore?
+    private let cancelTranscription: () -> Void
 
     init(source: MediaSource, mediaTitle: String? = nil, duration: Double, page: Page, current: @escaping () -> String?,
          privacy: @escaping () -> Bool, attach: @escaping (URL) -> Bool,
          playbackFiles: JellyfinSubtitleFiles? = nil, playbackStore: SessionStore? = nil,
          serverRequest: @escaping ServerRequest = JellyfinSubtitleReply.read,
+         cancelTranscription: @escaping () -> Void = {},
          send: @escaping Request) {
         self.source = source
+        self.cancelTranscription = cancelTranscription
+        isYouTube = source.isYouTubeVideoPage
         let movieDuration = duration.isFinite ? max(duration, 0) : 0
         self.duration = movieDuration
         self.page = page
@@ -99,6 +112,12 @@ final class SubtitleServicesModel {
                 && name.rangeOfCharacter(from: .controlCharacters) == nil
             title = safe ? name : ""
             displayName = safe && !name.isEmpty ? name : "Jellyfin"
+        } else if source.isYouTubeVideoPage {
+            // Only a public title is shown or sent, never the page or a stream locator.
+            let name = mediaTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let safe = !name.utf8.contains(0) && name.withCString { okp_is_public_video_title($0) }
+            title = safe ? name : ""
+            displayName = safe ? name : "YouTube video"
         } else {
             let url = URL(fileURLWithPath: source.location)
             title = url.deletingPathExtension().lastPathComponent
@@ -219,7 +238,12 @@ final class SubtitleServicesModel {
     func cancelExtraction() {
         extracting = false
         audio.cancel()
+        cancelTranscription()
     }
+
+    /// Cancel stops the audio fetch or the upload before Scribe has the whole file.
+    /// A job that Scribe already accepted keeps running there.
+    var cancellable: Bool { extracting || (isYouTube && uploading) }
 
     func back() {
         preview = nil
@@ -240,7 +264,8 @@ final class SubtitleServicesModel {
         var fields: [String: Any] = ["title": title, "language": language,
                                      "use_movie_id": isJellyfin && title == displayName]
         if !wyzieKey.isEmpty { fields["key"] = wyzieKey }
-        guard let reply = await perform("find", "Checking subtitle providers…", fields, online: true),
+        guard !isYouTube,
+              let reply = await perform("find", "Checking subtitle providers…", fields, online: true),
               original == title, code == language else { return }
         releases = reply.results ?? []
         if let notice = reply.notice, !notice.isEmpty { note = notice }
@@ -283,10 +308,10 @@ final class SubtitleServicesModel {
     }
 
     func save() async {
-        guard preview != nil, let reply = await perform("save", isJellyfin ? "Checking subtitles…" : "Saving subtitles…"),
+        guard preview != nil, let reply = await perform("save", isStream ? "Checking subtitles…" : "Saving subtitles…"),
               reply.path != nil || reply.srt != nil else { return }
         preview = nil
-        if isJellyfin, let srt = reply.srt {
+        if isStream, let srt = reply.srt {
             let track = playbackFiles.newTrack(language: reply.language ?? "und")
             guard let file = await JellyfinSubtitleFile.write(srt, for: track), active, !privateSession,
                   attach(file.url) else {
@@ -325,13 +350,18 @@ final class SubtitleServicesModel {
     }
 
     func prepare() async {
+        guard active, !privateSession else { return }
+        guard configured else {
+            problem = Self.notConfigured
+            return
+        }
         let choice = tracks.first(where: { $0.id == selectedTrack })
-        guard configured, isJellyfin || choice != nil,
-              let reply = await perform("prepare", "Checking the interval…",
+        guard isStream || choice != nil,
+              let reply = await perform("prepare", isYouTube ? "Checking the video…" : "Checking the interval…",
                                         ["server": server, "token": token, "start": start, "end": end,
                                          "duration": duration], online: true),
               let origin = reply.origin, let start = reply.start, let end = reply.end else { return }
-        confirmation = Confirmation(origin: origin, choice: choice, start: start, end: end)
+        confirmation = Confirmation(origin: origin, choice: choice, start: start, end: end, youtube: isYouTube)
     }
 
     /// No upload until the user has reviewed the origin, audio and archive policy.
@@ -342,11 +372,12 @@ final class SubtitleServicesModel {
         extracting = true
         var clip: SubtitleAudio.Clip?
         defer { clip?.remove(); extracting = false }
-        if isJellyfin {
-            let reply = await perform("extract", "Preparing audio on Jellyfin…", online: true)
+        if isStream {
+            let reply = await perform("extract", isYouTube ? "Fetching the audio of this video…" : "Preparing audio on Jellyfin…",
+                                      online: true)
             guard reply?.ready == true, extracting, active, !privateSession, !Task.isCancelled else {
                 if let bytes = try? JSONSerialization.data(withJSONObject: [
-                    "action": "discard", "jellyfin": true, "private": true
+                    "action": "discard", (isYouTube ? "youtube" : "jellyfin"): true, "private": true
                 ] as [String: Any]) { _ = await send(bytes) }
                 return
             }
@@ -367,7 +398,9 @@ final class SubtitleServicesModel {
         guard let reply = await perform("upload", "Sending audio to Scribe…",
                                         ["server": plan.origin, "token": token, "audio": clip?.url.path ?? ""],
                                         online: true) else {
-            if note == nil { note = "Check Scribe Library before retrying. The server may have received the audio." }
+            if note == nil && problem != Self.canceled {
+                note = "Check Scribe Library before retrying. The server may have received the audio."
+            }
             return
         }
         offset = String(plan.start)
@@ -424,7 +457,7 @@ final class SubtitleServicesModel {
     private func perform(_ action: String, _ message: String, _ fields: [String: Any] = [:],
                          online: Bool = false) async -> SubtitleServicesReply? {
         guard !busy, active, !(online && privateSession) else { return nil }
-        if isJellyfin && action == "suggest" { return nil }
+        if isStream && action == "suggest" { return nil }
         progress = message
         defer { progress = nil }
         note = nil
@@ -432,7 +465,8 @@ final class SubtitleServicesModel {
         var request = fields
         request["action"] = action
         if fields["server"] != nil, let trustedIP { request["trusted_ip"] = trustedIP }
-        if isJellyfin { request["jellyfin"] = true }
+        if isYouTube { request["youtube"] = true }
+        else if isJellyfin { request["jellyfin"] = true }
         else { request["media"] = source.location }
         request["private"] = privateSession
         guard let data = try? JSONSerialization.data(withJSONObject: request) else {

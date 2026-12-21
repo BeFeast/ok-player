@@ -1583,6 +1583,17 @@ impl Session {
         result
     }
 
+    /// The extractor this session would use now, for a transcription audio fetch.
+    /// Like the replay cache, it carries no cookies or sign-in.
+    #[must_use]
+    pub fn transcription_audio_tools(&self) -> crate::transcription_audio::TranscriptionAudioTools {
+        let state = lock(&self.shared.state);
+        crate::transcription_audio::TranscriptionAudioTools {
+            yt_dlp: state.url_resolver.discover(),
+            js_runtime: state.url_resolver.js_runtime_args(),
+        }
+    }
+
     /// Dispatch the first release immediately. Return whether the shell should
     /// toggle fullscreen. Zero cancels the gesture after a drag or view change.
     pub fn video_click(&self, count: i32) -> bool {

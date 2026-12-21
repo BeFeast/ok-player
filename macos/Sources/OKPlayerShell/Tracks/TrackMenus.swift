@@ -15,6 +15,8 @@ enum TrackMenuAction: Equatable {
     case secondaryOnPause(enabled: Bool)
     case openScenes
     case openSubtitleServices
+    /// Open Create with Scribe for the playing file, Jellyfin or YouTube video.
+    case openTranscription
     /// Open the subtitle file panel, which the shell carries out (`add-subtitle`).
     case addSubtitle
     /// Step to the previous or next subtitle cue.
@@ -199,7 +201,8 @@ enum TrackMenus {
         case .invoke(let id): return .invokeCommand(id: id)
         case .resetDelay: return .setSubtitleDelay(seconds: 0)
         case .resetSize: return .setSubtitleScale(scale: 1)
-        case .addSubtitle, .openSearch, .openSubtitleSettings, .openScenes, .openSubtitleServices: return nil
+        case .addSubtitle, .openSearch, .openSubtitleSettings, .openScenes, .openSubtitleServices, .openTranscription:
+            return nil
         }
     }
 
