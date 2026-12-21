@@ -423,7 +423,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn wayland_dmabuf_output_is_disabled_on_kwin_unless_overridden() {
         // Plasma's own desktop names, in either variable, any case, inside a list.
         for (current, session) in [
