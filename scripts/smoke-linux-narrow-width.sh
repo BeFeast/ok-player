@@ -313,10 +313,19 @@ panel_header_w=$((panel_right - panel_header_x))
 # The record publishes window-local `local-x` and `w` (not `x`/`width`, which are
 # screen coordinates), and the planes are indexed - `osc-overflow-0`. The capture
 # below is `import -window`, so window-local is the frame the crops need.
-overflow_x="$(geometry_field osc-overflow-0 local-x)"
-overflow_w="$(geometry_field osc-overflow-0 w)"
+#
+# Only planes of the settled record count (#740): a plane absent from the newest
+# record still has its last rectangle in the log, and reading that one would aim
+# the crop at pixels the bar no longer draws instead of failing on the missing
+# control.
+overflow_x=""
+overflow_w=""
+if plane_is_current osc-overflow-0; then
+  overflow_x="$(geometry_field osc-overflow-0 local-x)"
+  overflow_w="$(geometry_field osc-overflow-0 w)"
+fi
 if [[ -z "$overflow_x" || -z "$overflow_w" ]]; then
-  echo "the bar published no osc-overflow rectangle; the overflow entry cannot be located" >&2
+  echo "the bar published no current osc-overflow rectangle; the overflow entry cannot be located" >&2
   exit 1
 fi
 
@@ -324,6 +333,7 @@ fi
 # control left of the overflow entry to the entry itself, sampled in the middle.
 neighbour_right=0
 for plane in osc-play-0 osc-timeline-0 osc-volume-0 osc-slot-0; do
+  plane_is_current "$plane" || continue
   nx="$(geometry_field "$plane" local-x)"
   nw="$(geometry_field "$plane" w)"
   [[ -n "$nx" && -n "$nw" ]] || continue
