@@ -14642,7 +14642,12 @@ esac
                     vec![],
                 );
                 play_loaded(&handle, 1);
-                assert!(wait_for(|| started.exists()));
+                // `>>` creates the marker before `echo` writes it; wait for the
+                // write itself so the yield below cannot kill the mock between
+                // the two and leave an empty marker.
+                assert!(wait_for(|| {
+                    fs::read_to_string(&started).is_ok_and(|text| text == "started\n")
+                }));
                 assert_eq!(
                     replay_query(&session).status,
                     ReplayCacheStatusKind::Downloading
