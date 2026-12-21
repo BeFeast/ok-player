@@ -1533,6 +1533,34 @@ fn install_video_redraw_callback(
     }
 }
 
+/// Whether an engine event can follow mpv's DMA-BUF video output adding or
+/// replacing its subsurface under the native embed parent (#771).
+///
+/// Adding a subsurface is double-buffered on its parent, so mpv's video stays
+/// unmapped until the parent commits again. The VO is created and configured
+/// before libmpv reports a video reconfig, and a playback restart follows the
+/// first frame, so committing on either edge maps the video even when no GTK
+/// surface layout arrives after the VO started.
+pub(crate) fn event_needs_embed_parent_commit(event: &okp_mpv::MpvEvent) -> bool {
+    matches!(
+        event,
+        okp_mpv::MpvEvent::VideoReconfig { .. } | okp_mpv::MpvEvent::PlaybackRestart { .. }
+    )
+}
+
+/// Commit the native embed parent so mpv's pending subsurface requests apply.
+/// Only the DMA-BUF output embeds a subsurface there; GTK thread only.
+pub(crate) fn commit_native_embed_parent(state: &PlayerState) {
+    if state
+        .mpv
+        .as_ref()
+        .is_some_and(okp_mpv::Mpv::uses_wayland_dmabuf)
+        && let Some(plane) = state.native_video_plane.as_ref()
+    {
+        plane.commit_embed_parent();
+    }
+}
+
 /// Ask the GtkGLArea / software video area for one fresh render. A no-op on the
 /// native Wayland path, which has its own render loop.
 pub(crate) fn request_video_redraw(state: &PlayerState) {
@@ -3417,5 +3445,47 @@ mod native_engine_start_tests {
 
         fs::write(dir.path().join("renderD128"), b"render").expect("write renderD128");
         assert!(accessible_dri_render_device_exists(dir.path()));
+    }
+}
+
+#[cfg(test)]
+mod embed_parent_commit_tests {
+    use super::*;
+    use okp_mpv::{MpvEvent, VideoDimensions};
+
+    #[test]
+    fn a_video_output_that_starts_after_the_last_layout_still_gets_a_parent_commit() {
+        // #771: the only commits of the embed parent used to follow GTK surface
+        // layout. A cold launch whose VO started after the window had settled
+        // left mpv's subsurface unmapped. The reconfig that follows VO creation
+        // must itself commit the parent, with no layout behind it.
+        let cold_launch = [
+            MpvEvent::FileLoaded {
+                video_dimensions: None,
+            },
+            MpvEvent::VideoReconfig {
+                video_dimensions: Some(VideoDimensions {
+                    width: 1920,
+                    height: 1080,
+                }),
+            },
+            MpvEvent::PlaybackRestart { path: None },
+        ];
+        let commits = cold_launch
+            .iter()
+            .filter(|event| event_needs_embed_parent_commit(event))
+            .count();
+        assert_eq!(commits, 2);
+        assert!(event_needs_embed_parent_commit(&MpvEvent::VideoReconfig {
+            video_dimensions: None,
+        }));
+    }
+
+    #[test]
+    fn engine_lifecycle_events_without_a_video_output_do_not_commit() {
+        assert!(!event_needs_embed_parent_commit(&MpvEvent::Shutdown));
+        assert!(!event_needs_embed_parent_commit(&MpvEvent::FileLoaded {
+            video_dimensions: None,
+        }));
     }
 }

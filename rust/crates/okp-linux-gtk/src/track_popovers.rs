@@ -2351,6 +2351,9 @@ pub(crate) fn drain_mpv_events(
 
     let mut auto_fit_dimensions = None;
     for event in events {
+        if crate::mpv_bridge::event_needs_embed_parent_commit(&event) {
+            crate::mpv_bridge::commit_native_embed_parent(&state.borrow());
+        }
         // During extraction, these belong to the old engine source that was stopped.
         if state.borrow().url_resolver.is_resolving()
             && !matches!(
