@@ -71,6 +71,12 @@ impl JellyfinRef {
     pub fn valid(&self) -> bool {
         self.to_playlist_source().valid()
     }
+
+    /// An unavailable, non-granting row that still persists this reference
+    /// on the next normal quit.
+    pub fn unavailable_row(&self) -> String {
+        jellyfin::resume_placeholder(&self.profile, self.item, &self.edition)
+    }
 }
 
 /// Persisted Jellyfin row wrapper (`{"jellyfin": {...}}`).
@@ -689,6 +695,21 @@ impl ResumeQueue {
             .collect()
     }
 
+    /// One unavailable, non-granting row per Jellyfin reference, in queue
+    /// order. Used when the rows cannot be re-authorized at restore time.
+    pub fn unavailable_jellyfin_rows(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(Entry::jellyfin_ref)
+            .map(JellyfinRef::unavailable_row)
+            .collect()
+    }
+
+    /// True when the current occurrence is a Jellyfin row.
+    pub fn current_is_jellyfin(&self) -> bool {
+        matches!(self.entries.get(self.index), Some(Entry::Jellyfin(_)))
+    }
+
     /// True when any row requires profile-bound Jellyfin re-authorization.
     pub fn has_jellyfin(&self) -> bool {
         self.entries
@@ -938,6 +959,20 @@ impl PreparedSave {
         self.staged.persist(self.path).map_err(|e| e.error)?;
         Ok(())
     }
+
+    /// Publish only when no newer document was saved in the meantime.
+    pub fn commit_if_absent(self) -> io::Result<()> {
+        self.staged
+            .persist_noclobber(self.path)
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+/// Put a claimed queue back while it waits for something the relaunch
+/// cannot do yet (Jellyfin re-authorization). Never replaces a newer save.
+pub fn keep(config_dir: &Path, queue: &ResumeQueue) -> io::Result<()> {
+    prepare(config_dir, queue)?.commit_if_absent()
 }
 
 pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSave> {
@@ -1667,6 +1702,75 @@ mod tests {
             assert_eq!(take(config).unwrap(), None, "{bad_row}");
             assert!(!state.exists());
         }
+    }
+
+    #[test]
+    fn unavailable_jellyfin_rows_never_play_but_persist_their_reference_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let reference = JellyfinRef {
+            profile: "a".repeat(64),
+            item: Uuid::new_v4(),
+            edition: "cut".into(),
+        };
+        let local = config.join("local.flac");
+        fs::write(&local, b"local").unwrap();
+        let saved = ResumeQueue {
+            entries: vec![
+                Entry::Local(local.clone()),
+                Entry::Jellyfin(JellyfinEntry {
+                    jellyfin: reference.clone(),
+                }),
+            ],
+            index: 0,
+            position: 9.0,
+            playback: Some(Playback {
+                repeat: RepeatMode::Off,
+                auto_advance: true,
+                order: Vec::new(),
+            }),
+        };
+        let rows = saved.unavailable_jellyfin_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(jellyfin::is_direct_play(&rows[0]));
+        assert!(jellyfin::is_unavailable_playlist_stream(&rows[0]));
+        assert_eq!(jellyfin::direct_play_title(&rows[0]), None);
+
+        let mut list = Playlist::default();
+        assert!(saved.clone().restore_with_jellyfin(&mut list, rows.clone()));
+        assert_eq!(list.items()[1], PlaylistItem::Url(rows[0].clone()));
+        // The next quit writes the same reference, never the stand-in URI.
+        let again = ResumeQueue::capture(&list, 9.0).expect("recaptured");
+        assert_eq!(again.jellyfin_refs(), vec![reference.clone()]);
+        save(config, &again).unwrap();
+        assert!(
+            !fs::read_to_string(config.join(STATE))
+                .unwrap()
+                .contains("okpjellyfin://")
+        );
+        assert_eq!(take(config).unwrap(), Some(again));
+
+        // An unavailable current row is never a resume target.
+        let mut current = saved.clone();
+        current.index = 1;
+        assert_eq!(current.current_source(&rows), None);
+        list.set_current_index(1);
+        assert_eq!(ResumeQueue::capture(&list, 9.0), None);
+    }
+
+    #[test]
+    fn keep_puts_a_claimed_queue_back_without_replacing_a_newer_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let older = fixture(config);
+        keep(config, &older).unwrap();
+        assert_eq!(take(config).unwrap(), Some(older.clone()));
+
+        let mut newer = older.clone();
+        newer.position = 99.0;
+        save(config, &newer).unwrap();
+        assert!(keep(config, &older).is_err());
+        assert_eq!(take(config).unwrap(), Some(newer));
     }
 
     #[test]

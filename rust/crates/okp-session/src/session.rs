@@ -3058,6 +3058,8 @@ impl State {
                 && !replacing_resume
             {
                 self.relaunch.discard();
+            } else if matches!(command, Command::Open { .. }) {
+                self.relaunch.supersede();
             } else {
                 self.relaunch.cancel();
             }

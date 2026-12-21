@@ -36,12 +36,12 @@ use uuid::Uuid;
 use visibility::Visibility;
 
 pub use direct::saved::{is_saved_playlist_stream, is_unavailable_playlist_stream};
-pub(crate) use direct::valid_media_source_id;
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, direct_play_title,
     discard_music_stream, initial_tracks, is_direct_play, is_sidecar_choice, queued_music_album,
     queued_music_track, resume_pin,
 };
+pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
 pub use focus::{focus, focus_portrait};
 use server::{Failure, Server};

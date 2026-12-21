@@ -386,10 +386,7 @@ fn relaunch_late_read_cannot_win_even_when_the_explicit_request_fails() {
         session.dispatch(&command);
         assert!(
             worker
-                .send(crate::session::relaunch::PendingRestore {
-                    queue: queue.clone(),
-                    jellyfin_streams: Vec::new(),
-                })
+                .send(crate::session::relaunch::Read::Queue(queue.clone()))
                 .is_err(),
             "{command:?}"
         );

@@ -211,7 +211,9 @@ pub fn is_saved_playlist_stream(location: &str) -> bool {
 
 /// Only a live, unresolved occurrence may be skipped by automatic advance.
 pub fn is_unavailable_playlist_stream(location: &str) -> bool {
-    is_direct_play(location) && ticket(location).is_some_and(|t| t.state == State::Unavailable)
+    is_direct_play(location)
+        && (ticket(location).is_some_and(|t| t.state == State::Unavailable)
+            || super::is_resume_placeholder(location))
 }
 
 pub(super) fn title(location: &str) -> Option<String> {
