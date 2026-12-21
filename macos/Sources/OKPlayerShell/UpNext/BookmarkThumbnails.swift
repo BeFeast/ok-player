@@ -53,7 +53,7 @@ final class BookmarkThumbnails: @unchecked Sendable {
     }
 
     func request(path: String, time: Double, completion: @escaping @MainActor (NSImage?) -> Void) {
-        guard time.isFinite, time >= 0 else {
+        guard Self.cacheMillis(for: time) != nil else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
@@ -77,9 +77,17 @@ final class BookmarkThumbnails: @unchecked Sendable {
         return String(cString: key)
     }
 
-    private func cacheKey(path: String, time: Double) -> String? {
-        guard let fp = fingerprint(path) else { return nil }
-        let millis = Int64((time * 1000.0).rounded())
+    /// Checked conversion from finite nonnegative seconds to `Int64` milliseconds.
+    /// Returns `nil` for negative, non-finite, or out-of-range timestamps instead of trapping.
+    static func cacheMillis(for time: Double) -> Int64? {
+        guard time.isFinite, time >= 0 else { return nil }
+        let rounded = (time * 1000.0).rounded()
+        guard rounded.isFinite, rounded >= 0 else { return nil }
+        return Int64(exactly: rounded == 0 ? 0 : rounded)
+    }
+
+    func cacheKey(path: String, time: Double) -> String? {
+        guard let fp = fingerprint(path), let millis = Self.cacheMillis(for: time) else { return nil }
         return "\(fp)-\(millis)"
     }
 
