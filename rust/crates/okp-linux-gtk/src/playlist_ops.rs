@@ -66,12 +66,37 @@ pub(crate) fn apply_endfile_error(
     diagnostic_messages: &[String],
 ) {
     eprintln!("libmpv ended the source with error {error}");
+    if let Some(marker) =
+        apply_endfile_error_with_marker(state, error, ended_path, diagnostic_messages)
+    {
+        eprintln!("{marker}");
+    }
+}
+
+pub(crate) fn apply_endfile_error_with_marker(
+    state: &Rc<RefCell<PlayerState>>,
+    error: std::ffi::c_int,
+    ended_path: Option<&str>,
+    diagnostic_messages: &[String],
+) -> Option<String> {
     let diagnostic = okp_core::playback_failure::diagnose_mpv_failure(
         error,
         diagnostic_messages,
         configured_codec_environment(),
     );
-    apply_endfile_diagnostic(state, ended_path, diagnostic);
+    let fatal_marker = (diagnostic.kind
+        == okp_core::playback_failure::PlaybackFailureKind::MissingCodec)
+        .then(|| {
+            okp_core::playback_failure::format_decoder_fatal_marker(
+                okp_core::playback_failure::DecoderFatalOrigin::EndFileError(error),
+                &diagnostic,
+            )
+        });
+    if apply_endfile_diagnostic(state, ended_path, diagnostic) {
+        fatal_marker
+    } else {
+        None
+    }
 }
 
 pub(crate) fn apply_endfile_eof_diagnostic(
@@ -79,15 +104,29 @@ pub(crate) fn apply_endfile_eof_diagnostic(
     ended_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> bool {
-    let Some(diagnostic) = okp_core::playback_failure::diagnose_mpv_eof(
-        diagnostic_messages,
-        configured_codec_environment(),
-    ) else {
+    let Some(marker) =
+        apply_endfile_eof_diagnostic_with_marker(state, ended_path, diagnostic_messages)
+    else {
         return false;
     };
-    eprintln!("libmpv reached EOF after reporting a codec failure");
-    apply_endfile_diagnostic(state, ended_path, diagnostic);
+    eprintln!("{marker}");
     true
+}
+
+pub(crate) fn apply_endfile_eof_diagnostic_with_marker(
+    state: &Rc<RefCell<PlayerState>>,
+    ended_path: Option<&str>,
+    diagnostic_messages: &[String],
+) -> Option<String> {
+    let diagnostic = okp_core::playback_failure::diagnose_mpv_eof(
+        diagnostic_messages,
+        configured_codec_environment(),
+    )?;
+    let fatal_marker = okp_core::playback_failure::format_decoder_fatal_marker(
+        okp_core::playback_failure::DecoderFatalOrigin::EndFileEof,
+        &diagnostic,
+    );
+    apply_endfile_diagnostic(state, ended_path, diagnostic).then_some(fatal_marker)
 }
 
 /// Diagnose a decoder message libmpv logged while the source was open.
@@ -109,6 +148,20 @@ pub(crate) fn runtime_decoder_notice(
     warned_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> Option<okp_core::playback_failure::PlaybackFailureDiagnostic> {
+    let (diagnostic, marker) =
+        runtime_decoder_notice_with_marker(state, warned_path, diagnostic_messages)?;
+    eprintln!("{marker}");
+    Some(diagnostic)
+}
+
+pub(crate) fn runtime_decoder_notice_with_marker(
+    state: &Rc<RefCell<PlayerState>>,
+    warned_path: Option<&str>,
+    diagnostic_messages: &[String],
+) -> Option<(
+    okp_core::playback_failure::PlaybackFailureDiagnostic,
+    String,
+)> {
     let diagnostic = okp_core::playback_failure::diagnose_mpv_runtime(
         diagnostic_messages,
         configured_codec_environment(),
@@ -117,8 +170,8 @@ pub(crate) fn runtime_decoder_notice(
     if warned_path.is_some_and(|warned| !current_engine_path_matches(state, warned)) {
         return None;
     }
-    eprintln!("libmpv logged a decoder problem; playback continues");
-    Some(diagnostic)
+    let marker = okp_core::playback_failure::format_decoder_notice_marker(&diagnostic);
+    Some((diagnostic, marker))
 }
 
 /// The source the transport surface would arm Retry for right now, or `None`

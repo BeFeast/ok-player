@@ -237,6 +237,10 @@ assert "probe_backend=not-run" in software_render_script
 # in a comment is still a mention worth failing on.
 assert "OKP_SOFTWARE_RENDER_PROBE" not in software_render_source
 assert "Renderer policy: mode=software-no-dri" in software_render_script
+assert "decoder_markers.py" in software_render_script
+assert "decoder_notice_count=" in software_render_script
+assert "decoder_fatal_count=" in software_render_script
+assert '"decoder_markers": {' in software_render_script
 assert "flatpak-software-renderer-validate" in software_render_script
 assert '--source-commit "$SOURCE_COMMIT"' in software_render_script
 assert "/.flatpak-builder/" in gitignore
@@ -454,6 +458,7 @@ bash -n "$LIFECYCLE_CONTROL_TEST"
 bash -n "$MARKER_TEST"
 bash -n "$REPIN_SCRIPT"
 bash -n "$SOFTWARE_RENDER_SCRIPT"
+bash -n "$ROOT/scripts/tests/decoder-markers-control.sh"
 
 flatpak-builder --show-manifest "$MANIFEST" >/dev/null
 desktop-file-validate "$ROOT/rust/packaging/linux/com.befeast.okplayer.desktop"

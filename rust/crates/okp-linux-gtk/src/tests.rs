@@ -8069,6 +8069,122 @@ fn benign_eof_keeps_the_normal_playlist_path_available() {
 }
 
 #[test]
+fn decoder_diagnostic_markers_distinguish_runtime_notice_from_fatal_verdicts() {
+    let path = PathBuf::from("/media/h264-aac.mp4");
+    let state = Rc::new(RefCell::new(PlayerState {
+        current_file: Some(path.clone()),
+        media_load_state: network_media::MediaLoadState::Playing,
+        ..PlayerState::default()
+    }));
+
+    let (diagnostic, notice_marker) = runtime_decoder_notice_with_marker(
+        &state,
+        path.to_str(),
+        &["vd: Failed to initialize a decoder for codec h264".to_owned()],
+    )
+    .expect("runtime decoder warning should emit a notice marker");
+    assert_eq!(
+        diagnostic.kind,
+        okp_core::playback_failure::PlaybackFailureKind::MissingCodec
+    );
+    assert_eq!(notice_marker, "okp-decoder: notice kind=missing-codec");
+    assert_eq!(
+        state.borrow().media_load_state,
+        network_media::MediaLoadState::Playing
+    );
+
+    // Hardware-decoder fallback probes and superseded paths emit no marker.
+    assert!(
+        runtime_decoder_notice_with_marker(
+            &state,
+            path.to_str(),
+            &["vd: Could not open codec. (hwdec=vaapi-copy)".to_owned()],
+        )
+        .is_none()
+    );
+    assert!(
+        runtime_decoder_notice_with_marker(
+            &state,
+            Some("/media/older.mp4"),
+            &["vd: Failed to initialize a decoder for codec h264".to_owned()],
+        )
+        .is_none()
+    );
+
+    // Stale EOF codec failure emits no fatal marker and leaves playback intact.
+    assert!(
+        apply_endfile_eof_diagnostic_with_marker(
+            &state,
+            Some("/media/older.mp4"),
+            &["vd: Failed to initialize a decoder for codec h264".to_owned()],
+        )
+        .is_none()
+    );
+    assert_eq!(
+        state.borrow().media_load_state,
+        network_media::MediaLoadState::Playing
+    );
+
+    // Confirmed EOF codec failure emits a fatal marker and marks the source failed.
+    let eof_marker = apply_endfile_eof_diagnostic_with_marker(
+        &state,
+        path.to_str(),
+        &["vd: Failed to initialize a decoder for codec h264".to_owned()],
+    )
+    .expect("confirmed EOF codec failure should emit a fatal marker");
+    assert_eq!(
+        eof_marker,
+        "okp-decoder: fatal source=endfile-eof kind=missing-codec"
+    );
+    assert_eq!(
+        state.borrow().media_load_state,
+        network_media::MediaLoadState::Failed
+    );
+
+    // EndFile::Error with a codec diagnostic emits a fatal marker; non-codec errors do not.
+    let err_state = Rc::new(RefCell::new(PlayerState {
+        current_file: Some(path.clone()),
+        media_load_state: network_media::MediaLoadState::Loading,
+        ..PlayerState::default()
+    }));
+    let err_marker = apply_endfile_error_with_marker(
+        &err_state,
+        -13,
+        path.to_str(),
+        &["[ffmpeg/video] Decoder not found for codec hevc".to_owned()],
+    )
+    .expect("EndFile::Error with codec failure should emit a fatal marker");
+    assert_eq!(
+        err_marker,
+        "okp-decoder: fatal source=endfile-error error=-13 kind=missing-codec"
+    );
+
+    let non_codec_state = Rc::new(RefCell::new(PlayerState {
+        current_url: Some("https://example.com/missing.m3u8".to_owned()),
+        media_load_state: network_media::MediaLoadState::Loading,
+        ..PlayerState::default()
+    }));
+    assert!(
+        apply_endfile_error_with_marker(
+            &non_codec_state,
+            -13,
+            Some("https://example.com/missing.m3u8"),
+            &["stream: HTTP error 404".to_owned()],
+        )
+        .is_none()
+    );
+
+    let combined = format!("{notice_marker}\n{eof_marker}\n{err_marker}\n");
+    assert_eq!(
+        okp_core::playback_failure::parse_decoder_markers(&combined),
+        okp_core::playback_failure::DecoderMarkerCounts {
+            notice: 1,
+            fatal: 2,
+        }
+    );
+}
+
+#[test]
 fn eof_without_an_auto_advance_target_returns_to_idle() {
     let path = PathBuf::from("/media/movie.mkv");
     let item = PlaylistItem::Local(path.clone());
