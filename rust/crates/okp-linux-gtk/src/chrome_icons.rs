@@ -278,78 +278,174 @@ mod tests {
         }
     }
 
-    fn shell_sources() -> Vec<(String, String)> {
-        // Read the directory rather than a hand-kept list, so a module added
-        // later cannot escape the scan below.
-        let mut sources = Vec::new();
-        for entry in std::fs::read_dir(crate_dir().join("src"))
-            .expect("the crate's own sources must be readable")
-        {
-            let path = entry.expect("reading the source directory failed").path();
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_owned();
-            // `tests.rs` quotes icon names as assertion data, including names
-            // the shell deliberately does not use.
-            if !name.ends_with(".rs") || name == "tests.rs" {
-                continue;
-            }
-            sources.push((
-                name,
-                std::fs::read_to_string(&path).expect("a source file must be readable"),
-            ));
+    /// An icon theme that carries every standard name the chrome used to ask
+    /// for, each drawn as one marker no OK Player icon resembles. It stands in
+    /// for MacTahoe from the #731 report: the names resolve perfectly, to a file
+    /// that is not ours.
+    fn write_hostile_theme(root: &Path) {
+        let actions = root.join("OkpHostileTheme/actions/24");
+        std::fs::create_dir_all(&actions).expect("the hostile theme directory");
+        std::fs::write(
+            root.join("OkpHostileTheme/index.theme"),
+            "[Icon Theme]\nName=OkpHostileTheme\nInherits=hicolor\nDirectories=actions/24\n\n\
+             [actions/24]\nSize=24\nContext=Actions\nType=Fixed\n",
+        )
+        .expect("the hostile theme index");
+        let marker = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect x="2" y="2" width="20" height="20" fill="#f2f2f2"/><rect x="7" y="7" width="10" height="10" fill="#101010"/></svg>"##;
+        for name in CHROME_ICONS {
+            let standard = name
+                .strip_prefix(CHROME_ICON_PREFIX)
+                .expect("a chrome icon carries the prefix");
+            std::fs::write(actions.join(format!("{standard}.svg")), marker)
+                .expect("a hostile icon");
         }
-        assert!(sources.len() > 20, "the source scan found almost nothing");
-        sources
     }
 
-    fn is_icon_name(name: &str) -> bool {
-        name.len() > "-symbolic".len()
-            && name.starts_with(|first: char| first.is_ascii_lowercase())
-            && name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
-    }
-
-    fn quoted_icon_names(source: &str) -> BTreeSet<String> {
-        let mut names = BTreeSet::new();
-        for quote in ['"', '\''] {
-            let closing = format!("-symbolic{quote}");
-            for (index, _) in source.match_indices(&closing) {
-                let end = index + "-symbolic".len();
-                let Some(start) = source[..index].rfind(quote) else {
-                    continue;
-                };
-                let name = &source[start + 1..end];
-                if is_icon_name(name) {
-                    names.insert(name.to_owned());
-                }
-            }
-        }
-        names
-    }
-
-    /// The other half of the inventory check: an icon name written into the
-    /// shell has to be one we ship, or be listed as the host's on purpose.
+    /// The inventory, established by resolution rather than by reading source
+    /// text: every shipped file and every name the table claims is looked up
+    /// through a real `GtkIconTheme` that has the hostile theme selected, and
+    /// each one has to come out of the binary. A name that survives only in dead
+    /// code or a comment resolves to nothing here, and a rename of a local
+    /// changes nothing. Driven under Xvfb by
+    /// `scripts/smoke-linux-chrome-icon-resolution.sh`.
     #[test]
-    fn the_shell_asks_only_for_icons_it_ships() {
-        let allowlisted: BTreeSet<&str> = THEME_ONLY_ICONS.iter().map(|(name, _)| *name).collect();
-        let shipped: BTreeSet<&str> = CHROME_ICONS.iter().copied().collect();
-        let mut offenders = Vec::new();
-        for (file, source) in shell_sources() {
-            for name in quoted_icon_names(&source) {
-                if shipped.contains(name.as_str()) || allowlisted.contains(name.as_str()) {
-                    continue;
-                }
-                offenders.push(format!("{file}: {name}"));
-            }
-        }
-        assert!(
-            offenders.is_empty(),
-            "icon names that are neither shipped nor allowlisted: {offenders:?}"
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn every_chrome_icon_resolves_from_the_binary_under_a_hostile_theme() {
+        let themes = tempfile::tempdir().expect("a scratch directory");
+        write_hostile_theme(themes.path());
+        let search_path = themes.path().to_path_buf();
+        let mut names: BTreeSet<String> =
+            CHROME_ICONS.iter().map(|name| (*name).to_owned()).collect();
+        names.extend(
+            shipped_files()
+                .iter()
+                .map(|file| file.trim_end_matches(".svg").to_owned()),
         );
+
+        crate::tests::on_gtk_thread(move || {
+            gio::resources_register_include!("okp-chrome-icons.gresource")
+                .expect("the shipped chrome icons must register");
+            let theme = gtk::IconTheme::new();
+            theme.set_search_path(&[search_path.as_path()]);
+            theme.set_theme_name(Some("OkpHostileTheme"));
+            theme.add_resource_path(CHROME_ICON_RESOURCE_PATH);
+            let source_of = |name: &str| {
+                theme
+                    .lookup_icon(
+                        name,
+                        &[],
+                        16,
+                        1,
+                        gtk::TextDirection::None,
+                        gtk::IconLookupFlags::empty(),
+                    )
+                    .file()
+                    .map(|file| file.uri().to_string())
+                    .unwrap_or_default()
+            };
+
+            // The control inside the test: the hostile theme is really selected,
+            // so a standard name does resolve to the theme's file here.
+            let standard = source_of("system-search-symbolic");
+            assert!(
+                standard.contains("OkpHostileTheme"),
+                "the hostile theme was not in effect: {standard}"
+            );
+
+            let foreign: Vec<String> = names
+                .iter()
+                .filter_map(|name| {
+                    let source = source_of(name);
+                    (!source.starts_with("resource:///com/befeast/okplayer/icons/"))
+                        .then(|| format!("{name} -> {source:?}"))
+                })
+                .collect();
+            assert!(
+                foreign.is_empty(),
+                "chrome icons that did not come out of the binary: {foreign:?}"
+            );
+        });
+    }
+
+    /// The spinner override, exercised. `GtkSpinner` is the only widget whose
+    /// icon the shell cannot name: it takes `process-working-symbolic` from the
+    /// theme unless the stylesheet points the node at the shipped copy, and the
+    /// settings smoke never shows one. This puts the real `MediaStateOverlay` into
+    /// its loading state under the hostile theme and lets it draw; the driver
+    /// script reads the icon lookups GTK made while it did.
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_loading_spinner_draws_the_shipped_icon_while_the_host_theme_carries_its_name() {
+        let themes = tempfile::tempdir().expect("a scratch directory");
+        write_hostile_theme(themes.path());
+        let search_path = themes.path().to_path_buf();
+
+        crate::tests::on_gtk_thread(move || {
+            let display = gdk::Display::default().expect("a display");
+            gtk::IconTheme::for_display(&display).add_search_path(&search_path);
+            gtk::Settings::for_display(&display).set_gtk_icon_theme_name(Some("OkpHostileTheme"));
+            register_chrome_icons();
+            let provider = gtk::CssProvider::new();
+            provider.load_from_data(&css::stylesheet());
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+
+            let app = gtk::Application::builder()
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let window = gtk::ApplicationWindow::builder()
+                .application(&app)
+                .default_width(640)
+                .default_height(360)
+                .build();
+            let root = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+                ..PlayerState::default()
+            }));
+            let overlay =
+                MediaStateOverlay::new(&window, Rc::clone(&state), Rc::new(StatusToast::new()));
+            let host = gtk::Overlay::new();
+            host.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+            host.add_overlay(overlay.widget());
+            window.set_child(Some(&host));
+            window.present();
+
+            overlay.update(
+                network_media::MediaLoadState::Loading,
+                true,
+                false,
+                false,
+                None,
+                None,
+                None,
+            );
+            // The spinner is revealed only after LOADING_REVEAL_DELAY, then needs frames.
+            for _ in 0..40 {
+                crate::tests::settle_main_loop(5);
+            }
+            println!(
+                "chrome-spinner: spinning={} mapped={} revealed={} size={}x{}",
+                overlay.spinner.is_spinning(),
+                overlay.spinner.is_mapped(),
+                overlay.revealer.reveals_child(),
+                overlay.spinner.width(),
+                overlay.spinner.height(),
+            );
+            assert!(
+                overlay.revealer.reveals_child(),
+                "the loading state never revealed"
+            );
+            assert!(
+                overlay.spinner.is_spinning() && overlay.spinner.is_mapped(),
+                "the loading spinner is not on screen"
+            );
+            window.destroy();
+        });
     }
 
     /// The CSS-driven nodes are the third way an icon gets requested, and the

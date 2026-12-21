@@ -324,6 +324,10 @@ struct State {
     )>,
     /// The engine's latest track list, for karaoke's audio track switch.
     karaoke_tracks: Vec<okp_mpv::Track>,
+    /// Track list of the last report that showed the current file loaded.
+    /// libmpv drops the tracks when a stream ends, so a same-page reopen
+    /// takes the user's subtitle and audio choices from here.
+    last_loaded_tracks: Vec<okp_mpv::Track>,
     /// Monotonic preview-worker counter incremented whenever media source changes or unloads.
     preview_source_generation: u64,
     /// Asynchronous clean/subtitled/clipboard screenshot coordinator.
@@ -943,6 +947,7 @@ impl Session {
                 preview_media: None,
                 preview_storyboard: None,
                 karaoke_tracks: Vec::new(),
+                last_loaded_tracks: Vec::new(),
                 preview_source_generation: 0,
                 screenshots: SessionScreenshots::new(
                     Arc::new(move || screenshot_signal.notify()),
@@ -3274,6 +3279,13 @@ impl State {
             self.queue.push_once(Event::KaraokeChanged {});
         }
         self.karaoke_tracks = observation.tracks.clone();
+        if is_loaded(self.machine.machine().status())
+            && !self.end_failed
+            && !engine_media_unloading(&observation)
+            && !observation.tracks.is_empty()
+        {
+            self.last_loaded_tracks.clone_from(&observation.tracks);
+        }
         self.sync_karaoke(engine);
         let mut seek_details_changed = false;
         if current.source != self.last_observed_source {
@@ -7038,6 +7050,7 @@ impl State {
             return;
         }
         let prev_recovery_used = self.stream_recovery_used;
+        let preserved = self.preserve_for_same_page_reopen(engine, &url, resume_from);
         let command = Command::Open {
             source: MediaSource {
                 kind: SourceKind::Url,
@@ -7048,7 +7061,7 @@ impl State {
             audio_track: None,
             subtitle_track: None,
         };
-        let _ = self.forward_load_with_options(
+        let result = self.forward_load_with_options(
             engine,
             &command,
             HistoryOpenIntent::Automatic,
@@ -7061,6 +7074,36 @@ impl State {
             None,
         );
         self.stream_recovery_used = prev_recovery_used || consume_stream_recovery;
+        // The reopen is not a user action. Restore what the user chose (A-B
+        // loop, subtitles, speed, delays) once the fresh stream loads, the
+        // same way a failed handoff's online fallback does.
+        if matches!(result, DispatchResult::Accepted { .. }) {
+            self.ab_loop = preserved.ab_loop;
+            self.observed_ab_loop = AbLoopPoints::default();
+            self.pending_speed = Some(preserved.speed.clamp(0.25, 4.0));
+            self.video_transform = preserved.video_transform;
+            self.suppress_history_geometry_once = true;
+            self.pending_rollback_restore = Some(preserved);
+        }
+    }
+
+    /// Playback state to carry over when the page playing now is reopened
+    /// with a fresh stream. The stream may already have ended, so per-file
+    /// values libmpv has reset come from the session instead.
+    fn preserve_for_same_page_reopen(
+        &self,
+        engine: &dyn Engine,
+        url: &str,
+        resume_from: Option<f64>,
+    ) -> PreservedPlaybackState {
+        let mut observation = engine.observe();
+        if engine_media_unloading(&observation) || observation.tracks.is_empty() {
+            observation.tracks.clone_from(&self.last_loaded_tracks);
+            observation.audio_delay = self.audio.delay;
+        }
+        let mut preserved = self.snapshot_current_playback_state(engine, &observation, url);
+        preserved.position = resume_from.unwrap_or(preserved.position);
+        preserved
     }
 
     /// Open the page playing now again, from where it is, with a stream
@@ -8125,6 +8168,7 @@ impl State {
             self.observed_ab_loop = AbLoopPoints::default();
             self.pending_ab_loop = None;
             self.pending_ab_loop_restore = None;
+            self.last_loaded_tracks.clear();
             let preview_source = match &*command {
                 Command::Open { source, .. } => Some(source),
                 _ => None,
@@ -14837,6 +14881,116 @@ exit 1
                 })
             }));
             assert!(!lock(&session.shared.state).stream_recovery_used);
+        }
+
+        /// #1477: a premature YouTube EOF reopens the same page with a fresh
+        /// stream. That reopen resets mpv's reset-on-next-file options and the
+        /// session's A-B state, but it is not a user action: the loop the user
+        /// set, and the external subtitle they added, must come back once the
+        /// reopened stream loads.
+        #[test]
+        fn fresh_stream_reopen_keeps_user_ab_loop() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/reopen-abloop.mp4";
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            play_loaded(&handle, 1);
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            let srt = "/media/reopen-abloop.srt";
+            handle.publish(
+                |obs| {
+                    obs.playback.time_pos = Some(4.0);
+                    obs.tracks = vec![okp_mpv::Track {
+                        id: 1,
+                        kind: okp_mpv::TrackKind::Subtitle,
+                        selected: true,
+                        external: true,
+                        external_filename: Some(srt.to_owned()),
+                        default: false,
+                        title: None,
+                        lang: None,
+                        codec: Some("subrip".to_owned()),
+                        audio_channels: None,
+                    }];
+                },
+                vec![],
+            );
+            assert!(wait_for(|| session.snapshot().time_pos == Some(4.0)));
+            let _ = session.dispatch(&Command::SeekDetails {
+                action: SeekDetailsAction::ToggleAbLoop {},
+            });
+            let point_a = |session: &Session| match session.query(&Query::SeekDetails {}) {
+                QueryResult::SeekDetails { view } => view.ab_loop.a,
+                other => panic!("expected SeekDetails, got {other:?}"),
+            };
+            assert_eq!(point_a(&session), Some(4.0));
+
+            // The stream ends early: libmpv has already dropped the file's
+            // tracks and per-file options when the session reopens the page.
+            handle.publish(
+                |obs| {
+                    obs.tracks.clear();
+                    obs.playback.time_pos = None;
+                    obs.playback.duration = None;
+                    obs.ab_loop = okp_mpv::AbLoopState::default();
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.reopen_with_fresh_stream_at(
+                    &*session.shared.engine,
+                    url.to_owned(),
+                    Some(6.0),
+                    true,
+                );
+            }
+            // The new file starts with reset-on-next-file's cleared endpoints
+            // and without the external subtitle the user added.
+            handle.publish_for_loads(
+                |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState::default();
+                    obs.tracks.clear();
+                    obs.playback.time_pos = Some(6.0);
+                    obs.playback.duration = Some(12.0);
+                    obs.playback.paused = false;
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(2),
+                )],
+            );
+            assert!(
+                wait_for(|| lock(&handle.observation).ab_loop.a == Some(4.0)),
+                "reopened stream must get the user's A point written back"
+            );
+            for _ in 0..3 {
+                lock(&session.shared.state).refresh(&*session.shared.engine, Instant::now());
+            }
+            assert_eq!(
+                point_a(&session),
+                Some(4.0),
+                "A-B loop point A must survive a fresh-stream reopen"
+            );
+            assert!(
+                handle.forwarded().iter().any(|command| matches!(
+                    command,
+                    Command::AddSubtitle { path } if path == srt
+                )),
+                "the user's external subtitle must be added back after a fresh-stream reopen"
+            );
         }
 
         #[test]

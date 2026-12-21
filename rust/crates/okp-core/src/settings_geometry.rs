@@ -22,6 +22,10 @@ pub const CONTENT_RULE_PLANE: &str = "content-rule";
 pub const FOOTER_ACTION_PLANE: &str = "footer-action";
 pub const FOOTER_LINKS_PLANE: &str = "footer-links";
 pub const CONTENT_COLUMN_PLANE: &str = "content-column";
+/// The rail's search entry, its leading magnifier, and where its query begins (#753).
+pub const RAIL_SEARCH_PLANE: &str = "rail-search";
+pub const RAIL_SEARCH_ICON_PLANE: &str = "rail-search-icon";
+pub const RAIL_SEARCH_QUERY_PLANE: &str = "rail-search-query";
 
 /// One sample of the Settings window: what it is showing, how big it is, how much room it
 /// had, and where the surfaces that must line up ended up.
@@ -49,6 +53,14 @@ impl SettingsGeometry {
             lines.push(self.plane_line(plane, seq));
         }
         lines
+    }
+
+    /// Distance from the rail search's magnifier to the start of its query: the Windows
+    /// rail's 8 px, where stock GTK leaves 6 (#751, #753).
+    pub fn rail_search_gap(&self) -> Option<f64> {
+        let icon = self.plane(RAIL_SEARCH_ICON_PLANE)?;
+        let query = self.plane(RAIL_SEARCH_QUERY_PLANE)?;
+        Some(query.bounds.x - (icon.bounds.x + icon.bounds.width))
     }
 
     /// The named plane, if this sample carries it.
@@ -134,6 +146,17 @@ mod tests {
                     Rect::new(216.0, 224.0, 500.0, 462.0),
                     false,
                 ),
+                Plane::new(RAIL_SEARCH_PLANE, Rect::new(10.0, 52.0, 171.0, 32.0), true),
+                Plane::new(
+                    RAIL_SEARCH_ICON_PLANE,
+                    Rect::new(21.0, 60.0, 16.0, 16.0),
+                    false,
+                ),
+                Plane::new(
+                    RAIL_SEARCH_QUERY_PLANE,
+                    Rect::new(45.0, 60.0, 125.0, 16.0),
+                    true,
+                ),
             ],
         }
     }
@@ -194,5 +217,17 @@ mod tests {
             assert!(line.contains(" page=appearance "), "{line}");
             assert!(line.contains(" seq=9 "), "{line}");
         }
+    }
+
+    #[test]
+    fn the_rail_search_gap_is_measured_from_the_magnifier_to_the_query() {
+        let mut geometry = about();
+        assert_eq!(geometry.rail_search_gap(), Some(8.0));
+        let entry = geometry.plane(RAIL_SEARCH_PLANE).expect("rail search");
+        assert_eq!(entry.bounds.height, 32.0);
+        geometry
+            .planes
+            .retain(|plane| plane.name != RAIL_SEARCH_QUERY_PLANE);
+        assert_eq!(geometry.rail_search_gap(), None);
     }
 }

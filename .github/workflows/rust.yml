@@ -218,10 +218,16 @@ jobs:
         run: ./scripts/smoke-linux-settings-about.sh
       - name: Idle canvas survives a narrow window and gives its geometry back
         run: ./scripts/smoke-linux-idle-narrow-canvas.sh
+      - name: Closing media from compact mode still gives the idle geometry back
+        run: |
+          cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
+          ./scripts/smoke-linux-compact-close-geometry.sh
       - name: Playback OSC reflows instead of clipping at a narrow window
         run: ./scripts/smoke-linux-osc-narrow-bar.sh
       - name: Chrome icons come out of the binary, not the host icon theme
         run: ./scripts/smoke-linux-chrome-icons.sh
+      - name: Chrome icon inventory and loading spinner resolve from the binary
+        run: ./scripts/smoke-linux-chrome-icon-resolution.sh
       # Named on its own rather than folded into another playback smoke: a file watched
       # to the end reopening near the end (#766) shipped because nothing ever played a
       # file to its end and opened it again.

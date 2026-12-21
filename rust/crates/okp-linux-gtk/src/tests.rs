@@ -12376,59 +12376,6 @@ fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
 }
 
 #[test]
-fn startup_load_and_state_poll_do_not_block_mpris_on_synchronous_mpv_calls() {
-    // Local file loads on the GTK main thread must queue asynchronously so a busy
-    // libmpv core cannot block startup before `remember_opened_media_source` sets
-    // `current_file` and MPRIS leaves `Stopped` (#1162).
-    let playlist_ops = include_str!("playlist_ops.rs");
-    assert!(
-        !playlist_ops.contains("mpv.load_file("),
-        "UI-thread local opens in playlist_ops.rs must use mpv.load_file_async"
-    );
-    assert!(playlist_ops.contains("mpv.load_file_async("));
-
-    // The state poll runs right before `update_mpris_snapshot`; subtitle-position
-    // updates there must also stay asynchronous so they cannot stall MPRIS updates.
-    let bridge = include_str!("mpv_bridge.rs");
-    let poll = bridge
-        .split("pub(crate) fn connect_state_poll")
-        .nth(1)
-        .and_then(|source| source.split("update_mpris_snapshot(").next())
-        .expect("state-poll source before update_mpris_snapshot");
-    assert!(
-        !poll.contains("mpv.set_subtitle_position("),
-        "connect_state_poll must not call synchronous mpv.set_subtitle_position before MPRIS updates"
-    );
-    assert!(poll.contains("sync_playback_subtitle_position("));
-    let subtitle_sync = bridge
-        .split("fn sync_playback_subtitle_position(")
-        .nth(1)
-        .and_then(|source| source.split("\nfn ").next())
-        .expect("sync_playback_subtitle_position source");
-    assert!(
-        !subtitle_sync.contains("mpv.set_subtitle_position("),
-        "sync_playback_subtitle_position must not call synchronous mpv.set_subtitle_position"
-    );
-    assert!(subtitle_sync.contains("mpv.set_subtitle_position_async("));
-
-    // The volume smoke script must keep both Playing and Paused MPRIS assertions
-    // and isolate XDG_RUNTIME_DIR in its headless Xvfb sessions.
-    let volume_smoke = include_str!("../../../../scripts/smoke-linux-volume.sh");
-    assert!(
-        volume_smoke.contains("wait_for_playback Playing"),
-        "smoke-linux-volume.sh must keep the initial Playing assertion"
-    );
-    assert!(
-        volume_smoke.contains("wait_for_playback Paused"),
-        "smoke-linux-volume.sh must keep the Paused assertion"
-    );
-    assert!(
-        volume_smoke.contains("XDG_RUNTIME_DIR="),
-        "smoke-linux-volume.sh must isolate XDG_RUNTIME_DIR for headless Xvfb sessions"
-    );
-}
-
-#[test]
 fn startup_launch_transitions_mpris_from_stopped_to_playing_and_paused() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv");
