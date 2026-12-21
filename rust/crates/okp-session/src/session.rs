@@ -3332,11 +3332,21 @@ impl State {
                 } else {
                     false
                 };
+            // While a cached replay plays, every session-initiated A-B change
+            // goes through `pending_ab_loop`. An unrequested full clear is
+            // mpv tearing the file down: it restores the `reset-on-next-file`
+            // backups (`ab-loop-a`/`b` = `no`) moments before `end-file`, and
+            // adopting it here would let the cached-state refresh below drop
+            // the loop from the state a premature-EOF fallback restores (#1447).
+            let replay_teardown_clear = self.replay_engine_path.is_some()
+                && !force_ab_reconcile
+                && !observed_ab.is_active()
+                && self.ab_loop.is_active();
             if !ignore_stale_ab_clear
                 && (force_ab_reconcile || observed_ab != self.observed_ab_loop)
             {
                 self.observed_ab_loop = observed_ab;
-                if observed_ab != self.ab_loop {
+                if observed_ab != self.ab_loop && !replay_teardown_clear {
                     self.ab_loop = observed_ab;
                     seek_details_changed = true;
                 }
@@ -15634,6 +15644,86 @@ exit 1
                 let state = lock(&session.shared.state);
                 assert!(!state.ab_loop.is_active());
                 assert!(state.pending_ab_loop_restore.is_none());
+            }
+        }
+
+        #[test]
+        fn cached_replay_teardown_clear_keeps_ab_loop_for_premature_eof_fallback() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/abloop-teardown.mp4";
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                let res = state.forward_load_with_options(
+                    &*session.shared.engine,
+                    &open_url_cmd(url),
+                    HistoryOpenIntent::Automatic,
+                    None,
+                    ForwardLoadOptions {
+                        paused: false,
+                        bypass_replay_cache: true,
+                        disarm_replay_cache: true,
+                    },
+                    None,
+                );
+                assert!(matches!(res, DispatchResult::Accepted { .. }));
+            }
+            let expected = AbLoopPoints::new(Some(3.541_667), Some(4.625));
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(30.0);
+                    obs.playback.time_pos = Some(17.5);
+                    obs.playback.paused = false;
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: expected.a,
+                        b: expected.b,
+                    };
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            {
+                let mut state = lock(&session.shared.state);
+                state.replay_engine_path = Some(root.path().join("replay.mp4"));
+                state.ab_loop = expected;
+                state.observed_ab_loop = expected;
+                state.pending_ab_loop = None;
+                state.pending_ab_loop_restore = None;
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(
+                    state.cached_playback_state.as_ref().map(|p| p.ab_loop),
+                    Some(expected)
+                );
+            }
+            // mpv restores the `reset-on-next-file` backups while tearing the
+            // truncated cached file down; the session ticks before `end-file`.
+            handle.publish(
+                |obs| {
+                    obs.ab_loop = okp_mpv::AbLoopState::default();
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert_eq!(state.ab_loop, expected);
+                assert_eq!(
+                    state.cached_playback_state.as_ref().map(|p| p.ab_loop),
+                    Some(expected),
+                    "premature-EOF fallback must still see A-B loop point A"
+                );
             }
         }
 
