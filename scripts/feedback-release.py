@@ -57,19 +57,25 @@ def mac_version(release, running, read, verifier):
     return f"{version}+{build}"
 
 
+def validate_fix(fix):
+    require(isinstance(fix, dict) and set(fix) == {"issue_number", "source", "release", "revision"})
+    require(type(fix["issue_number"]) is int and 0 < fix["issue_number"] < 2**63)
+    require(type(fix["revision"]) is int and 0 < fix["revision"] < 2**31 - 1)
+    require(all(isinstance(fix[k], str) and re.fullmatch("[a-f0-9]{40}", fix[k])
+                for k in ("source", "release")))
+
+
 def prepare(job, repo, read, verifier):
     require(set(job) == {"report", "fix", "status"})
     report, fix, status = job["report"], job["fix"], job["status"]
     require(set(report) == {"app", "issue_number", "os", "arch", "channel", "source", "build"}
             and report["app"] == "ok-player")
-    require(set(fix) == {"issue_number", "source", "release", "revision"})
+    validate_fix(fix)
     require(set(status) <= {"issue_number", "revision", "state", "at"} and status["state"] == "in-progress")
     issue, revision = fix["issue_number"], fix["revision"]
-    require(all(type(row["issue_number"]) is int and row["issue_number"] == issue for row in (report, fix, status))
-            and 0 < issue < 2**63)
-    require(type(revision) is int and type(status["revision"]) is int
-            and 0 < revision < 2**31 - 1 and status["revision"] == revision)
-    require(all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (report["source"], fix["source"], fix["release"])))
+    require(all(type(row["issue_number"]) is int and row["issue_number"] == issue for row in (report, status)))
+    require(type(status["revision"]) is int and status["revision"] == revision)
+    require(re.fullmatch("[a-f0-9]{40}", report["source"]))
     check_history(repo, report["source"], fix["source"], fix["release"])
 
     target = report["os"], report["arch"], report["channel"]
