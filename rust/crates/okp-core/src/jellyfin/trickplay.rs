@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use image::{DynamicImage, ImageDecoder, codecs::jpeg::JpegDecoder};
+use image::{DynamicImage, ImageDecoder, codecs::jpeg::JpegDecoder, imageops::FilterType};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::direct::{has_pending_preview, is_direct_play};
 use super::server::{Failure, Server};
-use crate::seek_preview::{PREVIEW_THUMB_WIDTH as WIDTH, bgrx_thumbnail};
+use crate::seek_preview::{PREVIEW_THUMB_HEIGHT as HEIGHT, PREVIEW_THUMB_WIDTH as WIDTH};
 
 type Sources = HashMap<String, Weak<Source>>;
 
@@ -261,6 +261,17 @@ impl Grid {
     fn crop(&self, image: &DynamicImage, frame: u32) -> Vec<u8> {
         let left = (frame % self.tile_width) * self.width;
         let top = (frame / self.tile_width % self.tile_height) * self.height;
-        bgrx_thumbnail(&image.crop_imm(left, top, self.width, self.height))
+        let cell = image
+            .crop_imm(left, top, self.width, self.height)
+            .resize(WIDTH as u32, HEIGHT as u32, FilterType::Triangle)
+            .into_rgb8();
+        let x0 = (WIDTH - cell.width() as usize) / 2;
+        let y0 = (HEIGHT - cell.height() as usize) / 2;
+        let mut pixels = vec![0; WIDTH * HEIGHT * 4];
+        for (x, y, rgb) in cell.enumerate_pixels() {
+            let offset = ((y0 + y as usize) * WIDTH + x0 + x as usize) * 4;
+            pixels[offset..offset + 3].copy_from_slice(&[rgb[2], rgb[1], rgb[0]]);
+        }
+        pixels
     }
 }
