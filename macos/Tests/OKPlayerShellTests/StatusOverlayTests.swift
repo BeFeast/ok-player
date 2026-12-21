@@ -267,6 +267,52 @@ final class StatusOverlayTests: XCTestCase {
         XCTAssertEqual(handled, [next.source])
     }
 
+    func testDelayedRefreshAfterNewOpenLeavesClipboardUntouchedOnStaleFailureCard() throws {
+        let overlay = layer.overlay
+        let streamAddress = "https://media.example.org/private/video?token=secret123"
+        let streamCard = FailureCard(
+            kind: .signInRequired,
+            title: "Sign-in required",
+            message: "This site only plays this link for a signed-in account.",
+            detail: "OK Player could not open the stream.\nSource: Network stream\nReason: This site only plays this link for a signed-in account.",
+            source: MediaSource(kind: .url, location: streamAddress),
+            actions: [
+                FailureActionView(action: .retry, label: "Retry"),
+                FailureActionView(action: .openAnother, label: "Open another"),
+                FailureActionView(action: .copyDetails, label: "Copy details"),
+            ]
+        )
+        show(.failed(card: streamCard))
+
+        // While the failure card is current, Copy details shares the sanitized diagnosis
+        // and Retry still targets the original network address.
+        let copyButton = try XCTUnwrap(overlay.button(for: .copyDetails))
+        copyButton.performClick(nil)
+        XCTAssertEqual(copied, [streamCard.detail])
+        XCTAssertFalse(try XCTUnwrap(copied.last).contains(streamAddress))
+        XCTAssertFalse(try XCTUnwrap(copied.last).contains("secret123"))
+        try XCTUnwrap(overlay.button(for: .retry)).performClick(nil)
+        XCTAssertEqual(retried, [streamCard.source])
+
+        // A new open advances the session before AppKit refreshes the overlay.
+        copied.removeAll()
+        retried.removeAll()
+        surface = .loading(label: "Opening next-clip.mkv")
+        copyButton.performClick(nil)
+        try XCTUnwrap(overlay.button(for: .retry)).performClick(nil)
+        XCTAssertTrue(copied.isEmpty)
+        XCTAssertTrue(retried.isEmpty)
+        XCTAssertEqual(overlay.messageLabel.stringValue, "Playback changed. No action was taken.")
+
+        // Same when the new source is already playing (surface is clear) before refresh.
+        surface = .clear
+        copyButton.performClick(nil)
+        XCTAssertTrue(copied.isEmpty)
+
+        layer.refresh()
+        XCTAssertTrue(overlay.cardPanel.isHidden)
+    }
+
     func testClicksFromReplacedButtonsCannotActOnTheNextFailure() throws {
         let overlay = layer.overlay
         var handled: [MediaSource] = []

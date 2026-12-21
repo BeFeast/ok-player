@@ -46,4 +46,36 @@ final class JellyfinMovieCopiesTests: XCTestCase {
         library.selection = alternate
         XCTAssertNil(library.selection)
     }
+
+    func testLookupCopiesAllowSelectingAndQueueingAlternateFile() throws {
+        let copy = #"{"id":"stereo","title":"Arrival","kind":"Movie","container":"mp4","duration":6900,"position":17,"progress":0.002,"artwork":false}"#
+        let replyJSON = """
+        {"items":[{"id":"original","title":"Arrival","kind":"Movie","container":"mkv","duration":6900,
+                   "position":105,"progress":0.015,"artwork":false,"copies":[\(copy)]}]}
+        """
+        let grouped = try JSONDecoder().decode(JellyfinReply.self, from: Data(replyJSON.utf8))
+        let alternate = try JSONDecoder().decode(JellyfinTitle.self, from: Data(copy.utf8))
+        var queuedID: String?
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility", "resume", "recent", "search", "logout": reply(JellyfinReply(items: []))
+            case "lookup": reply(grouped)
+            case "enqueue":
+                queuedID = request["id"] as? String
+                reply(JellyfinReply(queued: [alternate]))
+            default: XCTFail("Unexpected action")
+            }
+        }
+        library.connect(password: "fixture")
+        var found: [JellyfinTitle] = []
+        library.searchCatalogue("Arrival") { found = $0 }
+        XCTAssertEqual(found.map(\.id), ["original"])
+        let lead = try XCTUnwrap(found.first)
+        XCTAssertEqual(library.copies(for: lead).map(\.id), ["original", "stereo"])
+        library.selection = alternate
+        XCTAssertEqual(library.selection?.id, "stereo")
+        library.queueNext(alternate)
+        XCTAssertEqual(queuedID, "stereo")
+    }
 }

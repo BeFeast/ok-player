@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Exercise scripts/check-source-grep-tests.py on throwaway fixture workspaces.
 
-Covers #640: one assertion that calls something unrelated to the subject (the
-standard library on literals) must not clear a test made of source greps, while
-assertions that drive production functions with literal arguments still count.
+Covers:
+  * #640: one assertion that calls something unrelated to the subject (the
+    standard library on literals) must not clear a test made of source greps,
+    while assertions that drive production functions with literal arguments
+    still count.
+  * #641: a source grep hidden inside a same-file neutral-named helper is still
+    detected as an inspection, while same-file helpers that drive production
+    code or parse a fixture remain accepted.
 """
 from pathlib import Path
 import subprocess
@@ -140,6 +145,172 @@ class RenameLaunderAndDropLedgerLine(unittest.TestCase):
             self.assertIn(f"`new_name` has", result.stdout)
         finally:
             ws.close()
+
+
+class NeutralHelperDoesNotHideGreps(unittest.TestCase):
+    """RED before #641: a grep moved into a same-file neutral-named helper
+    exited 0 with the test cleared."""
+
+    CASES = {
+        "issue reproduction": (
+            'fn implements_expected_startup(source: &str) -> bool {\n'
+            '    source.contains("configure_linux_renderer_environment();")\n'
+            '}\n\n'
+            f'#[test]\nfn {NAME}() {{\n'
+            '    let source = include_str!("main.rs");\n'
+            '    assert!(implements_expected_startup(source));\n'
+            '}\n'
+        ),
+        "inline include_str passed to neutral helper": (
+            'fn implements_expected_startup(source: &str) -> bool {\n'
+            '    source.contains("configure_linux_renderer_environment();")\n'
+            '}\n\n'
+            f'#[test]\nfn {NAME}() {{\n'
+            '    assert!(implements_expected_startup(include_str!("main.rs")));\n'
+            '}\n'
+        ),
+        "neutral helper result bound to local before assert": (
+            'fn implements_expected_startup(source: &str) -> bool {\n'
+            '    source.contains("configure_linux_renderer_environment();")\n'
+            '}\n\n'
+            f'#[test]\nfn {NAME}() {{\n'
+            '    let source = include_str!("main.rs");\n'
+            '    let ok = implements_expected_startup(source);\n'
+            '    assert!(ok);\n'
+            '}\n'
+        ),
+        "neutral section-extracting helper": (
+            'fn startup_section(source: &str) -> &str {\n'
+            '    let (_, rest) = source.split_once("fn main").unwrap();\n'
+            '    rest\n'
+            '}\n\n'
+            f'#[test]\nfn {NAME}() {{\n'
+            '    let source = include_str!("main.rs");\n'
+            '    let section = startup_section(source);\n'
+            '    assert!(section.contains("configure_linux_renderer_environment();"));\n'
+            '}\n'
+        ),
+        "two-hop neutral helper": (
+            'fn has_snippet(text: &str, needle: &str) -> bool {\n'
+            '    text.contains(needle)\n'
+            '}\n\n'
+            'fn implements_expected_startup(source: &str) -> bool {\n'
+            '    has_snippet(source, "configure_linux_renderer_environment();")\n'
+            '}\n\n'
+            f'#[test]\nfn {NAME}() {{\n'
+            '    let source = include_str!("main.rs");\n'
+            '    assert!(implements_expected_startup(source));\n'
+            '}\n'
+        ),
+        "ordered find and unwrap helper": (
+            'fn ordered_startup(source: &str) -> bool {\n'
+            '    let renderer = source.find("configure_linux_renderer_environment();").unwrap();\n'
+            '    let gtk = source.find("VelopackApp::build()").unwrap();\n'
+            '    renderer < gtk\n'
+            '}\n\n'
+            f'#[test]\nfn {NAME}() {{\n'
+            '    let source = include_str!("main.rs");\n'
+            '    assert!(ordered_startup(source));\n'
+            '}\n'
+        ),
+        "nested helper inside test body": (
+            f'#[test]\nfn {NAME}() {{\n'
+            '    fn implements_expected_startup(source: &str) -> bool {\n'
+            '        source.contains("configure_linux_renderer_environment();")\n'
+            '    }\n'
+            '    let source = include_str!("main.rs");\n'
+            '    assert!(implements_expected_startup(source));\n'
+            '}\n'
+        ),
+        "neutral grep helper called on literal beside real grep": (
+            'fn has_marker(text: &str) -> bool {\n'
+            '    text.contains("ok")\n'
+            '}\n\n'
+            f'#[test]\nfn {NAME}() {{\n'
+            '    let source = include_str!("main.rs");\n'
+            '    assert!(has_marker("ok"));\n'
+            '    assert!(source.contains("configure_linux_renderer_environment();"));\n'
+            '}\n'
+        ),
+    }
+
+    def test_each_neutral_helper_leaves_the_test_reported(self):
+        for label, fixture in self.CASES.items():
+            with self.subTest(label):
+                ws = Workspace()
+                try:
+                    ws.write(fixture, "# empty\n")
+                    result = run(ws.root)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(NAME, result.stdout)
+                    self.assertIn("unlisted: 1", result.stdout)
+                finally:
+                    ws.close()
+
+
+class RealSameFileHelpersStayAccepted(unittest.TestCase):
+    """Negative controls for #641: same-file helpers that parse a fixture or
+    drive production code must never be flagged."""
+
+    REAL = {
+        "helper trims and calls production parser": (
+            'fn parse_and_count(source: &str) -> usize {\n'
+            '    parse_srt(source.trim()).len()\n'
+            '}\n\n'
+            '#[test]\nfn parses_a_three_cue_subtitle_file() {\n'
+            '    let sample = include_str!("../fixtures/three-cues.srt");\n'
+            '    assert_eq!(parse_and_count(sample), 3);\n'
+            '}\n'
+        ),
+        "helper parses via receiver FromStr": (
+            'fn parse_config(source: &str) -> AppConfig {\n'
+            '    source.trim().parse::<AppConfig>().expect("valid config")\n'
+            '}\n\n'
+            '#[test]\nfn parses_the_sample_configuration() {\n'
+            '    let sample = include_str!("../fixtures/config.toml");\n'
+            '    let cfg = parse_config(sample);\n'
+            '    assert_eq!(cfg.mode, Mode::Compact);\n'
+            '}\n'
+        ),
+        "helper constructs domain struct from fixture": (
+            'fn parse_pair(source: &str) -> Pair {\n'
+            '    let (k, v) = source.split_once("=").unwrap();\n'
+            '    Pair { key: k.trim().to_string(), value: v.trim().to_string() }\n'
+            '}\n\n'
+            '#[test]\nfn parses_a_key_value_fixture() {\n'
+            '    let sample = include_str!("../fixtures/pair.env");\n'
+            '    assert_eq!(parse_pair(sample).key, "mode");\n'
+            '}\n'
+        ),
+        "receiver parse directly in test": (
+            '#[test]\nfn parses_the_sample_configuration() {\n'
+            '    let sample = include_str!("../fixtures/config.toml");\n'
+            '    let config: AppConfig = sample.parse().expect("sample should parse");\n'
+            '    assert_eq!(config.mode, Mode::Compact);\n'
+            '}\n'
+        ),
+        "helper that parses a fixture and returns a value": (
+            'fn sample_cues() -> Vec<Cue> {\n'
+            '    parse_srt(include_str!("../fixtures/three-cues.srt")).expect("sample should parse")\n'
+            '}\n\n'
+            '#[test]\nfn parses_a_three_cue_subtitle_file() {\n'
+            '    let cues = sample_cues();\n'
+            '    assert_eq!(cues.len(), 3);\n'
+            '}\n'
+        ),
+    }
+
+    def test_each_real_helper_stays_unflagged(self):
+        for label, fixture in self.REAL.items():
+            with self.subTest(label):
+                ws = Workspace()
+                try:
+                    ws.write(fixture, "# empty\n")
+                    result = run(ws.root)
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("source-text-only tests found: 0", result.stdout)
+                finally:
+                    ws.close()
 
 
 if __name__ == "__main__":

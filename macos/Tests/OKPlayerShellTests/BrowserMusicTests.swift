@@ -111,4 +111,84 @@ final class BrowserMusicTests: XCTestCase {
         XCTAssertTrue(bars().isEmpty)
         XCTAssertEqual(app.history.welcomeView.frame.height, originalHeight, accuracy: 1)
     }
+
+    /// Signing out, or the server switching accounts, stops the album. The
+    /// bar on Continue and History must go with it, give its space back and
+    /// keep nothing of the old account's queue or Now Playing page.
+    @MainActor
+    func testSignOutRemovesTheTransportFromContinueAndHistory() throws {
+        _ = NSApplication.shared
+        let size = NSSize(width: 980, height: 660)
+        for section in [PlayerSection.home, .history] {
+            let app = PlayerApp()
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            app.window = window
+            let root = NSView(frame: CGRect(origin: .zero, size: size))
+            window.contentView = root
+            app.history.install(in: root)
+            let video = NSView()
+            root.addSubview(video)
+            app.browser.install(in: root, video: video, full: [])
+            app.connectBrowser()
+            let library = app.jellyfinLibrary
+            let album = try JSONDecoder().decode(JellyfinNode.self, from: Data("""
+            {"id":"album","title":"New Day","folder":true,"kind":"MusicAlbum"}
+            """.utf8))
+            let song = try JSONDecoder().decode(JellyfinNode.self, from: Data("""
+            {"id":"song","title":"Morning","kind":"Audio","folder":false,"duration":230}
+            """.utf8))
+            let page = JellyfinDirectory(album)
+            page.append([song])
+            func settle() {
+                let end = Date().addingTimeInterval(0.18)
+                repeat {
+                    root.layoutSubtreeIfNeeded()
+                    root.displayIfNeeded()
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                } while Date() < end
+            }
+            func bars() -> [NSView] {
+                root.subviews.filter { !$0.isHidden && $0.identifier?.rawValue == "music.transport" }
+            }
+            app.navigation.browse(section)
+            app.history.present(section)
+            app.syncBrowserChrome()
+            settle()
+            let originalHeight = app.history.welcomeView.frame.height
+            let session = library.musicSession
+            session.root = page
+            session.playing = page
+            session.track = song
+            session.position = 37
+            settle()
+            let bar = try XCTUnwrap(bars().first, "No playback controls on " + section.rawValue)
+            XCTAssertEqual(app.history.welcomeView.frame.minY, bar.frame.maxY, accuracy: 1)
+            let player = app.browser.nowPlaying
+            try XCTUnwrap(player.controls["music.current"]?.activate)()
+            try XCTUnwrap(player.controls["music.queue"]?.activate)()
+            settle()
+            XCTAssertTrue(player.showingQueue)
+            XCTAssertTrue(app.browser.chrome.nowPlaying)
+            XCTAssertEqual(session.queue.map(\.id), ["song"], "Queue must be populated before sign-out")
+
+            library.signOut()
+            settle()
+            XCTAssertTrue(bars().isEmpty, "Controls left on " + section.rawValue)
+            XCTAssertEqual(app.history.welcomeView.frame.height, originalHeight, accuracy: 1)
+            XCTAssertFalse(player.showingQueue)
+            XCTAssertFalse(player.showingDetail)
+            XCTAssertFalse(app.browser.chrome.nowPlaying)
+            XCTAssertTrue(player.controls.isEmpty)
+            XCTAssertNil(library.musicTrack)
+            XCTAssertNil(library.musicAlbum)
+            XCTAssertTrue(session.queue.isEmpty)
+            XCTAssertNil(session.playing)
+            XCTAssertNil(session.root)
+            XCTAssertNil(session.parkedTrack)
+            XCTAssertEqual(library.musicPosition, 0)
+        }
+    }
 }

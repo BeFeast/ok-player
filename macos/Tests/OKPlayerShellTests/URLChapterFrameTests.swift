@@ -139,4 +139,53 @@ final class URLChapterFrameTests: XCTestCase {
         pane.show(chapters, source: page, thumbnails: thumbnails)
         XCTAssertFalse(last.hasDecodedThumbnail)
     }
+
+    func testBookmarkThumbnailCacheKeySkipsOutOfRangeAndPreservesValidAndLargestSupported() throws {
+        let thumbnails = BookmarkThumbnails()
+        // The cache key fingerprints a real file, so the fixture must exist on disk.
+        let sampleURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("movie-chapter-timestamp-test-\(UUID().uuidString).mp4")
+        try Data("okp".utf8).write(to: sampleURL)
+        defer { try? FileManager.default.removeItem(at: sampleURL) }
+        let samplePath = sampleURL.path
+
+        // Negative control: normal valid timestamps preserve exact millisecond cache keys.
+        XCTAssertEqual(BookmarkThumbnails.cacheMillis(for: 0.0), 0)
+        XCTAssertEqual(BookmarkThumbnails.cacheMillis(for: -0.0), 0)
+        XCTAssertEqual(BookmarkThumbnails.cacheMillis(for: 1.5), 1500)
+        XCTAssertEqual(BookmarkThumbnails.cacheMillis(for: 438.5), 438_500)
+        let validKey = try XCTUnwrap(thumbnails.cacheKey(path: samplePath, time: 1.5))
+        XCTAssertTrue(validKey.hasSuffix("-1500"), "Expected -1500 suffix, got \(validKey)")
+
+        // Largest finite Double seconds whose rounded milliseconds stay strictly below 2^63.
+        let maxSupportedSeconds = 9_223_372_036_854_774.0
+        XCTAssertEqual(BookmarkThumbnails.cacheMillis(for: maxSupportedSeconds), 9_223_372_036_854_773_760)
+        let maxKey = try XCTUnwrap(thumbnails.cacheKey(path: samplePath, time: maxSupportedSeconds))
+        XCTAssertTrue(maxKey.hasSuffix("-9223372036854773760"), "Expected max millis suffix, got \(maxKey)")
+
+        // Out-of-range finite and non-finite timestamps return nil instead of trapping.
+        let invalidTimes: [Double] = [
+            Double(Int64.max) / 1000.0,
+            Double(UInt64.max) / 1000.0,
+            Double.greatestFiniteMagnitude,
+            -1.0,
+            .nan,
+            .infinity,
+            -.infinity,
+        ]
+        for invalidTime in invalidTimes {
+            XCTAssertNil(BookmarkThumbnails.cacheMillis(for: invalidTime), "Expected nil for \(invalidTime)")
+            XCTAssertNil(thumbnails.cacheKey(path: samplePath, time: invalidTime), "Expected nil key for \(invalidTime)")
+            XCTAssertNil(thumbnails.cachedImage(path: samplePath, time: invalidTime), "Expected nil cache hit for \(invalidTime)")
+        }
+
+        // Requesting an out-of-range timestamp completes with nil without trapping.
+        thumbnails.setActiveSource(samplePath, persist: false)
+        let exp = expectation(description: "out-of-range request completes with nil")
+        thumbnails.request(path: samplePath, time: Double.greatestFiniteMagnitude) { image in
+            XCTAssertNil(image)
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+    }
 }

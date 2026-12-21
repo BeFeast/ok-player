@@ -138,6 +138,7 @@ private struct SavedPlaylistsGrid: View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundStyle(PaletteRole.textMuted.swiftUI)
             TextField("Search playlists and tracks", text: $model.query)
+                .browserFindTarget(.playlists)
                 .textFieldStyle(.plain).accessibilityLabel("Search playlists and tracks")
             if !model.query.isEmpty {
                 Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill") }

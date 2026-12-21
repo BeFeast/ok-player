@@ -249,6 +249,7 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.pending_launch_tracks = None;
     state.next_launch_directives = None;
     state.pending_preferences = None;
+    state.pending_speed = None;
     state.video_transform.reset();
     state.ab_loop = AbLoopState::default();
     state.karaoke.begin_source();
@@ -368,9 +369,33 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     let source = PlaylistItem::Url(url.clone());
     let start = prepare_history_open_at(state, &source, split.start);
     let path = cached.path.clone();
+    let replay_title = {
+        let state = state.borrow();
+        if state.private_session {
+            None
+        } else {
+            state
+                .playlist
+                .entry_title(&source)
+                .or_else(|| state.history.saved_url_title(url).map(str::to_owned))
+        }
+    };
     let result = {
         let state = state.borrow();
-        load_new_source(&state, |mpv| mpv.load_file_async(&path))
+        let mut options = vec![("ytdl", "no".to_owned())];
+        if let Some(title) = replay_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            options.push(("force-media-title", title.to_owned()));
+        } else if okp_core::youtube_open::is_youtube_url(url) {
+            options.push(("force-media-title", "YouTube".to_owned()));
+        }
+        load_new_source(&state, |mpv| match path.to_str() {
+            Some(target) => mpv.load_with_file_options(target, &options).map(|_| ()),
+            None => mpv.load_file_async(&path),
+        })
     };
     if matches!(result, Some(Err(_))) {
         drop(cached);
@@ -394,8 +419,9 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     {
         let mut state = state.borrow_mut();
         if let Some(mpv) = state.mpv.as_ref() {
-            mpv.set_media_source(Some(path.clone()));
+            mpv.set_media_source(None);
         }
+        state.resolved_url_title = replay_title;
         state.replay_engine_path = Some(path);
         state.replay_cache_pin = Some(cached.pin);
     }
@@ -979,9 +1005,13 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             {
                 state.resolved_engine_url = target;
                 state.resolved_url_title = resolved.title;
+                state.resolved_youtube = resolved.youtube;
                 if let Some(storyboard) = resolved.storyboard {
                     state.storyboard = Some(storyboard);
                     state.storyboard_fetch_started = false;
+                }
+                if resolved.storyboard_timeline.is_some() {
+                    state.storyboard_timeline = resolved.storyboard_timeline;
                 }
                 let private = state.private_session;
                 let posters = state.url_posters.get_or_insert_with(|| {
@@ -1066,9 +1096,22 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
             if let Some(title) = metadata.title {
                 player.resolved_url_title = Some(title);
             }
+            if let Some(full) = metadata.youtube {
+                if let Some(current) = &mut player.resolved_youtube {
+                    current.update_details(full);
+                } else {
+                    player.resolved_youtube = Some(full);
+                }
+            }
             if let Some(storyboard) = metadata.storyboard {
+                if let Some(cancel) = player.storyboard_cancel.take() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
                 player.storyboard = Some(storyboard);
                 player.storyboard_fetch_started = false;
+            }
+            if metadata.storyboard_timeline.is_some() {
+                player.storyboard_timeline = metadata.storyboard_timeline;
             }
             let private = player.private_session;
             let posters = player.url_posters.get_or_insert_with(|| {
@@ -1629,13 +1672,14 @@ fn track_selection_id(selection: launch_args::TrackSelection) -> Option<i64> {
     }
 }
 
-fn reset_storyboard_state(state: &mut PlayerState) {
+pub(crate) fn reset_storyboard_state(state: &mut PlayerState) {
     if let Some(cancel) = state.storyboard_cancel.take() {
         cancel.store(true, std::sync::atomic::Ordering::Release);
     }
     state.storyboard = None;
     state.storyboard_frames.clear();
     state.storyboard_fetch_started = false;
+    state.storyboard_timeline = None;
 }
 
 /// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch
@@ -1648,6 +1692,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     }
     state.resolved_engine_url = None;
     state.resolved_url_title = None;
+    state.resolved_youtube = None;
     reset_storyboard_state(state);
     state.deferred_url_poster = false;
     state.replay_engine_path = None;
@@ -1973,14 +2018,11 @@ pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     state.history.observe_choices(preferences);
     let position = playback.time_pos.unwrap_or(0.0);
-    if let Some(duration) = playback
+    let youtube = if let Some(duration) = playback
         .duration
         .filter(|duration| duration.is_finite() && *duration > 0.0)
         && position.is_finite()
     {
-        if !private_session && let Some(view) = state.youtube.upgrade() {
-            view.progress(&source, position, duration, false);
-        }
         state.progress_reporter.observe(
             private_session,
             &source.history_key(),
@@ -1988,6 +2030,15 @@ pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
             duration,
             false,
         );
+        (!private_session)
+            .then(|| state.youtube.upgrade().map(|view| (view, duration)))
+            .flatten()
+    } else {
+        None
+    };
+    drop(state);
+    if let Some((view, duration)) = youtube {
+        view.progress(&source, position, duration, false);
     }
 }
 
@@ -2147,45 +2198,50 @@ pub(crate) fn finish_current_progress(
         (state.private_session, source)
     };
 
-    let mut state = state.borrow_mut();
-    // The session history marks the media it follows finished and saves.
-    let followed = state.history.refresh(EngineReport {
-        status: okp_core::player::PlaybackStatus::Ended,
-        end_reason: Some(okp_core::player::EndReason::Eof),
-        ..EngineReport::default()
-    });
-    if !private_session && let Some(view) = state.youtube.upgrade() {
-        view.progress(&source, 0.0, ended_duration.unwrap_or_default(), true);
-    }
-    // With no history row changed (a clip shorter than the persistence interval, an open that
-    // went straight to the end, a private session) finishing must not start listing files
-    // that were never listed, so the history stays untouched — but reporting progress and
-    // listing a file in History are independent concerns, and the reporter's end-of-file
-    // contract still owes the sink its completion. The engine has already unloaded and
-    // observes no duration, so report from the last one the pump observed for the ended
-    // source, carried on the `EndFile` event (#768).
-    //
-    // Reported at the end of the file, not at the zero the history entry now holds:
-    // those are different questions. Zero is where the next open should start; the end
-    // is how far this viewing got, and every observation the reporter is handed also
-    // emits a progress fraction. Reporting zero here would hand a sink a completed file
-    // sitting at 0%, and would say so even when the `Watched` event is suppressed
-    // because an earlier sample already crossed the threshold.
-    let Some(duration) = followed
-        .finished
-        .flatten()
-        .or(ended_duration)
-        .filter(|value| value.is_finite() && *value > 0.0)
-    else {
-        return;
+    let (youtube, youtube_duration) = {
+        let mut state = state.borrow_mut();
+        // The session history marks the media it follows finished and saves.
+        let followed = state.history.refresh(EngineReport {
+            status: okp_core::player::PlaybackStatus::Ended,
+            end_reason: Some(okp_core::player::EndReason::Eof),
+            ..EngineReport::default()
+        });
+        let duration = followed
+            .finished
+            .flatten()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .or_else(|| ended_duration.filter(|value| value.is_finite() && *value > 0.0));
+        // With no history row changed (a clip shorter than the persistence interval, an open that
+        // went straight to the end, a private session) finishing must not start listing files
+        // that were never listed, so the history stays untouched — but reporting progress and
+        // listing a file in History are independent concerns, and the reporter's end-of-file
+        // contract still owes the sink its completion. The engine has already unloaded and
+        // observes no duration, so report from the last one the pump observed for the ended
+        // source, carried on the `EndFile` event (#768).
+        //
+        // Reported at the end of the file, not at the zero the history entry now holds:
+        // those are different questions. Zero is where the next open should start; the end
+        // is how far this viewing got, and every observation the reporter is handed also
+        // emits a progress fraction. Reporting zero here would hand a sink a completed file
+        // sitting at 0%, and would say so even when the `Watched` event is suppressed
+        // because an earlier sample already crossed the threshold.
+        if let Some(duration) = duration {
+            state.progress_reporter.observe(
+                private_session,
+                &source.history_key(),
+                duration,
+                duration,
+                true,
+            );
+        }
+        let youtube = (!private_session)
+            .then(|| state.youtube.upgrade())
+            .flatten();
+        (youtube, duration.unwrap_or_default())
     };
-    state.progress_reporter.observe(
-        private_session,
-        &source.history_key(),
-        duration,
-        duration,
-        true,
-    );
+    if let Some(view) = youtube {
+        view.progress(&source, 0.0, youtube_duration, true);
+    }
 }
 
 pub(crate) fn current_engine_path_matches(

@@ -254,6 +254,44 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertTrue(overlay.playButton.isEnabled)
     }
 
+    /// `Player.fail` shows a shell failure through the status layer and sends no
+    /// session snapshot. The transport must still follow the card at EOF, and
+    /// recover when an accepted open clears it (#1155).
+    func testShellFailureWithoutASessionEventFreezesAndRestoresTheTransportAtEOF() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let status = StatusOverlay(frame: root.bounds)
+        root.addSubview(status)
+        var ended = snapshot(.ended, duration: 4000)
+        ended.endReason = .eof
+        overlay.sessionChanged(ended)
+        XCTAssertTrue(overlay.playButton.isEnabled, "An ordinary EOF can replay")
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+
+        status.show(.shellFailure("The playback engine quit."))
+        XCTAssertFalse(status.cardPanel.isHidden)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+        XCTAssertFalse(overlay.playButton.isEnabled)
+        XCTAssertFalse(overlay.scrubber.isEnabled)
+
+        status.show(.clear)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        XCTAssertTrue(overlay.playButton.isEnabled)
+        XCTAssertTrue(overlay.scrubber.isEnabled)
+    }
+
+    /// A card in another window's status layer does not touch this transport.
+    func testAnotherWindowsFailureCardLeavesThisTransportAlone() throws {
+        var ended = snapshot(.ended, duration: 4000)
+        ended.endReason = .eof
+        overlay.sessionChanged(ended)
+        let elsewhere = StatusOverlay(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        let other = NSView(frame: elsewhere.frame)
+        other.addSubview(elsewhere)
+        elsewhere.show(.shellFailure("Another window failed."))
+        XCTAssertTrue(overlay.playButton.isEnabled)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+    }
+
     func testFailedLoadCancelsAnActiveScrubEvenWithoutANewTransportReply() throws {
         overlay.sessionChanged(snapshot(.playing, duration: 4000))
         overlay.scrubber.mouseDown(with: try pointer(.leftMouseDown))

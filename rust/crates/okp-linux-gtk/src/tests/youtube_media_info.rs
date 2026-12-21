@@ -1,0 +1,240 @@
+//! Regression tests for Linux GTK YouTube Media Information (#1407).
+
+use super::*;
+use okp_core::url_resolver::UrlResolverMode;
+use std::os::unix::fs::PermissionsExt;
+
+const WATCH_SHORT: &str = "https://youtu.be/fixture1407?si=secret";
+const WATCH_CANONICAL: &str = "https://www.youtube.com/watch?v=fixture1407";
+const WATCH_SECOND: &str = "https://www.youtube.com/watch?v=fixture1408&token=private";
+const SIGNED_STREAM: &str = "http://127.0.0.1:9/videoplayback?sig=private";
+
+fn player_with_fake_yt_dlp(root: &Path, body: &str) -> Rc<RefCell<PlayerState>> {
+    let executable = root.join("yt-dlp");
+    let script = format!("#!/bin/sh\n{body}\n");
+    fs::write(&executable, script).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut state = PlayerState {
+        mpv: Some(Mpv::new().unwrap()),
+        history: history::HistoryStore::open_test(root.join("history.json")),
+        ..PlayerState::default()
+    };
+    state
+        .url_resolver
+        .configure(
+            UrlResolverMode::Executable,
+            Some(executable.to_string_lossy().into_owned()),
+            Some(5000),
+        )
+        .unwrap();
+    Rc::new(RefCell::new(state))
+}
+
+fn settle(state: &Rc<RefCell<PlayerState>>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.borrow().url_resolver.is_resolving() {
+        poll_url_resolution(state);
+        assert!(Instant::now() < deadline, "Open URL failed to complete");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    poll_url_resolution(state);
+}
+
+fn observed_stream_info(stream: &str) -> MediaInfo {
+    let mut file = InfoSection::new("File");
+    file.add("Container", "MP4");
+    file.add("Duration", "10:25");
+    file.add("Path", stream);
+    MediaInfo {
+        title: stream.to_owned(),
+        path: Some(stream.to_owned()),
+        sections: vec![file],
+        tracks: vec![InfoTrack {
+            id: 1,
+            kind: TrackKind::Audio,
+            selected: true,
+            external: true,
+            default: false,
+            title: stream.to_owned(),
+            detail: stream.to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn youtube_media_info_sheet_carries_description_link_and_watch_page_facts() {
+    let root = tempfile::tempdir().unwrap();
+    let expire = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 6 * 60 * 60;
+    let stream_url = format!("{SIGNED_STREAM}&expire={expire}");
+    let body = format!(
+        r#"case "$*" in
+  *fixture1407*) printf '%s\n' '{{"id":"fixture1407","title":"Concert Film","description":"  Opening notes\n\nhttps://example.org/notes  ","channel":"Stage Channel","upload_date":"20261220","view_count":1234567,"like_count":890,"categories":["Music"],"tags":["live","encore"],"url":"{stream_url}"}}' ;;
+  *) printf '%s\n' '{{"id":"fixture1408","title":"Second Video","description":"   ","url":"{stream_url}"}}' ;;
+esac"#
+    );
+    let state = player_with_fake_yt_dlp(root.path(), &body);
+
+    assert_eq!(route_open_url_text(&state, WATCH_SHORT.to_owned()), None);
+    settle(&state);
+
+    let sheet = media_info_sheet_for_state(&state.borrow(), observed_stream_info(&stream_url));
+    assert_eq!(sheet.title, "Concert Film");
+    assert_eq!(sheet.path.as_deref(), Some(WATCH_CANONICAL));
+    let yt = sheet
+        .youtube
+        .as_ref()
+        .expect("YouTube sheet must carry watch page metadata");
+    assert_eq!(yt.page_url, WATCH_CANONICAL);
+    assert_eq!(
+        yt.description.as_deref(),
+        Some("Opening notes\n\nhttps://example.org/notes")
+    );
+    assert_eq!(yt.details.channel.as_deref(), Some("Stage Channel"));
+    assert_eq!(yt.details.published.as_deref(), Some("2026-12-20"));
+    assert_eq!(yt.details.view_count, Some(1_234_567));
+    assert_eq!(yt.details.like_count, Some(890));
+    assert_eq!(yt.details.categories, vec!["Music"]);
+    assert_eq!(yt.details.tags, vec!["live", "encore"]);
+    assert!(sheet.clipboard_text.contains(WATCH_CANONICAL));
+    assert!(
+        !sheet.clipboard_text.contains("sig=private")
+            && !sheet.clipboard_text.contains("127.0.0.1")
+            && !sheet.clipboard_text.contains("si=secret"),
+        "signed stream URL and tracking query must never leak into Copy All: {}",
+        sheet.clipboard_text
+    );
+
+    let about = YoutubeAboutViewModel::from_sheet(&sheet)
+        .expect("verified YouTube sheet must project an About view model");
+    assert_eq!(about.title, "Concert Film");
+    assert_eq!(about.page_url, WATCH_CANONICAL);
+    assert_eq!(about.channel.as_deref(), Some("Stage Channel"));
+    assert_eq!(
+        about.facts,
+        vec![
+            ("Published".to_owned(), "December 20, 2026".to_owned()),
+            ("Views".to_owned(), "1,234,567".to_owned()),
+            ("Likes".to_owned(), "890".to_owned()),
+            ("Duration".to_owned(), "10:25".to_owned()),
+        ]
+    );
+    assert_eq!(about.categories, vec!["Music"]);
+    assert_eq!(about.tags, vec!["live", "encore"]);
+    assert_eq!(
+        about.description.as_deref(),
+        Some("Opening notes\n\nhttps://example.org/notes")
+    );
+
+    // Switching to another YouTube video with empty description must not retain prior facts.
+    assert_eq!(route_open_url_text(&state, WATCH_SECOND.to_owned()), None);
+    settle(&state);
+    let second = media_info_sheet_for_state(&state.borrow(), observed_stream_info(&stream_url));
+    let second_yt = second
+        .youtube
+        .as_ref()
+        .expect("second video still carries canonical YouTube link");
+    assert_eq!(
+        second_yt.page_url,
+        "https://www.youtube.com/watch?v=fixture1408"
+    );
+    assert_eq!(second_yt.description, None);
+    assert_eq!(second_yt.details.channel, None);
+    assert!(second_yt.details.is_empty());
+    let second_about = YoutubeAboutViewModel::from_sheet(&second)
+        .expect("partial YouTube metadata still renders About cleanly");
+    assert_eq!(second_about.description, None);
+    assert_eq!(
+        second_about.facts,
+        vec![("Duration".to_owned(), "10:25".to_owned())]
+    );
+}
+
+#[test]
+fn non_youtube_network_stream_has_no_youtube_media_info_and_redacts_url() {
+    let route = "http://127.0.0.1:9/movie.mp4?token=private";
+    let state = PlayerState {
+        current_url: Some(route.to_owned()),
+        ..PlayerState::default()
+    };
+    let sheet = media_info_sheet_for_state(&state, observed_stream_info(route));
+    assert_eq!(sheet.title, "Network media");
+    assert_eq!(sheet.path, None);
+    assert_eq!(sheet.youtube, None);
+    assert_eq!(YoutubeAboutViewModel::from_sheet(&sheet), None);
+    assert!(
+        !sheet.clipboard_text.contains("token=private")
+            && !sheet.clipboard_text.contains("127.0.0.1"),
+        "private network URL must not appear in clipboard text: {}",
+        sheet.clipboard_text
+    );
+}
+
+#[test]
+fn private_session_replay_does_not_leak_cached_youtube_details() {
+    let root = tempfile::tempdir().unwrap();
+    let expire = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 6 * 60 * 60;
+    let stream_url = format!("{SIGNED_STREAM}&expire={expire}");
+    let body = format!(
+        r#"printf '%s\n' '{{"id":"fixture1407","title":"Cached Video","description":"Public description","channel":"Public Channel","upload_date":"20261220","view_count":55,"url":"{stream_url}"}}'"#
+    );
+    let state = player_with_fake_yt_dlp(root.path(), &body);
+    assert_eq!(
+        route_open_url_text(&state, WATCH_CANONICAL.to_owned()),
+        None
+    );
+    settle(&state);
+
+    // Simulate a disk replay in Private Session: no cached description or channel may leak.
+    {
+        let mut player = state.borrow_mut();
+        player.private_session = true;
+        player.url_resolver.set_private(true);
+        player.resolved_youtube = None;
+        player.replay_engine_path = Some(root.path().join("cached.mp4"));
+    }
+    let sheet = media_info_sheet_for_state(&state.borrow(), observed_stream_info(&stream_url));
+    let yt = sheet
+        .youtube
+        .as_ref()
+        .expect("canonical YouTube page URL remains valid for replay");
+    assert_eq!(yt.page_url, WATCH_CANONICAL);
+    assert_eq!(yt.description, None);
+    assert!(yt.details.is_empty());
+}
+
+#[test]
+fn description_markup_linkifies_http_urls_and_rejects_unsafe_schemes() {
+    let raw = "Watch at https://example.org/a?x=1&y=2, or http://example.com/path(1).\n\
+               Ignore javascript:alert(1) and file:///etc/passwd and <script>tag</script>.";
+    let markup = description_to_pango_markup(raw);
+    assert!(markup.contains(
+        r#"<a href="https://example.org/a?x=1&amp;y=2">https://example.org/a?x=1&amp;y=2</a>,"#
+    ));
+    assert!(
+        markup.contains(r#"<a href="http://example.com/path(1)">http://example.com/path(1)</a>."#)
+    );
+    assert!(!markup.contains("href=\"javascript:"));
+    assert!(!markup.contains("href=\"file:"));
+    assert!(markup.contains("&lt;script&gt;tag&lt;/script&gt;"));
+}
+
+#[test]
+fn about_view_model_rejects_unverified_or_mismatched_youtube_page() {
+    let mut sheet = media_info_sheet(&media_info_preview_sample(), None);
+    sheet.youtube = okp_core::youtube_access::YoutubeVideo::from_page(
+        WATCH_CANONICAL,
+        None,
+        Some("Spoofed description"),
+    );
+    // sheet.path is a local file path, not matching youtube.page_url
+    assert_eq!(sheet.verified_youtube(), None);
+    assert_eq!(YoutubeAboutViewModel::from_sheet(&sheet), None);
+}

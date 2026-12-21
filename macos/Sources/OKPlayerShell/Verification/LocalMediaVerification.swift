@@ -67,6 +67,10 @@ extension VerifyRun {
         try await capturePanel(window, "jellyfin-movies-narrow")
         window.setContentSize(NSSize(width: 1000, height: 632))
         try pressKey("f", code: 3, focusVideo: false, modifiers: .command, throughApplication: true)
+        try await wait("Command-F focuses Movies in the player window") {
+            window.isKeyWindow && window.firstResponder is NSTextView && !self.app.browser.chrome.searching
+        }
+        self.app.browser.chrome.find()
         try await wait("Unified search focused") {
             guard self.app.browser.chrome.searching,
                   let editor = self.app.browser.chrome.searchField?.currentEditor() else { return false }

@@ -146,6 +146,8 @@ struct State {
     /// The engine's pause flag as last observed. Pause is applied optimistically
     /// on dispatch, so only a change in the engine's report may override it.
     observed_paused: Option<bool>,
+    /// Whether the engine holds the audio device through seeks (#1187).
+    audio_device_hold: okp_core::audio_device_hold::AudioDeviceHold,
     /// libmpv's mute flag as last observed. Mute is engine-global and applied
     /// optimistically on dispatch, so, like pause, only a change in the
     /// engine's report may override it. The first report carries a mute the
@@ -790,7 +792,8 @@ impl Session {
             SessionUrlResolver::new(Arc::new(move || url_signal.notify()), mpv_options);
         url_resolver.set_data_dir(data_dir.clone());
         url_resolver.set_cache_dir(cache_dir.clone());
-        url_resolver.set_private(history.is_private());
+        let private_at_init = history.is_private();
+        url_resolver.set_private(private_at_init);
         // Unit tests never reach a yt-dlp installed on the test host: every web
         // page URL would resolve through it. A test that wants one configures it.
         #[cfg(test)]
@@ -806,6 +809,7 @@ impl Session {
                 queue: Coalescer::new(),
                 armed: true,
                 observed_paused: None,
+                audio_device_hold: okp_core::audio_device_hold::AudioDeviceHold::new(),
                 observed_mute: None,
                 audio_metadata: None,
                 audio,
@@ -918,8 +922,9 @@ impl Session {
                 ),
                 clip_export: SessionClipExport::new(Arc::new(move || clip_export_signal.notify())),
                 default_subtitle_scale,
-                save_video: SessionSaveVideo::new(
+                save_video: SessionSaveVideo::new_with_privacy(
                     data_dir,
+                    private_at_init,
                     Arc::new(move || save_video_signal.notify()),
                 ),
             }),
@@ -3294,6 +3299,11 @@ impl State {
                 self.pending_ab_loop = None;
                 self.observed_ab_loop = observed_ab;
             }
+        } else if engine_media_unloading(&observation) {
+            // libmpv is tearing the file down: reset-on-next-file has already
+            // cleared `ab-loop-a`/`b` but the session has not seen `EndFile`
+            // yet. That clear is not a user action; keep the endpoints so a
+            // post-commit fallback (or the next refresh) still carries them.
         } else {
             let ab_approx_eq = |lhs: Option<f64>, rhs: Option<f64>| match (lhs, rhs) {
                 (Some(a), Some(b)) => (a - b).abs() <= 1e-4,
@@ -7365,7 +7375,8 @@ impl State {
             let url_resolver = &mut self.url_resolver;
             let replay_cache = &mut self.replay_cache;
             let isolated_po_tokens = &self.isolated_po_token_video_ids;
-            machine.dispatch(&core, |resolved, request_id| match &*command {
+            let audio_device_hold = &mut self.audio_device_hold;
+            let mut forward = |resolved: &PlayerCommand, request_id| match &*command {
                 Command::Open {
                     source:
                         MediaSource {
@@ -7605,6 +7616,20 @@ impl State {
                 _ => engine
                     .forward(&command, request_id)
                     .map(|entry| load = entry),
+            };
+            machine.dispatch(&core, |resolved, request_id| {
+                // Take the device back while the output is still silent, before
+                // the resume or the open that starts playing reaches the engine.
+                // An open that restores a paused position leaves the device alone.
+                let starts_playing = match resolved {
+                    PlayerCommand::SetPaused(paused) => !paused,
+                    PlayerCommand::Open(_) => !paused,
+                    _ => false,
+                };
+                if starts_playing && let Some(held) = audio_device_hold.before_playing() {
+                    let _ = engine.set_audio_device_hold(held);
+                }
+                forward(resolved, request_id)
             })
         };
         if let CommandOutcome::Accepted { .. } = outcome
@@ -9031,6 +9056,7 @@ impl State {
         }
         if self.replay_engine_path.is_some()
             && self.pending_commit_handoff.is_none()
+            && !engine_media_unloading(observation)
             && let Some(PlaylistItem::Url(url)) = self.machine.machine().snapshot().source.as_ref()
         {
             let refreshed = self.snapshot_current_playback_state(engine, observation, url);
@@ -9069,6 +9095,12 @@ impl State {
                 .apply_event(PlayerEvent::Property(PropertyChange::Paused(
                     playback.paused,
                 )));
+        }
+        // Release the audio device once playback has settled paused, so a paused
+        // player does not keep the output running (#1187).
+        let settling = self.machine.machine().pause_request().is_some();
+        if let Some(held) = self.audio_device_hold.observe(playback.paused, settling) {
+            let _ = engine.set_audio_device_hold(held);
         }
         self.machine
             .apply_event(PlayerEvent::Property(PropertyChange::SubtitleDelay(
@@ -9177,6 +9209,16 @@ fn is_loaded(status: PlaybackStatus) -> bool {
         status,
         PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Ended
     )
+}
+
+/// Whether the engine report was read while libmpv is unloading the file the
+/// session still considers loaded. libmpv drops the demuxer (no `time-pos`, no
+/// `duration`) and then restores the `reset-on-next-file` options (A-B loop
+/// endpoints, audio and subtitle delay) before it queues `END_FILE`, so the
+/// pump can publish that report a pass ahead of the event. Its per-file values
+/// describe no file and must not overwrite what the session preserves.
+fn engine_media_unloading(observation: &Observation) -> bool {
+    observation.playback.time_pos.is_none() && observation.playback.duration.is_none()
 }
 
 fn core_track(track: &okp_mpv::Track) -> TrackInfo {
@@ -9416,6 +9458,9 @@ mod tests {
         staged_selection_poll: Mutex<Option<StagedSelectionPoll>>,
         staged_aborted: AtomicUsize,
         staged_commits: Mutex<Vec<LocalHandoffLoad>>,
+        /// Each audio device hold the session applied, with how many commands
+        /// had been forwarded before it.
+        device_holds: Mutex<Vec<(bool, usize)>>,
     }
 
     impl FakeState {
@@ -9458,6 +9503,12 @@ mod tests {
     struct FakeEngine(Arc<FakeState>);
 
     impl Engine for FakeEngine {
+        fn set_audio_device_hold(&self, held: bool) -> Result<(), String> {
+            let forwarded = lock(&self.0.forwarded).len();
+            lock(&self.0.device_holds).push((held, forwarded));
+            Ok(())
+        }
+
         fn forward(&self, command: &Command, request_id: u64) -> Result<Option<i64>, String> {
             lock(&self.0.forwarded).push((command.clone(), request_id));
             if let Some(message) = lock(&self.0.refuse_with).take() {
@@ -11167,6 +11218,7 @@ mod tests {
         }
     }
 
+    mod audio_device_hold;
     mod audio_settings;
     /// Chapters and persistent bookmarks through the session.
     mod chapters;
@@ -12459,9 +12511,42 @@ exit 1"#,
                     }
                 }
             }
-            // The Copy details reason carries the same sanitized text.
-            assert!(!age.detail.contains("SAPISIDsecret1"), "{age:?}");
-            assert!(age.detail.contains("Cookie: [redacted]"), "{age:?}");
+            // The on-screen card message carries the sanitized resolver line (#1251),
+            // while Copy details stays shareable without URLs, IDs, or resolver text (#1312).
+            assert!(age.message.contains("Cookie: [redacted]"), "{age:?}");
+            assert_eq!(
+                gone.source.location,
+                "https://www.youtube.com/watch?v=gone000001"
+            );
+            assert_eq!(
+                age.source.location,
+                "https://www.youtube.com/watch?v=agegate001"
+            );
+            assert_eq!(
+                gone.detail,
+                "OK Player could not open the stream.\nSource: Network stream\nReason: This link does not point to a playable video stream."
+            );
+            assert_eq!(
+                age.detail,
+                "OK Player could not open the stream.\nSource: Network stream\nReason: This site only plays this link for a signed-in account."
+            );
+            for card in [&gone, &age] {
+                for leaked in [
+                    "SAPISIDsecret1",
+                    "Cookie:",
+                    "yt-dlp:",
+                    "gone000001",
+                    "agegate001",
+                    "https://",
+                    "sharetracker",
+                    "MnNlY3JldA",
+                ] {
+                    assert!(
+                        !card.detail.contains(leaked),
+                        "{leaked} leaked into {card:?}"
+                    );
+                }
+            }
         }
 
         #[test]
@@ -15634,6 +15719,118 @@ exit 1
                 let state = lock(&session.shared.state);
                 assert!(!state.ab_loop.is_active());
                 assert!(state.pending_ab_loop_restore.is_none());
+            }
+        }
+
+        #[test]
+        fn cached_replay_teardown_report_before_end_file_keeps_ab_loop_and_audio_delay() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/abloop-teardown.mp4";
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                let res = state.forward_load_with_options(
+                    &*session.shared.engine,
+                    &open_url_cmd(url),
+                    HistoryOpenIntent::Automatic,
+                    None,
+                    ForwardLoadOptions {
+                        paused: false,
+                        bypass_replay_cache: true,
+                        disarm_replay_cache: true,
+                    },
+                    None,
+                );
+                assert!(matches!(res, DispatchResult::Accepted { .. }));
+            }
+            let expected = AbLoopPoints::new(Some(4.5), Some(6.0));
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(30.0);
+                    obs.playback.time_pos = Some(7.0);
+                    obs.playback.paused = false;
+                    obs.audio_delay = 0.08;
+                    obs.ab_loop = okp_mpv::AbLoopState {
+                        a: expected.a,
+                        b: expected.b,
+                    };
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+            // Committed cached replay with a settled [A, B] loop: every refresh
+            // re-snapshots the state a post-commit fallback carries over.
+            {
+                let mut state = lock(&session.shared.state);
+                state.replay_engine_path = Some(root.path().join("cached.mp4"));
+                state.ab_loop = expected;
+                state.observed_ab_loop = expected;
+                state.pending_ab_loop = None;
+                state.pending_ab_loop_restore = None;
+                state.refresh(&*session.shared.engine, Instant::now());
+                let cached = state.cached_playback_state.as_ref().expect("cached state");
+                assert_eq!(cached.ab_loop, expected);
+                assert!((cached.audio_delay - 0.08).abs() < 1e-9);
+            }
+
+            // libmpv ends the cached file: it unloads the demuxer and restores
+            // reset-on-next-file (A-B endpoints, audio-delay) before queuing
+            // END_FILE, so the pump publishes that report without the event.
+            handle.publish(
+                |obs| {
+                    obs.playback.duration = None;
+                    obs.playback.time_pos = None;
+                    obs.audio_delay = 0.0;
+                    obs.ab_loop = okp_mpv::AbLoopState::default();
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                for _ in 0..2 {
+                    state.refresh(&*session.shared.engine, Instant::now());
+                }
+                assert_eq!(
+                    state.ab_loop, expected,
+                    "teardown reset-on-next-file clear must not drop the A-B loop"
+                );
+                let cached = state.cached_playback_state.as_ref().expect("cached state");
+                assert_eq!(
+                    cached.ab_loop, expected,
+                    "post-commit fallback state must keep A-B loop across the teardown report"
+                );
+                assert!(
+                    (cached.audio_delay - 0.08).abs() < 1e-9,
+                    "post-commit fallback state must keep audio delay across the teardown report: {}",
+                    cached.audio_delay
+                );
+            }
+
+            // A clear reported while the file is still loaded is still adopted.
+            handle.publish(
+                |obs| {
+                    obs.playback.duration = Some(30.0);
+                    obs.playback.time_pos = Some(7.5);
+                },
+                vec![],
+            );
+            {
+                let mut state = lock(&session.shared.state);
+                state.refresh(&*session.shared.engine, Instant::now());
+                assert!(!state.ab_loop.is_active());
             }
         }
 

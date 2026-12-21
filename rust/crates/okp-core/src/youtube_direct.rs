@@ -390,7 +390,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             Some(id),
             details.get("shortDescription").and_then(Value::as_str),
         )
-        .map(|video| video.with_details(page_details(details))),
+        .map(|video| video.with_details(page_details_from_player_reply(reply))),
         duration: details
             .get("lengthSeconds")
             .and_then(Value::as_str)
@@ -400,6 +400,16 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         referrer: None,
         chapters: Vec::new(),
         storyboard: None,
+        storyboard_timeline:
+            crate::youtube_storyboard_timeline::StoryboardTimeline::from_player_reply(
+                original,
+                reply,
+                details
+                    .get("lengthSeconds")
+                    .and_then(Value::as_str)
+                    .and_then(|value| value.parse().ok()),
+            )
+            .map(std::sync::Arc::new),
         thumbnail_url,
         media_content_length: parse_content_length(video_fmt),
         audio_content_length: parse_content_length(audio_fmt),
@@ -483,21 +493,46 @@ pub(crate) fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
     .then_some(url)
 }
 
-/// The player reply's `videoDetails` facts the watch page shows (#1328).
-/// The publication date and like count are not part of this reply; the full
-/// extractor supplies them when it finishes.
-fn page_details(details: &Value) -> crate::youtube_access::YoutubeVideoDetails {
+/// The player reply's `videoDetails` and optional `microformat` facts the watch
+/// page shows (#1328, #1407). Like count is not part of the player reply; the
+/// full extractor supplies it when it finishes.
+pub(crate) fn page_details_from_player_reply(
+    reply: &Value,
+) -> crate::youtube_access::YoutubeVideoDetails {
+    let details = reply.get("videoDetails");
+    let microformat = reply.pointer("/microformat/playerMicroformatRenderer");
+    let published = microformat
+        .and_then(|mf| {
+            mf.get("publishDate")
+                .or_else(|| mf.get("uploadDate"))
+                .and_then(Value::as_str)
+        })
+        .map(|raw| {
+            let trimmed = raw.trim();
+            trimmed
+                .split_once('T')
+                .map_or(trimmed, |(date, _)| date)
+                .to_owned()
+        });
+    let categories = microformat
+        .and_then(|mf| mf.get("category").and_then(Value::as_str))
+        .map(|cat| vec![cat.to_owned()])
+        .unwrap_or_default();
     crate::youtube_access::YoutubeVideoDetails {
         channel: details
-            .get("author")
+            .and_then(|d| d.get("author"))
             .and_then(Value::as_str)
             .map(str::to_owned),
-        view_count: details
-            .get("viewCount")
-            .and_then(Value::as_str)
-            .and_then(|count| count.parse().ok()),
+        published,
+        view_count: details.and_then(|d| d.get("viewCount")).and_then(|count| {
+            count
+                .as_u64()
+                .or_else(|| count.as_str().and_then(|text| text.parse().ok()))
+        }),
+        like_count: None,
+        categories,
         tags: details
-            .get("keywords")
+            .and_then(|d| d.get("keywords"))
             .and_then(Value::as_array)
             .map(|words| {
                 words
@@ -506,7 +541,6 @@ fn page_details(details: &Value) -> crate::youtube_access::YoutubeVideoDetails {
                     .collect()
             })
             .unwrap_or_default(),
-        ..Default::default()
     }
 }
 

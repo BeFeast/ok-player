@@ -944,9 +944,54 @@ pub(crate) fn set_shuffle_from_ui(
     save_settings_or_toast(&mut state, status_toast);
 }
 
+pub(crate) fn stepped_playback_speed(current: f64, faster: bool) -> Option<f64> {
+    let current = if current.is_finite() && current > 0.0 {
+        current
+    } else {
+        1.0
+    };
+    if faster {
+        SPEED_PRESETS
+            .into_iter()
+            .find(|&preset| preset > current + 0.005)
+    } else {
+        SPEED_PRESETS
+            .into_iter()
+            .rfind(|&preset| preset < current - 0.005)
+    }
+}
+
+pub(crate) fn step_playback_speed(
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &StatusToast,
+    faster: bool,
+) {
+    if state.borrow().mpv.is_none() || !has_loaded_media(state) {
+        return;
+    }
+    let current = state
+        .borrow()
+        .pending_speed
+        .unwrap_or_else(|| read_playback_speed(state));
+    let Some(target) = stepped_playback_speed(current, faster) else {
+        status_toast.show(&format!("Speed {}", controls::format_osc_speed(current)));
+        return;
+    };
+    state.borrow_mut().pending_speed = Some(target);
+    if with_mpv(state, |mpv| mpv.set_speed(target)) {
+        save_current_preferences(state);
+        status_toast.show(&format!("Speed {}", controls::format_osc_speed(target)));
+    } else {
+        state.borrow_mut().pending_speed = None;
+    }
+}
+
 pub(crate) fn set_playback_speed_from_ui(state: &Rc<RefCell<PlayerState>>, speed: f64) {
+    state.borrow_mut().pending_speed = Some(speed);
     if with_mpv(state, |mpv| mpv.set_speed(speed)) {
         save_current_preferences(state);
+    } else {
+        state.borrow_mut().pending_speed = None;
     }
 }
 
@@ -961,6 +1006,13 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     state.private_session = enabled;
+    if enabled {
+        if let Some(cancel) = state.storyboard_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        state.storyboard_frames.clear();
+        state.storyboard_fetch_started = false;
+    }
     if let Some(view) = state.youtube.upgrade() {
         view.set_private(enabled);
     }

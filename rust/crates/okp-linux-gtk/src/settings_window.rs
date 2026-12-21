@@ -306,7 +306,8 @@ pub(crate) fn open_settings_window_at_page(
     window.connect_destroy(move |_| {
         cleanup_state.borrow_mut().settings_page_switcher = None;
     });
-    let (rail, search) = settings_nav_rail(&stack, initial_page, Rc::clone(&page_builder));
+    let (rail, search, nav_buttons) =
+        settings_nav_rail(&stack, initial_page, Rc::clone(&page_builder));
     connect_settings_search_shortcut(&window, &search);
     if desktop_framed {
         let heading = gtk::Label::new(Some("Settings"));
@@ -358,6 +359,24 @@ pub(crate) fn open_settings_window_at_page(
     add_companion_window_resize_zones(&window_overlay, &window);
     window.set_child(Some(&window_overlay));
     connect_companion_play_pause_space(&window, Rc::clone(&state));
+    // Place initial focus on the active navigation control rather than the rail's
+    // SearchEntry (the first focusable widget in tree order), so Space dispatches
+    // Play/Pause immediately when Settings opens while explicit search focus (click,
+    // Tab, Ctrl+F) still owns Space for typing.
+    let map_stack = stack.clone();
+    let map_rail_frame = rail_frame.clone();
+    let map_nav_buttons = Rc::clone(&nav_buttons);
+    let map_picker = picker.clone();
+    window.connect_map(move |window| {
+        focus_settings_navigation(
+            window,
+            &map_stack,
+            &map_rail_frame,
+            &map_nav_buttons,
+            &map_picker,
+        );
+    });
+    focus_settings_navigation(&window, &stack, &rail_frame, &nav_buttons, &picker);
 
     let auto_height = SettingsAutoHeight::connect(
         &window,
@@ -951,11 +970,13 @@ pub(crate) fn settings_nav_rail_frame(
     frame
 }
 
+pub(crate) type SettingsNavButtons = Rc<RefCell<Vec<(SettingsPage, gtk::Button)>>>;
+
 pub(crate) fn settings_nav_rail(
     stack: &gtk::Stack,
     selected_page: SettingsPage,
     page_builder: Rc<SettingsPageBuilder>,
-) -> (gtk::Box, gtk::SearchEntry) {
+) -> (gtk::Box, gtk::SearchEntry, SettingsNavButtons) {
     let rail = gtk::Box::new(gtk::Orientation::Vertical, 2);
     rail.add_css_class("okp-settings-rail");
     rail.set_size_request(SETTINGS_RAIL_WIDTH, -1);
@@ -1073,7 +1094,38 @@ pub(crate) fn settings_nav_rail(
         }
     });
 
-    (rail, search)
+    (rail, search, buttons)
+}
+
+fn focus_settings_navigation(
+    window: &gtk::Window,
+    stack: &gtk::Stack,
+    rail_frame: &gtk::ScrolledWindow,
+    nav_buttons: &SettingsNavButtons,
+    picker: &gtk::Box,
+) {
+    if rail_frame.is_visible() {
+        let active_name = stack.visible_child_name();
+        let buttons = nav_buttons.borrow();
+        let target = active_name
+            .as_deref()
+            .and_then(|name| {
+                buttons
+                    .iter()
+                    .find(|(page, _)| page.id() == name)
+                    .map(|(_, button)| button.clone())
+            })
+            .or_else(|| buttons.first().map(|(_, button)| button.clone()));
+        drop(buttons);
+        if let Some(button) = target {
+            gtk::prelude::GtkWindowExt::set_focus(window, Some(&button));
+            let _ = button.grab_focus();
+            return;
+        }
+    }
+    if picker.is_visible() {
+        let _ = picker.child_focus(gtk::DirectionType::TabForward);
+    }
 }
 
 /// Below this width the navigation rail folds into a page picker above the page, as an

@@ -36,21 +36,30 @@
 #     rejected: it misclassifies behavioural tests that call production
 #     functions with literal arguments (`subtitle_style_label`,
 #     `format_scale`, `player_command_registry`).
-#   * a grep hidden inside a helper with a neutral name, e.g.
-#     `assert!(has_expected_implementation(source))`. Telling a grep helper from
-#     a parser needs flow analysis. A helper whose name contains "assert" is
-#     treated as an assertion helper and does not launder the grep; any other
-#     name does. The ledger is keyed on the `include_str!` binding rather than
-#     on a surviving visible grep, so using this route no longer also drains an
-#     entry out of this file - but it still clears the test.
-#   * source text read without `include_str!`, e.g. `fs::read_to_string(
-#     "src/foo.rs")`. None exist today.
+#   * a grep hidden inside a helper in ANOTHER module with a neutral name, e.g.
+#     `assert!(other_mod::has_expected_implementation(source))`. Since #641,
+#     same-file helpers whose bodies only reach TEXT_METHODS on a parameter
+#     (directly or through another same-file grep helper) are resolved and
+#     treated as inspections, matching the same-file boundary of `file_seeds`;
+#     a helper whose name contains "assert" is treated as an assertion helper
+#     even across modules. Cross-module neutral-named helpers remain out of
+#     reach. The ledger is keyed on the `include_str!` binding rather than on
+#     a surviving visible grep, so even a cross-module helper cannot drain an
+#     entry out of this file.
+#   * source text read at runtime through anything but a string literal ending
+#     in .rs/.cs/.xaml/.toml. Since #648 `fs::read_to_string("src/foo.rs")`,
+#     `fs::read(..)` and `File::open(..)` with such a literal bind source text
+#     like `include_str!`; a computed or variable path is still not seen.
 #   * a helper in ANOTHER module that returns source text. A helper in the same
 #     file whose return type is a string is resolved; a cross-module one is not.
 #   * a test that asserts on behaviour but on the wrong thing. This check reads
 #     shapes, never meaning: it cannot tell a real regression test from one that
 #     drives the code and asserts something trivially true.
-#   * C#. The pattern exists only in the Rust workspace.
+#   * C# is read with a coarser classifier since #648: `[Fact]`/`[Theory]`
+#     methods under tests/ that bind `File.ReadAllText`/`ReadAllLines` of a
+#     source-suffix literal and only grep it (`Assert.Contains`, `Matches`,
+#     `.Contains(`). Any assertion that does not mention the source text, or
+#     calls something other than a text method on it, clears the test.
 #
 # Two of those gaps are one token wide. This check is a floor against writing a
 # grep-only test by habit, not a defence against an author who wants one merged.
