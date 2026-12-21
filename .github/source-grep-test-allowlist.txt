@@ -22,17 +22,20 @@
 #
 # WHAT THE DETECTOR DOES NOT SEE. Being absent from this file is not a
 # certificate that a test asserts on behaviour. Known gaps, worst first:
-#   * ONE ASSERTION THAT CALLS ANYTHING clears a whole test. "Behavioural
-#     evidence" is an assertion that mentions a binding produced by a call, or
-#     hands source text to production code, or contains a call whose head
-#     identifier is not a string method (see TEXT_METHODS). Nothing checks that
-#     the call has anything to do with the subject, so
-#     `assert_eq!(Some(1).unwrap(), 1);` added beside three `source.contains`
-#     greps takes the test from rejected to accepted. Measured, on this tree.
-#     Narrowing it to "the call must involve the fixture or a binding" was
-#     tried and rejected: it misclassifies two existing behavioural tests that
-#     call production functions with literal arguments
-#     (`subtitle_style_label`, `format_scale`, `player_command_registry`).
+#   * ONE ASSERTION THAT CALLS AN UNKNOWN NAME clears a whole test.
+#     "Behavioural evidence" is an assertion that mentions a binding produced
+#     by a call, or hands source text to production code, or makes a call that
+#     could run workspace code. Since #640 a call does not count when its head
+#     is the standard library (`Some(..)`, `Box::new(..)`, `i32::max(..)`,
+#     `std::..`, see INERT_CALL_HEADS) or when it is a method on a literal, on
+#     such a call, or on a local bound without a call, so
+#     `assert_eq!(Some(1).unwrap(), 1);` no longer clears three
+#     `source.contains` greps. Any other name still counts, defined or not:
+#     the check does not resolve names, so `assert!(made_up_name())` passes.
+#     Requiring the call to involve the fixture or a binding was tried and
+#     rejected: it misclassifies behavioural tests that call production
+#     functions with literal arguments (`subtitle_style_label`,
+#     `format_scale`, `player_command_registry`).
 #   * a grep hidden inside a helper with a neutral name, e.g.
 #     `assert!(has_expected_implementation(source))`. Telling a grep helper from
 #     a parser needs flow analysis. A helper whose name contains "assert" is
@@ -65,14 +68,12 @@ rust/crates/okp-linux-gtk/src/tests.rs::initial_fit_waits_for_the_current_monito
 rust/crates/okp-linux-gtk/src/tests.rs::floating_volume_css_pins_capsule_geometry_motion_and_state_colors
 rust/crates/okp-linux-gtk/src/tests.rs::player_space_capture_precedes_button_activation_and_preserves_editors
 rust/crates/okp-linux-gtk/src/tests.rs::volume_and_audio_track_actions_use_distinct_icon_identities
-rust/crates/okp-linux-gtk/src/tests.rs::settings_stays_in_the_width_safe_bottom_more_menu
 rust/crates/okp-linux-gtk/src/tests.rs::media_presence_is_the_single_owner_of_standard_osc_mapping
 rust/crates/okp-linux-gtk/src/tests.rs::screenshot_surfaces_share_the_same_capture_implementation
 rust/crates/okp-linux-gtk/src/tests.rs::settings_updates_has_one_dedicated_content_owner
 rust/crates/okp-linux-gtk/src/tests.rs::update_decision_surfaces_are_shared_persistent_and_accessible
 rust/crates/okp-linux-gtk/src/tests.rs::hdr_settings_reservation_has_no_toggle_or_action
 rust/crates/okp-linux-gtk/src/tests.rs::media_info_window_classes_have_scoped_css
-rust/crates/okp-linux-gtk/src/tests.rs::long_lived_surfaces_share_non_modal_single_instance_window_semantics
 rust/crates/okp-linux-gtk/src/tests.rs::command_confirmations_and_file_pickers_remain_modal
 rust/crates/okp-linux-gtk/src/tests.rs::more_and_context_menu_share_one_registry_renderer_and_dispatcher
 rust/crates/okp-linux-gtk/src/tests.rs::shared_command_renderer_uses_the_curated_two_level_core_model

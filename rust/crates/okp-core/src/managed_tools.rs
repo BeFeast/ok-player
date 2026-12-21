@@ -585,25 +585,33 @@ fn unzip_dir(archive: &[u8], into: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Run `executable --version` once, at most `timeout`, and ignore the result.
+/// Run `executable --version` once, at most `timeout`, and ignore its output.
 /// The first run of a freshly unpacked release is slow on macOS (measured
 /// 7.5 s against 1.8 s for the next runs) while the system checks its files;
 /// a warm-up after install keeps that wait off the first open.
-pub fn warm_up(executable: &Path, timeout: Duration) {
+///
+/// Returns the error when the process could not be started at all. A file
+/// that is still busy right after its install is waited for within `timeout`
+/// (see [`crate::process_spawn::spawn_waiting`]).
+pub fn warm_up(executable: &Path, timeout: Duration) -> io::Result<()> {
     let mut command = std::process::Command::new(executable);
     command
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    run_warm_up(command, timeout);
+    run_warm_up(command, timeout)
 }
 
 /// Warm Deno offline (`--cached-only --no-npm` when an allowed public `deno_dir`
 /// is supplied, or `--version` when persistent caching is off) so binary
 /// launch, V8 snapshot loading, and analysis cache creation move off the first
-/// YouTube open without network calls.
-pub fn warm_up_deno(executable: &Path, deno_dir: Option<&Path>, timeout: Duration) {
+/// YouTube open without network calls. Errors as [`warm_up`].
+pub fn warm_up_deno(
+    executable: &Path,
+    deno_dir: Option<&Path>,
+    timeout: Duration,
+) -> io::Result<()> {
     let mut command = std::process::Command::new(executable);
     command
         .env("DENO_NO_UPDATE_CHECK", "1")
@@ -633,21 +641,25 @@ pub fn warm_up_deno(executable: &Path, deno_dir: Option<&Path>, timeout: Duratio
             command.arg("--version");
         }
     }
-    run_warm_up(command, timeout);
+    run_warm_up(command, timeout)
 }
 
-fn run_warm_up(mut command: std::process::Command, timeout: Duration) {
-    let Ok(mut child) = crate::process_spawn::spawn(&mut command) else {
-        return;
-    };
+/// Start `command` and wait for it, both within `timeout`. Only a start that
+/// fails is an error: a run that fails or is killed at the deadline has
+/// still done the warming.
+fn run_warm_up(mut command: std::process::Command, timeout: Duration) -> io::Result<()> {
     let deadline = std::time::Instant::now() + timeout;
+    // Right after an install another thread's fork can still hold the new
+    // file open for writing; waiting through that keeps the warm-up from
+    // being skipped on a loaded machine (#1152).
+    let mut child = crate::process_spawn::spawn_waiting(&mut command, timeout)?;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
+            Ok(Some(_)) | Err(_) => return Ok(()),
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return;
+                return Ok(());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -1150,10 +1162,10 @@ mod tests {
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
 
         let deno_dir = root.path().join("cache/deno");
-        warm_up_deno(&exe, Some(&deno_dir), Duration::from_secs(5));
+        warm_up_deno(&exe, Some(&deno_dir), Duration::from_secs(5)).unwrap();
         assert!(deno_dir.is_dir());
 
-        warm_up_deno(&exe, None, Duration::from_secs(5));
+        warm_up_deno(&exe, None, Duration::from_secs(5)).unwrap();
         let recorded = fs::read_to_string(&log).unwrap();
         let lines: Vec<_> = recorded.lines().collect();
         assert_eq!(lines.len(), 2, "{recorded}");
@@ -1168,5 +1180,40 @@ mod tests {
             lines[1].starts_with("args=--version|dir=|noupdate=1"),
             "{lines:?}"
         );
+    }
+
+    /// #1152: the warm-up right after an install must not be skipped while
+    /// another thread's fork still holds the new file open for writing longer
+    /// than an open's short retry allows.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_warm_up_waits_for_an_executable_that_is_still_busy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let exe = root.path().join("yt-dlp");
+        let log = root.path().join("args.log");
+        fs::write(
+            &exe,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = fs::OpenOptions::new().append(true).open(&exe).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1_500));
+            drop(writer);
+        });
+
+        warm_up(&exe, Duration::from_secs(20)).expect("the warm-up runs");
+        release.join().unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "--version\n");
+    }
+
+    #[test]
+    fn a_warm_up_that_cannot_start_reports_why() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let error = warm_up(&root.path().join("missing"), Duration::from_secs(5)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 }

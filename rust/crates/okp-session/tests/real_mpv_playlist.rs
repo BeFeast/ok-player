@@ -309,10 +309,14 @@ fn edited_queue_relaunch(mixed: bool) {
         let before = playlist(&session);
         assert_eq!(before.items.len(), 48);
         assert_eq!(before.current_index, Some(26));
-        assert!(matches!(
-            send(&session, "close_for_quit"),
-            DispatchResult::Accepted { .. } | DispatchResult::Applied {}
-        ));
+        let close_result = send(&session, "close_for_quit");
+        assert!(
+            matches!(
+                close_result,
+                DispatchResult::Accepted { .. } | DispatchResult::Applied {}
+            ),
+            "close_for_quit failed: {close_result:?}"
+        );
         before
     };
 

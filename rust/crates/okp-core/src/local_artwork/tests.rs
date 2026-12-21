@@ -162,6 +162,10 @@ fn malformed_tags_and_linked_pictures_never_become_cover_data() {
     }
     fs::write(&file, apic(b"image/png")).unwrap();
     assert_eq!(lookup(&file).artwork().unwrap(), decode(&picture).unwrap());
+    assert_eq!(
+        embedded_picture_bytes(&file).as_deref(),
+        Some(picture.as_slice())
+    );
 }
 
 #[test]
@@ -206,4 +210,34 @@ fn cached_artwork_is_a_jpeg_poster_and_never_touches_the_media_folder() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(before, after, "no file appears next to the media");
+}
+
+#[test]
+fn a_square_cover_fitted_into_a_poster_is_found_without_its_bars() {
+    let cover = {
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(600, 600, Rgb([200, 120, 40])))
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let poster = decode(&cover).unwrap();
+    // 600 x 600 fitted into 384 x 216: a 216 pixel square in the middle.
+    assert_eq!(
+        fitted_art_bounds(&poster, POSTER_WIDTH, POSTER_HEIGHT),
+        Some((84, 0, 216, 216))
+    );
+    // A frame that fills the poster comes back whole.
+    let full = vec![9u8; POSTER_WIDTH * POSTER_HEIGHT * 4];
+    assert_eq!(
+        fitted_art_bounds(&full, POSTER_WIDTH, POSTER_HEIGHT),
+        Some((0, 0, POSTER_WIDTH, POSTER_HEIGHT))
+    );
+    // An empty frame, or a buffer too short for its size, has no artwork in it.
+    let black = vec![0u8; POSTER_WIDTH * POSTER_HEIGHT * 4];
+    assert_eq!(fitted_art_bounds(&black, POSTER_WIDTH, POSTER_HEIGHT), None);
+    assert_eq!(
+        fitted_art_bounds(&full[..16], POSTER_WIDTH, POSTER_HEIGHT),
+        None
+    );
 }

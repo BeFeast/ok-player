@@ -308,6 +308,7 @@ pub(crate) fn build_lyrics_surface(
     revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
     revealer.set_reveal_child(false);
     revealer.set_can_target(false);
+    revealer.set_sensitive(false);
     // The scrim background lives on the revealer, so a collapsed child alone is not
     // enough: the full-size overlay would still paint over video and the welcome canvas.
     revealer.set_visible(false);
@@ -706,6 +707,7 @@ impl LyricsSurface {
 
     fn reveal(&self) {
         self.revealer.set_visible(true);
+        self.revealer.set_sensitive(true);
         self.revealer.set_reveal_child(true);
         self.revealer.set_can_target(true);
     }
@@ -713,6 +715,7 @@ impl LyricsSurface {
     fn hide(&self) {
         self.revealer.set_reveal_child(false);
         self.revealer.set_can_target(false);
+        self.revealer.set_sensitive(false);
         self.revealer.set_visible(false);
         if self.view_stack.visible_child_name().as_deref() != Some(PAGE_LYRICS) {
             self.view_stack.set_visible_child_name(PAGE_LYRICS);

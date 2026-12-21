@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::media_download::{
     CachedReplayProbe, CompletedReplayDownload, DownloadControl, INCOMPLETE_MEDIA_MESSAGE, Notify,
     PROBE_FAILED_PREFIX, REPLAY_LIMIT_MESSAGE, TOOL_UNAVAILABLE, is_non_transient_failure,
-    push_event, run_yt_dlp_replay_download,
+    push_event, run_yt_dlp_replay_download_with_cookies,
 };
 
 /// Commands a shell sends to control replay caching.
@@ -222,6 +222,9 @@ pub struct SessionReplayCache {
     /// The `yt-dlp` options of the player's own JavaScript runtime, the same the
     /// playback resolver uses; empty when there is none.
     js_runtime: Vec<String>,
+    /// Optional fallback YouTube cookie arguments (`--cookies` / `--cookies-from-browser`)
+    /// used only in non-private sessions when unauthenticated probes hit a YouTube bot wall.
+    youtube_cookie_args: Vec<String>,
     cache: Option<ReplayCache>,
     cache_open_attempted: bool,
     current_generation: u64,
@@ -290,6 +293,7 @@ impl SessionReplayCache {
             private_session: false,
             yt_dlp,
             js_runtime: Vec::new(),
+            youtube_cookie_args: Vec::new(),
             cache: None,
             cache_open_attempted: false,
             current_generation: 0,
@@ -375,6 +379,28 @@ impl SessionReplayCache {
     pub fn set_tools(&mut self, executable: Option<PathBuf>, js_runtime: Vec<String>) -> bool {
         self.js_runtime = js_runtime;
         self.set_yt_dlp(executable)
+    }
+
+    /// Configure fallback YouTube cookie arguments for non-private replay downloads
+    /// when unauthenticated probes are blocked by YouTube's bot check.
+    pub fn set_youtube_cookies(
+        &mut self,
+        cookies: Option<&okp_core::youtube_access::ExternalCookies>,
+    ) {
+        self.youtube_cookie_args = match cookies {
+            Some(okp_core::youtube_access::ExternalCookies::File(path)) if path.is_file() => {
+                vec!["--cookies".to_owned(), path.to_string_lossy().into_owned()]
+            }
+            Some(okp_core::youtube_access::ExternalCookies::Browser(spec)) => {
+                let spec = spec.trim();
+                if spec.is_empty() {
+                    Vec::new()
+                } else {
+                    vec!["--cookies-from-browser".to_owned(), spec.to_owned()]
+                }
+            }
+            _ => Vec::new(),
+        };
     }
 
     /// The `yt-dlp` that saves replays, if one is installed.
@@ -1681,17 +1707,23 @@ impl SessionReplayCache {
         let completed_meta = Arc::clone(&self.completed_meta);
         let notify = Arc::clone(&self.notify);
         let js_runtime = self.js_runtime.clone();
+        let cookie_args = if self.private_session {
+            Vec::new()
+        } else {
+            self.youtube_cookie_args.clone()
+        };
 
         push_event(&events, &notify, MediaDownloadEvent::Started { job_id });
 
         let spawned = thread::Builder::new()
             .name(format!("okp-replay-dl-{}", job_id.0))
             .spawn(move || {
-                let outcome = match run_yt_dlp_replay_download(
+                let outcome = match run_yt_dlp_replay_download_with_cookies(
                     job_id,
                     &request,
                     &executable,
                     &js_runtime,
+                    &cookie_args,
                     &worker_control,
                     &events,
                     &notify,

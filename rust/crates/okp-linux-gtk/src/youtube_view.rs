@@ -1,0 +1,921 @@
+//! YouTube inside the browse stack. The same scroller stays alive behind the player.
+use super::*;
+use okp_core::youtube_browse::{FeedVideo, is_video_id};
+use okp_core::youtube_manager::*;
+use okp_core::youtube_ranker::*;
+use std::rc::Weak;
+
+mod cards;
+mod controls;
+mod model;
+mod thumbnails;
+use model::{Account, Action, Model, now};
+
+fn row(gap: i32) -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Horizontal, gap)
+}
+fn column(gap: i32) -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Vertical, gap)
+}
+fn label(text: &str, class: &str) -> gtk::Label {
+    let l = gtk::Label::new(Some(text));
+    l.add_css_class(class);
+    l.set_xalign(0.0);
+    l
+}
+fn clip(l: &gtk::Label) {
+    l.set_ellipsize(pango::EllipsizeMode::End);
+    l.set_width_chars(1);
+    l.set_hexpand(true);
+}
+fn clear(b: &gtk::Box) {
+    while let Some(w) = b.first_child() {
+        b.remove(&w);
+    }
+}
+fn scroll(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vexpand(true)
+        .child(child)
+        .build()
+}
+fn selected(w: &impl IsA<gtk::Widget>, on: bool) {
+    if on {
+        w.add_css_class("is-selected")
+    } else {
+        w.remove_css_class("is-selected")
+    }
+}
+fn button(text: &str, tip: &str) -> gtk::Button {
+    let b = gtk::Button::with_label(text);
+    b.set_has_frame(false);
+    b.add_css_class("yt-button");
+    b.set_valign(gtk::Align::Center);
+    if !tip.is_empty() {
+        b.set_tooltip_text(Some(tip));
+    }
+    b
+}
+fn menu(text: &str, tip: &str) -> (gtk::MenuButton, gtk::Box) {
+    let b = gtk::MenuButton::new();
+    b.set_has_frame(false);
+    if text == "⋯" {
+        b.set_child(Some(&gtk::Image::from_icon_name("okp-view-more-symbolic")));
+    } else {
+        b.set_label(text);
+    }
+    b.set_always_show_arrow(false);
+    b.add_css_class("yt-menu");
+    b.set_tooltip_text(Some(tip));
+    b.set_valign(gtk::Align::Center);
+    let pop = gtk::Popover::new();
+    pop.set_has_arrow(false);
+    pop.add_css_class("okp-browse-popover");
+    let body = column(3);
+    body.add_css_class("yt-pop");
+    pop.set_child(Some(&body));
+    b.set_popover(Some(&pop));
+    (b, body)
+}
+#[derive(Default)]
+struct Cursor {
+    index: usize,
+    scroll: f64,
+}
+impl Cursor {
+    fn step(&mut self, delta: isize, len: usize) {
+        self.index = self
+            .index
+            .saturating_add_signed(delta)
+            .min(len.saturating_sub(1));
+    }
+    fn restore(&self, upper: f64, page: f64) -> f64 {
+        self.scroll.clamp(0., (upper - page).max(0.))
+    }
+}
+
+pub(crate) struct YoutubeView {
+    pub page: gtk::Box,
+    pub on_played: RefCell<Option<Box<dyn Fn()>>>,
+    window: gtk::ApplicationWindow,
+    player: Weak<RefCell<PlayerState>>,
+    toast: Rc<StatusToast>,
+    #[cfg(test)]
+    _store_dir: tempfile::TempDir,
+    data: RefCell<Model>,
+    writer: Arc<model::CacheWriter>,
+    generation: Cell<u64>,
+    busy: Cell<bool>,
+    started: Cell<bool>,
+    width: Cell<i32>,
+    drawer: Cell<bool>,
+    rail: gtk::ScrolledWindow,
+    navigation: gtk::Box,
+    pane: gtk::Box,
+    header: gtk::Box,
+    filters: gtk::Box,
+    search: gtk::Entry,
+    banner: gtk::Box,
+    feed: gtk::Box,
+    scroller: gtk::ScrolledWindow,
+    footer: gtk::Label,
+    cursor: RefCell<Cursor>,
+    cards: RefCell<Vec<(gtk::Box, FeedVideo)>>,
+    limit: Cell<usize>,
+    thumbnails: Rc<thumbnails::Thumbnails>,
+    restore_id: Cell<u64>,
+    progress_changed: Cell<bool>,
+    channel_filter: gtk::Entry,
+    channel_list: gtk::Box,
+}
+
+const BATCH: usize = 60;
+impl YoutubeView {
+    pub fn new(
+        window: &gtk::ApplicationWindow,
+        player: &Rc<RefCell<PlayerState>>,
+        toast: Rc<StatusToast>,
+    ) -> Rc<Self> {
+        let page = row(0);
+        page.set_margin_top(okp_core::shell_layout::TOP_BAR_HEIGHT);
+        page.add_css_class("yt-page");
+        let rail_body = column(2);
+        rail_body.add_css_class("yt-rail-body");
+        let rail = scroll(&rail_body);
+        rail.set_width_request(220);
+        rail.add_css_class("yt-rail");
+        page.append(&rail);
+        let pane = column(0);
+        pane.set_hexpand(true);
+        page.append(&pane);
+        let header = row(6);
+        header.add_css_class("yt-header");
+        pane.append(&header);
+        let filters = row(5);
+        filters.add_css_class("yt-filters");
+        pane.append(&filters);
+        let search = gtk::Entry::builder()
+            .placeholder_text("Filter feed  ·  Enter to search YouTube")
+            .hexpand(true)
+            .width_chars(1)
+            .build();
+        search.add_css_class("yt-search");
+        header.append(&search);
+        let feed = column(10);
+        feed.add_css_class("yt-feed");
+        let banner = column(2);
+        pane.append(&banner);
+        let scroller = scroll(&feed);
+        scroller.set_focusable(true);
+        pane.append(&scroller);
+        let footer = label(
+            "J / K   Move     Enter   Play     Q   Up Next     L   Later     M   Viewed     S   Star     + / −   Taste     H   Hide     Z   Undo",
+            "yt-footer",
+        );
+        clip(&footer);
+        pane.append(&footer);
+        let channel_filter = gtk::Entry::builder()
+            .placeholder_text("Filter channels")
+            .width_chars(1)
+            .build();
+        channel_filter.add_css_class("yt-search");
+        let navigation = column(2);
+        let channel_list = column(1);
+        rail_body.append(&navigation);
+        rail_body.append(&channel_filter);
+        rail_body.append(&channel_list);
+        #[cfg(test)]
+        let dir = tempfile::tempdir().expect("isolated YouTube store");
+        #[cfg(test)]
+        let store = YoutubeManagerStore::new(dir.path());
+        #[cfg(not(test))]
+        let store = YoutubeManagerStore::new(
+            okp_core::AppIdentity::linux().dir_under(&glib::user_state_dir()),
+        );
+        let view = Rc::new(Self {
+            #[cfg(test)]
+            _store_dir: dir,
+            window: window.clone(),
+            player: Rc::downgrade(player),
+            page,
+            toast,
+            on_played: RefCell::default(),
+            data: RefCell::new(Model::open(store, player.borrow().private_session)),
+            writer: Arc::default(),
+            started: Cell::new(false),
+            busy: Cell::default(),
+            generation: Cell::default(),
+            width: Cell::new(0),
+            drawer: Cell::default(),
+            rail,
+            navigation,
+            pane,
+            header,
+            filters,
+            search,
+            banner,
+            feed,
+            scroller,
+            footer,
+            cursor: RefCell::default(),
+            cards: RefCell::default(),
+            limit: Cell::new(BATCH),
+            thumbnails: Rc::default(),
+            restore_id: Cell::default(),
+            progress_changed: Cell::default(),
+            channel_filter,
+            channel_list,
+        });
+        for entry in [&view.search, &view.channel_filter] {
+            let weak = Rc::downgrade(&view);
+            let keys = gtk::EventControllerKey::new();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape
+                    && let Some(v) = weak.upgrade()
+                {
+                    v.search.set_text("");
+                    v.channel_filter.set_text("");
+                    if v.drawer.replace(false) {
+                        v.render();
+                    }
+                    v.scroller.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            entry.add_controller(keys);
+        }
+        let weak = Rc::downgrade(&view);
+        view.search.connect_changed(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.reset();
+                v.render_feed();
+            }
+        });
+        let weak = Rc::downgrade(&view);
+        view.search.connect_activate(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.search_global();
+            }
+        });
+        let weak = Rc::downgrade(&view);
+        view.channel_filter.connect_changed(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.channels();
+            }
+        });
+        let weak = Rc::downgrade(&view);
+        view.scroller.vadjustment().connect_value_changed(move |a| {
+            if let Some(v) = weak.upgrade()
+                && v.page.is_mapped()
+                && a.upper() > a.page_size()
+            {
+                v.cursor.borrow_mut().scroll = a.value();
+                v.thumbnails.pump(&v.scroller);
+            }
+        });
+        let weak = Rc::downgrade(&view);
+        view.page.connect_map(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.restore();
+            }
+        });
+        let weak = Rc::downgrade(&view);
+        view.window.connect_is_active_notify(move |win| {
+            if win.is_active()
+                && let Some(v) = weak.upgrade()
+                && v.page.is_mapped()
+                && v.started.get()
+                && !v.busy.get()
+            {
+                v.identify(false);
+            }
+        });
+        view
+    }
+    fn action(
+        self: &Rc<Self>,
+        text: &str,
+        tip: &str,
+        f: impl Fn(&Rc<Self>) + 'static,
+    ) -> gtk::Button {
+        let b = button(text, tip);
+        let weak = Rc::downgrade(self);
+        b.connect_clicked(move |b| {
+            if let Some(pop) = b
+                .ancestor(gtk::Popover::static_type())
+                .and_downcast::<gtk::Popover>()
+            {
+                pop.popdown();
+            }
+            if let Some(v) = weak.upgrade() {
+                f(&v);
+            }
+        });
+        b
+    }
+    fn reset(&self) {
+        self.cards.borrow_mut().clear();
+        self.cursor.replace(Cursor::default());
+        self.limit.set(BATCH);
+        self.scroller.vadjustment().set_value(0.);
+    }
+    fn restore(self: &Rc<Self>) {
+        let y = self.cursor.borrow().scroll;
+        let id = self.restore_id.get() + 1;
+        self.restore_id.set(id);
+        let weak = Rc::downgrade(self);
+        // A frame after allocation, so both the viewport and all aspect frames have bounds.
+        let allocated = Cell::new(false);
+        self.scroller.add_tick_callback(move |scroller, _| {
+            if !allocated.replace(true) {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(v) = weak.upgrade()
+                && v.restore_id.get() == id
+            {
+                let a = scroller.vadjustment();
+                let cursor = Cursor {
+                    scroll: y,
+                    ..Default::default()
+                };
+                a.set_value(cursor.restore(a.upper(), a.page_size()));
+                v.thumbnails.pump(scroller);
+            }
+            glib::ControlFlow::Break
+        });
+    }
+    pub fn resize(self: &Rc<Self>, width: i32) {
+        let previous = self.pane_width();
+        let old = self.width.replace(width);
+        if old == width || !self.started.get() {
+            return;
+        }
+        let current = self.pane_width();
+        if (old < 760) == (width < 760)
+            && [580, 600, 770, 820, 850]
+                .into_iter()
+                .all(|point| (previous < point) == (current < point))
+            && (self.data.borrow().prefs.view_mode != ViewMode::Grid
+                || cards::grid_columns(previous) == cards::grid_columns(current))
+        {
+            return;
+        }
+        if width >= 760 {
+            self.drawer.set(false);
+        }
+        self.render();
+    }
+    pub fn shown(self: &Rc<Self>) {
+        if !self.started.replace(true) {
+            self.render();
+            self.identify(true);
+        } else {
+            if self.progress_changed.replace(false) {
+                self.render();
+            }
+            if !self.busy.get() {
+                self.identify(false);
+            }
+        }
+        self.restore();
+    }
+    fn path(&self) -> Option<PathBuf> {
+        let p = self.player.upgrade()?;
+        let p = p.borrow();
+        if p.private_session
+            || p.settings.youtube_cookies_source() != okp_core::settings::YoutubeCookiesSource::File
+        {
+            return None;
+        }
+        p.settings.youtube_cookies_file()
+    }
+    pub fn set_private(self: &Rc<Self>, private: bool) {
+        if self.data.borrow().private == private {
+            return;
+        }
+        self.generation.set(self.generation.get() + 1);
+        self.busy.set(false);
+        self.writer.invalidate();
+        self.thumbnails.clear();
+        self.data.borrow_mut().change_session(private);
+        self.reset();
+        self.search.set_text("");
+        self.channel_filter.set_text("");
+        if self.started.get() {
+            self.render();
+            if !private {
+                let v = self.clone();
+                glib::idle_add_local_once(move || v.identify(true));
+            }
+        }
+    }
+    fn identify(self: &Rc<Self>, initial: bool) {
+        if self.data.borrow().private {
+            return;
+        }
+        let path = self.path();
+        let weak = Rc::downgrade(self);
+        let epoch = self.generation.get();
+        glib::spawn_future_local(async move {
+            let account = gtk::gio::spawn_blocking(move || Account::load(path))
+                .await
+                .unwrap_or_default();
+            let Some(v) = weak.upgrade().filter(|v| v.generation.get() == epoch) else {
+                return;
+            };
+            let signed = account.signed();
+            let changed = signed != v.data.borrow().signed;
+            if !initial && !changed {
+                return;
+            }
+            v.data.borrow_mut().signed = signed;
+            v.render();
+            if signed {
+                if !v
+                    .data
+                    .borrow()
+                    .cache
+                    .is_fresh(&FeedKey::Subscriptions, now())
+                {
+                    v.fetch_page(Some(FeedKey::Subscriptions), None, Some(account));
+                } else if !v.data.borrow().cache.channels_fresh(now()) {
+                    v.fetch_page(None, None, Some(account));
+                }
+            }
+        });
+    }
+    fn fetch(self: &Rc<Self>, key: Option<FeedKey>, token: Option<String>) {
+        self.fetch_page(key, token, None);
+    }
+    fn fetch_page(
+        self: &Rc<Self>,
+        key: Option<FeedKey>,
+        token: Option<String>,
+        account: Option<Account>,
+    ) {
+        let private = self.data.borrow().private;
+        if !self.data.borrow().signed && matches!(key, None | Some(FeedKey::Subscriptions)) {
+            return;
+        }
+        let name = match &key {
+            Some(FeedKey::Channel(id)) => self.data.borrow().channel_name(id),
+            _ => String::new(),
+        };
+        let epoch = self.generation.get() + 1;
+        self.generation.set(epoch);
+        self.busy.set(true);
+        self.toolbar();
+        let search = matches!(key, Some(FeedKey::Search(_)));
+        let path = if private || search { None } else { self.path() };
+        let first = token.is_none();
+        let channels = key == Some(FeedKey::Subscriptions) && first;
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gtk::gio::spawn_blocking(move || {
+                let mut account = account.unwrap_or_else(|| Account::load(path));
+                let reply = account.fetch(key.as_ref(), &name, token.as_deref(), private);
+                (account, key, reply)
+            })
+            .await;
+            let Some(v) = weak.upgrade().filter(|v| v.generation.get() == epoch) else {
+                return;
+            };
+            v.busy.set(false);
+            match result {
+                Ok((account, key, Ok(page))) => {
+                    if !v.data.borrow_mut().page(key.as_ref(), &page, first) {
+                        return;
+                    }
+                    if !search {
+                        v.data.borrow_mut().signed = account.signed();
+                    }
+                    v.save_cache();
+                    let next = if key.is_none() {
+                        page.continuation
+                    } else {
+                        None
+                    };
+                    v.render();
+                    if channels || next.is_some() {
+                        v.fetch_page(None, next, Some(account));
+                    }
+                }
+                Ok((_, _, Err(error))) => {
+                    if !search
+                        && matches!(
+                            error,
+                            okp_core::youtube_browse::BrowseError::SessionExpired { .. }
+                                | okp_core::youtube_browse::BrowseError::SignInRequired
+                        )
+                    {
+                        v.data.borrow_mut().signed = false;
+                    }
+                    v.toast.show(error.user_message());
+                    v.render();
+                }
+                Err(_) => {
+                    v.toast.show("Could not load YouTube");
+                    v.render();
+                }
+            }
+        });
+    }
+    fn save_cache(self: &Rc<Self>) {
+        let m = self.data.borrow();
+        if m.private {
+            return;
+        }
+        let cache = m.cache.clone();
+        let store = m.store.clone();
+        let writer = self.writer.clone();
+        let ticket = writer.ticket();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let written = gtk::gio::spawn_blocking(move || writer.write(ticket, &store, &cache))
+                .await
+                .unwrap_or(false);
+            if !written && let Some(v) = weak.upgrade() {
+                v.toast.show("Could not save the feed cache");
+            }
+        });
+    }
+    fn navigate(self: &Rc<Self>, feed: FeedKind) {
+        self.drawer.set(false);
+        let remote = matches!(feed, FeedKind::Search(_) | FeedKind::Channel(_));
+        self.data.borrow_mut().feed = feed;
+        self.search.set_text("");
+        self.reset();
+        self.render();
+        self.scroller.grab_focus();
+        let key = self.data.borrow().key();
+        if remote
+            || (key.is_some()
+                && self
+                    .data
+                    .borrow()
+                    .cache
+                    .feed(&FeedKey::Subscriptions)
+                    .is_none())
+        {
+            self.fetch(key, None);
+        }
+    }
+    fn search_global(self: &Rc<Self>) {
+        let q = self.search.text();
+        let q = q.trim();
+        if q.is_empty() {
+            self.search.grab_focus();
+            return;
+        }
+        self.navigate(FeedKind::Search(q.to_owned()));
+    }
+    fn render(self: &Rc<Self>) {
+        let narrow = self.width.get() < 760;
+        let rail = if narrow {
+            self.drawer.get()
+        } else {
+            self.data.borrow().prefs.rail_visible
+        };
+        self.rail.set_visible(rail);
+        self.pane.set_visible(!narrow || !rail);
+        self.rail.set_hexpand(narrow);
+        self.footer.set_visible(self.pane_width() >= 820);
+        self.toolbar();
+        self.render_rail();
+        self.render_feed();
+    }
+    fn pane_width(&self) -> i32 {
+        self.width.get() - if self.rail.is_visible() { 220 } else { 0 }
+    }
+    fn edit(self: &Rc<Self>, edit: impl FnOnce(&mut YoutubeUserState)) {
+        if self.data.borrow_mut().manager.edit(edit).is_ok() {
+            self.commit();
+        }
+    }
+    fn prefs(self: &Rc<Self>, update: impl FnOnce(&mut ViewPrefs)) {
+        let mut m = self.data.borrow_mut();
+        update(&mut m.prefs);
+        let prefs = m.prefs.clone();
+        drop(m);
+        if self.data.borrow().writable() {
+            self.edit(|s| s.set_view_prefs(prefs, now()));
+        } else {
+            self.render();
+        }
+    }
+    fn commit(self: &Rc<Self>) {
+        if !self.data.borrow_mut().save() {
+            self.toast.show("Could not save YouTube changes");
+        }
+        self.render();
+    }
+    fn apply(self: &Rc<Self>, a: TriageAction) {
+        let tip = a.label();
+        let result = self.data.borrow_mut().manager.apply(a, now());
+        if result == Ok(true) {
+            self.toast.show(tip);
+            self.commit();
+        }
+    }
+    pub fn key(self: &Rc<Self>, key: gdk::Key) -> bool {
+        let Some(a) = Action::key(key) else {
+            return false;
+        };
+        self.dispatch(a);
+        true
+    }
+    fn dispatch(self: &Rc<Self>, action: Action) {
+        use Action::*;
+        match action {
+            Rail => {
+                if self.width.get() < 760 {
+                    self.drawer.set(!self.drawer.get());
+                    self.render();
+                } else {
+                    self.prefs(|p| p.rail_visible = !p.rail_visible);
+                }
+                return;
+            }
+            Search => {
+                self.drawer.set(false);
+                self.pane.set_visible(true);
+                if self.width.get() < 760 {
+                    self.rail.set_visible(false);
+                }
+                self.search.grab_focus();
+                return;
+            }
+            Next | Previous => {
+                let len = self.cards.borrow().len();
+                if action == Next
+                    && self.cursor.borrow().index + 1 == len
+                    && len == self.limit.get()
+                {
+                    self.limit.set(len + BATCH);
+                    self.render_feed();
+                    self.cursor.borrow_mut().step(1, self.cards.borrow().len());
+                    let weak = Rc::downgrade(self);
+                    glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                        if let Some(v) = weak.upgrade() {
+                            v.highlight(true);
+                        }
+                    });
+                    return;
+                }
+                self.cursor
+                    .borrow_mut()
+                    .step(if action == Next { 1 } else { -1 }, len);
+                self.highlight(true);
+                return;
+            }
+            Undo => {
+                if self.data.borrow_mut().manager.undo(now()).is_some() {
+                    self.toast.show("Undone");
+                    self.commit();
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(video) = self
+            .cards
+            .borrow()
+            .get(self.cursor.borrow().index)
+            .map(|(_, v)| v.clone())
+        else {
+            return;
+        };
+        if !is_video_id(&video.video_id) {
+            return;
+        }
+        let Some(player) = self.player.upgrade() else {
+            return;
+        };
+        match action {
+            Play => {
+                if let Some(message) = route_open_url_text(&player, video.watch_url()) {
+                    self.toast.show(&message);
+                } else if let Some(played) = self.on_played.borrow().as_ref() {
+                    played();
+                }
+            }
+            Queue => {
+                let url = video.watch_url();
+                let message = match queue_playlist_items(
+                    &player,
+                    vec![PlaylistItem::Url(url.clone())],
+                    QueueInsertMode::Append,
+                ) {
+                    QueueOutcome::Queued(_) => {
+                        player.borrow_mut().playlist.set_url_title(url, video.title);
+                        "Added to Up Next"
+                    }
+                    QueueOutcome::AlreadyQueued => "Already in Up Next",
+                    QueueOutcome::NothingLoaded => "Start playback to add to Up Next",
+                    QueueOutcome::NothingQueueable => "Could not add this video",
+                };
+                self.toast.show(message);
+            }
+            _ => {
+                let a = action.triage(&video, self.data.borrow().manager.state());
+                if let Some(a) = a {
+                    self.apply(a);
+                }
+            }
+        }
+    }
+    pub fn progress(&self, source: &PlaylistItem, pos: f64, duration: f64, finished: bool) {
+        let PlaylistItem::Url(url) = source else {
+            return;
+        };
+        let Some(id) = okp_core::youtube_access::youtube_video_id(url) else {
+            return;
+        };
+        let mut m = self.data.borrow_mut();
+        let channel = m.cache.find_video(&id).and_then(|v| v.channel_id.clone());
+        if m.manager
+            .record_playback(&id, channel.as_deref(), pos, duration, finished, now())
+        {
+            self.progress_changed.set(true);
+            if !m.save() {
+                self.toast.show("Could not save YouTube progress");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{on_gtk_thread, settle_main_loop};
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn youtube_controls_keep_enter() {
+        on_gtk_thread(|| {
+            let window = gtk::Window::new();
+            for control in [
+                gtk::Button::new().upcast::<gtk::Widget>(),
+                menu("More", "Actions").0.upcast(),
+            ] {
+                window.set_child(Some(&control));
+                window.present();
+                assert!(control.grab_focus());
+                for key in [gdk::Key::Return, gdk::Key::KP_Enter] {
+                    assert!(crate::keyboard::youtube_control_owns_key(&window, key));
+                }
+            }
+            window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn youtube_fetch_updates_preserve_entry_focus() {
+        on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let window = gtk::ApplicationWindow::builder().build();
+            let view = YoutubeView::new(&window, &state, Rc::new(StatusToast::new()));
+            window.set_child(Some(&view.page));
+            view.width.set(1050);
+            view.data.borrow_mut().prefs.rail_visible = true;
+            view.render();
+            window.present();
+            for entry in [&view.search, &view.channel_filter] {
+                assert!(entry.grab_focus());
+                entry.set_text("jaz");
+                entry.set_position(2);
+                let focus = gtk::prelude::GtkWindowExt::focus(&window).unwrap();
+                let detached = Rc::new(Cell::new(false));
+                let flag = detached.clone();
+                entry.connect_parent_notify(move |_| flag.set(true));
+                view.busy.set(true);
+                view.toolbar();
+                view.busy.set(false);
+                view.render();
+                assert!(!detached.get());
+                assert_eq!(gtk::prelude::GtkWindowExt::focus(&window), Some(focus));
+                assert_eq!(entry.position(), 2);
+                for key in [gdk::Key::z, gdk::Key::h, gdk::Key::s] {
+                    assert!(crate::keyboard::youtube_control_owns_key(&window, key));
+                }
+            }
+            view.started.set(true);
+            let button = view.header.first_child().unwrap();
+            view.resize(1051);
+            assert_eq!(view.header.first_child(), Some(button.clone()));
+            view.resize(1039);
+            assert_ne!(view.header.first_child(), Some(button));
+            assert!(!view.footer.is_visible());
+            window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn youtube_paused_ticks_leave_saved_file_in_place() {
+        on_gtk_thread(|| {
+            use std::os::unix::fs::MetadataExt;
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let window = gtk::ApplicationWindow::builder().build();
+            let view = YoutubeView::new(&window, &state, Rc::new(StatusToast::new()));
+            let item = PlaylistItem::Url("https://youtu.be/vidHalf0001".into());
+            view.progress(&item, 50., 100., false);
+            let path = view.data.borrow().store.user_state_path();
+            let file = std::fs::File::open(&path).unwrap();
+            view.progress(&item, 50., 100., false);
+            assert_eq!(
+                file.metadata().unwrap().ino(),
+                path.metadata().unwrap().ino()
+            );
+            window.close();
+        });
+    }
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn real_tab_keeps_queue_titles_scroll_and_private_state_across_navigation() {
+        on_gtk_thread(|| {
+            let current = PlaylistItem::Local(PathBuf::from("film.mkv"));
+            let state = Rc::new(RefCell::new(PlayerState {
+                current_file: Some(PathBuf::from("film.mkv")),
+                playlist: test_playlist(vec![current.clone()], Some(&current), false),
+                ..PlayerState::default()
+            }));
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(1050)
+                .default_height(640)
+                .build();
+            let surface = build_empty_surface(&window, state.clone(), Rc::new(StatusToast::new()));
+            let view = &surface.youtube;
+            let page = okp_core::youtube_browse::BrowsePage {
+                videos: (0..18)
+                    .map(|i| FeedVideo {
+                        video_id: format!("video{i:06}"),
+                        title: format!("Episode {i}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            view.data
+                .borrow_mut()
+                .page(Some(&FeedKey::Subscriptions), &page, true);
+            window.set_child(Some(surface.widget()));
+            window.present();
+            surface.top_bar.tab_buttons[1].1.emit_clicked();
+            settle_main_loop(25);
+            assert_eq!(surface.page.get(), IdlePage::Youtube);
+            assert_eq!(view.cards.borrow().len(), 18);
+            view.key(gdk::Key::j);
+            let video = view.cards.borrow()[1].1.clone();
+            view.key(gdk::Key::q);
+            let queued = PlaylistItem::Url(video.watch_url());
+            assert_eq!(
+                state.borrow().playlist.list().items(),
+                [current, queued.clone()]
+            );
+            assert_eq!(playlist_item_title(&state.borrow(), &queued), video.title);
+            assert_eq!(surface.page.get(), IdlePage::Youtube);
+            view.key(gdk::Key::l);
+            assert!(
+                view.data
+                    .borrow()
+                    .manager
+                    .state()
+                    .is_watch_later(&video.video_id)
+            );
+            view.key(gdk::Key::z);
+            assert!(
+                !view
+                    .data
+                    .borrow()
+                    .manager
+                    .state()
+                    .is_watch_later(&video.video_id)
+            );
+            settle_main_loop(12);
+            let adj = view.scroller.vadjustment();
+            adj.set_value(402.5);
+            settle_main_loop(5);
+            let before = adj.value();
+            assert!(before > 400.);
+            surface.show_welcome();
+            settle_main_loop(22);
+            surface.show_youtube();
+            settle_main_loop(22);
+            assert_eq!(adj.value(), before);
+            view.progress(&queued, 86., 100., false);
+            let store = view.data.borrow().store.clone();
+            let saved = store.load_user_state().unwrap();
+            assert!(saved.watch_metrics[&video.video_id].completed);
+            set_private_session(&mut state.borrow_mut(), true);
+            view.progress(&queued, 100., 100., true);
+            view.key(gdk::Key::s);
+            assert_eq!(store.load_user_state().unwrap(), saved);
+            assert!(view.cards.borrow().is_empty());
+            window.close();
+        });
+    }
+}

@@ -140,6 +140,17 @@ impl ReplayCacheRuntime {
             .notices
     }
 
+    pub(crate) fn set_tools(&mut self, executable: Option<PathBuf>, js_runtime: Vec<String>) {
+        self.cache.set_tools(executable, js_runtime);
+    }
+
+    pub(crate) fn set_youtube_cookies(
+        &mut self,
+        cookies: Option<&okp_core::youtube_access::ExternalCookies>,
+    ) {
+        self.cache.set_youtube_cookies(cookies);
+    }
+
     fn set_enabled(&mut self, enabled: bool) {
         self.cache.set_enabled(enabled);
     }
@@ -175,6 +186,17 @@ fn report_replay_cache_status(state: &Rc<RefCell<PlayerState>>) {
 }
 
 pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
+    {
+        let mut st = state.borrow_mut();
+        let yt_dlp = st
+            .url_resolver
+            .discover()
+            .or_else(|| find_executable(youtube_open::YOUTUBE_RESOLVER));
+        let js_runtime = st.url_resolver.js_runtime_args();
+        let cookies = st.settings.youtube_external_cookies();
+        st.replay_cache.set_tools(yt_dlp, js_runtime);
+        st.replay_cache.set_youtube_cookies(cookies.as_ref());
+    }
     report_replay_cache_status(state);
     let snapshot = {
         let state = state.borrow();

@@ -34,7 +34,11 @@ final class JellyfinKeychainStore: JellyfinSessionStore {
     private var pending: UUID?
     private let queue = DispatchQueue(label: "OKPlayer.Jellyfin.Keychain", qos: .userInitiated)
 
-    init(directory: URL, bundleID _: String) {
+    typealias Helper = (Operation, [String: String]) -> Response
+    private let helper: Helper
+
+    init(directory: URL, bundleID _: String, helper: @escaping Helper = JellyfinKeychainStore.runHelper) {
+        self.helper = helper
         reference = directory.appendingPathComponent("jellyfin-sign-in")
         let digest = SHA256.hash(data: Data(directory.standardizedFileURL.path.utf8))
         profile = digest.map { String(format: "%02x", $0) }.joined()
@@ -56,8 +60,8 @@ final class JellyfinKeychainStore: JellyfinSessionStore {
     // macOS can deny a different build access to a login Keychain item even
     // when its designated requirement is unchanged. Use a stable, separately
     // signed helper. It derives the bundle identifier from its actual parent.
-    private enum Operation: String { case read, save, delete }
-    private enum Response { case success(Data), missing, locked, denied, failed }
+    enum Operation: String { case read, save, delete }
+    enum Response { case success(Data), missing, locked, denied, failed }
     private static let maximumBytes = 32 * 1024
 
     private static let flags = SecCSFlags(rawValue: 0)
@@ -102,13 +106,17 @@ final class JellyfinKeychainStore: JellyfinSessionStore {
     }
 
     private func invoke(_ operation: Operation, _ id: UUID, data: Data? = nil) -> Response {
-        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/okp-jellyfin-keychain")
-        guard let signer = Self.trustedSigner(at: executable) else { return .failed }
         var request = ["operation": operation.rawValue, "profile": profile, "account": id.uuidString]
         if let data {
             guard data.count <= Self.maximumBytes else { return .failed }
             request["data"] = data.base64EncodedString()
         }
+        return helper(operation, request)
+    }
+
+    private static func runHelper(_ operation: Operation, _ request: [String: String]) -> Response {
+        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/okp-jellyfin-keychain")
+        guard let signer = Self.trustedSigner(at: executable) else { return .failed }
         let process = Process()
         let input = Pipe()
         let output = Pipe()

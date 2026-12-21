@@ -22,8 +22,9 @@ ISOLATED_DBUS="$ROOT/scripts/run-linux-isolated-dbus-session.sh"
 # Width the window is narrowed to. Narrow enough that the flow box has to wrap the card grid
 # onto a second row and would hand cards any width it had left over.
 NARROW_WIDTH=700
-# The gap between cards, from history_view.rs (HOME_CARD_GAP).
-CARD_GAP=16
+# The outer button gap between cards in home_view.rs (column_spacing=2; each card carries
+# 6px internal hover padding on each side, for a 14px visual gap between pictures).
+CARD_GAP=2
 
 if [[ "${1:-}" == "--inner" ]]; then
   shift

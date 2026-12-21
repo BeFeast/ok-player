@@ -73,10 +73,17 @@ enum Sort {
     Shuffle,
 }
 
-pub(super) fn project(row: &Value, browse: bool) -> Option<Value> {
+pub(super) fn project(row: &Value, browse: bool, visibility: &super::Visibility) -> Option<Value> {
     let mut result = item(row)?;
+    if !visibility.permits_poster(row) {
+        result["posterHidden"] = true.into();
+    }
     if browse {
-        super::posters::project_artwork(row, &mut result);
+        if result["posterHidden"] != true {
+            super::posters::project_artwork(row, &mut result);
+        } else {
+            result["artwork"] = false.into();
+        }
         if result["kind"] == "Movie" {
             if let Some(key) = movie_key(row) {
                 result["movieKey"] = key.into();
@@ -109,11 +116,7 @@ pub(super) fn project(row: &Value, browse: bool) -> Option<Value> {
             .into();
         result["played"] = (row["UserData"]["Played"] == true).into();
         result["favorite"] = (row["UserData"]["IsFavorite"] == true).into();
-        result["backdrop"] = row["BackdropImageTags"]
-            .get(0)
-            .and_then(Value::as_str)
-            .is_some_and(|tag| !tag.trim().is_empty())
-            .into();
+        result["backdrop"] = result["backdropTag"].is_string().into();
     }
     Some(result)
 }
@@ -445,6 +448,12 @@ impl Catalogue {
     }
 
     pub(super) fn allows_artwork(&self, id: &str) -> bool {
+        if self
+            .artwork_row(id)
+            .is_some_and(|row| row["posterHidden"] == true)
+        {
+            return false;
+        }
         self.title(id).is_ok()
             || self.pages.iter().any(|(shelf, page)| {
                 (matches!(shelf, Shelf::Children(..))

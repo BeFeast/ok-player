@@ -3,9 +3,19 @@ import Foundation
 /// The Media Information sheet the session projects (`okp_session::media_info::MediaInfoSheet`,
 /// #993): the Linux window's Streams and Stats tabs, footer path and Copy all text.
 struct MediaInfoSheet: Codable, Equatable {
+    /// The public watch page (`okp_core::youtube_access::YoutubeVideo`): its
+    /// description and the facts YouTube shows beside it. Each is absent until
+    /// the extractor reports it.
     struct YouTube: Codable, Equatable {
         let pageUrl: String
-        let description: String?
+        var description: String?
+        var channel: String? = nil
+        /// `YYYY-MM-DD`.
+        var published: String? = nil
+        var viewCount: UInt64? = nil
+        var likeCount: UInt64? = nil
+        var categories: [String]? = nil
+        var tags: [String]? = nil
     }
 
     struct Row: Codable, Equatable {
@@ -54,6 +64,13 @@ struct MediaInfoSheet: Codable, Equatable {
               page.wholeMatch(of: #/https:\/\/www\.youtube\.com\/watch\?v=[a-zA-Z0-9_-]{11}/#) != nil
         else { return nil }
         return URL(string: page)
+    }
+
+    /// What the About tab shows, for a verified watch page only.
+    var videoAbout: VideoAbout? {
+        guard youtubePage != nil, let youtube else { return nil }
+        let duration = streams.first { $0.title == "File" }?.rows.first { $0.label == "Duration" }?.value
+        return VideoAbout(title: title, page: youtube, duration: duration)
     }
 }
 

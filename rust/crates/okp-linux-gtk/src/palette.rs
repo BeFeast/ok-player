@@ -89,6 +89,11 @@ impl Rgb {
             f64::from(self.blue) / 255.0,
         )
     }
+
+    /// Six-digit `#RRGGBB` string for Pango markup.
+    pub(crate) fn hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.red, self.green, self.blue)
+    }
 }
 
 struct Palette {
@@ -252,42 +257,92 @@ pub(crate) fn css_color_name(scheme: Scheme, role: &str) -> String {
 
 /// `@define-color` entries for every role of both schemes (default BeFeast).
 pub(crate) fn css_definitions() -> String {
-    css_definitions_for(ResolvedPalette::BeFeastLight, ResolvedPalette::BeFeastDark)
+    css_definitions_for(
+        ResolvedPalette::BeFeastLight,
+        ResolvedPalette::BeFeastDark,
+        ResolvedPalette::BeFeastDark,
+    )
 }
 
-/// The GTK colour name of a role in the palette that is active right now, e.g.
-/// `onAccent` becomes `okp_active_on_accent`.
-pub(crate) fn css_active_color_name(role: &str) -> String {
-    css_color_name(Scheme::Light, role).replacen("okp_light_", "okp_active_", 1)
+/// The video stage is dark glass in every palette, so the transport stays legible on any
+/// frame. Its accent is the active palette's, never the paired dark palette's: Riviera's
+/// stage is teal and Azure Light's blue, not Scope's peach. This is the accent for thin
+/// marks on that glass (checkmarks, underlines, a delay readout): the accent itself where
+/// it is already a light colour (Scope), the dark scheme's link for BeFeast dark, and the
+/// accent lifted 35 % towards white for a light palette, whose accent is too deep to read
+/// on #111219 (Riviera #59A1A4 6.28:1, Azure Light #599EDC 6.54:1).
+pub(crate) fn stage_accent_fg(active: ResolvedPalette) -> Rgb {
+    match active {
+        ResolvedPalette::Scope => palette_color(active, "accent"),
+        ResolvedPalette::BeFeastDark => palette_color(active, "link"),
+        ResolvedPalette::BeFeastLight | ResolvedPalette::Riviera | ResolvedPalette::AzureLight => {
+            mix_toward_white(palette_color(active, "accent"), 0.35)
+        }
+    }
 }
 
-/// `@define-color okp_active_<role>` entries for the palette the window shows now.
-///
-/// Light and dark roles keep the pair a palette was chosen with (Azure Light pairs with
-/// Scope, Scope with the last light palette), so a rule that names one scheme outright
-/// paints the other palette's accent whenever the active one is from the opposite side.
-/// Surfaces that follow the window - the shared side panel, the transport, History
-/// thumbnails - name these instead.
-pub(crate) fn css_active_definitions(active: ResolvedPalette) -> String {
+/// Ink on the stage glass: the active palette's own text where it is a dark palette, the
+/// neutral dark scheme's otherwise (a light palette's text is navy).
+pub(crate) fn stage_ink(active: ResolvedPalette, role: &str) -> Rgb {
+    if active.is_dark() {
+        palette_color(active, role)
+    } else {
+        color(Scheme::Dark, role)
+    }
+}
+
+/// The stage colour for a role, for the surfaces drawn by hand (timeline, volume, lyrics).
+pub(crate) fn active_stage_color(role: &str) -> Rgb {
+    let active = active_palette();
+    match role {
+        "accent" | "onAccent" => palette_color(active, role),
+        "accentFg" => stage_accent_fg(active),
+        _ => stage_ink(active, role),
+    }
+}
+
+fn mix_toward_white(rgb: Rgb, amount: f64) -> Rgb {
+    let lift = |channel: u8| {
+        let value = f64::from(channel);
+        (value + (255.0 - value) * amount).round().clamp(0.0, 255.0) as u8
+    };
+    Rgb {
+        red: lift(rgb.red),
+        green: lift(rgb.green),
+        blue: lift(rgb.blue),
+    }
+}
+
+/// The five `@okp_stage_*` colours for the active palette. Surface and border are the
+/// palette's own only in Scope; elsewhere the neutral cinema glass the transport sits on.
+fn stage_css_for(active: ResolvedPalette) -> String {
+    let (surface, border) = if active == ResolvedPalette::Scope {
+        ("@okp_dark_surface", "@okp_dark_border_subtle")
+    } else {
+        (
+            "@okp_dark_cinema_drawer_bg",
+            "@okp_dark_cinema_glass_border",
+        )
+    };
     let mut css = String::new();
-    for role in ROLES {
-        let rgb = palette_color(active, role);
-        let _ = writeln!(
-            css,
-            "        @define-color {} #{:02X}{:02X}{:02X};",
-            css_active_color_name(role),
-            rgb.red,
-            rgb.green,
-            rgb.blue
-        );
+    let _ = writeln!(css, "        @define-color okp_stage_surface {surface};");
+    let _ = writeln!(css, "        @define-color okp_stage_border {border};");
+    for (name, rgb) in [
+        ("okp_stage_accent", palette_color(active, "accent")),
+        ("okp_stage_on_accent", palette_color(active, "onAccent")),
+        ("okp_stage_accent_fg", stage_accent_fg(active)),
+    ] {
+        let _ = writeln!(css, "        @define-color {name} {};", rgb.hex());
     }
     css
 }
 
-/// `@define-color` entries for a specific light/dark palette pair.
+/// `@define-color` entries for a light/dark palette pair, and the stage colours of the
+/// palette that is active.
 pub(crate) fn css_definitions_for(
     light_palette: ResolvedPalette,
     dark_palette: ResolvedPalette,
+    active: ResolvedPalette,
 ) -> String {
     let mut css = String::from("\n        /* Generated from brand/palette.json (palette.rs). */\n");
     for (scheme, palette) in [(Scheme::Light, light_palette), (Scheme::Dark, dark_palette)] {
@@ -301,6 +356,133 @@ pub(crate) fn css_definitions_for(
                 rgb.green,
                 rgb.blue
             );
+        }
+    }
+    css.push_str(&shell_surface_css_for(light_palette, dark_palette));
+    css.push_str(&stage_css_for(active));
+    css
+}
+
+fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedPalette) -> String {
+    let light = match light_palette {
+        ResolvedPalette::AzureLight => [
+            ("sidebar_top", "#EAF3FD"),
+            ("sidebar_mid", "#EAF3FD"),
+            ("sidebar_bottom", "#EAF3FD"),
+            ("sidebar_border", "rgba(16, 44, 76, 0.09)"),
+            ("sidebar_ink", "#315172"),
+            ("sidebar_active_bg", "#D7EBFF"),
+            ("capsule_bg", "rgba(244, 248, 253, 0.94)"),
+            ("capsule_border", "rgba(16, 44, 76, 0.11)"),
+            ("hero_art_a", "#DCEEFF"),
+            ("hero_art_b", "#B8DAFC"),
+            ("hero_art_c", "#E8F3FF"),
+            ("osc_glass_bg", "rgba(244, 248, 253, 0.96)"),
+            ("osc_glass_border", "rgba(16, 44, 76, 0.11)"),
+            ("osc_pill_bg", "rgba(0, 106, 201, 0.10)"),
+            ("drawer_glass_bg", "rgba(246, 250, 255, 0.97)"),
+            ("footer_pill_bg", "#E3EEF9"),
+            ("cinema_glass_bg", "rgba(15, 16, 22, 0.95)"),
+            ("cinema_drawer_bg", "rgba(17, 18, 25, 0.96)"),
+            ("cinema_glass_border", "rgba(255, 255, 255, 0.09)"),
+            ("cinema_capsule_bg", "rgba(15, 16, 22, 0.90)"),
+        ],
+        ResolvedPalette::Riviera => [
+            ("sidebar_top", "#EDF5F4"),
+            ("sidebar_mid", "#EDF5F4"),
+            ("sidebar_bottom", "#EDF5F4"),
+            ("sidebar_border", "rgba(16, 46, 58, 0.09)"),
+            ("sidebar_ink", "#2F515B"),
+            ("sidebar_active_bg", "#D7ECEA"),
+            ("capsule_bg", "rgba(247, 251, 250, 0.94)"),
+            ("capsule_border", "rgba(16, 46, 58, 0.11)"),
+            ("hero_art_a", "#DFEFE7"),
+            ("hero_art_b", "#C5DFDA"),
+            ("hero_art_c", "#EEF6F5"),
+            ("osc_glass_bg", "rgba(247, 251, 250, 0.96)"),
+            ("osc_glass_border", "rgba(16, 46, 58, 0.11)"),
+            ("osc_pill_bg", "rgba(0, 111, 115, 0.10)"),
+            ("drawer_glass_bg", "rgba(248, 252, 251, 0.97)"),
+            ("footer_pill_bg", "#E2EEEC"),
+            ("cinema_glass_bg", "rgba(15, 16, 22, 0.95)"),
+            ("cinema_drawer_bg", "rgba(17, 18, 25, 0.96)"),
+            ("cinema_glass_border", "rgba(255, 255, 255, 0.09)"),
+            ("cinema_capsule_bg", "rgba(15, 16, 22, 0.90)"),
+        ],
+        _ => [
+            ("sidebar_top", "#F1F5FA"),
+            ("sidebar_mid", "#F1F5FA"),
+            ("sidebar_bottom", "#F1F5FA"),
+            ("sidebar_border", "rgba(15, 23, 42, 0.09)"),
+            ("sidebar_ink", "#334155"),
+            ("sidebar_active_bg", "#E2EBF8"),
+            ("capsule_bg", "rgba(249, 251, 254, 0.94)"),
+            ("capsule_border", "rgba(15, 23, 42, 0.11)"),
+            ("hero_art_a", "#E3ECF8"),
+            ("hero_art_b", "#CFDDF1"),
+            ("hero_art_c", "#F1F5FB"),
+            ("osc_glass_bg", "rgba(250, 252, 255, 0.96)"),
+            ("osc_glass_border", "rgba(15, 23, 42, 0.11)"),
+            ("osc_pill_bg", "rgba(37, 99, 235, 0.10)"),
+            ("drawer_glass_bg", "rgba(250, 252, 255, 0.97)"),
+            ("footer_pill_bg", "#E9EEF5"),
+            ("cinema_glass_bg", "rgba(15, 16, 22, 0.95)"),
+            ("cinema_drawer_bg", "rgba(17, 18, 25, 0.96)"),
+            ("cinema_glass_border", "rgba(255, 255, 255, 0.09)"),
+            ("cinema_capsule_bg", "rgba(15, 16, 22, 0.90)"),
+        ],
+    };
+    let dark = match dark_palette {
+        ResolvedPalette::Scope => [
+            ("sidebar_top", "#271A34"),
+            ("sidebar_mid", "#271A34"),
+            ("sidebar_bottom", "#271A34"),
+            ("sidebar_border", "rgba(255, 248, 244, 0.08)"),
+            ("sidebar_ink", "#D7C9E2"),
+            ("sidebar_active_bg", "rgba(255, 210, 178, 0.15)"),
+            ("capsule_bg", "rgba(15, 16, 22, 0.90)"),
+            ("capsule_border", "rgba(255, 255, 255, 0.09)"),
+            ("hero_art_a", "#39234B"),
+            ("hero_art_b", "#4D2A55"),
+            ("hero_art_c", "#2B1939"),
+            ("osc_glass_bg", "rgba(15, 16, 22, 0.95)"),
+            ("osc_glass_border", "rgba(255, 255, 255, 0.09)"),
+            ("osc_pill_bg", "rgba(255, 210, 178, 0.14)"),
+            ("drawer_glass_bg", "rgba(17, 18, 25, 0.96)"),
+            ("footer_pill_bg", "#352746"),
+            ("cinema_glass_bg", "rgba(15, 16, 22, 0.95)"),
+            ("cinema_drawer_bg", "rgba(17, 18, 25, 0.96)"),
+            ("cinema_glass_border", "rgba(255, 255, 255, 0.09)"),
+            ("cinema_capsule_bg", "rgba(15, 16, 22, 0.90)"),
+        ],
+        _ => [
+            ("sidebar_top", "#0D1729"),
+            ("sidebar_mid", "#0D1729"),
+            ("sidebar_bottom", "#0D1729"),
+            ("sidebar_border", "rgba(255, 255, 255, 0.08)"),
+            ("sidebar_ink", "#CBD5E1"),
+            ("sidebar_active_bg", "rgba(96, 165, 250, 0.16)"),
+            ("capsule_bg", "rgba(15, 16, 22, 0.90)"),
+            ("capsule_border", "rgba(255, 255, 255, 0.09)"),
+            ("hero_art_a", "#122546"),
+            ("hero_art_b", "#1B3662"),
+            ("hero_art_c", "#0B162C"),
+            ("osc_glass_bg", "rgba(15, 16, 22, 0.95)"),
+            ("osc_glass_border", "rgba(255, 255, 255, 0.09)"),
+            ("osc_pill_bg", "rgba(96, 165, 250, 0.14)"),
+            ("drawer_glass_bg", "rgba(17, 18, 25, 0.96)"),
+            ("footer_pill_bg", "#172744"),
+            ("cinema_glass_bg", "rgba(15, 16, 22, 0.95)"),
+            ("cinema_drawer_bg", "rgba(17, 18, 25, 0.96)"),
+            ("cinema_glass_border", "rgba(255, 255, 255, 0.09)"),
+            ("cinema_capsule_bg", "rgba(15, 16, 22, 0.90)"),
+        ],
+    };
+
+    let mut css = String::new();
+    for (prefix, pairs) in [("okp_light", light), ("okp_dark", dark)] {
+        for (name, value) in pairs {
+            let _ = writeln!(css, "        @define-color {prefix}_{name} {value};");
         }
     }
     css
@@ -341,32 +523,88 @@ mod tests {
             rgb(0x351A20)
         );
 
-        let css = css_definitions_for(ResolvedPalette::AzureLight, ResolvedPalette::Scope);
+        let css = css_definitions_for(
+            ResolvedPalette::AzureLight,
+            ResolvedPalette::Scope,
+            ResolvedPalette::AzureLight,
+        );
         assert!(css.contains("@define-color okp_light_canvas #F1F7FF;"));
         assert!(css.contains("@define-color okp_light_accent #006AC9;"));
         assert!(css.contains("@define-color okp_dark_canvas #23152F;"));
         assert!(css.contains("@define-color okp_dark_accent #FFD2B2;"));
     }
 
+    /// WCAG relative luminance contrast of two opaque colours.
+    fn contrast(a: Rgb, b: Rgb) -> f64 {
+        let luminance = |rgb: Rgb| {
+            let lin = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.03928 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(rgb.red) + 0.7152 * lin(rgb.green) + 0.0722 * lin(rgb.blue)
+        };
+        let (hi, lo) = {
+            let (x, y) = (luminance(a), luminance(b));
+            if x > y { (x, y) } else { (y, x) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     #[test]
-    fn active_roles_follow_the_palette_on_screen_not_its_pair() {
-        // Scope keeps BeFeast Light as its light pair and Azure Light keeps Scope as its
-        // dark pair; the active roles must still be the palette on screen.
-        let scope = css_active_definitions(ResolvedPalette::Scope);
-        assert!(scope.contains("@define-color okp_active_accent #FFD2B2;"));
-        assert!(scope.contains("@define-color okp_active_on_accent #351A20;"));
-        assert!(!scope.contains("#2563EB"));
-
-        let riviera = css_active_definitions(ResolvedPalette::Riviera);
-        assert!(riviera.contains("@define-color okp_active_accent #006F73;"));
-
-        let azure = css_active_definitions(ResolvedPalette::AzureLight);
-        assert!(azure.contains("@define-color okp_active_accent #006AC9;"));
-        assert!(!azure.contains("#FFD2B2"));
-
+    fn the_video_stage_takes_the_active_palettes_accent_not_the_paired_dark_one() {
+        // Riviera and Azure Light pair with Scope for dark mode. Over a video the chrome is
+        // dark, and before R6 it took Scope's peach and aubergine with it.
+        for (active, accent) in [
+            (ResolvedPalette::Riviera, "#006F73"),
+            (ResolvedPalette::AzureLight, "#006AC9"),
+            (ResolvedPalette::Scope, "#FFD2B2"),
+        ] {
+            let css = css_definitions_for(active, ResolvedPalette::Scope, active);
+            assert!(
+                css.contains(&format!("@define-color okp_stage_accent {accent};")),
+                "{active:?}: {css}"
+            );
+            let surface = if active == ResolvedPalette::Scope {
+                "@okp_dark_surface;"
+            } else {
+                "@okp_dark_cinema_drawer_bg;"
+            };
+            assert!(css.contains(&format!("@define-color okp_stage_surface {surface}")));
+        }
+        assert_eq!(stage_accent_fg(ResolvedPalette::Riviera).hex(), "#59A1A4");
         assert_eq!(
-            css_active_color_name("surfaceRaised"),
-            "okp_active_surface_raised"
+            stage_accent_fg(ResolvedPalette::AzureLight).hex(),
+            "#599EDC"
         );
+        assert_eq!(stage_accent_fg(ResolvedPalette::Scope).hex(), "#FFD2B2");
+    }
+
+    #[test]
+    fn stage_colours_read_on_the_cinema_glass_in_every_palette() {
+        let glass = rgb(0x111219);
+        for active in [
+            ResolvedPalette::BeFeastLight,
+            ResolvedPalette::BeFeastDark,
+            ResolvedPalette::Riviera,
+            ResolvedPalette::AzureLight,
+            ResolvedPalette::Scope,
+        ] {
+            let fg = contrast(stage_accent_fg(active), glass);
+            assert!(
+                fg >= 4.5,
+                "{active:?} stage accent fg {fg:.2}:1 on the glass"
+            );
+            let cta = contrast(
+                palette_color(active, "onAccent"),
+                palette_color(active, "accent"),
+            );
+            assert!(cta >= 4.5, "{active:?} on-accent {cta:.2}:1 on the accent");
+            let ink = contrast(stage_ink(active, "text"), glass);
+            assert!(ink >= 7.0, "{active:?} stage ink {ink:.2}:1");
+        }
     }
 }

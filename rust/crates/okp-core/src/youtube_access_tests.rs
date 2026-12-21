@@ -175,12 +175,12 @@ fn late_descriptions_must_match_and_must_not_erase_available_text() {
     let first =
         |text| YoutubeVideo::from_page("https://youtu.be/fixture0001", None, Some(text)).unwrap();
     let mut video = first("Guest");
-    video.update_description(first(" "));
-    video.update_description(
+    video.update_details(first(" "));
+    video.update_details(
         YoutubeVideo::from_page("https://youtu.be/fixture0002", None, Some("Other")).unwrap(),
     );
     assert_eq!(video.description.as_deref(), Some("Guest"));
-    video.update_description(first("Full\nhttps://example.test/artist"));
+    video.update_details(first("Full\nhttps://example.test/artist"));
     assert_eq!(
         video.description.as_deref(),
         Some("Full\nhttps://example.test/artist")
@@ -192,6 +192,105 @@ fn late_descriptions_must_match_and_must_not_erase_available_text() {
     ] {
         assert!(first(text).description.is_none());
     }
+}
+
+#[test]
+fn late_details_fill_in_what_the_guest_reply_lacked_without_erasing_it() {
+    let page = |id: &str, details: YoutubeVideoDetails| {
+        YoutubeVideo::from_page(&format!("https://youtu.be/{id}"), None, Some("Text"))
+            .unwrap()
+            .with_details(details)
+    };
+    let mut video = page(
+        "fixture0001",
+        YoutubeVideoDetails {
+            channel: Some("Guest Channel".to_owned()),
+            view_count: Some(10),
+            tags: vec!["guest".to_owned()],
+            ..Default::default()
+        },
+    );
+    video.update_details(page(
+        "fixture0002",
+        YoutubeVideoDetails {
+            channel: Some("Other".to_owned()),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(video.details.channel.as_deref(), Some("Guest Channel"));
+    video.update_details(page(
+        "fixture0001",
+        YoutubeVideoDetails {
+            published: Some("20261220".to_owned()),
+            view_count: Some(12),
+            like_count: Some(3),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        video.details,
+        YoutubeVideoDetails {
+            channel: Some("Guest Channel".to_owned()),
+            published: Some("2026-12-20".to_owned()),
+            view_count: Some(12),
+            like_count: Some(3),
+            categories: Vec::new(),
+            tags: vec!["guest".to_owned()],
+        }
+    );
+}
+
+#[test]
+fn page_details_are_bounded_single_lines_and_real_dates() {
+    let details = YoutubeVideoDetails {
+        channel: Some(format!(" Line one\n\tline\u{0}two {}", "x".repeat(400))),
+        published: Some("2026-13-01".to_owned()),
+        tags: (0..150).map(|n| format!("tag {n}")).collect(),
+        categories: vec!["".to_owned(), "file:///Users/private".to_owned()],
+        ..Default::default()
+    }
+    .sanitized();
+    let channel = details.channel.unwrap();
+    assert!(channel.starts_with("Line one line two x"));
+    assert_eq!(channel.chars().count(), 200);
+    assert_eq!(details.published, None);
+    assert_eq!(details.tags.len(), 100);
+    assert!(details.categories.is_empty());
+    for (raw, date) in [
+        ("20240229", Some("2024-02-29")),
+        ("2026-12-20", Some("2026-12-20")),
+        ("19991231", None),
+        ("20260431", None),
+        ("2026122", None),
+    ] {
+        let parsed = YoutubeVideoDetails {
+            published: Some(raw.to_owned()),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(parsed.published.as_deref(), date, "{raw}");
+    }
+}
+
+#[test]
+fn page_details_reach_the_wire_as_flat_optional_fields() {
+    let bare = YoutubeVideo::from_page("https://youtu.be/fixture0001", None, None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&bare).unwrap(),
+        serde_json::json!({ "page_url": "https://www.youtube.com/watch?v=fixture0001" })
+    );
+    let full = bare.with_details(YoutubeVideoDetails {
+        channel: Some("Channel".to_owned()),
+        view_count: Some(5),
+        tags: vec!["tag".to_owned()],
+        ..Default::default()
+    });
+    let wire = serde_json::to_value(&full).unwrap();
+    assert_eq!(wire["channel"], "Channel");
+    assert_eq!(wire["view_count"], 5);
+    assert_eq!(wire["tags"], serde_json::json!(["tag"]));
+    let back: YoutubeVideo = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, full);
 }
 
 #[test]
@@ -726,11 +825,21 @@ wall
             AccessStep::Default,
             AccessMaterial::default(),
         );
-        assert!(matches!(
+        // Print the actual result and runs on failure: a bare `matches!` hid
+        // them when this test failed under parallel load (#1161).
+        let calls = fake.calls();
+        assert!(
+            matches!(
+                outcome.result,
+                Err(UrlResolveError::NotPlayableMedia { .. })
+            ),
+            "expected the private-video error, got {:?} after {} run(s) {calls:?}, tried {:?}",
             outcome.result,
-            Err(UrlResolveError::NotPlayableMedia { .. })
-        ));
-        assert_eq!(fake.calls().len(), 1);
+            calls.len(),
+            outcome.tried,
+        );
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(outcome.tried, [AccessStep::Default]);
     }
 
     #[test]
@@ -1039,6 +1148,83 @@ wall
             assert_eq!(calls[1].contains("visionos"), !refused);
             assert!(!calls[1].contains("android_vr"));
         }
+    }
+
+    /// The YouTube answers seen on the Linux Beta gate (#1377): every client
+    /// hits the bot wall except `web_embedded`, which answers only when its
+    /// client config is fetched (`player_skip=configs` makes it reply ERROR).
+    const WEB_EMBEDDED_NEEDS_CONFIGS: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/calls.log"
+case "$*" in
+  *"player_skip=configs"*) ;;
+  *"web_embedded"*)
+    printf '{"title":"Recovered","duration":5,"url":"http://127.0.0.1:9/v.mp4"}\n'
+    exit 0 ;;
+esac
+printf "ERROR: [youtube] k7RM-ot2NWY: Sign in to confirm you\342\200\231re not a bot. Use --cookies-from-browser or --cookies for the authentication.\n" >&2
+exit 1
+"#;
+
+    #[test]
+    fn a_recent_recovery_starts_with_web_embedded_and_its_client_configs() {
+        for refused in [None, Some(true), Some(false)] {
+            let fake = Fake::new();
+            fake.write_script(WEB_EMBEDDED_NEEDS_CONFIGS);
+            let mut settings = managed(&fake);
+            settings.recovery_first = true;
+            settings.guest_visionos_replied = refused.map(|r| Arc::new(AtomicBool::new(r)));
+            let result = open_managed(&fake, URL, &settings);
+            let calls = fake.calls();
+            assert!(
+                result.result.is_ok(),
+                "{refused:?} {:?} {calls:?}",
+                result.result
+            );
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].contains("player_client=android_vr,web_embedded,"));
+            assert!(!calls[0].contains("player_skip=configs"), "{calls:?}");
+        }
+        // The primary clients keep the faster configs skip.
+        let fake = Fake::new();
+        fake.write_script(WEB_EMBEDDED_NEEDS_CONFIGS);
+        let result = open_managed(&fake, URL, &managed(&fake));
+        assert!(result.result.is_ok(), "{:?}", result.result);
+        let calls = fake.calls();
+        assert!(calls[0].contains("player_client=tv_samsung,tv;player_skip=configs"));
+        assert!(!calls[1].contains("player_skip=configs"), "{calls:?}");
+    }
+
+    #[test]
+    fn standby_key_follows_the_recovery_clients_without_configs_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_yt = dir.path().join("yt-dlp");
+        let js_rt = js_runtime_args(Path::new("/opt/okp/deno"));
+        let key = |recovery_first| {
+            public_vod_standby_key(
+                &fake_yt,
+                url_resolver::DEFAULT_YTDL_FORMAT,
+                Some(&dir.path().join("cache")),
+                Some(&dir.path().join("deno-cache")),
+                &js_rt,
+                &[],
+                recovery_first,
+            )
+            .args
+        };
+        assert!(
+            key(true)
+                .iter()
+                .any(|arg| arg == "youtube:player_client=android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless"),
+            "{:?}",
+            key(true)
+        );
+        assert!(key(true).iter().all(|arg| !arg.contains("player_skip")));
+        assert!(
+            key(false)
+                .iter()
+                .any(|arg| arg == "youtube:player_client=tv_samsung,tv;player_skip=configs")
+        );
     }
 
     #[test]
@@ -2618,6 +2804,101 @@ printf '{"id":"ysz5S6PUM-U","title":"Chilled Serenity #5","url":"https://example
         assert!(calls[1].contains("--cookies"), "{calls:?}");
         assert!(!calls[1].contains("player_skip=configs"), "{calls:?}");
     }
+
+    #[test]
+    fn recovery_first_fallback_clients_keep_embed_configs_without_player_skip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_yt = dir.path().join("yt-dlp");
+        fs::write(&fake_yt, "#!/bin/sh\n").expect("write yt-dlp");
+        let js_rt = vec![
+            "--js-runtimes".to_owned(),
+            format!("deno:{}", dir.path().join("deno").display()),
+        ];
+
+        let standby_recovery = public_vod_standby_key(
+            &fake_yt,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Some(&dir.path().join("cache")),
+            Some(&dir.path().join("deno-cache")),
+            &js_rt,
+            &[],
+            true,
+        );
+        assert!(
+            standby_recovery.args.iter().any(|arg| arg
+                == &format!("youtube:player_client={FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS}")),
+            "{:?}",
+            standby_recovery.args
+        );
+        assert!(
+            !standby_recovery
+                .args
+                .iter()
+                .any(|arg| arg.contains("player_skip=configs")),
+            "{:?}",
+            standby_recovery.args
+        );
+
+        let standby_primary = public_vod_standby_key(
+            &fake_yt,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Some(&dir.path().join("cache")),
+            Some(&dir.path().join("deno-cache")),
+            &js_rt,
+            &[],
+            false,
+        );
+        assert!(
+            standby_primary
+                .args
+                .iter()
+                .any(|arg| arg == "youtube:player_client=tv_samsung,tv;player_skip=configs"),
+            "{:?}",
+            standby_primary.args
+        );
+
+        let fake = Fake::new();
+        fake.write_script(
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/calls.log"
+case "$*" in
+  *player_skip=configs*)
+    printf "ERROR: [youtube] aqz-KE-bpKQ: Sign in to confirm you\342\200\231re not a bot.\n" >&2
+    exit 1
+    ;;
+  *web_embedded*)
+    printf '{"title":"Big Buck Bunny","duration":30,"url":"http://127.0.0.1:9/v.mp4","vcodec":"avc1","acodec":"mp4a","height":1080}\n'
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+        );
+        let mut opts = managed(&fake);
+        opts.recovery_first = true;
+        let outcome = resolve_with_recovery(
+            &fake.executable,
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::Default,
+            &opts,
+            |_| {},
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(outcome.tried, [AccessStep::Default]);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(&format!(
+                "youtube:player_client={FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS}"
+            )),
+            "{calls:?}"
+        );
+        assert!(!calls[0].contains("player_skip=configs"), "{calls:?}");
+    }
 }
 
 #[test]
@@ -2641,4 +2922,72 @@ fn an_engine_refusal_resolves_again_from_the_next_step_the_shell_needs_nothing_f
             AccessStep::AlternativeClients
         );
     }
+}
+
+#[test]
+fn browse_sign_in_requires_login_info_and_an_apisid_cookie() {
+    let now = 1_800_000_000;
+    let stale_rotated = vec![
+        cookie(".youtube.com", "__Secure-3PAPISID", "rotated"),
+        cookie(".youtube.com", "PREF", "f6=40000000"),
+    ];
+    // The player-path check still accepts the leftover 3P cookie; the browse
+    // check must not, because YouTube cleared LOGIN_INFO on logout.
+    assert!(has_youtube_sign_in(&stale_rotated, now));
+    assert!(!has_youtube_browse_sign_in(&stale_rotated, now));
+
+    let login_only = vec![cookie(".youtube.com", "LOGIN_INFO", "AFmmF2sw")];
+    assert!(!has_youtube_browse_sign_in(&login_only, now));
+
+    for apisid in ["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"] {
+        let live = vec![
+            cookie(".youtube.com", "LOGIN_INFO", "AFmmF2sw"),
+            cookie(".youtube.com", apisid, "sapisid"),
+        ];
+        assert!(has_youtube_browse_sign_in(&live, now), "{apisid}");
+    }
+
+    let mut expired_login = vec![
+        cookie(".youtube.com", "LOGIN_INFO", "AFmmF2sw"),
+        cookie(".youtube.com", "SAPISID", "sapisid"),
+    ];
+    expired_login[0].expires = Some(now as i64 - 1);
+    assert!(!has_youtube_browse_sign_in(&expired_login, now));
+
+    let google_only = vec![
+        cookie(".google.com", "LOGIN_INFO", "AFmmF2sw"),
+        cookie(".youtube.com", "SAPISID", "sapisid"),
+    ];
+    assert!(!has_youtube_browse_sign_in(&google_only, now));
+}
+
+#[test]
+fn web_cookie_debug_never_prints_the_value() {
+    let secret = cookie(".youtube.com", "__Secure-1PSIDTS", "sidts-secret-value");
+    let text = format!("{secret:?} {:?}", vec![secret.clone()]);
+    assert!(!text.contains("sidts-secret-value"), "{text}");
+    assert!(text.contains("__Secure-1PSIDTS"));
+    assert!(text.contains("<redacted>"));
+    let deletion = cookie(".youtube.com", "LOGIN_INFO", "");
+    assert!(format!("{deletion:?}").contains("value: \"\""));
+}
+
+#[test]
+fn helium_cookie_spec_reads_its_chromium_user_data_dir() {
+    let config = std::path::Path::new("/home/user/.config");
+    assert_eq!(
+        expand_browser_spec("helium", Some(config)),
+        "chromium:/home/user/.config/net.imput.helium"
+    );
+    assert_eq!(
+        expand_browser_spec("Helium:Profile 1", Some(config)),
+        "chromium:/home/user/.config/net.imput.helium/Profile 1"
+    );
+    assert_eq!(expand_browser_spec("firefox", Some(config)), "firefox");
+    assert_eq!(expand_browser_spec("helium", None), "helium");
+    assert!(
+        SUPPORTED_COOKIE_BROWSERS
+            .iter()
+            .any(|(id, _)| *id == "helium")
+    );
 }

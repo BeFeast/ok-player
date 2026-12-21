@@ -65,6 +65,23 @@ pub(crate) fn resolved_shortcut_bindings(
     shortcuts::resolved_bindings_from_text(settings.raw_keybindings_config(), &GdkKeyNames)
 }
 
+/// The key bound to `action` right now, as the bar, the menu and Home print it: the
+/// user's own binding when they changed it, never a key that does nothing. Empty when the
+/// action has no binding.
+pub(crate) fn shortcut_hint(settings: &settings::SettingsStore, action: ShortcutAction) -> String {
+    let bindings =
+        resolved_shortcut_bindings(settings).unwrap_or_else(|_| shortcuts::default_bindings());
+    shortcut_hint_in(&bindings, action)
+}
+
+pub(crate) fn shortcut_hint_in(bindings: &[ShortcutBinding], action: ShortcutAction) -> String {
+    bindings
+        .iter()
+        .find(|binding| binding.action == action)
+        .map(|binding| binding.chord.label())
+        .unwrap_or_default()
+}
+
 pub(crate) fn keyboard_action_for_event(
     settings: &settings::SettingsStore,
     key: gdk::Key,
@@ -117,6 +134,29 @@ fn focus_owns_space(window: &impl IsA<gtk::Window>) -> bool {
         }
         if let Ok(text_view) = widget.clone().downcast::<gtk::TextView>()
             && text_view.is_editable()
+        {
+            return true;
+        }
+        current = widget.parent();
+    }
+    false
+}
+
+pub(crate) fn youtube_control_owns_key(window: &impl IsA<gtk::Window>, key: gdk::Key) -> bool {
+    if focus_owns_space(window) {
+        return true;
+    }
+    let activate = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space);
+    let mut current = gtk::prelude::GtkWindowExt::focus(window);
+    while let Some(widget) = current {
+        if widget.is::<gtk::Popover>()
+            || widget.is::<gtk::Editable>()
+            || (activate
+                && (widget.is::<gtk::Button>()
+                    || widget.is::<gtk::MenuButton>()
+                    || widget.is::<gtk::CheckButton>()
+                    || widget.is::<gtk::DropDown>()
+                    || widget.is::<gtk::ListBoxRow>()))
         {
             return true;
         }
@@ -178,6 +218,7 @@ pub(crate) fn connect_companion_play_pause_space(
 
 pub(crate) fn connect_keyboard(
     window: &gtk::ApplicationWindow,
+    surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
     chrome: Rc<ChromeVisibility>,
@@ -188,6 +229,24 @@ pub(crate) fn connect_keyboard(
     connect_space_release(&controller, Rc::clone(&space_latch));
     let shortcut_window = window.clone();
     controller.connect_key_pressed(move |_, key, _, modifiers| {
+        if surface.widget().can_target() && surface.top_bar.command.is_active() {
+            return glib::Propagation::Proceed;
+        }
+        if surface.widget().can_target()
+            && surface.page.get() == IdlePage::Youtube
+            && !modifiers.intersects(
+                gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::ALT_MASK,
+            )
+        {
+            if youtube_control_owns_key(&shortcut_window, key) {
+                return glib::Propagation::Proceed;
+            }
+            if surface.youtube.key(key) {
+                return glib::Propagation::Stop;
+            }
+        }
         if let Some(propagation) =
             handle_player_space(&shortcut_window, &space_latch, key, modifiers, || {
                 chrome.show_for_activity();
@@ -272,10 +331,17 @@ pub(crate) fn connect_keyboard(
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::CloseMedia) => {
+                let leave_now_playing =
+                    should_leave_now_playing(surface.widget().can_target(), surface.page.get());
                 let closed = close_current_media(&state, &status_toast);
+                if leave_now_playing {
+                    drop_parked_music_lane(&state);
+                    surface.set_music_queue_open(false);
+                    surface.show_music();
+                }
                 if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                     eprintln!(
-                        "interaction: keyboard=close-media closed={closed} focus={}",
+                        "interaction: keyboard=close-media closed={closed} now_playing={leave_now_playing} focus={}",
                         keyboard_focus_label(&shortcut_window)
                     );
                 }
@@ -345,6 +411,18 @@ pub(crate) fn connect_keyboard(
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::EscapeFullscreen) if restore_compact_mode(&shortcut_window) => {
+                glib::Propagation::Stop
+            }
+            // Windowed, Escape steps back to the browse page the video was opened from.
+            Some(ShortcutAction::EscapeFullscreen) if browse_from_video(&shortcut_window) => {
+                log_keyboard_interaction("browse");
+                glib::Propagation::Stop
+            }
+            Some(ShortcutAction::EscapeFullscreen)
+                if should_leave_now_playing(surface.widget().can_target(), surface.page.get()) =>
+            {
+                surface.set_music_queue_open(false);
+                surface.show_music();
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::OpenSettings) => {
@@ -539,4 +617,65 @@ fn connect_termination_signals(window: &gtk::ApplicationWindow) {
         }
         glib::ControlFlow::Break
     });
+}
+
+fn should_leave_now_playing(surface_visible: bool, page: IdlePage) -> bool {
+    surface_visible && page == IdlePage::NowPlaying
+}
+
+fn drop_parked_music_lane(state: &Rc<RefCell<PlayerState>>) {
+    let mut state = state.borrow_mut();
+    if state.lanes.parked_lane() == Some(okp_core::media_lanes::MediaLane::Music) {
+        state.lanes.drop_parked();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_media_from_now_playing_leaves_now_playing_and_clears_music_lane() {
+        assert!(should_leave_now_playing(true, IdlePage::NowPlaying));
+        assert!(!should_leave_now_playing(false, IdlePage::NowPlaying));
+        assert!(!should_leave_now_playing(true, IdlePage::Music));
+
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        state
+            .borrow_mut()
+            .lanes
+            .started(okp_core::media_lanes::MediaLane::Music, None);
+        assert!(state.borrow().lanes.is_loaded());
+
+        clear_loaded_media_state(&state);
+        assert!(
+            !state.borrow().lanes.is_loaded(),
+            "closing media must mark the active lane unloaded so Now Playing clears immediately"
+        );
+    }
+
+    #[test]
+    fn a_shortcut_hint_names_the_key_that_is_bound_and_nothing_when_none_is() {
+        let defaults = shortcuts::default_bindings();
+        // Open File and Open URL are bare letters on Linux: a hint that said Ctrl+O would
+        // name a chord the bindings do not hold.
+        assert_eq!(shortcut_hint_in(&defaults, ShortcutAction::OpenFile), "O");
+        assert_eq!(shortcut_hint_in(&defaults, ShortcutAction::OpenUrl), "U");
+        assert_eq!(
+            shortcut_hint_in(&defaults, ShortcutAction::OpenSettings),
+            "Ctrl+,"
+        );
+        let without_open: Vec<ShortcutBinding> = defaults
+            .into_iter()
+            .filter(|binding| binding.action != ShortcutAction::OpenFile)
+            .collect();
+        assert_eq!(
+            shortcut_hint_in(&without_open, ShortcutAction::OpenFile),
+            ""
+        );
+        assert_eq!(
+            shortcut_hint_in(&without_open, ShortcutAction::OpenUrl),
+            "U"
+        );
+    }
 }

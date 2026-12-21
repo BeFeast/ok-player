@@ -297,6 +297,64 @@ else
   fail "the harness must refuse a non-Wayland session (status=$status): $output"
 fi
 
+# A negative control proves a row can fail only if the run actually withholds a stimulus.
+# A control that names no row this run emits would leave every stimulus in place and the
+# run would pass, indistinguishable from a real proof, so it is refused before anything
+# touches the session (#758). The X11 environment makes any run that gets past the check
+# stop at the session refusal instead, so the two outcomes are told apart by the message.
+negative_control() {
+  local label="$1"; shift
+  PATH="$fake_bin:$PATH" XDG_SESSION_TYPE=x11 WAYLAND_DISPLAY='' \
+    "$RUNNER" --binary "$WORK/binary" --fixture "$WORK/fixture.mp4" --out "$WORK/nc-$label" \
+    --package-sha256 "$PACKAGE_SHA256" "$@" 2>&1
+}
+
+output="$(OKP_ACCEPTANCE_NEGATIVE_CONTROL=wayland-clipbaord negative_control misspelled)"
+status=$?
+if (( status == 64 )) && [[ "$output" == *"negative control 'wayland-clipbaord' is not an automatable row"* ]] \
+  && [[ ! -e "$WORK/nc-misspelled" ]]; then
+  ok "a misspelled negative control is refused before the run starts"
+else
+  fail "a misspelled negative control must be refused up front (status=$status): $output"
+fi
+
+output="$(negative_control flag-misspelled --negative-control desktop_portal)"
+status=$?
+if (( status == 64 )) && [[ "$output" == *"negative control 'desktop_portal' is not an automatable row"* ]]; then
+  ok "a misspelled --negative-control is refused before the run starts"
+else
+  fail "a misspelled --negative-control must be refused up front (status=$status): $output"
+fi
+
+output="$(OKP_ACCEPTANCE_NEGATIVE_CONTROL=desktop-portal \
+  negative_control unselected --rows wayland-clipboard,gnome-file-chooser)"
+status=$?
+if (( status == 64 )) && [[ "$output" == *"negative control 'desktop-portal' is not among the selected rows"* ]] \
+  && [[ ! -e "$WORK/nc-unselected" ]]; then
+  ok "a negative control naming a row excluded by --rows is refused before the run starts"
+else
+  fail "a negative control outside the --rows selection must be refused up front (status=$status): $output"
+fi
+
+output="$(OKP_ACCEPTANCE_NEGATIVE_CONTROL=wayland-clipboard \
+  negative_control selected --rows desktop-portal,wayland-clipboard)"
+status=$?
+if (( status != 0 )) && [[ "$output" != *"negative control"* ]] \
+  && [[ "$output" == *"not a wayland session"* ]]; then
+  ok "a negative control naming a selected row is accepted"
+else
+  fail "a negative control naming a selected row must be accepted (status=$status): $output"
+fi
+
+output="$(negative_control all-rows --rows '' --negative-control keyboard-focus-navigation)"
+status=$?
+if (( status != 0 )) && [[ "$output" != *"negative control"* ]] \
+  && [[ "$output" == *"not a wayland session"* ]]; then
+  ok "a negative control is accepted against the full set an empty --rows selects"
+else
+  fail "an empty --rows selects every row, so any automatable control must be accepted (status=$status): $output"
+fi
+
 # Evidence with no package digest is evidence about nothing in particular.
 output="$(PATH="$fake_bin:$PATH" \
   "$RUNNER" --binary "$WORK/binary" --fixture "$WORK/fixture.mp4" --out "$WORK/nodigest" 2>&1)"

@@ -279,6 +279,9 @@ final class HistoryIntegration: NSObject {
     func present(_ section: PlayerSection) {
         setWelcomeShown(section != .library)
         guard showsWelcome else { return }
+        // Inline History keeps the welcome host mounted. Requery on return
+        // even when navigation did not go through the window controller.
+        if section == .home && showsInlineHistory { welcome.refresh() }
         showsInlineHistory = section == .history
         showsHistory = showsInlineHistory
         if showsHistory { historyShown(); page.restoreSelection() }

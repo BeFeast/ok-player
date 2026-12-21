@@ -125,6 +125,7 @@ fn wrong_origin_or_public_identity_never_gets_the_saved_token() {
         let mut bad = restore.clone();
         bad["server"] = target.into();
         let reply = request(&mut next, bad);
+        assert_eq!(reply["serverChanged"], true);
         assert!(reply["error"].is_string());
         assert!(reply["user"].is_null());
     }
@@ -195,7 +196,14 @@ fn private_or_unidentified_accounts_never_export_credentials() {
 
 #[test]
 fn restore_reuses_sync_consent_only_for_the_original_profile_after_a_retry() {
-    let (url, calls) = serve(vec![body(ACCOUNT), (401, vec![]), body(PUBLIC), body(ME)]);
+    let (url, calls) = serve(vec![
+        body(ACCOUNT),
+        (401, vec![]),
+        (403, vec![]),
+        body("{}"),
+        body(PUBLIC),
+        body(ME),
+    ]);
     let dir = tempfile::tempdir().unwrap();
     let config = |dir: &tempfile::TempDir| {
         json!({
@@ -215,7 +223,9 @@ fn restore_reuses_sync_consent_only_for_the_original_profile_after_a_retry() {
 
     let mut next = Jellyfin::default();
     // The public probe cannot prove revocation because it sent no token.
-    assert_eq!(request(&mut next, restore.clone())["expired"], false);
+    for _ in 0..3 {
+        assert_eq!(request(&mut next, restore.clone())["expired"], false);
+    }
     assert_eq!(request(&mut next, restore.clone())["user"], "New Name");
     let other = tempfile::tempdir().unwrap();
     assert_eq!(request(&mut next, config(&other))["sync"], false);
@@ -232,7 +242,7 @@ fn restore_reuses_sync_consent_only_for_the_original_profile_after_a_retry() {
     }
     let calls = calls.join().unwrap();
     assert!(!calls[1].auth.contains("Token="));
-    assert!(!calls[2].auth.contains("Token="));
+    assert!(calls[2..5].iter().all(|call| !call.auth.contains("Token=")));
 }
 
 #[test]

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg height="16px" viewBox="0 0 16 16" width="16px" xmlns="http://www.w3.org/2000/svg">
+    <!-- Lucide 0.544.0 icon "arrow-down-up" (ISC, or MIT where Lucide carries it from
+         Feather; see THIRD-PARTY-NOTICES.md), its lines rendered as filled round-capped
+         segments so GTK's symbolic recolour reaches every pixel, and renamed
+         into the okp- namespace so a user's own icon theme cannot shadow it. -->
+    <path d="M1.529 11.138L4.195 13.805A0.667 0.667 0 0 0 5.138 12.862L2.471 10.195A0.667 0.667 0 0 0 1.529 11.138ZM5.138 13.805L7.805 11.138A0.667 0.667 0 0 0 6.862 10.195L4.195 12.862A0.667 0.667 0 0 0 5.138 13.805ZM5.333 13.333L5.333 2.667A0.667 0.667 0 0 0 4 2.667L4 13.333A0.667 0.667 0 0 0 5.333 13.333ZM14.471 4.862L11.805 2.195A0.667 0.667 0 0 0 10.862 3.138L13.529 5.805A0.667 0.667 0 0 0 14.471 4.862ZM10.862 2.195L8.195 4.862A0.667 0.667 0 0 0 9.138 5.805L11.805 3.138A0.667 0.667 0 0 0 10.862 2.195ZM10.667 2.667L10.667 13.333A0.667 0.667 0 0 0 12 13.333L12 2.667A0.667 0.667 0 0 0 10.667 2.667Z" fill="#2e3436" fill-rule="nonzero"/>
+</svg>

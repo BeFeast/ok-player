@@ -51,7 +51,7 @@ fn youtube_media_information_follows_the_current_load_without_resolving_again() 
         tmp.path(),
         r#"echo 1 >> "$0.calls"
 case "$*" in
-  *fixture0001*) printf '%s\n' '{"id":"fixture0001","title":"First","description":"  First line\n\n第二行  ","url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
+  *fixture0001*) printf '%s\n' '{"id":"fixture0001","title":"First","description":"  First line\n\n第二行  ","channel":"Fixture Channel","upload_date":"20261220","view_count":1234567,"like_count":890,"categories":["Music"],"tags":["live","encore"],"url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
   *) printf '%s\n' '{"id":"fixture0002","description":"  ","url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
 esac"#,
     );
@@ -190,7 +190,7 @@ fn replay_uses_only_the_current_public_videos_cached_description() {
         write_fake_yt_dlp(
             tmp.path(),
             r#"echo 1 >> "$0.calls"
-echo '{"id":"fixture0001","description":"First video","url":"http://127.0.0.1:9/video.mp4?sig=private"}'"#,
+echo '{"id":"fixture0001","description":"First video","uploader":"First channel","view_count":42,"url":"http://127.0.0.1:9/video.mp4?sig=private"}'"#,
         ),
     );
     let play = |action, entry| {
@@ -234,14 +234,21 @@ echo '{"id":"fixture0001","description":"First video","url":"http://127.0.0.1:9/
     assert!(session.test_prefetching_url(first));
     play(PlaylistAction::Next {}, 2);
     assert_eq!(video()["description"], "First video");
+    assert_eq!(video()["channel"], "First channel");
+    assert_eq!(video()["view_count"], 42);
     assert!(!session.test_prefetching_url(second));
     play(PlaylistAction::Next {}, 3);
     assert_eq!(video()["page_url"], second);
     assert!(video()["description"].is_null());
+    assert!(
+        video()["channel"].is_null(),
+        "no facts carry over to another video"
+    );
     play(PlaylistAction::Previous {}, 4);
     assert_eq!(lock(&engine.resolved_opens).len(), 1);
     assert_eq!(video()["page_url"], first);
     assert_eq!(video()["description"], "First video");
+    assert_eq!(video()["channel"], "First channel");
     for enabled in [true, false] {
         session.dispatch(&Command::History {
             action: HistoryAction::SetPrivate { enabled },

@@ -835,7 +835,6 @@ extension PlayerApp {
         if changed { osc.suspend(browsing) }
         if section != .library { detachLibrary(keepingSelection: true) }
         let pane = history.welcomeView
-        if section == .home && history.showsInlineHistory { history.refreshWelcome() }
         history.present(section)
         pane.setAccessibilityLabel(section.rawValue)
         if section == .library { attachLibrary(to: root) }

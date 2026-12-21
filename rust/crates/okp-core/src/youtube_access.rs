@@ -164,7 +164,53 @@ pub const SUPPORTED_COOKIE_BROWSERS: &[(&str, &str)] = &[
     ("edge", "Microsoft Edge"),
     ("vivaldi", "Vivaldi"),
     ("opera", "Opera"),
+    ("helium", "Helium"),
 ];
+
+/// Chromium-based browsers `yt-dlp` does not know by name, as `(id, user data dir under
+/// $XDG_CONFIG_HOME or ~/.config)`. Their cookie store has the Chromium layout, so the spec
+/// is rewritten to `chromium:<user data dir>[/<profile>]`.
+const CHROMIUM_FORK_COOKIE_BROWSERS: &[(&str, &str)] = &[("helium", "net.imput.helium")];
+
+/// The `--cookies-from-browser` argument `yt-dlp` gets for a configured browser spec.
+///
+/// Browsers `yt-dlp` supports pass through unchanged. A Chromium fork it does not know
+/// (Helium, the default browser on Omarchy) becomes `chromium:<its user data dir>`, with
+/// an optional `:<profile>` suffix appended to that directory.
+#[must_use]
+pub fn expand_browser_spec(spec: &str, config_home: Option<&std::path::Path>) -> String {
+    let spec = spec.trim();
+    let (browser, profile) = match spec.split_once(':') {
+        Some((browser, profile)) => (browser, Some(profile)),
+        None => (spec, None),
+    };
+    let Some((_, dir_name)) = CHROMIUM_FORK_COOKIE_BROWSERS
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(browser))
+    else {
+        return spec.to_owned();
+    };
+    let Some(config_home) = config_home else {
+        return spec.to_owned();
+    };
+    let mut dir = config_home.join(dir_name);
+    if let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
+        dir = dir.join(profile);
+    }
+    format!("chromium:{}", dir.display())
+}
+
+fn user_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".config"))
+        })
+}
 
 /// Explicit opt-in cookie supply for shells without an embedded web view (#1264).
 /// Never active by default and never used during a private session.
@@ -473,6 +519,128 @@ pub struct YoutubeVideo {
     pub page_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// What the watch page shows beside the description (#1328).
+    #[serde(default, flatten)]
+    pub details: YoutubeVideoDetails,
+}
+
+/// The watch page's public facts besides its description and comments: the
+/// channel, the publication date, the counts, the category and the tags.
+/// Construct through [`YoutubeVideoDetails::sanitized`] so that the same
+/// bounds and privacy filter as the description apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YoutubeVideoDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// `YYYY-MM-DD`, from the extractor's `YYYYMMDD` upload or release date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// YouTube allows 500 characters of tags in total; a hundred labels is ample.
+const MAX_LABELS: usize = 100;
+const MAX_LABEL_CHARS: usize = 100;
+const MAX_CHANNEL_CHARS: usize = 200;
+
+impl YoutubeVideoDetails {
+    /// Trim and bound every text, drop labels that echo a private locator, and
+    /// keep only a real calendar date.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            channel: self
+                .channel
+                .as_deref()
+                .and_then(|text| label(text, MAX_CHANNEL_CHARS)),
+            published: self.published.as_deref().and_then(published_date),
+            view_count: self.view_count,
+            like_count: self.like_count,
+            categories: labels(self.categories),
+            tags: labels(self.tags),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Take every fact `newer` knows, keeping what it does not.
+    fn merge(&mut self, newer: Self) {
+        if newer.channel.is_some() {
+            self.channel = newer.channel;
+        }
+        if newer.published.is_some() {
+            self.published = newer.published;
+        }
+        if newer.view_count.is_some() {
+            self.view_count = newer.view_count;
+        }
+        if newer.like_count.is_some() {
+            self.like_count = newer.like_count;
+        }
+        if !newer.categories.is_empty() {
+            self.categories = newer.categories;
+        }
+        if !newer.tags.is_empty() {
+            self.tags = newer.tags;
+        }
+    }
+}
+
+/// One line of public text: whitespace runs (including line breaks and other
+/// control characters) collapse to a single space.
+fn label(text: &str, limit: usize) -> Option<String> {
+    let line = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line: String = line.chars().take(limit).collect();
+    (!line.is_empty() && !contains_private_locator(&line)).then_some(line)
+}
+
+fn labels(items: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for item in items {
+        if kept.len() == MAX_LABELS {
+            break;
+        }
+        if let Some(text) = label(&item, MAX_LABEL_CHARS)
+            && !kept.iter().any(|seen| seen.eq_ignore_ascii_case(&text))
+        {
+            kept.push(text);
+        }
+    }
+    kept
+}
+
+/// `20261220` or `2026-12-20` → `2026-12-20`; anything else is not a date.
+fn published_date(raw: &str) -> Option<String> {
+    let digits: String = raw.trim().chars().filter(|c| *c != '-').collect();
+    if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: u32 = digits[..4].parse().ok()?;
+    let month: u32 = digits[4..6].parse().ok()?;
+    let day: u32 = digits[6..].parse().ok()?;
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    (year >= 2005 && (1..=days).contains(&day)).then(|| format!("{year:04}-{month:02}-{day:02}"))
 }
 
 impl YoutubeVideo {
@@ -532,14 +700,27 @@ impl YoutubeVideo {
                 .filter(|text| !text.is_empty())
                 .map(|text| text.chars().take(5000).collect::<String>())
                 .filter(|text| !contains_private_locator(text)),
+            details: YoutubeVideoDetails::default(),
         })
     }
 
-    /// The full extractor may finish after the guest stream starts.
-    pub fn update_description(&mut self, full: Self) {
-        if self.page_url == full.page_url && full.description.is_some() {
+    /// Attach the watch page's other public facts.
+    #[must_use]
+    pub fn with_details(mut self, details: YoutubeVideoDetails) -> Self {
+        self.details = details.sanitized();
+        self
+    }
+
+    /// The full extractor may finish after the guest stream starts. Take what
+    /// it knows about the same page without erasing what is already shown.
+    pub fn update_details(&mut self, full: Self) {
+        if self.page_url != full.page_url {
+            return;
+        }
+        if full.description.is_some() {
             self.description = full.description;
         }
+        self.details.merge(full.details);
     }
 }
 
@@ -627,6 +808,19 @@ fn vod_player_clients_args(clients: &str) -> Vec<String> {
     ]
 }
 
+/// The client arguments of the first attempt of a paired managed VOD open.
+/// After a recent recovery it starts with the fallback set, and that set
+/// fetches its client configs: without them `web_embedded`, the only client
+/// left when YouTube bot-walls the rest, answers ERROR and the open fails with
+/// the bot wall (#1377). The primary `tv_samsung,tv` pair keeps the skip.
+fn paired_first_clients_args(recovery_first: bool) -> Vec<String> {
+    if recovery_first {
+        player_clients_args(FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS)
+    } else {
+        vod_player_clients_args(PRIMARY_PLAYER_CLIENTS)
+    }
+}
+
 #[must_use]
 pub fn is_managed_vod_target(url: &str, format: &str) -> bool {
     format == url_resolver::DEFAULT_YTDL_FORMAT
@@ -666,7 +860,11 @@ pub fn po_token_args(token: &PoToken, session_bound: bool) -> Vec<String> {
 }
 
 /// One cookie of the player's own web view store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` never prints [`Self::value`]: these are live account credentials,
+/// and anything that formats an error, a page or a protocol message with
+/// `{:?}` would otherwise copy them into a log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebCookie {
     pub name: String,
@@ -679,6 +877,25 @@ pub struct WebCookie {
     /// Unix seconds; `None` for a session cookie.
     #[serde(default)]
     pub expires: Option<i64>,
+}
+
+impl std::fmt::Debug for WebCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if self.value.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("WebCookie")
+            .field("name", &self.name)
+            .field("value", &value)
+            .field("domain", &self.domain)
+            .field("path", &self.path)
+            .field("secure", &self.secure)
+            .field("http_only", &self.http_only)
+            .field("expires", &self.expires)
+            .finish()
+    }
 }
 
 /// True for `youtube.com`, `google.com` and their subdomains.
@@ -711,21 +928,42 @@ fn writable_cookie(cookie: &WebCookie) -> bool {
 #[must_use]
 pub fn has_youtube_sign_in(cookies: &[WebCookie], now: u64) -> bool {
     cookies.iter().any(|cookie| {
-        writable_cookie(cookie)
-            && cookie.secure
+        live_secure_youtube_cookie(cookie, now)
             && matches!(
                 cookie.name.as_str(),
                 "SAPISID" | "__Secure-3PAPISID" | "LOGIN_INFO"
             )
-            && !cookie.value.is_empty()
-            && cookie
-                .expires
-                .is_none_or(|expiry| expiry > 0 && expiry as u64 > now)
-            && youtube_open::host_matches_domain(
-                &cookie.domain.trim_start_matches('.').to_ascii_lowercase(),
-                "youtube.com",
-            )
     })
+}
+
+fn live_secure_youtube_cookie(cookie: &WebCookie, now: u64) -> bool {
+    writable_cookie(cookie)
+        && cookie.secure
+        && !cookie.value.is_empty()
+        && cookie
+            .expires
+            .is_none_or(|expiry| expiry > 0 && expiry as u64 > now)
+        && youtube_open::host_matches_domain(
+            &cookie.domain.trim_start_matches('.').to_ascii_lowercase(),
+            "youtube.com",
+        )
+}
+
+/// The stricter sign-in check for signed account feeds (`/youtubei/v1/browse`).
+///
+/// YouTube clears `LOGIN_INFO` when it logs a session out but can leave a
+/// rotated `__Secure-3PAPISID` behind, so an `*APISID` cookie alone is a stale
+/// session. A browse session needs a live `LOGIN_INFO` and at least one of
+/// `SAPISID`, `__Secure-1PAPISID` or `__Secure-3PAPISID` (the rule yt-dlp's
+/// `is_authenticated` applies).
+#[must_use]
+pub fn has_youtube_browse_sign_in(cookies: &[WebCookie], now: u64) -> bool {
+    let live = |names: &[&str]| {
+        cookies.iter().any(|cookie| {
+            live_secure_youtube_cookie(cookie, now) && names.contains(&cookie.name.as_str())
+        })
+    };
+    live(&["LOGIN_INFO"]) && live(&["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"])
 }
 
 /// The Netscape cookies file `yt-dlp --cookies` reads, holding only the
@@ -1431,12 +1669,7 @@ pub fn public_vod_standby_key(
 ) -> url_resolver::StandbyKey {
     let mut combined = youtube_managed_base_args(true, false, cache_dir, true);
     combined.extend(js_runtime.iter().cloned());
-    let clients = if recovery_first {
-        FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS
-    } else {
-        PRIMARY_PLAYER_CLIENTS
-    };
-    combined.extend(vod_player_clients_args(clients));
+    combined.extend(paired_first_clients_args(recovery_first));
     let mut env = Vec::new();
     if let Some(dir) = js_cache_dir.filter(|dir| !dir.as_os_str().is_empty()) {
         env.push(("DENO_DIR".to_owned(), dir.as_os_str().to_owned()));
@@ -1716,15 +1949,7 @@ pub fn resolve_with_recovery(
                 started(step);
                 if paired {
                     recovery_set = material.recovery_first;
-                    run_with_standby(
-                        &vod_player_clients_args(if recovery_set {
-                            FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS
-                        } else {
-                            PRIMARY_PLAYER_CLIENTS
-                        }),
-                        step_timeout,
-                        true,
-                    )
+                    run_with_standby(&paired_first_clients_args(recovery_set), step_timeout, true)
                 } else if js_on_default {
                     run(&[], step_timeout)
                 } else {
@@ -1815,10 +2040,8 @@ pub fn resolve_with_recovery(
                                         .to_owned(),
                                 })
                             } else {
-                                run(
-                                    &["--cookies-from-browser".to_owned(), spec.to_owned()],
-                                    step_timeout,
-                                )
+                                let spec = expand_browser_spec(spec, user_config_home().as_deref());
+                                run(&["--cookies-from-browser".to_owned(), spec], step_timeout)
                             }
                         }
                         ExternalCookies::File(path) => match fs::read_to_string(path) {

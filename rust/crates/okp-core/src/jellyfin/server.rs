@@ -303,8 +303,9 @@ impl Server {
     }
 
     pub(super) fn image(&self, path: &str, backdrop: bool) -> Result<Vec<u8>, Failure> {
+        // A backdrop fills the Home band of a 2x display: 1920 wide is the band's own pixels.
         let (width, height) = if backdrop {
-            ("1024", "576")
+            ("1920", "1080")
         } else {
             ("380", "570")
         };
