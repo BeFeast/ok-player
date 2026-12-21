@@ -7,7 +7,8 @@
 # shown until that parent commits again. Each run starts a fresh headless
 # KWin (`kwin_wayland --virtual`), launches the player on a clip with the
 # client protocol trace on (WAYLAND_DEBUG=client), and asserts from the trace
-# that every subsurface the client added - mpv's included - was followed by a
+# that every nested subsurface (the embed parent and mpv's video tree under it)
+# was followed by a
 # commit of its parent. A run whose engine did not pick the DMA-BUF output is
 # a harness fault, not a pass.
 #

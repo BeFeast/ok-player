@@ -1,7 +1,10 @@
 """Per-run verdict for smoke-linux-cold-launch-video.sh (#771).
 
-Reads a WAYLAND_DEBUG=client trace and reports whether every subsurface the
-client added was followed by a commit of its parent. Adding a subsurface is
+Reads a WAYLAND_DEBUG=client trace and reports whether every nested
+subsurface the client added (one whose parent is itself a subsurface: the
+player's embed parent and mpv's video tree under it) was followed by a commit
+of its parent. The GTK toplevel is left out: its commits belong to GTK, and a
+headless compositor may never map it. Adding a subsurface is
 double-buffered on the parent: until the parent commits, the child (here,
 mpv's DMA-BUF video tree) is not shown, however many frames it attaches.
 
@@ -23,6 +26,7 @@ DMABUF_ATTACH = re.compile(r"-> zwp_linux_buffer_params_v1#\d+\.(create_immed|cr
 
 def verdict(lines):
     pending = {}
+    children = set()
     subsurfaces = 0
     dmabuf_selected = False
     dmabuf_buffers = 0
@@ -33,9 +37,11 @@ def verdict(lines):
             dmabuf_buffers += 1
         match = GET_SUBSURFACE.search(line)
         if match:
-            subsurface, _child, parent = match.groups()
-            pending[subsurface] = parent
-            subsurfaces += 1
+            subsurface, child, parent = match.groups()
+            children.add(child)
+            if parent in children:
+                pending[subsurface] = parent
+                subsurfaces += 1
             continue
         match = SUBSURFACE_DESTROY.search(line)
         if match:
