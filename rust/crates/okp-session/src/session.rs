@@ -4499,6 +4499,22 @@ impl State {
                 self.chapter_frames.reset(metadata.storyboard);
                 self.queue.push_once(Event::ChapterFramesChanged {});
             }
+            // A guest start may play before the full reply brings the
+            // storyboard (#1357).
+            if !self.history.is_private()
+                && !self.playlist.is_guest()
+                && !metadata.is_live
+                && metadata.storyboard_timeline.is_some()
+                && !self.preview_worker.has_storyboard()
+            {
+                let (generation, changed) = self
+                    .preview_worker
+                    .set_stream_storyboard(metadata.storyboard_timeline.clone());
+                if changed {
+                    self.preview_source_generation = generation;
+                    self.queue.push_once(Event::SeekDetailsChanged {});
+                }
+            }
             if !metadata.chapters.is_empty() {
                 engine.apply_resolved_chapters(&metadata.chapters);
             }
@@ -4607,7 +4623,8 @@ impl State {
                         .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
                     self.chapter_frames.reset(resolved.storyboard.clone());
                     // #1357: a public stream's storyboard feeds the hover preview.
-                    if !resolved.is_live && !completion.signed_in {
+                    // Storyboard sheets are public images; a signed-in start keeps them.
+                    if !resolved.is_live {
                         let (generation, changed) = self
                             .preview_worker
                             .set_stream_storyboard(resolved.storyboard_timeline.clone());
