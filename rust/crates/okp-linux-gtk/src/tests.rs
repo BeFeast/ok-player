@@ -8062,7 +8062,13 @@ fn apply_endfile_error_marks_current_source_failed() {
         ..PlayerState::default()
     }));
 
-    apply_endfile_error(&state, 412, Some("https://example.com/live.m3u8"), &[]);
+    apply_endfile_error(
+        &state,
+        412,
+        None,
+        Some("https://example.com/live.m3u8"),
+        &[],
+    );
 
     let state = state.borrow();
     assert_eq!(
@@ -8094,6 +8100,7 @@ fn codec_failure_reported_at_eof_stays_on_the_failed_source() {
 
     assert!(apply_endfile_eof_diagnostic(
         &state,
+        None,
         Some("/media/movie.mkv"),
         &["[ffmpeg/video] Decoder not found for codec hevc".to_owned()],
     ));
@@ -8126,6 +8133,7 @@ fn runtime_decoder_message_does_not_fail_the_playing_source() {
 
     let notice = runtime_decoder_notice(
         &state,
+        None,
         path.to_str(),
         &["vd: Failed to initialize a decoder for codec h264".to_owned()],
     )
@@ -8158,6 +8166,7 @@ fn the_same_decoder_message_is_still_fatal_at_end_of_file() {
 
     assert!(apply_endfile_eof_diagnostic(
         &state,
+        None,
         path.to_str(),
         &["vd: Failed to initialize a decoder for codec h264".to_owned()],
     ));
@@ -8193,6 +8202,7 @@ fn runtime_decoder_message_for_a_superseded_source_is_dropped() {
     assert!(
         runtime_decoder_notice(
             &state,
+            None,
             Some("/media/source-a.mkv"),
             &["vd: Failed to initialize a decoder for codec h264".to_owned()],
         )
@@ -8222,6 +8232,7 @@ fn runtime_message_without_a_decoder_problem_is_not_reported() {
     assert!(
         runtime_decoder_notice(
             &state,
+            None,
             Some("/media/movie.mkv"),
             &["ao/pipewire: underrun recovered".to_owned()],
         )
@@ -8243,6 +8254,7 @@ fn benign_eof_keeps_the_normal_playlist_path_available() {
 
     assert!(!apply_endfile_eof_diagnostic(
         &state,
+        None,
         Some("/media/movie.mkv"),
         &["cplayer: finished playback".to_owned()],
     ));
@@ -8263,6 +8275,7 @@ fn decoder_diagnostic_markers_distinguish_runtime_notice_from_fatal_verdicts() {
 
     let (diagnostic, notice_marker) = runtime_decoder_notice_with_marker(
         &state,
+        None,
         path.to_str(),
         &["vd: Failed to initialize a decoder for codec h264".to_owned()],
     )
@@ -8281,6 +8294,7 @@ fn decoder_diagnostic_markers_distinguish_runtime_notice_from_fatal_verdicts() {
     assert!(
         runtime_decoder_notice_with_marker(
             &state,
+            None,
             path.to_str(),
             &["vd: Could not open codec. (hwdec=vaapi-copy)".to_owned()],
         )
@@ -8289,6 +8303,7 @@ fn decoder_diagnostic_markers_distinguish_runtime_notice_from_fatal_verdicts() {
     assert!(
         runtime_decoder_notice_with_marker(
             &state,
+            None,
             Some("/media/older.mp4"),
             &["vd: Failed to initialize a decoder for codec h264".to_owned()],
         )
@@ -8299,6 +8314,7 @@ fn decoder_diagnostic_markers_distinguish_runtime_notice_from_fatal_verdicts() {
     assert!(
         apply_endfile_eof_diagnostic_with_marker(
             &state,
+            None,
             Some("/media/older.mp4"),
             &["vd: Failed to initialize a decoder for codec h264".to_owned()],
         )
@@ -8312,6 +8328,7 @@ fn decoder_diagnostic_markers_distinguish_runtime_notice_from_fatal_verdicts() {
     // Confirmed EOF codec failure emits a fatal marker and marks the source failed.
     let eof_marker = apply_endfile_eof_diagnostic_with_marker(
         &state,
+        None,
         path.to_str(),
         &["vd: Failed to initialize a decoder for codec h264".to_owned()],
     )
@@ -8334,6 +8351,7 @@ fn decoder_diagnostic_markers_distinguish_runtime_notice_from_fatal_verdicts() {
     let err_marker = apply_endfile_error_with_marker(
         &err_state,
         -13,
+        None,
         path.to_str(),
         &["[ffmpeg/video] Decoder not found for codec hevc".to_owned()],
     )
@@ -8352,6 +8370,7 @@ fn decoder_diagnostic_markers_distinguish_runtime_notice_from_fatal_verdicts() {
         apply_endfile_error_with_marker(
             &non_codec_state,
             -13,
+            None,
             Some("https://example.com/missing.m3u8"),
             &["stream: HTTP error 404".to_owned()],
         )
@@ -8415,7 +8434,7 @@ fn eof_without_a_history_row_still_reports_the_completion() {
         ..PlayerState::default()
     }));
 
-    finish_current_progress(&state, Some("/media/short-clip.mkv"), Some(7.5));
+    finish_current_progress(&state, None, Some("/media/short-clip.mkv"), Some(7.5));
 
     assert_eq!(
         events.borrow().as_slice(),
@@ -8467,7 +8486,7 @@ fn eof_without_a_history_row_or_a_usable_duration_stays_silent() {
             ..PlayerState::default()
         }));
 
-        finish_current_progress(&state, Some("/media/short-clip.mkv"), ended_duration);
+        finish_current_progress(&state, None, Some("/media/short-clip.mkv"), ended_duration);
 
         assert!(events.borrow().is_empty());
         assert!(
@@ -8505,7 +8524,7 @@ fn youtube_url_eof_marks_history_finished_and_respects_private_session() {
     }
     history_media_loaded(&state);
 
-    finish_current_progress(&state, Some("okpyt://stream-1"), Some(120.0));
+    finish_current_progress(&state, None, Some("okpyt://stream-1"), Some(120.0));
 
     assert!(
         state.borrow().history.search("").iter().any(|entry| {
@@ -8548,7 +8567,7 @@ fn youtube_url_eof_marks_history_finished_and_respects_private_session() {
     }
     history_media_loaded(&private_state);
 
-    finish_current_progress(&private_state, Some("okpyt://stream-2"), Some(120.0));
+    finish_current_progress(&private_state, None, Some("okpyt://stream-2"), Some(120.0));
 
     assert!(
         !private_state
@@ -9301,7 +9320,7 @@ fn apply_endfile_error_marks_current_local_source_failed() {
         ..PlayerState::default()
     }));
 
-    apply_endfile_error(&state, 7, Some("/media/movie.mkv"), &[]);
+    apply_endfile_error(&state, 7, None, Some("/media/movie.mkv"), &[]);
 
     let state = state.borrow();
     assert_eq!(
@@ -9335,7 +9354,7 @@ fn apply_endfile_error_drops_stale_error_for_a_superseded_source() {
         ..PlayerState::default()
     }));
 
-    apply_endfile_error(&state, 412, Some("https://example.com/a.m3u8"), &[]);
+    apply_endfile_error(&state, 412, None, Some("https://example.com/a.m3u8"), &[]);
 
     let state = state.borrow();
     // The surface stays Loading for B and B's retry URL is untouched, so B's own
@@ -9363,7 +9382,7 @@ fn apply_endfile_error_drops_ended_path_when_no_source_is_current() {
         ..PlayerState::default()
     }));
 
-    apply_endfile_error(&state, 7, Some("/media/movie.mkv"), &[]);
+    apply_endfile_error(&state, 7, None, Some("/media/movie.mkv"), &[]);
 
     let state = state.borrow();
     assert_eq!(state.media_load_state, network_media::MediaLoadState::Idle);
@@ -9381,7 +9400,7 @@ fn apply_endfile_error_drops_missing_ended_path_when_no_source_is_current() {
         ..PlayerState::default()
     }));
 
-    apply_endfile_error(&state, 7, None, &[]);
+    apply_endfile_error(&state, 7, None, None, &[]);
 
     let state = state.borrow();
     assert_eq!(state.media_load_state, network_media::MediaLoadState::Idle);
@@ -9400,7 +9419,7 @@ fn apply_endfile_error_falls_back_to_applying_when_path_is_missing() {
         ..PlayerState::default()
     }));
 
-    apply_endfile_error(&state, 412, None, &[]);
+    apply_endfile_error(&state, 412, None, None, &[]);
 
     let state = state.borrow();
     assert_eq!(
@@ -9419,6 +9438,194 @@ fn apply_endfile_error_falls_back_to_applying_when_path_is_missing() {
             .as_ref()
             .map(|diagnostic| diagnostic.detail.as_str()),
         Some("libmpv error 412")
+    );
+}
+
+#[test]
+fn pathless_endfile_from_superseded_source_does_not_credit_current_source() {
+    let root = tempfile::tempdir().expect("temporary history directory");
+    let history_path = root.path().join("history.json");
+    let source_a = root.path().join("a.mkv");
+    let source_b = root.path().join("b.mkv");
+    fs::write(&source_a, []).expect("source a placeholder");
+    fs::write(&source_b, []).expect("source b placeholder");
+    let item_b = PlaylistItem::Local(source_b.clone());
+    let progress_events = Rc::new(RefCell::new(Vec::new()));
+
+    let state = Rc::new(RefCell::new(PlayerState {
+        history: history::HistoryStore::open_test(history_path),
+        progress_reporter: progress_report::ProgressReporter::new(RecordingProgressSink(
+            progress_events.clone(),
+        )),
+        ..PlayerState::default()
+    }));
+
+    // Give B an existing resume point in History before the switch.
+    remember_loaded_media_source(&state, source_b.clone());
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
+    record_progress_sample(
+        &mut state.borrow_mut(),
+        &item_b,
+        &PlaybackState {
+            time_pos: Some(45.0),
+            duration: Some(300.0),
+            ..PlaybackState::default()
+        },
+        history::PlaybackPreferences::default(),
+        false,
+        okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+    );
+    progress_events.borrow_mut().clear();
+    assert_eq!(
+        state.borrow().history.resume_position_for_source(&item_b),
+        Some(45.0)
+    );
+
+    // Open A (entry 1), then switch to B (entry 2) while A's pathless EndFile /
+    // DecoderWarning is still queued.
+    remember_loaded_media_source(&state, source_a);
+    state.borrow_mut().current_engine_entry = Some(1);
+    remember_loaded_media_source(&state, source_b);
+    state.borrow_mut().current_engine_entry = Some(2);
+    assert_eq!(
+        state.borrow().media_load_state,
+        network_media::MediaLoadState::Loading
+    );
+    assert!(is_stale_engine_entry(&state, Some(1)));
+
+    // Drain A's pathless EOF completion, EOF codec failure, error, and decoder
+    // warning against B while B is Loading.
+    let codec_messages = vec![
+        "Failed to initialize a decoder for codec 'hevc'.".to_owned(),
+        "Video: no video".to_owned(),
+    ];
+    finish_current_progress(&state, Some(1), None, Some(120.0));
+    let eof_failed = apply_endfile_eof_diagnostic(&state, Some(1), None, &codec_messages);
+    apply_endfile_error(&state, -13, Some(1), None, &[]);
+    let notice = runtime_decoder_notice(&state, Some(1), None, &codec_messages);
+
+    assert!(
+        !eof_failed,
+        "stale pathless EndFile EOF codec failure from A must not fail B"
+    );
+    assert_eq!(
+        state.borrow().history.resume_position_for_source(&item_b),
+        Some(45.0),
+        "stale pathless EndFile from A must not erase B's resume point"
+    );
+    assert!(
+        progress_events.borrow().is_empty(),
+        "stale pathless EndFile from A must not report completion for B"
+    );
+    assert_eq!(
+        state.borrow().media_load_state,
+        network_media::MediaLoadState::Loading,
+        "stale pathless EndFile::Error from A must not fail B"
+    );
+    assert!(
+        state.borrow().last_load_diagnostic.is_none(),
+        "stale pathless EndFile::Error from A must not attach a diagnostic to B"
+    );
+    assert!(
+        notice.is_none(),
+        "stale pathless DecoderWarning from A must not surface against B"
+    );
+
+    // Even after B finishes loading and History actively follows B, a late
+    // pathless EndFile from A (entry 1) must still not erase B's resume point.
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
+    finish_current_progress(&state, Some(1), None, Some(120.0));
+    assert_eq!(
+        state.borrow().history.resume_position_for_source(&item_b),
+        Some(45.0),
+        "stale pathless EndFile from A must not erase B's resume point after B is Playing"
+    );
+    assert!(
+        progress_events.borrow().is_empty(),
+        "stale pathless EndFile from A must not emit completion for B after B is Playing"
+    );
+}
+
+#[test]
+fn pathless_endfile_for_current_source_is_handled_normally() {
+    let root = tempfile::tempdir().expect("temporary history directory");
+    let history_path = root.path().join("history.json");
+    let source_b = root.path().join("b.mkv");
+    fs::write(&source_b, []).expect("source b placeholder");
+    let item_b = PlaylistItem::Local(source_b.clone());
+    let progress_events = Rc::new(RefCell::new(Vec::new()));
+
+    let state = Rc::new(RefCell::new(PlayerState {
+        history: history::HistoryStore::open_test(history_path),
+        progress_reporter: progress_report::ProgressReporter::new(RecordingProgressSink(
+            progress_events.clone(),
+        )),
+        ..PlayerState::default()
+    }));
+
+    remember_loaded_media_source(&state, source_b.clone());
+    state.borrow_mut().current_engine_entry = Some(2);
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
+    record_progress_sample(
+        &mut state.borrow_mut(),
+        &item_b,
+        &PlaybackState {
+            time_pos: Some(45.0),
+            duration: Some(300.0),
+            ..PlaybackState::default()
+        },
+        history::PlaybackPreferences::default(),
+        false,
+        okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+    );
+    progress_events.borrow_mut().clear();
+
+    assert!(!is_stale_engine_entry(&state, Some(2)));
+
+    // Negative control: genuine pathless events for the active entry (2) still apply.
+    let codec_messages = vec![
+        "Failed to initialize a decoder for codec 'hevc'.".to_owned(),
+        "Video: no video".to_owned(),
+    ];
+    let notice = runtime_decoder_notice(&state, Some(2), None, &codec_messages);
+    assert!(
+        notice.is_some(),
+        "genuine pathless DecoderWarning for current entry must still surface"
+    );
+
+    finish_current_progress(&state, Some(2), None, Some(300.0));
+    assert!(
+        state
+            .borrow()
+            .history
+            .resume_position_for_source(&item_b)
+            .is_none(),
+        "genuine pathless EndFile EOF for current entry must finish B's resume point"
+    );
+    assert!(
+        progress_events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, progress_report::ProgressEvent::Watched(_))),
+        "genuine pathless EndFile EOF for current entry must emit Watched"
+    );
+
+    apply_endfile_error(&state, -13, Some(2), None, &[]);
+    assert_eq!(
+        state.borrow().media_load_state,
+        network_media::MediaLoadState::Failed,
+        "genuine pathless EndFile::Error for current entry must fail B"
+    );
+    assert_eq!(
+        state
+            .borrow()
+            .last_load_diagnostic
+            .as_ref()
+            .map(|diagnostic| diagnostic.detail.as_str()),
+        Some("libmpv error -13")
     );
 }
 

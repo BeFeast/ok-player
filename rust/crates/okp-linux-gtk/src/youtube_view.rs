@@ -1000,7 +1000,7 @@ mod tests {
             surface.set_has_media(true);
             settle_main_loop(5);
 
-            finish_current_progress(&state, Some(&url1), Some(120.0));
+            finish_current_progress(&state, None, Some(&url1), Some(120.0));
             clear_loaded_media_state(&state);
             surface.refresh_when_stale(&window, &state, toast.clone());
             surface.set_has_media(false);
@@ -1052,7 +1052,7 @@ mod tests {
                 );
             }
             history_media_loaded(&state);
-            finish_current_progress(&state, Some(&url2), Some(90.0));
+            finish_current_progress(&state, None, Some(&url2), Some(90.0));
             clear_loaded_media_state(&state);
             settle_main_loop(5);
             let visible_ids: Vec<String> = view
@@ -1108,7 +1108,7 @@ mod tests {
                 );
             }
             history_media_loaded(&state);
-            finish_current_progress(&state, Some(&url3), Some(60.0));
+            finish_current_progress(&state, None, Some(&url3), Some(60.0));
             clear_loaded_media_state(&state);
             assert!(
                 !state

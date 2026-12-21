@@ -2115,14 +2115,20 @@ impl Mpv {
     }
 
     pub fn load_file(&self, path: &Path) -> Result<(), MpvError> {
+        self.load_file_entry(path).map(|_| ())
+    }
+
+    /// Replace the current media with the local file at `path` and return the
+    /// playlist entry id libmpv assigned to it, when available, to match
+    /// against [`EntryEvent::playlist_entry_id`].
+    pub fn load_file_entry(&self, path: &Path) -> Result<Option<i64>, MpvError> {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load();
         }
         let command = CString::new("loadfile")?;
         let path = path_to_cstring(path)?;
         let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
-
-        check(unsafe { ffi::mpv_command(self.handle.as_ptr(), args.as_ptr()) })
+        self.loadfile_command_entry(&args)
     }
 
     pub fn load_url(&self, url: &str) -> Result<(), MpvError> {
@@ -2162,6 +2168,10 @@ impl Mpv {
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let (_c_args, ptrs) = command_args(&args)?;
+        self.loadfile_command_entry(&ptrs)
+    }
+
+    fn loadfile_command_entry(&self, ptrs: &[*const c_char]) -> Result<Option<i64>, MpvError> {
         let mut result = ffi::mpv_node {
             value: ffi::mpv_node_value { int64: 0 },
             format: ffi::MPV_FORMAT_NONE,
@@ -2171,7 +2181,13 @@ impl Mpv {
         // only in that case.
         let entry = unsafe { node_map_int64(&result, "playlist_entry_id") };
         unsafe { ffi::mpv_free_node_contents(&mut result) };
-        Ok(entry.filter(|id| *id > 0))
+        Ok(entry.filter(|id| *id > 0).or_else(|| {
+            self.reader()
+                .get_i64("playlist/0/id")
+                .ok()
+                .flatten()
+                .filter(|id| *id > 0)
+        }))
     }
 
     pub fn add_subtitle_file(&self, path: &Path) -> Result<(), MpvError> {
@@ -4576,6 +4592,82 @@ mod tests {
             "1\n00:00:00,000 --> 00:00:02,000\nSRT SIDECAR\n",
             "subrip",
         );
+    }
+
+    #[test]
+    fn load_file_entry_stamps_distinct_entry_ids_on_endfile() {
+        if !enter_real_mpv_case(
+            "load-file-entry-id",
+            "player::tests::load_file_entry_stamps_distinct_entry_ids_on_endfile",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-entry-id");
+        let clip_a = root.path().join("a.avi");
+        let clip_b = root.path().join("b.avi");
+        write_codec_neutral_media_fixture(&clip_a);
+        write_codec_neutral_media_fixture(&clip_b);
+
+        let options = vec![
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+        mpv.start_event_pump_without_audio_devices();
+
+        let entry_a = mpv
+            .load_file_entry(&clip_a)
+            .expect("load_file_entry for clip A should succeed")
+            .expect("libmpv should assign a playlist_entry_id for clip A");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut loaded_a = false;
+        while !loaded_a {
+            for event in mpv.take_lifecycle_events_with_entries() {
+                if matches!(event.event, MpvEvent::FileLoaded { .. })
+                    && event.playlist_entry_id == Some(entry_a)
+                {
+                    loaded_a = true;
+                }
+            }
+            if !loaded_a {
+                assert!(Instant::now() < deadline, "clip A failed to load");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let entry_b = mpv
+            .load_file_entry(&clip_b)
+            .expect("load_file_entry for clip B should succeed")
+            .expect("libmpv should assign a playlist_entry_id for clip B");
+        assert!(
+            entry_b > entry_a,
+            "second load must receive a higher playlist_entry_id ({entry_b} > {entry_a})"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_end_a = false;
+        let mut saw_load_b = false;
+        while !(saw_end_a && saw_load_b) {
+            for event in mpv.take_lifecycle_events_with_entries() {
+                match event.event {
+                    MpvEvent::EndFile { .. } if event.playlist_entry_id == Some(entry_a) => {
+                        saw_end_a = true;
+                    }
+                    MpvEvent::FileLoaded { .. } if event.playlist_entry_id == Some(entry_b) => {
+                        saw_load_b = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !(saw_end_a && saw_load_b) {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected EndFile for A ({saw_end_a}) and FileLoaded for B ({saw_load_b})"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     #[test]
