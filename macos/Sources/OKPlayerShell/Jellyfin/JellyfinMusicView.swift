@@ -71,6 +71,7 @@ private struct MusicGrid: View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundStyle(PaletteRole.textMuted.swiftUI)
             TextField("Search albums and artists", text: $search).textFieldStyle(.plain)
+                .browserFindTarget(.jellyfin)
                 .accessibilityLabel("Search albums and artists")
             if !search.isEmpty {
                 Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }

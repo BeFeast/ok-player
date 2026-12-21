@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Observation
 import SwiftUI
 
@@ -123,6 +124,8 @@ final class BrowserChrome {
     }
     let saved = SavedPlaylistsModel()
     @ObservationIgnored var saveQueue: () -> Void = {}
+    let findRequests = PassthroughSubject<BrowserFindRequest, Never>()
+    @ObservationIgnored weak var historyField: NSTextField?
     var searching = false
     var searchText = ""
     var searchView: AnyView?
@@ -767,7 +770,12 @@ extension PlayerApp {
             } else { closeMedia() }
         }
         browser.chrome.find = { [weak self] in MainActor.assumeIsolated { self?.showUnifiedSearch() } }
-        windowBehaviour?.window.onFind = browser.chrome.find
+        if let window = windowBehaviour?.window {
+            window.onFind = { [weak window, weak chrome = browser.chrome] in
+                guard let window else { return }
+                MainActor.assumeIsolated { chrome?.findInPage(in: window) }
+            }
+        }
         windowBehaviour?.window.onBrowserEscape = { [weak self] in
             guard let self else { return }
             if browser.nowPlaying.showingDetail || browser.nowPlaying.showingQueue {

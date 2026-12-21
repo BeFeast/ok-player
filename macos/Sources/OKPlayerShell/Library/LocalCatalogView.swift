@@ -44,6 +44,7 @@ struct LocalCatalogView: View {
             HStack(spacing: 12) {
                 TextField("Find a title or file", text: $catalog.query)
                     .textFieldStyle(.roundedBorder)
+                    .browserFindTarget(.local)
                     .accessibilityLabel("Search videos on this Mac")
                     .accessibilityIdentifier("catalog.search")
                 Button(action: catalog.refresh) { Image(systemName: "arrow.clockwise") }
