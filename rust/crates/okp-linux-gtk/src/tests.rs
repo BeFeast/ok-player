@@ -11956,6 +11956,58 @@ impl Drop for AppStylesheet {
     }
 }
 
+/// GTK drops a declaration it cannot parse and only logs a warning, so a web-only property
+/// name silently loses its rule.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn gtk_accepts_every_declaration_of_the_app_stylesheet() {
+    on_gtk_thread(|| {
+        let provider = gtk::CssProvider::new();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&errors);
+        provider.connect_parsing_error(move |_, section, error| {
+            seen.borrow_mut().push(format!("{section}: {error}"));
+        });
+        provider.load_from_data(&css::stylesheet());
+        assert!(errors.borrow().is_empty(), "{:#?}", errors.borrow());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_top_bar_pills_keep_a_gap_from_each_other_and_from_the_window_buttons() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let window = gtk::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(200)
+            .build();
+        let chrome = build_player_window_chrome(&window, Rc::new(StatusToast::new()));
+        chrome.xray_button.set_visible(true);
+        window.set_child(Some(chrome.widget()));
+        window.present();
+        settle_main_loop(20);
+        let edges = |widget: &gtk::Widget| {
+            let bounds = widget.compute_bounds(&chrome.bar).expect("laid out");
+            (bounds.x(), bounds.x() + bounds.width())
+        };
+        let xray = edges(chrome.xray_button.upcast_ref());
+        let feedback = edges(chrome.feedback_button.upcast_ref());
+        let controls = edges(chrome.controls.upcast_ref());
+        assert_eq!(
+            feedback.0 - xray.1,
+            6.0,
+            "xray {xray:?} feedback {feedback:?}"
+        );
+        assert_eq!(
+            controls.0 - feedback.1,
+            6.0,
+            "feedback {feedback:?} window buttons {controls:?}"
+        );
+        window.close();
+    });
+}
+
 /// The icon and text a flat menu action shows: (icon name, label text, icon drawn).
 fn menu_action_parts(button: &gtk::Button) -> (Option<String>, Option<String>, bool) {
     let image = find_descendant::<gtk::Image>(button.upcast_ref());

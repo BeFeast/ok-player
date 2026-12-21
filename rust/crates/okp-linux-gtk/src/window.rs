@@ -2027,6 +2027,7 @@ pub(crate) fn build_player_window_chrome(
     xray_button.add_css_class("okp-top-chrome-motion");
     xray_button.set_has_frame(false);
     xray_button.set_valign(gtk::Align::Center);
+    xray_button.set_margin_end(6);
     xray_button.set_tooltip_text(Some("X-Ray: Cast & Scenes (Ctrl+Shift+J)"));
     xray_button.set_visible(false);
     bar.append(&xray_button);
@@ -2036,6 +2037,7 @@ pub(crate) fn build_player_window_chrome(
     feedback_button.add_css_class("okp-top-chrome-motion");
     feedback_button.set_has_frame(false);
     feedback_button.set_valign(gtk::Align::Center);
+    feedback_button.set_margin_end(6);
     feedback_button.set_tooltip_text(Some("Send Feedback (Ctrl+Shift+B)"));
     bar.append(&feedback_button);
 
