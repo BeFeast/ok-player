@@ -49,6 +49,30 @@ final class PlayerWindowFrameTests: XCTestCase {
         third.window.close()
     }
 
+    func testClosingVideoBeforeQuitDoesNotUndoTheLastManualResize() {
+        let player = controller()
+        defer { player.window.close() }
+        let home = player.window.frame
+        player.sessionChanged(SessionSnapshot(status: .playing, source: MediaSource(kind: .local, location: "film.mp4"),
+                                               video: VideoGeometry(width: 1920, height: 1080, displayAspect: 16 / 9)))
+        player.window.setFrame(chosen, display: false)
+        player.windowDidEndLiveResize()
+        player.sessionChanged(SessionSnapshot())
+        XCTAssertEqual(player.window.frame, home)
+        player.saveIdleWindowFrame(privateSession: false)
+        let reopened = controller()
+        XCTAssertEqual(reopened.window.frame, chosen)
+        reopened.window.close()
+
+        player.window.setFrame(home, display: false)
+        player.windowDidEndLiveResize()
+        player.window.setFrameOrigin(CGPoint(x: 40, y: 60))
+        player.saveIdleWindowFrame(privateSession: false)
+        let afterHomeResize = controller()
+        XCTAssertEqual(afterHomeResize.window.frame, player.window.frame)
+        afterHomeResize.window.close()
+    }
+
     func testTransientPresentationsAndPrivateResizeDoNotReplaceNormalSize() {
         let player = controller()
         defer { player.window.close() }
