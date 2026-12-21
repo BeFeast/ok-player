@@ -34,7 +34,7 @@ use crate::protocol::{
     Command, RejectReason, SeekMode, SeekPrecision, SessionSnapshot, SourceKind, Status,
 };
 use crate::tracks::SUBTITLE_SCALE_STEP;
-use crate::transport::audio_muted;
+use crate::transport::{audio_muted, stepped_speed};
 
 /// Seconds the seek keys jump, as in the GTK shell.
 const SEEK_STEP_SECONDS: f64 = 5.0;
@@ -214,6 +214,8 @@ const KEYBOARD_COMMANDS: &[(ShortcutAction, CommandGroup)] = &[
     ),
     (ShortcutAction::EscapeFullscreen, CommandGroup::ViewWindow),
     (ShortcutAction::ShowCommands, CommandGroup::ViewWindow),
+    (ShortcutAction::SpeedUp, CommandGroup::PlaybackNavigation),
+    (ShortcutAction::SpeedDown, CommandGroup::PlaybackNavigation),
 ];
 
 /// The commands the session runs itself; see [`session_command`].
@@ -236,6 +238,8 @@ pub(crate) const SESSION_COMMANDS: &[&str] = &[
 pub(crate) enum Invocation {
     /// Dispatch this session command.
     Run(Command),
+    /// The current speed already sits at the requested end of the menu.
+    NoOp,
     Geometry(VideoGeometryAction),
     /// The shell carries the command out.
     Perform,
@@ -365,9 +369,7 @@ impl CommandRegistry {
             });
         let keyboard = KEYBOARD_COMMANDS
             .iter()
-            .filter(|&&(action, _)| {
-                action != ShortcutAction::ShowCommands || self.platform == Platform::MacOs
-            })
+            .filter(|&&(action, _)| shortcut_actions_on(self.platform).any(|a| a == action))
             .map(|&(action, group)| {
                 let (enabled, checked) = keyboard_state(action, &context, snapshot);
                 RegistryCommand {
@@ -611,6 +613,18 @@ impl CommandRegistry {
         {
             return Invocation::Geometry(action);
         }
+        if matches!(id, "speed-up" | "speed-down") {
+            // SetSpeed itself is engine-global. The keyboard commands, like
+            // the speed menu, only apply to playing or paused media.
+            if !matches!(snapshot.status, Status::Playing | Status::Paused) {
+                let reason = RejectReason::NoActiveMedia;
+                return Invocation::Refuse(reason, reason.describe().to_owned());
+            }
+            return match stepped_speed(snapshot.speed, id == "speed-up") {
+                Some(speed) => Invocation::Run(Command::SetSpeed { speed }),
+                None => Invocation::NoOp,
+            };
+        }
         match session_command(id, snapshot) {
             Some(command) => Invocation::Run(command),
             None => Invocation::Perform,
@@ -619,7 +633,8 @@ impl CommandRegistry {
 
     fn is_available(&self, id: &str) -> bool {
         SESSION_COMMANDS.contains(&id)
-            || (self.platform == Platform::MacOs && geometry_command(id).is_some())
+            || (self.platform == Platform::MacOs
+                && (matches!(id, "speed-up" | "speed-down") || geometry_command(id).is_some()))
             || self.shell_commands.iter().any(|shell| shell == id)
     }
 }
@@ -678,6 +693,8 @@ fn session_command_enabled(id: &str, status: Status) -> Option<bool> {
         "play-pause"
         | "seek-back"
         | "seek-forward"
+        | "speed-up"
+        | "speed-down"
         | "subtitle-delay-forward"
         | "subtitle-delay-back"
         | "subtitle-size-down"
@@ -915,6 +932,20 @@ mod tests {
     }
 
     #[test]
+    fn speed_commands_are_exclusive_to_the_macos_registry() {
+        let linux = registry(Platform::Linux, &[]);
+        let snapshot = playing(SourceKind::Local, "/media/film.mkv");
+        let rows = linux.resolve(&snapshot, WindowState::default(), 1);
+        for id in ["speed-up", "speed-down"] {
+            assert!(!rows.iter().any(|row| row.id == id));
+            assert!(matches!(
+                linux.invocation(id, &snapshot),
+                Invocation::Refuse(RejectReason::UnknownCommand, _)
+            ));
+        }
+    }
+
+    #[test]
     fn held_keys_repeat_only_the_steps() {
         let registry = registry(Platform::MacOs, &[]);
         let repeating = registry.repeating_shortcuts();
@@ -948,6 +979,8 @@ mod tests {
             "play-pause",
             "seek-back",
             "seek-forward",
+            "speed-up",
+            "speed-down",
             "subtitle-delay-forward",
             "subtitle-delay-back",
         ];
@@ -1224,6 +1257,8 @@ mod tests {
                 "subtitle-delay-back",
                 "subtitle-size-down",
                 "subtitle-size-up",
+                "speed-up",
+                "speed-down",
             ]
         );
 

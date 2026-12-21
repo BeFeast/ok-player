@@ -28,13 +28,56 @@ use std::time::Instant;
 use okp_core::history::{HistoryOpenIntent, HistoryWriteResult, Preferences};
 use okp_core::player::PlaybackStatus;
 use okp_core::playlist::PlaylistItem;
+use okp_mpv::Mpv;
 
 use super::{
-    EngineReport, Followed, HistoryAction, HistoryEvent, HistoryRetention, HistoryStore,
-    SessionHistory, Writer,
+    EngineReport, FileChoices, Followed, HistoryAction, HistoryEvent, HistoryRetention,
+    HistoryStore, SessionHistory, Writer,
 };
 use crate::coalesce::Coalescer;
 use crate::protocol::Event;
+
+/// Apply remembered per-file choices for a shell driving libmpv directly.
+/// Volume belongs to the shell's global playback settings.
+pub fn apply_mpv_file_choices(
+    mpv: &Mpv,
+    preferences: &Preferences,
+    video_available: bool,
+) -> Result<(), okp_mpv::MpvError> {
+    let tracks = mpv.observed_tracks();
+    let preferences = FileChoices::for_loaded_file(preferences, |kind, id| {
+        tracks
+            .iter()
+            .any(|track| track.kind == kind && track.id == id)
+    });
+
+    if let Some(selection) = preferences.audio {
+        mpv.select_audio(selection)?;
+    }
+    if let Some(selection) = preferences.subtitle {
+        mpv.select_subtitle(selection)?;
+    }
+    if let Some(selection) = preferences.secondary_subtitle {
+        mpv.select_secondary_subtitle(selection)?;
+    }
+    if let Some(delay) = preferences.subtitle_delay {
+        mpv.set_subtitle_delay(delay)?;
+    }
+    if let Some(scale) = preferences.subtitle_scale {
+        mpv.set_subtitle_scale(scale)?;
+    }
+    if let Some(delay) = preferences.audio_delay {
+        mpv.set_audio_delay(delay)?;
+    }
+    if let Some(speed) = preferences.speed {
+        mpv.set_speed(speed)?;
+    }
+    if video_available && let Some(geometry) = preferences.video_geometry {
+        mpv.apply_video_geometry(geometry)?;
+    }
+
+    Ok(())
+}
 
 /// The history of one shell process; see the module documentation.
 pub struct ShellHistory {
@@ -108,6 +151,14 @@ impl ShellHistory {
         self.status = PlaybackStatus::Opening;
         self.observed_choices = None;
         let _ = self.history.open_dispatched(source, loaded, intent);
+    }
+
+    /// The choices to reapply for Repeat One. The shell replays from the start.
+    pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<Preferences> {
+        self.history
+            .store
+            .restore_for_open(source, self.history.private_session, false)
+            .choices
     }
 
     /// Report what the engine shows of the media the history follows: the load

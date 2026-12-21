@@ -1,0 +1,381 @@
+//! On-demand credits for an open Direct Play reader. This worker never
+//! opens the handoff, reads video bytes or shares a lock with Trickplay.
+
+use super::{Failure, Server, Visibility, field};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use uuid::Uuid;
+
+const MAX_CAST: usize = 10;
+const MAX_MOVIES: usize = 256;
+
+type Sources = HashMap<String, Arc<Source>>;
+
+fn sources() -> MutexGuard<'static, Sources> {
+    static SOURCES: LazyLock<Mutex<Sources>> = LazyLock::new(Mutex::default);
+    SOURCES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(super) struct FocusLease(String);
+
+impl FocusLease {
+    pub(super) fn register(
+        location: &str,
+        server: Weak<Server>,
+        item: Uuid,
+        item_chapters: bool,
+        verified_scenes: bool,
+    ) -> Self {
+        let source = Source {
+            server,
+            item,
+            item_chapters,
+            verified_scenes,
+            cache: Mutex::default(),
+        };
+        sources().insert(location.to_owned(), Arc::new(source));
+        Self(location.to_owned())
+    }
+}
+
+impl Drop for FocusLease {
+    fn drop(&mut self) {
+        sources().remove(&self.0);
+    }
+}
+
+struct Source {
+    server: Weak<Server>,
+    item: Uuid,
+    item_chapters: bool,
+    verified_scenes: bool,
+    cache: Mutex<Option<Arc<Details>>>,
+}
+
+struct Details {
+    policy: Weak<Visibility>,
+    title: String,
+    cast: Vec<Actor>,
+    chapters: Vec<Value>,
+    summary: Value,
+    crew: Vec<Actor>,
+}
+
+#[derive(Serialize)]
+struct Actor {
+    name: String,
+    role: Option<String>,
+    #[serde(skip)]
+    id: Option<Uuid>,
+    #[serde(skip)]
+    movies: OnceLock<Vec<Value>>,
+    #[serde(skip)]
+    portrait: OnceLock<String>,
+}
+
+/// Worker only. `actor` indexes the displayed cast after filtering. Other
+/// titles obey the same policy as Movies, including when playback started on
+/// Home before the user visited Movies.
+pub fn focus(location: &str, actor: Option<usize>) -> Option<Value> {
+    if actor.is_some_and(|i| i >= MAX_CAST) {
+        return None;
+    }
+    with_movie(location, true, |source, server, policy, details| {
+        let mut movies: &[Value] = &[];
+        if let Some(index) = actor {
+            let entry = details.cast.get(index).ok_or(Failure::InvalidRequest)?;
+            if let Some(person) = entry.id {
+                if entry.movies.get().is_none() {
+                    let matches = source.movies(server, policy, person)?;
+                    let _ = entry.movies.set(matches);
+                }
+                movies = entry.movies.get().ok_or(Failure::InvalidReply)?.as_slice();
+            }
+        }
+        let mut result = json!({
+            "title": details.title, "cast": details.cast, "chapters": details.chapters,
+            "otherMovies": movies,
+        });
+        if source.verified_scenes {
+            result["verifiedScenes"] = json!(true);
+        }
+        Ok(result)
+    })
+}
+
+/// Worker only. Resolve the index from the already displayed cast. No image
+/// request may create or refresh the grant that authorizes it.
+pub fn focus_portrait(location: &str, actor: usize) -> Option<String> {
+    with_movie(location, false, |_, server, _, details| {
+        let entry = if location.starts_with("page:") {
+            details.cast.iter().chain(&details.crew).nth(actor)
+        } else {
+            details.cast.get(actor)
+        }
+        .ok_or(Failure::InvalidRequest)?;
+        let person = entry.id.ok_or(Failure::InvalidRequest)?;
+        if let Some(image) = entry.portrait.get() {
+            return Ok(image.clone());
+        }
+        let image = super::artwork(server, &person.simple().to_string(), false)?;
+        let _ = entry.portrait.set(image.clone());
+        Ok(image)
+    })
+}
+
+fn with_movie<T>(
+    location: &str,
+    load: bool,
+    project: impl FnOnce(&Source, &Server, &Visibility, &Details) -> Result<T, Failure>,
+) -> Option<T> {
+    let source = sources().get(location)?.clone();
+    let server = source.server.upgrade()?;
+    let policy = server.visibility().ok()?;
+    let current = || {
+        !server.stopped()
+            && sources().contains_key(location)
+            && server.visibility().is_ok_and(|v| Arc::ptr_eq(&v, &policy))
+    };
+    if !current() {
+        return None;
+    }
+    // An actor query and a portrait can run together. Hold neither the
+    // registry nor the cache lock during a network request.
+    let matches = |data: &&Arc<Details>| data.policy.ptr_eq(&Arc::downgrade(&policy));
+    let cached = source.cache.lock().ok()?.as_ref().filter(matches).cloned();
+    let result = (|| {
+        let details = match cached {
+            Some(data) => data,
+            None if !load => return Err(Failure::InvalidRequest),
+            None => {
+                let fresh = Arc::new(source.details(&server, &policy)?);
+                let mut cache = source.cache.lock().map_err(|_| Failure::Unavailable)?;
+                if !current() {
+                    return Err(Failure::InvalidRequest);
+                }
+                // Concurrent first requests must agree on the order of the cast.
+                if let Some(existing) = cache.as_ref().filter(matches) {
+                    existing.clone()
+                } else {
+                    *cache = Some(fresh.clone());
+                    fresh
+                }
+            }
+        };
+        project(&source, &server, &policy, &details)
+    })();
+    match result {
+        Ok(reply) if current() => Some(reply),
+        Err(Failure::Expired) => {
+            sources().remove(location);
+            None
+        }
+        _ => None,
+    }
+}
+
+fn id(row: &Value) -> Option<Uuid> {
+    Uuid::parse_str(row["Id"].as_str()?)
+        .ok()
+        .filter(|id| !id.is_nil())
+}
+
+fn label(row: &Value, key: &str) -> Option<String> {
+    let text = field(row, key).ok()?.trim();
+    Some(text.chars().filter(|c| !c.is_control()).take(300).collect())
+}
+
+impl Source {
+    fn details(&self, server: &Server, policy: &Arc<Visibility>) -> Result<Details, Failure> {
+        let reply = server.get(
+            "/Items",
+            &[
+                ("ids", &self.item.simple().to_string()),
+                (
+                    "fields",
+                    "People,Chapters,Tags,Genres,CustomRating,ProviderIds",
+                ),
+                ("enableImages", "false"),
+                ("enableUserData", "false"),
+            ],
+        )?;
+        let row = reply["Items"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| id(row) == Some(self.item)))
+            .filter(|row| super::item(row).is_some())
+            .ok_or(Failure::InvalidReply)?;
+        policy.prepare(server, std::slice::from_ref(row))?;
+        if !policy.permits(row) {
+            return Err(Failure::InvalidReply);
+        }
+        let cast = row["People"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|person| person["Type"] == "Actor")
+            .filter_map(|person| {
+                Some(Actor {
+                    name: label(person, "Name")?,
+                    role: label(person, "Role"),
+                    id: id(person),
+                    movies: OnceLock::new(),
+                    portrait: OnceLock::new(),
+                })
+            })
+            .take(MAX_CAST)
+            .collect();
+        Ok(Details {
+            policy: Arc::downgrade(policy),
+            title: label(row, "Name").ok_or(Failure::InvalidReply)?,
+            cast,
+            summary: summary(row),
+            crew: crew(row),
+            chapters: if self.item_chapters {
+                chapters(row)
+            } else {
+                vec![]
+            },
+        })
+    }
+
+    fn movies(
+        &self,
+        server: &Server,
+        policy: &Visibility,
+        person: Uuid,
+    ) -> Result<Vec<Value>, Failure> {
+        let reply = server.get(
+            "/Items",
+            &[
+                ("personIds", &person.simple().to_string()),
+                ("personTypes", "Actor"),
+                ("includeItemTypes", "Movie"),
+                ("recursive", "true"),
+                ("collapseBoxSetItems", "false"),
+                ("fields", "Tags,Genres,CustomRating"),
+                ("enableImages", "false"),
+                ("enableUserData", "false"),
+                ("limit", &MAX_MOVIES.to_string()),
+            ],
+        )?;
+        let mut seen = HashSet::from([self.item]);
+        let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+        policy.prepare_rows(
+            server,
+            rows.iter().take(MAX_MOVIES).filter(|row| {
+                row["Type"] == "Movie" && row["IsFolder"] != true && id(row) != Some(self.item)
+            }),
+        )?;
+        Ok(rows
+            .iter()
+            .take(MAX_MOVIES)
+            .filter(|row| row["Type"] == "Movie" && row["IsFolder"] != true && policy.permits(row))
+            .filter_map(|row| {
+                let title = label(row, "Name")?;
+                seen.insert(id(row)?)
+                    .then(|| json!({"title":title, "year":row["ProductionYear"].as_i64()}))
+            })
+            .collect())
+    }
+}
+
+fn chapters(row: &Value) -> Vec<Value> {
+    let mut markers: Vec<_> = row["Chapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|chapter| {
+            let ticks = chapter["StartPositionTicks"].as_u64()?;
+            if row["RunTimeTicks"]
+                .as_u64()
+                .is_some_and(|end| end > 0 && ticks >= end)
+            {
+                return None;
+            }
+            Some((ticks, label(chapter, "Name")?))
+        })
+        .take(512)
+        .collect();
+    markers.sort_by_key(|&(ticks, _)| ticks);
+    markers.dedup_by_key(|(ticks, _)| *ticks);
+    markers
+        .into_iter()
+        .map(|(ticks, name)| json!({"name":name, "startSeconds":ticks as f64 / 10_000_000.0}))
+        .collect()
+}
+
+fn summary(row: &Value) -> Value {
+    let mut links = vec![];
+    for (key, site, prefix) in [
+        ("Imdb", "IMDb", "https://www.imdb.com/title/"),
+        ("Tmdb", "TMDB", "https://www.themoviedb.org/movie/"),
+        ("Tvdb", "TheTVDB", "https://thetvdb.com/dereferrer/movie/"),
+    ] {
+        let Some(id) = row["ProviderIds"][key].as_str() else {
+            continue;
+        };
+        let digits = if key == "Imdb" {
+            id.strip_prefix("tt").unwrap_or_default()
+        } else {
+            id
+        };
+        if (1..=12).contains(&digits.len()) && digits.bytes().all(|c| c.is_ascii_digit()) {
+            links.push(json!({"name":site,"url":format!("{prefix}{id}")}));
+        }
+    }
+    let score = |key: &str, max: f64| row[key].as_f64().filter(|v| (0.0..=max).contains(v));
+    json!({"links":links,"certificate":label(row,"OfficialRating"),
+        "community":score("CommunityRating",10.),"critic":score("CriticRating",100.)})
+}
+
+fn crew(row: &Value) -> Vec<Actor> {
+    row["People"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            matches!(
+                p["Type"].as_str(),
+                Some("Director" | "Writer" | "Composer" | "Producer")
+            )
+        })
+        .filter_map(|p| {
+            Some(Actor {
+                name: label(p, "Name")?,
+                role: label(p, "Type"),
+                id: id(p),
+                movies: OnceLock::new(),
+                portrait: OnceLock::new(),
+            })
+        })
+        .take(12)
+        .collect()
+}
+
+pub(super) fn page(
+    server: &Arc<Server>,
+    item: Uuid,
+    chapters: bool,
+) -> Result<(FocusLease, Value), Failure> {
+    let key = format!("page:{}", Uuid::new_v4());
+    let lease = FocusLease::register(&key, Arc::downgrade(server), item, chapters, false);
+    let source = sources().get(&key).cloned().ok_or(Failure::Unavailable)?;
+    let policy = server.visibility()?;
+    let details = Arc::new(source.details(server, &policy)?);
+    let mut page = details.summary.clone();
+    page["cast"] = json!(details.cast);
+    page["crew"] = json!(details.crew);
+    page["director"] = json!(
+        details
+            .crew
+            .iter()
+            .find(|p| p.role.as_deref() == Some("Director"))
+            .map(|p| &p.name)
+    );
+    page["chapters"] = json!(details.chapters);
+    page["key"] = json!(key);
+    *source.cache.lock().map_err(|_| Failure::Unavailable)? = Some(details);
+    Ok((lease, json!({"details":page})))
+}

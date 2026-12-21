@@ -174,3 +174,69 @@ fn accepted_commands_queue_one_notice_each_and_refused_ones_none() {
         ]
     );
 }
+
+#[test]
+fn a_slow_remote_seek_wakes_the_shell_without_a_cache_pause_or_another_engine_event() {
+    let (session, engine) = fake_session();
+    let _ = session.dispatch(&Command::Open {
+        source: MediaSource {
+            kind: SourceKind::Url,
+            location: "https://example.invalid/media.mp4".to_owned(),
+            path_bytes: None,
+        },
+        resume_from: None,
+        audio_track: None,
+        subtitle_track: None,
+    });
+    loaded(&engine, 900.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    session.drain_events();
+    let wakeups = counting_wakeup(&session);
+    let before = wakeups.load(Ordering::SeqCst);
+    engine.publish(
+        |o| {
+            o.waiting_for_playback = true;
+            // The demuxer can report a full cache while waiting for a new keyframe.
+            o.buffering_percent = Some(100);
+        },
+        vec![],
+    );
+    assert_eq!(surface(&session), StatusSurface::Clear {});
+    assert!(session.next_wake().is_some());
+    assert!(wait_for(|| wakeups.load(Ordering::SeqCst) > before));
+    assert!(changes(&session.drain_events()).contains(&SnapshotChange::Buffering { value: true }));
+    assert!(matches!(
+        surface(&session),
+        StatusSurface::Buffering { percent: None, .. }
+    ));
+    engine.publish(|o| o.waiting_for_playback = false, vec![]);
+    assert_eq!(surface(&session), StatusSurface::Clear {});
+    assert!(!session.snapshot().buffering);
+    engine.publish(|o| o.waiting_for_playback = true, vec![]);
+    assert_eq!(surface(&session), StatusSurface::Clear {});
+    let _ = session.dispatch(&open("/media/new.mkv"));
+    loaded(&engine, 60.0);
+    assert_eq!(surface(&session), StatusSurface::Clear {});
+    assert!(!session.snapshot().buffering);
+}
+
+#[test]
+fn user_pause_hides_a_stalled_stream_until_resumed() {
+    let (session, engine) = fake_session();
+    session.dispatch(&open("/media/clip.mkv"));
+    loaded(&engine, 60.0);
+    engine.publish(
+        |o| {
+            o.playback.paused = true;
+            o.buffering = true;
+            o.waiting_for_playback = true;
+        },
+        vec![],
+    );
+    assert_eq!(session.snapshot().status, Status::Paused);
+    assert_eq!(surface(&session), StatusSurface::Clear {});
+    engine.publish(|o| o.playback.paused = false, vec![]);
+    assert!(matches!(surface(&session), StatusSurface::Buffering { .. }));
+    session.dispatch(&Command::Close {});
+    assert_eq!(surface(&session), StatusSurface::Clear {});
+}

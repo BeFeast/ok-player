@@ -376,6 +376,14 @@ private final class FrameLinkTarget: NSObject {
     }
 }
 
+extension SessionSnapshot {
+    /// Whether the video surface shows this source's frames. While a source
+    /// opens, the layer still holds the last frame of the one before it.
+    var presentsVideoFrame: Bool {
+        source != nil && video != nil && status != .ended && status != .opening
+    }
+}
+
 /// The video surface: a layer-hosting view over a `VideoLayer`, with the display
 /// link that paces its drawing.
 final class VideoView: NSView {
@@ -387,13 +395,24 @@ final class VideoView: NSView {
     /// layout and keyboard focus.
     var hasVideo = false {
         didSet {
-            guard oldValue != hasVideo else { return }
-            videoLayer.isHidden = hidesInactiveVideo && !hasVideo
-            if hasVideo { redraw() }
+            reconcileVideoVisibility()
+            if hasVideo && !oldValue { redraw() }
         }
     }
     var hidesInactiveVideo = true {
-        didSet { videoLayer.isHidden = hidesInactiveVideo && !hasVideo }
+        didSet { reconcileVideoVisibility() }
+    }
+
+    /// The layer hosts the last GL frame even after playback has stopped.
+    /// Reconcile it after AppKit reveals a previously hidden ancestor.
+    func reconcileVideoVisibility() {
+        let hidden = hidesInactiveVideo && !hasVideo
+        if videoLayer.isHidden != hidden { videoLayer.isHidden = hidden }
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        reconcileVideoVisibility()
     }
     private let linkThread = DisplayLinkThread()
     private var linkAttached = false
@@ -420,47 +439,39 @@ final class VideoView: NSView {
     // other single keys.
     override var acceptsFirstResponder: Bool { true }
 
+    // The browser sits behind the GL surface. A dormant renderer keeps its
+    // geometry and keyboard focus but must not cover the browser's buttons.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        hasVideo ? super.hitTest(point) : nil
+    }
+
     /// Whether a press on the video may move the window now (#1012). The window
     /// controller answers: never in fullscreen or the Mini-Player, which moves
     /// itself.
     var canDragWindow: () -> Bool = { false }
-    /// A press has just become a window move: a pending single click is void.
+    /// A drag cancels any pending double-click, even in fullscreen.
     var onWindowDragBegan: (() -> Void)?
     private var drag: WindowDrag?
 
     // Taking the press keeps the drags and the release coming back to this view.
     override func mouseDown(with event: NSEvent) {
         drag = nil
-        guard let window, canDragWindow() else { return }
-        drag = WindowDrag(start: screenPoint(of: event, in: window), frame: window.frame)
+        guard let window else { return }
+        drag = WindowDrag(start: WindowDrag.screenPoint(of: event, in: window), frame: window.frame)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard var current = drag, let window, canDragWindow() else { return }
-        let point = screenPoint(of: event, in: window)
-        let began = !current.moved
-        guard let origin = current.origin(at: point) else { return }
-        drag = current
-        if began { onWindowDragBegan?() }
-        // As with a dragged title bar, the window may leave the screen at the
-        // sides and bottom but its top never goes under the menu bar.
-        var target = origin
-        if let area = (NSScreen.screens.first { $0.frame.contains(point) } ?? window.screen)?.visibleFrame {
-            target.y = min(target.y, area.maxY - window.frame.height)
+        guard var current = drag, let window else { return }
+        current.move(window: window, to: WindowDrag.screenPoint(of: event, in: window), allowed: canDragWindow()) {
+            onWindowDragBegan?()
         }
-        window.setFrameOrigin(target)
+        drag = current
     }
 
     override func mouseUp(with event: NSEvent) {
         let moved = drag?.moved ?? false
         drag = nil
         if !moved { onClick?(event.clickCount) }
-    }
-
-    private func screenPoint(of event: NSEvent, in window: NSWindow) -> CGPoint {
-        // Windowless CGEvents already carry screen coordinates.
-        event.window == nil && event.windowNumber != window.windowNumber
-            ? event.locationInWindow : window.convertPoint(toScreen: event.locationInWindow)
     }
 
     override func viewDidMoveToWindow() {

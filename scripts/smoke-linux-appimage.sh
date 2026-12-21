@@ -49,7 +49,7 @@ export OKP_SKIP_UPDATE_CHECK=1 OKP_SKIP_OPEN_INSTALLER=1 OKP_VIDEO_BACKEND=gtk
 unset WAYLAND_DISPLAY DISPLAY SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE OKP_DISABLE_MPRIS
 install -d -m700 "$XDG_RUNTIME_DIR"
 printf 'xwayland disable\noutput HEADLESS-1 mode 1280x800\n' >"$work/sway.conf"
-sway -c "$work/sway.conf" >"$evidence/sway.log" 2>&1 &
+sway --unsupported-gpu -c "$work/sway.conf" >"$evidence/sway.log" 2>&1 &
 sway_pid=$!
 for (( attempt=1; attempt<=40; attempt++ )); do
   wayland=("$XDG_RUNTIME_DIR"/wayland-[0-9]*)

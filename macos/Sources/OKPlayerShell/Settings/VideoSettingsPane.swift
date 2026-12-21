@@ -75,11 +75,7 @@ final class VideoSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = PalettePanel(radius: 8)
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(panel)
-
-        let title = makeLabel("Screenshots", size: 11, weight: .semibold, muted: true)
+        let title = SettingsStyle.heading("Screenshots")
 
         formatControl.target = self
         formatControl.action = #selector(formatChanged)
@@ -87,7 +83,7 @@ final class VideoSettingsPane: NSView {
         for segment in 0..<3 { formatControl.setWidth(64, forSegment: segment) }
 
         directoryValueLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        directoryValueLabel.textColor = PaletteRole.text.color
+        directoryValueLabel.textColor = .labelColor
         directoryValueLabel.lineBreakMode = .byTruncatingMiddle
         directoryValueLabel.maximumNumberOfLines = 2
         directoryValueLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -104,7 +100,7 @@ final class VideoSettingsPane: NSView {
         resetDirectoryButton.setAccessibilityLabel("Reset screenshot save folder to default")
 
         feedbackLabel.font = .systemFont(ofSize: 12)
-        feedbackLabel.textColor = PaletteRole.textMuted.color
+        feedbackLabel.textColor = .secondaryLabelColor
         feedbackLabel.isHidden = true
 
         problemLabel.font = .systemFont(ofSize: 12)
@@ -139,34 +135,14 @@ final class VideoSettingsPane: NSView {
         folderRow.alignment = .centerY
 
         let rows: [NSView] = [title, formatRow, folderRow, feedbackLabel, problemLabel]
-        let stack = NSStackView(views: rows)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 18
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 18, right: 17)
-        panel.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            panel.trailingAnchor.constraint(equalTo: trailingAnchor),
-            panel.topAnchor.constraint(equalTo: topAnchor),
-            panel.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
-        ])
-        for row in rows {
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
+        SettingsStyle.column([SettingsStyle.form(rows)], in: self)
     }
 
     private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                            muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 }

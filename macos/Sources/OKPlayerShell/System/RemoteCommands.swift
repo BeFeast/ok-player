@@ -91,8 +91,8 @@ enum RemoteCommandMapping {
              .seekDetails(.stepped), .seekDetails(.jumped), .seekDetails(.copiedTime),
              .seekDetails(.abLoopUpdated), .seekDetails(.cleared),
              .screenshot(.started), .screenshot(.done),
-             .clipExport(.configured), .clipExport(.started), .clipExport(.cancelling),
-             .clipExport(.dismissed), .subtitles(.done), .subtitles(.unchanged),
+             .clipExport(.configured), .clipExport(.started), .clipExport(.previewStarted), .clipExport(.cancelling),
+             .clipExport(.dismissed), .subtitles(.done), .subtitles(.unchanged), .subtitles(.retimedSrt),
              .saveVideo(.prepared), .saveVideo(.started), .saveVideo(.chooseAgain), .saveVideo(.done): return .success
         case .rejected(.noActiveMedia, _): return .noActionableNowPlayingItem
         case .rejected, .failed, .history(.failed), .chapters(.suppressed), .chapters(.failed),
@@ -122,6 +122,8 @@ final class RemoteCommandController {
     private let source: RemoteCommandSource
     private let session: (Command) -> DispatchResult
     var playlist: PlaylistNavigation?
+    weak var library: JellyfinLibrary?
+    var activeAlbum: JellyfinLibrary? { library?.musicTrack == nil ? nil : library }
     /// Media is open; the app follows the session snapshot.
     var mediaOpen = false
     /// Off only for the hosted negative control.
@@ -143,6 +145,14 @@ final class RemoteCommandController {
     }
 
     func handle(_ command: RemoteCommand) -> MPRemoteCommandHandlerStatus {
+        if let album = activeAlbum {
+            let route = RemoteCommandMapping.route(command)
+            guard let result = album.runMusicTransport(route) else {
+                if case .playlist = route { return .noSuchContent }
+                return .commandFailed
+            }
+            return RemoteCommandMapping.status(result)
+        }
         switch command {
         case .changeRepeatMode, .changeShuffle:
             guard acceptsPlaylistModes else { return .commandFailed }
@@ -165,13 +175,13 @@ final class RemoteCommandController {
     /// session's modes while media is open; writes only what changed.
     func refresh() {
         guard installed else { return }
-        let next = playlist?.canStep(.next) ?? false
-        let previous = playlist?.canStep(.previous) ?? false
+        let next = activeAlbum?.canStepMusic(.next) ?? playlist?.canStep(.next) ?? false
+        let previous = activeAlbum?.canStepMusic(.previous) ?? playlist?.canStep(.previous) ?? false
         if offered?.next != next || offered?.previous != previous {
             offered = (next, previous)
             source.setPlaylistSteps(next: next, previous: previous)
         }
-        let modes = mediaOpen ? playlist?.modes : nil
+        let modes = mediaOpen && activeAlbum == nil ? playlist?.modes : nil
         if offeredModes != .some(modes) {
             offeredModes = .some(modes)
             source.setPlaylistModes(modes)
@@ -328,5 +338,33 @@ struct RemoteCommandOffer: Equatable {
                 + (modes ? ["changeRepeatMode", "changeShuffleMode"] : []),
             skipForwardIntervals: interval, skipBackwardIntervals: interval,
             playbackRates: RemoteCommandMapping.offeredRates)
+    }
+}
+
+extension JellyfinLibrary {
+    func canStepMusic(_ step: PlaylistStep) -> Bool {
+        guard let track = musicTrack, let index = musicQueue.firstIndex(where: { $0 === track }) else { return false }
+        // Previous restarts the first song.
+        return step == .previous || musicQueue.indices.contains(index + 1)
+    }
+
+    /// Once the album owns playback, unsupported actions must not reach the paused movie.
+    func runMusicTransport(_ route: RemoteRoute) -> DispatchResult? {
+        guard let track = musicTrack else { return nil }
+        switch route {
+        case .session(.togglePause): toggleMusic()
+        case .session(.setPaused(let paused)):
+            musicSession.command(["op": "pause", "paused": paused], library: self)
+        case .session(.seek(let seconds, let mode, _)):
+            let target = (mode == .relative ? musicPosition : 0) + seconds
+            guard target.isFinite else { return nil }
+            seekMusic(max(0, min(target, track.duration ?? target)))
+        case .playlist(let step):
+            guard canStepMusic(step) else { return nil }
+            stepMusic(step == .next ? 1 : -1)
+        case .session(.close): musicSession.stop(keepingReturn: true)
+        default: return nil
+        }
+        return .applied
     }
 }

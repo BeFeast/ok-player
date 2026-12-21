@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "youtube_access": {
+      "action": {
+        "po_token_unavailable": {
+          "video_id": "yAOEZbQL2H0"
+        }
+      }
+    }
+  }
+}

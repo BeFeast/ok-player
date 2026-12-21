@@ -237,11 +237,7 @@ pub(crate) fn populate_command_popover(
     reach: &PlayerCommandReach,
     surface: PlayerCommandSurface,
 ) {
-    if idle_theme_is_dark() {
-        popover.add_css_class("is-dark");
-    } else {
-        popover.remove_css_class("is-dark");
-    }
+    crate::controls::sync_popover_theme(popover);
     if idle_theme_is_high_contrast() {
         popover.add_css_class("is-high-contrast");
     } else {
@@ -1203,11 +1199,17 @@ pub(crate) fn subtitle_action_icon(kind: SubtitleActionIcon, muted: bool) -> gtk
     icon.add_css_class("okp-subtitle-action-icon");
     icon.set_content_width(16);
     icon.set_content_height(16);
-    icon.set_draw_func(move |_, cr, width, height| {
+    icon.set_draw_func(move |area, cr, width, height| {
         let width = f64::from(width);
         let height = f64::from(height);
-        let alpha = if muted { 0.34 } else { 0.78 };
-        cr.set_source_rgba(0.10, 0.12, 0.14, alpha);
+        let color = area.color();
+        let alpha = if muted { 0.42 } else { 0.90 };
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()) * alpha,
+        );
         cr.set_line_width(1.45);
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_join(cairo::LineJoin::Round);
@@ -1457,10 +1459,16 @@ pub(crate) fn quick_control_icon(kind: QuickControlIcon) -> gtk::DrawingArea {
     let icon = gtk::DrawingArea::new();
     icon.set_content_width(12);
     icon.set_content_height(12);
-    icon.set_draw_func(move |_, cr, width, height| {
+    icon.set_draw_func(move |area, cr, width, height| {
         let width = f64::from(width);
         let height = f64::from(height);
-        cr.set_source_rgba(0.10, 0.12, 0.14, 0.78);
+        let color = area.color();
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()) * 0.90,
+        );
         cr.set_line_width(1.35);
         cr.set_line_cap(cairo::LineCap::Round);
         match kind {
@@ -1891,8 +1899,7 @@ fn show_subtitle_search_dialog(
         .modal(true)
         .default_width(460)
         .build();
-    dialog.set_decorated(false);
-    dialog.add_css_class("okp-command-dialog");
+    window_frame::command(&dialog);
     dialog.add_button("Close", gtk::ResponseType::Close);
 
     let content = dialog.content_area();
@@ -2334,16 +2341,25 @@ pub(crate) fn drain_mpv_events(
     status_toast: &StatusToast,
 ) -> Option<VideoDimensions> {
     let events = {
-        let state = state.borrow();
-        state
-            .mpv
-            .as_ref()
-            .map(Mpv::take_lifecycle_events)
-            .unwrap_or_default()
+        let mut state = state.borrow_mut();
+        let player = &mut *state;
+        let mpv = player.mpv.as_ref()?;
+        player
+            .resolved_playback
+            .take_events(mpv, &mut player.url_resolver)
     };
 
     let mut auto_fit_dimensions = None;
     for event in events {
+        // During extraction, these belong to the old engine source that was stopped.
+        if state.borrow().url_resolver.is_resolving()
+            && !matches!(
+                event,
+                MpvEvent::CommandReply { .. } | MpvEvent::ScreenshotRawReply { .. }
+            )
+        {
+            continue;
+        }
         match event {
             MpvEvent::DecoderWarning {
                 path,
@@ -2359,6 +2375,8 @@ pub(crate) fn drain_mpv_events(
                 }
             }
             MpvEvent::FileLoaded { video_dimensions } => {
+                okp_core::open_trace::mark("mpv file-loaded");
+                crate::load_steps::log_load_step("file-loaded");
                 auto_fit_dimensions = auto_fit_dimensions.or(video_dimensions);
                 // The source is loaded; its first frame can arrive later at PlaybackRestart.
                 // `Failed` here can only come from a failure libmpv confirmed
@@ -2378,6 +2396,7 @@ pub(crate) fn drain_mpv_events(
                     }
                 };
                 if loaded {
+                    crate::load_steps::log_load_step("playing");
                     // The session history follows the loaded media and hands back the
                     // choices remembered for it.
                     history_media_loaded(state);
@@ -2406,11 +2425,26 @@ pub(crate) fn drain_mpv_events(
                     );
                 }
             }
+            MpvEvent::ExternalFileFailed {
+                path,
+                diagnostic_messages,
+            } => {
+                // A refused separate audio URL leaves the video playing silent:
+                // resolve the page again instead (#1273).
+                retry_refused_stream(state, path.as_deref(), &diagnostic_messages);
+            }
             MpvEvent::PlaybackRestart { path } => {
+                okp_core::open_trace::mark("mpv playback-restart");
                 record_ready_url_poster(state, path.as_deref());
             }
             MpvEvent::VideoReconfig { video_dimensions } => {
+                okp_core::open_trace::mark("mpv video-reconfig");
                 auto_fit_dimensions = auto_fit_dimensions.or(video_dimensions);
+                // libmpv also reports a reconfig after it tears the video output down
+                // (close media, end of a video), and its render update callback stays
+                // silent then: repaint once so the area clears instead of keeping the
+                // last frame (#1277).
+                crate::mpv_bridge::request_video_redraw(&state.borrow());
             }
             MpvEvent::EndFile {
                 reason,
@@ -2422,7 +2456,8 @@ pub(crate) fn drain_mpv_events(
                     apply_endfile_eof_diagnostic(state, path.as_deref(), &diagnostic_messages);
                 if failed && fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
-                } else if !failed {
+                } else if !failed && !handle_interrupted_eof(state, path.as_deref(), last_duration)
+                {
                     if state.borrow().playlist.list().repeat() != RepeatMode::One {
                         finish_current_progress(state, path.as_deref(), last_duration);
                     }
@@ -2449,9 +2484,14 @@ pub(crate) fn drain_mpv_events(
                 // `apply_endfile_error` so it is unit-testable without an engine.
                 if fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
-                } else {
+                } else if !fallback_guest_or_kept_stream(state, path.as_deref())
+                    && !retry_refused_stream(state, path.as_deref(), &diagnostic_messages)
+                {
                     apply_endfile_error(state, error, path.as_deref(), &diagnostic_messages);
                 }
+            }
+            MpvEvent::AudioGraphFailed { message } => {
+                state.borrow_mut().karaoke.record_graph_failure(message);
             }
             MpvEvent::CommandReply { request_id, error } => {
                 complete_screenshot_capture(state, status_toast, request_id, error);

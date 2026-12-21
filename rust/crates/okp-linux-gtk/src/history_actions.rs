@@ -88,8 +88,17 @@ pub(crate) fn remove_history_source(
     };
 
     match outcome {
-        // The session history's `changed` event rebuilds the pages.
-        Ok(true) => status_toast.show("Removed from history"),
+        Ok(true) => {
+            surface.mark_stale();
+            if let Some(window) = surface
+                .widget()
+                .root()
+                .and_downcast::<gtk::ApplicationWindow>()
+            {
+                surface.refresh(&window, state, Rc::clone(status_toast));
+            }
+            status_toast.show("Removed from history");
+        }
         Ok(false) => {
             // Nothing changed now: the page still listed what was already gone.
             surface.mark_stale();
@@ -125,8 +134,7 @@ pub(crate) fn open_move_to_trash_dialog(
         .transient_for(parent)
         .modal(true)
         .build();
-    dialog.set_decorated(false);
-    dialog.add_css_class("okp-command-dialog");
+    window_frame::command(&dialog);
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Move to Trash", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Cancel);

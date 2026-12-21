@@ -1,0 +1,521 @@
+//! UserData describes the latest observation per item, not a session log.
+//! Only the signed-in server may map our stored IDs back to visible titles.
+mod progress;
+mod store;
+
+use super::{Failure, ReportCancellation, Server, Visibility, discover, field};
+use crate::project_health;
+use crate::watch_activity::RemoteDismissals;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashSet, path::PathBuf};
+use uuid::Uuid;
+
+pub(super) use progress::{Original, Sample};
+
+const PAGE: usize = 72;
+const LIMIT: usize = PAGE * 4;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Config {
+    directory: PathBuf,
+    data_directory: Option<PathBuf>,
+    cache_directory: Option<PathBuf>,
+    #[serde(default)]
+    retention_days: u16,
+}
+
+#[derive(Default)]
+pub(super) struct Viewing {
+    pub(super) reports: ReportCancellation,
+    pending_revocations: HashSet<PathBuf>,
+    identity: Option<String>,
+    import_account: Option<(Uuid, Uuid)>,
+    pub(super) private: bool,
+    profile: Option<store::Profile>,
+    pub(super) posters: Option<super::posters::Cache>,
+    data_directory: Option<PathBuf>,
+    active: Vec<progress::Playback>,
+    copies: std::collections::HashMap<Uuid, progress::CopyProof>,
+}
+
+fn digest(text: &str) -> String {
+    crate::sha256sums::sha256_hex(text.as_bytes())
+}
+
+fn uuid(row: &Value, key: &str) -> Option<Uuid> {
+    Uuid::parse_str(row[key].as_str()?)
+        .ok()
+        .filter(|id| !id.is_nil())
+}
+
+fn timestamp(date: &Value) -> Option<u64> {
+    let value = date.as_str()?;
+    let utc = value
+        .strip_suffix('Z')
+        .or_else(|| value.strip_suffix("+00:00"))?;
+    let whole = match utc.split_once('.') {
+        Some((whole, fraction))
+            if !fraction.is_empty() && fraction.bytes().all(|c| c.is_ascii_digit()) =>
+        {
+            whole
+        }
+        Some(_) => return None,
+        None => utc,
+    };
+    project_health::parse_utc_timestamp(&format!("{whole}Z"))
+}
+
+// Also used by ordinary catalogue requests. They may carry UserData even
+// when a server ignores enableUserData=false.
+pub(super) fn add_date(projected: &mut Value, row: &Value) {
+    if let Some(date) = timestamp(&row["UserData"]["LastPlayedDate"]) {
+        projected["lastPlayed"] = date.into();
+    }
+}
+
+impl Viewing {
+    pub(super) fn playlist_profile(&self, visibility: &Visibility) -> Option<String> {
+        self.profile.as_ref()?;
+        visibility.playlist_scope(self.identity.as_deref().filter(|_| !self.private)?)
+    }
+
+    pub(super) fn reset(&mut self) {
+        // Keep the worker's cancellation handle and failed opt-outs across a
+        // sign-out. Every playback grant and all viewing data are discarded.
+        *self = Self {
+            reports: self.reports.clone(),
+            pending_revocations: std::mem::take(&mut self.pending_revocations),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn authenticate(&mut self, origin: &str, login: &Value) {
+        let account = uuid(login, "ServerId").zip(uuid(&login["User"], "Id"));
+        self.import_account = account.filter(|_| origin.starts_with("https://"));
+        self.identity =
+            account.map(|(server, user)| digest(&format!("{origin}\0{server}\0{user}")));
+    }
+
+    pub(super) fn configure(&mut self, config: Option<Config>, private: bool) -> Value {
+        self.private = private;
+        self.profile = None;
+        self.posters = None;
+        self.data_directory = None;
+        self.active.clear();
+        self.copies.clear();
+        if !private && let (Some(identity), Some(config)) = (&self.identity, config) {
+            let mut profile =
+                store::Profile::load(identity, config.directory, config.retention_days);
+            self.data_directory = config.data_directory;
+            if let Some((server, user)) = self.import_account {
+                profile
+                    .import_previous(server, user, || self.home_dismissals().unwrap_or_default());
+            }
+            // Never rearm a failed opt-out by reloading the old preference.
+            // Retry only for this same authenticated account.
+            if self.pending_revocations.contains(profile.document_path())
+                && profile.consent(false).is_ok()
+            {
+                self.pending_revocations.remove(profile.document_path());
+            }
+            let mut result = json!({"viewing":true, "sync":profile.sync_enabled(), "writable":profile.writable()});
+            if self.pending_revocations.contains(profile.document_path()) {
+                result["revokePending"] = true.into();
+            }
+            self.posters = config
+                .cache_directory
+                .and_then(|dir| super::posters::Cache::new(dir, identity));
+            self.profile = Some(profile);
+            return result;
+        }
+        json!({})
+    }
+
+    // Resume and Recent can arrive before History. Use the same scoped keys
+    // on all three pages, including when the server has no LastPlayedDate.
+    pub(super) fn identify_home_item(&self, item: &mut Value, row: &Value) {
+        if let (Some(profile), Some(id)) = (&self.profile, uuid(row, "Id")) {
+            profile.identify(item, id, uuid(row, "SeriesId"));
+        }
+    }
+
+    // The native History editor writes independently of this client. Reload
+    // just its opaque dismissals when projecting Home, including after Undo.
+    pub(super) fn home_dismissals(&self) -> Option<RemoteDismissals> {
+        #[derive(Deserialize)]
+        struct NativeHistory {
+            version: u32,
+            remote_dismissals: RemoteDismissals,
+        }
+        let dir = self.data_directory.as_ref()?;
+        if !dir.is_absolute() || !dir.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        let path = dir.join("history.json");
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+            return None;
+        }
+        let history: NativeHistory = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        (1..=crate::history::HISTORY_VERSION)
+            .contains(&history.version)
+            .then_some(history.remote_dismissals)
+    }
+
+    pub(super) fn history(
+        &self,
+        server: &Server,
+        visibility: &Visibility,
+    ) -> Result<Value, Failure> {
+        let profile = self.profile.as_ref().ok_or(Failure::InvalidRequest)?;
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        for offset in (0..LIMIT).step_by(PAGE) {
+            let reply = server.get(
+                "/Items",
+                &[
+                    ("recursive", "true"),
+                    ("includeItemTypes", "Movie,Episode,Video,MusicVideo"),
+                    ("collapseBoxSetItems", "false"),
+                    ("sortBy", "DatePlayed"),
+                    ("sortOrder", "Descending"),
+                    ("enableUserData", "true"),
+                    ("fields", super::fields(true)),
+                    ("startIndex", &offset.to_string()),
+                    ("limit", &PAGE.to_string()),
+                ],
+            )?;
+            let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+            // DatePlayed pages can end with a full shelf of unwatched items.
+            // These rows cannot enter History and need no membership lookup.
+            visibility.prepare_rows(
+                server,
+                rows.iter().take(PAGE).filter(|row| {
+                    uuid(row, "Id").is_some_and(|id| {
+                        !seen.contains(&id)
+                            && (profile.latest(id).is_some()
+                                || timestamp(&row["UserData"]["LastPlayedDate"])
+                                    .is_some_and(|date| profile.kept(date)))
+                    })
+                }),
+            )?;
+            for row in rows.iter().take(PAGE) {
+                if let Some(id) = uuid(row, "Id")
+                    && seen.insert(id)
+                    && let Some(item) = profile.project(row, visibility, id)
+                {
+                    result.push(item);
+                }
+            }
+            if rows.len() < PAGE
+                || reply["TotalRecordCount"]
+                    .as_u64()
+                    .is_some_and(|n| n <= (offset + rows.len()) as u64)
+                || rows
+                    .last()
+                    .is_some_and(|row| row["UserData"]["LastPlayedDate"].is_null())
+            {
+                break;
+            }
+        }
+        // A local Direct Play without sync is absent from DatePlayed. Recheck
+        // membership and permissions instead of caching artwork or metadata.
+        let missing = profile.missing(&seen);
+        for chunk in missing.chunks(PAGE) {
+            let ids = chunk
+                .iter()
+                .map(|id| id.simple().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let reply = server.get(
+                "/Items",
+                &[
+                    ("ids", &ids),
+                    ("enableUserData", "true"),
+                    ("fields", super::fields(true)),
+                    ("collapseBoxSetItems", "false"),
+                    ("limit", &PAGE.to_string()),
+                ],
+            )?;
+            let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+            visibility.prepare_rows(
+                server,
+                rows.iter().take(PAGE).filter(|row| {
+                    uuid(row, "Id").is_some_and(|id| chunk.contains(&id) && !seen.contains(&id))
+                }),
+            )?;
+            for row in rows.iter().take(PAGE) {
+                if let Some(id) = uuid(row, "Id")
+                    && chunk.contains(&id)
+                    && seen.insert(id)
+                    && let Some(item) = profile.project(row, visibility, id)
+                {
+                    result.push(item);
+                }
+            }
+        }
+        for row in &mut result {
+            if let Some(copy) = self.copy_fallback(row) {
+                row["verifiedPath"] = copy["verifiedPath"].clone();
+            }
+        }
+        result.sort_by_key(|r| std::cmp::Reverse(r["lastPlayed"].as_u64()));
+        if result
+            .iter()
+            .any(|r| r["kind"] == "Episode" && r["played"] == true)
+        {
+            match profile.next_up(server, visibility, &result, &seen) {
+                Ok(next) => result.extend(next),
+                Err(Failure::Expired) => return Err(Failure::Expired),
+                Err(_) => {} // A missing NextUp shelf must not hide playback history.
+            }
+        }
+        Ok(json!({"items":result}))
+    }
+
+    pub(super) fn writable(&self) -> bool {
+        !self.private && self.profile.as_ref().is_some_and(store::Profile::writable)
+    }
+
+    pub(super) fn configure_sync(&mut self, enabled: bool) -> Result<Value, Failure> {
+        let profile = self.profile.as_mut().ok_or(Failure::InvalidRequest)?;
+        // Consent is prospective. Revoking it also disarms all live reports.
+        if !enabled {
+            for playback in &mut self.active {
+                playback.sync = false;
+            }
+        }
+        let result = if enabled && self.pending_revocations.contains(profile.document_path()) {
+            Err(Failure::HistoryStore)
+        } else {
+            profile.consent(enabled)
+        };
+        if let Err(error) = result {
+            if !enabled {
+                self.pending_revocations
+                    .insert(profile.document_path().to_owned());
+            }
+            return Ok(json!({
+                "error":error.message(), "expired":false, "sync":false,
+                "revokePending":self.pending_revocations.contains(profile.document_path())
+            }));
+        }
+        self.pending_revocations.remove(profile.document_path());
+        Ok(json!({"sync":enabled}))
+    }
+
+    pub(super) fn clear(&mut self) -> Result<Value, Failure> {
+        self.active.clear();
+        self.copies.clear();
+        self.profile
+            .as_mut()
+            .ok_or(Failure::InvalidRequest)?
+            .clear()?;
+        Ok(json!({}))
+    }
+
+    pub(super) fn retain(&mut self, days: u16) -> Result<Value, Failure> {
+        self.profile
+            .as_mut()
+            .ok_or(Failure::InvalidRequest)?
+            .retain(days)?;
+        Ok(json!({}))
+    }
+
+    pub(super) fn redact(&self, reply: &mut Value) {
+        if !self.private {
+            return;
+        }
+        for item in reply["items"].as_array_mut().into_iter().flatten() {
+            item["position"] = 0.0.into();
+            item["progress"] = 0.0.into();
+            if let Some(fields) = item.as_object_mut() {
+                for key in ["lastPlayed", "played", "favorite"] {
+                    fields.remove(key);
+                }
+            }
+        }
+    }
+}
+
+impl store::Profile {
+    fn project(&self, row: &Value, visibility: &Visibility, id: Uuid) -> Option<Value> {
+        if !visibility.permits(row) {
+            return None;
+        }
+        let mut item = discover::project(row, true, visibility)?;
+        let remote = item["lastPlayed"].as_u64().unwrap_or(0);
+        if let Some(local) = self.latest(id).filter(|m| m.when >= remote) {
+            item["lastPlayed"] = local.when.into();
+            item["played"] = local.finished.into();
+            item["position"] = local.position.into();
+            item["duration"] = local.duration.into();
+            item["progress"] = (local.position / local.duration).clamp(0.0, 1.0).into();
+            item["previewFrom"] = local.preview.into();
+            item["device"] = "Mac".into();
+        } else if item["multiple"] == true {
+            // UserData cannot identify the edition to which this point belongs.
+            item["position"] = 0.0.into();
+            item["progress"] = 0.0.into();
+        }
+        if !self.kept(item["lastPlayed"].as_u64()?) {
+            return None;
+        }
+        self.identify(&mut item, id, uuid(row, "SeriesId"));
+        Some(item)
+    }
+
+    fn identify(&self, item: &mut Value, id: Uuid, series: Option<Uuid>) {
+        item["remoteID"] = self.key(id).into();
+        if let Some(series) = series {
+            item["seriesID"] = self.key(series).into();
+        }
+    }
+
+    fn next_up(
+        &self,
+        server: &Server,
+        visibility: &Visibility,
+        history: &[Value],
+        seen: &HashSet<Uuid>,
+    ) -> Result<Vec<Value>, Failure> {
+        let reply = server.get(
+            "/Shows/NextUp",
+            &[
+                ("enableUserData", "true"),
+                ("enableResumable", "false"),
+                ("enableRewatching", "false"),
+                ("fields", super::fields(true)),
+                ("limit", &PAGE.to_string()),
+            ],
+        )?;
+        let mut result = Vec::new();
+        let mut series = HashSet::new();
+        let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+        let watched: HashSet<_> = history
+            .iter()
+            .filter(|item| item["played"] == true)
+            .filter_map(|item| item["seriesID"].as_str())
+            .collect();
+        visibility.prepare_rows(
+            server,
+            rows.iter().take(PAGE).filter(|row| {
+                row["Type"] == "Episode"
+                    && row["UserData"]["LastPlayedDate"].is_null()
+                    && uuid(row, "SeriesId")
+                        .is_some_and(|parent| watched.contains(self.key(parent).as_str()))
+            }),
+        )?;
+        for row in rows.iter().take(PAGE) {
+            let (Some(id), Some(parent)) = (uuid(row, "Id"), uuid(row, "SeriesId")) else {
+                continue;
+            };
+            if row["Type"] != "Episode"
+                || !visibility.permits(row)
+                || seen.contains(&id) && !row["UserData"]["LastPlayedDate"].is_null()
+            {
+                continue;
+            }
+            let Some(mut next) = discover::project(row, true, visibility) else {
+                continue;
+            };
+            self.identify(&mut next, id, Some(parent));
+            let Some(latest) = history
+                .iter()
+                .find(|item| item["seriesID"] == next["seriesID"])
+            else {
+                continue;
+            };
+            if latest["played"] == true
+                && next["played"] != true
+                && next["position"] == 0.0
+                && next["lastPlayed"].is_null()
+                && field(&next, "id")? != field(latest, "id")?
+                && series.insert(parent)
+            {
+                // Ranking only. This row must never be presented as a viewing.
+                next["nextEpisode"] = true.into();
+                next["lastPlayed"] = latest["lastPlayed"].clone();
+                result.push(next);
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl Viewing {
+    // NextUp can still point at the just-completed episode when sharing is
+    // off. Ask Jellyfin for precisely the current episode and its successor.
+    pub(super) fn following(
+        &self,
+        server: &Server,
+        visibility: &Visibility,
+        id: &str,
+    ) -> Result<Value, Failure> {
+        let item = Uuid::parse_str(id).map_err(|_| Failure::InvalidRequest)?;
+        let profile = self.profile.as_ref().ok_or(Failure::InvalidRequest)?;
+        let mark = profile
+            .latest(item)
+            .filter(|mark| mark.finished)
+            .ok_or(Failure::InvalidRequest)?;
+        let info = server.get(
+            "/Items",
+            &[
+                ("ids", &item.simple().to_string()),
+                ("fields", super::fields(true)),
+                ("limit", "1"),
+            ],
+        )?;
+        let current = &info["Items"][0];
+        if uuid(current, "Id") != Some(item) || current["Type"] != "Episode" {
+            return Err(Failure::InvalidReply);
+        }
+        visibility.prepare(server, std::slice::from_ref(current))?;
+        if !visibility.permits(current) {
+            return Err(Failure::InvalidReply);
+        }
+        let series = uuid(current, "SeriesId").ok_or(Failure::InvalidReply)?;
+        let episodes = server.get(
+            &format!("/Shows/{}/Episodes", series.simple()),
+            &[
+                ("startItemId", &item.simple().to_string()),
+                ("limit", "2"),
+                ("enableUserData", "true"),
+                ("isMissing", "false"),
+                ("fields", super::fields(true)),
+            ],
+        )?;
+        let rows = episodes["Items"].as_array().ok_or(Failure::InvalidReply)?;
+        let [anchor, next] = rows.as_slice() else {
+            return Ok(json!({"items":[]}));
+        };
+        let Some(next_id) = uuid(next, "Id") else {
+            return Ok(json!({"items":[]}));
+        };
+        if uuid(anchor, "Id") != Some(item)
+            || next_id == item
+            || uuid(next, "SeriesId") != Some(series)
+            || next["Type"] != "Episode"
+            || next["UserData"]["Played"] == true
+            || next["UserData"]["PlaybackPositionTicks"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+            || profile.latest(next_id).is_some()
+        {
+            return Ok(json!({"items":[]}));
+        }
+        visibility.prepare(server, std::slice::from_ref(next))?;
+        if !visibility.permits(next) {
+            return Ok(json!({"items":[]}));
+        }
+        let mut projected =
+            discover::project(next, true, visibility).ok_or(Failure::InvalidReply)?;
+        profile.identify(&mut projected, next_id, Some(series));
+        projected["nextEpisode"] = true.into();
+        projected["lastPlayed"] = mark.when.into();
+        Ok(json!({"items":[projected]}))
+    }
+}

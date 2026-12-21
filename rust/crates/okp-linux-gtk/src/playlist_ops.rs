@@ -1,4 +1,7 @@
 use super::*;
+use okp_core::url_resolver::youtube_playlist::{self, PlaylistPage};
+use okp_core::url_resolver::{self, UrlResolveError};
+use okp_core::url_start::{UrlStart, split_start_time};
 use okp_session::history::EngineReport;
 
 pub(crate) const fn select_codec_environment(
@@ -63,12 +66,37 @@ pub(crate) fn apply_endfile_error(
     diagnostic_messages: &[String],
 ) {
     eprintln!("libmpv ended the source with error {error}");
+    if let Some(marker) =
+        apply_endfile_error_with_marker(state, error, ended_path, diagnostic_messages)
+    {
+        eprintln!("{marker}");
+    }
+}
+
+pub(crate) fn apply_endfile_error_with_marker(
+    state: &Rc<RefCell<PlayerState>>,
+    error: std::ffi::c_int,
+    ended_path: Option<&str>,
+    diagnostic_messages: &[String],
+) -> Option<String> {
     let diagnostic = okp_core::playback_failure::diagnose_mpv_failure(
         error,
         diagnostic_messages,
         configured_codec_environment(),
     );
-    apply_endfile_diagnostic(state, ended_path, diagnostic);
+    let fatal_marker = (diagnostic.kind
+        == okp_core::playback_failure::PlaybackFailureKind::MissingCodec)
+        .then(|| {
+            okp_core::playback_failure::format_decoder_fatal_marker(
+                okp_core::playback_failure::DecoderFatalOrigin::EndFileError(error),
+                &diagnostic,
+            )
+        });
+    if apply_endfile_diagnostic(state, ended_path, diagnostic) {
+        fatal_marker
+    } else {
+        None
+    }
 }
 
 pub(crate) fn apply_endfile_eof_diagnostic(
@@ -76,15 +104,29 @@ pub(crate) fn apply_endfile_eof_diagnostic(
     ended_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> bool {
-    let Some(diagnostic) = okp_core::playback_failure::diagnose_mpv_eof(
-        diagnostic_messages,
-        configured_codec_environment(),
-    ) else {
+    let Some(marker) =
+        apply_endfile_eof_diagnostic_with_marker(state, ended_path, diagnostic_messages)
+    else {
         return false;
     };
-    eprintln!("libmpv reached EOF after reporting a codec failure");
-    apply_endfile_diagnostic(state, ended_path, diagnostic);
+    eprintln!("{marker}");
     true
+}
+
+pub(crate) fn apply_endfile_eof_diagnostic_with_marker(
+    state: &Rc<RefCell<PlayerState>>,
+    ended_path: Option<&str>,
+    diagnostic_messages: &[String],
+) -> Option<String> {
+    let diagnostic = okp_core::playback_failure::diagnose_mpv_eof(
+        diagnostic_messages,
+        configured_codec_environment(),
+    )?;
+    let fatal_marker = okp_core::playback_failure::format_decoder_fatal_marker(
+        okp_core::playback_failure::DecoderFatalOrigin::EndFileEof,
+        &diagnostic,
+    );
+    apply_endfile_diagnostic(state, ended_path, diagnostic).then_some(fatal_marker)
 }
 
 /// Diagnose a decoder message libmpv logged while the source was open.
@@ -106,6 +148,20 @@ pub(crate) fn runtime_decoder_notice(
     warned_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> Option<okp_core::playback_failure::PlaybackFailureDiagnostic> {
+    let (diagnostic, marker) =
+        runtime_decoder_notice_with_marker(state, warned_path, diagnostic_messages)?;
+    eprintln!("{marker}");
+    Some(diagnostic)
+}
+
+pub(crate) fn runtime_decoder_notice_with_marker(
+    state: &Rc<RefCell<PlayerState>>,
+    warned_path: Option<&str>,
+    diagnostic_messages: &[String],
+) -> Option<(
+    okp_core::playback_failure::PlaybackFailureDiagnostic,
+    String,
+)> {
     let diagnostic = okp_core::playback_failure::diagnose_mpv_runtime(
         diagnostic_messages,
         configured_codec_environment(),
@@ -114,8 +170,8 @@ pub(crate) fn runtime_decoder_notice(
     if warned_path.is_some_and(|warned| !current_engine_path_matches(state, warned)) {
         return None;
     }
-    eprintln!("libmpv logged a decoder problem; playback continues");
-    Some(diagnostic)
+    let marker = okp_core::playback_failure::format_decoder_notice_marker(&diagnostic);
+    Some((diagnostic, marker))
 }
 
 /// The source the transport surface would arm Retry for right now, or `None`
@@ -163,7 +219,9 @@ fn apply_endfile_diagnostic(
 /// Return to idle: nothing is open and Up Next is empty.
 pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
     retire_loaded_media(state);
-    state.borrow_mut().playlist.closed();
+    let mut state = state.borrow_mut();
+    state.playlist.closed();
+    state.lanes.set_loaded(false);
 }
 
 /// Retire the open source but keep Up Next as it is (the file went to Trash). No folder
@@ -182,7 +240,7 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
     state.current_video_dimensions = None;
-    advance_source_generation(&mut state);
+    advance_source_generation(&mut state, None);
     state.replay_on_reach.clear();
     state.thumbnail_request_key = None;
     state.chapters_snapshot.clear();
@@ -193,6 +251,7 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.pending_preferences = None;
     state.video_transform.reset();
     state.ab_loop = AbLoopState::default();
+    state.karaoke.begin_source();
     // Reset the transport-surface model: nothing is loading or failed anymore.
     state.media_load_state = network_media::MediaLoadState::Idle;
     state.retry_load_source = None;
@@ -248,29 +307,25 @@ fn load_media_url_with_intent(
     intent: okp_core::history::HistoryOpenIntent,
     arm_replay: bool,
 ) {
-    if !is_media_url(&url) {
-        return;
+    open_url_with_intent(state, split_start_time(&url), intent, arm_replay);
+}
+
+fn open_url_with_intent(
+    state: &Rc<RefCell<PlayerState>>,
+    url: UrlStart,
+    intent: okp_core::history::HistoryOpenIntent,
+    arm_replay: bool,
+) {
+    let mut url = url;
+    let page = PlaylistPage::parse(&url.url);
+    let arm_replay = arm_replay && page.is_none();
+    if let Some(page) = page {
+        url.url = page.into_url();
     }
-
-    let source = PlaylistItem::Url(url.clone());
-    let start = prepare_history_open(state, &source);
-
-    let result = {
-        let state = state.borrow();
-        load_new_url_source(&state, &url)
-    };
-
-    match result {
-        Some(Err(error)) => {
-            history_open_refused(state, source);
-            eprintln!("Failed to load URL '{url}': {error}");
-            set_load_failure(state, url, format!("libmpv error {error}"));
-        }
-        Some(Ok(())) | None => {
-            remember_opened_url(state, url.clone(), start, intent);
-            if arm_replay {
-                arm_replay_cache_candidate(state, url);
-            }
+    if load_media_url_source(state, &url, intent, None) {
+        follow_open(state, PlaylistItem::Url(url.url.clone()));
+        if arm_replay {
+            arm_replay_cache_candidate(state, url.url);
         }
     }
 }
@@ -284,27 +339,34 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         return false;
     }
     note_window_open(state);
+    let split = split_start_time(&url);
+    let url = &split.url;
 
     // The session's History reopen rule: only this open plays a saved copy, never in a
     // private session or while caching is off.
     let cached = {
         let mut state = state.borrow_mut();
-        let selector = configured_url_load_options(&state.settings, &url)
+        let selector = configured_url_load_options(&state.settings, url)
             .ytdl_format()
             .map(str::to_owned);
         let enabled = state.settings.replay_cache_enabled();
         let private_session = state.private_session;
         state
             .replay_cache
-            .history_replay(&url, selector.as_deref(), enabled, private_session)
+            .history_replay(url, selector.as_deref(), enabled, private_session)
     };
     let Some(cached) = cached else {
-        load_media_url(state, url);
+        open_url_with_intent(
+            state,
+            split,
+            okp_core::history::HistoryOpenIntent::Explicit,
+            true,
+        );
         return true;
     };
 
     let source = PlaylistItem::Url(url.clone());
-    let start = prepare_history_open(state, &source);
+    let start = prepare_history_open_at(state, &source, split.start);
     let path = cached.path.clone();
     let result = {
         let state = state.borrow();
@@ -312,15 +374,21 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     };
     if matches!(result, Some(Err(_))) {
         drop(cached);
-        state.borrow_mut().replay_cache.reject(&url);
-        load_media_url(state, url);
+        state.borrow_mut().replay_cache.reject(url);
+        open_url_with_intent(
+            state,
+            split,
+            okp_core::history::HistoryOpenIntent::Explicit,
+            true,
+        );
         return true;
     }
 
     remember_opened_url(
         state,
-        url,
+        url.clone(),
         start,
+        split.start,
         okp_core::history::HistoryOpenIntent::Explicit,
     );
     {
@@ -383,19 +451,31 @@ pub(crate) fn prepare_history_open(
     state: &Rc<RefCell<PlayerState>>,
     source: &PlaylistItem,
 ) -> Option<f64> {
+    prepare_history_open_at(state, source, None)
+}
+
+fn prepare_history_open_at(
+    state: &Rc<RefCell<PlayerState>>,
+    source: &PlaylistItem,
+    url_start: Option<f64>,
+) -> Option<f64> {
     let mut state = state.borrow_mut();
+    crate::music_lane::note_external_open(&mut state, source);
     let start = state
         .next_launch_directives
         .as_ref()
         .and_then(|directives| directives.resume_seconds)
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .or(url_start);
     let resume_enabled = state.settings.resume_enabled();
     state.history.prepare(source, start, resume_enabled)
 }
 
 /// The engine refused `source`: the history follows nothing now.
 fn history_open_refused(state: &Rc<RefCell<PlayerState>>, source: PlaylistItem) {
-    state.borrow_mut().history.dispatched(
+    let mut state = state.borrow_mut();
+    state.url_resolver.cancel();
+    state.history.dispatched(
         source,
         false,
         okp_core::history::HistoryOpenIntent::Automatic,
@@ -442,6 +522,29 @@ pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
         }
     }
     outcome
+}
+
+/// Keep the next queued YouTube track resolving while the current one plays (#1242), so Next
+/// and an end-of-file advance adopt the result instead of a cold `yt-dlp` run. The session
+/// decides which track ([`okp_session::queue_prefetch`]); the shell only hands over its state.
+pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
+    let mut guard = state.borrow_mut();
+    let state = &mut *guard;
+    let current = current_history_source(state);
+    // Only once the engine took the current source: a URL becomes the source as its resolve
+    // starts, and a prefetch then would race that open. The resolver also waits for the
+    // open's own `yt-dlp` to finish (`SessionUrlResolver::open_settled`).
+    let media_active = has_loaded_media_state(state)
+        && state.media_load_state == network_media::MediaLoadState::Playing;
+    let target = okp_session::queue_prefetch::queue_prefetch_target(
+        media_active,
+        state.private_session,
+        state.playlist.list(),
+        current.as_ref(),
+        &state.url_resolver,
+        state.replay_cache.session_cache(),
+    );
+    state.url_resolver.prefetch_queue(target.as_deref());
 }
 
 /// What a [`poll_playlist`] did.
@@ -504,10 +607,16 @@ fn load_media_path_source(
     }
     let source = PlaylistItem::Local(path.clone());
     let start = prepare_history_open(state, &source);
+    let lane_start = state.borrow_mut().lane_start.take();
 
     let result = {
         let state = state.borrow();
-        load_new_source(&state, |mpv| mpv.load_file(&path))
+        load_new_source(&state, |mpv| match (lane_start, path.to_str()) {
+            (Some(seconds), Some(target)) => mpv
+                .load_with_file_options(target, &[("start", format!("{seconds:.3}"))])
+                .map(|_| ()),
+            _ => mpv.load_file(&path),
+        })
     };
 
     match result {
@@ -559,13 +668,14 @@ fn remember_opened_media_source(
     let retry_source = network_media::LoadFailureSource::local(path.clone());
     let nfo_path = path.clone();
     let mut state = state.borrow_mut();
-    advance_source_generation(&mut state);
+    advance_source_generation(&mut state, None);
     state
         .history
         .dispatched(PlaylistItem::Local(path.clone()), true, intent);
     let directives = state.next_launch_directives.take().unwrap_or_default();
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
+    state.karaoke.begin_source();
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.set_media_source(Some(path.clone()));
     }
@@ -610,41 +720,378 @@ fn remember_opened_url(
     state: &Rc<RefCell<PlayerState>>,
     url: String,
     remembered_resume: Option<f64>,
+    url_start: Option<f64>,
     intent: okp_core::history::HistoryOpenIntent,
 ) {
-    remember_opened_url_source(state, url.clone(), remembered_resume, intent);
+    remember_opened_url_source(state, url.clone(), remembered_resume, url_start, intent);
     follow_open(state, PlaylistItem::Url(url));
 }
 
 /// Load a URL the playlist chose; Up Next is the playlist's to update.
 fn load_media_url_source(
     state: &Rc<RefCell<PlayerState>>,
-    url: String,
-    save_previous: bool,
+    split: &UrlStart,
+    intent: okp_core::history::HistoryOpenIntent,
+    playlist_request_id: Option<u64>,
 ) -> bool {
-    if !is_media_url(&url) {
+    let url = &split.url;
+    if !is_playable_playlist_url(url) {
         return false;
     }
     let source = PlaylistItem::Url(url.clone());
-    let start = prepare_history_open(state, &source);
+    let start = prepare_history_open_at(state, &source, split.start);
+    let lane_start = state.borrow_mut().lane_start.take();
+    if okp_core::jellyfin::is_direct_play(url)
+        && okp_core::jellyfin::direct_play_title(url).is_none()
+        && !okp_core::jellyfin::is_unavailable_playlist_stream(url)
+    {
+        history_open_refused(state, source);
+        set_load_failure(
+            state,
+            url.clone(),
+            "Open this video again from the Jellyfin library.".to_owned(),
+        );
+        return false;
+    }
+    let (has_engine, resolves) = {
+        let state = state.borrow();
+        let has_engine = state.mpv.is_some();
+        // A fresh profile's first own yt-dlp may still be installing: the
+        // resolver then waits for it rather than refusing the page (#1230).
+        let resolves =
+            has_engine && url_resolver::needs_yt_dlp(url) && state.url_resolver.resolver_expected();
+        (has_engine, resolves)
+    };
+
+    if resolves {
+        remember_resolving_url_source(state, url.clone(), start, split.start, intent);
+        let mut state = state.borrow_mut();
+        if playlist_request_id.is_none()
+            && let Some(mpv) = &state.mpv
+        {
+            let _ = mpv.stop_sync();
+        }
+        let options = configured_raw_mpv_options(&state.settings);
+        state.url_resolver.set_mpv_options(options);
+        let request_id = playlist_request_id.unwrap_or(state.source_generation);
+        state
+            .url_resolver
+            .start_when_ready(url.clone(), None, request_id);
+        return true;
+    }
+
+    if has_engine && url_resolver::requires_yt_dlp(url) {
+        remember_opened_url_source(state, url.clone(), start, split.start, intent);
+        if let Some(mpv) = state.borrow().mpv.as_ref() {
+            let _ = mpv.stop_sync();
+        }
+        if let Some(line) = okp_session::url_resolve::extractor_failure_log_line(
+            "Open URL",
+            &UrlResolveError::ToolMissing,
+        ) {
+            eprintln!("{line}");
+        }
+        fail_url_resolution(
+            state,
+            url.clone(),
+            url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing),
+        );
+        return false;
+    }
 
     let result = {
         let state = state.borrow();
-        load_new_url_source(&state, &url)
+        load_new_url_source(&state, url, lane_start)
     };
+    if let Some(Err(error)) = result {
+        history_open_refused(state, source);
+        eprintln!("Failed to load URL '{url}': {error}");
+        set_load_failure(state, url.clone(), format!("libmpv error {error}"));
+        return false;
+    }
+    remember_opened_url_source(state, url.clone(), start, split.start, intent);
+    true
+}
 
-    match result {
-        Some(Err(error)) => {
-            history_open_refused(state, source);
-            eprintln!("Failed to load URL '{url}': {error}");
-            set_load_failure(state, url, format!("libmpv error {error}"));
-            false
-        }
-        Some(Ok(())) | None => {
-            remember_opened_url_source(state, url, start, open_intent(save_previous));
-            true
+/// Replace only the page at the cursor. Opening the track via Open URL
+/// again would reset Up Next and discard the rest of the playlist.
+fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, request_id: u64) {
+    let PlaylistItem::Url(url) = item else { return };
+    let (subtitles, tracks, start) = {
+        let mut player = state.borrow_mut();
+        let start = player
+            .pending_resume
+            .filter(|resume| resume.target.origin == launch_args::ResumeOrigin::ExplicitLaunch)
+            .map(|resume| resume.target.seconds);
+        (
+            std::mem::take(&mut player.pending_subtitles),
+            player.pending_launch_tracks.take(),
+            start,
+        )
+    };
+    let split = UrlStart { url, start };
+    if load_media_url_source(state, &split, open_intent(true), Some(request_id)) {
+        let mut player = state.borrow_mut();
+        player.pending_subtitles = subtitles;
+        player.pending_launch_tracks = tracks.map(|tracks| PendingLaunchTracks {
+            source_generation: player.source_generation,
+            ..tracks
+        });
+    }
+}
+
+fn persist_rotated_cookies_file(path: &Path, rotated: &[okp_core::youtube_access::WebCookie]) {
+    if rotated.is_empty()
+        || !path.is_file()
+        || !crate::youtube_signin::is_managed_cookies_file(path)
+    {
+        return;
+    }
+    let Ok(existing_raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut merged = okp_core::youtube_access::parse_netscape_cookie_text(&existing_raw);
+    for cookie in rotated {
+        if let Some(slot) = merged.iter_mut().find(|existing| {
+            existing.domain.eq_ignore_ascii_case(&cookie.domain)
+                && existing.path == cookie.path
+                && existing.name == cookie.name
+        }) {
+            *slot = cookie.clone();
+        } else {
+            merged.push(cookie.clone());
         }
     }
+    let text = okp_core::youtube_access::netscape_cookie_text(&merged);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
+    }
+    if std::io::Write::write_all(&mut tmp, text.as_bytes()).is_ok() {
+        let _ = tmp.persist(path);
+    }
+}
+
+pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
+    let (completion, playlist, rotated_cookies_target) = {
+        let mut player = state.borrow_mut();
+        if let Some(url) = player.url_resolver.take_refused() {
+            reopen_url_for_retry(&mut player, url);
+        }
+        let completion = player.url_resolver.poll();
+        let playlist = player.url_resolver.take_playlist();
+        let mut rotated = Vec::new();
+        for event in player.url_resolver.take_access_events() {
+            if let okp_session::youtube_access::YoutubeAccessEvent::CookiesRotated { cookies } =
+                event
+            {
+                rotated.extend(cookies);
+            }
+        }
+        let rotated_cookies_target = (!rotated.is_empty()
+            && !player.private_session
+            && player.settings.youtube_cookies_source()
+                == okp_core::settings::YoutubeCookiesSource::File)
+            .then(|| {
+                player
+                    .settings
+                    .youtube_cookies_file()
+                    .map(|path| (path, rotated))
+            })
+            .flatten();
+        (completion, playlist, rotated_cookies_target)
+    };
+    if let Some((path, rotated)) = rotated_cookies_target {
+        persist_rotated_cookies_file(&path, &rotated);
+    }
+    if let Some(outcome) = playlist {
+        let page = state.borrow().current_url.clone()?;
+        let request_id = state.borrow().source_generation;
+        let mut notice = None;
+        let first = outcome.and_then(|playlist| {
+            if playlist.truncated {
+                notice = Some(format!(
+                    "Only the first {} playlist entries were read.",
+                    youtube_playlist::MAX_ENTRIES
+                ));
+            }
+            state
+                .borrow_mut()
+                .playlist
+                .expand_playlist(playlist.entries, request_id)
+                .ok_or_else(|| UrlResolveError::Failed {
+                    detail: "Could not add the YouTube playlist to the queue.".to_owned(),
+                })
+        });
+        match first {
+            Ok(item) => open_playlist_track(state, item, request_id),
+            Err(error) => fail_url_resolution(state, page, youtube_playlist::diagnose(&error)),
+        }
+        return notice;
+    }
+    let Some(mut completion) = completion else {
+        apply_guest_metadata(state);
+        return None;
+    };
+    let recovering = {
+        let mut player = state.borrow_mut();
+        let player = &mut *player;
+        player
+            .resolved_playback
+            .prepare_retry(&mut player.url_resolver, &mut completion);
+        player.resolved_playback.recovering()
+    };
+    if !recovering
+        && matches!(
+            completion.outcome,
+            Err(UrlResolveError::NotPlayableMedia { .. })
+        )
+    {
+        let next = state
+            .borrow_mut()
+            .playlist
+            .skip_unavailable_start(completion.request_id);
+        if let Some(item) = next {
+            open_playlist_track(state, item, completion.request_id);
+            return None;
+        }
+    }
+    let url = completion.original_url.clone();
+    let load = match &completion.outcome {
+        Ok(_) => {
+            let mut state = state.borrow_mut();
+            let mut playback = std::mem::take(&mut state.resolved_playback);
+            let mut target = None;
+            let result = load_new_source(&state, |mpv| {
+                target = playback.load(mpv, &state.url_resolver, &mut completion)?;
+                Ok(())
+            });
+            state.resolved_playback = playback;
+            if matches!(result, Some(Ok(())))
+                && let Ok(resolved) = completion.outcome
+            {
+                state.resolved_engine_url = target;
+                state.resolved_url_title = resolved.title;
+                if let Some(storyboard) = resolved.storyboard {
+                    state.storyboard = Some(storyboard);
+                    state.storyboard_fetch_started = false;
+                }
+                let private = state.private_session;
+                let posters = state.url_posters.get_or_insert_with(|| {
+                    okp_session::url_poster::SessionUrlPosters::new(Some(thumbnails::cache_base()))
+                });
+                posters.set_private(private);
+                posters.fetch(&url, resolved.thumbnail_url.as_deref());
+            }
+            result
+        }
+        Err(error) if url_resolver::falls_back_to_direct(error, &url) => {
+            load_new_url_source(&state.borrow(), &url, None)
+        }
+        Err(error) => {
+            let mut diagnostic = url_resolver::diagnose_resolve_error(error);
+            if matches!(error, UrlResolveError::SignInRequired { .. })
+                && okp_core::youtube_open::is_youtube_url(&url)
+                && !state.borrow().private_session
+            {
+                diagnostic.kind = okp_core::playback_failure::PlaybackFailureKind::SignInRequired;
+                let recovery = "Configure browser cookies or a cookies file in Settings → Integration → Online video, then retry.";
+                if let Some((head, reason)) = diagnostic
+                    .message
+                    .split_once(&format!("\n{}", url_resolver::EXTRACTOR_REASON_PREFIX))
+                {
+                    diagnostic.message = format!(
+                        "{head} {recovery}\n{}{reason}",
+                        url_resolver::EXTRACTOR_REASON_PREFIX
+                    );
+                } else {
+                    diagnostic.message = format!("{} {recovery}", diagnostic.message);
+                }
+            }
+            fail_url_resolution(state, url, diagnostic);
+            return None;
+        }
+    };
+    if let Some(Err(error)) = load {
+        let recovered = {
+            let mut player = state.borrow_mut();
+            if player.url_resolver.fall_back_from_guest(&url) {
+                player.resolved_engine_url = None;
+                player.media_load_state = network_media::MediaLoadState::Loading;
+                player.last_load_diagnostic = None;
+                true
+            } else if player.url_resolver.retry_after_engine_failure(&url) {
+                reopen_url_for_retry(&mut player, url.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if !recovered {
+            fail_url_resolution(
+                state,
+                url,
+                okp_core::playback_failure::PlaybackFailureDiagnostic::application(format!(
+                    "libmpv error {error}"
+                )),
+            );
+        }
+    }
+    apply_guest_metadata(state);
+    None
+}
+
+fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
+    let guest_metadata = state.borrow_mut().url_resolver.take_guest_metadata();
+    if let Some(metadata) = guest_metadata {
+        let mut player = state.borrow_mut();
+        if player.current_url.as_deref() == Some(metadata.original_url.as_str()) {
+            if !metadata.chapters.is_empty()
+                && let Some(mpv) = player.mpv.as_ref()
+            {
+                let chapters: Vec<_> = metadata
+                    .chapters
+                    .iter()
+                    .map(|chapter| (chapter.start, chapter.title.as_deref()))
+                    .collect();
+                let _ = mpv.set_chapters(&chapters);
+            }
+            if let Some(title) = metadata.title {
+                player.resolved_url_title = Some(title);
+            }
+            if let Some(storyboard) = metadata.storyboard {
+                player.storyboard = Some(storyboard);
+                player.storyboard_fetch_started = false;
+            }
+            let private = player.private_session;
+            let posters = player.url_posters.get_or_insert_with(|| {
+                okp_session::url_poster::SessionUrlPosters::new(Some(thumbnails::cache_base()))
+            });
+            posters.set_private(private);
+            posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
+        }
+    }
+}
+
+fn fail_url_resolution(
+    state: &Rc<RefCell<PlayerState>>,
+    url: String,
+    diagnostic: okp_core::playback_failure::PlaybackFailureDiagnostic,
+) {
+    history_open_refused(state, PlaylistItem::Url(url.clone()));
+    let mut state = state.borrow_mut();
+    state.pending_resume = None;
+    state.pending_launch_tracks = None;
+    state.media_load_state = network_media::MediaLoadState::Failed;
+    state.retry_load_source = Some(network_media::LoadFailureSource::url(url));
+    state.last_load_diagnostic = Some(diagnostic);
 }
 
 fn load_new_source(
@@ -652,21 +1099,50 @@ fn load_new_source(
     load: impl FnOnce(&Mpv) -> Result<(), okp_mpv::MpvError>,
 ) -> Option<Result<(), okp_mpv::MpvError>> {
     let mpv = state.mpv.as_ref()?;
-    Some(load_new_source_with_global_subtitle_scale(
-        mpv,
-        state.settings.subtitle_scale(),
-        load,
-    ))
+    crate::load_steps::log_load_step("loadfile-begin");
+    let result =
+        load_new_source_with_global_subtitle_scale(mpv, state.settings.subtitle_scale(), load);
+    if result.is_ok() {
+        crate::load_steps::log_load_step("loadfile-sent");
+    }
+    Some(result)
 }
 
-fn load_new_url_source(state: &PlayerState, url: &str) -> Option<Result<(), okp_mpv::MpvError>> {
-    let mpv = state.mpv.as_ref()?;
-    let options = configured_url_load_options(&state.settings, url);
-    Some(load_new_source_with_global_subtitle_scale(
-        mpv,
-        state.settings.subtitle_scale(),
-        |mpv| mpv.load_url_with_ytdl_format(url, options.ytdl_format()),
-    ))
+pub(crate) fn url_load_file_options(
+    url: &str,
+    lane_start: Option<f64>,
+) -> Vec<(&'static str, String)> {
+    let mut options = vec![("ytdl", "no".to_owned())];
+    if let Some(seconds) = lane_start.filter(|s| s.is_finite() && *s > 0.0) {
+        options.push(("start", format!("{seconds:.3}")));
+    }
+    if okp_core::jellyfin::is_direct_play(url) {
+        if let Some(title) = okp_core::jellyfin::direct_play_title(url) {
+            options.push(("force-media-title", title));
+        }
+        // Stream directly without spooling to disk so range seeks stay nimble.
+        options.extend([
+            ("cache", "yes".to_owned()),
+            ("cache-secs", "20".to_owned()),
+            ("demuxer-max-bytes", "134217728".to_owned()),
+            ("demuxer-max-back-bytes", "67108864".to_owned()),
+            ("cache-pause-initial", "no".to_owned()),
+            ("cache-on-disk", "no".to_owned()),
+        ]);
+        options.extend(okp_core::jellyfin::initial_tracks(url));
+    }
+    options
+}
+
+fn load_new_url_source(
+    state: &PlayerState,
+    url: &str,
+    lane_start: Option<f64>,
+) -> Option<Result<(), okp_mpv::MpvError>> {
+    let options = url_load_file_options(url, lane_start);
+    load_new_source(state, |mpv| {
+        mpv.load_with_file_options(url, &options).map(|_| ())
+    })
 }
 
 pub(crate) fn configured_url_load_options(
@@ -687,7 +1163,7 @@ pub(crate) fn load_new_source_with_global_subtitle_scale(
     global_scale: f64,
     load: impl FnOnce(&Mpv) -> Result<(), okp_mpv::MpvError>,
 ) -> Result<(), okp_mpv::MpvError> {
-    if let Err(error) = mpv.set_subtitle_scale(global_scale) {
+    if let Err(error) = mpv.set_subtitle_scale_async(global_scale) {
         eprintln!("Failed to reset subtitle size for new media: {error}");
     }
     load(mpv)
@@ -702,6 +1178,7 @@ pub(crate) fn remember_loaded_url_source(state: &Rc<RefCell<PlayerState>>, url: 
         state,
         url,
         start,
+        None,
         okp_core::history::HistoryOpenIntent::Explicit,
     );
 }
@@ -711,16 +1188,41 @@ fn remember_opened_url_source(
     state: &Rc<RefCell<PlayerState>>,
     url: String,
     remembered_resume: Option<f64>,
+    url_start: Option<f64>,
     intent: okp_core::history::HistoryOpenIntent,
 ) {
+    remember_url_source(state, url, remembered_resume, url_start, intent, false);
+}
+
+/// [`remember_opened_url_source`] for a page the resolver starts on next: the Open URL
+/// dialog's prefetch of that page keeps running for the start to adopt (#1340).
+fn remember_resolving_url_source(
+    state: &Rc<RefCell<PlayerState>>,
+    url: String,
+    remembered_resume: Option<f64>,
+    url_start: Option<f64>,
+    intent: okp_core::history::HistoryOpenIntent,
+) {
+    remember_url_source(state, url, remembered_resume, url_start, intent, true);
+}
+
+fn remember_url_source(
+    state: &Rc<RefCell<PlayerState>>,
+    url: String,
+    remembered_resume: Option<f64>,
+    url_start: Option<f64>,
+    intent: okp_core::history::HistoryOpenIntent,
+    resolves: bool,
+) {
     let mut state = state.borrow_mut();
-    advance_source_generation(&mut state);
+    advance_source_generation(&mut state, resolves.then_some(url.as_str()));
     state
         .history
         .dispatched(PlaylistItem::Url(url.clone()), true, intent);
     let directives = state.next_launch_directives.take().unwrap_or_default();
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
+    state.karaoke.begin_source();
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.set_media_source(None);
     }
@@ -731,12 +1233,11 @@ fn remember_opened_url_source(
     state.chapters_snapshot.clear();
     state.pending_subtitles.clear();
     state.pending_resume =
-        launch_args::resolve_resume(directives.resume_seconds, remembered_resume).map(|target| {
-            PendingResume {
+        launch_args::resolve_resume(directives.resume_seconds.or(url_start), remembered_resume)
+            .map(|target| PendingResume {
                 source_generation: state.source_generation,
                 target,
-            }
-        });
+            });
     state.pending_launch_tracks = directives.has_tracks().then_some(PendingLaunchTracks {
         source_generation: state.source_generation,
         subtitle: directives.subtitle,
@@ -810,7 +1311,7 @@ pub(crate) fn load_playlist_item(
     // applies, which `note_window_open` does not count. EOF auto-advance passes `false`.
     let playable = match &item {
         PlaylistItem::Local(path) => is_media_path(path),
-        PlaylistItem::Url(url) => is_media_url(url),
+        PlaylistItem::Url(url) => is_playable_playlist_url(url),
     };
     if save_previous && playable {
         note_window_open(state);
@@ -818,11 +1319,17 @@ pub(crate) fn load_playlist_item(
     let loaded = match item {
         PlaylistItem::Local(path) => load_media_path_source(state, path, save_previous),
         PlaylistItem::Url(url) => {
-            let loaded = load_media_url_source(state, url.clone(), save_previous);
+            let mut split = split_start_time(&url);
+            let page = PlaylistPage::parse(&split.url);
+            let arm_replay = page.is_none() && state.borrow().replay_on_reach.contains(&url);
+            if let Some(page) = page {
+                split.url = page.into_url();
+            }
+            let loaded = load_media_url_source(state, &split, open_intent(save_previous), None);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
-            if loaded && state.borrow().replay_on_reach.contains(&url) {
-                arm_replay_cache_candidate(state, url);
+            if loaded && arm_replay {
+                arm_replay_cache_candidate(state, split.url);
             }
             loaded
         }
@@ -838,7 +1345,7 @@ pub(crate) fn load_m3u_playlist(
     path: &Path,
     status_toast: &StatusToast,
 ) -> bool {
-    let playlist = match okp_session::playlist::read_m3u(path) {
+    let playlist = match okp_session::playlist::read_titled_m3u(path) {
         Ok(playlist) => playlist,
         Err(M3uReadError::NotPlaylist) => {
             status_toast.show("Choose an M3U playlist");
@@ -854,8 +1361,8 @@ pub(crate) fn load_m3u_playlist(
         }
     };
 
-    let count = playlist.len();
-    if play_list(state, playlist) {
+    let count = playlist.items.len();
+    if play_saved(state, playlist) {
         status_toast.show(&format!("Playlist opened: {count} item{}", plural_s(count)));
         return true;
     }
@@ -865,7 +1372,16 @@ pub(crate) fn load_m3u_playlist(
 }
 
 pub(crate) fn load_m3u_playlist_silent(state: &Rc<RefCell<PlayerState>>, path: &Path) -> bool {
-    okp_session::playlist::read_m3u(path).is_ok_and(|playlist| play_list(state, playlist))
+    okp_session::playlist::read_titled_m3u(path).is_ok_and(|playlist| play_saved(state, playlist))
+}
+
+/// Play a saved copy as Up Next, keeping the names its URL entries were saved with.
+fn play_saved(
+    state: &Rc<RefCell<PlayerState>>,
+    playlist: okp_session::playlist::SavedPlaylist,
+) -> bool {
+    let open = state.borrow().playlist.open_saved(playlist);
+    open.is_some_and(|open| play_planned(state, open))
 }
 
 /// Play `items` as Up Next, in this order, from the first.
@@ -1019,29 +1535,14 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         path
     };
 
-    let preferences = restart_current_file_preferences(state, &path);
+    let source = PlaylistItem::Local(path);
     let mut state = state.borrow_mut();
     state.pending_resume = None;
-    state.pending_preferences =
-        preferences.map(|preferences| (PlaylistItem::Local(path), preferences));
-    true
-}
-
-/// The remembered choices a repeat of `path` re-applies: as for any open, none in a
-/// private session. A repeat starts at zero, so no position is restored.
-fn restart_current_file_preferences(
-    state: &Rc<RefCell<PlayerState>>,
-    path: &Path,
-) -> Option<history::PlaybackPreferences> {
-    let state = state.borrow();
-    state
+    state.pending_preferences = state
         .history
-        .restore_for_open(
-            &PlaylistItem::Local(path.to_path_buf()),
-            state.private_session,
-            false,
-        )
-        .choices
+        .repeat_choices(&source)
+        .map(|choices| (source, choices));
+    true
 }
 
 /// Seek the loaded media to `seconds` without reloading it, as an explicit launch position: an
@@ -1128,7 +1629,27 @@ fn track_selection_id(selection: launch_args::TrackSelection) -> Option<i64> {
     }
 }
 
-fn advance_source_generation(state: &mut PlayerState) {
+fn reset_storyboard_state(state: &mut PlayerState) {
+    if let Some(cancel) = state.storyboard_cancel.take() {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+    state.storyboard = None;
+    state.storyboard_frames.clear();
+    state.storyboard_fetch_started = false;
+}
+
+/// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch
+/// survives for that start to adopt (#1340); every other new source ends the prefetch.
+fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
+    state.resolved_playback.clear();
+    match resolving {
+        Some(url) => state.url_resolver.cancel_for_open(url),
+        None => state.url_resolver.cancel(),
+    }
+    state.resolved_engine_url = None;
+    state.resolved_url_title = None;
+    reset_storyboard_state(state);
+    state.deferred_url_poster = false;
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.replay_cache.source_changed();
@@ -1167,10 +1688,9 @@ pub(crate) fn try_pending_playback_preferences(state: &Rc<RefCell<PlayerState>>)
             .and_then(Mpv::observed_video_dimensions)
             .is_some();
         (
-            state
-                .mpv
-                .as_ref()
-                .map(|mpv| apply_playback_preferences(mpv, &preferences, video_available)),
+            state.mpv.as_ref().map(|mpv| {
+                okp_session::history::apply_mpv_file_choices(mpv, &preferences, video_available)
+            }),
             video_available,
         )
     };
@@ -1188,68 +1708,6 @@ pub(crate) fn try_pending_playback_preferences(state: &Rc<RefCell<PlayerState>>)
         Some(Err(error)) => eprintln!("Failed to restore playback preferences: {error}"),
         None => {}
     }
-}
-
-pub(crate) fn apply_playback_preferences(
-    mpv: &Mpv,
-    preferences: &history::PlaybackPreferences,
-    video_available: bool,
-) -> Result<(), okp_mpv::MpvError> {
-    let tracks = mpv.observed_tracks();
-
-    if let Some(enabled) = preferences.audio_enabled {
-        if !enabled {
-            mpv.select_audio(None)?;
-        } else if let Some(track_id) = preferences.audio_track_id
-            && tracks
-                .iter()
-                .any(|track| track.kind == TrackKind::Audio && track.id == track_id)
-        {
-            mpv.select_audio(Some(track_id))?;
-        }
-    }
-
-    if let Some(enabled) = preferences.subtitle_enabled {
-        if !enabled {
-            mpv.select_subtitle(None)?;
-        } else if let Some(track_id) = preferences.subtitle_track_id
-            && tracks
-                .iter()
-                .any(|track| track.kind == TrackKind::Subtitle && track.id == track_id)
-        {
-            mpv.select_subtitle(Some(track_id))?;
-        }
-    }
-
-    if let Some(enabled) = preferences.secondary_subtitle_enabled {
-        if !enabled {
-            mpv.select_secondary_subtitle(None)?;
-        } else if let Some(track_id) = preferences.secondary_subtitle_track_id
-            && tracks
-                .iter()
-                .any(|track| track.kind == TrackKind::Subtitle && track.id == track_id)
-        {
-            mpv.select_secondary_subtitle(Some(track_id))?;
-        }
-    }
-
-    if let Some(delay) = preferences.subtitle_delay.and_then(finite_option) {
-        mpv.set_subtitle_delay(delay)?;
-    }
-    if let Some(scale) = preferences.subtitle_scale.and_then(finite_option) {
-        mpv.set_subtitle_scale(scale)?;
-    }
-    if let Some(delay) = preferences.audio_delay.and_then(finite_option) {
-        mpv.set_audio_delay(delay)?;
-    }
-    if let Some(speed) = preferences.speed.and_then(finite_option) {
-        mpv.set_speed(speed)?;
-    }
-    if video_available && let Some(geometry) = preferences.video_geometry {
-        apply_video_geometry_to_mpv(mpv, geometry)?;
-    }
-
-    Ok(())
 }
 
 pub(crate) fn apply_video_geometry_to_mpv(
@@ -1463,12 +1921,25 @@ fn history_title_update(
             okp_core::nfo_metadata::HistoryTitleUpdate::Preserve
         }
         PlaylistItem::Url(_) => {
-            let title = current_media_title(state);
-            if title.trim().is_empty() {
-                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve
-            } else {
-                okp_core::nfo_metadata::HistoryTitleUpdate::Set(title)
-            }
+            // The engine's metadata snapshot can be absent at load or shutdown.
+            // The URL's display name is only a UI fallback, not a title update.
+            let title = state
+                .resolved_url_title
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    state
+                        .mpv
+                        .as_ref()
+                        .and_then(Mpv::observed_media_info)
+                        .map(|info| info.title)
+                        .filter(|title| !title.trim().is_empty())
+                });
+            title.map_or(
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Set,
+            )
         }
         PlaylistItem::Local(_) => state
             .current_nfo_title
@@ -1507,6 +1978,9 @@ pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
         .filter(|duration| duration.is_finite() && *duration > 0.0)
         && position.is_finite()
     {
+        if !private_session && let Some(view) = state.youtube.upgrade() {
+            view.progress(&source, position, duration, false);
+        }
         state.progress_reporter.observe(
             private_session,
             &source.history_key(),
@@ -1602,7 +2076,22 @@ pub(crate) fn record_ready_url_poster(state: &Rc<RefCell<PlayerState>>, engine_p
     if !current_engine_path_matches(state, engine_path) {
         return;
     }
+    prepare_ready_url_poster(&mut state.borrow_mut());
+}
+
+pub(crate) fn poll_url_posters(state: &Rc<RefCell<PlayerState>>) -> bool {
     let mut state = state.borrow_mut();
+    if state.deferred_url_poster {
+        prepare_ready_url_poster(&mut state);
+    }
+    state
+        .url_posters
+        .as_ref()
+        .is_some_and(|posters| posters.take_changed())
+}
+
+fn prepare_ready_url_poster(state: &mut PlayerState) {
+    state.deferred_url_poster = false;
     if state.private_session
         || !state.url_history_load_confirmed
         || state.media_load_state != network_media::MediaLoadState::Playing
@@ -1612,6 +2101,14 @@ pub(crate) fn record_ready_url_poster(state: &Rc<RefCell<PlayerState>>, engine_p
     let Some(url) = state.current_url.clone() else {
         return;
     };
+    if state
+        .url_posters
+        .as_ref()
+        .is_some_and(|posters| posters.is_fetching(&url))
+    {
+        state.deferred_url_poster = true;
+        return;
+    }
     let generation = state.source_generation;
     state.screenshot_jobs.prepare_url_poster(url, generation);
 }
@@ -1657,6 +2154,9 @@ pub(crate) fn finish_current_progress(
         end_reason: Some(okp_core::player::EndReason::Eof),
         ..EngineReport::default()
     });
+    if !private_session && let Some(view) = state.youtube.upgrade() {
+        view.progress(&source, 0.0, ended_duration.unwrap_or_default(), true);
+    }
     // With no history row changed (a clip shorter than the persistence interval, an open that
     // went straight to the end, a private session) finishing must not start listing files
     // that were never listed, so the history stays untouched — but reporting progress and
@@ -1696,6 +2196,9 @@ pub(crate) fn current_engine_path_matches(
     if let Some(path) = state.replay_engine_path.as_ref() {
         return path.to_string_lossy() == engine_path;
     }
+    if let Some(url) = state.resolved_engine_url.as_ref() {
+        return url == engine_path;
+    }
     state.current_url.as_ref().map_or_else(
         || {
             state
@@ -1705,6 +2208,155 @@ pub(crate) fn current_engine_path_matches(
         },
         |url| url == engine_path,
     )
+}
+
+fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
+    player.resolved_playback.clear();
+    let resume_from = player
+        .mpv
+        .as_ref()
+        .and_then(|mpv| mpv.observed_playback_state().time_pos)
+        .filter(|position| *position > 1.0);
+    if let Some(mpv) = &player.mpv {
+        let _ = mpv.stop_sync();
+    }
+    player.resolved_engine_url = None;
+    player.media_load_state = network_media::MediaLoadState::Loading;
+    player.last_load_diagnostic = None;
+    let options = configured_raw_mpv_options(&player.settings);
+    player.url_resolver.set_mpv_options(options);
+    let request_id = player.source_generation;
+    player
+        .url_resolver
+        .start_when_ready(url, resume_from, request_id);
+}
+
+/// If the engine rejected a direct guest stream or a reused cached stream,
+/// switch to the racing extractor (guest) or resolve afresh (cached) in place
+/// without surfacing a premature error card (#1250).
+pub(crate) fn fallback_guest_or_kept_stream(
+    state: &Rc<RefCell<PlayerState>>,
+    engine_path: Option<&str>,
+) -> bool {
+    if engine_path.is_some_and(|path| !current_engine_path_matches(state, path)) {
+        return false;
+    }
+    let url = {
+        let state = state.borrow();
+        if state.resolved_engine_url.is_none() || state.replay_engine_path.is_some() {
+            return false;
+        }
+        let Some(url) = state.current_url.clone() else {
+            return false;
+        };
+        url
+    };
+    let mut player = state.borrow_mut();
+    if player.url_resolver.fall_back_from_guest(&url) {
+        player.resolved_engine_url = None;
+        player.media_load_state = network_media::MediaLoadState::Loading;
+        player.last_load_diagnostic = None;
+        return true;
+    }
+    if player.url_resolver.retry_after_engine_failure(&url) {
+        reopen_url_for_retry(&mut player, url);
+        return true;
+    }
+    false
+}
+
+/// The stream host refused the resolved stream of the current page when libmpv
+/// opened it: HTTP 403, 410 or 429 on the media URL (an `EndFile` error) or on
+/// the separate audio URL (an external file libmpv could not open, which would
+/// leave the video playing silent). The shared resolver drops the refused
+/// stream from its cache and decides whether to resolve the page again, once
+/// per open (#1273); the page then resolves in place, keeping Up Next, the
+/// History row and the position. False when the event is about anything else,
+/// is stale, or the retry is spent: the usual failure handling applies.
+pub(crate) fn retry_refused_stream(
+    state: &Rc<RefCell<PlayerState>>,
+    engine_path: Option<&str>,
+    diagnostic_messages: &[String],
+) -> bool {
+    let Some(status) = okp_core::playback_failure::mpv_stream_refusal(diagnostic_messages) else {
+        return false;
+    };
+    if engine_path.is_some_and(|path| !current_engine_path_matches(state, path)) {
+        return false;
+    }
+    let url = {
+        let state = state.borrow();
+        if state.resolved_engine_url.is_none() || state.replay_engine_path.is_some() {
+            return false;
+        }
+        let Some(url) = state.current_url.clone() else {
+            return false;
+        };
+        url
+    };
+    let mut player = state.borrow_mut();
+    if player.url_resolver.fall_back_from_guest(&url) {
+        player.resolved_engine_url = None;
+        player.media_load_state = network_media::MediaLoadState::Loading;
+        player.last_load_diagnostic = None;
+        eprintln!(
+            "The stream host refused the guest stream (HTTP {status}); handing off to the extractor"
+        );
+        return true;
+    }
+    if !player.url_resolver.retry_after_engine_refusal(&url) {
+        return false;
+    }
+    eprintln!("The stream host refused the resolved stream (HTTP {status}); resolving it again");
+    reopen_url_for_retry(&mut player, url);
+    true
+}
+
+/// A demuxer can drain its last buffered packets and report a clean EOF
+/// after a network interruption. Do not finish History or advance Up Next.
+pub(crate) fn handle_interrupted_eof(
+    state: &Rc<RefCell<PlayerState>>,
+    path: Option<&str>,
+    duration: Option<f64>,
+) -> bool {
+    use okp_session::url_resolve::VodEnd;
+    {
+        let player = state.borrow();
+        if !player.resolved_playback.is_youtube_vod()
+            || player.resolved_engine_url.is_none()
+            || player.replay_engine_path.is_some()
+        {
+            return false;
+        }
+        if player.media_load_state != network_media::MediaLoadState::Playing {
+            return true;
+        }
+    }
+    if path.is_some_and(|p| !current_engine_path_matches(state, p)) {
+        return true;
+    }
+    let mut player = state.borrow_mut();
+    let player = &mut *player;
+    match player
+        .resolved_playback
+        .end(&mut player.url_resolver, duration)
+    {
+        VodEnd::Complete => return false,
+        VodEnd::Recovering => {
+            player.resolved_engine_url = None;
+            player.media_load_state = network_media::MediaLoadState::Loading;
+            player.last_load_diagnostic = None;
+        }
+        VodEnd::Truncated => {
+            player.media_load_state = network_media::MediaLoadState::Failed;
+            player.last_load_diagnostic = Some(
+                okp_core::playback_failure::PlaybackFailureDiagnostic::application(
+                    "The YouTube stream ended before the video finished.".to_owned(),
+                ),
+            );
+        }
+    }
+    true
 }
 
 /// Invalidate a cached local target that the engine rejected and immediately retry its
@@ -1849,6 +2501,12 @@ pub(crate) fn is_media_url(url: &str) -> bool {
     media_formats::is_playable_url(Some(url))
 }
 
+/// Playlist playback admits both public stream URLs and in-process `okpjellyfin://`
+/// direct-play grants, while [`is_media_url`] stays strict for untrusted external URLs.
+pub(crate) fn is_playable_playlist_url(url: &str) -> bool {
+    is_media_url(url) || okp_core::jellyfin::is_direct_play(url)
+}
+
 pub(crate) fn is_subtitle_path(path: &Path) -> bool {
     media_formats::is_subtitle(path)
 }
@@ -1883,6 +2541,24 @@ mod queue_tests {
             history,
             ..PlayerState::default()
         }))
+    }
+
+    #[test]
+    fn timed_url_keeps_one_history_identity_and_respects_launch_position() {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let url = "https://example.test/watch/clip";
+        load_media_url(&state, format!("{url}?t=4"));
+        assert_eq!(state.borrow().current_url.as_deref(), Some(url));
+        assert_eq!(state.borrow().pending_resume.unwrap().target.seconds, 4.0);
+
+        state.borrow_mut().next_launch_directives = Some(LaunchDirectives {
+            resume_seconds: Some(8.0),
+            ..Default::default()
+        });
+        load_media_url(&state, format!("{url}#t=10"));
+        let state = state.borrow();
+        assert_eq!(state.current_url.as_deref(), Some(url));
+        assert_eq!(state.pending_resume.unwrap().target.seconds, 8.0);
     }
 
     #[test]
@@ -2076,11 +2752,11 @@ mod queue_tests {
                 "a private open applies no remembered choices"
             );
         }
-        assert!(restart_current_file_preferences(&state, &path).is_none());
+        assert!(state.borrow().history.repeat_choices(&source).is_none());
 
         crate::playback::set_private_session(&mut state.borrow_mut(), false);
         assert_eq!(
-            restart_current_file_preferences(&state, &path),
+            state.borrow().history.repeat_choices(&source),
             Some(choices)
         );
     }
@@ -2728,5 +3404,18 @@ mod folder_up_next_tests {
                 queued,
             ]
         );
+    }
+
+    #[test]
+    fn jellyfin_direct_play_urls_stay_out_of_external_url_filter_but_open_with_resume_and_cache() {
+        let stream = "okpjellyfin://00000000-0000-0000-0000-000000000001/Jellyfin.mkv";
+        assert!(!is_media_url(stream));
+        assert!(is_playable_playlist_url(stream));
+
+        let opts = url_load_file_options(stream, Some(42.5));
+        assert!(opts.iter().any(|(k, v)| *k == "ytdl" && v == "no"));
+        assert!(opts.iter().any(|(k, v)| *k == "start" && v == "42.500"));
+        assert!(opts.iter().any(|(k, v)| *k == "cache" && v == "yes"));
+        assert!(opts.iter().any(|(k, v)| *k == "cache-on-disk" && v == "no"));
     }
 }

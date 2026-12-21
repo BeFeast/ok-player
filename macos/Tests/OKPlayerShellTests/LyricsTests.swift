@@ -7,18 +7,24 @@ final class LyricsTests: XCTestCase {
         "lyrics/command-cancel.json",
         "lyrics/command-configure.json",
         "lyrics/command-lookup.json",
+        "lyrics/command-practice.json",
+        "lyrics/command-loop-phrase.json",
+        "lyrics/command-end-phrase.json",
         "lyrics/enums.json",
         "lyrics/events.json",
         "lyrics/lookup-enums.json",
         "lyrics/query-lyrics-at.json",
         "lyrics/query-lyrics-lookup-at.json",
         "lyrics/query-lyrics-lookup.json",
+        "lyrics/query-lyrics-stage-at.json",
+        "lyrics/query-lyrics-stage.json",
         "lyrics/query-lyrics.json",
         "lyrics/query-reply-invalid.json",
         "lyrics/query-reply-lookup-error.json",
         "lyrics/query-reply-lookup-instrumental.json",
         "lyrics/query-reply-lookup-loading.json",
         "lyrics/query-reply-lookup-not-found.json",
+        "lyrics/query-reply-stage.json",
         "lyrics/query-reply-lookup-synced.json",
         "lyrics/query-reply-missing.json",
         "lyrics/query-reply-plain.json",
@@ -28,6 +34,10 @@ final class LyricsTests: XCTestCase {
     func testGoldenLyricsProtocolDocumentsRoundTrip() throws {
         let commands: [(String, Command)] = [
             ("lyrics/command-lookup.json", .lyrics(action: .lookup)),
+            ("lyrics/command-practice.json", .lyrics(action: .practice(generation: 7, role: .a, hints: .fade))),
+            ("lyrics/command-loop-phrase.json", .lyrics(action: .loopPhrase(
+                generation: 7, firstLine: 1, lineCount: 2, guide: true))),
+            ("lyrics/command-end-phrase.json", .lyrics(action: .endPhrase(generation: 7))),
             ("lyrics/command-cancel.json", .lyrics(action: .cancel)),
             ("lyrics/command-configure.json", .lyrics(action: .configure(
                 baseUrl: "http://127.0.0.1:41234", timeoutMs: 1500))),
@@ -43,6 +53,8 @@ final class LyricsTests: XCTestCase {
             ("lyrics/query-lyrics-at.json", .lyrics(at: 17.5)),
             ("lyrics/query-lyrics-lookup.json", .lyricsLookup(at: nil)),
             ("lyrics/query-lyrics-lookup-at.json", .lyricsLookup(at: 13.5)),
+            ("lyrics/query-lyrics-stage.json", .lyricsStage(at: nil)),
+            ("lyrics/query-lyrics-stage-at.json", .lyricsStage(at: 13.5)),
         ]
         for (name, query) in queries {
             let envelope = QueryEnvelope(query: query)
@@ -116,6 +128,9 @@ final class LyricsTests: XCTestCase {
                 canLookupOnline: false, privateSession: false))))
         XCTAssertEqual(try GoldenFixtures.encodedObject(lookupSynced), try GoldenFixtures.object("lyrics/query-reply-lookup-synced.json"))
 
+        let stage = try GoldenFixtures.decode(QueryReply.self, "lyrics/query-reply-stage.json")
+        XCTAssertEqual(try GoldenFixtures.encodedObject(stage), try GoldenFixtures.object("lyrics/query-reply-stage.json"))
+
         let lookupInstrumental = try GoldenFixtures.decode(QueryReply.self, "lyrics/query-reply-lookup-instrumental.json")
         XCTAssertEqual(lookupInstrumental, QueryReply(schemaVersion: SessionJSON.schemaVersion, result: .lyricsLookup(
             lyrics: LyricsLookupSnapshot(
@@ -165,6 +180,117 @@ final class LyricsTests: XCTestCase {
         ])
     }
 
+    func testStageHighlightsExactRepeatedWordsAndSeeksBothLines() throws {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, "lyrics/query-reply-stage.json")
+        guard case .lyricsStage(let view) = reply.result else { return XCTFail("expected lyrics") }
+        let panel = LyricsPanelView()
+        panel.frame = NSRect(x: 0, y: 0, width: 346, height: 240)
+        panel.isHidden = false
+        panel.playbackRate = 0.01 // Drive the scheduled boundaries manually.
+        var seeks: [Double] = []
+        panel.onSeek = { seeks.append($0) }
+        panel.show(view)
+        XCTAssertFalse(panel.stageButton.isHidden)
+        XCTAssertEqual(panel.stageButton.keyEquivalentModifierMask, [.command, .option])
+        panel.stageButton.performClick(nil)
+        panel.layoutSubtreeIfNeeded()
+        let stage = panel.stage
+        XCTAssertTrue(panel.scrollView.isHidden)
+        XCTAssertFalse(stage.isHidden)
+        XCTAssertEqual(stage.current.title, "🎤שלום go go")
+        XCTAssertEqual(stage.current.highlightedRange, NSRange(location: 0, length: 6))
+        XCTAssertEqual(stage.upcoming.title, "Again")
+        XCTAssertEqual(stage.upcoming.accessibilityHelp(), "Jump to next line")
+        XCTAssertFalse(stage.current.frame.intersects(stage.upcoming.frame))
+        let timers = stage.transitions
+        guard timers.count == 3 else { return XCTFail("missing fast word transitions") }
+        timers[0].fire()
+        XCTAssertEqual(stage.current.highlightedRange, NSRange(location: 7, length: 2))
+        timers[1].fire()
+        XCTAssertEqual(stage.current.highlightedRange, NSRange(location: 10, length: 2))
+        timers[2].fire()
+        XCTAssertNil(stage.current.highlightedRange, "final sung-end tag")
+        stage.current.performClick(nil)
+        stage.upcoming.performClick(nil)
+        XCTAssertEqual(seeks, [1.0, 3.0])
+        panel.show(view)
+        XCTAssertEqual(stage.current.highlightedRange, NSRange(location: 0, length: 6))
+        panel.stageButton.performClick(nil)
+        XCTAssertTrue(stage.isHidden)
+        XCTAssertTrue(stage.transitions.isEmpty)
+        XCTAssertFalse(panel.scrollView.isHidden)
+    }
+
+    func testStageCancelsOnPauseBufferHideAndPlainTrackSwitch() throws {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, "lyrics/query-reply-stage.json")
+        guard case .lyricsStage(var view) = reply.result else { return XCTFail("expected lyrics") }
+        let controller = LyricsController()
+        var requests: [Query] = []
+        controller.query = { request in
+            requests.append(request)
+            switch request {
+            case .lyricsStage: return .lyricsStage(lyrics: view)
+            case .lyricsLookup:
+                var lookup = view
+                lookup.stage = nil
+                return .lyricsLookup(lyrics: lookup)
+            default: return nil
+            }
+        }
+        let audio = AudioMetadata(title: "Test", artist: nil, album: nil)
+        var snapshot = SessionSnapshot(status: .playing, source: view.source, timePos: 1, speed: 0.01)
+        func publish(_ change: SnapshotChange) {
+            snapshot.apply(change)
+            controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
+                                      batch: EventBatch(schemaVersion: 1, events: [.snapshotChanged(changes: [change])]))
+        }
+        publish(.timePos(value: 1))
+        XCTAssertTrue(controller.show())
+        let panel = controller.panel
+        XCTAssertEqual(requests.last, .lyricsLookup(at: nil))
+        XCTAssertNil(panel.displayed.stage)
+        panel.stageButton.performClick(nil)
+        XCTAssertEqual(requests.last, .lyricsStage(at: nil))
+        let first = try XCTUnwrap(panel.stage.transitions.first)
+        publish(.status(value: .paused))
+        XCTAssertFalse(first.isValid)
+        XCTAssertTrue(panel.stage.transitions.isEmpty)
+        panel.stageButton.performClick(nil)
+        XCTAssertEqual(requests.last, .lyricsLookup(at: nil))
+        XCTAssertNil(panel.displayed.stage)
+        panel.stageButton.performClick(nil)
+        XCTAssertEqual(requests.last, .lyricsStage(at: nil))
+        XCTAssertEqual(panel.stage.current.highlightedRange, NSRange(location: 0, length: 6))
+        publish(.status(value: .playing))
+        XCTAssertFalse(panel.stage.transitions.isEmpty)
+        publish(.buffering(value: true))
+        XCTAssertTrue(panel.stage.transitions.isEmpty)
+        publish(.buffering(value: false))
+        let pending = try XCTUnwrap(panel.stage.transitions.first)
+        controller.hide()
+        XCTAssertFalse(pending.isValid)
+        XCTAssertTrue(controller.show())
+        let beforeSeek = try XCTUnwrap(panel.stage.transitions.first)
+        view.stage = nil
+        view.activeIndex = 1
+        publish(.timePos(value: 3))
+        XCTAssertFalse(beforeSeek.isValid)
+        XCTAssertEqual(panel.stage.current.title, "Again")
+        XCTAssertNil(panel.stage.current.highlightedRange)
+        XCTAssertTrue(panel.stage.upcoming.isHidden)
+        view.source = MediaSource(kind: .local, location: "/music/plain.mp3")
+        view.state = .plain
+        view.activeIndex = nil
+        publish(.source(value: view.source))
+        XCTAssertTrue(panel.stage.isHidden)
+        XCTAssertTrue(panel.stageButton.isHidden)
+        XCTAssertNil(panel.stage.current.line)
+        XCTAssertFalse(panel.scrollView.isHidden)
+        XCTAssertEqual(panel.plainRowLabels.count, 2)
+    }
+
     func testSyncedLyricsViewHighlightsScrollsAndSeeksOnClick() {
         _ = NSApplication.shared
         let panel = LyricsPanelView()
@@ -211,6 +337,142 @@ final class LyricsTests: XCTestCase {
         // Clicking a timed line dispatches seek to its timestamp.
         panel.syncedRowButtons[7].performClick(nil)
         XCTAssertEqual(sought, [10.5])
+    }
+
+    func testLyricsEmphasisFollowsSeeksWithoutRecreatingOrResizingLines() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 156),
+                              styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let panel = LyricsPanelView()
+        window.contentView = panel
+        panel.isHidden = false
+        let lines = (0..<16).map { LyricsLineView(timeSeconds: Double($0), text: "Verse \($0)", isGap: false) }
+        var view = LyricsLookupSnapshot(
+            source: MediaSource(kind: .local, location: "/music/song.mp3"), generation: 1, header: "LYRICS",
+            state: .synced, origin: .karaoke, message: nil, detail: nil, lines: lines, activeIndex: 2,
+            lookupInFlight: false, canLookupOnline: false, privateSession: false)
+        panel.show(view)
+        panel.layoutSubtreeIfNeeded()
+        let rows = panel.syncedRowButtons
+        let frames = rows.map(\.frame)
+        let labels = try rows.map { row in try XCTUnwrap(row.subviews.compactMap { $0 as? NSTextField }.first) }
+        for current in [2, 11, 10, 0] {
+            let theme: NSAppearance.Name = current.isMultiple(of: 2) ? .darkAqua : .aqua
+            window.appearance = try XCTUnwrap(NSAppearance(named: theme))
+            view.activeIndex = current
+            panel.show(view)
+            panel.layoutSubtreeIfNeeded()
+            XCTAssertEqual(rows.map(ObjectIdentifier.init), panel.syncedRowButtons.map(ObjectIdentifier.init))
+            XCTAssertEqual(frames, rows.map(\.frame))
+            XCTAssertEqual(rows.filter(\.isActiveLine).map(\.tag), [current])
+            XCTAssertEqual(rows[current].accessibilityValue() as? String, "Current line")
+            XCTAssertEqual(rows[current].accessibilityHelp(), "Seek to this line")
+            XCTAssertTrue(panel.isRowVisibleInViewport(current))
+            XCTAssertEqual(labels[current].alphaValue, 1)
+            // A line that was never active must still follow every appearance change.
+            let distant = labels[15]
+            var resolved: NSColor?
+            distant.effectiveAppearance.performAsCurrentDrawingAppearance {
+                resolved = distant.textColor?.usingColorSpace(.sRGB)
+            }
+            let ink = try XCTUnwrap(resolved)
+            if theme == .darkAqua {
+                XCTAssertGreaterThan(ink.brightnessComponent, 0.80)
+            } else {
+                XCTAssertLessThan(ink.brightnessComponent, 0.20)
+            }
+            if !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+                XCTAssertGreaterThan(labels[current + 1].alphaValue, distant.alphaValue)
+            } else {
+                XCTAssertEqual(distant.alphaValue, 1)
+            }
+        }
+        view.activeIndex = nil
+        panel.show(view)
+        XCTAssertFalse(rows.contains(where: \.isActiveLine))
+    }
+
+    func testSyncedLinesStayCenteredAndClickableFromFirstToLastAfterResize() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 256),
+                              styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let panel = LyricsPanelView()
+        window.contentView = panel
+        panel.isHidden = false
+        let lines = [
+            "The night has come",
+            "A longer line that wraps to the next line in the narrow music window",
+            "♪",
+            "Stand by me",
+        ].enumerated().map { index, text in
+            LyricsLineView(timeSeconds: Double(index * 4), text: text, isGap: index == 2)
+        }
+        var view = LyricsLookupSnapshot(
+            source: MediaSource(kind: .local, location: "/music/song.mp3"), generation: 1, header: "LYRICS",
+            state: .synced, origin: .karaoke, message: nil, detail: nil, lines: lines, activeIndex: 0,
+            lookupInFlight: false, canLookupOnline: false, privateSession: false)
+        var sought: [Double] = []
+        panel.onSeek = { sought.append($0) }
+        panel.show(view)
+        window.layoutIfNeeded()
+        let frames = panel.syncedRowButtons.map(\.frame)
+        XCTAssertGreaterThan(frames[1].height, frames[0].height)
+        for index in [0, 1, 3] {
+            view.activeIndex = index
+            panel.show(view)
+            window.layoutIfNeeded()
+            let row = panel.syncedRowButtons[index]
+            XCTAssertEqual(row.frame.midY, panel.scrollView.documentVisibleRect.midY, accuracy: 1)
+            XCTAssertEqual(frames, panel.syncedRowButtons.map(\.frame), "Changing lines must not reflow the text")
+            let text = try XCTUnwrap(row.subviews.compactMap { $0 as? NSTextField }.first)
+            let point = text.convert(NSPoint(x: text.bounds.midX, y: text.bounds.midY), to: panel.superview)
+            XCTAssertTrue(panel.hitTest(point) === row)
+            row.performClick(nil)
+        }
+        XCTAssertEqual(sought, [0, 4, 12])
+        panel.usesMusicSurface = false
+        window.setContentSize(NSSize(width: 600, height: 330))
+        window.layoutIfNeeded()
+        XCTAssertEqual(panel.syncedRowButtons[3].frame.midY, panel.scrollView.documentVisibleRect.midY, accuracy: 1)
+    }
+
+    func testSmallLyricsPanelKeepsLookupVisibleAndLongDetailsScrollable() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 392, height: 140),
+                              styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let panel = LyricsPanelView()
+        window.contentView = panel
+        panel.isHidden = false
+        panel.usesMusicSurface = false
+        var view = LyricsLookupSnapshot(
+            source: MediaSource(kind: .local, location: "/music/song.mp3"), generation: 1, header: "LYRICS",
+            state: .missing, origin: .none, message: "No lyrics found for this track",
+            detail: "Look up online with LRCLIB or place a matching .lrc file next to the audio file.",
+            lines: [], activeIndex: nil, lookupInFlight: false, canLookupOnline: true, privateSession: false)
+        var lookups = 0
+        panel.onLookupOnline = { lookups += 1 }
+        panel.show(view)
+        window.layoutIfNeeded()
+        let lookup = panel.lookupButton
+        XCTAssertFalse(lookup.isHidden)
+        XCTAssertTrue(panel.bounds.contains(lookup.convert(lookup.bounds, to: panel)))
+        XCTAssertFalse(lookup.frame.intersects(panel.fallbackDetailLabel.frame))
+        lookup.performClick(nil)
+        XCTAssertEqual(lookups, 1)
+
+        view.detail = String(repeating: "More information about this track. ", count: 20)
+        panel.show(view)
+        window.layoutIfNeeded()
+        XCTAssertTrue(lookup.enclosingScrollView === panel.scrollView)
+        XCTAssertGreaterThan(lookup.frame.maxY, panel.scrollView.contentSize.height)
+        lookup.scrollToVisible(lookup.bounds)
+        XCTAssertTrue(lookup.visibleRect.contains(NSPoint(x: lookup.bounds.midX, y: lookup.bounds.midY)))
     }
 
     func testPlainMissingInvalidAndStaleTrackRejection() {

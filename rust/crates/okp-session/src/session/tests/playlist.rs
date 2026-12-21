@@ -867,6 +867,56 @@ fn an_end_of_file_while_an_open_finds_nothing_plays_on_in_the_old_playlist() {
 }
 
 #[test]
+fn a_public_retry_of_a_slow_open_must_not_inherit_private_play_next() {
+    for public_retry in [false, true] {
+        let (session, _, folders, gate) = reading_a_slow_open(&["x.mkv", "y.mkv"]);
+        let _release = ReleaseOnDrop(Arc::clone(&gate));
+        let set_private = |enabled| {
+            session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled },
+            });
+        };
+        let play_next = |path| {
+            assert_eq!(
+                act(
+                    &session,
+                    PlaylistAction::Queue {
+                        sources: vec![source(path)],
+                        mode: QueueMode::PlayNext,
+                    },
+                ),
+                DispatchResult::Applied {}
+            );
+        };
+        set_private(true);
+        play_next("/guest/private.mkv");
+        set_private(false);
+        if public_retry {
+            let reopen = || {
+                assert_eq!(
+                    open_with_subtitles(&session, &["/slow"], &[]),
+                    DispatchResult::Applied {}
+                );
+            };
+            reopen();
+            play_next("/other/public.mkv");
+            reopen();
+        }
+        gate.release();
+        assert!(wait_for(|| !playlist(&session).scanning));
+        let queue = playlist(&session);
+        assert_eq!(folders.reading.load(Ordering::SeqCst), 2);
+        assert_eq!(queue.guest, !public_retry);
+        let extra = if public_retry {
+            "/other/public.mkv"
+        } else {
+            "/guest/private.mkv"
+        };
+        assert_eq!(locations(&queue), ["/slow/x.mkv", "/slow/y.mkv", extra]);
+    }
+}
+
+#[test]
 fn what_is_queued_while_an_open_is_read_follows_the_opened_items() {
     let (session, engine, _, gate) = reading_a_slow_open(&["x.mkv", "y.mkv"]);
     let _release = ReleaseOnDrop(Arc::clone(&gate));
@@ -1388,5 +1438,435 @@ fn playback_settings_persist_apply_to_session_and_gate_resume_and_gapless() {
             .iter()
             .any(|command| matches!(command, Command::SetVolume { volume } if (volume - 72.0).abs() < 0.01)),
         "relaunch must apply the persisted default volume"
+    );
+}
+
+/// What every shell sends when one episode is opened, at launch or while running
+/// (#1178): a playlist `open` of that one file.
+fn open_one_episode(session: &Session, path: &str) -> DispatchResult {
+    act(
+        session,
+        PlaylistAction::Open {
+            sources: vec![source(path)],
+            subtitles: Vec::new(),
+        },
+    )
+}
+
+#[test]
+fn a_single_episode_open_lists_its_siblings_and_plays_the_next_at_its_end() {
+    // #1178: opening one episode (Finder at launch, Open With, a drop) queues the
+    // other episodes of its folder and advances at EOF, on a local disk and on a
+    // network mount whose listing arrives after the episode starts. AppleDouble
+    // sidecars of a copied folder are never queued.
+    let names = [
+        "S01E03.mp4",
+        "._S01E02.mp4",
+        "S01E01.mp4",
+        ".DS_Store",
+        "._S01E01.mp4",
+        "S01E02.mp4",
+    ];
+    for (dir, slow) in [("/local/Show", false), ("/Volumes/NAS/Show", true)] {
+        let folders = FakeFolders::default().folder(dir, &names);
+        let (folders, gate) = if slow {
+            let (folders, gate) = folders.gated(dir);
+            (folders, Some(gate))
+        } else {
+            (folders, None)
+        };
+        let _release = gate.clone().map(ReleaseOnDrop);
+        let (session, engine, folders) = session_with(folders);
+        let episode = |n: u8| format!("{dir}/S01E0{n}.mp4");
+
+        let reply = open_one_episode(&session, &episode(1));
+        assert!(
+            matches!(reply, DispatchResult::Accepted { .. }),
+            "{dir}: {reply:?}"
+        );
+        assert!(wait_for(|| folders.reading.load(Ordering::SeqCst) == 1));
+        assert_eq!(
+            opened(&engine),
+            [episode(1)],
+            "{dir}: the episode plays at once"
+        );
+        playing(&session, &engine);
+        if let Some(gate) = &gate {
+            assert!(
+                playlist(&session).scanning,
+                "{dir}: the mount is still listed"
+            );
+            gate.release();
+        }
+        let expected = [episode(1), episode(2), episode(3)];
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        let queued = settled_on(&session, &expected);
+        assert_eq!(queued.current_index, Some(0), "{dir}");
+
+        end_of_file(&engine);
+        assert!(
+            wait_for(|| opened(&engine) == [episode(1), episode(2)]),
+            "{dir}: the next episode plays at EOF: {:?}",
+            opened(&engine)
+        );
+        assert_eq!(playlist(&session).current_index, Some(1), "{dir}");
+        assert_ne!(session.snapshot().status, Status::Ended, "{dir}");
+    }
+}
+
+#[test]
+fn opening_chosen_episodes_plays_only_those_and_stops_after_the_last() {
+    // Control for #1178: sibling discovery belongs to a single-file open. Several
+    // chosen files play as given, and the end of the last one stops.
+    let folders =
+        FakeFolders::default().folder("/Show", &["S01E01.mp4", "S01E02.mp4", "S01E03.mp4"]);
+    let (session, engine, folders) = session_with(folders);
+    let _ = act(
+        &session,
+        PlaylistAction::Open {
+            sources: vec![source("/Show/S01E01.mp4"), source("/Show/S01E03.mp4")],
+            subtitles: Vec::new(),
+        },
+    );
+    settled_on(&session, &["/Show/S01E01.mp4", "/Show/S01E03.mp4"]);
+    assert_eq!(
+        folders.reading.load(Ordering::SeqCst),
+        0,
+        "no folder is read"
+    );
+    playing(&session, &engine);
+    end_of_file(&engine);
+    assert!(wait_for(
+        || opened(&engine) == ["/Show/S01E01.mp4", "/Show/S01E03.mp4"]
+    ));
+    playing(&session, &engine);
+    end_of_file(&engine);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        opened(&engine).len(),
+        2,
+        "nothing after the last chosen file"
+    );
+}
+
+#[test]
+fn a_title_keeps_its_start_time_and_does_not_queue_other_editions() {
+    let folders = FakeFolders::default().folder("/media", &["a.mkv", "b.mkv"]);
+    let (session, engine, folders) = session_with(folders);
+    let title = PlaylistAction::OpenTitle {
+        source: source("/media/a.mkv"),
+        resume_from: Some(68.0),
+    };
+    assert!(matches!(
+        act(&session, title.clone()),
+        DispatchResult::Accepted { .. }
+    ));
+    let first = playlist(&session);
+    assert!(!first.scanning);
+    assert_eq!(locations(&first), ["/media/a.mkv"]);
+    assert!(matches!(
+        engine.forwarded().first(),
+        Some(Command::Open {
+            resume_from: Some(68.0),
+            ..
+        })
+    ));
+    playing(&session, &engine);
+    end_of_file(&engine);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    assert_eq!(opened(&engine), ["/media/a.mkv"]);
+    assert_eq!(folders.reading.load(Ordering::Acquire), 0);
+
+    let _ = act(&session, title);
+    playing(&session, &engine);
+    let _ = act(
+        &session,
+        PlaylistAction::Queue {
+            sources: vec![source("/media/chosen.mkv")],
+            mode: QueueMode::PlayNext,
+        },
+    );
+    end_of_file(&engine);
+    assert!(wait_for(|| {
+        opened(&engine) == ["/media/a.mkv", "/media/a.mkv", "/media/chosen.mkv"]
+    }));
+}
+
+#[test]
+fn saved_playlist_plays_selected_duplicate_without_scanning_or_shifting_invalid_entries() {
+    let (session, engine, folders) = session_with(FakeFolders::default());
+    let a = if cfg!(windows) {
+        r"C:\Music\a.flac"
+    } else {
+        "/music/a.flac"
+    };
+    let b = if cfg!(windows) {
+        r"C:\Music\b.flac"
+    } else {
+        "/music/b.flac"
+    };
+    let open = |sources, index| {
+        act(
+            &session,
+            PlaylistAction::OpenSaved {
+                sources,
+                index,
+                youtube_titles: Vec::new(),
+            },
+        )
+    };
+    assert!(matches!(
+        open(vec![source(a), source(b), source(a)], 2),
+        DispatchResult::Accepted { .. }
+    ));
+    let before = playlist(&session);
+    assert_eq!(locations(&before), [a, b, a]);
+    assert_eq!(before.current_index, Some(2));
+    assert_eq!(before.original_url, None);
+    assert_eq!(opened(&engine), [a]);
+    for invalid in [
+        open(vec![source(a)], 1),
+        open(vec![source("bad.txt"), source(b)], 0),
+        open(vec![source(b), source("bad.txt")], 0),
+    ] {
+        assert!(matches!(invalid, DispatchResult::Rejected { .. }));
+        assert_eq!(playlist(&session), before);
+    }
+    assert!(matches!(
+        open(vec![source(b)], 0),
+        DispatchResult::Accepted { .. }
+    ));
+    assert_eq!(locations(&playlist(&session)), [b]);
+    assert_eq!(opened(&engine), [a, b]);
+    assert_eq!(folders.reading.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn saved_playlist_retains_safe_youtube_titles_across_edits_and_legacy_reopen() {
+    let (session, _, _) = session_with(FakeFolders::default());
+    let local = source(if cfg!(windows) {
+        r"C:\Music\a.flac"
+    } else {
+        "/music/a.flac"
+    });
+    let video = |id: &str| MediaSource {
+        kind: SourceKind::Url,
+        location: format!("https://www.youtube.com/watch?v={id}"),
+        path_bytes: None,
+    };
+    let first = video("fixture0001");
+    let sources = vec![local, first.clone(), video("fixture0002"), first];
+    let open = |youtube_titles| {
+        act(
+            &session,
+            PlaylistAction::OpenSaved {
+                sources: sources.clone(),
+                index: 0,
+                youtube_titles,
+            },
+        )
+    };
+    let title = "Overture — 春";
+    assert!(matches!(
+        open(vec![
+            Some("Spoofed local".into()),
+            Some(title.into()),
+            Some("watch?token=private".into()),
+            Some("Reprise".into()),
+        ]),
+        DispatchResult::Accepted { .. }
+    ));
+    assert_eq!(
+        act(&session, PlaylistAction::Move { from: 2, to: 1 }),
+        DispatchResult::Applied {}
+    );
+    let edited = playlist(&session);
+    assert_eq!(edited.items[0].title, "a.flac");
+    assert_eq!(edited.items[1].title, "watch?v=fixture0002");
+    assert_eq!(edited.items[2].title, title);
+    assert_eq!(edited.items[3].title, "Reprise");
+    let QueryResult::QueueView { view } = session.query(&Query::QueueView {}) else {
+        panic!("expected queue view");
+    };
+    assert_eq!(view.rows[2].title, title);
+    assert_eq!(view.rows[3].title, "Reprise");
+    assert!(matches!(open(vec![None]), DispatchResult::Rejected { .. }));
+    assert_eq!(playlist(&session), edited);
+
+    let legacy = serde_json::from_value(serde_json::json!({
+        "open_saved": { "sources": sources, "index": 0 }
+    }))
+    .unwrap();
+    assert!(matches!(
+        act(&session, legacy),
+        DispatchResult::Accepted { .. }
+    ));
+    assert_eq!(playlist(&session).items[1].title, "watch?v=fixture0001");
+}
+
+#[test]
+fn saved_playlist_labels_follow_duplicate_occurrences_through_queue_edits() {
+    let (session, _, _) = session_with(FakeFolders::default());
+    let local = source(if cfg!(windows) {
+        r"C:\Music\a.flac"
+    } else {
+        "/music/a.flac"
+    });
+    let video = MediaSource {
+        kind: SourceKind::Url,
+        location: "https://www.youtube.com/watch?v=fixture0001".into(),
+        path_bytes: None,
+    };
+    let open = PlaylistAction::OpenSaved {
+        sources: vec![video.clone(), local, video.clone(), video],
+        index: 1,
+        youtube_titles: vec![Some("Intro".into()), None, None, Some("Encore".into())],
+    };
+    assert!(matches!(
+        act(&session, open),
+        DispatchResult::Accepted { .. }
+    ));
+    let verify = |expected: &[&str]| {
+        let saved = playlist(&session);
+        let QueryResult::QueueView { view } = session.query(&Query::QueueView {}) else {
+            panic!("expected queue view");
+        };
+        for (index, &title) in expected.iter().enumerate() {
+            assert_eq!(saved.items[index].title, title);
+            if saved.current_index != Some(index) {
+                assert_eq!(view.rows[index].title, title);
+            }
+        }
+        assert_eq!(saved.items.len(), expected.len());
+    };
+    let unnamed = "watch?v=fixture0001";
+    verify(&["Intro", "a.flac", unnamed, "Encore"]);
+    let edit = |action| assert_eq!(act(&session, action), DispatchResult::Applied {});
+    edit(PlaylistAction::Move { from: 3, to: 0 });
+    verify(&["Encore", "Intro", "a.flac", unnamed]);
+    edit(PlaylistAction::SetShuffle {
+        enabled: true,
+        seed: Some(17),
+    });
+    edit(PlaylistAction::PlayNext { index: 0 });
+    verify(&["Intro", "a.flac", "Encore", unnamed]);
+    edit(PlaylistAction::Queue {
+        sources: vec![source("/music/b.flac")],
+        mode: QueueMode::PlayNext,
+    });
+    verify(&["Intro", "a.flac", "b.flac", "Encore", unnamed]);
+    edit(PlaylistAction::Remove { index: 0 });
+    verify(&["a.flac", "b.flac", "Encore", unnamed]);
+    edit(PlaylistAction::ClearQueue {});
+    verify(&["a.flac"]);
+}
+
+/// Issue #1310: a saved copy `[A, B, A, C]` opened and played from its second
+/// `A` keeps that occurrence current through Play Next, Append and a move of
+/// `B` across the cursor, for local files and for URLs alike.
+fn repeated_track_keeps_its_occurrence(kind: SourceKind, a: &str, b: &str, c: &str) {
+    let entry = |location: &str| MediaSource {
+        kind,
+        location: location.to_owned(),
+        path_bytes: None,
+    };
+    let (x, y) = match kind {
+        SourceKind::Local => ("/new/x.mkv", "/new/y.mkv"),
+        SourceKind::Url => ("https://example.test/x.mp4", "https://example.test/y.mp4"),
+    };
+    let folders = FakeFolders::default().file(
+        "/lists/saved.m3u8",
+        &format!("#EXTM3U\n{a}\n{b}\n{a}\n{c}\n"),
+    );
+    let (session, engine, _) = session_with(folders);
+    assert_eq!(
+        act(
+            &session,
+            PlaylistAction::Open {
+                subtitles: Vec::new(),
+                sources: vec![source("/lists/saved.m3u8")],
+            }
+        ),
+        DispatchResult::Applied {}
+    );
+    settled_on(&session, &[a, b, a, c]);
+    playing(&session, &engine);
+
+    assert!(matches!(
+        act(&session, PlaylistAction::Jump { index: 2 }),
+        DispatchResult::Accepted { .. }
+    ));
+    playing(&session, &engine);
+    assert_eq!(playlist(&session).current_index, Some(2));
+
+    assert_eq!(
+        act(
+            &session,
+            PlaylistAction::Queue {
+                sources: vec![entry(x)],
+                mode: QueueMode::PlayNext,
+            }
+        ),
+        DispatchResult::Applied {}
+    );
+    let list = playlist(&session);
+    assert_eq!(locations(&list), [a, b, a, x, c], "{kind:?}: Play Next");
+    assert_eq!(list.current_index, Some(2), "{kind:?}: Play Next cursor");
+
+    assert_eq!(
+        act(
+            &session,
+            PlaylistAction::Queue {
+                sources: vec![entry(y)],
+                mode: QueueMode::Append,
+            }
+        ),
+        DispatchResult::Applied {}
+    );
+    let list = playlist(&session);
+    assert_eq!(locations(&list), [a, b, a, x, c, y], "{kind:?}: Append");
+    assert_eq!(list.current_index, Some(2), "{kind:?}: Append cursor");
+
+    assert_eq!(
+        act(&session, PlaylistAction::Move { from: 1, to: 3 }),
+        DispatchResult::Applied {}
+    );
+    let list = playlist(&session);
+    assert_eq!(locations(&list), [a, a, x, b, c, y], "{kind:?}: move");
+    assert_eq!(list.current_index, Some(1), "{kind:?}: move cursor");
+
+    // The same `A` is still playing: its end advances to what follows it.
+    end_of_file(&engine);
+    assert!(
+        wait_for(|| opened(&engine).last().map(String::as_str) == Some(x)),
+        "{kind:?}: the end of the second A plays X next: {:?}",
+        opened(&engine)
+    );
+    assert_eq!(playlist(&session).current_index, Some(2));
+}
+
+#[test]
+fn a_repeated_local_track_keeps_its_occurrence_through_queue_edits() {
+    repeated_track_keeps_its_occurrence(SourceKind::Local, "/m/a.mkv", "/m/b.mkv", "/m/c.mkv");
+}
+
+#[test]
+fn a_repeated_url_track_keeps_its_occurrence_through_queue_edits() {
+    repeated_track_keeps_its_occurrence(
+        SourceKind::Url,
+        "https://example.test/a.mp4",
+        "https://example.test/b.mp4",
+        "https://example.test/c.mp4",
+    );
+}
+
+#[test]
+fn a_repeated_direct_url_track_with_a_start_fragment_keeps_its_occurrence_through_queue_edits() {
+    repeated_track_keeps_its_occurrence(
+        SourceKind::Url,
+        "https://example.test/a.mp4#t=30",
+        "https://example.test/b.mp4",
+        "https://example.test/c.mp4",
     );
 }

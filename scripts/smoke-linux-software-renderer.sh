@@ -86,7 +86,7 @@ fi
 
 if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp +extension GLX +render -noreset' \
-  dbus-run-session -- bash -s -- "$OUT_DIR" "$FIXTURE" "$PRESENT_LOG" "$SOURCE_COMMIT" "${COMMAND[@]}" \
+  dbus-run-session -- bash -s -- "$OUT_DIR" "$FIXTURE" "$PRESENT_LOG" "$SOURCE_COMMIT" "$ROOT/scripts/decoder_markers.py" "${COMMAND[@]}" \
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
@@ -94,7 +94,8 @@ OUT_DIR="$1"
 FIXTURE="$2"
 PRESENT_LOG="$3"
 SOURCE_COMMIT="$4"
-shift 4
+DECODER_MARKERS_SCRIPT="$5"
+shift 5
 COMMAND=("$@")
 
 if command -v magick >/dev/null 2>&1; then
@@ -373,6 +374,15 @@ command_pid=""
 window_pid=""
 cp "$PRESENT_LOG" "$OUT_DIR/presentation.jsonl"
 
+decoder_markers_json="$(python3 "$DECODER_MARKERS_SCRIPT" "$OUT_DIR/app.log" --json)"
+read -r decoder_notice_count decoder_fatal_count decoder_markers_status < <(
+  python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print(d["notice_count"], d["fatal_count"], d["status"])' "$decoder_markers_json"
+)
+[[ "$decoder_fatal_count" -eq 0 && "$decoder_markers_status" == "pass" ]] || {
+  echo "fatal decoder marker observed in app.log: notice=$decoder_notice_count fatal=$decoder_fatal_count" >&2
+  exit 3
+}
+
 printf '%s\n' \
   'renderer_mode=software-no-dri' \
   'backend=libmpv-software' \
@@ -410,6 +420,9 @@ printf '%s\n' \
   "screenshot_sha256=$screenshot_sha256" \
   'later_screenshot=mapped-gtk-player-window-later.png' \
   "later_screenshot_sha256=$later_screenshot_sha256" \
+  "decoder_notice_count=$decoder_notice_count" \
+  "decoder_fatal_count=$decoder_fatal_count" \
+  "decoder_markers=$decoder_markers_status" \
   'visible_video_region=pass' >"$OUT_DIR/results.txt"
 
 python3 - "$OUT_DIR/results.json" \
@@ -419,7 +432,8 @@ python3 - "$OUT_DIR/results.json" \
   "$time_pos_start" "$time_pos_end" "$time_pos_delta" \
   "$crop_x" "$crop_y" "$crop_width" "$crop_height" "$total_pixels" "$nonblack_pixels" \
   "$nonblack_ratio" "$red_dominant_pixels" "$red_dominant_ratio" "$changed_pixels" \
-  "$screenshot_sha256" "$later_screenshot_sha256" <<'PYRESULT'
+  "$screenshot_sha256" "$later_screenshot_sha256" \
+  "$decoder_notice_count" "$decoder_fatal_count" "$decoder_markers_status" <<'PYRESULT'
 import json
 import sys
 from pathlib import Path
@@ -451,6 +465,9 @@ from pathlib import Path
     changed_pixels,
     screenshot_sha256,
     later_screenshot_sha256,
+    decoder_notice_count,
+    decoder_fatal_count,
+    decoder_markers_status,
 ) = sys.argv[1:]
 
 result = {
@@ -463,6 +480,11 @@ result = {
     "probe_backend": "not-run",
     "production_media_open": "pass",
     "mapped_gtk_player_window": "pass",
+    "decoder_markers": {
+        "notice_count": int(decoder_notice_count),
+        "fatal_count": int(decoder_fatal_count),
+        "status": decoder_markers_status,
+    },
     "window": {
         "id": int(window_id),
         "pid": int(window_pid),

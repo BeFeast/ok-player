@@ -16,19 +16,25 @@ final class SystemIntegration: NSObject {
     private let session: (Command) -> DispatchResult
     private let open: (String) -> Void
     private var openRecentMenu: OpenRecentMenu?
+    private var guestQueue = false
     private(set) var snapshot = SessionSnapshot()
     private(set) var isStarted = false
     /// The display-sleep assertion the smoke saw while playing.
     private var smokeAssertion: UInt32?
     /// Artwork while the open item has none of its own: the app icon.
     private let fallbackArtwork: MPMediaItemArtwork?
-    /// The open item's own picture: embedded cover art of a song, a poster frame of a
-    /// local video. The app sets it; `nil` keeps the fallback for everything.
+    /// The open item's cover, local poster frame or cached YouTube thumbnail.
     var artworkLoader: (@MainActor (NowPlayingArtworkRequest) async -> CGImage?)?
+    /// Let the queue reuse the image already decoded for Now Playing.
+    var onArtwork: ((MediaSource?, CGImage?) -> Void)?
     private var artworkRequest: NowPlayingArtworkRequest?
     private var artworkGeneration: UInt64 = 0
     private var artworkTask: Task<Void, Never>?
 
+    var library: JellyfinLibrary? {
+        get { remote.library }
+        set { remote.library = newValue }
+    }
     var isRemoteCommandsActive: Bool { isStarted }
     var publishedNowPlaying: NowPlayingState? { nowPlaying.published }
     var displaySleepAssertionID: UInt32? { displaySleep.assertion }
@@ -37,7 +43,10 @@ final class SystemIntegration: NSObject {
     /// the session's `history.private_session` event (`SessionStore.privateSession`).
     var privateSession: Bool {
         get { recents.privateSession }
-        set { recents.privateSession = newValue }
+        set {
+            recents.privateSession = newValue
+            openRecentMenu?.privateSession = newValue
+        }
     }
 
     /// Next and previous item for the remote commands and the Dock menu, and the queue
@@ -83,12 +92,33 @@ final class SystemIntegration: NSObject {
     }
 
     /// Follow the session's state after a drained batch.
-    func update(_ snapshot: SessionSnapshot) {
+    func update(_ snapshot: SessionSnapshot, guestQueue: Bool = false) {
         self.snapshot = snapshot
-        updateArtwork(snapshot)
-        nowPlaying.update(NowPlayingState(snapshot: snapshot, queue: playlist?.position ?? .single))
+        self.guestQueue = guestQueue
         displaySleep.update(snapshot)
-        recents.update(snapshot)
+        if !guestQueue { recents.update(snapshot) }
+        refreshTransport()
+    }
+
+    /// Publish the active decoder only. Album streams never enter recent documents.
+    func refreshTransport() {
+        if let album = remote.activeAlbum, let track = album.musicTrack {
+            updateArtwork(SessionSnapshot())
+            let queue = album.musicQueue
+            let index = queue.firstIndex(where: { $0 === track }) ?? 0
+            let music = SessionSnapshot(status: album.musicPaused ? .paused : .playing,
+                                        source: MediaSource(kind: .url, location: ""),
+                                        timePos: album.musicPosition, duration: track.duration,
+                                        title: privateSession ? "OK Player" : track.title)
+            nowPlaying.update(NowPlayingState(snapshot: music, queue: QueuePosition(index: index, count: queue.count)))
+        } else {
+            // A guest queue can outlive the toggle. Keep controls available
+            // without publishing a private file name or looking up its cover.
+            updateArtwork(guestQueue ? SessionSnapshot() : snapshot)
+            var state = NowPlayingState(snapshot: snapshot, queue: playlist?.position ?? .single)
+            if guestQueue || privateSession { state?.title = "OK Player" }
+            nowPlaying.update(state)
+        }
         remote.mediaOpen = snapshot.source != nil
         remote.refresh()
     }
@@ -101,8 +131,7 @@ final class SystemIntegration: NSObject {
     }
 
     /// Ask for the open item's own artwork once per item; until it arrives, and when it
-    /// has none, Now Playing shows the app icon. A song's cover is asked for at once, a
-    /// video's poster once its duration is known (the poster picks a frame inside it).
+    /// has none, Now Playing shows the app icon. Only local frame sampling needs a duration.
     private func updateArtwork(_ snapshot: SessionSnapshot) {
         let request = NowPlayingArtworkRequest(snapshot: snapshot, privateSession: privateSession)
         let sameItem = request?.item == artworkRequest?.item
@@ -111,14 +140,20 @@ final class SystemIntegration: NSObject {
         artworkTask = nil
         artworkRequest = request
         artworkGeneration &+= 1
-        if !sameItem { nowPlaying.setArtwork(fallbackArtwork) }
+        if !sameItem {
+            nowPlaying.setArtwork(fallbackArtwork)
+            onArtwork?(nil, nil)
+        }
         guard let request, request.lookup.ready, let loader = artworkLoader else { return }
         let generation = artworkGeneration
         artworkTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
             let image = await loader(request)
             guard !Task.isCancelled, let self, self.artworkGeneration == generation else { return }
             self.artworkTask = nil
+            guard !request.privateSession, !self.privateSession, !self.guestQueue else { return }
             if let image { self.nowPlaying.setArtwork(NowPlayingArtwork.make(image)) }
+            self.onArtwork?(request.source, image)
         }
     }
 
@@ -127,6 +162,7 @@ final class SystemIntegration: NSObject {
         artworkTask?.cancel()
         artworkTask = nil
         artworkRequest = nil
+        onArtwork?(nil, nil)
         isStarted = false
         remote.stop()
         displaySleep.release()
@@ -164,13 +200,23 @@ final class SystemIntegration: NSObject {
     func makeDockMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let entries = DockMenuModel.entries(snapshot, canNext: playlist?.canStep(.next) ?? false,
-                                            canPrevious: playlist?.canStep(.previous) ?? false)
+        let album = remote.activeAlbum
+        let entries = DockMenuModel.entries(snapshot,
+            canNext: album?.canStepMusic(.next) ?? playlist?.canStep(.next) ?? false,
+            canPrevious: album?.canStepMusic(.previous) ?? playlist?.canStep(.previous) ?? false,
+            albumPaused: album?.musicPaused)
         for entry in entries {
             let item = NSMenuItem(title: entry.title, action: #selector(dockMenuItemChosen(_:)), keyEquivalent: "")
             item.target = self
             item.isEnabled = entry.enabled
             item.representedObject = entry.action
+            switch entry.action {
+            case .togglePause:
+                let icon = entry.title == "Pause" ? "pause.fill" : "play.fill"
+                item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+            case .step(let step):
+                item.image = CommandSymbols.image(for: step == .next ? "next-item" : "previous-item")
+            }
             menu.addItem(item)
         }
         return menu
@@ -179,6 +225,7 @@ final class SystemIntegration: NSObject {
     /// File > Open Recent.
     func makeOpenRecentItem() -> NSMenuItem {
         let menu = OpenRecentMenu(list: recentList) { [weak self] url in self?.open(url.path) }
+        menu.privateSession = privateSession
         openRecentMenu = menu
         return menu.item
     }
@@ -190,6 +237,12 @@ final class SystemIntegration: NSObject {
 
     @discardableResult
     func run(_ action: DockMenuEntry.Action) -> DispatchResult? {
+        if let album = remote.activeAlbum {
+            switch action {
+            case .togglePause: return album.runMusicTransport(.session(.togglePause))
+            case .step(let step): return album.runMusicTransport(.playlist(step))
+            }
+        }
         switch action {
         case .togglePause: return session(.togglePause)
         case .step(let step): return playlist?.step(step)
@@ -283,14 +336,17 @@ final class SystemIntegration: NSObject {
 
 /// What the open item's own Now Playing artwork is looked up from.
 struct NowPlayingArtworkRequest {
-    var source: MediaSource
-    var mediaKind: MediaKind
-    /// Known once the file is open; a video's poster needs it.
-    var duration: Double?
-    var privateSession: Bool
+    let source: MediaSource
+    let mediaKind: MediaKind
+    let duration: Double?
+    let privateSession: Bool
 
     init?(snapshot: SessionSnapshot, privateSession: Bool) {
-        guard snapshot.hasActiveMedia, let source = snapshot.source, source.kind == .local else { return nil }
+        guard snapshot.hasActiveMedia, let source = snapshot.source else { return nil }
+        if source.kind == .url {
+            // A pending open can still carry the previous video's geometry.
+            guard !privateSession, snapshot.presentsVideoFrame, source.isYouTubeVideoPage else { return nil }
+        }
         self.source = source
         mediaKind = snapshot.mediaKind
         duration = snapshot.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -310,5 +366,20 @@ struct NowPlayingArtworkRequest {
     }
 
     var item: Item { Item(source: source, privateSession: privateSession) }
-    var lookup: Lookup { Lookup(mediaKind: mediaKind, ready: mediaKind == .audio || duration != nil) }
+    var lookup: Lookup {
+        Lookup(mediaKind: mediaKind, ready: source.kind == .url || mediaKind == .audio || duration != nil)
+    }
+
+    func load(posters: HistoryPosters, music: MusicArtworkLoader?) async -> CGImage? {
+        if source.kind == .url {
+            return await posters.displayedURLImage(source.location, privateSession: privateSession)
+        }
+        switch mediaKind {
+        case .audio:
+            return await music?.load(source, privateSession: privateSession)
+        case .video:
+            guard let duration else { return nil }
+            return await posters.image(path: source.location, duration: duration, privateSession: privateSession)
+        }
+    }
 }

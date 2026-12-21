@@ -26,6 +26,8 @@ use okp_core::clip_export::{
     self, ClipExportFormat, ClipExportLimits, ClipExportSelection, ClipExportSourceEligibility,
     ClipExportSourceKind, ClipExportTooling, ClipExporterConfig, ClipExporterMode,
 };
+pub use okp_core::clip_export::{ClipEdits, ClipExportAudio, ClipFrameSteps};
+use okp_core::jellyfin::{self, ClipSource};
 use serde::{Deserialize, Serialize};
 use tempfile::TempPath;
 
@@ -55,10 +57,49 @@ pub enum ClipExportAction {
         format: ClipExportFormat,
         destination: String,
     },
+    /// Explicit audio selection. The original start command stays wire-compatible.
+    StartWithAudio {
+        start_seconds: f64,
+        end_seconds: f64,
+        format: ClipExportFormat,
+        destination: String,
+        audio: ClipExportAudio,
+    },
+    /// A native save picker can outlive the media for which it opened.
+    StartForSource {
+        source_generation: u64,
+        start_seconds: f64,
+        end_seconds: f64,
+        format: ClipExportFormat,
+        destination: String,
+        audio: ClipExportAudio,
+    },
+    /// Render an edited MP4 or compare both versions of frame A.
+    Render(ClipRenderRequest),
     /// Cooperatively cancel the running export job and remove its owned partial.
     Cancel {},
     /// Clear a finished, cancelled, or failed job summary back to idle.
     Dismiss {},
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipRenderRequest {
+    pub source_generation: u64,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub edits: ClipEdits,
+    pub output: ClipRenderOutput,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClipRenderOutput {
+    Preview {},
+    File {
+        destination: String,
+        audio: ClipExportAudio,
+    },
 }
 
 /// Answer to a `clip_export` command inside `{"result":{"clip_export":{"result":{...}}}}`.
@@ -70,6 +111,9 @@ pub enum ClipExportActionResult {
         job_id: u64,
         destination: String,
         requested_duration_seconds: f64,
+    },
+    PreviewStarted {
+        job_id: u64,
     },
     Cancelling {
         job_id: u64,
@@ -137,6 +181,10 @@ pub struct ClipExportView {
     pub default_end_label: String,
     pub evaluated_start_seconds: Option<f64>,
     pub evaluated_end_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_start_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_end_label: Option<String>,
     pub range_ready: bool,
     pub range_reason: String,
     pub requested_duration_seconds: Option<f64>,
@@ -144,6 +192,26 @@ pub struct ClipExportView {
     pub suggested_filename: String,
     pub format: ClipExportFormat,
     pub job: ClipExportJobView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_steps: Option<ClipFrameSteps>,
+    /// A worker-owned preview. Valid until dismissal or the next job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<String>,
+}
+
+impl ClipExportView {
+    pub(crate) fn with_editor(mut self, generation: u64, fps: Option<f64>) -> Self {
+        self.source_generation = Some(generation);
+        self.frame_steps = ClipFrameSteps::project(
+            self.evaluated_start_seconds,
+            self.evaluated_end_seconds,
+            self.source_duration,
+            fps,
+        );
+        self
+    }
 }
 
 /// What a clip export needs to know about the loaded media.
@@ -151,7 +219,7 @@ pub struct ClipExportView {
 pub struct ClipExportSource {
     /// The local file being played, if the media is a local file.
     pub local_path: Option<PathBuf>,
-    /// The URL being played, if the media is online. Online media cannot be exported.
+    /// Online location. A live Jellyfin reader can grant export of a verified original.
     pub url: Option<String>,
     /// The media has loaded (playing, paused or ended), so its duration is known.
     pub loaded: bool,
@@ -260,6 +328,10 @@ enum WorkerUpdate {
         percent: Option<u8>,
         status_label: String,
     },
+    PreviewReady {
+        job_id: u64,
+        image: TempPath,
+    },
     Completed {
         job_id: u64,
         actual_duration_seconds: f64,
@@ -297,6 +369,7 @@ pub struct SessionClipExport {
     next_job_id: u64,
     active: Option<ActiveExportJob>,
     job_view: ClipExportJobView,
+    preview: Option<TempPath>,
     inbox: Arc<Mutex<VecDeque<WorkerUpdate>>>,
     notify: Notify,
 }
@@ -309,6 +382,7 @@ impl SessionClipExport {
             next_job_id: 1,
             active: None,
             job_view: ClipExportJobView::default(),
+            preview: None,
             inbox: Arc::new(Mutex::new(VecDeque::new())),
             notify,
         }
@@ -414,7 +488,18 @@ impl SessionClipExport {
 
         ClipExportView {
             source_eligible: source_eligibility.is_eligible(),
-            source_reason: source_eligibility.reason(),
+            source_reason: if matches!(
+                source_eligibility,
+                ClipExportSourceEligibility::UnsupportedNetworkSource
+            ) && source.url.as_deref().is_some_and(jellyfin::is_direct_play)
+            {
+                source
+                    .url
+                    .as_deref()
+                    .map(|url| ClipSource::unavailable_reason(url).into())
+            } else {
+                source_eligibility.reason()
+            },
             ffmpeg_available,
             source_title: title,
             source_duration: duration,
@@ -426,6 +511,8 @@ impl SessionClipExport {
             default_end_label,
             evaluated_start_seconds: evaluated_start,
             evaluated_end_seconds: evaluated_end,
+            evaluated_start_label: evaluated_start.map(clip_export::format_editable_time),
+            evaluated_end_label: evaluated_end.map(clip_export::format_editable_time),
             range_ready,
             range_reason,
             requested_duration_seconds,
@@ -433,6 +520,12 @@ impl SessionClipExport {
             suggested_filename,
             format,
             job: self.job_view.clone(),
+            source_generation: None,
+            frame_steps: None,
+            preview_path: self
+                .preview
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
         }
     }
 
@@ -451,6 +544,85 @@ impl SessionClipExport {
         format: ClipExportFormat,
         destination: &str,
     ) -> ClipExportActionResult {
+        self.start_with_audio(
+            source,
+            start_seconds,
+            end_seconds,
+            format,
+            destination,
+            ClipExportAudio::Original,
+        )
+    }
+
+    /// Snapshot the audio choice with the interval before launching FFmpeg.
+    pub fn start_with_audio(
+        &mut self,
+        source: &ClipExportSource,
+        start_seconds: f64,
+        end_seconds: f64,
+        format: ClipExportFormat,
+        destination: &str,
+        audio: ClipExportAudio,
+    ) -> ClipExportActionResult {
+        self.launch(
+            source,
+            ClipExportSelection {
+                start_seconds,
+                end_seconds,
+            },
+            format,
+            Some(destination),
+            audio,
+            None,
+        )
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        source: &ClipExportSource,
+        generation: u64,
+        request: &ClipRenderRequest,
+    ) -> ClipExportActionResult {
+        if request.source_generation != generation {
+            return ClipExportActionResult::Rejected {
+                reason: "Media changed. Reopen Export Clip.".into(),
+            };
+        }
+        if let Err(reason) = request.edits.validate() {
+            return ClipExportActionResult::Rejected {
+                reason: reason.into(),
+            };
+        }
+        let (destination, audio) = match &request.output {
+            ClipRenderOutput::File { destination, audio } => (Some(destination.as_str()), *audio),
+            ClipRenderOutput::Preview {} => (None, ClipExportAudio::Muted),
+        };
+        self.launch(
+            source,
+            ClipExportSelection {
+                start_seconds: request.start_seconds,
+                end_seconds: request.end_seconds,
+            },
+            ClipExportFormat::VideoClip,
+            destination,
+            audio,
+            Some(request.edits.clone()),
+        )
+    }
+
+    fn launch(
+        &mut self,
+        source: &ClipExportSource,
+        interval: ClipExportSelection,
+        format: ClipExportFormat,
+        destination: Option<&str>,
+        audio: ClipExportAudio,
+        edits: Option<ClipEdits>,
+    ) -> ClipExportActionResult {
+        let ClipExportSelection {
+            start_seconds,
+            end_seconds,
+        } = interval;
         if self.active.is_some() || self.job_view.state.is_active() {
             return ClipExportActionResult::Rejected {
                 reason: "A clip export is already in progress.".to_owned(),
@@ -483,32 +655,43 @@ impl SessionClipExport {
             };
         };
 
-        let Some(source_path) = source.local_path.clone() else {
-            return ClipExportActionResult::Rejected {
-                reason: ClipExportSourceEligibility::UnsupportedNetworkSource
-                    .reason()
-                    .unwrap_or_else(|| "Only local files can be exported.".to_owned()),
+        // Only pass a local path to FFmpeg. Even a comparison has its own
+        // temporary file and never consumes the playback reader's cursor.
+        let (source_path, remote) = if let Some(path) = source.local_path.clone() {
+            (path, None)
+        } else {
+            let Some(movie) = source.url.as_deref().and_then(ClipSource::current) else {
+                return ClipExportActionResult::Rejected {
+                    reason: "Playback changed. Reopen Export Clip.".into(),
+                };
             };
+            let Ok(file) = tempfile::Builder::new().prefix("clip-source-").tempfile() else {
+                return ClipExportActionResult::Rejected {
+                    reason: "Could not create temporary storage for the clip.".into(),
+                };
+            };
+            (file.path().to_owned(), Some((movie, file)))
         };
 
-        let dest_path = PathBuf::from(destination.trim());
-        if let Err(error) = clip_export::validate_destination(&source_path, &dest_path, format) {
-            return ClipExportActionResult::Rejected {
-                reason: error.to_string(),
-            };
-        }
-
-        let Some(parent) = dest_path.parent() else {
-            return ClipExportActionResult::Rejected {
-                reason: "Choose a destination inside a local folder.".to_owned(),
-            };
+        let dest_path = destination.map(|name| PathBuf::from(name.trim()));
+        let staging_file = if let Some(dest) = dest_path.as_deref() {
+            if let Err(error) = clip_export::validate_destination(&source_path, dest, format) {
+                return ClipExportActionResult::Rejected {
+                    reason: error.to_string(),
+                };
+            }
+            let (prefix, suffix) = clip_export::staging_file_parts(dest, format);
+            tempfile::Builder::new()
+                .prefix(&prefix)
+                .suffix(&suffix)
+                .tempfile_in(dest.parent().expect("validated destination has a parent"))
+        } else {
+            tempfile::Builder::new()
+                .prefix("clip-comparison-")
+                .suffix(".png")
+                .tempfile()
         };
-        let (prefix, suffix) = clip_export::staging_file_parts(&dest_path, format);
-        let staging_file = match tempfile::Builder::new()
-            .prefix(&prefix)
-            .suffix(&suffix)
-            .tempfile_in(parent)
-        {
+        let staging_file = match staging_file {
             Ok(file) => file,
             Err(error) => {
                 return ClipExportActionResult::Rejected {
@@ -521,6 +704,15 @@ impl SessionClipExport {
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
         let requested_duration = selection.duration_seconds();
+        let plan = ExportPlan {
+            source: source_path,
+            remote,
+            transport_origin: None,
+            selection,
+            format,
+            audio,
+            edits,
+        };
         let control = Arc::new(ExportControl::default());
         let worker_control = Arc::clone(&control);
         let inbox = Arc::clone(&self.inbox);
@@ -533,9 +725,7 @@ impl SessionClipExport {
                 run_export_worker(
                     job_id,
                     ffmpeg_path,
-                    source_path,
-                    selection,
-                    format,
+                    plan,
                     staging_path,
                     dest_for_worker,
                     worker_control,
@@ -553,7 +743,8 @@ impl SessionClipExport {
             }
         };
 
-        let dest_string = dest_path.to_string_lossy().into_owned();
+        let dest_string = dest_path.map(|path| path.to_string_lossy().into_owned());
+        self.preview = None;
         self.active = Some(ActiveExportJob {
             job_id,
             control,
@@ -563,23 +754,31 @@ impl SessionClipExport {
             state: ClipExportJobState::Running,
             job_id: Some(job_id),
             format: Some(format),
-            destination: Some(dest_string.clone()),
+            destination: dest_string.clone(),
             requested_start_seconds: Some(selection.start_seconds),
             requested_end_seconds: Some(selection.end_seconds),
             requested_duration_seconds: Some(requested_duration),
             actual_duration_seconds: None,
             output_bytes: None,
-            progress_fraction: Some(0.0),
-            progress_percent: Some(0),
-            status_label: "Exporting clip…".to_owned(),
+            progress_fraction: destination.map(|_| 0.0),
+            progress_percent: destination.map(|_| 0),
+            status_label: if destination.is_none() {
+                "Preparing comparison…"
+            } else {
+                "Exporting clip…"
+            }
+            .to_owned(),
             detail_message: None,
             can_cancel: true,
         };
 
-        ClipExportActionResult::Started {
-            job_id,
-            destination: dest_string,
-            requested_duration_seconds: requested_duration,
+        match dest_string {
+            Some(destination) => ClipExportActionResult::Started {
+                job_id,
+                destination,
+                requested_duration_seconds: requested_duration,
+            },
+            None => ClipExportActionResult::PreviewStarted { job_id },
         }
     }
 
@@ -592,7 +791,12 @@ impl SessionClipExport {
         let job_id = active.job_id;
         active.control.cancel();
         self.job_view.state = ClipExportJobState::Cancelling;
-        self.job_view.status_label = "Canceling export…".to_owned();
+        self.job_view.status_label = if self.job_view.destination.is_none() {
+            "Canceling preview…"
+        } else {
+            "Canceling export…"
+        }
+        .to_owned();
         self.job_view.can_cancel = false;
         ClipExportActionResult::Cancelling { job_id }
     }
@@ -603,6 +807,7 @@ impl SessionClipExport {
                 reason: "Cancel the running export before dismissing it.".to_owned(),
             };
         }
+        self.preview = None;
         self.job_view = ClipExportJobView::default();
         ClipExportActionResult::Dismissed {}
     }
@@ -636,6 +841,18 @@ impl SessionClipExport {
                         self.job_view.progress_fraction = fraction;
                         self.job_view.progress_percent = percent;
                         self.job_view.status_label = status_label;
+                        changed = true;
+                    }
+                }
+                WorkerUpdate::PreviewReady { job_id, image } => {
+                    if self.job_view.job_id == Some(job_id) {
+                        self.preview = Some(image);
+                        self.job_view.state = ClipExportJobState::Completed;
+                        self.job_view.can_cancel = false;
+                        self.job_view.progress_fraction = None;
+                        self.job_view.progress_percent = None;
+                        self.job_view.status_label = "Comparison ready".to_owned();
+                        self.join_active_if(job_id);
                         changed = true;
                     }
                 }
@@ -676,10 +893,15 @@ impl SessionClipExport {
                         self.job_view.progress_fraction = None;
                         self.job_view.progress_percent = None;
                         self.job_view.can_cancel = false;
-                        self.job_view.status_label = "Export canceled".to_owned();
-                        self.job_view.detail_message =
-                            Some("Partial output removed; original media unchanged.".to_owned());
-                        notices.push("Clip export canceled".to_owned());
+                        if self.job_view.destination.is_none() {
+                            self.job_view.status_label = "Preview canceled".to_owned();
+                        } else {
+                            self.job_view.status_label = "Export canceled".to_owned();
+                            self.job_view.detail_message = Some(
+                                "Partial output removed; original media unchanged.".to_owned(),
+                            );
+                            notices.push("Clip export canceled".to_owned());
+                        }
                         self.join_active_if(job_id);
                         changed = true;
                     }
@@ -690,9 +912,14 @@ impl SessionClipExport {
                         self.job_view.progress_fraction = None;
                         self.job_view.progress_percent = None;
                         self.job_view.can_cancel = false;
-                        self.job_view.status_label = "Clip export failed".to_owned();
+                        self.job_view.status_label = if self.job_view.destination.is_none() {
+                            "Preview failed"
+                        } else {
+                            notices.push("Clip export failed".to_owned());
+                            "Clip export failed"
+                        }
+                        .to_owned();
                         self.job_view.detail_message = Some(message);
-                        notices.push("Clip export failed".to_owned());
                         self.join_active_if(job_id);
                         changed = true;
                     }
@@ -705,6 +932,7 @@ impl SessionClipExport {
 
     /// Cancel a running job and wait for its worker; its partial output is removed.
     pub fn shutdown(&mut self) {
+        self.preview = None;
         if let Some(mut active) = self.active.take() {
             active.control.cancel();
             if let Some(handle) = active.worker.take() {
@@ -730,7 +958,13 @@ impl Drop for SessionClipExport {
 }
 
 fn source_kind_for(source: &ClipExportSource) -> ClipExportSourceKind {
-    if source.local_path.is_some() {
+    if source.local_path.is_some()
+        || source
+            .url
+            .as_deref()
+            .and_then(ClipSource::current)
+            .is_some()
+    {
         let duration_seconds = if source.loaded {
             source
                 .duration
@@ -764,6 +998,9 @@ fn source_display_title(source: &ClipExportSource) -> Option<String> {
                 .to_owned(),
         );
     }
+    if source.url.as_deref().is_some_and(jellyfin::is_direct_play) {
+        return Some("Jellyfin".into());
+    }
     source.url.clone()
 }
 
@@ -776,15 +1013,243 @@ fn strip_extension(title: &str) -> String {
         .to_owned()
 }
 
+struct ExportPlan {
+    source: PathBuf,
+    remote: Option<(ClipSource, tempfile::NamedTempFile)>,
+    transport_origin: Option<f64>,
+    selection: ClipExportSelection,
+    format: ClipExportFormat,
+    audio: ClipExportAudio,
+    edits: Option<ClipEdits>,
+}
+
+impl ExportPlan {
+    fn revoked(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|(movie, _)| !movie.is_current())
+    }
+
+    fn local_input(&self, mut args: Vec<String>) -> Vec<String> {
+        if let Some((movie, _)) = &self.remote {
+            if let Some(origin) = self.transport_origin {
+                // A truncated transport excerpt must not silently export an
+                // audio-only movie or lose audio known to exist on the server.
+                for arg in &mut args {
+                    if arg == "0:v:0?" || (arg == "0:a:0?" && movie.has_embedded_audio()) {
+                        arg.pop();
+                    }
+                }
+                // The local TS starts a few GOPs before A. Seek on decoded
+                // frames against the original presentation clock. Demuxer
+                // seeking can silently skip to the next keyframe in TS.
+                let seek = args.iter().position(|s| s == "-ss").expect("clip seek");
+                args.splice(seek..seek + 2, ["-copyts".to_owned()]);
+                let after = args.iter().position(|s| s == "-i").expect("clip input") + 2;
+                let start = origin + self.selection.start_seconds;
+                args.splice(after..after, ["-ss".to_owned(), format!("{start:.6}")]);
+            }
+            // Pin the demuxer so an untrusted playlist disguised as a video
+            // cannot reach other files or the network.
+            let i = args.iter().position(|s| s == "-i").expect("clip input");
+            args.splice(
+                i..i,
+                ["-protocol_whitelist", "file", "-f", movie.demuxer()].map(str::to_owned),
+            );
+        }
+        args
+    }
+
+    fn input_color(
+        &self,
+        ffmpeg: &Path,
+        control: &Arc<ExportControl>,
+    ) -> Result<Option<clip_export::ClipInputColor>, WorkerError> {
+        if self.format != ClipExportFormat::VideoClip {
+            return Ok(None);
+        }
+        let ffprobe = ffmpeg.with_file_name(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        });
+        if !ffprobe.is_file() {
+            // The basic exporter also ships in configurations with only FFmpeg.
+            if self.edits.is_none() {
+                return Ok(None);
+            }
+            return Err(WorkerError::Failed(
+                "Editing needs ffprobe next to ffmpeg to verify the source color tags.".into(),
+            ));
+        }
+        let args = self.local_input(clip_export::build_color_probe_args(&self.source));
+        let (report, _) = run_probe(&ffprobe, &args, control)?;
+        clip_export::inspect_clip_input(&report, self.edits.as_ref())
+            .map_err(|reason| WorkerError::Failed(reason.into()))
+    }
+
+    fn prepare_input(
+        &mut self,
+        ffmpeg: &Path,
+        preview: bool,
+        control: &Arc<ExportControl>,
+        progress: impl Fn(String, Option<f64>),
+    ) -> Result<Option<clip_export::ClipInputColor>, WorkerError> {
+        let Some((movie, file)) = &self.remote else {
+            return self.input_color(ffmpeg, control);
+        };
+        let mut out = file.reopen().map_err(|_| {
+            WorkerError::Failed("Could not open temporary storage for the clip.".into())
+        })?;
+        let start = self.selection.start_seconds;
+        let end = if preview {
+            (start + 1.).min(self.selection.end_seconds)
+        } else {
+            self.selection.end_seconds
+        };
+        progress(
+            if movie.demuxer() == "mpegts" {
+                "Locating the selection in the Jellyfin stream…"
+            } else {
+                "Reading the Jellyfin file index…"
+            }
+            .into(),
+            None,
+        );
+        let mut probe = None;
+        let transfer = movie.stage_with_progress(
+            &mut out,
+            start,
+            end,
+            || control.is_cancelled(),
+            || {
+                progress("Checking the source format…".into(), None);
+                let result = self.input_color(ffmpeg, control);
+                let valid = result.is_ok();
+                probe = Some(result);
+                valid
+                    .then_some(())
+                    .ok_or("Could not verify the source format.")
+            },
+            |bytes, total| {
+                let mib = 1_048_576.0;
+                progress(
+                    format!(
+                        "Jellyfin · {:.1} / {:.1} MiB",
+                        bytes as f64 / mib,
+                        total as f64 / mib
+                    ),
+                    Some(bytes as f64 / total as f64),
+                );
+            },
+        );
+        if control.is_cancelled() || !movie.is_current() {
+            return Err(WorkerError::Cancelled);
+        }
+        // Keep the precise format error from the initial probe. No second
+        // probe of the completed selection is needed.
+        if let Some(Err(error)) = probe {
+            return Err(error);
+        }
+        self.transport_origin = transfer
+            .map_err(|message| WorkerError::Failed(message.into()))?
+            .transport_origin;
+        probe.ok_or_else(|| WorkerError::Failed("Could not verify the source format.".into()))?
+    }
+
+    fn encode(
+        &self,
+        input: Option<clip_export::ClipInputColor>,
+        ffmpeg: &Path,
+        staged: &Path,
+        preview: bool,
+        control: &Arc<ExportControl>,
+        on_progress: impl FnMut(Option<f64>, Option<u8>) + Send + 'static,
+    ) -> Result<(), WorkerError> {
+        let duration = self.selection.duration_seconds();
+        let Some(input) = input else {
+            let args = clip_export::build_encode_args_with_audio(
+                &self.source,
+                self.selection,
+                self.format,
+                self.audio,
+                staged,
+            );
+            return run_ffmpeg_encode(
+                ffmpeg,
+                &self.local_input(args),
+                None,
+                duration,
+                control,
+                on_progress,
+            );
+        };
+        // A custom LUT changes the child working directory. Resolve every other path
+        // against the parent first and never let a file name become an FFmpeg option.
+        let absolute = |path: &Path| {
+            std::path::absolute(path)
+                .ok()
+                .filter(|p| p.to_str().is_some())
+                .ok_or_else(|| {
+                    WorkerError::Failed("Editing requires valid local file paths.".into())
+                })
+        };
+        let ffmpeg = absolute(ffmpeg)?;
+        let source = absolute(&self.source)?;
+        let staged = absolute(staged)?;
+        let neutral = ClipEdits::NEUTRAL;
+        let edits = self.edits.as_ref().unwrap_or(&neutral);
+        let lut = edits
+            .cube_path
+            .as_deref()
+            .map(clip_export::stage_cube)
+            .transpose()
+            .map_err(|reason| WorkerError::Failed(reason.into()))?;
+        if control.is_cancelled() {
+            return Err(WorkerError::Cancelled);
+        }
+        let args = if preview {
+            clip_export::build_comparison_args(
+                &source,
+                self.selection.start_seconds,
+                &staged,
+                edits,
+                input,
+            )
+        } else {
+            clip_export::build_edited_args(
+                &source,
+                self.selection,
+                self.audio,
+                &staged,
+                edits,
+                input,
+            )
+        };
+        run_ffmpeg_encode(
+            &ffmpeg,
+            &self.local_input(args),
+            lut.as_ref().map(|dir| dir.path()),
+            duration,
+            control,
+            on_progress,
+        )
+        .map_err(|error| match error {
+            WorkerError::Failed(message) if input.is_hdr() => WorkerError::Failed(format!(
+                "HDR to SDR conversion requires FFmpeg with zscale and tonemap. {message}"
+            )),
+            other => other,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_export_worker(
     job_id: u64,
     ffmpeg_path: PathBuf,
-    source_path: PathBuf,
-    selection: ClipExportSelection,
-    format: ClipExportFormat,
+    mut plan: ExportPlan,
     staging_path: TempPath,
-    destination: PathBuf,
+    destination: Option<PathBuf>,
     control: Arc<ExportControl>,
     inbox: Arc<Mutex<VecDeque<WorkerUpdate>>>,
     notify: Notify,
@@ -803,16 +1268,51 @@ fn run_export_worker(
         return;
     }
 
-    let requested_duration = selection.duration_seconds();
-    let encode_args =
-        clip_export::build_encode_args(&source_path, selection, format, &staging_path);
+    let input = match plan.prepare_input(
+        &ffmpeg_path,
+        destination.is_none(),
+        &control,
+        |status_label, fraction| {
+            push(WorkerUpdate::Progress {
+                job_id,
+                fraction,
+                percent: fraction.map(|value| (100.0 * value).round() as u8),
+                status_label,
+            });
+        },
+    ) {
+        Ok(input) => input,
+        Err(error) => {
+            drop(staging_path);
+            push(match error {
+                WorkerError::Cancelled => WorkerUpdate::Cancelled { job_id },
+                WorkerError::Failed(message) => WorkerUpdate::Failed { job_id, message },
+            });
+            return;
+        }
+    };
 
+    if plan.remote.is_some() {
+        push(WorkerUpdate::Progress {
+            job_id,
+            fraction: None,
+            percent: None,
+            status_label: if destination.is_none() {
+                "Rendering preview…"
+            } else {
+                "Encoding clip…"
+            }
+            .into(),
+        });
+    }
     let progress_inbox = Arc::clone(&inbox);
     let progress_notify = Arc::clone(&notify);
-    let encode_outcome = run_ffmpeg_encode(
+    let requested_duration = plan.selection.duration_seconds();
+    let encode_outcome = plan.encode(
+        input,
         &ffmpeg_path,
-        &encode_args,
-        requested_duration,
+        &staging_path,
+        destination.is_none(),
         &control,
         move |fraction, percent| {
             let label = match percent {
@@ -846,11 +1346,27 @@ fn run_export_worker(
         }
     }
 
-    if control.is_cancelled() {
+    if control.is_cancelled() || plan.revoked() {
         drop(staging_path);
         push(WorkerUpdate::Cancelled { job_id });
         return;
     }
+
+    let Some(destination) = destination else {
+        if fs::metadata(&staging_path).is_ok_and(|meta| meta.len() > 0) {
+            push(WorkerUpdate::PreviewReady {
+                job_id,
+                image: staging_path,
+            });
+        } else {
+            drop(staging_path);
+            push(WorkerUpdate::Failed {
+                job_id,
+                message: "No frame was available at A.".into(),
+            });
+        }
+        return;
+    };
 
     push(WorkerUpdate::Progress {
         job_id,
@@ -914,7 +1430,7 @@ fn run_export_worker(
         }
     };
 
-    if control.is_cancelled() {
+    if control.is_cancelled() || plan.revoked() {
         drop(staging_path);
         push(WorkerUpdate::Cancelled { job_id });
         return;
@@ -945,25 +1461,29 @@ enum WorkerError {
     Failed(String),
 }
 
-fn spawn_ffmpeg(ffmpeg_path: &Path, args: &[String]) -> io::Result<Child> {
+fn spawn_ffmpeg(ffmpeg_path: &Path, args: &[String], work_dir: Option<&Path>) -> io::Result<Child> {
     let mut cmd = Command::new(ffmpeg_path);
+    if let Some(dir) = work_dir {
+        cmd.current_dir(dir);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
-    cmd.spawn()
+    okp_core::process_spawn::spawn(&mut cmd)
 }
 
 fn run_ffmpeg_encode(
     ffmpeg_path: &Path,
     args: &[String],
+    work_dir: Option<&Path>,
     requested_duration: f64,
     control: &Arc<ExportControl>,
     mut on_progress: impl FnMut(Option<f64>, Option<u8>) + Send + 'static,
 ) -> Result<(), WorkerError> {
-    let mut child = spawn_ffmpeg(ffmpeg_path, args)
+    let mut child = spawn_ffmpeg(ffmpeg_path, args, work_dir)
         .map_err(|error| WorkerError::Failed(format!("Could not start FFmpeg: {error}")))?;
     let pid = child.id();
     #[cfg(unix)]
@@ -1033,8 +1553,20 @@ fn run_ffmpeg_probe(
     args: &[String],
     control: &Arc<ExportControl>,
 ) -> Result<Option<f64>, WorkerError> {
-    let mut child = spawn_ffmpeg(ffmpeg_path, args)
-        .map_err(|error| WorkerError::Failed(format!("Could not probe exported clip: {error}")))?;
+    let (stdout_text, stderr_text) = run_probe(ffmpeg_path, args, control)?;
+    Ok(clip_export::parse_probed_duration(
+        &stdout_text,
+        &stderr_text,
+    ))
+}
+
+fn run_probe(
+    tool: &Path,
+    args: &[String],
+    control: &Arc<ExportControl>,
+) -> Result<(String, String), WorkerError> {
+    let mut child = spawn_ffmpeg(tool, args, None)
+        .map_err(|error| WorkerError::Failed(format!("Could not run media probe: {error}")))?;
     let pid = child.id();
     #[cfg(unix)]
     if let Err(error) = control.register_pid(pid) {
@@ -1068,10 +1600,7 @@ fn run_ffmpeg_probe(
     }
 
     match status {
-        Ok(exit) if exit.success() => Ok(clip_export::parse_probed_duration(
-            &stdout_text,
-            &stderr_text,
-        )),
+        Ok(exit) if exit.success() => Ok((stdout_text, stderr_text)),
         Ok(exit) => Err(WorkerError::Failed(summarize_ffmpeg_failure(
             &stderr_text,
             exit.code(),

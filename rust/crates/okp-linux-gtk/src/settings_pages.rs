@@ -213,9 +213,6 @@ pub(crate) fn settings_subtitle_presentation_section(
             ("High contrast", style.key == style_values[3]),
         ],
     );
-    for button in &style_buttons {
-        button.add_css_class("okp-subtitle-style-choice");
-    }
     let style_buttons = Rc::new(RefCell::new(style_buttons));
     for (button, key) in style_buttons.borrow().iter().cloned().zip(style_values) {
         let selected = button.clone();
@@ -260,13 +257,16 @@ pub(crate) fn settings_segmented_choice_row(
     label.set_hexpand(true);
     row.append(&label);
 
-    let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    group.add_css_class("okp-settings-segmented");
+    // Underlined tabs, the control History and the Library use for a choice of a few,
+    // not a segmented control.
+    let group = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    group.add_css_class("okp-settings-choice-tabs");
     group.set_halign(gtk::Align::End);
+    group.set_valign(gtk::Align::Center);
     let mut buttons = Vec::with_capacity(choices.len());
     for (label, selected) in choices {
         let button = gtk::Button::with_label(label);
-        button.add_css_class("okp-settings-segment-button");
+        button.add_css_class("okp-view-tab");
         button.set_has_frame(false);
         if *selected {
             button.add_css_class("is-selected");
@@ -372,7 +372,6 @@ pub(crate) fn settings_screenshot_section(
     let format_label = gtk::Label::new(Some("Format"));
     format_label.add_css_class("okp-info-label");
     format_label.set_xalign(0.0);
-    format_label.set_width_chars(14);
     format_label.set_hexpand(true);
     format_row.append(&format_label);
 
@@ -485,7 +484,7 @@ fn open_screenshot_folder_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     let current = state
         .borrow()
         .settings
@@ -612,18 +611,12 @@ pub(crate) fn settings_gapless_row(
     text.append(&detail);
     row.append(&text);
 
-    let state_label = gtk::Label::new(Some(setting.state_label));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    row.append(&state_label);
-
     let button = gtk::Button::with_label(setting.action_label);
     button.add_css_class("okp-settings-button");
     button.set_valign(gtk::Align::Center);
     button.set_sensitive(setting.can_toggle);
     let button_state = Rc::clone(&state);
     let button_toast = Rc::clone(&status_toast);
-    let button_state_label = state_label.clone();
     button.connect_clicked(move |button| {
         let current = gapless_setting_state(
             button_state
@@ -646,7 +639,6 @@ pub(crate) fn settings_gapless_row(
             }
             save_settings_or_toast(&mut state, &button_toast);
         }
-        button_state_label.set_text(if enabled { "On" } else { "Off" });
         button.set_label(if enabled { "Turn off" } else { "Turn on" });
         button_toast.show(if enabled {
             "Gapless playback on"
@@ -689,15 +681,9 @@ where
     text.append(&detail);
     row.append(&text);
 
-    let state_label = gtk::Label::new(Some(if active { "On" } else { "Off" }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    row.append(&state_label);
-
     let toggle = settings_switch_button(active, title);
     let toggle_state = Rc::clone(&state);
     let toggle_toast = Rc::clone(&status_toast);
-    let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         set_settings_switch_active(button, enabled);
@@ -706,7 +692,6 @@ where
             apply(&mut state, enabled);
             save_settings_or_toast(&mut state, &toggle_toast);
         }
-        toggle_state_label.set_text(if enabled { "On" } else { "Off" });
         toggle_toast.show(&format!(
             "{toast_subject} {}",
             if enabled { "on" } else { "off" }
@@ -742,21 +727,12 @@ pub(crate) fn settings_repeat_row(
     row.append(&text);
 
     let current = state.borrow().playlist.list().repeat();
-    let state_label = gtk::Label::new(Some(match current {
-        RepeatMode::Off => "Off",
-        RepeatMode::One => "One",
-        RepeatMode::All => "All",
-    }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    row.append(&state_label);
 
     let button = gtk::Button::with_label(repeat_mode_label(current));
     button.add_css_class("okp-settings-button");
     button.set_valign(gtk::Align::Center);
     let repeat_state = Rc::clone(&state);
     let repeat_toast = Rc::clone(&status_toast);
-    let repeat_state_label = state_label.clone();
     button.connect_clicked(move |button| {
         let mode = {
             let mut state = repeat_state.borrow_mut();
@@ -767,11 +743,6 @@ pub(crate) fn settings_repeat_row(
             mode
         };
         button.set_label(repeat_mode_label(mode));
-        repeat_state_label.set_text(match mode {
-            RepeatMode::Off => "Off",
-            RepeatMode::One => "One",
-            RepeatMode::All => "All",
-        });
         repeat_toast.show(repeat_mode_label(mode));
     });
     row.append(&button);
@@ -1031,7 +1002,16 @@ pub(crate) fn mark_settings_track_selected(
 }
 
 pub(crate) fn settings_track_button(text: &str, selected: bool) -> gtk::Button {
-    let button = gtk::Button::with_label(text);
+    // A device or track name can be long ("HDA Intel PCH, ALC289 Analog/7.1 Surround output
+    // to Front, Center, Side, Rear and Woofer speakers"): it wraps instead of holding the
+    // window wider than the column it is tiled in.
+    let label = gtk::Label::new(Some(text));
+    label.set_wrap(true);
+    label.set_wrap_mode(pango::WrapMode::WordChar);
+    label.set_width_chars(1);
+    label.set_justify(gtk::Justification::Center);
+    let button = gtk::Button::new();
+    button.set_child(Some(&label));
     button.add_css_class("okp-settings-track-row");
     button.set_has_frame(false);
     if selected {
@@ -1098,15 +1078,97 @@ pub(crate) fn settings_volume_row(state: Rc<RefCell<PlayerState>>) -> gtk::Box {
     scale.set_value(current_volume);
     scale.add_css_class("okp-settings-scale");
 
+    // Like the player's own volume control, the number appears only while the row is
+    // pointed at, the slider has keyboard focus or the level is changing.
+    value.set_opacity(0.0);
+    let readout = VolumeReadoutVisibility::new(&value);
+    let motion = gtk::EventControllerMotion::new();
+    {
+        let readout = Rc::clone(&readout);
+        motion.connect_enter(move |_, _, _| readout.set_hovered(true));
+    }
+    {
+        let readout = Rc::clone(&readout);
+        motion.connect_leave(move |_| readout.set_hovered(false));
+    }
+    row.add_controller(motion);
+    let focus = gtk::EventControllerFocus::new();
+    {
+        let readout = Rc::clone(&readout);
+        focus.connect_enter(move |_| readout.set_focused(true));
+    }
+    {
+        let readout = Rc::clone(&readout);
+        focus.connect_leave(move |_| readout.set_focused(false));
+    }
+    scale.add_controller(focus);
+
     let value_label = value.clone();
     scale.connect_change_value(move |_, _, volume| {
         value_label.set_text(&format!("{volume:.0}%"));
+        readout.pulse();
         set_volume_from_ui(&state, volume);
         glib::Propagation::Proceed
     });
     row.append(&scale);
 
     row
+}
+
+/// When the Settings volume number shows: hover, focus, or for a moment after a change.
+struct VolumeReadoutVisibility {
+    value: gtk::Label,
+    hovered: Cell<bool>,
+    focused: Cell<bool>,
+    hide: RefCell<Option<glib::SourceId>>,
+}
+
+impl VolumeReadoutVisibility {
+    fn new(value: &gtk::Label) -> Rc<Self> {
+        Rc::new(Self {
+            value: value.clone(),
+            hovered: Cell::new(false),
+            focused: Cell::new(false),
+            hide: RefCell::new(None),
+        })
+    }
+
+    fn set_hovered(self: &Rc<Self>, hovered: bool) {
+        self.hovered.set(hovered);
+        self.sync(false);
+    }
+
+    fn set_focused(self: &Rc<Self>, focused: bool) {
+        self.focused.set(focused);
+        self.sync(false);
+    }
+
+    fn pulse(self: &Rc<Self>) {
+        self.sync(true);
+    }
+
+    fn sync(self: &Rc<Self>, changed: bool) {
+        if let Some(source) = self.hide.borrow_mut().take() {
+            source.remove();
+        }
+        let held = self.hovered.get() || self.focused.get();
+        self.value
+            .set_opacity(if held || changed { 1.0 } else { 0.0 });
+        if changed && !held {
+            let me = Rc::downgrade(self);
+            *self.hide.borrow_mut() = Some(glib::timeout_add_local_once(
+                Duration::from_millis(1200),
+                move || {
+                    if let Some(me) = me.upgrade() {
+                        me.hide.borrow_mut().take();
+                        if !me.hovered.get() && !me.focused.get() {
+                            me.value.set_opacity(0.0);
+                        }
+                    }
+                },
+            ));
+        }
+    }
 }
 
 pub(crate) fn settings_audio_normalization_row(
@@ -1134,21 +1196,14 @@ pub(crate) fn settings_audio_normalization_row(
     text.append(&detail);
     row.append(&text);
 
-    let state_label = gtk::Label::new(Some(if active { "On" } else { "Off" }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    row.append(&state_label);
-
     let toggle = settings_switch_button(active, "Loudness normalization");
     let toggle_state = Rc::clone(&state);
     let toggle_toast = Rc::clone(&status_toast);
-    let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         let action = AudioSettingsAction::SetNormalization { enabled };
         if edit_audio_settings(&mut toggle_state.borrow_mut(), &action, &toggle_toast) {
             set_settings_switch_active(button, enabled);
-            toggle_state_label.set_text(if enabled { "On" } else { "Off" });
             toggle_toast.show(if enabled {
                 "Loudness normalization on"
             } else {
@@ -1186,21 +1241,14 @@ pub(crate) fn settings_surround_downmix_row(
     text.append(&detail);
     row.append(&text);
 
-    let state_label = gtk::Label::new(Some(if active { "Stereo" } else { "Auto" }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    row.append(&state_label);
-
     let toggle = settings_switch_button(active, "Downmix surround to stereo");
     let toggle_state = Rc::clone(&state);
     let toggle_toast = Rc::clone(&status_toast);
-    let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         let action = AudioSettingsAction::SetDownmix { enabled };
         if edit_audio_settings(&mut toggle_state.borrow_mut(), &action, &toggle_toast) {
             set_settings_switch_active(button, enabled);
-            toggle_state_label.set_text(if enabled { "Stereo" } else { "Auto" });
             toggle_toast.show(if enabled {
                 "Surround downmix: stereo"
             } else {
@@ -1337,7 +1385,7 @@ pub(crate) fn settings_video_adjustment_row(
 fn video_settings_policy(state: &PlayerState) -> DecoderPolicy {
     DecoderPolicy::new(
         okp_core::app::Platform::Linux,
-        configured_linux_renderer_mode().mpv_hwdec_override(),
+        state.renderer_mode.mpv_hwdec_override(),
         &configured_raw_mpv_options(&state.settings),
     )
 }
@@ -1433,16 +1481,11 @@ pub(crate) fn settings_hwdec_row(
 
     let view = video_settings_view(&state.borrow());
     let enabled = view.hardware_decode_enabled;
-    let state_label = gtk::Label::new(Some(if enabled { "On" } else { "Off" }));
-    state_label.add_css_class("okp-settings-state-pill");
-    state_label.set_valign(gtk::Align::Center);
-    row.append(&state_label);
 
     let toggle = settings_switch_button(enabled, "Hardware decode");
     toggle.set_sensitive(view.hardware_decode_editable);
     let switch_state = Rc::clone(&state);
     let switch_toast = Rc::clone(&status_toast);
-    let switch_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
         let edit = VideoSettingsEdit::SetHardwareDecode { enabled };
@@ -1453,7 +1496,6 @@ pub(crate) fn settings_hwdec_row(
         }
 
         set_settings_switch_active(button, enabled);
-        switch_label.set_text(if enabled { "On" } else { "Off" });
         switch_toast.show(if enabled {
             "Hardware decode on"
         } else {
@@ -1498,7 +1540,7 @@ pub(crate) fn settings_hdr_handling_row() -> gtk::Box {
     row.append(&text);
 
     let state_label = gtk::Label::new(Some(handling.settings_label()));
-    state_label.add_css_class("okp-settings-state-pill");
+    state_label.add_css_class("okp-settings-value");
     state_label.set_valign(gtk::Align::Center);
     row.append(&state_label);
 
@@ -1972,6 +2014,103 @@ pub(crate) fn settings_private_session_row(
     row
 }
 
+pub(crate) fn settings_jellyfin_section(
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Box {
+    let section = settings_section("Jellyfin");
+    let detail = gtk::Label::new(Some(
+        "Connect your Jellyfin media server in the Library tab for Direct Play movies, series and music.",
+    ));
+    detail.add_css_class("okp-update-status");
+    detail.set_xalign(0.0);
+    detail.set_width_chars(1);
+    detail.set_max_width_chars(58);
+    detail.set_wrap(true);
+    section.append(&detail);
+
+    let saved_server = crate::jellyfin_view::LibrarySurface::saved_session_server();
+    let (signed_in, show_adult) = {
+        let library = state.borrow().library.upgrade();
+        (
+            library.as_ref().is_some_and(|lib| lib.is_signed_in()),
+            library.as_ref().is_some_and(|lib| lib.show_adult()),
+        )
+    };
+    let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    status_row.add_css_class("okp-settings-row");
+    let status_name = gtk::Label::new(Some("Session"));
+    status_name.add_css_class("okp-info-label");
+    status_name.set_xalign(0.0);
+    status_name.set_hexpand(true);
+    status_row.append(&status_name);
+
+    let pill = gtk::Label::new(None);
+    if saved_server.is_some() || signed_in {
+        crate::integration::set_integration_state_pill(&pill, "Connected", IntegrationStatus::Good);
+    } else {
+        crate::integration::set_integration_state_pill(
+            &pill,
+            "Not signed in",
+            IntegrationStatus::Warning,
+        );
+    }
+    pill.set_valign(gtk::Align::Center);
+    status_row.append(&pill);
+    section.append(&status_row);
+
+    section.append(&settings_value_row(
+        "Server",
+        saved_server.as_deref().unwrap_or("Sign in from Library"),
+    ));
+
+    let adult_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    adult_row.add_css_class("okp-settings-switch-row");
+    let adult_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    adult_text.set_hexpand(true);
+    let adult_label = gtk::Label::new(Some("Show adult content"));
+    adult_label.add_css_class("okp-info-label");
+    adult_label.set_xalign(0.0);
+    adult_text.append(&adult_label);
+    let can_toggle = signed_in || saved_server.is_some();
+    let adult_detail = gtk::Label::new(Some(if can_toggle {
+        "Off by default each session. Applies immediately to Jellyfin Library and Search."
+    } else {
+        "Sign in to Jellyfin in Library to enable this for one session."
+    }));
+    adult_detail.add_css_class("okp-update-status");
+    adult_detail.set_xalign(0.0);
+    adult_detail.set_width_chars(1);
+    adult_detail.set_max_width_chars(50);
+    adult_detail.set_wrap(true);
+    adult_text.append(&adult_detail);
+    adult_row.append(&adult_text);
+
+    let adult_toggle = settings_switch_button(show_adult, "Show adult content");
+    adult_toggle.set_sensitive(can_toggle);
+    let adult_state = Rc::clone(&state);
+    let adult_toast = Rc::clone(&status_toast);
+    adult_toggle.connect_clicked(move |button| {
+        let requested = !button.has_css_class("is-active");
+        let applied = if let Some(library) = adult_state.borrow().library.upgrade() {
+            library.set_show_adult(requested);
+            library.show_adult()
+        } else {
+            false
+        };
+        set_settings_switch_active(button, applied);
+        adult_toast.show(if applied {
+            "Showing adult Jellyfin content for this session"
+        } else {
+            "Hiding adult Jellyfin content"
+        });
+    });
+    adult_row.append(&adult_toggle);
+    section.append(&adult_row);
+
+    section
+}
+
 pub(crate) fn settings_replay_cache_section(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
@@ -2016,9 +2155,18 @@ pub(crate) fn settings_replay_cache_section(
     toggle_text.append(&toggle_detail);
     toggle_row.append(&toggle_text);
 
-    let toggle_state_label = gtk::Label::new(Some(if enabled { "On" } else { "Off" }));
-    toggle_state_label.add_css_class("okp-settings-state-pill");
+    let toggle_state_label = gtk::Label::new(None);
+    crate::integration::set_integration_state_pill(
+        &toggle_state_label,
+        if enabled { "On" } else { "Off" },
+        if enabled {
+            IntegrationStatus::Good
+        } else {
+            IntegrationStatus::Warning
+        },
+    );
     toggle_state_label.set_valign(gtk::Align::Center);
+    toggle_state_label.set_visible(false);
     toggle_row.append(&toggle_state_label);
 
     let toggle = settings_switch_button(enabled, "Replay cache");
@@ -2030,7 +2178,15 @@ pub(crate) fn settings_replay_cache_section(
 
         let enabled = toggle_state.borrow().settings.replay_cache_enabled();
         set_settings_switch_active(button, enabled);
-        toggle_state_label.set_text(if enabled { "On" } else { "Off" });
+        crate::integration::set_integration_state_pill(
+            &toggle_state_label,
+            if enabled { "On" } else { "Off" },
+            if enabled {
+                IntegrationStatus::Good
+            } else {
+                IntegrationStatus::Warning
+            },
+        );
     });
     toggle_row.append(&toggle);
     section.append(&toggle_row);
@@ -2049,11 +2205,14 @@ pub(crate) fn settings_replay_cache_section(
     status_label.set_xalign(0.0);
     status_label.set_hexpand(true);
     status_label.set_width_chars(1);
-    status_label.set_ellipsize(pango::EllipsizeMode::End);
+    status_label.set_wrap(true);
+    status_label.set_wrap_mode(pango::WrapMode::WordChar);
+    status_label.set_tooltip_text(Some(&status));
     status_row.append(&status_label);
 
     let cancel_button = gtk::Button::with_label("Cancel");
     cancel_button.add_css_class("okp-settings-button");
+    cancel_button.set_valign(gtk::Align::Center);
     cancel_button.set_sensitive(downloading);
     let cancel_state = Rc::clone(&state);
     let cancel_toast = Rc::clone(&status_toast);
@@ -2066,6 +2225,7 @@ pub(crate) fn settings_replay_cache_section(
 
     let clear_button = gtk::Button::with_label("Clear cache");
     clear_button.add_css_class("okp-settings-button");
+    clear_button.set_valign(gtk::Align::Center);
     let clear_state = Rc::clone(&state);
     let clear_toast = Rc::clone(&status_toast);
     clear_button.connect_clicked(move |_| clear_replay_cache(&clear_state, &clear_toast));
@@ -2091,9 +2251,553 @@ pub(crate) fn settings_replay_cache_section(
             )
         };
         status_label.set_text(&status);
+        status_label.set_tooltip_text(Some(&status));
         cancel_button.set_sensitive(downloading);
         glib::ControlFlow::Continue
     });
+
+    section
+}
+
+pub(crate) fn sync_youtube_access_settings(state: &mut PlayerState) {
+    let cookies = state.settings.youtube_external_cookies();
+    state.replay_cache.set_youtube_cookies(cookies.as_ref());
+    state.url_resolver.set_external_cookies(cookies);
+}
+
+fn youtube_cookies_file_display(path: Option<&Path>) -> String {
+    match path.and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => "No file selected".to_owned(),
+    }
+}
+
+pub(crate) fn settings_youtube_access_section(
+    window: &gtk::Window,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Box {
+    use okp_core::settings::YoutubeCookiesSource;
+    use okp_core::youtube_access::{
+        MAX_PO_TOKEN_LIFETIME, SUPPORTED_COOKIE_BROWSERS, SessionPoToken,
+    };
+
+    let section = settings_section("YouTube access");
+    let detail = gtk::Label::new(Some(
+        "Sign in once with a dedicated profile for instant YouTube playback. Disabled during Private sessions.",
+    ));
+    detail.add_css_class("okp-update-status");
+    detail.set_xalign(0.0);
+    detail.set_width_chars(1);
+    detail.set_max_width_chars(58);
+    detail.set_wrap(true);
+    section.append(&detail);
+
+    let yt_status_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    yt_status_row.add_css_class("okp-settings-row");
+    let yt_status_name = gtk::Label::new(Some("Status"));
+    yt_status_name.add_css_class("okp-info-label");
+    yt_status_name.set_xalign(0.0);
+    yt_status_name.set_hexpand(true);
+    yt_status_row.append(&yt_status_name);
+    let sign_out_button = gtk::Button::with_label("Sign out");
+    sign_out_button.add_css_class("okp-settings-button");
+    let yt_status_pill = gtk::Label::new(None);
+    yt_status_pill.set_valign(gtk::Align::Center);
+    let refresh_yt_status = {
+        let st = Rc::clone(&state);
+        let pill = yt_status_pill.clone();
+        let sign_out = sign_out_button.clone();
+        Rc::new(move || {
+            let st = st.borrow();
+            let signed_in_file = st.settings.youtube_cookies_source() == YoutubeCookiesSource::File
+                && st
+                    .settings
+                    .youtube_cookies_file()
+                    .as_deref()
+                    .is_some_and(crate::youtube_signin::file_has_live_youtube_sign_in);
+            let (text, level) = if st.private_session {
+                ("Private session".to_owned(), IntegrationStatus::Warning)
+            } else {
+                match st.settings.youtube_cookies_source() {
+                    YoutubeCookiesSource::File => match st.settings.youtube_cookies_file() {
+                        Some(path)
+                            if crate::youtube_signin::file_has_live_youtube_sign_in(&path) =>
+                        {
+                            ("Signed in · Ready".to_owned(), IntegrationStatus::Good)
+                        }
+                        Some(path) if path.is_file() => (
+                            "Cookies file · Expired".to_owned(),
+                            IntegrationStatus::Warning,
+                        ),
+                        _ => (
+                            "Cookies file missing".to_owned(),
+                            IntegrationStatus::Warning,
+                        ),
+                    },
+                    YoutubeCookiesSource::Browser => match st.settings.youtube_cookies_browser() {
+                        Some(name) => (format!("Browser · {name}"), IntegrationStatus::Good),
+                        None => (
+                            "Browser not selected".to_owned(),
+                            IntegrationStatus::Neutral,
+                        ),
+                    },
+                    YoutubeCookiesSource::Off => {
+                        ("Guest only".to_owned(), IntegrationStatus::Neutral)
+                    }
+                }
+            };
+            crate::integration::set_integration_state_pill(&pill, &text, level);
+            sign_out.set_sensitive(signed_in_file);
+        })
+    };
+    refresh_yt_status();
+    yt_status_row.append(&yt_status_pill);
+    section.append(&yt_status_row);
+
+    let (initial_source, initial_browser, initial_file, has_po_token) = {
+        let state = state.borrow();
+        (
+            state.settings.youtube_cookies_source(),
+            state.settings.youtube_cookies_browser().map(str::to_owned),
+            state.settings.youtube_cookies_file(),
+            state.url_resolver.has_session_po_token(),
+        )
+    };
+
+    // Dedicated one-click YouTube sign-in row (isolated browser profile).
+    let account_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    account_row.add_css_class("okp-settings-row");
+    let account_label = gtk::Label::new(Some("Account"));
+    account_label.add_css_class("okp-info-label");
+    account_label.set_xalign(0.0);
+    account_label.set_hexpand(true);
+    account_row.append(&account_label);
+
+    let sign_in_button = gtk::Button::with_label("Sign in to YouTube…");
+    sign_in_button.add_css_class("okp-settings-button");
+    sign_in_button.add_css_class("okp-settings-primary-button");
+    account_row.append(&sign_in_button);
+    account_row.append(&sign_out_button);
+    section.append(&account_row);
+
+    let source_values = [
+        YoutubeCookiesSource::Off,
+        YoutubeCookiesSource::Browser,
+        YoutubeCookiesSource::File,
+    ];
+    let (source_row, source_buttons) = settings_segmented_choice_row(
+        "Cookies",
+        &[
+            ("Off", initial_source == YoutubeCookiesSource::Off),
+            ("Browser", initial_source == YoutubeCookiesSource::Browser),
+            ("Cookies file", initial_source == YoutubeCookiesSource::File),
+        ],
+    );
+    section.append(&source_row);
+
+    // Browser picker row (visible when Cookies = Browser).
+    let browser_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    browser_row.add_css_class("okp-settings-row");
+    let browser_label = gtk::Label::new(Some("Browser"));
+    browser_label.add_css_class("okp-info-label");
+    browser_label.set_xalign(0.0);
+    browser_label.set_hexpand(true);
+    browser_row.append(&browser_label);
+
+    let browser_labels: Vec<&str> = SUPPORTED_COOKIE_BROWSERS
+        .iter()
+        .map(|(_, label)| *label)
+        .collect();
+    let browser_dropdown = gtk::DropDown::from_strings(&browser_labels);
+    browser_dropdown.add_css_class("okp-settings-dropdown");
+    browser_dropdown
+        .update_property(&[gtk::accessible::Property::Label("YouTube cookies browser")]);
+    let default_helium_idx = SUPPORTED_COOKIE_BROWSERS
+        .iter()
+        .position(|(id, _)| id.eq_ignore_ascii_case("helium"))
+        .filter(|_| {
+            crate::youtube_signin::find_chromium_binary()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .is_some_and(|n| n.contains("helium"))
+        });
+    let initial_browser_idx = initial_browser
+        .as_deref()
+        .and_then(|configured| {
+            let prefix = configured.split(':').next().unwrap_or(configured);
+            SUPPORTED_COOKIE_BROWSERS.iter().position(|(id, _)| {
+                id.eq_ignore_ascii_case(configured) || id.eq_ignore_ascii_case(prefix)
+            })
+        })
+        .or(default_helium_idx)
+        .unwrap_or(0);
+    browser_dropdown.set_selected(initial_browser_idx as u32);
+    {
+        let dropdown_state = Rc::clone(&state);
+        let dropdown_toast = Rc::clone(&status_toast);
+        let dropdown_refresh = Rc::clone(&refresh_yt_status);
+        browser_dropdown.connect_selected_notify(move |dropdown| {
+            let Some((browser_id, _)) = SUPPORTED_COOKIE_BROWSERS
+                .get(dropdown.selected() as usize)
+                .copied()
+            else {
+                return;
+            };
+            {
+                let mut state = dropdown_state.borrow_mut();
+                state
+                    .settings
+                    .set_youtube_cookies_browser(Some(browser_id.to_owned()));
+                sync_youtube_access_settings(&mut state);
+                save_settings_or_toast(&mut state, &dropdown_toast);
+            }
+            dropdown_refresh();
+        });
+    }
+    browser_row.append(&browser_dropdown);
+    browser_row.set_visible(initial_source == YoutubeCookiesSource::Browser);
+    section.append(&browser_row);
+
+    // Cookies file row (visible when Cookies = Cookies file).
+    let file_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    file_row.add_css_class("okp-settings-row");
+    let file_name_label = gtk::Label::new(Some("Cookies file"));
+    file_name_label.add_css_class("okp-info-label");
+    file_name_label.set_xalign(0.0);
+    file_name_label.set_width_chars(14);
+    file_row.append(&file_name_label);
+
+    let file_value = gtk::Label::new(Some(&youtube_cookies_file_display(initial_file.as_deref())));
+    file_value.add_css_class("okp-info-value");
+    file_value.set_xalign(0.0);
+    file_value.set_hexpand(true);
+    file_value.set_width_chars(1);
+    file_value.set_ellipsize(pango::EllipsizeMode::End);
+    file_row.append(&file_value);
+
+    let choose_file_button = gtk::Button::with_label("Choose file…");
+    choose_file_button.add_css_class("okp-settings-button");
+    let clear_file_button = gtk::Button::with_label("Clear");
+    clear_file_button.add_css_class("okp-settings-button");
+    clear_file_button.set_sensitive(initial_file.is_some());
+
+    {
+        let choose_window = window.clone();
+        let choose_state = Rc::clone(&state);
+        let choose_toast = Rc::clone(&status_toast);
+        let choose_label = file_value.clone();
+        let choose_clear = clear_file_button.clone();
+        let choose_refresh = Rc::clone(&refresh_yt_status);
+        choose_file_button.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder()
+                .title("Select Netscape cookies.txt file")
+                .accept_label("Select")
+                .modal(true)
+                .build();
+            let state = Rc::clone(&choose_state);
+            let toast = Rc::clone(&choose_toast);
+            let label = choose_label.clone();
+            let clear = choose_clear.clone();
+            let refresh = Rc::clone(&choose_refresh);
+            dialog.open(
+                Some(&choose_window),
+                None::<&gtk::gio::Cancellable>,
+                move |result| {
+                    if let Ok(file) = result
+                        && let Some(path) = file.path()
+                    {
+                        let updated = {
+                            let mut state = state.borrow_mut();
+                            if state.settings.set_youtube_cookies_file(Some(path.clone())) {
+                                sync_youtube_access_settings(&mut state);
+                                save_settings_or_toast(&mut state, &toast);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if updated {
+                            label.set_text(&youtube_cookies_file_display(Some(&path)));
+                            clear.set_sensitive(true);
+                            refresh();
+                            toast.show("YouTube cookies file updated");
+                        } else {
+                            toast.show("Could not use selected cookies file");
+                        }
+                    }
+                },
+            );
+        });
+    }
+    {
+        let clear_state = Rc::clone(&state);
+        let clear_toast = Rc::clone(&status_toast);
+        let clear_label = file_value.clone();
+        let clear_refresh = Rc::clone(&refresh_yt_status);
+        clear_file_button.connect_clicked(move |button| {
+            {
+                let mut state = clear_state.borrow_mut();
+                state.settings.set_youtube_cookies_file(None);
+                sync_youtube_access_settings(&mut state);
+                save_settings_or_toast(&mut state, &clear_toast);
+            }
+            clear_label.set_text(&youtube_cookies_file_display(None));
+            button.set_sensitive(false);
+            clear_refresh();
+            clear_toast.show("YouTube cookies file cleared");
+        });
+    }
+    file_row.append(&choose_file_button);
+    file_row.append(&clear_file_button);
+    file_row.set_visible(initial_source == YoutubeCookiesSource::File);
+    section.append(&file_row);
+
+    let source_buttons = Rc::new(RefCell::new(source_buttons));
+    {
+        let si_state = Rc::clone(&state);
+        let si_toast = Rc::clone(&status_toast);
+        let si_refresh = Rc::clone(&refresh_yt_status);
+        let si_sign_out = sign_out_button.clone();
+        let si_file_label = file_value.clone();
+        let si_clear_file = clear_file_button.clone();
+        let si_buttons = Rc::clone(&source_buttons);
+        let si_browser_row = browser_row.clone();
+        let si_file_row = file_row.clone();
+        sign_in_button.connect_clicked(move |button| {
+            button.set_sensitive(false);
+            button.set_label("Waiting for sign-in…");
+            let rx = crate::youtube_signin::start_youtube_sign_in();
+            let button = button.clone();
+            let state = Rc::clone(&si_state);
+            let toast = Rc::clone(&si_toast);
+            let refresh = Rc::clone(&si_refresh);
+            let sign_out = si_sign_out.clone();
+            let file_label = si_file_label.clone();
+            let clear_file = si_clear_file.clone();
+            let buttons = Rc::clone(&si_buttons);
+            let browser_row = si_browser_row.clone();
+            let file_row = si_file_row.clone();
+            glib::timeout_add_local(Duration::from_millis(250), move || match rx.try_recv() {
+                Ok(crate::youtube_signin::SignInResult::SignedIn { cookies_path }) => {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.settings
+                            .set_youtube_cookies_source(YoutubeCookiesSource::File);
+                        st.settings
+                            .set_youtube_cookies_file(Some(cookies_path.clone()));
+                        sync_youtube_access_settings(&mut st);
+                        save_settings_or_toast(&mut st, &toast);
+                    }
+                    file_label.set_text(&youtube_cookies_file_display(Some(&cookies_path)));
+                    clear_file.set_sensitive(true);
+                    sign_out.set_sensitive(true);
+                    if let Some(file_btn) = buttons.borrow().get(2).cloned() {
+                        mark_settings_track_selected(&buttons, &file_btn);
+                    }
+                    browser_row.set_visible(false);
+                    file_row.set_visible(true);
+                    button.set_label("Sign in to YouTube…");
+                    button.set_sensitive(true);
+                    refresh();
+                    toast.show("Signed in to YouTube");
+                    glib::ControlFlow::Break
+                }
+                Ok(crate::youtube_signin::SignInResult::Cancelled) => {
+                    button.set_label("Sign in to YouTube…");
+                    button.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Ok(crate::youtube_signin::SignInResult::Failed(message)) => {
+                    button.set_label("Sign in to YouTube…");
+                    button.set_sensitive(true);
+                    toast.show(&message);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    button.set_label("Sign in to YouTube…");
+                    button.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+            });
+        });
+    }
+    {
+        let so_state = Rc::clone(&state);
+        let so_toast = Rc::clone(&status_toast);
+        let so_refresh = Rc::clone(&refresh_yt_status);
+        let so_file_label = file_value.clone();
+        let so_clear_file = clear_file_button.clone();
+        let so_buttons = Rc::clone(&source_buttons);
+        let so_browser_row = browser_row.clone();
+        let so_file_row = file_row.clone();
+        sign_out_button.connect_clicked(move |button| {
+            let cookies_path = {
+                let mut st = so_state.borrow_mut();
+                let path = st.settings.youtube_cookies_file();
+                st.settings
+                    .set_youtube_cookies_source(YoutubeCookiesSource::Off);
+                st.settings.set_youtube_cookies_file(None);
+                sync_youtube_access_settings(&mut st);
+                save_settings_or_toast(&mut st, &so_toast);
+                path
+            };
+            if let Some(path) = cookies_path
+                && crate::youtube_signin::is_managed_cookies_file(&path)
+            {
+                let _ = fs::remove_file(path);
+            }
+            crate::youtube_signin::clear_dedicated_profile();
+            so_file_label.set_text(&youtube_cookies_file_display(None));
+            so_clear_file.set_sensitive(false);
+            button.set_sensitive(false);
+            if let Some(off_btn) = so_buttons.borrow().first().cloned() {
+                mark_settings_track_selected(&so_buttons, &off_btn);
+            }
+            so_browser_row.set_visible(false);
+            so_file_row.set_visible(false);
+            so_refresh();
+            so_toast.show("Signed out of YouTube");
+        });
+    }
+    for (button, source) in source_buttons.borrow().iter().cloned().zip(source_values) {
+        let selected = button.clone();
+        let buttons = Rc::clone(&source_buttons);
+        let button_state = Rc::clone(&state);
+        let button_toast = Rc::clone(&status_toast);
+        let browser_row = browser_row.clone();
+        let file_row = file_row.clone();
+        let browser_dropdown = browser_dropdown.clone();
+        let btn_refresh = Rc::clone(&refresh_yt_status);
+        button.connect_clicked(move |_| {
+            {
+                let mut state = button_state.borrow_mut();
+                state.settings.set_youtube_cookies_source(source);
+                if source == YoutubeCookiesSource::Browser
+                    && state.settings.youtube_cookies_browser().is_none()
+                    && let Some((browser_id, _)) = SUPPORTED_COOKIE_BROWSERS
+                        .get(browser_dropdown.selected() as usize)
+                        .copied()
+                {
+                    state
+                        .settings
+                        .set_youtube_cookies_browser(Some(browser_id.to_owned()));
+                }
+                sync_youtube_access_settings(&mut state);
+                save_settings_or_toast(&mut state, &button_toast);
+            }
+            mark_settings_track_selected(&buttons, &selected);
+            browser_row.set_visible(source == YoutubeCookiesSource::Browser);
+            file_row.set_visible(source == YoutubeCookiesSource::File);
+            btn_refresh();
+        });
+    }
+
+    // Session PO token row (in-memory only, never saved to settings.json).
+    let po_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    po_row.add_css_class("okp-settings-row");
+    let po_label = gtk::Label::new(Some("PO token"));
+    po_label.add_css_class("okp-info-label");
+    po_label.set_xalign(0.0);
+    po_label.set_width_chars(14);
+    po_row.append(&po_label);
+
+    let po_entry = gtk::Entry::new();
+    po_entry.add_css_class("okp-settings-entry");
+    po_entry.set_hexpand(true);
+    po_entry.set_visibility(false);
+    po_entry.set_placeholder_text(Some(if has_po_token {
+        "Active in memory (paste new token to replace)"
+    } else {
+        "Optional GVS PO token (session only)"
+    }));
+    po_row.append(&po_entry);
+
+    let po_apply = gtk::Button::with_label("Apply");
+    po_apply.add_css_class("okp-settings-button");
+    let po_clear = gtk::Button::with_label("Clear");
+    po_clear.add_css_class("okp-settings-button");
+    po_clear.set_sensitive(has_po_token);
+
+    let visitor_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    visitor_row.add_css_class("okp-settings-row");
+    let visitor_label = gtk::Label::new(Some("Visitor data"));
+    visitor_label.add_css_class("okp-info-label");
+    visitor_label.set_xalign(0.0);
+    visitor_label.set_width_chars(14);
+    visitor_row.append(&visitor_label);
+
+    let visitor_entry = gtk::Entry::new();
+    visitor_entry.add_css_class("okp-settings-entry");
+    visitor_entry.set_hexpand(true);
+    visitor_entry.set_visibility(false);
+    visitor_entry.set_placeholder_text(Some("Optional visitor data (paired with PO token)"));
+    visitor_row.append(&visitor_entry);
+
+    {
+        let apply_state = Rc::clone(&state);
+        let apply_toast = Rc::clone(&status_toast);
+        let apply_po_entry = po_entry.clone();
+        let apply_visitor_entry = visitor_entry.clone();
+        let apply_clear = po_clear.clone();
+        po_apply.connect_clicked(move |_| {
+            let token_text = apply_po_entry.text().to_string();
+            let visitor_text = apply_visitor_entry.text().to_string();
+            let visitor_data = (!visitor_text.trim().is_empty()).then_some(visitor_text);
+            let ok = apply_state.borrow_mut().url_resolver.set_session_po_token(
+                Some(SessionPoToken {
+                    content_token: token_text,
+                    visitor_data,
+                }),
+                MAX_PO_TOKEN_LIFETIME,
+            );
+            if ok {
+                apply_po_entry.set_text("");
+                apply_visitor_entry.set_text("");
+                apply_po_entry
+                    .set_placeholder_text(Some("Active in memory (paste new token to replace)"));
+                apply_clear.set_sensitive(true);
+                apply_toast.show("Session PO token applied (memory only)");
+            } else {
+                apply_toast.show("Invalid PO token or visitor data");
+            }
+        });
+    }
+    {
+        let clear_state = Rc::clone(&state);
+        let clear_toast = Rc::clone(&status_toast);
+        let clear_po_entry = po_entry.clone();
+        let clear_visitor_entry = visitor_entry.clone();
+        po_clear.connect_clicked(move |button| {
+            clear_state
+                .borrow_mut()
+                .url_resolver
+                .set_session_po_token(None, Duration::ZERO);
+            clear_po_entry.set_text("");
+            clear_visitor_entry.set_text("");
+            clear_po_entry.set_placeholder_text(Some("Optional GVS PO token (session only)"));
+            button.set_sensitive(false);
+            clear_toast.show("Session PO token cleared");
+        });
+    }
+
+    let po_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    po_actions.set_halign(gtk::Align::End);
+    po_actions.set_margin_top(2);
+    po_actions.append(&po_apply);
+    po_actions.append(&po_clear);
+    section.append(&po_row);
+    section.append(&visitor_row);
+    section.append(&po_actions);
+
+    let po_hint = gtk::Label::new(Some(
+        "PO tokens stay in memory for this session only (up to 6 hours) and are never written to disk.",
+    ));
+    po_hint.add_css_class("okp-settings-hint");
+    po_hint.set_xalign(0.0);
+    po_hint.set_wrap(true);
+    po_hint.set_max_width_chars(56);
+    section.append(&po_hint);
 
     section
 }
@@ -2114,6 +2818,7 @@ pub(crate) fn settings_history_retention_row(
     let labels = HistoryRetention::ALL.map(HistoryRetention::label);
     let dropdown = gtk::DropDown::from_strings(&labels);
     dropdown.add_css_class("okp-history-retention");
+    dropdown.add_css_class("okp-settings-dropdown");
     dropdown.update_property(&[gtk::accessible::Property::Label("Keep history for")]);
     let selected = HistoryRetention::ALL
         .iter()
@@ -2248,7 +2953,7 @@ pub(crate) fn settings_value_row_with_label(label: &str, value: &str) -> (gtk::B
 
     let value = gtk::Label::new(Some(value));
     value.add_css_class("okp-info-value");
-    value.set_xalign(0.0);
+    value.set_xalign(1.0);
     value.set_hexpand(true);
     value.set_width_chars(1);
     value.set_max_width_chars(44);
@@ -2257,4 +2962,98 @@ pub(crate) fn settings_value_row_with_label(label: &str, value: &str) -> (gtk::B
     row.append(&value);
 
     (row, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_label(root: &gtk::Widget, class: &str) -> Option<gtk::Label> {
+        let mut stack = vec![root.clone()];
+        while let Some(widget) = stack.pop() {
+            if widget.has_css_class(class)
+                && let Ok(label) = widget.clone().downcast::<gtk::Label>()
+            {
+                return Some(label);
+            }
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                child = next.next_sibling();
+                stack.push(next);
+            }
+        }
+        None
+    }
+
+    fn emit_motion(row: &gtk::Box, signal: &str) {
+        let controllers = row.observe_controllers();
+        for index in 0..controllers.n_items() {
+            if let Some(motion) = controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerMotion>()
+            {
+                if signal == "enter" {
+                    motion.emit_by_name::<()>("enter", &[&2.0f64, &2.0f64]);
+                } else {
+                    motion.emit_by_name::<()>("leave", &[]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_settings_volume_number_shows_only_while_pointed_at() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+                ..PlayerState::default()
+            }));
+            let row = settings_volume_row(state);
+            let value = find_label(row.upcast_ref(), "okp-info-value").expect("volume number");
+            assert_eq!(
+                value.opacity(),
+                0.0,
+                "a number at rest on the Settings page"
+            );
+            emit_motion(&row, "enter");
+            assert_eq!(value.opacity(), 1.0);
+            emit_motion(&row, "leave");
+            assert_eq!(
+                value.opacity(),
+                0.0,
+                "no number left behind after the pointer"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_settings_volume_number_follows_focus_and_fades_after_a_change() {
+        crate::tests::on_gtk_thread(|| {
+            let value = gtk::Label::new(Some("40%"));
+            value.set_opacity(0.0);
+            let readout = VolumeReadoutVisibility::new(&value);
+            readout.set_focused(true);
+            assert_eq!(value.opacity(), 1.0);
+            readout.set_focused(false);
+            assert_eq!(value.opacity(), 0.0);
+            readout.pulse();
+            assert_eq!(value.opacity(), 1.0, "a change shows the new level");
+            let context = glib::MainContext::default();
+            let until = std::time::Instant::now() + Duration::from_millis(1600);
+            while std::time::Instant::now() < until {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                value.opacity(),
+                0.0,
+                "the number fades once the change settles"
+            );
+        });
+    }
 }

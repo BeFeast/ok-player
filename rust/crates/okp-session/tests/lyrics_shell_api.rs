@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use okp_session::lyrics::{LyricsState, LyricsView, SessionLyrics};
-use okp_session::protocol::{AudioMetadata, MediaSource, SourceKind};
+use okp_session::protocol::{AudioMetadata, MediaSource};
 use okp_test_fixtures::unique_temp_dir;
 
 fn local(path: &Path) -> MediaSource {
@@ -83,6 +83,33 @@ fn a_shell_loads_sidecar_lyrics_off_thread_and_projects_the_active_line() {
 }
 
 #[test]
+fn enhanced_sidecar_projects_only_nearby_words_and_clears_after_track_change() {
+    let dir = unique_temp_dir("okp-stage");
+    let song = dir.path().join("stage.mp3");
+    fs::write(&song, b"audio").unwrap();
+    fs::write(
+        song.with_extension("lrc"),
+        "[00:01]<00:01>hello <00:01.08>hello <00:02>\n[00:04]next",
+    )
+    .unwrap();
+    let mut lyrics = SessionLyrics::new(Arc::new(|| {}), None, None);
+    let source = local(&song);
+    let legacy = settle(&mut lyrics, &source, 1.0);
+    let view = lyrics.stage_view(Some(1.0));
+    assert_eq!(view.lines, legacy.lines);
+    assert_eq!(view.stage.len(), 2);
+    assert_eq!(view.stage[1].word.unwrap().location, 6);
+    assert_eq!(
+        lyrics.stage_view(Some(1.09)).stage[0].word,
+        view.stage[1].word
+    );
+    assert!(lyrics.stage_view(Some(2.0)).stage.is_empty());
+    assert_eq!(lyrics.stage_view(Some(1.0)).stage, view.stage);
+    lyrics.observe(None, None, None, false);
+    assert!(lyrics.stage_view(Some(1.0)).stage.is_empty());
+}
+
+#[test]
 fn a_track_switch_never_shows_the_previous_sheet_and_plain_or_missing_sheets_say_so() {
     let dir = unique_temp_dir("okp-lyrics-shell-switch");
     let first = dir.path().join("first.flac");
@@ -127,6 +154,7 @@ fn a_track_switch_never_shows_the_previous_sheet_and_plain_or_missing_sheets_say
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sidecar_next_to_a_non_utf8_path_is_found() {
+    use okp_session::protocol::SourceKind;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 

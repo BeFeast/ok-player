@@ -75,6 +75,16 @@ pub(crate) fn apply_pending_nfo_titles(state: &Rc<RefCell<PlayerState>>) {
 /// The current source title with portable precedence: NFO title, observed engine title,
 /// then the same file/URL display name Linux already used before sidecar support.
 pub(crate) fn current_media_title(state: &PlayerState) -> String {
+    if let Some(url) = &state.current_url {
+        if let Some(title) = state.playlist.entry_title(&PlaylistItem::Url(url.clone())) {
+            return title;
+        }
+        if okp_core::jellyfin::is_direct_play(url)
+            && let Some(title) = okp_core::jellyfin::direct_play_title(url)
+        {
+            return title;
+        }
+    }
     let engine_title = state
         .mpv
         .as_ref()
@@ -92,7 +102,10 @@ pub(crate) fn playlist_item_title(state: &PlayerState, item: &PlaylistItem) -> S
     if item.is_current(state.current_file.as_deref(), state.current_url.as_deref()) {
         current_media_title(state)
     } else {
-        item.display_name()
+        state
+            .playlist
+            .entry_title(item)
+            .unwrap_or_else(|| item.display_name())
     }
 }
 

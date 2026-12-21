@@ -19,6 +19,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private weak var playerTarget: PlayerApp?
     /// The registry command each provider-filled submenu stands for.
     private var dynamic: [ObjectIdentifier: String] = [:]
+    private var primaryRows: [NSMenuItem] = []
 
     /// `openRecent` and `history` are the items other parts of the app provide for
     /// File > Open Recent and File > History…; nil leaves them out.
@@ -51,6 +52,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         mainMenu.removeAllItems()
         menus = [:]
         dynamic = [:]
+        primaryRows = []
         servicesMenu = nil
         // The Open Recent item moves to the new File menu.
         for item in [openRecent, history, pinPlayer].compactMap({ $0 }) { item.menu?.removeItem(item) }
@@ -59,6 +61,47 @@ final class MenuBar: NSObject, NSMenuDelegate {
             menu.delegate = self
             for entry in model.entries {
                 if let item = makeItem(entry) { menu.addItem(item) }
+            }
+            if model.menu == .file, let playerTarget {
+                if let index = menu.items.firstIndex(where: { $0.playerCommandID == "export-clip" }) {
+                    for (offset, title) in ["Mark Clip Start", "Finish Clip…"].enumerated() {
+                        let item = NSMenuItem(title: title, action: #selector(PlayerApp.markClipFromMenu(_:)), keyEquivalent: "")
+                        item.target = playerTarget
+                        item.tag = offset
+                        item.image = NSImage(systemSymbolName: offset == 0 ? "arrow.right.to.line" : "scissors",
+                                             accessibilityDescription: nil)
+                        menu.insertItem(item, at: index + offset)
+                    }
+                }
+                let library = NSMenuItem(title: "Jellyfin Library…",
+                                         action: #selector(PlayerApp.toggleJellyfinLibrary), keyEquivalent: "")
+                library.image = NSImage(systemSymbolName: "rectangle.stack", accessibilityDescription: nil)
+                library.target = playerTarget
+                if let history, let index = menu.items.firstIndex(of: history) {
+                    menu.insertItem(library, at: index)
+                } else {
+                    menu.addItem(library)
+                }
+            }
+            if model.menu == .view, let playerTarget {
+                let find = NSMenuItem(title: "Find in Picture…",
+                                      action: #selector(PlayerApp.findInPicture), keyEquivalent: "")
+                find.target = playerTarget
+                menu.addItem(.separator())
+                menu.addItem(find)
+                menu.addItem(playerTarget.makeFocusItem())
+            }
+            if model.menu == .subtitles, let playerTarget {
+                menu.addItem(.separator())
+                for (title, action) in [("Get Subtitles…", TrackMenuAction.openSubtitleServices),
+                                        ("Find a Scene…", .openScenes),
+                                        ("Search Current Subtitle…", .openSearch)] {
+                    let item = NSMenuItem(title: title, action: #selector(PlayerApp.openSubtitleTool(_:)),
+                                          keyEquivalent: "")
+                    item.target = playerTarget
+                    item.representedObject = action
+                    menu.addItem(item)
+                }
             }
             if model.menu == .window, let pinPlayer {
                 menu.addItem(.separator())
@@ -74,6 +117,24 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     func refreshShortcuts() {
         for item in menus.values.flatMap(\.items) {
+            if item.action == #selector(PlayerApp.markClipFromMenu(_:)) {
+                let key = KeyPress(key: item.tag == 0 ? "i" : "o")
+                item.keyEquivalent = commands.keys.match(key, includeCommand: true) == nil ? key.key : ""
+                item.keyEquivalentModifierMask = []
+                continue
+            }
+            if item.action == #selector(PlayerApp.toggleFocus) {
+                let key = KeyPress(key: "j", modifiers: ShortcutModifiers(shift: true, cmd: true))
+                item.keyEquivalent = commands.keys.match(key, includeCommand: true) == nil ? key.key : ""
+                item.keyEquivalentModifierMask = [.shift, .command]
+                continue
+            }
+            if item.action == #selector(PlayerApp.toggleJellyfinLibrary) {
+                let key = KeyPress(key: "j", modifiers: ShortcutModifiers(cmd: true))
+                item.keyEquivalent = commands.keys.match(key, includeCommand: true) == nil ? key.key : ""
+                item.keyEquivalentModifierMask = .command
+                continue
+            }
             guard let id = item.playerCommandID, let row = commands.row(id) else { continue }
             item.applyPlayerKeyEquivalent(MenuKeyEquivalent(chord: commands.keys.menuChord(for: row)))
         }
@@ -83,10 +144,33 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// session's state now, and a provider's submenu is filled again.
     func menuNeedsUpdate(_ menu: NSMenu) {
         commands.invalidate()
+        if menu === menus[.subtitles] {
+            for entry in primaryRows where entry.menu === menu { menu.removeItem(entry) }
+            primaryRows = []
+            let command = TrackMenus.subtitlesCommand
+            if let provider = commands.submenuProvider(for: command), let row = commands.row(command) {
+                let choices = provider.submenuItems(for: row).prefix { !$0.isSeparatorItem }
+                if choices.count > 1 {
+                    primaryRows = Array(choices) + [NSMenuItem.separator()]
+                    for (index, choice) in primaryRows.enumerated() {
+                        menu.insertItem(choice, at: index)
+                    }
+                }
+            }
+            if let controls = menu.items.first(where: { $0.submenu != nil }) {
+                controls.title = primaryRows.isEmpty ? "Subtitles" : "More Subtitle Controls"
+            }
+            return
+        }
         guard let id = dynamic[ObjectIdentifier(menu)], let provider = commands.submenuProvider(for: id),
               let row = commands.row(id) else { return }
         menu.removeAllItems()
-        for item in provider.submenuItems(for: row) { menu.addItem(item) }
+        var items = provider.submenuItems(for: row)
+        if id == TrackMenus.subtitlesCommand && !primaryRows.isEmpty,
+           let separator = items.firstIndex(where: { $0.isSeparatorItem }) {
+            items.removeFirst(separator + 1)
+        }
+        for item in items { menu.addItem(item) }
     }
 
     private func makeItem(_ entry: MenuBarEntry) -> NSMenuItem? {
@@ -94,8 +178,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         case .separator:
             return NSMenuItem.separator()
         case .standard(.openRecent):
+            openRecent?.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
             return openRecent
         case .standard(.history):
+            history?.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
             return history
         case .standard(.services):
             let services = NSMenu(title: StandardMenuItem.services.title)
@@ -122,6 +208,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             submenu.delegate = self
             dynamic[ObjectIdentifier(submenu)] = id
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.image = CommandSymbols.image(for: id)
             item.submenu = submenu
             return item
         }

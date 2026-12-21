@@ -1,10 +1,21 @@
 use super::*;
 
+use crate::video_redraw::{
+    VideoRedrawEdges, VideoRedrawSignal, VideoRedrawTarget, video_redraw_trampoline,
+};
 #[cfg(target_os = "linux")]
 use gtk::glib::translate::ToGlibPtr;
+use okp_core::playback_failure::PlaybackFailureDiagnostic;
 #[cfg(target_os = "linux")]
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+struct LinuxRendererEnvironment {
+    flatpak: bool,
+    dri_accessible: bool,
+}
+
+static LINUX_RENDERER_ENVIRONMENT: OnceLock<LinuxRendererEnvironment> = OnceLock::new();
 
 pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
     let flatpak = flatpak_install_detected(
@@ -15,7 +26,22 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/dev/dri"));
     let dri_accessible = accessible_dri_device_exists(&dri_root);
-    let mode = okp_core::linux_renderer::select_linux_renderer(flatpak, dri_accessible);
+    let mode = okp_core::linux_renderer::select_linux_renderer(flatpak, dri_accessible, false);
+    let _ = LINUX_RENDERER_ENVIRONMENT.set(LinuxRendererEnvironment {
+        flatpak,
+        dri_accessible,
+    });
+    // The native Wayland plane asks whether VA-API works before it picks mpv's
+    // DMA-BUF output (#1227); answer that while GTK starts.
+    if dri_accessible && env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()) {
+        crate::vaapi_probe::prefetch();
+    }
+    if let Some(units) = env::var_os("OKP_APPIMAGE_HOST_FALLBACKS") {
+        eprintln!(
+            "AppImage host fallback libraries in use: {}",
+            units.to_string_lossy()
+        );
+    }
 
     for (name, value) in mode.environment_overrides() {
         // SAFETY: this is the first statement in `main`, before GTK,
@@ -24,10 +50,29 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
             env::set_var(name, value);
         }
     }
-    let _ = LINUX_RENDERER_MODE.set(mode);
+
+    let wayland_available =
+        env_var_non_empty("WAYLAND_DISPLAY") || env_var_non_empty("WAYLAND_SOCKET");
+    let x11_available = env_var_non_empty("DISPLAY");
+    let gdk_backend = env::var("GDK_BACKEND").ok();
+    let gsk_renderer = env::var("GSK_RENDERER").ok();
+    let existing_gdk_disable = env::var("GDK_DISABLE").ok();
+    let gdk_disable_override = okp_core::linux_renderer::x11_gdk_disable_override(
+        gdk_backend.as_deref(),
+        wayland_available,
+        x11_available,
+        gsk_renderer.as_deref(),
+        existing_gdk_disable.as_deref(),
+    );
+    if let Some(ref value) = gdk_disable_override {
+        // SAFETY: still before GTK, Velopack, or any worker thread starts.
+        unsafe {
+            env::set_var("GDK_DISABLE", value);
+        }
+    }
 
     eprintln!(
-        "Renderer policy: mode={} flatpak={} dri-accessible={} backend={} hwdec={} render-api={} gsk-renderer={}",
+        "Renderer policy: mode={} flatpak={} dri-accessible={} backend={} hwdec={} render-api={} gsk-renderer={}{}",
         mode.label(),
         flatpak,
         dri_accessible,
@@ -37,22 +82,38 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
             "automatic"
         },
         mode.mpv_hwdec_override().unwrap_or("settings"),
-        if mode == LinuxRendererMode::SoftwareNoDri {
+        if mode.requires_software_surface() {
             "sw"
         } else {
             "default"
         },
-        if mode == LinuxRendererMode::SoftwareNoDri {
+        if mode.requires_software_surface() {
             "cairo"
         } else {
             "default"
-        }
+        },
+        gdk_disable_override
+            .as_deref()
+            .map(|value| format!(" gdk-disable={value}"))
+            .unwrap_or_default()
     );
     mode
 }
 
-pub(crate) fn configured_linux_renderer_mode() -> LinuxRendererMode {
-    LINUX_RENDERER_MODE.get().copied().unwrap_or_default()
+fn env_var_non_empty(name: &str) -> bool {
+    env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+pub(crate) fn linux_renderer_mode(automatic_wayland: bool) -> LinuxRendererMode {
+    LINUX_RENDERER_ENVIRONMENT
+        .get()
+        .map_or(LinuxRendererMode::Automatic, |environment| {
+            okp_core::linux_renderer::select_linux_renderer(
+                environment.flatpak,
+                environment.dri_accessible,
+                automatic_wayland,
+            )
+        })
 }
 
 pub(crate) fn flatpak_install_detected(
@@ -76,6 +137,41 @@ pub(crate) fn accessible_dri_device_exists(root: &Path) -> bool {
                 .open(entry.path())
                 .is_ok()
     })
+}
+
+pub(crate) fn accessible_dri_render_device_exists(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("renderD")
+            && fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path())
+                .is_ok()
+    })
+}
+
+fn software_gl_env_forced() -> bool {
+    env::var("LIBGL_ALWAYS_SOFTWARE").ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+pub(crate) fn wayland_vaapi_interop_allowed() -> bool {
+    let dri_root = env::var_os("OKP_TEST_DRI_DEVICE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/dev/dri"));
+    okp_core::linux_renderer::allow_wayland_vaapi_interop(
+        accessible_dri_render_device_exists(&dri_root),
+        software_gl_env_forced(),
+    )
 }
 
 pub(crate) struct NativeRenderNotifier {
@@ -201,9 +297,9 @@ impl NativeRenderLoop {
     }
 
     pub(crate) fn render_for_screenshot(&self) {
-        // The native Wayland path is callback-driven, unlike GtkGLArea's 16 ms
-        // tick. A paused video may otherwise have no render after mpv accepts
-        // screenshot-to-file, starving the capture of the current libmpv frame.
+        // The video paths are callback-driven. A paused video may otherwise have
+        // no render after mpv accepts screenshot-to-file, starving the capture
+        // of the current libmpv frame.
         self.request_render();
     }
 
@@ -293,8 +389,20 @@ fn wayland_display_resource(_display: &gdk::Display) -> Option<NativeWaylandDisp
 fn start_event_pump_for_session(mpv: &mut Mpv) {
     let headless_fit_session = std::env::var_os("OKP_MAIN_WINDOW_FIT_ONLY")
         .is_some_and(|value| value == std::ffi::OsStr::new("1"));
+    // Headless or non-PipeWire sessions: libmpv's PipeWire device enumeration
+    // can stall the engine core inside `pw_thread_loop_stop` when no PipeWire
+    // daemon is reachable, and the UI thread's next property write waits with
+    // it (#1276, #1285).
+    let audio_devices_disabled = std::env::var_os("OKP_DISABLE_AUDIO_DEVICES")
+        .is_some_and(|value| value == std::ffi::OsStr::new("1"));
     if headless_fit_session {
         eprintln!("headless fit smoke: audio-device observation disabled");
+        mpv.start_event_pump_without_audio_devices();
+    } else if audio_devices_disabled {
+        eprintln!("audio-device observation disabled (OKP_DISABLE_AUDIO_DEVICES)");
+        mpv.start_event_pump_without_audio_devices();
+    } else if !okp_mpv::audio_device_observation_available() {
+        eprintln!("audio-device observation disabled (no reachable PipeWire daemon)");
         mpv.start_event_pump_without_audio_devices();
     } else {
         mpv.start_event_pump();
@@ -361,6 +469,7 @@ pub(crate) fn mark_startup_window_mapped(
     if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
         eprintln!("startup launch lifecycle: window mapped");
     }
+    crate::load_steps::log_load_step("window-mapped");
     let released = launch_delivery.borrow_mut().mark_window_mapped();
     apply_ready_startup_launch(launch_delivery, state, released);
 }
@@ -372,6 +481,7 @@ pub(crate) fn mark_startup_player_ready(
     if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
         eprintln!("startup launch lifecycle: player ready");
     }
+    crate::load_steps::log_load_step("engine-created");
     let released = launch_delivery.borrow_mut().mark_player_ready();
     apply_ready_startup_launch(launch_delivery, state, released);
 }
@@ -556,6 +666,17 @@ fn start_native_mpv(
     if !started.claim(area.is_realized(), area.width(), area.height()) {
         return;
     }
+    if !wayland_vaapi_interop_allowed() {
+        schedule_gtk_mpv_fallback(
+            container,
+            fallback_started,
+            state,
+            launch_delivery,
+            auto_fallback,
+            "No accessible DRI render device for native Wayland/EGL VA-API interop".to_owned(),
+        );
+        return;
+    }
     let plane = match NativeVideoPlane::create(area) {
         Ok(plane) => plane,
         Err(error) => {
@@ -581,7 +702,39 @@ fn start_native_mpv(
         );
         return;
     }
-    let dmabuf_target = wayland_dmabuf_target(area).ok();
+    // mpv's DMA-BUF output only presents VA-API (or DRM PRIME) surfaces; without
+    // a VA driver that initializes it cannot build the video chain at all, even
+    // with hardware decoding off, and playback ends with error -16 (#1227). The
+    // OpenGL render API on the same native plane needs no VA-API.
+    let vaapi = crate::vaapi_probe::probe();
+    let current_desktop = env::var("XDG_CURRENT_DESKTOP").ok();
+    let session_desktop = env::var("XDG_SESSION_DESKTOP").ok();
+    let hyprland_signature =
+        env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|value| !value.is_empty());
+    let dmabuf_override = env::var("OKP_WAYLAND_DMABUF").ok();
+    let use_dmabuf = okp_core::linux_renderer::use_wayland_dmabuf_output_for_compositor(
+        vaapi.is_usable(),
+        current_desktop.as_deref(),
+        session_desktop.as_deref(),
+        hyprland_signature,
+        dmabuf_override.as_deref(),
+    );
+    match vaapi {
+        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } if use_dmabuf => eprintln!(
+            "Wayland DMA-BUF video output: VA-API {major}.{minor} on {}",
+            node.display()
+        ),
+        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } => eprintln!(
+            "Wayland DMA-BUF video output disabled for this compositor (VA-API {major}.{minor} on {}); using the native Wayland/EGL OpenGL render API",
+            node.display()
+        ),
+        crate::vaapi_probe::VaapiProbe::Unavailable(reason) => eprintln!(
+            "Wayland DMA-BUF video output needs VA-API ({reason}); using the OpenGL render API"
+        ),
+    }
+    let dmabuf_target = use_dmabuf
+        .then(|| wayland_dmabuf_target(area, &plane).ok())
+        .flatten();
     let render_size = native_render_size(area.width(), area.height(), native_surface_scale(area));
     let Some(mut mpv) =
         create_configured_native_mpv(state, dmabuf_target, render_size, wayland_scale_units(area))
@@ -802,7 +955,7 @@ fn area_video_plane_geometry(area: &gtk::DrawingArea) -> fullscreen_toggle::Vide
 /// stylesheet's `border-radius`, so the plane must follow them exactly (#778).
 pub(crate) fn shell_corner_radius(window: &impl IsA<gtk::Window>) -> i32 {
     let window = window.as_ref();
-    if window.is_maximized() || window.is_fullscreen() {
+    if window.is_maximized() || window.is_fullscreen() || window.has_css_class("is-tiled") {
         0
     } else {
         crate::css::SHELL_CORNER_RADIUS_PX
@@ -981,6 +1134,21 @@ fn schedule_gtk_mpv_fallback(
     });
 }
 
+fn resize_gtk_gl_area(
+    state: &RefCell<PlayerState>,
+    width: i32,
+    height: i32,
+    software_gl: bool,
+    queue_render: impl FnOnce(),
+) {
+    state.borrow_mut().render_target_size =
+        (width > 0 && height > 0).then_some(okp_mpv::RenderTargetSize { width, height });
+    // On llvmpipe a pooled texture can stay black until the next render (#1243).
+    if software_gl {
+        queue_render();
+    }
+}
+
 fn connect_gtk_mpv(
     video_area: &gtk::GLArea,
     state: Rc<RefCell<PlayerState>>,
@@ -992,6 +1160,9 @@ fn connect_gtk_mpv(
     let after_paint = Rc::new(RefCell::new(
         None::<(gdk::FrameClock, glib::SignalHandlerId)>,
     ));
+    // Only this GLArea's resize handler needs to remember its renderer.
+    let software_gl = Rc::new(Cell::new(false));
+    let realize_software_gl = Rc::clone(&software_gl);
     let realize_timing = Rc::clone(&timing);
     let realize_binding = Rc::clone(&frame_binding);
     let realize_after_paint = Rc::clone(&after_paint);
@@ -1003,21 +1174,49 @@ fn connect_gtk_mpv(
             return;
         }
 
-        let Some(mut mpv) = create_configured_mpv(&realize_state) else {
+        let renderer = okp_mpv::current_gl_renderer();
+        let plan = mpv_creation_plan(&realize_state, renderer.as_deref());
+        realize_software_gl.set(plan.gtk_software_gl);
+        if let Some(renderer) = renderer {
+            if plan.gtk_software_gl {
+                eprintln!("GTK GLArea renderer: {renderer} — applying libmpv software-GL workarounds");
+            } else {
+                eprintln!("GTK GLArea renderer: {renderer}");
+            }
+        }
+
+        let Some(mut mpv) = create_configured_mpv(&realize_state, &plan) else {
             return;
         };
 
         let display = area.display();
-        let native_wayland_display = wayland_display_resource(&display);
-        if is_wayland_display(display.type_().name()) && native_wayland_display.is_none() {
-            eprintln!(
-                "GDK Wayland native display is unavailable; continuing without zero-copy display interop"
-            );
-        }
+        let native_wayland_display = if wayland_vaapi_interop_allowed() {
+            let resource = wayland_display_resource(&display);
+            if is_wayland_display(display.type_().name()) && resource.is_none() {
+                eprintln!(
+                    "GDK Wayland native display is unavailable; continuing without zero-copy display interop"
+                );
+            }
+            resource
+        } else {
+            if is_wayland_display(display.type_().name()) {
+                eprintln!(
+                    "No accessible DRI render device; omitting Wayland display handle from mpv render context to avoid unsafe VA-API Wayland probe"
+                );
+            }
+            None
+        };
         if let Err(error) = mpv.create_render_context(native_wayland_display, false) {
             eprintln!("Failed to create mpv render context: {error}");
             return;
         }
+        let redraw = VideoRedrawSignal::new(area, VideoRedrawTarget::GlArea);
+        if let Err(error) = install_video_redraw_callback(&mut mpv, &redraw) {
+            eprintln!("Failed to install the mpv render update callback: {error}");
+            mpv.destroy_render_context();
+            return;
+        }
+        realize_state.borrow_mut().video_redraw = Some(redraw);
         if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
             eprintln!("mpv render context initialized before source load");
         }
@@ -1054,9 +1253,15 @@ fn connect_gtk_mpv(
     });
 
     let resize_state = Rc::clone(&state);
-    video_area.connect_resize(move |_, width, height| {
-        resize_state.borrow_mut().render_target_size =
-            (width > 0 && height > 0).then_some(okp_mpv::RenderTargetSize { width, height });
+    let resize_software_gl = Rc::clone(&software_gl);
+    video_area.connect_resize(move |area, width, height| {
+        resize_gtk_gl_area(
+            &resize_state,
+            width,
+            height,
+            resize_software_gl.get(),
+            || area.queue_render(),
+        );
     });
 
     let render_timing = Rc::clone(&timing);
@@ -1128,6 +1333,8 @@ fn connect_gtk_mpv(
         let shutdown_paint = Rc::clone(&after_paint);
         application.connect_shutdown(move |_| {
             finish_gtk_timing(&shutdown_state, &shutdown_timing, &shutdown_paint);
+            shutdown_state.borrow_mut().resolved_playback.clear();
+            shutdown_state.borrow_mut().url_resolver.cancel();
             // The history writer thread has written everything before the process ends.
             let _ = history::report_history_events(shutdown_state.borrow_mut().history.finish());
             shutdown_state.borrow_mut().presentation_recorder.take();
@@ -1137,18 +1344,19 @@ fn connect_gtk_mpv(
     }
     let unrealize_state = Rc::clone(&state);
     video_area.connect_unrealize(move |area| {
+        software_gl.set(false);
         finish_gtk_timing(&unrealize_state, &timing, &after_paint);
         area.make_current();
-        if let Some(mpv) = unrealize_state.borrow_mut().mpv.as_mut() {
+        let mut state = unrealize_state.borrow_mut();
+        if let Some(redraw) = state.video_redraw.take() {
+            redraw.disable();
+        }
+        if let Some(mpv) = state.mpv.as_mut() {
             mpv.destroy_render_context();
         }
     });
-
-    let tick_area = video_area.clone();
-    glib::timeout_add_local(Duration::from_millis(16), move || {
-        tick_area.queue_render();
-        glib::ControlFlow::Continue
-    });
+    // No fixed-rate tick: libmpv's update callback, playback edges and GTK's own
+    // resize handling request every render (#1277).
 }
 
 fn finish_gtk_timing(
@@ -1182,8 +1390,9 @@ fn connect_software_mpv(
     launch_delivery: LaunchDeliveryGate,
 ) {
     let realize_state = Rc::clone(&state);
-    video_area.connect_realize(move |_| {
-        let Some(mut mpv) = create_configured_mpv(&realize_state) else {
+    video_area.connect_realize(move |area| {
+        let plan = mpv_creation_plan(&realize_state, None);
+        let Some(mut mpv) = create_configured_mpv(&realize_state, &plan) else {
             fail_software_renderer(
                 &realize_state,
                 "libmpv software player initialization failed",
@@ -1198,10 +1407,26 @@ fn connect_software_mpv(
             );
             return;
         }
-        eprintln!(
-            "Software renderer: backend=libmpv-software format={} scene-renderer=cairo",
-            okp_mpv::software_render_format()
-        );
+        let redraw = VideoRedrawSignal::new(area, VideoRedrawTarget::DrawingArea);
+        if let Err(error) = install_video_redraw_callback(&mut mpv, &redraw) {
+            mpv.destroy_render_context();
+            fail_software_renderer(
+                &realize_state,
+                format!("libmpv software render update callback failed: {error}"),
+            );
+            return;
+        }
+        realize_state.borrow_mut().video_redraw = Some(redraw);
+        let format = okp_mpv::software_render_format();
+        if realize_state.borrow().renderer_mode == LinuxRendererMode::FlatpakSoftwareNoDri {
+            eprintln!(
+                "Software renderer: backend=libmpv-software format={format} scene-renderer=cairo"
+            );
+        } else {
+            eprintln!(
+                "Software renderer: backend=libmpv-software format={format} video-surface=cairo"
+            );
+        }
         start_event_pump_for_session(&mut mpv);
         realize_state.borrow_mut().mpv = Some(mpv);
         schedule_audio_device_restore(&realize_state);
@@ -1281,16 +1506,39 @@ fn connect_software_mpv(
 
     let unrealize_state = Rc::clone(&state);
     video_area.connect_unrealize(move |_| {
-        if let Some(mpv) = unrealize_state.borrow_mut().mpv.as_mut() {
+        let mut state = unrealize_state.borrow_mut();
+        if let Some(redraw) = state.video_redraw.take() {
+            redraw.disable();
+        }
+        if let Some(mpv) = state.mpv.as_mut() {
             mpv.destroy_render_context();
         }
     });
+    // No fixed-rate tick: see connect_gtk_mpv (#1277).
+}
 
-    let tick_area = video_area.clone();
-    glib::timeout_add_local(Duration::from_millis(16), move || {
-        tick_area.queue_draw();
-        glib::ControlFlow::Continue
-    });
+/// Route libmpv's render update callback to a coalesced main-thread redraw.
+/// libmpv calls it once on installation, which paints the first frame.
+fn install_video_redraw_callback(
+    mpv: &mut Mpv,
+    redraw: &VideoRedrawSignal,
+) -> Result<(), okp_mpv::MpvError> {
+    // SAFETY: the context is a leaked strong reference that outlives the engine,
+    // and the trampoline only schedules main-thread work.
+    unsafe {
+        mpv.set_render_update_callback(
+            Some(video_redraw_trampoline),
+            redraw.leak_callback_context(),
+        )
+    }
+}
+
+/// Ask the GtkGLArea / software video area for one fresh render. A no-op on the
+/// native Wayland path, which has its own render loop.
+pub(crate) fn request_video_redraw(state: &PlayerState) {
+    if let Some(redraw) = state.video_redraw.as_ref() {
+        redraw.request();
+    }
 }
 
 pub(crate) fn fail_software_renderer(state: &Rc<RefCell<PlayerState>>, detail: impl Into<String>) {
@@ -1304,13 +1552,16 @@ pub(crate) fn fail_software_renderer(state: &Rc<RefCell<PlayerState>>, detail: i
     let mut state = state.borrow_mut();
     state.media_load_state = network_media::MediaLoadState::Failed;
     state.last_load_diagnostic = Some(
-        okp_core::playback_failure::PlaybackFailureDiagnostic::flatpak_dri_unavailable(detail),
+        if state.renderer_mode == LinuxRendererMode::FlatpakSoftwareNoDri {
+            PlaybackFailureDiagnostic::flatpak_dri_unavailable(detail)
+        } else {
+            PlaybackFailureDiagnostic::software_renderer_unavailable(detail)
+        },
     );
 }
 
-fn create_configured_mpv(state: &Rc<RefCell<PlayerState>>) -> Option<Mpv> {
-    let plan = mpv_creation_plan(state);
-    let (mpv, source) = create_regular_mpv(&plan)?;
+fn create_configured_mpv(state: &Rc<RefCell<PlayerState>>, plan: &MpvCreationPlan) -> Option<Mpv> {
+    let (mpv, source) = create_regular_mpv(plan)?;
     arm_hwdec_guard(state, source);
     Some(finish_configured_mpv(state, mpv))
 }
@@ -1321,7 +1572,7 @@ fn create_configured_native_mpv(
     size: okp_mpv::RenderTargetSize,
     scale: i32,
 ) -> Option<Mpv> {
-    let plan = mpv_creation_plan(state);
+    let plan = mpv_creation_plan(state, None);
     let presentation_log = state.borrow().presentation_recorder.is_some();
     if let Some(target) = target {
         let attempt = Mpv::try_new_with_wayland_dmabuf(
@@ -1338,7 +1589,7 @@ fn create_configured_native_mpv(
                 return Some(finish_configured_mpv(state, mpv));
             }
             Ok(None) => {}
-            Err(error) if !plan.raw_options.is_empty() => {
+            Err(error) if plan.raw_options != plan.fallback_options => {
                 eprintln!(
                     "Failed to create the Wayland DMA-BUF player with custom mpv.conf options: {error}; retrying without them"
                 );
@@ -1346,7 +1597,7 @@ fn create_configured_native_mpv(
                 // an unusable value there must not take the player down with it.
                 match Mpv::try_new_with_wayland_dmabuf(
                     &plan.fallback.value,
-                    &[],
+                    &plan.fallback_options,
                     target,
                     size,
                     scale,
@@ -1368,9 +1619,7 @@ fn create_configured_native_mpv(
         }
     }
 
-    let (mpv, source) = create_regular_mpv(&plan)?;
-    arm_hwdec_guard(state, source);
-    Some(finish_configured_mpv(state, mpv))
+    create_configured_mpv(state, &plan)
 }
 
 /// Arm this engine's hardware-decode guard with the provenance of the `hwdec`
@@ -1382,6 +1631,8 @@ fn arm_hwdec_guard(state: &Rc<RefCell<PlayerState>>, source: hwdec_policy::Hwdec
 
 /// Everything a new engine needs to choose its decoder.
 struct MpvCreationPlan {
+    /// Whether the current GLArea needs a fresh frame after resizing.
+    gtk_software_gl: bool,
     /// What to ask mpv for first.
     primary: HwdecPlan,
     /// What to ask for if the escape-hatch options have to be dropped. Computed
@@ -1389,6 +1640,10 @@ struct MpvCreationPlan {
     /// cannot take the retry down with it as well.
     fallback: HwdecPlan,
     raw_options: Vec<(String, String)>,
+    /// User mpv.conf options without renderer-injected software-GL defaults.
+    user_options: Vec<(String, String)>,
+    /// Renderer defaults survive retries that discard the user's mpv.conf.
+    fallback_options: Vec<(String, String)>,
 }
 
 /// The `hwdec` values and raw mpv.conf options for a new engine.
@@ -1398,14 +1653,59 @@ struct MpvCreationPlan {
 /// stack of issue #675 `auto-safe` resolved to `vaapi-copy` and playback ran at
 /// 0.02x realtime. Renderer policy and the raw mpv.conf escape hatch still
 /// overrule it, in that order.
-fn mpv_creation_plan(state: &Rc<RefCell<PlayerState>>) -> MpvCreationPlan {
+///
+/// Only GtkGLArea supplies a renderer, from the context it just made current.
+/// Native Wayland and libmpv software output can share the same player state.
+fn mpv_creation_plan(
+    state: &Rc<RefCell<PlayerState>>,
+    gtk_renderer: Option<&str>,
+) -> MpvCreationPlan {
+    let screener = Mpv::option_screener()
+        .inspect_err(|error| {
+            eprintln!("Could not screen custom mpv.conf options: {error}; passing them unchecked")
+        })
+        .ok();
+    mpv_creation_plan_with(state, gtk_renderer, |option| {
+        screener.as_ref().map_or(Ok(()), |screener| {
+            screener.check(&option.name, &option.value)
+        })
+    })
+}
+
+/// [`mpv_creation_plan`] with the per-option engine check supplied by the caller.
+fn mpv_creation_plan_with(
+    state: &Rc<RefCell<PlayerState>>,
+    gtk_renderer: Option<&str>,
+    engine_check: impl FnMut(&okp_core::raw_mpv_config::RawMpvOption) -> Result<(), String>,
+) -> MpvCreationPlan {
+    let gtk_software_gl =
+        gtk_renderer.is_some_and(okp_core::linux_renderer::is_software_gl_renderer);
     let plan = {
-        let state = state.borrow();
-        let raw_options = configured_raw_mpv_options(&state.settings);
+        let mut state = state.borrow_mut();
+        let report = okp_core::raw_mpv_config::screen_raw_mpv_config(
+            state.settings.raw_mpv_config(),
+            engine_check,
+        );
+        for line in report.log_lines() {
+            eprintln!("{line}");
+        }
+        state.mpv_conf_startup_problem = report.status_text();
+        state.pending_mpv_conf_notice = report.user_notice();
+        let user_options = report.options();
+        let raw_options =
+            okp_core::linux_renderer::merge_software_gl_mpv_options(&user_options, gtk_software_gl);
+        let fallback_options =
+            okp_core::linux_renderer::merge_software_gl_mpv_options(&[], gtk_software_gl);
+        let renderer_override = state.renderer_mode.mpv_hwdec_override();
         MpvCreationPlan {
-            primary: configured_hwdec_plan(&state.settings, &raw_options),
-            fallback: configured_hwdec_plan(&state.settings, &[]),
+            gtk_software_gl,
+            primary: state.settings.hwdec_plan(renderer_override, &raw_options),
+            fallback: state
+                .settings
+                .hwdec_plan(renderer_override, &fallback_options),
             raw_options,
+            user_options,
+            fallback_options,
         }
     };
     eprintln!(
@@ -1415,34 +1715,19 @@ fn mpv_creation_plan(state: &Rc<RefCell<PlayerState>>) -> MpvCreationPlan {
     plan
 }
 
-/// The escape-hatch options this install hands the engine. A malformed line
-/// drops the whole file, exactly as the engine's own loader does, so the plan
-/// and the engine always see the same set.
+/// The escape-hatch options this install hands the engine, line by line: a
+/// line the policy refuses is skipped and the rest still apply, exactly as the
+/// startup screen does. Engine-level refusals are reported once, at startup,
+/// by [`mpv_creation_plan`].
 pub(crate) fn configured_raw_mpv_options(
     settings: &settings::SettingsStore,
 ) -> Vec<(String, String)> {
-    match parse_raw_mpv_config(settings.raw_mpv_config()) {
-        Ok(options) => options,
-        Err(error) => {
-            eprintln!(
-                "Ignoring custom mpv.conf option at line {}: {}",
-                error.line, error.message
-            );
-            Vec::new()
-        }
-    }
+    okp_core::raw_mpv_config::screen_raw_mpv_config(settings.raw_mpv_config(), |_| Ok(())).options()
 }
 
-/// The `hwdec` value this install asks mpv for, with renderer policy and the
-/// escape hatch folded in.
-pub(crate) fn configured_hwdec_plan(
-    settings: &settings::SettingsStore,
-    raw_mpv_options: &[(String, String)],
-) -> HwdecPlan {
-    settings.hwdec_plan(
-        configured_linux_renderer_mode().mpv_hwdec_override(),
-        raw_mpv_options,
-    )
+/// Show the mpv.conf startup notice once.
+pub(crate) fn take_mpv_conf_notice(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
+    state.borrow_mut().pending_mpv_conf_notice.take()
 }
 
 /// Give hardware decoding back when the running engine shows the issue #675
@@ -1524,32 +1809,48 @@ pub(crate) fn enforce_hwdec_policy(
 /// its options while keeping its `hwdec` would fail again and leave the user
 /// with no player at all.
 fn create_regular_mpv(plan: &MpvCreationPlan) -> Option<(Mpv, hwdec_policy::HwdecSource)> {
-    match Mpv::new_with_options(&plan.primary.value, &plan.raw_options) {
-        Ok(mpv) => return Some((mpv, plan.primary.source)),
-        Err(error) if !plan.raw_options.is_empty() => {
-            eprintln!(
-                "Failed to create mpv with custom mpv.conf options: {error}; retrying without them"
-            );
-            match Mpv::new_with_hwdec(&plan.fallback.value) {
-                Ok(mpv) => return Some((mpv, plan.fallback.source)),
-                Err(error) => eprintln!("Failed to create mpv: {error}"),
-            }
+    create_regular_mpv_with(plan, Mpv::new_with_options)
+}
+
+fn create_regular_mpv_with<T, E: std::fmt::Display>(
+    plan: &MpvCreationPlan,
+    mut create: impl FnMut(&str, &[(String, String)]) -> Result<T, E>,
+) -> Option<(T, hwdec_policy::HwdecSource)> {
+    let mut attempt = |hwdec: &str, options: &[(String, String)]| {
+        create(hwdec, options)
+            .inspect_err(|error| eprintln!("Failed to create mpv with hwdec={hwdec}: {error}"))
+            .ok()
+    };
+    if let Some(mpv) = attempt(&plan.primary.value, &plan.raw_options) {
+        return Some((mpv, plan.primary.source));
+    }
+    if plan.raw_options != plan.fallback_options {
+        eprintln!("Retrying mpv without custom mpv.conf options");
+        if let Some(mpv) = attempt(&plan.fallback.value, &plan.fallback_options) {
+            return Some((mpv, plan.fallback.source));
         }
-        Err(error) => eprintln!("Failed to create mpv: {error}"),
     }
 
-    // Last resort: a player that decodes on the CPU beats no player at all.
-    if plan.fallback.value == hwdec_policy::HWDEC_OFF {
-        return None;
-    }
-    eprintln!("Retrying mpv with hwdec={}", hwdec_policy::HWDEC_OFF);
-    match Mpv::new_with_hwdec(hwdec_policy::HWDEC_OFF) {
-        Ok(mpv) => Some((mpv, hwdec_policy::HwdecSource::RendererForced)),
-        Err(error) => {
-            eprintln!("Failed to create mpv: {error}");
-            None
+    // Disabling hardware decoding does not change the GL renderer.
+    let mut source = plan.fallback.source;
+    if plan.fallback.value != hwdec_policy::HWDEC_OFF {
+        source = hwdec_policy::HwdecSource::RendererForced;
+        if let Some(mpv) = attempt(hwdec_policy::HWDEC_OFF, &plan.fallback_options) {
+            return Some((mpv, source));
         }
     }
+    // Keep a bare CPU startup for libmpv builds that reject a GL option.
+    if plan.fallback_options.is_empty() {
+        return None;
+    }
+    if !plan.user_options.is_empty() {
+        eprintln!("Retrying mpv with user mpv.conf options only");
+        if let Some(mpv) = attempt(hwdec_policy::HWDEC_OFF, &plan.user_options) {
+            return Some((mpv, source));
+        }
+    }
+    eprintln!("Retrying mpv without software GL defaults");
+    attempt(hwdec_policy::HWDEC_OFF, &[]).map(|mpv| (mpv, source))
 }
 
 fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
@@ -1561,6 +1862,10 @@ fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
             state.settings.subtitle_style(),
         )
     };
+    state
+        .borrow_mut()
+        .resolved_playback
+        .configure(&mpv, &thumbnails::cache_base());
     mpv.mark_ui_thread();
     let saved_volume = state.borrow().settings.volume();
     if let Err(error) = mpv.set_volume(saved_volume) {
@@ -1609,6 +1914,7 @@ pub(crate) fn apply_launch_args(
     }
 
     if launch_args.has_media_payload() {
+        crate::load_steps::log_load_step("launch-applied");
         state.borrow_mut().next_launch_directives = Some(launch_args.directives);
     }
 
@@ -1686,6 +1992,8 @@ pub(crate) fn connect_state_poll(
     // edge instead of a state.
     let playing_media = Cell::new(false);
     let last_poll_started = Cell::new(None);
+    // Edges libmpv does not announce through its update callback (#1277).
+    let mut redraw_edges = VideoRedrawEdges::default();
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let recorder = state.borrow().presentation_recorder.clone();
         let started_ns = recorder.as_ref().map(|recorder| {
@@ -1696,9 +2004,18 @@ pub(crate) fn connect_state_poll(
             now
         });
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
+        if let Some(message) = poll_url_resolution(&state) {
+            status_toast.show(&message);
+        }
         poll_replay_cache(&state, &status_toast);
+        if let Some(message) = take_mpv_conf_notice(&state) {
+            status_toast.show(&message);
+        }
         refresh_history(&state);
-        if history::report_history_events(state.borrow_mut().history.poll_events()) {
+        let poster_changed = poll_url_posters(&state);
+        if history::report_history_events(state.borrow_mut().history.poll_events())
+            || poster_changed
+        {
             // The session history changed what Welcome and History list.
             empty_surface.mark_stale();
         }
@@ -1707,6 +2024,7 @@ pub(crate) fn connect_state_poll(
         if let Some(message) = poll_playlist(&state).toast {
             status_toast.show(message);
         }
+        sync_queue_prefetch(&state);
         // Only a loaded source may size the window. libmpv can still publish a dimension
         // payload for a source that has just been retired, and taking it used to arm a fit
         // that fired after the return to idle - re-fitting the window to media that is no
@@ -1721,6 +2039,7 @@ pub(crate) fn connect_state_poll(
         // bounds can be tied to one monitor instead of consuming a spanning fit. Fullscreen and
         // maximized loads still consume their deliberate no-resize skip immediately.
         if source_loaded
+            && env::var_os("OKP_WINDOW_SIZE").is_none()
             && window.is_mapped()
             && (window.is_fullscreen()
                 || window.is_maximized()
@@ -1759,6 +2078,10 @@ pub(crate) fn connect_state_poll(
         // edge out of playback rather than on every idle poll, so a window the user resizes
         // while already idle is left alone.
         let left_playback = playing_media.replace(has_media) && !has_media;
+        let paused = playback.is_some_and(|playback| playback.paused);
+        if redraw_edges.observe(has_media, paused) {
+            request_video_redraw(&state.borrow());
+        }
         // Compact mode auto-exits later in this same poll, so a restore deferred for it is
         // retried on the polls that follow rather than being lost with the edge that raised it.
         let restore_still_pending = !has_media && state.borrow().pre_playback_geometry.is_pending();
@@ -1768,13 +2091,37 @@ pub(crate) fn connect_state_poll(
         sync_native_video_background(&window, &root_surface, has_media);
         let seek_preview = env::var_os("OKP_OPEN_SEEK_PREVIEW_ON_STARTUP").is_some();
         let command_preview = env::var_os("OKP_OPEN_MORE_POPOVER_ON_STARTUP").is_some();
+        let volume_preview = env::var_os("OKP_VOLUME_PREVIEW").is_some();
         let has_chapters = state
             .borrow()
             .mpv
             .as_ref()
             .is_some_and(|mpv| !mpv.observed_chapters().is_empty());
-        chrome.set_has_media(has_media || seek_preview || command_preview);
-        let media_title = if has_media {
+        crate::music_lane::sync_loaded(&state, has_media);
+        let (music_owns, music_parked, parked_video) = {
+            let state = state.borrow();
+            let owns = has_media
+                && state.lanes.is_loaded()
+                && state.lanes.active() == okp_core::media_lanes::MediaLane::Music;
+            let parked = crate::music_lane::parked_summary(&state);
+            let music_parked = parked
+                .as_ref()
+                .is_some_and(|(lane, _, _)| *lane == okp_core::media_lanes::MediaLane::Music);
+            let parked_video = parked
+                .filter(|(lane, _, _)| *lane == okp_core::media_lanes::MediaLane::Video)
+                .map(|(_, title, position)| (title, position));
+            (owns, music_parked, parked_video)
+        };
+        empty_surface.sync_music_lanes(music_owns, music_parked, parked_video);
+        // The Music lane and the browse pages own the window: the video's transport hides as
+        // it does on an idle Home, while the window controls stay.
+        let surface_owns_window = has_media && (music_owns || empty_surface.is_browsing_overlay());
+        {
+            // The transport only counts media the video owns.
+            let has_media = has_media && !surface_owns_window;
+            chrome.set_has_media(has_media || seek_preview || command_preview || volume_preview);
+        }
+        let (media_title, active_chapter) = if has_media {
             let state = state.borrow();
             let base = current_media_title(&state);
             let chapter = playback
@@ -1786,18 +2133,97 @@ pub(crate) fn connect_state_poll(
                         .map(|chapter| chapter.time)
                         .collect::<Vec<_>>();
                     chapter_math::current_index(&times, position, chapter_math::DEFAULT_EPSILON)
-                        .and_then(|index| state.chapters_snapshot.get(index))
-                })
-                .and_then(|chapter| chapter.title.as_deref())
-                .filter(|title| !title.trim().is_empty());
-            chapter
-                .map(|chapter| format!("{base} · {chapter}"))
-                .unwrap_or(base)
+                        .and_then(|index| {
+                            state
+                                .chapters_snapshot
+                                .get(index)
+                                .and_then(|chapter| chapter.title.as_deref())
+                                .map(str::trim)
+                                .filter(|title| !title.is_empty())
+                                .map(|title| (index + 1, title.to_owned()))
+                        })
+                });
+            (base, chapter)
         } else {
-            String::new()
+            (String::new(), None)
         };
         compact_mode.update(has_media, playback, &media_title);
-        window_chrome.set_title(&media_title);
+        let mut docked_chapter = String::new();
+        let mut docked_poster: Option<String> = None;
+        {
+            let state_ref = state.borrow();
+            let playlist_len = state_ref.playlist.list().items().len();
+            controls.osc_bar.set_show_prev_next(playlist_len > 1);
+            let title_display = if media_title.is_empty() {
+                "OK Player".to_owned()
+            } else {
+                media_title.clone()
+            };
+            controls.media_title_label.set_text(&title_display);
+            let meta_display = if let Some((number, ref chapter_title)) = active_chapter {
+                format!("Chapter {number} · {chapter_title}")
+            } else if let Some(dims) = state_ref.current_video_dimensions {
+                if dims.height >= 2000 || dims.width >= 3800 {
+                    "4K".to_owned()
+                } else if dims.height >= 1000 || dims.width >= 1900 {
+                    "1080p".to_owned()
+                } else if dims.height >= 700 || dims.width >= 1200 {
+                    "720p".to_owned()
+                } else {
+                    format!("{}p", dims.height)
+                }
+            } else if state_ref.current_url.is_some() {
+                "Stream".to_owned()
+            } else {
+                String::new()
+            };
+            controls.media_meta_label.set_text(&meta_display);
+            controls
+                .media_meta_label
+                .set_visible(!meta_display.is_empty());
+            // The top strip names the media; the transport below keeps only controls.
+            window_chrome.set_media(&media_title, &meta_display);
+            if active_chapter.is_some() {
+                docked_chapter.clone_from(&meta_display);
+            }
+
+            let poster = if has_media {
+                let mut rows = state_ref.history.welcome_shelf(16);
+                if let okp_core::recents_shelf::WelcomeShelf::Items(ref mut items) = rows {
+                    thumbnails::project_posters(items, state_ref.private_session);
+                    items
+                        .iter()
+                        .find(|item| {
+                            item.source().is_current(
+                                state_ref.current_file.as_deref(),
+                                state_ref.current_url.as_deref(),
+                            )
+                        })
+                        .and_then(|item| item.poster_path.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            docked_poster.clone_from(&poster);
+            if *controls.media_thumb_path.borrow() != poster {
+                *controls.media_thumb_path.borrow_mut() = poster.clone();
+                if let Some(path) = poster.as_deref().map(Path::new).filter(|p| p.is_file()) {
+                    controls.media_thumb_picture.set_filename(Some(path));
+                    controls.media_thumb_picture.set_visible(true);
+                    controls
+                        .media_thumb_overlay
+                        .set_visible(!controls.osc_bar.has_css_class("is-narrow"));
+                } else {
+                    controls
+                        .media_thumb_picture
+                        .set_filename(Option::<&Path>::None);
+                    controls.media_thumb_picture.set_visible(false);
+                    controls.media_thumb_overlay.set_visible(false);
+                }
+            }
+        }
         if has_media {
             let lift = if chrome.is_revealed() {
                 okp_core::subtitle_lift::for_surface(
@@ -1835,10 +2261,39 @@ pub(crate) fn connect_state_poll(
         }
         let failed = state.borrow().media_load_state == network_media::MediaLoadState::Failed;
         let idle_surface_hidden = has_media || failed || lyrics_surface.is_preview_frozen();
+        let browsing_overlay = has_media && empty_surface.is_browsing_overlay();
+        let showing_video = has_media && !browsing_overlay;
+        if showing_video {
+            root_surface.add_css_class("has-video-scrim");
+        } else {
+            root_surface.remove_css_class("has-video-scrim");
+        }
+        // A picture is the backdrop while it shows, whatever the palette: the chrome over
+        // it is always the dark glass, so it stays legible on any frame.
+        sync_root_theme_classes(&root_surface, showing_video, idle_theme_is_dark());
+        set_browse_action_enabled(&window, showing_video && !compact_mode.is_active());
+        let video_chip = (browsing_overlay && !music_owns && !media_title.is_empty()).then(|| {
+            crate::top_bar::ChipModel {
+                title: &media_title,
+                position: playback
+                    .and_then(|playback| playback.time_pos)
+                    .unwrap_or(0.0),
+                duration: playback
+                    .and_then(|playback| playback.duration)
+                    .unwrap_or(0.0),
+                paused: playback.is_some_and(|playback| playback.paused),
+                audio: false,
+                poster: docked_poster.as_deref(),
+                texture: None,
+                sleeve: None,
+                tooltip: "Return to video",
+            }
+        });
+        empty_surface.sync_now_chip(video_chip);
         // Welcome/History owns its poster controller only while it owns the window. Continuing
         // to refresh it behind loading or playback can leave ffmpeg work (and its pipes) alive
         // through a local open and the following EOF transition.
-        if idle_surface_hidden {
+        if idle_surface_hidden && !browsing_overlay {
             thumbnails::suspend_poster_generation();
             // Rebuilt when it owns the window again: poster work restarts from there.
             empty_surface.mark_stale();
@@ -1849,6 +2304,22 @@ pub(crate) fn connect_state_poll(
         // in production the loaded audio already hides it (`is_preview_frozen` stays false).
         empty_surface.set_has_media(idle_surface_hidden);
         lyrics_surface.update(&state);
+        if music_owns {
+            // An album's lyrics belong to Now Playing, not over the library.
+            lyrics_surface.widget().set_visible(false);
+        }
+        // The browsing surface provides its own navigation.
+        if surface_owns_window && controls.side_panel_user_visible.get() {
+            set_side_panel_user_visible(
+                &controls.up_next_revealer,
+                &controls.side_panel_fade_revealer,
+                &controls.chapters_button,
+                &controls.side_panel_user_visible,
+                &controls.side_panel_pinned,
+                &chrome,
+                false,
+            );
+        }
         drain_thumbnail_events(&controls, &state);
         update_up_next_panel(&controls, &state, &chrome);
 
@@ -1857,6 +2328,7 @@ pub(crate) fn connect_state_poll(
             let load_state = state.borrow().media_load_state;
             chrome.set_auto_hide_enabled(
                 has_media
+                    && !surface_owns_window
                     && load_state == network_media::MediaLoadState::Playing
                     && !playback.paused,
             );
@@ -1879,6 +2351,7 @@ pub(crate) fn connect_state_poll(
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
             controls.fullscreen_button.set_sensitive(has_media);
+            report_play_button_state(playback.paused);
             controls.play_button.set_icon_name(if playback.paused {
                 "okp-media-playback-start-symbolic"
             } else {
@@ -1893,7 +2366,7 @@ pub(crate) fn connect_state_poll(
                 }));
             controls
                 .speed_button
-                .set_label(&format_speed(playback.speed.unwrap_or(1.0)));
+                .set_label(&format_osc_speed(playback.speed.unwrap_or(1.0)));
             update_fullscreen_button(&controls.fullscreen_button, window.is_fullscreen());
             controls.seek.set_sensitive(has_media && duration > 0.0);
 
@@ -1951,7 +2424,7 @@ pub(crate) fn connect_state_poll(
                 .play_button
                 .set_icon_name("okp-media-playback-start-symbolic");
             controls.play_button.set_tooltip_text(Some("Play (Space)"));
-            controls.speed_button.set_label("1.00×");
+            controls.speed_button.set_label("1×");
             update_fullscreen_button(&controls.fullscreen_button, window.is_fullscreen());
             controls.seek.set_sensitive(false);
             updating_seek.set(true);
@@ -2096,12 +2569,20 @@ fn update_media_state_surface(
     has_media: bool,
     overlay: &MediaStateOverlay,
 ) {
-    let (load_state, can_retry, failure) = {
+    let (load_state, can_retry, loading_text, failure, details) = {
         let state = state.borrow();
+        let details = (state.media_load_state == network_media::MediaLoadState::Failed)
+            .then(|| super::failure_details(&state));
+        let loading_text = (state.media_load_state == network_media::MediaLoadState::Loading
+            && state.current_url.is_some())
+        .then(|| state.url_resolver.open_progress_label())
+        .flatten();
         (
             state.media_load_state,
             state.retry_load_source.is_some(),
+            loading_text,
             state.last_load_diagnostic.clone(),
+            details,
         )
     };
     overlay.update(
@@ -2109,8 +2590,33 @@ fn update_media_state_surface(
         has_media,
         playback.is_some_and(|playback| playback.paused),
         can_retry,
+        loading_text.as_deref(),
         failure.as_ref(),
+        details.as_deref(),
     );
+}
+
+/// Under `OKP_DEBUG_INTERACTIONS`, report each change of the play/pause state the
+/// canonical controls show, as read back from libmpv. Display-backed smokes use
+/// it to prove a click really paused or resumed playback without sampling
+/// pixels (#1182).
+fn report_play_button_state(paused: bool) {
+    thread_local! {
+        static SHOWN_PAUSED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_none() {
+        return;
+    }
+    if SHOWN_PAUSED.with(|shown| shown.replace(Some(paused))) != Some(paused) {
+        eprintln!(
+            "interaction: play-button paused={paused} t_ns={}",
+            monotonic_ns()
+        );
+    }
+}
+
+pub(crate) fn video_click_source(state: &PlayerState) -> Option<u64> {
+    has_loaded_media_state(state).then_some(state.source_generation)
 }
 
 pub(crate) fn connect_video_clicks(
@@ -2126,60 +2632,63 @@ pub(crate) fn connect_video_clicks(
 
     let click_window = window.clone();
     let click_state = Rc::clone(&state);
-    let pending_single_click = Rc::new(RefCell::new(None::<glib::SourceId>));
-    let pending_click = Rc::clone(&pending_single_click);
+    // A single click toggles play/pause at once; the second click of a
+    // double-click undoes it before toggling fullscreen (#1182).
+    let arbiter = Cell::new(video_click::ClickArbiter::new());
     click.connect_released(move |_, press_count, _, _| {
+        let debug = env::var_os("OKP_DEBUG_INTERACTIONS").is_some();
         if suppress_video_click.replace(false) {
-            if let Some(source_id) = pending_click.borrow_mut().take() {
-                source_id.remove();
-            }
-            if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            let mut cancelled = arbiter.get();
+            cancelled.cancel();
+            arbiter.set(cancelled);
+            if debug {
                 eprintln!("interaction: video-click-suppressed-by-window-drag");
             }
             return;
         }
-        match video_click::release_intent(press_count) {
-            video_click::Intent::Ignore => {}
-            video_click::Intent::SchedulePlayPause => {
-                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                    eprintln!("interaction: video-single-click-scheduled");
+        // CLOCK_MONOTONIC stamps let a smoke split input delivery from the
+        // player's own release-to-commit time.
+        let released_ns = monotonic_ns();
+        if debug && press_count == 1 {
+            eprintln!("interaction: video-single-click-released t_ns={released_ns}");
+        }
+        let mut next = arbiter.get();
+        let action = next.release(press_count, video_click_source(&click_state.borrow()));
+        arbiter.set(next);
+        match action {
+            video_click::ClickAction::Ignore => {}
+            video_click::ClickAction::TogglePlayPause => {
+                if !with_mpv(&click_state, Mpv::cycle_pause) {
+                    arbiter.set(video_click::ClickArbiter::new());
+                    return;
                 }
-                if let Some(source_id) = pending_click.borrow_mut().take() {
-                    source_id.remove();
+                if debug {
+                    eprintln!(
+                        "interaction: video-single-click-committed t_ns={} released_t_ns={released_ns}",
+                        monotonic_ns()
+                    );
                 }
-                let delay_ms = gtk::Settings::default()
-                    .map(|settings| settings.property::<i32>("gtk-double-click-time").max(1) as u32)
-                    .unwrap_or(250);
-                let delayed_state = Rc::clone(&click_state);
-                let delayed_pending = Rc::clone(&pending_click);
-                let source_id = glib::timeout_add_local(
-                    Duration::from_millis(u64::from(delay_ms)),
-                    move || {
-                        delayed_pending.borrow_mut().take();
-                        if has_loaded_media(&delayed_state)
-                            && let Some(mpv) = delayed_state.borrow().mpv.as_ref()
-                            && let Err(error) = mpv.cycle_pause()
-                        {
-                            eprintln!("Failed to toggle playback: {error}");
-                        }
-                        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                            eprintln!("interaction: video-single-click-committed");
-                        }
-                        glib::ControlFlow::Break
-                    },
-                );
-                pending_click.borrow_mut().replace(source_id);
             }
-            video_click::Intent::CancelPlayPauseAndToggleFullscreen => {
-                if let Some(source_id) = pending_click.borrow_mut().take() {
-                    source_id.remove();
+            video_click::ClickAction::ToggleFullscreen
+            | video_click::ClickAction::UndoPlayPauseAndToggleFullscreen => {
+                if action == video_click::ClickAction::UndoPlayPauseAndToggleFullscreen {
+                    // The arbiter already consumed the first click. Never retry a
+                    // toggle or block fullscreen if the undo cannot be submitted.
+                    let sent = with_mpv(&click_state, Mpv::cycle_pause);
+                    if debug {
+                        if sent {
+                            eprintln!("interaction: video-double-click-undo-play-pause");
+                        } else {
+                            eprintln!("interaction: video-double-click-undo-failed");
+                        }
+                    }
                 }
                 if restore_compact_mode(&click_window) {
-                    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    if debug {
                         eprintln!("interaction: video-double-click-compact-restore");
                     }
                 } else {
-                    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    if debug {
                         eprintln!("interaction: video-double-click-fullscreen");
                     }
                     toggle_fullscreen(&click_window, &click_state);
@@ -2240,7 +2749,7 @@ pub(crate) fn connect_player_context_menu(
 
 /// Restore #281's whole-surface behavior: a left-drag that clears the movement
 /// threshold anywhere on a non-interactive, non-OSC surface (video, letterbox,
-/// empty/title background, idle canvas) begins a compositor-native window move.
+/// empty background, idle canvas) begins a compositor-native window move.
 /// A click that stays under the threshold falls through to the play/pause and
 /// double-click-fullscreen gestures untouched, and interactive surfaces keep
 /// their own input.
@@ -2259,7 +2768,16 @@ pub(crate) fn connect_player_window_move(
     let drag_sequence = Rc::new(Cell::new(0_u64));
     let begin_moving = Rc::clone(&already_moving);
     let begin_sequence = Rc::clone(&drag_sequence);
-    drag.connect_drag_begin(move |_, _, _| {
+    let blocked = Rc::new(Cell::new(true));
+    let begin_blocked = Rc::clone(&blocked);
+    drag.connect_drag_begin(move |_, x, y| {
+        // The title bar can hide before the first movement event. Capture
+        // ownership at the press, while the original target is still present.
+        let blocked = move_root
+            .pick(x, y, gtk::PickFlags::INSENSITIVE)
+            .map(|target| overlay_drag_blocked(&move_root, &target))
+            .unwrap_or(true);
+        begin_blocked.set(blocked);
         // Some compositors consume the release while owning the native move.
         // A new GTK sequence is therefore also a recovery boundary for stale
         // shell state, independent of whether end/cancel was delivered.
@@ -2282,19 +2800,10 @@ pub(crate) fn connect_player_window_move(
             return;
         }
 
-        // The press target decides interactivity, so classify the drag's start
-        // point with the same rules the right-click menu uses. A missing pick is
-        // treated as interactive to fail safe and preserve the click.
-        let over_interactive = gesture
-            .start_point()
-            .and_then(|(x, y)| move_root.pick(x, y, gtk::PickFlags::INSENSITIVE))
-            .map(|target| player_context_menu_target_is_interactive(&move_root, &target))
-            .unwrap_or(true);
-
         let context = video_click::WindowDragContext {
             fullscreen: move_window.is_fullscreen(),
             maximized: move_window.is_maximized(),
-            over_interactive,
+            over_interactive: blocked.get(),
             already_moving: update_moving.get(),
         };
         match video_click::window_drag_action(context, offset_x, offset_y) {
@@ -2343,6 +2852,51 @@ pub(crate) fn connect_player_window_move(
     suppress_video_click
 }
 
+fn overlay_drag_blocked(root: &gtk::Overlay, target: &gtk::Widget) -> bool {
+    // A title strip handles its own thresholded drag. Its events bubble to the
+    // overlay, but a second native move would reuse the same Wayland seat serial.
+    std::iter::successors(Some(target.clone()), gtk::Widget::parent)
+        .take_while(|widget| widget != root)
+        .any(|widget| widget.has_css_class("okp-native-drag-owner"))
+        || player_context_menu_target_is_interactive(root, target)
+}
+
+#[cfg(test)]
+mod window_drag_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_title_bar_and_canvas_never_both_own_one_drag() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            let root = gtk::Overlay::new();
+            let canvas = gtk::DrawingArea::new();
+            root.set_child(Some(&canvas));
+            let chrome = build_player_window_chrome(&window, Rc::new(StatusToast::new()));
+            let title = gtk::Label::new(Some("Title"));
+            chrome.drag_zone.append(&title);
+            root.add_overlay(chrome.widget());
+            window.set_child(Some(&root));
+
+            assert!(!overlay_drag_blocked(&root, canvas.upcast_ref()));
+            assert!(overlay_drag_blocked(
+                &root,
+                chrome.browse_button.upcast_ref()
+            ));
+            // A non-interactive label keeps the context menu and delegates
+            // movement to the title strip, never to both drag gestures.
+            assert!(!player_context_menu_target_is_interactive(
+                &root,
+                title.upcast_ref()
+            ));
+            assert!(overlay_drag_blocked(&root, title.upcast_ref()));
+            assert!(overlay_drag_blocked(&root, chrome.drag_zone.upcast_ref()));
+            window.close();
+        });
+    }
+}
+
 pub(crate) fn player_context_menu_target_is_interactive(
     player_root: &gtk::Overlay,
     target: &gtk::Widget,
@@ -2362,9 +2916,16 @@ pub(crate) fn player_context_menu_target_is_interactive(
         }
         if widget.is::<gtk::Button>()
             || widget.is::<gtk::MenuButton>()
+            || widget.is::<gtk::ToggleButton>()
+            || widget.is::<gtk::CheckButton>()
             || widget.is::<gtk::Scale>()
             || widget.is::<gtk::Scrollbar>()
+            || widget.is::<gtk::ScrolledWindow>()
+            || widget.is::<gtk::Paned>()
             || widget.is::<gtk::Entry>()
+            || widget.is::<gtk::SearchEntry>()
+            || widget.is::<gtk::PasswordEntry>()
+            || widget.is::<gtk::Text>()
             || widget.is::<gtk::TextView>()
             || widget.is::<gtk::SpinButton>()
             || widget.is::<gtk::DropDown>()
@@ -2417,6 +2978,357 @@ pub(crate) fn show_player_context_menu(
     );
     popover.connect_closed(|popover| popover.unparent());
     popover.popup();
+}
+
+#[cfg(test)]
+mod gtk_gl_tests {
+    use super::*;
+
+    const LLVMPIPE: Option<&str> = Some("llvmpipe (LLVM 20.1.2)");
+
+    /// The retry-ladder tests below fake engine creation, so they also accept
+    /// every mpv.conf line up front instead of asking the host's libmpv.
+    fn mpv_creation_plan(
+        state: &Rc<RefCell<PlayerState>>,
+        gtk_renderer: Option<&str>,
+    ) -> MpvCreationPlan {
+        mpv_creation_plan_with(state, gtk_renderer, |_| Ok(()))
+    }
+
+    /// Stands in for libmpv: refuses the named options, accepts the rest.
+    fn libmpv_refusing(
+        names: &'static [&'static str],
+    ) -> impl FnMut(&okp_core::raw_mpv_config::RawMpvOption) -> Result<(), String> {
+        move |option| {
+            if names.contains(&option.name.as_str()) {
+                Err(format!("libmpv rejected {} (invalid value).", option.name))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    type MpvOptions = Vec<(String, String)>;
+
+    /// Engine creation that fails, like `Mpv::apply_options`, when any option
+    /// it is handed is one libmpv refuses.
+    fn engine_refusing(
+        names: &'static [&'static str],
+    ) -> impl Fn(&str, &[(String, String)]) -> Result<MpvOptions, String> {
+        move |_hwdec, options| match options
+            .iter()
+            .find(|(name, _)| names.contains(&name.as_str()))
+        {
+            Some((name, _)) => Err(format!("libmpv rejected {name}")),
+            None => Ok(options.to_vec()),
+        }
+    }
+
+    fn started_options(
+        root: &tempfile::TempDir,
+        mpv_conf: &str,
+        refused: &'static [&'static str],
+    ) -> (MpvOptions, PlayerState) {
+        let mut player = test_player(root);
+        player.settings.set_hardware_decode_enabled(false);
+        player.settings.set_raw_mpv_config(mpv_conf);
+        let state = Rc::new(RefCell::new(player));
+        let plan = mpv_creation_plan_with(&state, None, libmpv_refusing(refused));
+        let (options, _) =
+            create_regular_mpv_with(&plan, engine_refusing(refused)).expect("an engine starts");
+        let player = Rc::try_unwrap(state).ok().unwrap().into_inner();
+        (options, player)
+    }
+
+    #[test]
+    fn mpv_conf_all_valid_block_starts_with_every_option_and_no_notice() {
+        let root = tempfile::tempdir().unwrap();
+        let (options, player) = started_options(
+            &root,
+            "log-file=/var/log/okp-mpv.log\nmsg-level=all=v",
+            &["vf"],
+        );
+        assert_eq!(
+            options,
+            [
+                ("log-file".into(), "/var/log/okp-mpv.log".into()),
+                ("msg-level".into(), "all=v".into()),
+            ]
+        );
+        assert_eq!(player.pending_mpv_conf_notice, None);
+        assert_eq!(player.mpv_conf_startup_problem, None);
+    }
+
+    #[test]
+    fn mpv_conf_mixed_block_keeps_valid_options_and_reports_the_refused_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (options, mut player) = started_options(
+            &root,
+            "log-file=/var/log/okp-mpv.log\nmsg-level=all=v\nvf=format=colormatrix=bt601",
+            &["vf"],
+        );
+        assert_eq!(
+            options,
+            [
+                ("log-file".into(), "/var/log/okp-mpv.log".into()),
+                ("msg-level".into(), "all=v".into()),
+            ],
+            "the unrelated log-file must survive the refused vf line"
+        );
+        let problem = player.mpv_conf_startup_problem.clone().expect("reported");
+        assert!(problem.contains("Line 3: libmpv rejected vf"), "{problem}");
+        let state = Rc::new(RefCell::new(std::mem::take(&mut player)));
+        assert_eq!(
+            take_mpv_conf_notice(&state).as_deref(),
+            Some("mpv.conf: skipped line 3; other options applied")
+        );
+        assert_eq!(take_mpv_conf_notice(&state), None, "the toast shows once");
+    }
+
+    #[test]
+    fn mpv_conf_all_invalid_block_starts_bare_and_says_nothing_applied() {
+        let root = tempfile::tempdir().unwrap();
+        let (options, player) =
+            started_options(&root, "vf=format=colormatrix=bt601\nvo=gpu", &["vf"]);
+        assert!(options.is_empty());
+        assert_eq!(
+            player.pending_mpv_conf_notice.as_deref(),
+            Some("mpv.conf: no option could be applied")
+        );
+        assert!(
+            player
+                .mpv_conf_startup_problem
+                .unwrap()
+                .contains("Line 2: vo is managed by OK Player.")
+        );
+    }
+
+    fn test_player(root: &tempfile::TempDir) -> PlayerState {
+        PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            ..PlayerState::default()
+        }
+    }
+
+    #[test]
+    fn mpv_creation_uses_software_defaults_only_for_the_current_renderer() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(test_player(&root)));
+        assert_eq!(
+            mpv_creation_plan(&state, LLVMPIPE).raw_options,
+            [
+                ("opengl-pbo".into(), "no".into()),
+                ("fbo-format".into(), "rgba8".into()),
+                ("gpu-dumb-mode".into(), "yes".into()),
+            ]
+        );
+
+        state
+            .borrow_mut()
+            .settings
+            .set_raw_mpv_config("opengl-pbo=yes\ncache=yes");
+        assert_eq!(
+            mpv_creation_plan(&state, LLVMPIPE).raw_options,
+            [
+                ("fbo-format".into(), "rgba8".into()),
+                ("gpu-dumb-mode".into(), "yes".into()),
+                ("opengl-pbo".into(), "yes".into()),
+                ("cache".into(), "yes".into()),
+            ]
+        );
+        for renderer in [Some("Mesa Intel(R) UHD Graphics 620"), None] {
+            assert_eq!(
+                mpv_creation_plan(&state, renderer).raw_options,
+                [
+                    ("opengl-pbo".into(), "yes".into()),
+                    ("cache".into(), "yes".into()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn non_gtk_startup_after_llvmpipe_does_not_inherit_gl_options() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(test_player(&root)));
+        state
+            .borrow_mut()
+            .settings
+            .set_raw_mpv_config("opengl-pbo=yes\ncache=yes");
+
+        let gtk = mpv_creation_plan(&state, LLVMPIPE);
+        assert_eq!(gtk.fallback_options.len(), 3);
+        let non_gtk = mpv_creation_plan(&state, None);
+        assert_eq!(
+            non_gtk.raw_options,
+            [
+                ("opengl-pbo".into(), "yes".into()),
+                ("cache".into(), "yes".into()),
+            ]
+        );
+        assert!(non_gtk.fallback_options.is_empty());
+    }
+
+    #[test]
+    fn software_gl_retries_drop_user_options_before_renderer_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(true);
+        player
+            .settings
+            .set_raw_mpv_config("hwdec=invalid\nopengl-pbo=yes");
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.to_vec()));
+            match hwdec {
+                "invalid" => Err("bad user option"),
+                "no" => Ok(()),
+                _ => Err("unavailable decoder"),
+            }
+        });
+        assert_eq!(
+            result,
+            Some(((), hwdec_policy::HwdecSource::RendererForced))
+        );
+        let defaults = vec![
+            ("opengl-pbo".into(), "no".into()),
+            ("fbo-format".into(), "rgba8".into()),
+            ("gpu-dumb-mode".into(), "yes".into()),
+        ];
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "invalid");
+        assert_eq!(calls[1].0, hwdec_policy::LINUX_ZERO_COPY_HWDEC);
+        assert_eq!(calls[1].1, defaults);
+        assert_eq!(calls[2], ("no".into(), defaults));
+    }
+
+    #[test]
+    fn unsupported_gl_options_still_allow_a_bare_cpu_start() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(false);
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.len()));
+            options.is_empty().then_some(()).ok_or("unsupported option")
+        });
+        assert_eq!(calls, [("no".into(), 3), ("no".into(), 0)]);
+        assert_eq!(result, Some(((), hwdec_policy::HwdecSource::UserDisabled)));
+    }
+
+    fn rejects_options_containing(
+        key: &str,
+    ) -> impl Fn(&str, &[(String, String)]) -> Result<(), &'static str> {
+        let key = key.to_owned();
+        move |_hwdec, options| {
+            if options.iter().any(|(name, _)| name == &key) {
+                Err("rejected option")
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_injected_gl_default_preserves_valid_user_mpv_conf_options() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(false);
+        player.settings.set_raw_mpv_config("cache=yes");
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let create = rejects_options_containing("gpu-dumb-mode");
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.to_vec()));
+            create(hwdec, options)
+        });
+        assert_eq!(result, Some(((), hwdec_policy::HwdecSource::UserDisabled)));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, hwdec_policy::HWDEC_OFF);
+        assert!(calls[0].1.iter().any(|(name, _)| name == "gpu-dumb-mode"));
+        assert!(calls[0].1.iter().any(|(name, _)| name == "cache"));
+        assert_eq!(
+            calls[1],
+            (hwdec_policy::HWDEC_OFF.into(), plan.fallback_options)
+        );
+        assert_eq!(
+            calls[2],
+            (
+                hwdec_policy::HWDEC_OFF.into(),
+                vec![("cache".into(), "yes".into())]
+            )
+        );
+    }
+
+    #[test]
+    fn invalid_user_mpv_conf_still_tries_injected_gl_defaults_before_bare_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(false);
+        player.settings.set_raw_mpv_config("cache=not-a-bool");
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let create = rejects_options_containing("gpu-dumb-mode");
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.len()));
+            if options.iter().any(|(name, _)| name == "cache") {
+                Err("invalid user option")
+            } else {
+                create(hwdec, options)
+            }
+        });
+        assert_eq!(result, Some(((), hwdec_policy::HwdecSource::UserDisabled)));
+        assert_eq!(
+            calls,
+            [
+                (hwdec_policy::HWDEC_OFF.into(), 4),
+                (hwdec_policy::HWDEC_OFF.into(), 3),
+                (hwdec_policy::HWDEC_OFF.into(), 1),
+                (hwdec_policy::HWDEC_OFF.into(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejected_injected_and_user_options_fall_back_to_bare_cpu_start() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(false);
+        player.settings.set_raw_mpv_config("cache=yes");
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.len()));
+            options.is_empty().then_some(()).ok_or("rejected option")
+        });
+        assert_eq!(result, Some(((), hwdec_policy::HwdecSource::UserDisabled)));
+        assert_eq!(
+            calls,
+            [
+                (hwdec_policy::HWDEC_OFF.into(), 4),
+                (hwdec_policy::HWDEC_OFF.into(), 3),
+                (hwdec_policy::HWDEC_OFF.into(), 1),
+                (hwdec_policy::HWDEC_OFF.into(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn resize_requests_a_fresh_frame_only_on_software_gl() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(test_player(&root)));
+        let mut requests = Vec::new();
+        for (renderer, width) in [(LLVMPIPE, 800), (Some("AMD Radeon"), 1024)] {
+            let plan = mpv_creation_plan(&state, renderer);
+            resize_gtk_gl_area(&state, width, 600, plan.gtk_software_gl, || {
+                requests.push(state.borrow().render_target_size.unwrap().width);
+            });
+            assert_eq!(state.borrow().render_target_size.unwrap().width, width);
+        }
+        assert_eq!(requests, [800]);
+    }
 }
 
 #[cfg(test)]
@@ -2492,5 +3404,18 @@ mod native_engine_start_tests {
         latch.reset();
         assert!(!latch.claim(false, 1920, 1080));
         assert!(latch.claim(true, 1920, 1080));
+    }
+
+    #[test]
+    fn render_device_probe_requires_a_render_node() {
+        let dir = tempfile::tempdir().expect("temp dri dir");
+        assert!(!accessible_dri_render_device_exists(dir.path()));
+
+        // A display-only card node is not enough for VA-API Wayland render probing.
+        fs::write(dir.path().join("card0"), b"card").expect("write card0");
+        assert!(!accessible_dri_render_device_exists(dir.path()));
+
+        fs::write(dir.path().join("renderD128"), b"render").expect("write renderD128");
+        assert!(accessible_dri_render_device_exists(dir.path()));
     }
 }

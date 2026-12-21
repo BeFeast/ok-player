@@ -4,6 +4,12 @@ use okp_core::recents_shelf::HistoryItem;
 use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
+mod karaoke;
+mod stream_refusal;
+mod youtube_playlist;
+mod youtube_ttff;
+mod ytdlp_error;
+
 fn local_item(path: &str) -> PlaylistItem {
     PlaylistItem::Local(PathBuf::from(path))
 }
@@ -176,7 +182,10 @@ fn dri_probe_requires_an_openable_render_or_card_entry() {
 
 #[test]
 fn software_renderer_failure_reuses_the_in_player_error_surface() {
-    let state = Rc::new(RefCell::new(PlayerState::default()));
+    let state = Rc::new(RefCell::new(PlayerState {
+        renderer_mode: LinuxRendererMode::FlatpakSoftwareNoDri,
+        ..PlayerState::default()
+    }));
 
     fail_software_renderer(&state, "software renderer test failure");
 
@@ -288,8 +297,24 @@ fn floating_volume_control_keeps_a_fixed_osc_footprint() {
     assert_eq!(VOLUME_TRACK_HEIGHT, 6);
     assert_eq!(VOLUME_THUMB_SIZE, 14);
     assert_eq!(VOLUME_CAPSULE_OFFSET, 10);
-    assert_eq!(VOLUME_HOVER_GRACE_MS, 220);
+    assert_eq!(VOLUME_HOVER_GRACE_MS, 420);
     assert_eq!(VOLUME_COLLAPSE_MS, 120);
+}
+
+#[test]
+fn volume_fill_ends_at_the_thumb_centre_gtk_places() {
+    // GtkRange places a 14px thumb at (122 - 14) * fraction, so its centre runs 7..115;
+    // the drawn fill must end there, not on the bare 3..119 rail (#1183).
+    let width = f64::from(VOLUME_TRACK_WIDTH);
+    let thumb = f64::from(VOLUME_THUMB_SIZE);
+    for level in [0.0, 13.0, 64.0, 100.0, 124.0, 130.0] {
+        let gtk_centre = (width - thumb) * (level / okp_core::volume::MAX_VOLUME) + thumb / 2.0;
+        let fill = volume_fill_end(width, okp_core::volume::VolumeState::new(level));
+        assert!(
+            (fill - gtk_centre).abs() < 1e-9,
+            "level {level}: {fill} vs {gtk_centre}"
+        );
+    }
 }
 
 #[test]
@@ -308,6 +333,47 @@ fn timeline_layers_share_one_vertical_center_at_normal_and_live_widths() {
 }
 
 #[test]
+fn floating_volume_readout_rect_centers_above_slider_at_wide_and_compact_widths() {
+    // 1920x1080 wide shell with centered 1160px OSC: slider center 1260, bar top 50, pill 62x34.
+    assert_eq!(
+        floating_volume_readout_rect(1920, 156, 1260.0, 50.0, 62, 34),
+        (1229, 8)
+    );
+    // 960x540 compact shell with 932px OSC: slider center 740, bar top 50, pill 62x34.
+    assert_eq!(
+        floating_volume_readout_rect(960, 156, 740.0, 50.0, 62, 34),
+        (709, 8)
+    );
+    // Clamping near the horizontal and vertical host bounds.
+    assert_eq!(
+        floating_volume_readout_rect(960, 156, 10.0, 20.0, 62, 34),
+        (8, 4)
+    );
+    assert_eq!(
+        floating_volume_readout_rect(960, 156, 955.0, 200.0, 62, 34),
+        (890, 118)
+    );
+}
+
+#[test]
+fn volume_readout_anchor_tracks_thumb_center_and_top_edge() {
+    let unity = volume::VolumeState::new(volume::UNITY_VOLUME);
+    let low = volume::VolumeState::new(20.0);
+    let (low_x, low_y) = volume_readout_anchor(122.0, 30.0, low);
+    let (unity_x, unity_y) = volume_readout_anchor(122.0, 30.0, unity);
+    assert!(
+        unity_x > 61.0,
+        "100% volume thumb sits right of track midpoint (got {unity_x})"
+    );
+    assert!(
+        unity_x > low_x,
+        "anchor must follow the thumb horizontally (low={low_x}, unity={unity_x})"
+    );
+    assert_eq!(low_y, 8.0);
+    assert_eq!(unity_y, 8.0);
+}
+
+#[test]
 fn floating_volume_css_pins_capsule_geometry_motion_and_state_colors() {
     let css = include_str!("css.rs");
     for required in [
@@ -323,7 +389,8 @@ fn floating_volume_css_pins_capsule_geometry_motion_and_state_colors() {
     }
 
     let controls = include_str!("controls.rs");
-    assert!(controls.contains("VolumeState::unity_fraction()"));
+    // The unity marker sits on the thumb-centre geometry the pointer maps through.
+    assert!(controls.contains("x_for_level(volume::UNITY_VOLUME)"));
 }
 
 #[test]
@@ -355,6 +422,55 @@ fn bare_space_is_the_canonical_player_command_with_lock_masks_ignored() {
         gdk::Key::Return,
         gdk::ModifierType::empty()
     ));
+}
+
+#[test]
+fn bare_x_closes_media_with_lock_masks_ignored() {
+    let root = unique_temp_dir("okp-close-media-key");
+    let settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+    for (key, modifiers) in [
+        (gdk::Key::x, gdk::ModifierType::empty()),
+        (gdk::Key::x, gdk::ModifierType::LOCK_MASK),
+        // Caps Lock reports the upper-case keyval with no Shift held.
+        (gdk::Key::X, gdk::ModifierType::LOCK_MASK),
+    ] {
+        assert_eq!(
+            keyboard_action_for_event(&settings, key, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "{key:?} with {modifiers:?}"
+        );
+    }
+    for modifiers in [gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK] {
+        assert_ne!(
+            keyboard_action_for_event(&settings, gdk::Key::x, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "x with {modifiers:?} is not Close Media"
+        );
+    }
+}
+
+#[test]
+fn keyboard_traces_name_the_focused_control_by_its_own_class() {
+    // The pin keeps focus after the always-on-top click (#1233): the trace names it.
+    assert_eq!(
+        focus_label(
+            "GtkButton",
+            [
+                "flat",
+                "image-button",
+                "okp-player-window-control",
+                "okp-player-window-pin",
+                "is-selected",
+            ],
+        ),
+        "okp-player-window-pin"
+    );
+    assert_eq!(
+        focus_label("GtkMenuButton", ["popup", "okp-osc-speed"]),
+        "okp-osc-speed"
+    );
+    assert_eq!(focus_label("GtkButton", ["flat"]), "GtkButton");
+    assert_eq!(focus_label("GtkLabel", []), "GtkLabel");
 }
 
 #[test]
@@ -397,9 +513,69 @@ fn volume_wheel_and_arrow_events_map_to_the_canonical_steps() {
 #[test]
 fn about_channel_separates_linux_release_track_from_version() {
     assert_eq!(about_display_channel("0.1.0-linux-alpha.77"), "Linux alpha");
-    assert_eq!(about_hero_channel("Linux alpha"), "ALPHA");
+    // Sentence case, as every other heading of the About page.
+    assert_eq!(about_hero_channel("Linux alpha"), "Alpha");
     assert_eq!(about_display_channel("1.0.0-linux"), "Linux");
-    assert_eq!(about_hero_channel("Linux"), "LINUX");
+    assert_eq!(about_hero_channel("Linux"), "Linux");
+}
+
+#[test]
+fn about_states_hardware_decode_and_ffmpeg_in_words_without_tags() {
+    assert_eq!(about_hwdec_label("on"), "On");
+    assert_eq!(about_hwdec_label("auto-safe"), "On");
+    assert_eq!(about_hwdec_label("off"), "Off");
+    assert_eq!(about_hwdec_label("no"), "Off");
+    assert_eq!(about_ffmpeg_label("n9.1"), "n9.1 (system)");
+    assert_eq!(about_ffmpeg_label("system"), "System");
+}
+
+#[test]
+fn a_development_build_reports_the_0_11_release_line() {
+    // OKP_BUILD_VERSION, else the nearest v<semver> tag's release line, else the crate.
+    // Before R6 an untagged development build said 0.1.0.
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.11.0");
+    if APP_PACKAGE_KIND == "development" {
+        let line: Vec<u64> = APP_BUILD_VERSION
+            .split(['-', '+'])
+            .next()
+            .unwrap_or_default()
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect();
+        assert!(
+            line.as_slice() >= [0, 11, 0].as_slice(),
+            "development build reports {APP_BUILD_VERSION}"
+        );
+    }
+}
+
+#[test]
+fn a_settings_row_with_a_value_and_controls_stacks_in_a_narrow_window() {
+    // Delay · 0 ms · -50 / +50 / Reset: three parts, stacked.
+    assert!(settings_row_stacks_when_narrow(&["okp-settings-row"], 3));
+    // A label and a switch keep their row.
+    assert!(!settings_row_stacks_when_narrow(&["okp-settings-row"], 2));
+    // Copy Diagnostics · Refresh Database: buttons one above the other.
+    assert!(settings_row_stacks_when_narrow(
+        &["okp-settings-action-row"],
+        2
+    ));
+    assert!(!settings_row_stacks_when_narrow(
+        &["okp-settings-switch-row"],
+        3
+    ));
+    // A shortcut: its action, two key chips and Reset.
+    assert!(settings_row_stacks_when_narrow(&["okp-shortcut-row"], 4));
+}
+
+#[test]
+fn the_settings_rail_folds_into_a_page_picker_below_640_px() {
+    assert!(settings_rail_folds(440));
+    assert!(settings_rail_folds(639));
+    assert!(!settings_rail_folds(640));
+    assert!(!settings_rail_folds(870));
+    // An unmapped window reports no width yet: keep the rail.
+    assert!(!settings_rail_folds(0));
 }
 
 #[test]
@@ -418,65 +594,24 @@ fn launcher_identity_resolves_without_replacing_the_about_illustration() {
 
 #[test]
 fn linux_identity_preserves_launcher_tile_and_separate_about_illustration() {
+    // Every packaged launcher icon is the one the AppImage installs for the user, a single
+    // flat SVG document (QtSvg draws a nested <svg> as nothing), in the blue identity.
     let packaging = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux");
-    let icon = fs::read_to_string(packaging.join("com.befeast.okplayer.svg"))
-        .expect("shared app icon should be readable");
-    assert!(icon.contains("<rect"));
-    assert!(icon.contains("#15a89d"));
-    assert!(icon.contains("cx=\"46\" cy=\"48\" r=\"33\""));
-    assert!(icon.contains("x=\"92\" y=\"12\" width=\"15\" height=\"72\" rx=\"4\""));
-    assert!(icon.contains("M111 14 L111 82 L161 48 Z"));
-    assert!(!icon.contains("<text"));
-
-    let fixed_icons = packaging.join("icons/hicolor");
-    for (size, expected_path, expected_transform, forbidden_shape) in [
-        (
-            64,
-            "M111 13 L111 83 L162 48 Z",
-            "translate(11 20.5454545) scale(0.2386363636)",
-            "M9 7 L9 17",
-        ),
-        (
-            48,
-            "M111 12 L111 84 L163 48 Z",
-            "translate(8.4166667 15.5) scale(0.1770833333)",
-            "M9 7 L9 17",
-        ),
-        (
-            32,
-            "M111 11 L111 85 L164 48 Z",
-            "translate(5.9166667 10.5) scale(0.1145833333)",
-            "M9 7 L9 17",
-        ),
-        (
-            24,
-            "M9 7 L9 17 L17 12 Z",
-            "translate(4.5 4.5) scale(0.625)",
-            "<circle",
-        ),
-        (
-            16,
-            "M9 7 L9 17 L16 12 Z",
-            "translate(3 3) scale(0.4166666667)",
-            "<circle",
-        ),
-    ] {
-        let icon = fs::read_to_string(
-            fixed_icons
-                .join(format!("{size}x{size}/apps"))
-                .join("com.befeast.okplayer.svg"),
-        )
-        .expect("fixed-size app icon should be readable");
-        assert!(icon.contains(expected_path), "wrong {size}px icon variant");
+    for icon in &crate::appimage_install::LAUNCHER_ICONS {
+        let packaged = if icon.relative.starts_with("scalable/") {
+            packaging.join("com.befeast.okplayer.svg")
+        } else {
+            packaging.join("icons/hicolor").join(icon.relative)
+        };
+        let bytes = fs::read(&packaged).expect("packaged launcher icon should be readable");
+        assert_eq!(bytes, icon.current, "{}", icon.relative);
         assert!(
-            icon.contains(expected_transform),
-            "wrong {size}px optical fit"
+            !icon
+                .legacy_sha256
+                .contains(&okp_core::sha256sums::sha256_hex(&bytes).as_str()),
+            "{} still ships the legacy icon",
+            icon.relative
         );
-        assert!(
-            !icon.contains(forbidden_shape),
-            "forbidden geometry in {size}px icon"
-        );
-        assert!(!icon.contains("<text"), "{size}px icon uses a font glyph");
     }
     assert_eq!(ABOUT_FRAME_TICKS.len(), 5);
     assert_eq!(ABOUT_FRAME_TICK_OPACITY, [0.10, 0.18, 0.30, 0.44, 0.62]);
@@ -670,11 +805,20 @@ fn bundled_runtime_manifest_rejects_target_desktop_libraries() {
     let manifest = temp.path().join("bundled-runtime.sha256");
     let digest = "0".repeat(64);
 
-    fs::write(
-        &manifest,
-        format!("{digest}  libmpv.so.2\n{digest}  libokp-libjpeg.so.62\n"),
-    )
-    .expect("media-only runtime manifest should be written");
+    let bundled = [
+        "libmpv.so.2",
+        "libokp-libjpeg.so.62",
+        "libXpresent.so.1",
+        "libXss.so.1",
+        "libXv.so.1",
+        "libxcb-shape.so.0",
+        "libwebpmux.so.3",
+        "libwayland-cursor.so.0",
+        "libdecor-0.so.0",
+    ]
+    .map(|library| format!("{digest}  {library}\n"))
+    .concat();
+    fs::write(&manifest, &bundled).expect("bundled runtime manifest should be written");
     let accepted = std::process::Command::new("bash")
         .arg(&policy)
         .arg(&manifest)
@@ -702,7 +846,6 @@ fn bundled_runtime_manifest_rejects_target_desktop_libraries() {
         "libtiffxx.so.6",
         "libwebp.so.7",
         "libwebpdemux.so.2",
-        "libwebpmux.so.3",
         "libpng16.so.16",
         "libpng.so.3",
         "libBrokenLocale.so.1",
@@ -715,8 +858,11 @@ fn bundled_runtime_manifest_rejects_target_desktop_libraries() {
         "libpcprofile.so",
         "libthread_db.so.1",
     ] {
-        fs::write(&manifest, format!("{digest}  {platform_library}\n"))
-            .expect("platform runtime manifest should be written");
+        fs::write(
+            &manifest,
+            format!("{bundled}{digest}  {platform_library}\n"),
+        )
+        .expect("platform runtime manifest should be written");
         let rejected = std::process::Command::new("bash")
             .arg(&policy)
             .arg(&manifest)
@@ -837,28 +983,28 @@ fn real_velopack_pack_resolves_candidate_channel_artifact_identities() {
 }
 
 #[test]
+#[ignore = "requires GTK on Wayland or X11"]
 fn gtk_identity_uses_vector_widgets_instead_of_host_font_marks() {
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let history = fs::read_to_string(source.join("history_view.rs"))
-        .expect("history view source should be readable");
-    let window =
-        fs::read_to_string(source.join("window.rs")).expect("window source should be readable");
-    let branding =
-        fs::read_to_string(source.join("branding.rs")).expect("branding source should be readable");
+    on_gtk_thread(|| {
+        let tile = launcher_brand_tile(48, "test-brand");
+        let picture = tile
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Picture>()
+            .unwrap();
+        let texture = picture
+            .paintable()
+            .unwrap()
+            .downcast::<gdk::MemoryTexture>()
+            .unwrap();
+        assert_eq!((texture.width(), texture.height()), (48, 48));
+        assert!(!picture.can_target());
+        assert!(find_descendant::<gtk::Label>(tile.upcast_ref()).is_none());
 
-    assert!(history.contains("launcher_brand_tile(48"));
-    assert!(history.contains("canonical_brand_mark(20, 11"));
-    assert!(!history.contains("gtk::Label::new(Some(\"▶\"))"));
-    assert!(!history.contains("gtk::Label::new(Some(\"OK\"))"));
-    assert!(window.contains("canonical_brand_mark(20, 11"));
-    assert!(!window.contains("okp-media-playback-start-symbolic"));
-    assert!(branding.contains("full_mark_for_icon_size"));
-    assert!(branding.contains("CANONICAL_FULL_MARK"));
-    assert!(branding.contains("draw_launcher_brand_tile"));
-    assert!(branding.contains("cairo::LinearGradient::new"));
-    assert!(branding.contains("gdk::MemoryTexture::new"));
-    assert!(branding.contains("gtk::Picture::for_paintable"));
-    assert!(window.contains("apply_gtk_theme_preview();"));
+        let mark = canonical_brand_mark(20, 11, "test-mark");
+        assert_eq!((mark.content_width(), mark.content_height()), (20, 11));
+        assert!(!mark.can_target());
+    });
 }
 
 #[test]
@@ -916,73 +1062,83 @@ fn audio_track_glyph_paints_real_pixels_without_an_icon_theme() {
 
 #[test]
 fn settings_stays_in_the_width_safe_bottom_more_menu() {
-    let window = include_str!("window.rs");
-    let controls = include_str!("controls.rs");
-    let popovers = include_str!("track_popovers.rs");
-
-    assert!(!window.contains("gtk::Button::from_icon_name(\"emblem-system-symbolic\")"));
-    assert!(window.contains("persistent_widgets: Vec::new()"));
-    // The overflow entry is the final in-flow OSC action inside the adaptive
-    // OscBar, never a floating overlay that could paint over its neighbour.
-    assert!(controls.contains("let bar = OscBar::new();"));
-    assert!(controls.contains("bar.push(&controls.more_button, OscControlId::Overflow);"));
-    assert!(!controls.contains("more_slot"));
-    assert!(!controls.contains("chrome.add_overlay(&controls.more_button)"));
-    assert!(popovers.contains("Id::OpenSettings =>"));
-    assert!(controls.contains("PlayerCommandSurface::More"));
-    assert_eq!(
-        window
-            .matches("add_css_class(\"okp-top-chrome-motion\")")
-            .count(),
-        4
-    );
-    assert!(window.contains("transient_controls.append(&pin);"));
-    assert!(
-        window.contains(
-            "scrim.upcast(),\n            title_content.upcast(),\n            transient_controls.upcast(),"
-        )
-    );
-    assert!(!window.contains("chrome.add_linked_motion_widget(window_chrome.widget())"));
-
-    let chrome = include_str!("main.rs");
-    assert!(chrome.contains("widget.set_sensitive(revealed);"));
-
-    let css = include_str!("css.rs");
-    assert!(!css.contains("button.okp-player-settings-control.is-isolated"));
+    for has_media in [false, true] {
+        let context = PlayerCommandContext {
+            has_media,
+            ..Default::default()
+        };
+        let commands =
+            player_commands::resolve_player_commands(PlayerCommandSurface::More, context, |_| None);
+        let settings: Vec<_> = commands
+            .iter()
+            .filter(|command| command.id == PlayerCommandId::OpenSettings)
+            .collect();
+        assert_eq!(settings.len(), 1);
+        assert!(settings[0].enabled);
+    }
 }
 
 #[test]
 fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
-    let osc = include_str!("osc_bar.rs");
-    let controls = include_str!("controls.rs");
-    let css = include_str!("css.rs");
+    use crate::osc_bar::{VideoIIIKind, plan_video_iii_layout};
+    use okp_core::osc_overflow::OscControlId;
 
-    // The bar reports the floor at the compact metrics as its horizontal
-    // minimum - the narrowest row it can actually honour - so a narrow window
-    // hands it the real allocation instead of forcing back a minimum it cannot
-    // lay out inside and clipping the trailing controls (#729).
-    assert!(osc.contains("osc_overflow::compact_floor_width(&slots)"));
-    assert!(osc.contains("osc_overflow::plan(&slots, width, SPACING"));
-    // Collapsed controls are unmapped: not painted, focusable, or hit-testable.
-    assert!(osc.contains("child.set_child_visible(false)"));
-    // The row mirrors for right-to-left locales, keeping the layout RTL-safe.
-    assert!(osc.contains("gtk::TextDirection::Rtl"));
-    // The overflow entry is the final in-flow action, not a floating overlay.
-    assert!(controls.contains("bar.push(&controls.more_button, OscControlId::Overflow);"));
-    assert!(controls.contains("bar.set_collapsed_sink("));
-    // The custom container owns the pill inset, so the `.okp-controls` CSS
-    // padding is zeroed to avoid double-insetting the controls.
-    let controls_block = css
-        .split_once(".okp-controls {")
-        .expect("controls pill block")
-        .1
-        .split_once('}')
-        .expect("controls pill block close")
-        .0;
-    assert!(controls_block.contains("padding: 0;"));
-    assert!(!controls_block.contains("padding: 7px 14px;"));
-    assert!(osc.contains("pub(crate) const PAD_HORIZONTAL: i32 = 14;"));
-    assert!(osc.contains("pub(crate) const PAD_VERTICAL: i32 = 7;"));
+    let slots = vec![
+        (VideoIIIKind::MediaInfo, 220, 32),
+        (VideoIIIKind::Core(OscControlId::Play), 40, 40),
+        (VideoIIIKind::Core(OscControlId::Previous), 32, 32),
+        (VideoIIIKind::Core(OscControlId::Next), 32, 32),
+        (VideoIIIKind::Core(OscControlId::Elapsed), 52, 20),
+        (VideoIIIKind::Core(OscControlId::Timeline), 48, 20),
+        (VideoIIIKind::Core(OscControlId::Duration), 52, 20),
+        (VideoIIIKind::Core(OscControlId::Volume), 196, 34),
+        (VideoIIIKind::Core(OscControlId::Speed), 48, 30),
+        (VideoIIIKind::Core(OscControlId::Subtitles), 32, 30),
+        (VideoIIIKind::Core(OscControlId::Audio), 32, 30),
+        (VideoIIIKind::PanelDivider, 1, 20),
+        (VideoIIIKind::Core(OscControlId::Chapters), 92, 30),
+        (VideoIIIKind::UpNext, 86, 30),
+        (VideoIIIKind::Core(OscControlId::Screenshot), 32, 30),
+        (VideoIIIKind::Core(OscControlId::Fullscreen), 32, 30),
+        (VideoIIIKind::Core(OscControlId::Overflow), 32, 30),
+    ];
+
+    for width in [390, 440, 620, 680, 900, 1280] {
+        let height = if width < 680 { 124 } else { 86 };
+        let layout = plan_video_iii_layout(width, height, &slots, false);
+        let visible: Vec<_> = layout.placements.iter().filter(|p| p.visible).collect();
+        assert!(
+            visible
+                .iter()
+                .any(|p| p.kind == VideoIIIKind::Core(OscControlId::Overflow)),
+            "More is unreachable at width {width}"
+        );
+        for i in 0..visible.len() {
+            let a = visible[i].rect;
+            assert!(
+                a.x >= 0 && a.x + a.width <= width,
+                "slot {:?} escaped width {width}: {a:?}",
+                visible[i].kind
+            );
+            for b_item in visible.iter().skip(i + 1) {
+                let b = b_item.rect;
+                let overlap_x = a.x < b.x + b.width && b.x < a.x + a.width;
+                let overlap_y = a.y < b.y + b.height && b.y < a.y + a.height;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "overlap at width {width}: {:?} ({a:?}) vs {:?} ({b:?})",
+                    visible[i].kind,
+                    b_item.kind
+                );
+            }
+        }
+        if width < 680 {
+            assert!(
+                !layout.collapsed.is_empty(),
+                "narrow width {width} must fold secondary controls into overflow"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1602,32 +1758,39 @@ fn media_info_command_uses_the_companion_window_entry_point() {
 }
 
 #[test]
+#[ignore = "requires GTK on Wayland or X11"]
 fn long_lived_surfaces_share_non_modal_single_instance_window_semantics() {
-    let helper = include_str!("companion_window.rs");
-    let settings = include_str!("settings_window.rs");
-    let media_info = include_str!("media_info.rs");
-
-    assert!(helper.contains(".modal(policy.modal)"));
-    assert!(helper.contains(".resizable(policy.resizable)"));
-    assert!(!helper.contains(".transient_for("));
-    assert!(helper.contains("present_existing_companion_window"));
-    assert!(helper.contains("add_companion_window_resize_zones"));
-    assert!(helper.contains("policy.retain_on_close"));
-    assert!(helper.contains("glib::Propagation::Stop"));
-    assert!(helper.contains("shutting_down"));
-    assert!(helper.contains("settings.window.take()"));
-    let slot = helper
-        .split_once("struct CompanionWindowSlot {")
-        .expect("companion window slot")
-        .1
-        .split_once("struct CompanionMapTiming")
-        .expect("map timing follows companion window slot")
-        .0;
-    assert!(slot.contains("window: Option<gtk::Window>"));
-    assert!(settings.contains("CompanionWindowKind::Settings"));
-    assert!(media_info.contains("CompanionWindowKind::MediaInfo"));
-    assert!(settings.contains("existing_companion_window"));
-    assert!(media_info.contains("present_existing_companion_window"));
+    on_gtk_thread(|| {
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        for kind in [
+            CompanionWindowKind::Settings,
+            CompanionWindowKind::MediaInfo,
+        ] {
+            assert!(existing_companion_window(&state, kind).is_none());
+            let window = build_companion_window(&parent, &state, kind, "Companion");
+            assert!(!window.is_modal());
+            assert!(window.is_resizable());
+            assert_eq!(window.transient_for().as_ref(), Some(parent.upcast_ref()));
+            assert_eq!(
+                existing_companion_window(&state, kind).as_ref(),
+                Some(&window)
+            );
+            window.emit_by_name::<bool>("close-request", &[]);
+            assert_eq!(
+                existing_companion_window(&state, kind).is_some(),
+                kind == CompanionWindowKind::Settings
+            );
+            assert!(!window.is_visible());
+        }
+        close_companion_windows(&state);
+        assert!(existing_companion_window(&state, CompanionWindowKind::Settings).is_none());
+        parent.close();
+    });
 }
 
 #[test]
@@ -1979,7 +2142,8 @@ fn mpris_tracklist_metadata_uses_current_track_id() {
         ..PlayerState::default()
     };
 
-    let tracks = mpris_tracklist_from_state(&state, Some(42_000_000));
+    let (tracks, current) = mpris_tracklist_from_state(&state, Some(42_000_000));
+    assert_eq!(current, Some(tracks[1].id.clone()));
 
     assert_eq!(tracks.len(), 3);
     assert_eq!(tracks[1].title, "Episode Two Curated");
@@ -2082,6 +2246,69 @@ fn mpris_seeked_signal_tracks_large_position_jumps_only() {
         ..previous.clone()
     };
     assert_eq!(mpris_seeked_position(&previous, &different_media), None);
+}
+
+#[test]
+fn mpris_track_transition_seek_resets_position_when_metadata_changes() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa1".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut next),
+        Some(0),
+        "a new track must not reuse the previous position"
+    );
+    assert_eq!(next.position_us, 0);
+}
+
+#[test]
+fn mpris_track_transition_ignores_a_renumbered_tracklist_id_for_the_same_source() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t3_abc").unwrap(),
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    // An item inserted above the playing one: same source, new index-based id.
+    let mut renumbered = MprisSnapshot {
+        position_us: 95_200_000,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t4_abc").unwrap(),
+        ..previous.clone()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut renumbered),
+        None
+    );
+    assert_eq!(renumbered.position_us, 95_200_000);
+}
+
+#[test]
+fn mpris_track_transition_resets_when_a_new_source_of_the_same_page_loads() {
+    // A repeated entry of the same video: same URI, but another source loaded.
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        source_generation: 5,
+        ..previous.clone()
+    };
+    assert_eq!(mpris_track_transition_seek(&previous, &mut next), Some(0));
+    assert_eq!(next.position_us, 0);
 }
 
 #[test]
@@ -2247,6 +2474,24 @@ fn raw_mpv_config_parser_rejects_nul_values() {
 
     assert_eq!(error.line, 1);
     assert!(error.message.contains("NUL"));
+}
+
+#[test]
+fn configured_mpv_conf_skips_only_the_refused_line() {
+    // #770: one line the shell refuses used to drop the whole block, the
+    // unrelated log-file included, without telling anyone.
+    let mut state = PlayerState::default();
+    state.settings.set_raw_mpv_config(
+        "log-file=/var/log/okp-mpv.log\nvo=gpu-next\nbad line\nmsg-level=all=v",
+    );
+
+    assert_eq!(
+        crate::mpv_bridge::configured_raw_mpv_options(&state.settings),
+        vec![
+            ("log-file".to_owned(), "/var/log/okp-mpv.log".to_owned()),
+            ("msg-level".to_owned(), "all=v".to_owned()),
+        ]
+    );
 }
 
 #[test]
@@ -2813,6 +3058,176 @@ fn recorded_make_default(
 }
 
 #[test]
+fn portable_make_default_registers_and_launches_the_appimage() {
+    let (Some(xdg_mime), Some(gio)) = (find_executable("xdg-mime"), find_executable("gio")) else {
+        eprintln!("skipped: xdg-mime and GIO are required");
+        return;
+    };
+    let desktop = LinkDesktop::new("okp-portable-default", &[OTHER_LINK_HANDLER]);
+    let data = desktop.path().join("data");
+    let applications = data.join("applications");
+    let entry = applications.join(LINUX_DESKTOP_ID);
+    fs::remove_file(&entry).unwrap();
+    fs::write(
+        applications.join(OTHER_LINK_HANDLER),
+        "[Desktop Entry]\nType=Application\nName=Other\nExec=/bin/true %U\nMimeType=video/mp4;\n",
+    )
+    .unwrap();
+    fs::write(
+        mimeapps::user_mimeapps_path(&desktop.config()),
+        format!("[Default Applications]\nvideo/mp4={OTHER_LINK_HANDLER};\n"),
+    )
+    .unwrap();
+    let xdg = desktop.xdg_mime(&xdg_mime, "GNOME");
+    assert_eq!(
+        xdg.query_default("video/mp4").as_deref(),
+        Some(OTHER_LINK_HANDLER)
+    );
+
+    use std::os::unix::fs::PermissionsExt;
+    let appimage = desktop.path().join(r#"OK Player "$%\`.AppImage"#);
+    let output = desktop.path().join("media.out");
+    fs::write(
+        &appimage,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$APPIMAGE_EXTRACT_AND_RUN\" \"$@\" > '{}'\n",
+            output.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&appimage, fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_media_desktop_entry(Some(&data), None, || {
+        media_desktop_launcher(Some(appimage.clone()), true, || {
+            panic!("use the outer AppImage")
+        })
+    })
+    .expect("register portable desktop entry");
+    assert!(entry.is_file());
+
+    let config = desktop.config();
+    let mut settings = desktop.settings();
+    apply_link_toggle(&config, &mut settings, false).unwrap();
+    let outcome = apply_make_default(Some(&config), &mut settings, |mime| {
+        xdg.claim_for_ok_player(mime)
+    })
+    .expect("claim media defaults");
+    assert_eq!(outcome.uri_scheme, UriSchemeClaim::Deferred);
+    assert_eq!(
+        count_default_key_media_mimes(&xdg),
+        LINUX_KEY_MEDIA_MIME_TYPES.len()
+    );
+    assert!(!xdg.names_ok_player(LINUX_URI_SCHEME_MIME));
+
+    // Use the distro's read-only MIME type database without exposing its application entries.
+    std::os::unix::fs::symlink("/usr/share/mime", desktop.path().join("system/mime")).unwrap();
+    let media = desktop.path().join("sample video.mp4");
+    fs::write(&media, b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom").unwrap();
+    let open = Command::new(&gio)
+        .args(["open", media.to_str().unwrap()])
+        .env_clear()
+        .envs(desktop.environment("GNOME"))
+        .output()
+        .unwrap();
+    assert!(
+        open.status.success(),
+        "{}",
+        String::from_utf8_lossy(&open.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(output).unwrap().trim_end(),
+        format!("1\n{}", media.display())
+    );
+
+    xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
+    assert_eq!(
+        xdg.query_default("video/mp4").as_deref(),
+        Some(OTHER_LINK_HANDLER)
+    );
+}
+
+#[test]
+fn portable_default_survives_xdg_mime_executable_lookup_without_extract_mode() {
+    let Some(xdg_mime) = find_executable("xdg-mime") else {
+        eprintln!("skipped: xdg-mime is required");
+        return;
+    };
+    let desktop = LinkDesktop::new("okp-default-launcher", &[OTHER_LINK_HANDLER]);
+    let data = desktop.path().join("data");
+    let entry = data.join("applications").join(LINUX_DESKTOP_ID);
+    fs::remove_file(&entry).unwrap();
+    // Without a system default the MIME fallback can choose our entry even
+    // when xdg-mime discards the user's explicit choice as non-executable.
+    fs::write(
+        desktop.path().join("system/mimeapps.list"),
+        format!("[Default Applications]\nvideo/mp4={OTHER_LINK_HANDLER};\n"),
+    )
+    .unwrap();
+    let xdg = desktop.xdg_mime(&xdg_mime, "GNOME");
+    for file in ["Player.AppImage", "Player copy.AppImage"] {
+        let launcher = desktop.path().join(file);
+        std::os::unix::fs::symlink("/bin/true", &launcher).unwrap();
+        let existing = entry.is_file().then_some(entry.as_path());
+        ensure_media_desktop_entry(Some(&data), existing, || {
+            media_desktop_launcher(Some(launcher), false, || panic!("use the AppImage"))
+        })
+        .unwrap();
+        xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
+        assert_eq!(
+            xdg.query_default("video/mp4").as_deref(),
+            Some(OTHER_LINK_HANDLER)
+        );
+        xdg.claim_for_ok_player("video/mp4")
+            .expect("xdg-mime must recognise the portable launcher's executable");
+    }
+}
+
+#[test]
+fn portable_desktop_entry_repoints_after_move_and_preserves_installer_entries() {
+    let root = unique_temp_dir("okp-portable-move");
+    let data = root.path();
+    let entry = data.join("applications").join(LINUX_DESKTOP_ID);
+    let launcher = |name| {
+        let path = data.join(name);
+        std::os::unix::fs::symlink("/bin/true", &path).unwrap();
+        path
+    };
+    let original = launcher("original.AppImage");
+    let moved = launcher("moved.AppImage");
+    ensure_media_desktop_entry(Some(data), None, || {
+        media_desktop_launcher(None, false, || Ok(original.clone()))
+    })
+    .unwrap();
+    assert!(
+        fs::read_to_string(&entry)
+            .unwrap()
+            .contains("original.AppImage")
+    );
+
+    ensure_media_desktop_entry(Some(data), Some(&entry), || {
+        media_desktop_launcher(Some(moved), false, || panic!("use the outer AppImage"))
+    })
+    .unwrap();
+    let updated = fs::read_to_string(&entry).unwrap();
+    assert!(updated.contains("moved.AppImage"));
+    assert!(!updated.contains("original.AppImage"));
+
+    let error = ensure_media_desktop_entry(Some(data), Some(&entry), || {
+        media_desktop_launcher(Some(data.join("missing.AppImage")), false, || {
+            panic!("broken AppImage")
+        })
+    })
+    .unwrap_err();
+    assert!(error.contains("Reopen OK Player"));
+    assert_eq!(fs::read_to_string(&entry).unwrap(), updated);
+
+    let installed = "[Desktop Entry]\nType=Application\nName=OK Player\nExec=ok-player %U\n";
+    fs::write(&entry, installed).unwrap();
+    ensure_media_desktop_entry(Some(data), Some(&entry), || panic!("reuse installed entry"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&entry).unwrap(), installed);
+}
+
+#[test]
 fn make_default_claims_links_while_on_and_keeps_the_claim_for_later_while_off() {
     let desktop = LinkDesktop::new("okp-uri-make-default", &[OTHER_LINK_HANDLER]);
     let config = desktop.config();
@@ -3206,6 +3621,80 @@ fn a_launching_process_hands_over_its_startup_id_in_the_platform_data() {
     );
     assert_eq!(startup_id_from_platform_data(Some(&data(&[]))), None);
     assert_eq!(startup_id_from_platform_data(None), None);
+}
+
+#[test]
+fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
+    use okp_core::managed_tools::{ManagedToolsSetting, Packaging, ToolSpec};
+    use std::os::unix::fs::PermissionsExt;
+
+    // The Open URL smoke exercises window startup with a fresh data home.
+    let Some(spec) = ToolSpec::yt_dlp() else {
+        return;
+    };
+    let root = unique_temp_dir("okp-gtk-managed-tools");
+    let release = root.path().join("release");
+    fs::create_dir_all(&release).unwrap();
+    let script = b"#!/bin/sh\necho 2026.12.15\n";
+    // Packed as this platform's release ships it: on Linux the unpacked
+    // ("onedir") build in a zip (#1250).
+    let asset = match spec.packaging {
+        Packaging::ZipDir { entry } => {
+            use std::io::Write;
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            writer
+                .start_file(
+                    entry,
+                    zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+                )
+                .unwrap();
+            writer.write_all(script).unwrap();
+            writer.finish().unwrap();
+            buffer.into_inner()
+        }
+        _ => script.to_vec(),
+    };
+    fs::write(
+        release.join("SHA2-256SUMS"),
+        format!(
+            "{}  {}\n",
+            okp_core::sha256sums::sha256_hex(&asset),
+            spec.asset
+        ),
+    )
+    .unwrap();
+    fs::write(release.join(spec.asset), &asset).unwrap();
+
+    // Off: discovery stays on PATH, nothing is installed (the negative control).
+    let off_home = root.path().join("off");
+    let mut off = ShellUrlResolver::default();
+    off.enable_managed_tools_with(&ManagedToolsSetting::Off, Some(off_home.clone()));
+    assert!(off.managed_executable().is_none());
+    assert!(!off.installing_managed_tools());
+    assert!(!off_home.exists());
+
+    let data_home = root.path().join("data");
+    let mut resolver = ShellUrlResolver::default();
+    resolver.enable_managed_tools_with(
+        &ManagedToolsSetting::Directory(release),
+        Some(data_home.clone()),
+    );
+    let expected = match spec.packaging {
+        Packaging::ZipDir { entry } => data_home.join("ok-player/tools/yt-dlp/current").join(entry),
+        _ => data_home.join("ok-player/tools/yt-dlp/yt-dlp"),
+    };
+    assert_eq!(resolver.managed_executable(), Some(expected.as_path()));
+    resolver.wait_for_managed_update();
+    assert_eq!(resolver.discover(), Some(expected.clone()));
+    let mode = fs::metadata(&expected).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    let open_url = resolver.open_url_state();
+    assert!(open_url.yt_dlp_available);
+    assert_eq!(
+        open_url.yt_dlp_hint,
+        youtube_open::youtube_support_hint(true)
+    );
 }
 
 #[test]
@@ -3678,12 +4167,16 @@ fn current_chapter_follows_the_playhead_through_the_session_view() {
 }
 
 #[test]
-fn always_on_top_backend_is_explicit_for_x11_and_unsupported_displays() {
+fn pin_uses_the_wayland_window_menu_and_direct_x11_requests() {
     assert_eq!(
         always_on_top_backend("GdkX11Display"),
         AlwaysOnTopBackend::X11Ewmh
     );
-    for display in ["GdkWaylandDisplay", "GdkBroadwayDisplay", ""] {
+    assert_eq!(
+        always_on_top_backend("GdkWaylandDisplay"),
+        AlwaysOnTopBackend::WaylandMenu
+    );
+    for display in ["GdkBroadwayDisplay", ""] {
         assert_eq!(
             always_on_top_backend(display),
             AlwaysOnTopBackend::Unavailable,
@@ -4213,7 +4706,8 @@ fn subtitle_presentation_surfaces_stay_curated_and_width_safe() {
             "missing Settings choice {choice}"
         );
     }
-    assert!(settings.contains("okp-settings-segmented"));
+    assert!(settings.contains("okp-settings-choice-tabs"));
+    assert!(!settings.contains("okp-settings-segmented"));
     assert!(!settings.contains("sub-border-size"));
     assert!(!settings.contains("sub-back-color"));
 
@@ -4397,6 +4891,49 @@ fn new_source_load_resets_global_subtitle_scale_before_dispatch() {
     .expect("source load should dispatch after the reset");
 
     assert!(dispatched);
+}
+
+#[test]
+fn remembered_playback_choices_apply_through_the_gtk_load_path_and_keep_global_volume() {
+    let mut mpv = Mpv::new().expect("libmpv is required");
+    mpv.start_event_pump();
+    mpv.set_volume(42.0).unwrap();
+    let path = PathBuf::from("fixture.mkv");
+    let source = PlaylistItem::Local(path.clone());
+    let state = Rc::new(RefCell::new(PlayerState {
+        mpv: Some(mpv),
+        current_file: Some(path),
+        pending_preferences: Some((
+            source,
+            history::PlaybackPreferences {
+                volume: Some(86.0),
+                speed: Some(1.5),
+                subtitle_scale: Some(1.25),
+                ..history::PlaybackPreferences::default()
+            },
+        )),
+        ..PlayerState::default()
+    }));
+
+    try_pending_playback_preferences(&state);
+    let state = state.borrow();
+    assert!(state.pending_preferences.is_none());
+    let mpv = state.mpv.as_ref().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let close = |actual: Option<f64>, target: f64| {
+        actual.is_some_and(|value| (value - target).abs() < 0.005)
+    };
+    loop {
+        let observed = mpv.observed_playback_state();
+        if close(observed.volume, 42.0)
+            && close(observed.speed, 1.5)
+            && close(Some(mpv.observed_subtitle_scale()), 1.25)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{observed:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -4608,7 +5145,7 @@ fn side_panel_preview_sample_covers_chapters_and_queue() {
 fn side_panel_redline_matches_the_shipped_player_contract() {
     assert_eq!(SIDE_PANEL_WIDTH, 316);
     assert_eq!(SIDE_PANEL_TOP_INSET, 44);
-    assert_eq!(SIDE_PANEL_BOTTOM_INSET, 80);
+    assert_eq!(SIDE_PANEL_BOTTOM_INSET, 114);
     assert_eq!(SIDE_PANEL_TRANSITION_MS, 250);
 }
 
@@ -4750,6 +5287,8 @@ fn a_fetched_sheet_names_where_it_came_from_and_local_or_status_views_do_not() {
         detail: None,
         lines: Vec::new(),
         active_index: None,
+        stage: Vec::new(),
+        practice: None,
         lookup_in_flight: false,
         can_lookup_online: false,
         private_session: false,
@@ -7530,6 +8069,122 @@ fn benign_eof_keeps_the_normal_playlist_path_available() {
 }
 
 #[test]
+fn decoder_diagnostic_markers_distinguish_runtime_notice_from_fatal_verdicts() {
+    let path = PathBuf::from("/media/h264-aac.mp4");
+    let state = Rc::new(RefCell::new(PlayerState {
+        current_file: Some(path.clone()),
+        media_load_state: network_media::MediaLoadState::Playing,
+        ..PlayerState::default()
+    }));
+
+    let (diagnostic, notice_marker) = runtime_decoder_notice_with_marker(
+        &state,
+        path.to_str(),
+        &["vd: Failed to initialize a decoder for codec h264".to_owned()],
+    )
+    .expect("runtime decoder warning should emit a notice marker");
+    assert_eq!(
+        diagnostic.kind,
+        okp_core::playback_failure::PlaybackFailureKind::MissingCodec
+    );
+    assert_eq!(notice_marker, "okp-decoder: notice kind=missing-codec");
+    assert_eq!(
+        state.borrow().media_load_state,
+        network_media::MediaLoadState::Playing
+    );
+
+    // Hardware-decoder fallback probes and superseded paths emit no marker.
+    assert!(
+        runtime_decoder_notice_with_marker(
+            &state,
+            path.to_str(),
+            &["vd: Could not open codec. (hwdec=vaapi-copy)".to_owned()],
+        )
+        .is_none()
+    );
+    assert!(
+        runtime_decoder_notice_with_marker(
+            &state,
+            Some("/media/older.mp4"),
+            &["vd: Failed to initialize a decoder for codec h264".to_owned()],
+        )
+        .is_none()
+    );
+
+    // Stale EOF codec failure emits no fatal marker and leaves playback intact.
+    assert!(
+        apply_endfile_eof_diagnostic_with_marker(
+            &state,
+            Some("/media/older.mp4"),
+            &["vd: Failed to initialize a decoder for codec h264".to_owned()],
+        )
+        .is_none()
+    );
+    assert_eq!(
+        state.borrow().media_load_state,
+        network_media::MediaLoadState::Playing
+    );
+
+    // Confirmed EOF codec failure emits a fatal marker and marks the source failed.
+    let eof_marker = apply_endfile_eof_diagnostic_with_marker(
+        &state,
+        path.to_str(),
+        &["vd: Failed to initialize a decoder for codec h264".to_owned()],
+    )
+    .expect("confirmed EOF codec failure should emit a fatal marker");
+    assert_eq!(
+        eof_marker,
+        "okp-decoder: fatal source=endfile-eof kind=missing-codec"
+    );
+    assert_eq!(
+        state.borrow().media_load_state,
+        network_media::MediaLoadState::Failed
+    );
+
+    // EndFile::Error with a codec diagnostic emits a fatal marker; non-codec errors do not.
+    let err_state = Rc::new(RefCell::new(PlayerState {
+        current_file: Some(path.clone()),
+        media_load_state: network_media::MediaLoadState::Loading,
+        ..PlayerState::default()
+    }));
+    let err_marker = apply_endfile_error_with_marker(
+        &err_state,
+        -13,
+        path.to_str(),
+        &["[ffmpeg/video] Decoder not found for codec hevc".to_owned()],
+    )
+    .expect("EndFile::Error with codec failure should emit a fatal marker");
+    assert_eq!(
+        err_marker,
+        "okp-decoder: fatal source=endfile-error error=-13 kind=missing-codec"
+    );
+
+    let non_codec_state = Rc::new(RefCell::new(PlayerState {
+        current_url: Some("https://example.com/missing.m3u8".to_owned()),
+        media_load_state: network_media::MediaLoadState::Loading,
+        ..PlayerState::default()
+    }));
+    assert!(
+        apply_endfile_error_with_marker(
+            &non_codec_state,
+            -13,
+            Some("https://example.com/missing.m3u8"),
+            &["stream: HTTP error 404".to_owned()],
+        )
+        .is_none()
+    );
+
+    let combined = format!("{notice_marker}\n{eof_marker}\n{err_marker}\n");
+    assert_eq!(
+        okp_core::playback_failure::parse_decoder_markers(&combined),
+        okp_core::playback_failure::DecoderMarkerCounts {
+            notice: 1,
+            fatal: 2,
+        }
+    );
+}
+
+#[test]
 fn eof_without_an_auto_advance_target_returns_to_idle() {
     let path = PathBuf::from("/media/movie.mkv");
     let item = PlaylistItem::Local(path.clone());
@@ -8553,21 +9208,46 @@ fn video_double_click_fullscreen_contract_covers_each_gesture_state() {
     use fullscreen_toggle::{FullscreenAction, FullscreenToggle};
     use video_click::Intent;
 
-    // Single click schedules the delayed play/pause and never toggles fullscreen.
+    // The press count still classifies a release the same way.
     assert_eq!(video_click::release_intent(1), Intent::SchedulePlayPause);
-
-    // A double click cancels that pending single click before toggling, so the
-    // canvas never flashes a pause between the two presses.
     assert_eq!(
         video_click::release_intent(2),
         Intent::CancelPlayPauseAndToggleFullscreen
     );
 
+    // A single click toggles play/pause at once instead of waiting out the
+    // double-click interval (#1182) and never toggles fullscreen.
+    let mut arbiter = video_click::ClickArbiter::new();
+    assert_eq!(
+        arbiter.release(1, Some(1)),
+        video_click::ClickAction::TogglePlayPause
+    );
+
+    // The second click of a double-click undoes that toggle, so playback ends
+    // where it was, and toggles fullscreen.
+    assert_eq!(
+        arbiter.release(2, Some(1)),
+        video_click::ClickAction::UndoPlayPauseAndToggleFullscreen
+    );
+
     // A slow double click — two releases beyond the platform double-click window —
     // arrives as two independent single clicks (two play/pause), not a fullscreen
     // toggle. Both are honoured; neither is silently dropped.
-    assert_eq!(video_click::release_intent(1), Intent::SchedulePlayPause);
-    assert_eq!(video_click::release_intent(1), Intent::SchedulePlayPause);
+    assert_eq!(
+        arbiter.release(1, Some(1)),
+        video_click::ClickAction::TogglePlayPause
+    );
+    assert_eq!(
+        arbiter.release(1, Some(1)),
+        video_click::ClickAction::TogglePlayPause
+    );
+
+    // A click that became a window drag is never undone by the next release.
+    arbiter.cancel();
+    assert_eq!(
+        arbiter.release(2, Some(1)),
+        video_click::ClickAction::ToggleFullscreen
+    );
 
     // A stationary double-click press stays under the move threshold, so the
     // second click still reaches the toggle instead of starting a window move.
@@ -8596,11 +9276,25 @@ fn video_double_click_fullscreen_contract_covers_each_gesture_state() {
 }
 
 #[test]
+fn video_click_source_tracks_open_and_closed_media() {
+    let mut state = PlayerState {
+        source_generation: 7,
+        current_file: Some(PathBuf::from("movie.mkv")),
+        ..PlayerState::default()
+    };
+    assert_eq!(video_click_source(&state), Some(7));
+    state.current_file = None;
+    assert_eq!(video_click_source(&state), None);
+    state.source_generation += 1;
+    state.current_url = Some("https://example.com/video".to_owned());
+    assert_eq!(video_click_source(&state), Some(8));
+}
+
+#[test]
 fn fullscreen_toggle_wiring_decides_from_intent_not_the_lagging_platform_state() {
-    // The double-click path routes through the intent policy, cancelling the
-    // pending single click before toggling.
+    // The double-click path routes through the click arbiter, undoing the
+    // first click's play/pause toggle before toggling fullscreen.
     let mpv_bridge = include_str!("mpv_bridge.rs");
-    assert!(mpv_bridge.contains("video_click::release_intent(press_count)"));
     assert!(mpv_bridge.contains("toggle_fullscreen(&click_window, &click_state)"));
 
     // The toggle resolves Enter/Leave from the eagerly flipped intent rather
@@ -8761,7 +9455,7 @@ fn settings_first_map_builds_only_the_requested_page() {
 
 static GTK_TEST_THREAD: OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
 
-fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let jobs = GTK_TEST_THREAD.get_or_init(|| {
         let (sender, receiver) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
         thread::spawn(move || {
@@ -8784,6 +9478,162 @@ fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
         Ok(value) => value,
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn companion_frames_leave_the_content_clickable_and_reserve_wayland_shadows() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        for kind in [
+            CompanionWindowKind::Settings,
+            CompanionWindowKind::MediaInfo,
+        ] {
+            match kind {
+                CompanionWindowKind::Settings => {
+                    open_settings_window(&parent, Rc::clone(&state), Rc::clone(&toast));
+                }
+                CompanionWindowKind::MediaInfo => {
+                    let sheet = media_info_sheet(&media_info_preview_sample(), None);
+                    show_media_info_window(&parent, &state, &sheet, Rc::clone(&toast));
+                }
+            }
+            settle_main_loop(20);
+            let window = existing_companion_window(&state, kind).unwrap();
+            let surface = window.surface().unwrap();
+            let content = window.child().unwrap();
+            let lines = descendants_with_class(&content, "okp-window-outline");
+            assert_eq!(lines.len(), 1, "{kind:?} needs one visible frame");
+            let line = &lines[0];
+            // Mutter may maximize either companion on a small display.
+            // Its frame should only be drawn after returning to windowed mode.
+            if window.is_maximized() {
+                let maximized = gtk::Snapshot::new();
+                content.snapshot_child(line, &maximized);
+                assert!(maximized.to_node().is_none());
+                window.unmaximize();
+                for _ in 0..50 {
+                    settle_main_loop(4);
+                    if !window.is_maximized() {
+                        break;
+                    }
+                }
+                assert!(!window.is_maximized());
+                settle_main_loop(10);
+            }
+            assert!(line.is_mapped() && !line.can_target());
+            assert_eq!(
+                (line.width(), line.height()),
+                (content.width(), content.height())
+            );
+            let snapshot = gtk::Snapshot::new();
+            content.snapshot_child(line, &snapshot);
+            assert!(snapshot.to_node().is_some(), "empty outline on {kind:?}");
+            let width = f64::from(content.width());
+            for (x, cursor) in [(9.0, "nw-resize"), (width - 9.0, "ne-resize")] {
+                let corner = content.pick(x, 9.0, gtk::PickFlags::DEFAULT).unwrap();
+                assert_eq!(
+                    corner.cursor().and_then(|c| c.name()).as_deref(),
+                    Some(cursor),
+                    "{kind:?} at ({x}, 9)"
+                );
+            }
+            if kind == CompanionWindowKind::Settings {
+                let close = content
+                    .pick(width - 25.0, 21.0, gtk::PickFlags::DEFAULT)
+                    .unwrap();
+                assert!(
+                    close.is::<gtk::Button>()
+                        || close.ancestor(gtk::Button::static_type()).is_some()
+                );
+            }
+            if is_wayland_display(surface.display().type_().name()) {
+                assert!(
+                    surface.width() > content.width() && surface.height() > content.height(),
+                    "no room for {kind:?} shadow"
+                );
+                assert!(window.titlebar().is_some_and(|bar| !bar.is_visible()));
+            }
+            window.destroy();
+        }
+        parent.destroy();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn resize_handles_pick_corners_before_edges_and_preserve_nearby_controls() {
+    on_gtk_thread(|| {
+        let _stylesheet = AppStylesheet::install();
+        let window = gtk::ApplicationWindow::builder().decorated(false).build();
+        let root = gtk::Overlay::new();
+        window.add_css_class("okp-player-window");
+        root.add_css_class("okp-root");
+        root.set_child(Some(&gtk::DrawingArea::new()));
+        let close = gtk::Button::new();
+        close.set_size_request(46, 42);
+        close.set_halign(gtk::Align::End);
+        close.set_valign(gtk::Align::Start);
+        root.add_overlay(&close);
+        let settings = gtk::Button::new();
+        settings.set_size_request(40, 36);
+        settings.set_halign(gtk::Align::End);
+        settings.set_valign(gtk::Align::End);
+        root.add_overlay(&settings);
+        let handles = build_player_resize_handles(&window, &AspectResizeState::new());
+        install_resize_frame(&window, &root, &handles);
+        window.set_default_size(640, 360);
+        window.present();
+        let context = glib::MainContext::default();
+        for _ in 0..20 {
+            while context.pending() {
+                context.iteration(false);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (w, h) = (root.width(), root.height());
+        let pick = |x, y| {
+            window
+                .pick(f64::from(x), f64::from(y), gtk::PickFlags::DEFAULT)
+                .expect("a hit in the window")
+        };
+        for (x, y, cursor) in [
+            (2, 2, "nwse-resize"),
+            (w - 3, h - 3, "nwse-resize"),
+            (5, 5, "nwse-resize"),
+            (25, 25, "nwse-resize"),
+            (25, 2, "nwse-resize"),
+            (w - 6, 22, "nesw-resize"),
+            (22, h - 6, "nesw-resize"),
+            (w - 25, h - 6, "nwse-resize"),
+            (26, 9, "ns-resize"),
+            (w / 2, h - 10, "ns-resize"),
+            (9, h / 2, "ew-resize"),
+            (w - 10, h / 2, "ew-resize"),
+        ] {
+            let target = pick(x, y);
+            let name = target.cursor().and_then(|cursor| cursor.name());
+            assert_eq!(name.as_deref(), Some(cursor), "at ({x}, {y})");
+        }
+        for (x, y, button) in [(w - 23, 21, close), (w - 20, h - 18, settings)] {
+            let target = pick(x, y);
+            assert!(target == button || target.is_ancestor(&button));
+        }
+        assert!(!pick(10, 42).has_css_class("okp-resize-handle"));
+        assert!(!pick(26, 26).has_css_class("okp-resize-handle"));
+        window.destroy();
+    });
 }
 
 #[test]
@@ -8836,8 +9686,7 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
         let user_visible = Rc::new(Cell::new(false));
         let pinned = Rc::new(Cell::new(false));
         let chrome = ChromeVisibility::new();
-        // The window links the outer revealer to playback chrome. Showing
-        // controls can reveal that outer layer while the user panel stays closed.
+        // Showing playback controls must respect the closed panel's sensitivity.
         chrome.add_linked_revealer(&panel_revealer);
         set_side_panel_user_visible(
             &panel_revealer,
@@ -8873,7 +9722,8 @@ fn closed_side_panel_does_not_intercept_an_underlying_action() {
 
         chrome.show_persistently();
         settle();
-        assert!(panel_revealer.reveals_child());
+        assert!(!panel_revealer.reveals_child());
+        assert!(!panel_revealer.can_target());
         assert!(!fade_revealer.reveals_child());
         assert!(!user_visible.get());
 
@@ -8930,7 +9780,7 @@ fn a_long_saved_path_cannot_widen_the_toast_labels() {
 }
 
 /// A Continue-watching row with caller-chosen text and nothing else remarkable about it.
-fn recents_fixture_item(title: &str, location: &str) -> HistoryItem {
+pub(crate) fn recents_fixture_item(title: &str, location: &str) -> HistoryItem {
     HistoryItem {
         path: format!("/media/{title}.mkv"),
         title: title.to_owned(),
@@ -9046,6 +9896,43 @@ fn x_load_keeps_the_original_page_url_as_history_identity() {
     let rows = state.borrow().history.search("");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].source(), PlaylistItem::Url(original_url.to_owned()));
+}
+
+#[test]
+fn history_keeps_the_resolved_page_title_without_engine_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let state = Rc::new(RefCell::new(PlayerState {
+        history: history::HistoryStore::open_test(root.path().join("history.json")),
+        ..PlayerState::default()
+    }));
+    let page = "https://example.com/watch/fixture";
+
+    load_media_url(&state, format!("{page}?t=4"));
+    {
+        let mut state = state.borrow_mut();
+        state.resolved_url_title = Some("Resolved fixture".to_owned());
+        state.media_load_state = network_media::MediaLoadState::Playing;
+    }
+    history_media_loaded(&state);
+
+    // Reopening the same page without a metadata result must preserve its title.
+    load_media_url(&state, format!("{page}#t=6"));
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
+    {
+        let rows = state.borrow().history.search("");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source(), PlaylistItem::Url(page.to_owned()));
+        assert_eq!(rows[0].title, "Resolved fixture");
+    }
+
+    let other_page = "https://example.com/watch/other";
+    load_media_url(&state, other_page.to_owned());
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
+    let rows = state.borrow().history.search("other");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "other");
 }
 
 #[test]
@@ -9495,26 +10382,61 @@ fn idle_canvas_copy_stops_setting_a_floor_under_the_window() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn the_idle_footer_gives_up_its_status_text_before_its_buttons() {
+fn the_browse_top_bar_fits_narrow_windows_without_overflow() {
     on_gtk_thread(|| {
-        let (footer, _left, _icon, _label, status) = idle_footer_widgets();
-        let (min, natural, _, _) = footer.measure(gtk::Orientation::Horizontal, -1);
-
+        let _css = AppStylesheet::install();
+        let window = gtk::ApplicationWindow::builder().build();
+        let top_bar = crate::top_bar::TopBar::new(&window);
+        assert_eq!(top_bar.fold_items.len(), 5);
+        assert_eq!(top_bar.fold_items[1].0, IdlePage::Youtube);
+        for width in [381, 440, 639, 640, 960] {
+            top_bar.sync(IdlePage::Youtube, width, false);
+            assert_eq!(
+                top_bar.tab_buttons[1].1.parent().unwrap().is_visible(),
+                width >= 640
+            );
+            assert!(top_bar.tab_buttons[1].1.has_css_class("is-selected"));
+            let controls = descendants_with_class(top_bar.bar.upcast_ref(), "okp-topbar-control");
+            assert_eq!(
+                controls.len(),
+                2,
+                "one search control and one overflow menu"
+            );
+            assert!(controls.iter().all(|w| w.is_visible()));
+            assert!(controls[0].measure(gtk::Orientation::Horizontal, -1).0 > 0);
+        }
+        top_bar.sync(IdlePage::Youtube, 440, false);
+        let (min, _, _, _) = top_bar.bar.measure(gtk::Orientation::Horizontal, -1);
         assert!(
-            natural > min,
-            "the footer must still prefer its full caption at a comfortable width"
+            min <= 440,
+            "narrow top bar asks for {min}px, exceeding 440px"
         );
-        // The settings button lives at the far right of this bar, so a footer whose minimum
-        // follows its own prose is a settings button pushed past the window edge.
-        assert!(
-            min < RECENT_CARD_WIDTH,
-            "the idle footer asks for {min}px before it will compress, more than the \
-             {RECENT_CARD_WIDTH}px card the canvas above it is sized by"
-        );
-
-        // The status is the part that gives way; it is compressed, never removed.
-        assert!(status.is_visible(), "the status text stays on the bar");
-        assert_eq!(status.ellipsize(), pango::EllipsizeMode::End);
+        top_bar.chip.update(Some(crate::top_bar::ChipModel {
+            title: "A long title for a parked video",
+            position: 30.,
+            duration: 7200.,
+            paused: false,
+            audio: false,
+            poster: None,
+            texture: None,
+            sleeve: None,
+            tooltip: "Playing",
+        }));
+        window.add_css_class("okp-root");
+        window.set_child(Some(&top_bar.bar));
+        window.present();
+        for width in [381, 400, 440, 640, 900] {
+            for private in [false, true] {
+                top_bar.sync(IdlePage::Youtube, width, private);
+                settle_main_loop(4);
+                let (min, _, _, _) = top_bar.bar.measure(gtk::Orientation::Horizontal, -1);
+                assert!(
+                    min <= width,
+                    "{min}px exceeds {width}px with private={private}"
+                );
+            }
+        }
+        window.close();
     });
 }
 
@@ -9544,33 +10466,27 @@ fn queue_row_state(entry: &UpNextEntry) -> Option<okp_session::queue::QueueRowSt
 }
 
 #[test]
-fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
+fn up_next_projects_a_folder_queue_into_heading_and_one_entry_per_item() {
     use okp_session::queue::QueueRowState;
 
     let entries = up_next_entries(&folder_queue_snapshot(5000, 0));
 
-    assert_eq!(entries.len(), 5002, "card + heading + 5,000 items");
-    let UpNextEntry::Pinned { row: pinned, .. } = &entries[0] else {
-        panic!("the now-playing card leads the panel, got {:?}", entries[0]);
-    };
-    assert_eq!(pinned.title, "Clip 0000.mkv");
-    assert_eq!(pinned.state, QueueRowState::Current);
+    assert_eq!(entries.len(), 5001, "heading + 5,000 items, no card");
     assert_eq!(
-        entries[1],
+        entries[0],
         UpNextEntry::Heading("FROM THIS FOLDER · 5000".to_owned())
     );
-    assert_eq!(queue_row_state(&entries[2]), Some(QueueRowState::Current));
-    assert_eq!(queue_row_state(&entries[3]), Some(QueueRowState::Next));
-    assert_eq!(queue_row_state(&entries[4]), Some(QueueRowState::Upcoming));
-    assert_eq!(current_entry_position(&entries), Some(2));
+    assert_eq!(queue_row_state(&entries[1]), Some(QueueRowState::Current));
+    assert_eq!(queue_row_state(&entries[2]), Some(QueueRowState::Next));
+    assert_eq!(queue_row_state(&entries[3]), Some(QueueRowState::Upcoming));
+    assert_eq!(current_entry_position(&entries), Some(1));
 
-    // Activation: the playing row and the non-item rows do nothing, other rows jump.
+    // Activation: the playing row and the heading do nothing, other rows jump.
     assert!(!entries[0].is_activatable());
     assert!(!entries[1].is_activatable());
-    assert!(!entries[2].is_activatable());
-    assert!(matches!(entries[3].action(), SidePanelAction::Playlist(1)));
+    assert!(matches!(entries[2].action(), SidePanelAction::Playlist(1)));
     assert!(matches!(
-        entries[5001].action(),
+        entries[5000].action(),
         SidePanelAction::Playlist(4999)
     ));
 
@@ -9579,7 +10495,7 @@ fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
         can_move_down: first_moves_down,
         has_peers,
         ..
-    } = &entries[2]
+    } = &entries[1]
     else {
         unreachable!();
     };
@@ -9587,15 +10503,14 @@ fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
     let UpNextEntry::Item {
         can_move_down: last_moves_down,
         ..
-    } = &entries[5001]
+    } = &entries[5000]
     else {
         unreachable!();
     };
     assert!(!last_moves_down);
 
-    assert_eq!(entries[0].accessible_label(), "Clip 0000.mkv, now playing");
-    assert_eq!(entries[3].accessible_label(), "Clip 0001.mkv, next");
-    assert_eq!(entries[4].accessible_label(), "Clip 0002.mkv");
+    assert_eq!(entries[2].accessible_label(), "Clip 0001.mkv, next");
+    assert_eq!(entries[3].accessible_label(), "Clip 0002.mkv");
 }
 
 #[test]
@@ -9616,8 +10531,39 @@ fn up_next_marks_played_items_behind_the_current_one() {
         ]
         .concat()
     );
-    assert_eq!(current_entry_position(&entries), Some(6));
-    assert_eq!(entries[2].accessible_label(), "Clip 0000.mkv, played");
+    assert_eq!(current_entry_position(&entries), Some(5));
+    assert_eq!(entries[1].accessible_label(), "Clip 0000.mkv, played");
+}
+
+#[test]
+fn up_next_lists_the_playing_item_once_while_the_whole_queue_is_on_screen() {
+    use okp_session::queue::QueueRowState;
+
+    // Three films opened together: heading and three rows, the playing one by its badge.
+    let short = up_next_entries(&folder_queue_snapshot(3, 0));
+    assert_eq!(short.len(), 4, "heading + 3 items, no card: {short:?}");
+    assert!(matches!(short[0], UpNextEntry::Heading(_)));
+    assert_eq!(queue_row_state(&short[1]), Some(QueueRowState::Current));
+    assert_eq!(current_entry_position(&short), Some(1));
+    let cards = |entries: &[UpNextEntry]| {
+        entries
+            .iter()
+            .filter(|entry| matches!(entry, UpNextEntry::Pinned { .. }))
+            .count()
+    };
+    assert_eq!(cards(&short), 0);
+    // Twelve items, the ninth playing: still one row for it and no card repeating it above
+    // the list. The drawer scrolls to that row instead.
+    let long = up_next_entries(&folder_queue_snapshot(12, 8));
+    assert_eq!(cards(&long), 0, "{long:?}");
+    assert!(matches!(long[0], UpNextEntry::Heading(_)));
+    assert_eq!(long.len(), 13);
+    assert_eq!(current_entry_position(&long), Some(9));
+    let playing = long
+        .iter()
+        .filter(|entry| queue_row_state(entry) == Some(QueueRowState::Current))
+        .count();
+    assert_eq!(playing, 1);
 }
 
 #[test]
@@ -9650,22 +10596,15 @@ fn up_next_splices_only_the_rows_a_playlist_change_touches() {
         "no change, no edit"
     );
 
-    // Moving on to the next item changes the card and the old/new NOW and NEXT rows.
+    // Moving on to the next item changes only the old/new NOW and NEXT rows.
     let advanced = up_next_entries(&folder_queue_snapshot(5000, 1));
     assert_eq!(
         entry_splices(&before, &advanced),
-        vec![
-            EntrySplice {
-                position: 0,
-                removed: 1,
-                added: 0..1,
-            },
-            EntrySplice {
-                position: 2,
-                removed: 3,
-                added: 2..5,
-            },
-        ]
+        vec![EntrySplice {
+            position: 1,
+            removed: 3,
+            added: 1..4,
+        }]
     );
 
     // A grown queue updates the heading and the former last row, then appends.
@@ -9674,14 +10613,14 @@ fn up_next_splices_only_the_rows_a_playlist_change_touches() {
         entry_splices(&before, &grown),
         vec![
             EntrySplice {
-                position: 1,
+                position: 0,
                 removed: 1,
-                added: 1..2,
+                added: 0..1,
             },
             EntrySplice {
-                position: 5001,
+                position: 5000,
                 removed: 1,
-                added: 5001..5003,
+                added: 5000..5002,
             },
         ]
     );
@@ -9737,7 +10676,7 @@ fn up_next_falls_back_to_one_splice_when_changes_are_scattered() {
     assert_eq!(splices[0].position, 2);
 }
 
-fn settle_main_loop(rounds: usize) {
+pub(crate) fn settle_main_loop(rounds: usize) {
     let context = glib::MainContext::default();
     for _ in 0..rounds {
         while context.pending() {
@@ -9834,25 +10773,25 @@ fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
             "UPNEXT 5000 items: model={model_len} rows={} widgets={widgets} splice={spliced:?}",
             rows.len()
         );
-        assert_eq!(model_len, 5002);
-        assert_eq!(list.len(), 5002);
-        assert_eq!(touched, 5002);
-        // A one-row-per-item list realizes 5,002 rows and ~60,000 widgets here.
+        assert_eq!(model_len, 5001);
+        assert_eq!(list.len(), 5001);
+        assert_eq!(touched, 5001);
+        // A one-row-per-item list realizes 5,001 rows and ~60,000 widgets here.
         assert!(
             !rows.is_empty() && rows.len() <= 250,
-            "the list realized {} rows for 5,002 entries",
+            "the list realized {} rows for 5,001 entries",
             rows.len()
         );
         assert!(widgets <= 4000, "the list holds {widgets} widgets");
 
         // Scrolling to the far end binds the rows there instead of growing the list.
-        list.scroll_to(5001);
+        list.scroll_to(5000);
         settle_main_loop(20);
         let rows = up_next_rows(&list);
         assert!(rows.len() <= 250, "{} rows after scrolling", rows.len());
         assert!(
             rows.iter()
-                .any(|row| row_labels(row).contains(&"Clip 4999.mkv".to_owned())),
+                .any(|row| row_labels(row).contains(&"Clip 4999".to_owned())),
             "the last item is on screen after scrolling to it"
         );
         // GTK recycles the row nodes it scrolled away from (the card, the heading, the
@@ -9865,10 +10804,10 @@ fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
                 &["okp-now-playing-pinned-row", "is-current"]
             } else if labels
                 .iter()
-                .any(|label| label.starts_with("FROM THIS FOLDER"))
+                .any(|label| label.starts_with("From this folder"))
             {
                 &["okp-panel-heading-row"]
-            } else if shows("NOW") {
+            } else if shows("Now") {
                 &["okp-up-next-row", "is-current"]
             } else {
                 queue_rows += 1;
@@ -9910,16 +10849,17 @@ fn up_next_rows_carry_the_list_box_classes_badges_and_tooltips() {
                 .unwrap_or_else(|| panic!("no row shows {text:?}"))
         };
 
-        let card = row_with("NOW PLAYING");
-        assert!(card.has_css_class("okp-now-playing-pinned-row"));
-        assert!(card.has_css_class("is-current"));
-        assert!(!card.has_css_class("okp-up-next-row"));
-
-        let heading = row_with("FROM THIS FOLDER · 20");
+        let heading = row_with("From this folder · 20");
         assert!(heading.has_css_class("okp-panel-heading-row"));
         assert!(!heading.has_css_class("okp-up-next-row"));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.has_css_class("okp-now-playing-pinned-row")),
+            "multi-item queues list the playing item once in the queue instead of duplicating it in a pinned card"
+        );
 
-        let behind = row_with("Clip 0000.mkv");
+        let behind = row_with("Clip 0000");
         assert!(behind.has_css_class("okp-up-next-row"));
         assert!(behind.has_css_class("is-behind"));
         assert_eq!(
@@ -9930,16 +10870,16 @@ fn up_next_rows_carry_the_list_box_classes_badges_and_tooltips() {
         let now = rows
             .iter()
             .find(|row| {
-                row.has_css_class("okp-up-next-row") && row_labels(row).contains(&"NOW".to_owned())
+                row.has_css_class("okp-up-next-row") && row_labels(row).contains(&"Now".to_owned())
             })
             .expect("the playing item's row");
         assert!(now.has_css_class("is-current"));
-        assert!(row_labels(now).contains(&"Clip 0003.mkv".to_owned()));
+        assert!(row_labels(now).contains(&"Clip 0003".to_owned()));
 
-        let next = row_with("NEXT");
-        assert!(row_labels(&next).contains(&"Clip 0004.mkv".to_owned()));
+        let next = row_with("Next");
+        assert!(row_labels(&next).contains(&"Clip 0004".to_owned()));
         assert!(!next.has_css_class("is-current") && !next.has_css_class("is-behind"));
-        let upcoming = row_with("Clip 0005.mkv");
+        let upcoming = row_with("Clip 0005");
         assert!(
             row_labels(&upcoming).contains(&"6".to_owned()),
             "queue number"
@@ -10001,7 +10941,7 @@ fn up_next_keeps_its_rows_and_scroll_position_when_now_playing_moves() {
         let (window, list) = up_next_window(&state);
         list.set_entries(up_next_entries(&folder_queue_snapshot(5000, 2500)));
         let current = list.current_position().expect("a playing row");
-        assert_eq!(current, 2502);
+        assert_eq!(current, 2501);
         list.scroll_to(current);
         settle_main_loop(30);
 
@@ -10026,9 +10966,9 @@ fn up_next_keeps_its_rows_and_scroll_position_when_now_playing_moves() {
             "scroll moved from {offset} to {}",
             adjustment.value()
         );
-        assert_eq!(list.current_position(), Some(2501));
+        assert_eq!(list.current_position(), Some(2500));
         assert_eq!(
-            list.entry(2501).map(|entry| entry.accessible_label()),
+            list.entry(2500).map(|entry| entry.accessible_label()),
             Some("Clip 2499.mkv, now playing".to_owned())
         );
         window.close();
@@ -10095,7 +11035,7 @@ fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
                 .collect::<Vec<_>>()
         };
 
-        let playing = menu_actions(&row_menu("Clip 0000.mkv"));
+        let playing = menu_actions(&row_menu("Clip 0000"));
         assert_eq!(
             sensitivity(&playing),
             [
@@ -10106,7 +11046,7 @@ fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
                 ("Clear queue".to_owned(), true),
             ]
         );
-        let last = menu_actions(&row_menu("Clip 0003.mkv"));
+        let last = menu_actions(&row_menu("Clip 0003"));
         assert_eq!(
             sensitivity(&last),
             [
@@ -10164,8 +11104,8 @@ fn up_next_opened_on_a_playing_row_deep_in_the_queue_shows_rows_around_it() {
             shown.len()
         );
         assert!(
-            shown.iter().any(|labels| labels.contains(&"NOW".to_owned())
-                && labels.contains(&"Clip 2500.mkv".to_owned())),
+            shown.iter().any(|labels| labels.contains(&"Now".to_owned())
+                && labels.contains(&"Clip 2500".to_owned())),
             "the playing queue row is on screen: {shown:?}"
         );
         assert!(
@@ -10203,15 +11143,14 @@ fn up_next_enter_activates_queue_rows_but_not_the_playing_row_card_or_heading() 
             move |row: &gtk::Widget| row_labels(row).iter().any(|label| label == text)
         };
 
-        press_enter(&shows("NOW PLAYING"));
-        press_enter(&shows("FROM THIS FOLDER · 20"));
-        press_enter(&shows("NOW"));
+        press_enter(&shows("From this folder · 20"));
+        press_enter(&shows("Now"));
         assert!(activated.borrow().is_empty(), "{:?}", activated.borrow());
 
-        press_enter(&shows("NEXT"));
-        press_enter(&shows("Clip 0000.mkv"));
-        // Card, heading, then items: Clip 0004 (next) sits at 6, Clip 0000 (played) at 2.
-        assert_eq!(*activated.borrow(), vec![6, 2]);
+        press_enter(&shows("Next"));
+        press_enter(&shows("Clip 0000"));
+        // Heading, then items: Clip 0004 (next) sits at 5, Clip 0000 (played) at 1.
+        assert_eq!(*activated.borrow(), vec![5, 1]);
         let actions = activated
             .borrow()
             .iter()
@@ -10340,7 +11279,7 @@ fn up_next_rows_keep_icon_and_title_in_one_column_whatever_the_lane_shows() {
 
         let lane_shows = |text: &str| columns.iter().any(|(labels, ..)| labels[0] == text);
         assert!(
-            lane_shows("NOW") && lane_shows("NEXT") && lane_shows("6"),
+            lane_shows("Now") && lane_shows("Next") && lane_shows("6"),
             "{columns:?}"
         );
         assert!(
@@ -10531,7 +11470,7 @@ fn a_recents_card_whose_file_is_gone_says_so_instead_of_doing_nothing() {
 }
 
 /// Every descendant of `widget` (itself included) that carries `class`, in tree order.
-fn descendants_with_class(widget: &gtk::Widget, class: &str) -> Vec<gtk::Widget> {
+pub(crate) fn descendants_with_class(widget: &gtk::Widget, class: &str) -> Vec<gtk::Widget> {
     let mut found = Vec::new();
     if widget.has_css_class(class) {
         found.push(widget.clone());
@@ -10676,6 +11615,14 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
         surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
         settle_main_loop(60);
 
+        let list = descendants_with_class(surface.history_host.upcast_ref(), "okp-view-tab")
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("List"))
+            .expect("History view selector");
+        list.emit_clicked();
+        settle_main_loop(40);
+        assert!(list.has_css_class("is-selected"));
         let rows = descendants_with_class(surface.history_host.upcast_ref(), "okp-history-row");
         let described: Vec<_> = rows
             .iter()
@@ -10698,11 +11645,11 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
         );
         let gone_row = &rows[0];
         assert!(
-            descendants_with_class(gone_row, "okp-history-thumb-progress").is_empty(),
+            descendants_with_class(gone_row, "okp-media-thumb-progress").is_empty(),
             "a missing file shows no progress bar"
         );
         assert!(
-            descendants_with_class(&rows[1], "okp-history-thumb-progress").len() == 1,
+            descendants_with_class(&rows[1], "okp-media-thumb-progress").len() == 1,
             "an available file keeps its progress bar"
         );
 
@@ -10743,5 +11690,68 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
 
         window.close();
         drop(css);
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
+    on_gtk_thread(|| {
+        let window = gtk::ApplicationWindow::builder().build();
+        window.set_default_size(960, 540);
+        let top_bar = crate::top_bar::TopBar::new(&window);
+        top_bar.sync(IdlePage::Welcome, 960, false);
+        window.set_child(Some(&top_bar.bar));
+        window.present();
+        settle_main_loop(40);
+
+        let center_of = |w: &gtk::Widget| -> (f64, f64) {
+            let point = w
+                .compute_point(
+                    &top_bar.bar,
+                    &gtk::graphene::Point::new(w.width() as f32 / 2.0, w.height() as f32 / 2.0),
+                )
+                .expect("point inside top bar");
+            (f64::from(point.x()), f64::from(point.y()))
+        };
+        let bar_widget: gtk::Widget = top_bar.bar.clone().upcast();
+        for (_, tab) in &top_bar.tab_buttons {
+            let w = tab.upcast_ref::<gtk::Widget>();
+            assert!(w.is_visible() && w.width() > 0 && w.height() > 0);
+            let (x, y) = center_of(w);
+            assert!(
+                window_drag_point_is_interactive(&bar_widget, x, y),
+                "interactive widget must not start window drag: {w:?}"
+            );
+        }
+        for w in [
+            top_bar.command.entry.upcast_ref::<gtk::Widget>(),
+            top_bar.more.button.upcast_ref::<gtk::Widget>(),
+        ] {
+            assert!(w.is_visible() && w.width() > 0 && w.height() > 0);
+            let (x, y) = center_of(w);
+            assert!(
+                window_drag_point_is_interactive(&bar_widget, x, y),
+                "interactive widget must not start window drag: {w:?}"
+            );
+        }
+        // Empty center space between tabs and command field must allow window drag.
+        let last_tab = top_bar
+            .tab_buttons
+            .last()
+            .unwrap()
+            .1
+            .compute_bounds(&top_bar.bar)
+            .unwrap();
+        let cmd = top_bar.command.slot.compute_bounds(&top_bar.bar).unwrap();
+        let gap_start = last_tab.x() + last_tab.width();
+        assert!(cmd.x() > gap_start);
+        assert!(!window_drag_point_is_interactive(
+            &bar_widget,
+            f64::from((gap_start + cmd.x()) / 2.0),
+            f64::from(top_bar.bar.height()) * 0.5,
+        ));
+
+        window.close();
     });
 }

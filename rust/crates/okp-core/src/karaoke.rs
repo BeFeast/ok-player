@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 
 use crate::lrc::{self, LrcDocument};
 
+mod upload;
+
 /// Instrumental ("karaoke") stem name in the service's artifact allowlist.
 pub const INSTRUMENTAL_ARTIFACT: &str = "karaoke.mp3";
 /// Isolated vocals stem name.
@@ -36,6 +38,10 @@ pub const INSTRUMENTAL_TRACK_TITLE: &str = "Karaoke instrumental";
 pub const VOCALS_TRACK_TITLE: &str = "Karaoke vocals";
 /// Largest vocal blend level, in percent of the vocals stem's own loudness.
 pub const MAX_VOCAL_LEVEL: u8 = 100;
+/// Vocal blend level for the Solo preset (pure instrumental).
+pub const SOLO_VOCAL_LEVEL: u8 = 0;
+/// Vocal blend level for the Duet preset (instrumental with audible guide vocals).
+pub const DUET_VOCAL_LEVEL: u8 = 35;
 /// User agent for every request to the service.
 pub const KARAOKE_USER_AGENT: &str = "OK Player karaoke";
 /// How often a running job's status is polled.
@@ -531,13 +537,40 @@ impl LiveEvents {
     }
 }
 
+// A signal can interrupt a healthy socket, even partway through a frame. Keep
+// the same WebSocket and the original wait budget so cancellation stays prompt.
+fn read_live_message(
+    wait: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut read: impl FnMut(Duration) -> tungstenite::Result<tungstenite::Message>,
+) -> tungstenite::Result<tungstenite::Message> {
+    let mut remaining = wait.max(Duration::from_millis(1));
+    loop {
+        match read(remaining) {
+            Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::Interrupted => {
+                remaining = wait.saturating_sub(elapsed());
+                if remaining.is_zero() {
+                    return Err(io::Error::from(ErrorKind::TimedOut).into());
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 impl KaraokeEventStream for LiveEvents {
     fn next_text(&mut self, wait: Duration) -> Result<Option<String>, TransportError> {
         use tungstenite::{Error, Message};
-        self.tcp()
-            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
-            .map_err(|error| TransportError::Network(error.to_string()))?;
-        match self.socket.read() {
+        let started = Instant::now();
+        let message = read_live_message(
+            wait,
+            || started.elapsed(),
+            |remaining| {
+                self.tcp().set_read_timeout(Some(remaining))?;
+                self.socket.read()
+            },
+        );
+        match message {
             Ok(Message::Text(text)) => Ok(Some(text.as_str().to_owned())),
             // Not part of the service's vocabulary: the caller treats it as a mismatch.
             Ok(Message::Binary(_)) => Ok(Some(String::new())),
@@ -824,6 +857,7 @@ pub fn parse_job(body: &[u8]) -> Result<KaraokeJob, KaraokeFailure> {
 /// Progress of a running job, reported to the session as it happens.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KaraokeProgress {
+    PreparingAudio,
     Uploading {
         sent: u64,
         total: u64,
@@ -851,6 +885,7 @@ pub enum KaraokeFailure {
     Unreachable(String),
     Unauthorized,
     TooLarge,
+    Preparation(&'static str),
     JobFailed(String),
     Protocol(String),
     Io(String),
@@ -870,6 +905,7 @@ impl KaraokeFailure {
             Self::Unreachable(_) => "Karaoke service is unreachable",
             Self::Unauthorized => "Karaoke service refused access",
             Self::TooLarge => "This file is too large for the karaoke service",
+            Self::Preparation(message) => message,
             Self::JobFailed(_) => "Karaoke job failed",
             Self::Protocol(_) => "Karaoke service sent an unexpected reply",
             Self::Io(_) => "Could not save the karaoke tracks",
@@ -892,7 +928,11 @@ impl KaraokeFailure {
             | Self::JobFailed(detail)
             | Self::Protocol(detail)
             | Self::Io(detail) => (!detail.is_empty()).then(|| detail.clone()),
-            Self::CacheMiss | Self::TooLarge | Self::TimedOut | Self::Cancelled => None,
+            Self::CacheMiss
+            | Self::TooLarge
+            | Self::Preparation(_)
+            | Self::TimedOut
+            | Self::Cancelled => None,
         }
     }
 }
@@ -1153,16 +1193,18 @@ pub fn run_job(
     }
     let token = request.config.token.as_deref();
 
-    let uploaded = transport
-        .upload(
-            &format!("{base}/jobs/upload"),
-            token,
-            request.media,
-            request.title,
-            &|sent, total| progress(KaraokeProgress::Uploading { sent, total }),
-            cancel,
-        )
-        .map_err(transport_failure)?;
+    let uploaded = upload::send(request.media, cancel, progress, |file| {
+        transport
+            .upload(
+                &format!("{base}/jobs/upload"),
+                token,
+                file,
+                request.title,
+                &|sent, total| progress(KaraokeProgress::Uploading { sent, total }),
+                cancel,
+            )
+            .map_err(transport_failure)
+    })?;
     if !(200..300).contains(&uploaded.status) {
         return Err(http_failure(uploaded.status, &uploaded.body));
     }
@@ -1478,6 +1520,9 @@ mod tests {
     #[derive(Default)]
     struct Stub {
         upload: Mutex<Option<Result<KaraokeResponse, TransportError>>>,
+        upload_limit: Option<u64>,
+        uploads: Mutex<Vec<PathBuf>>,
+        capture: Option<PathBuf>,
         requests: Mutex<VecDeque<Result<KaraokeResponse, TransportError>>>,
         downloads: Mutex<Vec<(String, u16, Vec<u8>)>>,
         log: Mutex<Vec<String>>,
@@ -1539,7 +1584,7 @@ mod tests {
             &self,
             url: &str,
             token: Option<&str>,
-            _file: &Path,
+            file: &Path,
             title: Option<&str>,
             progress: &dyn Fn(u64, u64),
             _cancel: &AtomicBool,
@@ -1551,6 +1596,15 @@ mod tests {
             ));
             progress(50, 100);
             progress(100, 100);
+            self.uploads.lock().unwrap().push(file.to_owned());
+            if let Some(limit) = self.upload_limit
+                && file.metadata().unwrap().len() > limit
+            {
+                return reply(413, "");
+            }
+            if let Some(capture) = &self.capture {
+                fs::copy(file, capture).unwrap();
+            }
             if let Some(flag) = self.cancel_after_upload {
                 flag.store(true, Ordering::Release);
             }
@@ -1619,6 +1673,8 @@ mod tests {
     fn config() -> KaraokeServiceConfig {
         KaraokeServiceConfig::new(Some(" http://127.0.0.1:9/ "), Some(" secret "))
     }
+
+    mod compact_upload;
 
     #[test]
     fn service_url_normalization() {
@@ -2212,6 +2268,48 @@ mod tests {
             "cancel returned promptly"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn live_read_resumes_after_interruption_but_propagates_a_reset() {
+        use tungstenite::Message;
+
+        let mut reads = [
+            Err(io::Error::from(ErrorKind::Interrupted).into()),
+            Ok(Message::text("heartbeat")),
+            Err(io::Error::from(ErrorKind::ConnectionReset).into()),
+        ]
+        .into_iter();
+        let wait = Duration::from_millis(150);
+        let elapsed = || Duration::from_millis(40);
+        let mut receive = |_| reads.next().expect("unexpected extra read");
+        assert_eq!(
+            read_live_message(wait, elapsed, &mut receive).unwrap(),
+            Message::text("heartbeat")
+        );
+        assert!(matches!(
+            read_live_message(wait, elapsed, receive),
+            Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::ConnectionReset
+        ));
+    }
+
+    #[test]
+    fn interrupted_live_reads_share_the_original_deadline() {
+        let mut elapsed_ms = [40, 120, 150].into_iter();
+        let mut waits = Vec::new();
+        let result = read_live_message(
+            Duration::from_millis(150),
+            || Duration::from_millis(elapsed_ms.next().expect("read after deadline")),
+            |remaining| {
+                waits.push(remaining.as_millis());
+                Err(io::Error::from(ErrorKind::Interrupted).into())
+            },
+        );
+        assert_eq!(waits, [150, 110, 30]);
+        assert!(matches!(
+            result,
+            Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::TimedOut
+        ));
     }
 
     #[test]

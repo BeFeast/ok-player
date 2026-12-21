@@ -40,6 +40,7 @@ impl Store {
                 | Event::LyricsChanged {}
                 | Event::KaraokeChanged {}
                 | Event::ReplayCacheChanged {}
+                | Event::ChapterFramesChanged {}
                 | Event::AudioSettingsChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }
@@ -47,7 +48,10 @@ impl Store {
                 | Event::SubtitlesChanged {}
                 | Event::VideoSettingsChanged {}
                 | Event::ClipExportChanged {}
-                | Event::SaveVideo { .. } => {}
+                | Event::SaveVideo { .. }
+                | Event::YoutubeAccess { .. }
+                | Event::UrlOpenProgress { .. }
+                | Event::UrlOpenPreviewChanged {} => {}
             }
         }
     }

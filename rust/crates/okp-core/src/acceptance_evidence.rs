@@ -79,7 +79,7 @@ pub const REQUIRED_LIVE_CHECKS: &[&str] = &[
     "desktop-portal",
     "wayland-compositor-fullscreen",
     "wayland-double-click-fullscreen",
-    "wayland-always-on-top-unavailable",
+    "wayland-always-on-top-menu",
     "keyboard-focus-navigation",
 ];
 
@@ -97,7 +97,7 @@ pub const AUTOMATABLE_LIVE_CHECKS: &[&str] = &[
     "desktop-portal",
     "wayland-compositor-fullscreen",
     "wayland-double-click-fullscreen",
-    "wayland-always-on-top-unavailable",
+    "wayland-always-on-top-menu",
     "keyboard-focus-navigation",
 ];
 
@@ -254,12 +254,24 @@ impl FlatpakBetaArtifact {
     }
 }
 
-/// Source identity embedded in the packaged mapped-window renderer evidence.
-/// Other renderer metrics remain collector-owned, while this shared contract
-/// prevents an uploaded result from being detached from its artifact and PR.
+/// Decoder diagnostic marker counts observed from the no-DRI smoke session log.
+/// Runtime notices are permitted (and recorded); any fatal decoder verdict fails
+/// the evidence contract.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct FlatpakSoftwareRendererDecoderMarkers {
+    pub notice_count: u64,
+    pub fatal_count: u64,
+    pub status: String,
+}
+
+/// Source identity and decoder-marker verdict embedded in the packaged
+/// mapped-window renderer evidence. Other renderer metrics remain
+/// collector-owned, while this shared contract prevents an uploaded result from
+/// being detached from its artifact/PR or passing after a fatal decoder verdict.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct FlatpakSoftwareRendererEvidence {
     pub source_commit: String,
+    pub decoder_markers: FlatpakSoftwareRendererDecoderMarkers,
 }
 
 impl FlatpakSoftwareRendererEvidence {
@@ -290,6 +302,18 @@ impl FlatpakSoftwareRendererEvidence {
                 "Flatpak software renderer source_commit does not match the current pull request head"
                     .to_owned(),
             );
+        }
+        if self.decoder_markers.fatal_count > 0 {
+            errors.push(format!(
+                "Flatpak software renderer recorded {} fatal decoder marker(s)",
+                self.decoder_markers.fatal_count
+            ));
+        }
+        if self.decoder_markers.status != "pass" {
+            errors.push(format!(
+                "Flatpak software renderer decoder_markers status must be 'pass', got '{}'",
+                self.decoder_markers.status
+            ));
         }
 
         if errors.is_empty() {
@@ -2197,6 +2221,11 @@ mod tests {
         let artifact = flatpak_artifact();
         let evidence = FlatpakSoftwareRendererEvidence {
             source_commit: artifact.source_commit.clone(),
+            decoder_markers: FlatpakSoftwareRendererDecoderMarkers {
+                notice_count: 0,
+                fatal_count: 0,
+                status: "pass".to_owned(),
+            },
         };
 
         assert_eq!(
@@ -2206,10 +2235,55 @@ mod tests {
     }
 
     #[test]
+    fn flatpak_software_renderer_evidence_allows_runtime_notices_without_fatals() {
+        let artifact = flatpak_artifact();
+        let evidence = FlatpakSoftwareRendererEvidence {
+            source_commit: artifact.source_commit.clone(),
+            decoder_markers: FlatpakSoftwareRendererDecoderMarkers {
+                notice_count: 2,
+                fatal_count: 0,
+                status: "pass".to_owned(),
+            },
+        };
+
+        assert_eq!(
+            evidence.validate_source_binding(&artifact, &artifact.source_commit),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn flatpak_software_renderer_evidence_rejects_fatal_decoder_markers() {
+        let artifact = flatpak_artifact();
+        let evidence = FlatpakSoftwareRendererEvidence {
+            source_commit: artifact.source_commit.clone(),
+            decoder_markers: FlatpakSoftwareRendererDecoderMarkers {
+                notice_count: 1,
+                fatal_count: 1,
+                status: "pass".to_owned(),
+            },
+        };
+
+        let errors = evidence
+            .validate_source_binding(&artifact, &artifact.source_commit)
+            .unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("recorded 1 fatal decoder marker(s)"))
+        );
+    }
+
+    #[test]
     fn flatpak_software_renderer_evidence_rejects_detached_or_short_sources() {
         let artifact = flatpak_artifact();
         let evidence = FlatpakSoftwareRendererEvidence {
             source_commit: "short".to_owned(),
+            decoder_markers: FlatpakSoftwareRendererDecoderMarkers {
+                notice_count: 0,
+                fatal_count: 0,
+                status: "pass".to_owned(),
+            },
         };
 
         let errors = evidence
@@ -2463,13 +2537,13 @@ mod tests {
         );
         assert_eq!(fullscreen.level, EvidenceLevel::XvfbRender);
 
-        let unavailable = manifest
+        let pin_menu = manifest
             .rows
             .iter()
-            .find(|row| row.state == "wayland-always-on-top-unavailable")
+            .find(|row| row.state == "wayland-always-on-top-menu")
             .expect("Wayland always-on-top row");
-        assert_eq!(unavailable.level, EvidenceLevel::GnomeWaylandOperator);
-        assert_eq!(unavailable.operator_status, EvidenceStatus::NotRun);
+        assert_eq!(pin_menu.level, EvidenceLevel::GnomeWaylandOperator);
+        assert_eq!(pin_menu.operator_status, EvidenceStatus::NotRun);
 
         // The repeated double-click fullscreen toggle (issue #330) is live GNOME/
         // Wayland behavior: deterministic tests and Xvfb cannot attest that 20

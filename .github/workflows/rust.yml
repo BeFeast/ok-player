@@ -24,6 +24,11 @@ jobs:
   rust:
     name: Rust workspace (Linux)
     runs-on: ubuntu-latest
+    env:
+      # The smokes launch the player many times with fresh profiles: keep it
+      # from downloading its own yt-dlp and Deno on each launch. The Open URL
+      # smoke turns the copy on with a local release for its own case (#1230).
+      OKP_MANAGED_TOOLS: "off"
     steps:
       # Full history: the source-text-only test check compares the allowlist
       # against its state on the base commit to prove the allowlist only shrank.
@@ -64,6 +69,9 @@ jobs:
           python3 scripts/check-source-grep-tests.py --root .
           ${{ github.event_name == 'pull_request' && '--require-base-ref' || '' }}
 
+      - name: Source-grep detector tests
+        run: python3 -B scripts/tests/check-source-grep-tests.Tests.py
+
       - name: Browser extension and native host tests
         env:
           PYTHONDONTWRITEBYTECODE: 1
@@ -87,6 +95,9 @@ jobs:
 
       - name: Linux window regression smoke runner policy tests
         run: ./scripts/tests/linux-window-regression-smokes.Tests.sh
+
+      - name: Painted-window capture wait recovers only from a late first paint
+        run: ./scripts/tests/x11-painted-window-wait.Tests.sh
 
       - name: Linux package version scheme tests
         run: ./scripts/tests/linux-package-version.Tests.sh

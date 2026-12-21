@@ -1,0 +1,500 @@
+//! A saved playlist owns identities, never live stream addresses. Only an
+//! explicit Play resolves visible IDs. Reopen the exact original on each
+//! decoder request, even after a pause, seek to another row, or repeat.
+use super::*;
+use crate::jellyfin::{Jellyfin, field, posters};
+use crate::playlist_library::{PlaylistEntry, PlaylistSource};
+use serde::Deserialize;
+use std::collections::HashSet;
+
+const PAGE: usize = 64;
+const MAX_ENTRIES: usize = 10_000;
+
+#[derive(Clone)]
+pub(super) struct Pin {
+    item: Uuid,
+    edition: String,
+    title: String,
+}
+
+impl Pin {
+    pub(super) fn new(item: Uuid, edition: &str, title: &str) -> Self {
+        Self {
+            item,
+            edition: edition.to_owned(),
+            title: title
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(300)
+                .collect(),
+        }
+    }
+
+    fn entry(&self, profile: &str) -> Result<PlaylistEntry, Failure> {
+        let source = PlaylistSource::Jellyfin {
+            profile: profile.to_owned(),
+            item: self.item,
+            edition: self.edition.clone(),
+        };
+        if !source.valid() {
+            return Err(Failure::InvalidRequest);
+        }
+        Ok(PlaylistEntry {
+            label: self.title.clone(),
+            source,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::jellyfin) struct Album {
+    root: Uuid,
+    parent: Uuid,
+    tracks: Vec<Uuid>,
+}
+
+/// The IDs in a saved file are untrusted. Use the same authenticated batched
+/// lookup and membership policy as History. Never follow a server-provided URL.
+fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, Failure> {
+    let policy = server.visibility()?;
+    if ids.iter().any(|id| !policy.not_denied(*id)) {
+        return Err(Failure::Denied);
+    }
+    let mut seen = HashSet::new();
+    let ids: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+    let mut result = HashMap::new();
+    for chunk in ids.chunks(PAGE) {
+        let keys = chunk
+            .iter()
+            .map(|id| id.simple().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let reply = server.get(
+            "/Items",
+            &[
+                ("ids", &keys),
+                ("enableUserData", "false"),
+                ("fields", "MediaSources,Genres,Tags,CustomRating"),
+                ("collapseBoxSetItems", "false"),
+                ("limit", &PAGE.to_string()),
+            ],
+        )?;
+        let mut rows = reply["Items"]
+            .as_array()
+            .filter(|rows| rows.len() <= PAGE)
+            .ok_or(Failure::InvalidReply)?
+            .clone();
+        policy.prepare(server, &rows)?;
+        for mut row in rows.drain(..) {
+            let id = Uuid::parse_str(field(&row, "Id")?).map_err(|_| Failure::InvalidReply)?;
+            if !chunk.contains(&id) || !policy.permits(&row) || row["IsFolder"] == true {
+                return Err(Failure::Denied);
+            }
+            if !policy.permits_poster(&row) {
+                row["ImageTags"] = Value::Null;
+                row["BackdropImageTags"] = Value::Null;
+            }
+            if result.insert(id, row).is_some() {
+                return Err(Failure::InvalidReply);
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn versions(row: &Value) -> Result<&[Value], Failure> {
+    row["MediaSources"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or(Failure::NoDirectPlay)
+}
+
+/// Resolve pins for the actual edited album order, or the session's existing
+/// Jellyfin rows followed by the server's separate Play Next tail.
+pub(in crate::jellyfin) fn capture(
+    client: &Jellyfin,
+    server: &Arc<Server>,
+    streams: Vec<String>,
+    album: Option<Album>,
+) -> Result<Value, Failure> {
+    let policy = server.visibility()?;
+    let profile = &client
+        .viewing
+        .playlist_profile(&policy)
+        .ok_or(Failure::InvalidRequest)?;
+    let mut entries = Vec::new();
+    if let Some(album) = album {
+        if !streams.is_empty() || !(1..=MAX_ENTRIES).contains(&album.tracks.len()) {
+            return Err(Failure::InvalidRequest);
+        }
+        let allowed = client
+            .catalogue
+            .music_tracks(album.root, album.parent)?
+            .into_iter()
+            .filter_map(|row| Uuid::parse_str(row["id"].as_str()?).ok())
+            .collect::<HashSet<_>>();
+        if !album.tracks.iter().all(|id| allowed.contains(id)) {
+            return Err(Failure::InvalidRequest);
+        }
+        let rows = visible_rows(server, &album.tracks)?;
+        for item in album.tracks {
+            let row = rows.get(&item).ok_or(Failure::Unavailable)?;
+            let [original] = versions(row)? else {
+                return Err(Failure::NoDirectPlay);
+            };
+            if row["Type"] != "Audio" {
+                return Err(Failure::NoDirectPlay);
+            }
+            let edition = file_source_id(original).ok_or(Failure::NoDirectPlay)?;
+            entries.push(Pin::new(item, edition, field(row, "Name")?).entry(profile)?);
+        }
+    } else {
+        if streams.len() + client.queue.entries().len() > MAX_ENTRIES {
+            return Err(Failure::InvalidRequest);
+        }
+        for location in streams {
+            let pin = client
+                .handoff
+                .as_ref()
+                .filter(|active| active.0 == location)
+                .and_then(|active| active.1.clone())
+                .or_else(|| {
+                    ticket(&location)
+                        .filter(|t| t.state != State::Unavailable)
+                        .filter(|t| t.server.ptr_eq(&Arc::downgrade(server)))
+                        .map(|t| t.pin)
+                })
+                .ok_or(Failure::InvalidRequest)?;
+            entries.push(pin.entry(profile)?);
+        }
+        for entry in client.queue.entries() {
+            let item = Uuid::parse_str(&entry.id).map_err(|_| Failure::InvalidRequest)?;
+            entries
+                .push(Pin::new(item, &entry.version, field(&entry.row, "title")?).entry(profile)?);
+        }
+    }
+    Ok(json!({"playlistEntries":entries}))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Ready,
+    Unavailable,
+    Restored,
+}
+
+#[derive(Clone)]
+struct Ticket {
+    pin: Pin,
+    artwork: Option<Arc<Value>>,
+    music: bool,
+    state: State,
+    server: Weak<Server>,
+    scope: Weak<()>,
+}
+
+fn registry() -> MutexGuard<'static, HashMap<String, Ticket>> {
+    static MAP: LazyLock<Mutex<HashMap<String, Ticket>>> = LazyLock::new(Mutex::default);
+    MAP.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn ticket(location: &str) -> Option<Ticket> {
+    let ticket = registry().get(location).cloned()?;
+    (ticket.scope.strong_count() > 0 && !ticket.server.upgrade()?.stopped()).then_some(ticket)
+}
+
+pub fn is_saved_playlist_stream(location: &str) -> bool {
+    is_direct_play(location) && ticket(location).is_some()
+}
+
+/// Only a live, unresolved occurrence may be skipped by automatic advance.
+pub fn is_unavailable_playlist_stream(location: &str) -> bool {
+    is_direct_play(location) && ticket(location).is_some_and(|t| t.state == State::Unavailable)
+}
+
+pub(super) fn title(location: &str) -> Option<String> {
+    ticket(location)
+        .filter(|entry| entry.state != State::Unavailable)
+        .map(|entry| entry.pin.title)
+}
+
+pub(super) fn is_music(location: &str) -> bool {
+    ticket(location).is_some_and(|entry| entry.music)
+}
+
+struct Match<'a> {
+    title: &'a str,
+    music: bool,
+    suffix: String,
+}
+
+/// Only a well-formed omission is retryable. An explicitly denied row,
+/// unsupported original or malformed reply still rejects the entire request.
+fn resolve<'a>(row: Option<&'a Value>, edition: &str) -> Result<Option<Match<'a>>, Failure> {
+    let Some(row) = row else { return Ok(None) };
+    let title = field(row, "Name")?;
+    let music = match row["Type"].as_str() {
+        Some("Audio") => true,
+        Some("Movie" | "Episode" | "Video" | "MusicVideo") => false,
+        _ => return Err(Failure::NoDirectPlay),
+    };
+    let versions = versions(row)?;
+    if music && versions.len() > 1 {
+        return Err(Failure::NoDirectPlay);
+    }
+    let mut selected = None;
+    for source in versions {
+        let id = field(source, "Id")?;
+        field(source, "Protocol")?;
+        let container = field(source, "Container")?;
+        if !valid_media_source_id(id) {
+            return Err(Failure::InvalidReply);
+        }
+        if id == edition {
+            if selected.is_some() || file_source_id(source).is_none() {
+                return Err(Failure::NoDirectPlay);
+            }
+            selected = Some(container);
+        }
+    }
+    let Some(container) = selected else {
+        return Ok(None);
+    };
+    let suffix = if music {
+        format!(
+            "Music.{}",
+            music::container(container).ok_or(Failure::NoDirectPlay)?
+        )
+    } else {
+        format!(
+            "Jellyfin.{}",
+            canonical_container(container).ok_or(Failure::NoDirectPlay)?
+        )
+    };
+    Ok(Some(Match {
+        title,
+        music,
+        suffix,
+    }))
+}
+
+// Keep only image version digests from the authorized row. A playlist may
+// start before any browser catalogue has been populated.
+fn video_artwork(row: Option<&Value>) -> Option<Arc<Value>> {
+    let mut tags = json!({});
+    posters::project_artwork(row?, &mut tags);
+    (tags["artwork"] == true).then(|| Arc::new(tags))
+}
+
+struct Batch {
+    id: Uuid,
+    scope: Arc<()>,
+    streams: Vec<String>,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let mut map = registry();
+        for location in &self.streams {
+            map.remove(location);
+        }
+    }
+}
+
+/// Keep the playing batch valid until the session accepts a replacement.
+/// Sign-out, visibility and private-mode transitions discard both batches.
+#[derive(Default)]
+pub(in crate::jellyfin) struct Playlists {
+    current: Option<Batch>,
+    staged: Option<Batch>,
+}
+
+impl Playlists {
+    pub(in crate::jellyfin) fn prepare(
+        &mut self,
+        server: &Arc<Server>,
+        profile: &str,
+        sources: Vec<PlaylistSource>,
+    ) -> Result<Value, Failure> {
+        if !(1..=MAX_ENTRIES).contains(&sources.len()) {
+            return Err(Failure::InvalidRequest);
+        }
+        let mut pins = Vec::with_capacity(sources.len());
+        for source in &sources {
+            let PlaylistSource::Jellyfin {
+                profile: owner,
+                item,
+                edition,
+            } = source
+            else {
+                return Err(Failure::InvalidRequest);
+            };
+            if owner != profile || !source.valid() {
+                return Err(Failure::InvalidRequest);
+            }
+            pins.push((*item, edition));
+        }
+        let rows = visible_rows(server, &pins.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
+        let mut batch = Batch {
+            id: Uuid::new_v4(),
+            scope: Arc::new(()),
+            streams: Vec::new(),
+        };
+        let mut artwork = HashMap::new();
+        for (item, edition) in pins {
+            let (title, music, suffix, state) = match resolve(rows.get(&item), edition)? {
+                Some(m) => (m.title, m.music, m.suffix, State::Ready),
+                None => ("", false, "Unavailable".to_owned(), State::Unavailable),
+            };
+            let location = format!("{PREFIX}{}/{suffix}", Uuid::new_v4().simple());
+            let ticket = Ticket {
+                pin: Pin::new(item, edition, title),
+                artwork: if state == State::Ready && !music {
+                    artwork
+                        .entry(item)
+                        .or_insert_with(|| video_artwork(rows.get(&item)))
+                        .clone()
+                } else {
+                    None
+                },
+                music,
+                state,
+                server: Arc::downgrade(server),
+                scope: Arc::downgrade(&batch.scope),
+            };
+            registry().insert(location.clone(), ticket);
+            batch.streams.push(location);
+        }
+        let reply = json!({"playlistBatch":batch.id,"playlistStreams":batch.streams});
+        self.staged = Some(batch);
+        Ok(reply)
+    }
+
+    // A row in a saved file is not an artwork grant. Match this batch,
+    // account and exact live decoder occurrence, including on cache hits.
+    fn current_artwork(&self, server: &Arc<Server>, location: &str) -> Option<(Uuid, Arc<Value>)> {
+        let batch = self.current.as_ref()?;
+        let entry = ticket(location)?;
+        let (reader, item) = subtitles::subtitle_source(location)?;
+        if !entry.scope.ptr_eq(&Arc::downgrade(&batch.scope))
+            || !entry.server.ptr_eq(&Arc::downgrade(server))
+            || !Arc::ptr_eq(&reader, server)
+            || item != entry.pin.item
+            || entry.music
+            || entry.state == State::Unavailable
+        {
+            return None;
+        }
+        Some((item, entry.artwork?))
+    }
+
+    pub(in crate::jellyfin) fn thumbnail(
+        &self,
+        server: &Arc<Server>,
+        location: &str,
+        cache: Option<&posters::Cache>,
+    ) -> Result<Option<String>, Failure> {
+        let Some((item, tags)) = self.current_artwork(server, location) else {
+            return Ok(None);
+        };
+        let image = posters::video_thumbnail(server, &item.simple().to_string(), &tags, cache)?;
+        Ok(image.filter(|_| {
+            self.current_artwork(server, location)
+                .is_some_and(|(_, current)| Arc::ptr_eq(&tags, &current))
+        }))
+    }
+
+    pub(in crate::jellyfin) fn activate(&mut self, id: Uuid) -> Result<Value, Failure> {
+        if self.staged.as_ref().is_none_or(|b| b.id != id) {
+            return Err(Failure::InvalidRequest);
+        }
+        self.current = self.staged.take();
+        Ok(json!({}))
+    }
+}
+
+impl Ticket {
+    /// Keep the row and its exact pin, but grant nothing and show no title
+    /// until an explicit Retry proves membership and the edition again.
+    fn withdraw(&mut self) {
+        self.state = State::Unavailable;
+        self.pin.title.clear();
+        self.artwork = None;
+        self.music = false;
+    }
+}
+
+/// Runs on the decoder worker. Reuse Direct Play's exact PlaybackInfo,
+/// stream and range checks, without creating viewing/reporting grants.
+pub(super) fn open(location: &str) -> Option<Pending> {
+    let opened = reopen(location);
+    if opened.is_none() {
+        // The server may drop an item or only its pinned edition after Play.
+        // Mark the row unavailable so automatic advance skips it instead of
+        // stopping the queue, and Retry rechecks access from scratch.
+        if let Some(entry) = registry().get_mut(location) {
+            entry.withdraw();
+        }
+    }
+    opened
+}
+
+fn reopen(location: &str) -> Option<Pending> {
+    let mut ticket = ticket(location)?;
+    let server = ticket.server.upgrade()?;
+    if ticket.state != State::Ready {
+        // The placeholder grants no access. Even after a successful retry,
+        // prove membership and the exact edition again on the next open.
+        if ticket.state == State::Restored {
+            registry().get_mut(location)?.withdraw();
+        }
+        let item = ticket.pin.item;
+        let rows = visible_rows(&server, &[item]).ok()?;
+        let found = resolve(rows.get(&item), &ticket.pin.edition).ok()??;
+        if ticket.scope.strong_count() == 0 || server.stopped() {
+            return None;
+        }
+        ticket.pin = Pin::new(item, &ticket.pin.edition, found.title);
+        ticket.music = found.music;
+        ticket.artwork = if found.music {
+            None
+        } else {
+            video_artwork(rows.get(&item))
+        };
+    }
+    let pin = &ticket.pin;
+    let row = json!({"title":pin.title});
+    let mut music = Music::default();
+    let mut handoff = None;
+    let reply = if ticket.music {
+        music
+            .prepare(&server, pin.item, &row, Some(&pin.edition))
+            .ok()?
+    } else {
+        prepare(
+            &server,
+            &pin.item.simple().to_string(),
+            &row,
+            Some(&pin.edition),
+            None,
+            &mut handoff,
+            &mut Default::default(),
+        )
+        .ok()?
+    };
+    let mut entry = pending().remove(reply["stream"].as_str()?)?;
+    if entry.source.version != pin.edition || ticket.scope.strong_count() == 0 || server.stopped() {
+        return None;
+    }
+    if ticket.state != State::Ready {
+        ticket.state = State::Restored;
+        *registry().get_mut(location)? = ticket.clone();
+    }
+    entry.source.grant = if ticket.music {
+        Grant::Music(ticket.scope)
+    } else {
+        Grant::SavedVideo(ticket.scope)
+    };
+    Some(entry)
+}

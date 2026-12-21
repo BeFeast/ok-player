@@ -1,16 +1,19 @@
 import AppKit
 import SwiftUI
 
-/// The idle Welcome and History surfaces, both bound to
+/// The in-window Continue and History surfaces, both bound to
 /// the session's history (docs/session-abi.md, "Watch history"). The app tells it
 /// when the welcome view is due and hands it every drained batch; the session's
 /// `history.changed` and `history.private_session` events refresh whichever of the
 /// two is on screen.
-final class HistoryIntegration: NSObject, NSWindowDelegate {
+final class HistoryIntegration: NSObject {
     let welcome: ContinueWatchingModel
     let page: HistoryPageModel
     /// The Welcome view's hosting view, hidden until `setWelcomeShown(true)`.
     let welcomeView = NSView()
+    private var bottom: NSLayoutConstraint?
+    private var episodeHeight: CGFloat = 0
+    private var musicHeight: CGFloat = 0
     let firstRun = WelcomeFirstRun()
     let shelfView: NSView
     let historyPane: NSView
@@ -20,31 +23,29 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
     private(set) var showsInlineHistory = false
     private(set) var shelfBounds: [String: HistoryControl] = [:]
     private(set) var pageBounds: [String: HistoryControl] = [:]
-    var onInlineHistoryChanged: (Bool) -> Void = { _ in }
+    var onNavigate: ((PlayerSection) -> Void)?
     var onHistoryCleared: () -> Void = {}
     var onToast: (String) -> Void = { _ in }
     private(set) var activeAlert: NSAlert?
-    private var historyWindow: NSWindow?
-    /// The History window, once made.
-    var window: NSWindow? { historyWindow }
-
     /// `open` opens a source with that `resume_from`, `openFile` runs the Open panel,
     /// and `reveal` shows a local file in Finder.
     init(session: HistorySessionLink, open: @escaping (MediaSource, Double?) -> Void,
          openFile: @escaping () -> Void,
          openURL: @escaping () -> Void = {},
          openSettings: @escaping () -> Void = {},
+         chrome: BrowserChrome? = nil,
          posters: HistoryPosters = HistoryPosters(),
          pageSize: UInt32 = 24,
          reveal: @escaping (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }) {
         let welcome = ContinueWatchingModel(session: session, open: open)
+        chrome?.welcome = welcome
         self.welcome = welcome
         self.posters = posters
         let page = HistoryPageModel(session: session, open: open, reveal: reveal, pageSize: pageSize)
         self.page = page
         let hosts = MainActor.assumeIsolated {
-            let shelf = NSHostingView(rootView: WelcomeView(model: welcome, posters: posters))
-            let history = NSHostingView(rootView: HistoryView(model: page, posters: posters))
+            let shelf = FirstClickHostingView(rootView: WelcomeView(model: welcome, posters: posters, chrome: chrome))
+            let history = FirstClickHostingView(rootView: HistoryView(model: page, posters: posters))
             shelf.sizingOptions = []
             history.sizingOptions = []
             return (shelf, history)
@@ -57,6 +58,9 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
             hosts.1.rootView.onBounds = { [weak self] in self?.pageBounds = $0 }
         }
         welcomeView.isHidden = true
+        firstRun.isHidden = true
+        shelfView.isHidden = true
+        welcome.shelfVisible = false
         historyPane.isHidden = true
         for view in [firstRun, shelfView, historyPane] {
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -71,6 +75,8 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         welcome.onOpenFile = openFile
         welcome.onOpenURL = openURL
         firstRun.openButton.onOpen = { [weak welcome] in welcome?.openFile() }
+        firstRun.urlButton.onOpen = { [weak welcome] in welcome?.openURL() }
+        firstRun.libraryButton.onOpen = { [weak welcome] in welcome?.onOpenLibrary?() }
         welcome.onShowHistory = { [weak self] in self?.showHistory() }
         welcome.onShowSettings = openSettings
         welcome.onPrivacyChanged = posters.setPrivate
@@ -109,21 +115,42 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         let host = welcomeView
         host.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(host)
+        let edge = host.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        bottom = edge
         NSLayoutConstraint.activate([
             host.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             host.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            host.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor),
-            host.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            host.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 46),
+            edge,
         ])
+    }
+
+    func reserveEpisodeRow(_ visible: Bool) {
+        episodeHeight = visible ? 122 : 0
+        bottom?.constant = -(episodeHeight + musicHeight)
+    }
+
+    func reserveMusicBar(_ height: CGFloat) {
+        musicHeight = height
+        bottom?.constant = -(episodeHeight + musicHeight)
     }
 
     /// Show or hide the Welcome view; a shelf that comes into view is read again.
     func setWelcomeShown(_ shown: Bool) {
-        guard shown != showsWelcome else { return }
+        let changed = shown != showsWelcome
         showsWelcome = shown
-        welcomeView.isHidden = !shown
-        if shown { refreshWelcome() }
-        else if showsInlineHistory { hideHistory() }
+        if !shown {
+            if !welcomeView.isHidden { welcomeView.isHidden = true }
+            showsInlineHistory = false
+            showsHistory = false
+            // AppKit restores ancestor visibility during native fullscreen
+            // transitions. Keep every hosted surface independently hidden.
+            for view in [shelfView, historyPane, firstRun] where !view.isHidden { view.isHidden = true }
+            welcome.shelfVisible = false
+        } else {
+            if changed { refreshWelcome() }
+            if welcomeView.isHidden { welcomeView.isHidden = false }
+        }
     }
 
     func setDropActive(_ active: Bool) {
@@ -131,16 +158,19 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         welcome.dragActive = active
     }
 
-    private func refreshWelcome() {
+    func refreshWelcome() {
         welcome.refresh()
         displayWelcome()
     }
 
     private func displayWelcome() {
-        firstRun.isHidden = showsInlineHistory || !welcome.isFirstRun
+        firstRun.isHidden = !showsWelcome || showsInlineHistory || !welcome.isFirstRun
+        firstRun.setPrivate(welcome.privateSession)
         firstRun.showProblem(welcome.problem)
-        shelfView.isHidden = showsInlineHistory || welcome.isFirstRun
-        historyPane.isHidden = !showsInlineHistory
+        let shelfVisible = showsWelcome && !showsInlineHistory && !welcome.isFirstRun
+        shelfView.isHidden = !shelfVisible
+        welcome.shelfVisible = shelfVisible
+        historyPane.isHidden = !showsWelcome || !showsInlineHistory
     }
 
     /// A drained batch: a history change refreshes what is on screen.
@@ -172,7 +202,6 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
 
     private func confirmationWindow(preferred: NSWindow?) -> NSWindow? {
         if let preferred, preferred.isVisible { return preferred }
-        if let historyWindow, historyWindow.isVisible { return historyWindow }
         return welcomeView.window
     }
 
@@ -194,7 +223,11 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Clear watch history?"
-        alert.informativeText = "This removes all resume positions, Continue Watching entries, bookmarks and your added chapters. This can’t be undone."
+        alert.informativeText = """
+            This removes local history, resume positions, bookmarks and your added chapters. This can’t be undone.
+
+            Jellyfin keeps its history and progress. Server views may reappear after a refresh. Jellyfin items you hid in OK Player stay hidden until you watch them again or the retention period ends.
+            """
         let cancel = alert.addButton(withTitle: "Cancel")
         cancel.keyEquivalent = "\r"
         let clear = alert.addButton(withTitle: "Clear History")
@@ -219,7 +252,7 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         }
     }
 
-    // MARK: History window
+    // MARK: History navigation
 
     /// File > History…
     func makeMenuItem() -> NSMenuItem {
@@ -232,67 +265,33 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         showHistory()
     }
 
-    /// Replace the idle shelf in place. While playing, File > History leaves
-    /// playback visible and opens a separate window.
     func showHistory() {
-        if showsWelcome {
-            if historyWindow?.isVisible == true { historyWindow?.close() }
-            historyShown()
-            showsInlineHistory = true
-            displayWelcome()
-            onInlineHistoryChanged(true)
-            welcomeView.window?.makeKeyAndOrderFront(nil)
-            return
-        }
-        let window = historyWindow ?? makeHistoryWindow()
-        historyWindow = window
-        historyShown()
-        window.makeKeyAndOrderFront(nil)
+        if let onNavigate { onNavigate(.history) }
+        else { present(.history) }
     }
 
     func hideHistory() {
-        if showsInlineHistory {
-            showsInlineHistory = false
-            showsHistory = false
-            _ = welcomeView.window?.makeFirstResponder(nil)
-            displayWelcome()
-            onInlineHistoryChanged(false)
-        } else if historyWindow?.isVisible == true {
-            historyWindow?.close()
-        }
+        guard showsInlineHistory else { return }
+        if let onNavigate { onNavigate(.home) }
+        else { present(.home) }
     }
 
-    /// The History window opened: it lists the session's page from now on.
+    func present(_ section: PlayerSection) {
+        setWelcomeShown(section != .library)
+        guard showsWelcome else { return }
+        // Inline History keeps the welcome host mounted. Requery on return
+        // even when navigation did not go through the window controller.
+        if section == .home && showsInlineHistory { welcome.refresh() }
+        showsInlineHistory = section == .history
+        showsHistory = showsInlineHistory
+        if showsHistory { historyShown(); page.restoreSelection() }
+        displayWelcome()
+    }
+
     func historyShown() {
         showsHistory = true
         page.refresh()
         page.refreshPrivacy()
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === historyWindow else { return }
-        showsHistory = false
-    }
-
-    private func makeHistoryWindow(rememberFrame: Bool = true) -> NSWindow {
-        var made: NSWindow?
-        let model = page
-        MainActor.assumeIsolated {
-            let hosting = NSHostingController(rootView: HistoryView(model: model, posters: posters)
-                .background(PaletteRole.canvas.swiftUI))
-            hosting.sizingOptions = [.minSize]
-            made = NSWindow(contentViewController: hosting)
-        }
-        let window = made ?? NSWindow()
-        window.title = "History"
-        window.backgroundColor = PaletteRole.canvas.color
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        window.isReleasedWhenClosed = false
-        window.setContentSize(NSSize(width: 640, height: 560))
-        window.contentMinSize = NSSize(width: 380, height: 340)
-        window.delegate = self
-        if rememberFrame { _ = window.setFrameAutosaveName("OKPlayerHistory") }
-        return window
     }
 
     // MARK: Smoke
@@ -305,8 +304,9 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
     func smokeWelcomeFailure(fixture: String, snapshotDirectory: String?, playerWindow: NSWindow?) -> String? {
         guard showsWelcome, !welcomeView.isHidden else { return "The Welcome view is not shown while nothing plays" }
         let entries = welcome.entries
-        guard entries.count == SmokeHistory.seededCount, let card = entries.first,
-              card.source == MediaSource(kind: .local, location: fixture) else {
+        guard entries.count == SmokeHistory.seededCount, let card = entries.first, card.state == .finished,
+              card.source == MediaSource(kind: .local, location: fixture),
+              entries.last?.source == MediaSource(kind: .url, location: SmokeHistory.seededStream) else {
             return "Continue watching lists \(entries.map(\.title)) instead of the seeded history"
                 + (welcome.problem.map { " (\($0))" } ?? "")
         }
@@ -316,12 +316,10 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
             guard !welcomeView.bounds.isEmpty else { return "The live Welcome view has no bounds" }
             SmokeSnapshots.capture(playerWindow, in: snapshotDirectory, as: "welcome")
             smokeCaptureFirstRun(playerWindow, directory: snapshotDirectory)
-            let window = makeHistoryWindow(rememberFrame: false)
-            page.refresh()
-            window.center()
-            window.orderFront(nil)
-            SmokeSnapshots.capture(window, in: snapshotDirectory, as: "history")
-            window.close()
+            showHistory()
+            playerWindow.contentView?.layoutSubtreeIfNeeded()
+            SmokeSnapshots.capture(playerWindow, in: snapshotDirectory, as: "history")
+            hideHistory()
             playerWindow.makeKeyAndOrderFront(nil)
         }
         print("OKP_SMOKE welcome=shown continue_watching=\(entries.count) first_card=\(card.state.rawValue)")
@@ -346,15 +344,19 @@ extension HistoryIntegration {
         let cacheDirectory = app.smoke ? nil : URL(fileURLWithPath: config.cacheDir, isDirectory: true)
         let posterDirectory = cacheDirectory?.appendingPathComponent("history-posters-v1", isDirectory: true)
         self.init(session: HistorySessionLink(query: { [weak app] query in app?.client?.query(query) },
-                                              dispatch: { [weak app] command in app?.client?.dispatch(command) ?? noSession }),
+                                              dispatch: { [weak app] command in app?.client?.dispatch(command) ?? noSession },
+                                              candidates: { [weak app] in app?.jellyfinLibrary.historyCandidates ?? [] },
+                                              playRemote: { [weak app] id, opening, preview in
+                                                  MainActor.assumeIsolated { app?.playViewing(id, opening, preview) }
+                                              }, enqueue: { [weak app] entry in app?.queueViewing(entry) }),
                   open: { [weak app] source, resumeFrom in
-                      app?.history.hideHistory()
                       app?.playFromHistory(source, resumeFrom: resumeFrom)
                       app?.window?.makeKeyAndOrderFront(nil)
                   },
                   openFile: { [weak app] in app?.openFile() },
                   openURL: { [weak app] in MainActor.assumeIsolated { app?.openURLSheet() } },
                   openSettings: { [weak app] in app?.showSettings() },
+                  chrome: app.browser.chrome,
                   posters: HistoryPosters(directory: posterDirectory, urlPosterRoot: cacheDirectory,
                                           canDecode: app.verification?.control != "history_poster_disabled"),
                   pageSize: app.verification?.scenarioID == "history-page" ? VerificationOptions.historyPageSize : 24,
@@ -365,30 +367,25 @@ extension HistoryIntegration {
                       }
                   })
         let openInKaraoke: (MediaSource, Double?) -> Void = { [weak app] source, resumeFrom in
-            app?.history.hideHistory()
             app?.playInKaraoke(source, resumeFrom: resumeFrom)
             app?.window?.makeKeyAndOrderFront(nil)
         }
         welcome.onOpenInKaraoke = openInKaraoke
+        welcome.onOpenLibrary = { [weak app] in MainActor.assumeIsolated { app?.openJellyfinLibrary() } }
         welcome.showsKaraokeBadge = app.verification?.control != "karaoke_history_badge_hidden"
         page.onOpenInKaraoke = openInKaraoke
         page.allowsPagination = app.verification?.control != "history_pagination_disabled"
         page.trashFailureRemovesRowForVerification = app.verification?.control == "history_trash_failure_removes_row"
-        onHistoryCleared = { [weak app] in app?.system.clearRecentDocuments() }
-        onToast = { [weak app] text in app?.statusLayer.show(toast: text) }
-        onInlineHistoryChanged = { [weak app] history in
-            app?.dropTarget?.usesInlineHighlight = !history && app?.history.showsWelcome == true
+        posters.library = app.jellyfinLibrary
+        page.onRetentionChanged = { [weak app] days in app?.jellyfinLibrary.setViewingRetention(days) }
+        onHistoryCleared = { [weak app] in
+            app?.jellyfinLibrary.clearViewingHistory()
+            app?.system.clearRecentDocuments()
         }
-    }
-}
-
-extension PlayerApp {
-    /// The Welcome view takes the open prompt's place while nothing is loaded.
-    func updateWelcome(_ snapshot: SessionSnapshot) {
-        let scanning = client?.store.playlist.scanning ?? false
-        history.setWelcomeShown(HistoryIntegration.welcomeDue(snapshot, scanning: scanning, errorShown: errorShown))
-        dropTarget?.usesInlineHighlight = history.showsWelcome && !history.showsInlineHistory
-        if history.showsWelcome { prompt.isHidden = true }
+        onToast = { [weak app] text in app?.statusLayer.show(toast: text) }
+        onNavigate = { [weak app] section in
+            MainActor.assumeIsolated { app?.browse(section) }
+        }
     }
 }
 
@@ -413,6 +410,8 @@ enum SmokeHistory {
         self.directory = directory
         try seed(directory: directory, fixture: fixture, now: Date())
         config.dataDir = directory.path
+        config.configDir = directory.appendingPathComponent("config").path
+        config.cacheDir = directory.appendingPathComponent("cache").path
         return config
     }
 
@@ -437,5 +436,19 @@ enum SmokeHistory {
         guard let directory else { return }
         self.directory = nil
         try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+/// The Welcome and History surfaces act on the click that also activates the
+/// window: without this, a click on the gear or a poster while another window
+/// or app is key only brings the player forward and the user clicks again.
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // NSHostingView can claim hits while hidden. Welcome and inline History
+        // occupy the same bounds, so only the visible host may route the click.
+        guard !isHiddenOrHasHiddenAncestor else { return nil }
+        return super.hitTest(point)
     }
 }

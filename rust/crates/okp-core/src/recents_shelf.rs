@@ -151,6 +151,7 @@ fn sorted_items(history: &History) -> Vec<HistoryItem> {
     let mut items = history
         .files
         .iter()
+        .filter(|(_, entry)| !entry.view.hidden_from_history)
         .map(|(path, entry)| presentation_item(path, entry))
         .collect::<Vec<_>>();
     items.sort_by(|left, right| {
@@ -162,22 +163,43 @@ fn sorted_items(history: &History) -> Vec<HistoryItem> {
     items
 }
 
-fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
+pub(crate) fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
     let state = history_format::derive_state(entry.position, entry.duration, entry.finished);
     // A path that is not UTF-8 is keyed exactly; rows show its display string.
     let shown = history_key_display(path);
-    let title = entry
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| path_title(&shown));
+    let title = entry.title.as_deref().unwrap_or_default().trim();
+    let jellyfin = crate::jellyfin::is_direct_play(path)
+        || ((path.starts_with("https://") || path.starts_with("http://"))
+            && path.split('?').next().is_some_and(|p| {
+                p.to_ascii_lowercase().contains("/videos/") && p.ends_with("/stream")
+            }));
+    let title = if jellyfin
+        && (title.is_empty() || title.eq_ignore_ascii_case("stream") || title == path)
+    {
+        let minutes = (entry.duration / 60.0).round() as u64;
+        if minutes > 0 {
+            format!("Jellyfin video · {minutes}m")
+        } else {
+            "Jellyfin video".into()
+        }
+    } else if crate::youtube_open::is_youtube_url(path)
+        && !crate::youtube_access::is_video_title(title)
+    {
+        // Do not expose tracking parameters or write a stand-in to history.
+        crate::youtube_access::youtube_video_id(path)
+            .map_or_else(|| "YouTube".to_owned(), |id| format!("YouTube · {id}"))
+    } else if title.is_empty() {
+        audio_track_title(&shown, &path_title(&shown))
+    } else {
+        audio_track_title(&shown, title)
+    };
     let folder = history_format::folder_label(&shown);
     HistoryItem {
         path: path.to_owned(),
         title,
-        location: if folder.is_empty() {
+        location: if jellyfin {
+            "Jellyfin".into()
+        } else if folder.is_empty() {
             shown.into_owned()
         } else {
             folder
@@ -194,6 +216,22 @@ fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
         updated_at_unix: entry.updated_at_unix,
         poster_path: entry.poster_path.clone(),
     }
+}
+
+/// A song filed under its file name reads like one: `01 - Between Signals.flac` is
+/// "Between Signals", as Music and Home name it. Only a title that is the file name itself
+/// is changed; a tag title, a video, and a name without a leading track number are kept.
+pub fn audio_track_title(path: &str, title: &str) -> String {
+    let is_local_audio = !path.contains("://") && crate::media_formats::is_audio(path);
+    if !is_local_audio || title != path_title(path) {
+        return title.to_owned();
+    }
+    crate::music_library::parse_track_stem(title).1
+}
+
+/// The name a row gets from its file name alone, before any cleanup: the stem.
+pub fn file_title(path: &str) -> String {
+    path_title(path)
 }
 
 fn path_title(path: &str) -> String {
@@ -250,6 +288,56 @@ mod tests {
     /// The shipped card geometry: 194px card, 14px gap.
     const CARD: f64 = 194.0;
     const GAP: f64 = 14.0;
+
+    #[test]
+    fn history_names_an_untitled_jellyfin_stream_without_exposing_its_url() {
+        let mut row = entry(8.0, 1200.0, false, 1);
+        row.title = Some("stream".into());
+        let key = "https://example.org/Videos/1/stream?MediaSourceId=private";
+        assert_eq!(presentation_item(key, &row).title, "Jellyfin video · 20m");
+        row.title = Some("Night Ride".into());
+        assert_eq!(presentation_item(key, &row).title, "Night Ride");
+        assert_eq!(
+            presentation_item("stream.mp4", &entry(0.0, 0.0, false, 0)).title,
+            "stream"
+        );
+    }
+
+    #[test]
+    fn a_song_filed_under_its_file_name_is_named_like_the_song() {
+        let song = "/home/user/Music/Night Harbour/Evening Transit/01 - Between Signals.flac";
+        let mut row = entry(60.0, 180.0, false, 1);
+        // Recorded with the file name, or with no title at all: the song's name.
+        row.title = Some("01 - Between Signals".into());
+        assert_eq!(presentation_item(song, &row).title, "Between Signals");
+        row.title = None;
+        assert_eq!(presentation_item(song, &row).title, "Between Signals");
+        // A tag title is kept as it is, even one that starts with a number.
+        row.title = Some("4 Minutes".into());
+        assert_eq!(presentation_item(song, &row).title, "4 Minutes");
+        // A video and a song without a track number keep the name they have.
+        assert_eq!(
+            presentation_item(
+                "/home/user/Videos/2001 - A Space Odyssey.mkv",
+                &entry(1.0, 9.0, false, 1)
+            )
+            .title,
+            "2001 - A Space Odyssey"
+        );
+        assert_eq!(
+            presentation_item(
+                "/home/user/Downloads/Voice memo - soundcheck.mp3",
+                &entry(1.0, 9.0, false, 1)
+            )
+            .title,
+            "Voice memo - soundcheck"
+        );
+        // A name that is only a number stays a number.
+        assert_eq!(
+            presentation_item("/home/user/Music/07.flac", &entry(1.0, 9.0, false, 1)).title,
+            "07"
+        );
+    }
 
     #[test]
     fn visible_count_fits_as_many_whole_cards_as_there_is_room_for() {

@@ -63,7 +63,8 @@ pub use crate::settings::{
     SettingsSearchHit, SettingsView,
 };
 pub use crate::status::{
-    FailureAction, FailureActionView, FailureCard, FailureKind, StatusSurface,
+    FailureAction, FailureActionView, FailureCard, FailureKind, StatusSurface, UrlOpenProgress,
+    UrlOpenStep, UrlOpenView,
 };
 pub use crate::subtitles::{
     SecondaryTrackChoice, SubtitleAction, SubtitleActionResult, SubtitleCueContext,
@@ -74,6 +75,7 @@ pub use crate::tracks::{SubtitleValue, TrackChoice, TracksView};
 pub use crate::transport::{OscSurface, OscView, SpeedChoice, TransportView, VolumeView};
 pub use crate::video::VideoSettingsView;
 pub use crate::window::{VideoClickIntent, WindowRect, WindowSize};
+pub use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 pub use okp_core::clip_export::{ClipExportFormat, ClipExporterMode};
 pub use okp_core::integration::{
     BrowserBridgeProbe, CompanionHandoffProbe, FileAssociationProbe, FileRevealProbe,
@@ -84,6 +86,7 @@ pub use okp_core::karaoke::{KaraokeAuthMode, KaraokeTokenEdit};
 pub use okp_core::replay_cache::ReplayCacheLimitOption;
 pub use okp_core::settings_store::{PictureAdjustment, VideoSettingsEdit};
 pub use okp_core::url_resolver::{OpenUrlPlan, OpenUrlStateView, UrlResolverMode};
+pub use okp_core::youtube_access::WebCookie;
 
 /// Version of every envelope below. Bump on any change a shell built against
 /// the previous version could not decode or would misread. A new command,
@@ -187,8 +190,18 @@ pub enum Command {
         #[serde(default)]
         subtitle_track: Option<i64>,
     },
-    /// Stop and unload the current media.
+    /// Stop and unload the current media, discarding any pending relaunch.
     Close {},
+    /// On a plain launch only, restore the queue with its current local file paused.
+    RestoreQueue {},
+    /// An explicit launch or incoming open supersedes even a slow resume.
+    DiscardQueueResume {},
+    /// Capture the working queue and close media as one normal-quit command.
+    CloseForQuit {},
+    /// Cancel this URL open if it is still the one in progress.
+    CancelUrlOpen {
+        request_id: u64,
+    },
     SetPaused {
         paused: bool,
     },
@@ -290,6 +303,10 @@ pub enum Command {
         #[serde(default)]
         timeout_ms: Option<u64>,
     },
+    /// Update the link in the open dialog, or clear it when the dialog is cancelled.
+    PrefetchUrl {
+        url: Option<String>,
+    },
     /// Validate and execute an `ok-player://` link off the caller's thread.
     HandleLink {
         uri: String,
@@ -332,6 +349,11 @@ pub enum Command {
     /// Asynchronous Save Video preparation, destination confirmation, and cancellation.
     SaveVideo {
         action: SaveVideoAction,
+    },
+    /// The shell's part of YouTube's bot-wall recovery (#1117): its
+    /// capabilities, a minted PO token, or its own web view's cookies.
+    YoutubeAccess {
+        action: YoutubeAccessAction,
     },
 }
 
@@ -454,6 +476,11 @@ pub enum Query {
         #[serde(default)]
         at: Option<f64>,
     },
+    /// Opt in to the current and upcoming word highlights in Karaoke Stage.
+    LyricsStage {
+        #[serde(default)]
+        at: Option<f64>,
+    },
     /// Karaoke state for the current audio file.
     Karaoke {},
     /// Karaoke service settings and the last connection test (Settings -> Integration).
@@ -542,6 +569,8 @@ pub enum Query {
     QueueView {},
     /// The Chapters & Bookmarks panel and OSC chapter arrows.
     Chapters {},
+    /// Request the current page's previews while the Chapters pane is shown.
+    ChapterFrames {},
     /// Scoped seek details: FPS/frame readout, Go to Time metadata, live fallback, and A–B loop.
     SeekDetails {},
     /// Hover preview projection (timecode, chapter, and scheduled thumbnail) at `fraction` (`0..=1`).
@@ -608,6 +637,11 @@ pub enum Query {
         #[serde(default)]
         platform: String,
     },
+    /// Opt into page details in the same sample as the diagnostics.
+    MediaInformationWithPage {
+        app_build: String,
+        platform: String,
+    },
     /// Match controls and section names in the Settings catalogue.
     SettingsSearch {
         text: String,
@@ -630,6 +664,8 @@ pub enum Query {
     ScreenshotSettings {},
     /// Scoped subtitle settings, secondary track choices, search/cue capability, and provider status.
     SubtitleSettings {},
+    /// Resolve the primary external subtitle for a local, in-memory scene search.
+    SceneSelection {},
     /// Search the active external SRT/LRC subtitle track for matching cue text.
     SubtitleSearch {
         query: String,
@@ -668,6 +704,9 @@ pub enum QueryResult {
         lyrics: LyricsView,
     },
     LyricsLookup {
+        lyrics: LyricsLookupView,
+    },
+    LyricsStage {
         lyrics: LyricsLookupView,
     },
     Karaoke {
@@ -712,6 +751,12 @@ pub enum QueryResult {
     },
     Chapters {
         view: ChaptersView,
+    },
+    /// A complete local replay for precise frames and/or small in-memory
+    /// storyboard JPEGs. No signed URL, cookies or headers cross the ABI.
+    ChapterFrames {
+        replay_path: Option<String>,
+        frames: Vec<okp_core::youtube_storyboard::ChapterFrame>,
     },
     SeekDetails {
         view: SeekDetailsView,
@@ -760,6 +805,11 @@ pub enum QueryResult {
         status: Status,
         information: Option<crate::media_info::MediaInfoSheet>,
     },
+    MediaInformationWithPage {
+        source_generation: u64,
+        status: Status,
+        information: Option<crate::media_info::MediaInfoSheet>,
+    },
     SettingsSearch {
         hits: Vec<SettingsSearchHit>,
     },
@@ -780,6 +830,11 @@ pub enum QueryResult {
     },
     SubtitleSettings {
         settings: SubtitleSettingsView,
+    },
+    SceneSelection {
+        path: Option<String>,
+        track_id: Option<i64>,
+        source_generation: u64,
     },
     SubtitleSearch {
         search: SubtitleSearchView,
@@ -855,6 +910,8 @@ pub enum Event {
     KaraokeChanged {},
     /// Replay-cache status, progress, or storage changed (query `replay_cache` again).
     ReplayCacheChanged {},
+    /// An open Chapters pane can query for newly available preview frames.
+    ChapterFramesChanged {},
     /// Observed audio routing, processing, or file-local delay changed.
     AudioSettingsChanged {},
     /// A–B loop, source generation, or seek details changed (query `seek_details` again).
@@ -876,6 +933,17 @@ pub enum Event {
     SaveVideo {
         event: SaveVideoEvent,
     },
+    /// The session needs the shell's web view for YouTube's bot-wall recovery,
+    /// or hands it rotated sign-in cookies to keep (#1117).
+    YoutubeAccess {
+        event: YoutubeAccessEvent,
+    },
+    /// A URL open entered a new phase. Query the status surface for its view.
+    UrlOpenProgress {
+        progress: UrlOpenProgress,
+    },
+    /// A title is ready to show in the status surface.
+    UrlOpenPreviewChanged {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1102,6 +1170,7 @@ pub(crate) enum Route<'a> {
     ClipExport(&'a ClipExportAction),
     Subtitles(&'a SubtitleAction),
     SaveVideo(&'a SaveVideoAction),
+    YoutubeAccess(&'a YoutubeAccessAction),
     Settings,
     UrlResolver,
     Integration,
@@ -1175,14 +1244,23 @@ impl Command {
             }
             Self::Subtitles { action } => return Route::Subtitles(action),
             Self::SaveVideo { action } => return Route::SaveVideo(action),
+            Self::YoutubeAccess { action } => return Route::YoutubeAccess(action),
             Self::SetAppearanceTheme { .. }
             | Self::SetPlaybackSettings { .. }
             | Self::AudioSettings { .. }
             | Self::SetUriSchemeHandling { .. } => {
                 return Route::Settings;
             }
-            Self::ConfigureUrlResolver { .. } => return Route::UrlResolver,
-            Self::HandleLink { .. } | Self::HandleLaunchArgs { .. } => return Route::Integration,
+            Self::ConfigureUrlResolver { .. }
+            | Self::PrefetchUrl { .. }
+            | Self::CancelUrlOpen { .. } => {
+                return Route::UrlResolver;
+            }
+            Self::HandleLink { .. }
+            | Self::HandleLaunchArgs { .. }
+            | Self::RestoreQueue {}
+            | Self::DiscardQueueResume {}
+            | Self::CloseForQuit {} => return Route::Integration,
             Self::ReplayCache { .. } => return Route::ReplayCache,
         })
     }

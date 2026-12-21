@@ -11,7 +11,10 @@
 #   cancel  the stand-in writes a partial file and never finishes; Escape on the progress
 #           window cancels: the toast says "Save canceled", the stand-in's process group is
 #           gone and nothing is left in the destination folder.
-# The app prints each stage and toast under OKP_DEBUG_INTERACTIONS.
+# The app prints each stage and toast under OKP_DEBUG_INTERACTIONS, and each step of the
+# launch on the way to playing (`load-step=`, #1276), so a run that never plays names
+# where it stopped. OKP_SMOKE_STALL_HOOK, when set, is run as `HOOK <app pid> <out dir>`
+# before a launch that missed its first deadline is stopped (for example to dump stacks).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -115,12 +118,21 @@ export GDK_DEBUG=no-portals
 export GSK_RENDERER=cairo
 export GIO_USE_PORTALS=0
 export GTK_USE_PORTAL=0
+# Local files only: otherwise GIO activates gvfsd on the private bus, and gvfsd prints
+# "A connection to the bus can't be made" when that bus goes away after the verdict.
+export GIO_USE_VFS=local
 export GTK_A11Y=none
 export NO_AT_BRIDGE=1
 export XDG_SESSION_TYPE=x11
 export LIBGL_ALWAYS_SOFTWARE=1
 export OKP_DISABLE_MPRIS=1
+# No desktop audio service here: listing PipeWire devices can stall the engine at
+# startup (#1276), and this smoke plays through the null audio output anyway.
+export OKP_DISABLE_AUDIO_DEVICES=1
 export OKP_SKIP_UPDATE_CHECK=1
+# These cases must discover the fixture (or no tool) on PATH, even after
+# another session installed a managed copy. Open URL tests first-run installation.
+export OKP_MANAGED_TOOLS=off
 export OKP_SKIP_OPEN_INSTALLER=1
 export OKP_SKIP_DEB_SELF_INSTALL=1
 export OKP_DEBUG_INTERACTIONS=1
@@ -130,8 +142,17 @@ mkdir -m 0700 -p "$XDG_RUNTIME_DIR"
 
 server_pid=""
 app_pid=""
+# The app prints its Save video steps on the same monotonic clock (save-video-timing=...),
+# so a failure shows whether the smoke's deadline or SIGTERM came before the destination.
+monotonic_ms() {
+  python3 -c 'import time; print(int(time.monotonic() * 1000))'
+}
+timing() {
+  echo "smoke: $* monotonic_ms=$(monotonic_ms)" >>"$OUT_DIR/smoke-timing.txt"
+}
 stop_app() {
   [[ -n "$app_pid" ]] || return 0
+  timing "${LOG##*/}: SIGTERM"
   kill -TERM "$app_pid" 2>/dev/null || true
   for _ in $(seq 1 50); do
     kill -0 "$app_pid" 2>/dev/null || break
@@ -175,7 +196,14 @@ wait_for() { # timeout needle
 }
 
 fail() {
+  timing "deadline: $*"
   echo "$*" >>"$OUT_DIR/failures.txt"
+}
+
+stall_hook() { # name
+  [[ -n "${OKP_SMOKE_STALL_HOOK:-}" && -n "$app_pid" ]] || return 0
+  kill -0 "$app_pid" 2>/dev/null || return 0
+  "$OKP_SMOKE_STALL_HOOK" "$app_pid" "$OUT_DIR/$1-stall" >/dev/null 2>&1 || true
 }
 
 launch() { # name
@@ -194,7 +222,7 @@ launch() { # name
 }
 JSON
   env PATH="$OUT_DIR/$name-tools" OKP_SAVE_VIDEO_DESTINATION_DIR="$OUT_DIR/$name-saved" \
-    XDG_CONFIG_HOME="$state/config" XDG_STATE_HOME="$state/state" XDG_CACHE_HOME="$state/cache" \
+    XDG_CONFIG_HOME="$state/config" XDG_STATE_HOME="$state/state" XDG_DATA_HOME="$state/data" XDG_CACHE_HOME="$state/cache" \
     "$BINARY" "$URL" >"$LOG" 2>&1 &
   app_pid=$!
 }
@@ -203,6 +231,7 @@ JSON
 launch save
 if ! wait_for 60 'interaction: save-video-stage=Downloading video'; then
   fail "save: the download never started"
+  stall_hook save
 elif ! wait_for 60 'interaction: save-video-notice=Video saved to '; then
   fail "save: the video was never saved"
 fi
@@ -213,6 +242,7 @@ stop_app
 launch cancel
 if ! wait_for 60 'interaction: save-video-stage=Downloading video'; then
   fail "cancel: the download never started"
+  stall_hook cancel
 else
   for _ in $(seq 1 50); do
     [[ -s "$OUT_DIR/cancel-tools/pid" ]] && break
@@ -316,8 +346,9 @@ SMOKE
 then
   echo "--- session log ---" >&2
   tail -60 "$OUT_DIR/session.log" >&2
+  [[ -f "$OUT_DIR/smoke-timing.txt" ]] && { echo "--- smoke timing ---" >&2; cat "$OUT_DIR/smoke-timing.txt" >&2; }
   for log in save cancel; do
-    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'save-video|Save|panic|rror' "$OUT_DIR/$log.log" | tail -20 >&2; }
+    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'load-step|save-video|Save|panic|rror|^signal [0-9]+:' "$OUT_DIR/$log.log" | tail -30 >&2; }
   done
   exit 1
 fi

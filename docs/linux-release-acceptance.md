@@ -1,5 +1,9 @@
 # Linux release acceptance
 
+Before sharing any AppImage or its download link, complete the
+[Ubuntu 24.04 handoff checklist](linux-appimage.md#ubuntu-handoff-checklist)
+for that file, including private previews.
+
 Fedora has its own acceptance contract — stock vs RPM Fusion codecs, enforcing
 SELinux with AVC collection, Flatpak/RPM/COPR states, and virtual-GPU skip
 evidence — documented in [`fedora-acceptance.md`](fedora-acceptance.md). This
@@ -200,6 +204,20 @@ changed result; compositor configure sizes are observations only and never feed 
 session. X11 also applies the core's opposite-edge position delta. Wayland cannot position a normal
 toplevel, so it uses the closest stable size-only anchor and leaves placement safety to Mutter.
 
+On Wayland an ordinary drag belongs to the compositor, and Mutter ends that grab with a configure
+that still says `resizing`. GDK keeps applying a `resizing` configure until the compositor sends
+another one, so a client-sized Shift drag after it would stall until something like a focus change
+(issue #1166). `okp_core::resize_authority` decides when the app pins the toplevel instead: a
+non-resizable GDK toplevel advertises `min == max == requested size`, which GDK applies even over
+the stale configure. The pin stays after the drag until the next toplevel state change (focus,
+maximize, fullscreen, tiling) brings a fresh configure. Releasing it earlier would snap the window
+back. While the pin is held, ordinary grip drags are client-sized too (top-left origin fixed), and
+Mutter's own resize and maximize shortcuts are refused because the window reports a fixed size.
+App maximize and fullscreen still work and end the hold. Shift pressed after the compositor took
+an ordinary drag never reaches the app, so that drag finishes unlocked. The live check is
+ordinary → Shift → ordinary from the lower-right corner without refocusing, shrinking and
+expanding, then maximize/restore.
+
 Continuous, non-jittering resize and a stable aspect ratio within a small rounding tolerance are a
 `gnome-wayland-operator` row and cannot be proven under Xvfb. The operator confirms, in a real
 GNOME/Wayland session, that a Shift-drag from every edge/corner follows the pointer monotonically,
@@ -242,7 +260,7 @@ The encoded redlines include:
 | Playing idle | bottom chrome band fully clear after the canonical timeout |
 | Bright/dark fixtures | actual frame luminance plus visible OSC material |
 | Fullscreen | real `1280x900` X11 transition with titlebar and OSC fully clear at idle |
-| Always on top | selected pin plus actual `_NET_WM_STATE_ABOVE`; unsupported Wayland result remains operator-only |
+| Always on top | X11 shows a selected pin and sets `_NET_WM_STATE_ABOVE`. On GNOME Wayland select **Pin → Always on Top** and verify that the player stays above a focused second window until unchecked. |
 
 When canonical reference captures are available, name them identically to the implementation captures and create exact-size sheets:
 
@@ -298,7 +316,7 @@ a gesture had an effect:
 | `gnome-file-chooser` | the native chooser returns the selected file and the player demuxes it (a non-zero duration in history) |
 | `wayland-compositor-fullscreen` | the compositor's own fullscreen configure at the monitor size, plus a composited frame |
 | `wayland-double-click-fullscreen` | two double-clicks on the video plane drive two compositor transitions |
-| `wayland-always-on-top-unavailable` | the pin control, aimed from the reported geometry, reports the state as unavailable |
+| `wayland-always-on-top-menu` | Pin opens the GNOME window menu. The harness checks the menu request and keyboard grab. The compositor owns the checkmark and stacking order. |
 | `keyboard-focus-navigation` | the shell's focus trace shows Tab visiting distinct widgets and Shift+Tab walking back |
 
 `gnome-folder-chooser` and `wayland-drag-drop` stay operator-only: the folder action lives

@@ -117,7 +117,7 @@ pub enum KaraokeState {
     Unavailable,
     /// A local audio file is loaded; karaoke can start.
     Idle,
-    /// Looking up the cache before anything is sent.
+    /// Looking up the cache or preparing audio before anything is sent.
     Checking,
     Uploading,
     /// The service is working on the job.
@@ -233,7 +233,7 @@ enum Phase {
 }
 
 /// Session-owned karaoke state and worker.
-pub(crate) struct SessionKaraoke {
+pub struct SessionKaraoke {
     source: Option<MediaSource>,
     title: Option<String>,
     phase: Phase,
@@ -273,7 +273,7 @@ pub(crate) struct SessionKaraoke {
 }
 
 impl SessionKaraoke {
-    pub(crate) fn new(
+    pub fn new(
         waker: Arc<dyn Fn() + Send + Sync>,
         cache_dir: Option<PathBuf>,
         service_url: Option<String>,
@@ -329,7 +329,7 @@ impl SessionKaraoke {
 
     /// A new open or close was accepted: drop the job, the result and the engine state, even
     /// when the same file is opened again (its external tracks are gone with the reload).
-    pub(crate) fn begin_source(&mut self) -> bool {
+    pub fn begin_source(&mut self) -> bool {
         let changed = self.source.is_some() || self.phase != Phase::Unavailable;
         self.reset();
         self.source = None;
@@ -339,21 +339,20 @@ impl SessionKaraoke {
     }
 
     /// The open was accepted; the next matching audio load may use cached stems.
-    pub(crate) fn start_when_loaded(&mut self, source: MediaSource) {
+    pub fn start_when_loaded(&mut self, source: MediaSource) {
         self.start_when_loaded = Some(source);
     }
 
     /// Reconcile with the loaded media. `audio_file` is true for a loaded local file without
     /// video. A different file drops any running job and any result.
-    pub(crate) fn observe(
+    pub fn observe(
         &mut self,
         source: Option<&MediaSource>,
         audio_file: bool,
         title: Option<&str>,
         private_session: bool,
     ) -> bool {
-        let changed = self.private_session != private_session;
-        self.private_session = private_session;
+        let changed = self.set_private(private_session);
         let next = source
             .filter(|source| audio_file && source.kind == SourceKind::Local)
             .cloned();
@@ -378,9 +377,12 @@ impl SessionKaraoke {
     }
 
     /// Private Session toggled; returns whether the view changed.
-    pub(crate) fn set_private(&mut self, private_session: bool) -> bool {
+    pub fn set_private(&mut self, private_session: bool) -> bool {
         let changed = self.private_session != private_session;
         self.private_session = private_session;
+        if changed && private_session && matches!(self.phase, Phase::Running(_)) {
+            self.dispatch(&KaraokeAction::Cancel {});
+        }
         changed
     }
 
@@ -397,7 +399,7 @@ impl SessionKaraoke {
         self.original_track = None;
     }
 
-    pub(crate) fn dispatch(&mut self, action: &KaraokeAction) -> (DispatchResult, bool) {
+    pub fn dispatch(&mut self, action: &KaraokeAction) -> (DispatchResult, bool) {
         match action {
             KaraokeAction::Configure { service_url, token } => {
                 if let Some(raw) = service_url
@@ -596,7 +598,7 @@ impl SessionKaraoke {
 
     /// Settings -> Integration projection of the service endpoint and the last test.
     #[must_use]
-    pub(crate) fn service_view(&self) -> KaraokeServiceView {
+    pub fn service_view(&self) -> KaraokeServiceView {
         let has_token = self.config.token.is_some();
         let mut view = KaraokeServiceView {
             service_url: self.config.base_url.clone(),
@@ -706,7 +708,7 @@ impl SessionKaraoke {
     }
 
     /// Take worker progress and results. Returns whether the view changed.
-    pub(crate) fn poll(&mut self) -> bool {
+    pub fn poll(&mut self) -> bool {
         let checked = self.poll_check();
         self.poll_job() || checked
     }
@@ -742,7 +744,7 @@ impl SessionKaraoke {
 
     /// The lyrics a ready job brought, for the lyrics panel, once each time they change:
     /// `(source, lyrics)`, where `None` lyrics drop any earlier karaoke sheet.
-    pub(crate) fn take_lyrics(&mut self) -> Option<(Option<MediaSource>, Option<ResolvedLyrics>)> {
+    pub fn take_lyrics(&mut self) -> Option<(Option<MediaSource>, Option<ResolvedLyrics>)> {
         if !std::mem::take(&mut self.lyrics_dirty) {
             return None;
         }
@@ -757,7 +759,7 @@ impl SessionKaraoke {
     /// keeps playing (the graph never took over), so karaoke forgets the graph, turns the blend
     /// off for the session and plans the plain track switch again. Returns whether the view
     /// changed.
-    pub(crate) fn graph_failed(&mut self, message: &str) -> bool {
+    pub fn graph_failed(&mut self, message: &str) -> bool {
         if self.graph.is_none() || self.blend_failed.is_some() {
             return false;
         }
@@ -774,13 +776,23 @@ impl SessionKaraoke {
     /// Without a vocal blend the instrumental is a plain audio track switch (no graph). The
     /// first blend above 0 moves the file into an audio graph, and the file stays there until
     /// it is reloaded: the original and the bare instrumental then play as one-input graphs.
-    pub(crate) fn plan(&mut self, tracks: &[Track]) -> Option<EngineStep> {
+    pub fn plan(&mut self, tracks: &[Track]) -> Option<EngineStep> {
+        self.plan_with_guide(tracks, None)
+    }
+
+    /// A rehearsal can override the level for this pass only. Never save this
+    /// override as a user preference or substitute the main volume for a stem.
+    pub(crate) fn plan_with_guide(
+        &mut self,
+        tracks: &[Track],
+        guide: Option<u8>,
+    ) -> Option<EngineStep> {
         let Phase::Ready(ready) = &self.phase else {
             return None;
         };
         let stems = &ready.stems;
         let level = if stems.vocals.is_some() && self.blend_failed.is_none() {
-            self.vocal_level
+            guide.unwrap_or(self.vocal_level).min(MAX_VOCAL_LEVEL)
         } else {
             0
         };
@@ -893,7 +905,7 @@ impl SessionKaraoke {
     }
 
     #[must_use]
-    pub(crate) fn view(&self) -> KaraokeView {
+    pub fn view(&self) -> KaraokeView {
         let configured = self.config.is_configured();
         let mut view = KaraokeView {
             source: self.source.clone(),
@@ -930,6 +942,10 @@ impl SessionKaraoke {
                     None => {
                         view.state = KaraokeState::Checking;
                         view.message = Some("Preparing karaoke".to_owned());
+                    }
+                    Some(KaraokeProgress::PreparingAudio) => {
+                        view.state = KaraokeState::Checking;
+                        view.message = Some("Preparing a smaller audio copy".to_owned());
                     }
                     Some(KaraokeProgress::Uploading { sent, total }) => {
                         view.state = KaraokeState::Uploading;
@@ -1005,7 +1021,7 @@ struct Target {
 
 /// One engine change [`SessionKaraoke::plan`] asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EngineStep {
+pub enum EngineStep {
     /// Add the instrumental stem as an external audio track of the current file and select it.
     AddInstrumental(PathBuf),
     /// Add the vocals stem as an external audio track without selecting it.
@@ -1013,6 +1029,38 @@ pub(crate) enum EngineStep {
     SelectAudio(Option<i64>),
     /// Route the file's audio through this `lavfi-complex` graph (for this file only).
     SetGraph(String),
+}
+
+/// Apply one planned karaoke engine step directly to an [`okp_mpv::Mpv`] instance.
+pub fn apply_mpv_step(mpv: &okp_mpv::Mpv, step: &EngineStep) -> Result<(), String> {
+    match step {
+        EngineStep::AddInstrumental(path) => mpv
+            .command_async_with_userdata(
+                &[
+                    "audio-add",
+                    &path.to_string_lossy(),
+                    "select",
+                    INSTRUMENTAL_TRACK_TITLE,
+                ],
+                0,
+            )
+            .map_err(|error| error.to_string()),
+        EngineStep::AddVocals(path) => mpv
+            .command_async_with_userdata(
+                &[
+                    "audio-add",
+                    &path.to_string_lossy(),
+                    "auto",
+                    VOCALS_TRACK_TITLE,
+                ],
+                0,
+            )
+            .map_err(|error| error.to_string()),
+        EngineStep::SelectAudio(id) => mpv.select_audio(*id).map_err(|error| error.to_string()),
+        EngineStep::SetGraph(graph) => mpv
+            .command_async_with_userdata(&["set", "file-local-options/lavfi-complex", graph], 0)
+            .map_err(|error| error.to_string()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1312,6 +1360,33 @@ mod tests {
 
     const MIX_50: &str =
         "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]";
+
+    #[test]
+    fn guide_reuses_the_ready_stems_without_changing_the_saved_level() {
+        let mut f = fixture_with(true, true);
+        f.karaoke
+            .observe(Some(&f.source), true, Some("Song"), false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        f.release.send(Ok(())).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        level(&mut f.karaoke, 35);
+        let all = [
+            track(1, false, false, None),
+            track(2, true, true, Some(INSTRUMENTAL_TRACK_TITLE)),
+            track(3, true, false, Some(VOCALS_TRACK_TITLE)),
+        ];
+        assert_eq!(
+            graph_step(f.karaoke.plan_with_guide(&all, Some(50))),
+            MIX_50
+        );
+        assert!(graph_step(f.karaoke.plan_with_guide(&all, Some(25))).contains("volume=0.25["));
+        assert_eq!(
+            graph_step(f.karaoke.plan_with_guide(&all, Some(0))),
+            "[aid2]anull[ao]"
+        );
+        assert_eq!(f.karaoke.view().vocal_level, 35);
+        assert!(graph_step(f.karaoke.plan_with_guide(&all, None)).contains("volume=0.35["));
+    }
 
     #[test]
     fn vocal_blend_moves_the_file_into_a_graph_and_keeps_it_there() {
@@ -1623,6 +1698,28 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         f.karaoke.poll();
         assert_eq!(f.karaoke.view().state, KaraokeState::Idle);
+    }
+
+    #[test]
+    fn going_private_cancels_audio_preparation_and_ignores_the_worker() {
+        let mut f = fixture(false);
+        f.karaoke.observe(Some(&f.source), true, None, false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        wait_for(&mut f.karaoke, KaraokeState::Uploading);
+        lock(&f.karaoke.inbox).progress = Some(KaraokeProgress::PreparingAudio);
+        assert!(f.karaoke.poll());
+        let view = f.karaoke.view();
+        assert_eq!(view.state, KaraokeState::Checking);
+        assert_eq!(
+            view.message.as_deref(),
+            Some("Preparing a smaller audio copy")
+        );
+        assert!(view.can_cancel);
+        assert!(f.karaoke.set_private(true));
+        assert!(f.karaoke.cancel.load(Ordering::Acquire));
+        f.release.send(Ok(())).unwrap();
+        assert!(!f.karaoke.poll());
+        assert_eq!(f.karaoke.view().state, KaraokeState::Cancelled);
     }
 
     #[test]

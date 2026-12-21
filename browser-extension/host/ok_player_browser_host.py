@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -95,7 +96,24 @@ def write_native_message(stream, response: dict[str, object]) -> None:
     stream.flush()
 
 
-def load_player_path(config_path: Path) -> Path:
+@dataclass(frozen=True)
+class Player:
+    """Where the launch goes: an executable (Linux) or an app bundle opened
+    through Launch Services with an `ok-player://` link (macOS)."""
+
+    path: Path
+    app_bundle: bool = False
+    opener: Path | None = None
+
+
+def _absolute_config_path(value: object) -> Path | None:
+    if not isinstance(value, str) or not value or _contains_control(value):
+        return None
+    path = Path(value)
+    return path if path.is_absolute() else None
+
+
+def load_player(config_path: Path) -> Player:
     try:
         raw = config_path.read_bytes()
     except OSError as error:
@@ -115,18 +133,61 @@ def load_player_path(config_path: Path) -> Path:
             "host_not_configured",
             "The OK Player browser helper configuration is invalid. Reinstall the browser integration.",
         ) from error
-    player = config.get("player_path") if isinstance(config, dict) else None
-    if (
-        not isinstance(player, str)
-        or not player
-        or _contains_control(player)
-        or not Path(player).is_absolute()
-    ):
+    if not isinstance(config, dict):
+        config = {}
+    if "player_app" in config:
+        app = _absolute_config_path(config.get("player_app"))
+        opener = _absolute_config_path(config.get("opener"))
+        if app is None or opener is None:
+            raise RequestError(
+                "host_not_configured",
+                "The OK Player browser helper has no valid absolute app path. Reinstall the browser integration.",
+            )
+        return Player(app, app_bundle=True, opener=opener)
+    player = _absolute_config_path(config.get("player_path"))
+    if player is None:
         raise RequestError(
             "host_not_configured",
             "The OK Player browser helper has no valid absolute player path. Reinstall the browser integration.",
         )
-    return Path(player)
+    return Player(player)
+
+
+def check_player(player: Player) -> None:
+    if player.app_bundle:
+        if not (player.path / "Contents/Info.plist").is_file():
+            raise RequestError(
+                "player_not_found",
+                "OK Player.app was not found at the configured path. Reinstall the browser integration with --player set to the installed app.",
+            )
+        if player.opener is None or not os.access(player.opener, os.X_OK):
+            raise RequestError(
+                "launch_failed",
+                "The macOS open tool is not available. Reinstall the browser integration.",
+            )
+        return
+    if not player.path.is_file():
+        raise RequestError(
+            "player_not_found",
+            "OK Player was not found at the configured path. Reinstall the browser integration with --player set to the installed launcher.",
+        )
+    if not os.access(player.path, os.X_OK):
+        raise RequestError(
+            "player_not_executable",
+            "The configured OK Player launcher is not executable. Fix its permissions or reinstall the browser integration.",
+        )
+
+
+def launch_argv(player: Player, action: str, url: str) -> list[str]:
+    """One launch, without a shell. An app bundle gets an `ok-player://` link
+    through Launch Services, which reaches a running player instead of starting a
+    second one; `add` and `next` keep the player in the background."""
+    verb = {"open": "open", "queue": "add", "next": "next"}[action]
+    link = f"ok-player://{verb}?url={quote(url, safe='')}"
+    if player.app_bundle:
+        background = ["-g"] if action != "open" else []
+        return [os.fspath(player.opener), *background, "-a", os.fspath(player.path), link]
+    return [os.fspath(player.path), url if action == "open" else link]
 
 
 def launch_request(message: object, config_path: Path) -> dict[str, object]:
@@ -136,28 +197,12 @@ def launch_request(message: object, config_path: Path) -> dict[str, object]:
     if not isinstance(action, str) or action not in ALLOWED_ACTIONS:
         raise RequestError("invalid_request", "The browser request action is not supported.")
     url = validate_http_url(message["url"])
-    player = load_player_path(config_path)
-    if not player.is_file():
-        raise RequestError(
-            "player_not_found",
-            "OK Player was not found at the configured path. Reinstall the browser integration with --player set to the installed launcher.",
-        )
-    if not os.access(player, os.X_OK):
-        raise RequestError(
-            "player_not_executable",
-            "The configured OK Player launcher is not executable. Fix its permissions or reinstall the browser integration.",
-        )
-
-    if action == "queue":
-        launch_arg = f"ok-player://add?url={quote(url, safe='')}"
-    elif action == "next":
-        launch_arg = f"ok-player://next?url={quote(url, safe='')}"
-    else:
-        launch_arg = url
+    player = load_player(config_path)
+    check_player(player)
 
     try:
         subprocess.Popen(
-            [os.fspath(player), launch_arg],
+            launch_argv(player, action, url),
             shell=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

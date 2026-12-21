@@ -44,6 +44,18 @@ final class SessionClientTests: XCTestCase {
         XCTAssertFalse(offMain, "batches are drained on the main queue")
     }
 
+    func testConsecutivePrivateTransitionsReachTheWindowBeforeTheNextCommand() {
+        var applied: [Bool] = []
+        let store = client.store
+        client.onBatch = { batch in
+            for case .history(.privateSession) in batch.events { applied.append(store.privateSession) }
+        }
+        client.dispatch(.history(action: .setPrivate(enabled: true)))
+        XCTAssertEqual(applied, [true])
+        client.dispatch(.history(action: .setPrivate(enabled: false)))
+        XCTAssertEqual(applied, [true, false])
+    }
+
     func testARefusedCommandComesBackAsTheSessionsReason() {
         guard case .rejected(.noActiveMedia, _) = client.dispatch(.togglePause) else {
             return XCTFail("toggling pause without media must be refused")

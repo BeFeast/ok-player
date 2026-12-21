@@ -17,8 +17,13 @@ libva's driver ABI and driver search path paired with the target's graphics
 stack. The Debian package declares `libasound2 | libasound2t64`, `libva2`,
 `libva-drm2`, `libva-wayland2`, `libva-x11-2`, `libwebp7`, `libwebpmux3`, and
 `libpng16-16 | libpng16-16t64`; VA-API device drivers remain optional so mpv
-can retain its software-decode fallback. AppImage hosts supply those VA-API
-clients as part of their graphics stack. Fedora remains on its explicit
+can retain its software-decode fallback. AppImage hosts normally supply those
+VA-API clients and the JACK client as part of their desktop stack; for hosts
+that lack them (a clean Ubuntu 24.04 desktop has neither libjack nor libva,
+Ubuntu 26.04 has libva without libva-wayland) the AppImage carries builder
+copies in `usr/bin/host-fallback/` that its `AppRun` adds to the library path
+only for SONAMEs the host cannot resolve (#1227). A host copy always wins, so a
+host VA driver stays paired with the host libva. Fedora remains on its explicit
 system-mpv packaging contract.
 
 Shipping Debian and AppImage artifacts are built inside the repository's
@@ -67,7 +72,16 @@ becoming visible while mpv and the compositor retire the video plane.
 
 OK Player requests `vo=dmabuf-wayland,libmpv`. If the compositor, driver, or
 decoded format cannot initialize the direct DMA-BUF VO, mpv falls through to
-the existing libmpv OpenGL render API in the same player instance. Development
+the existing libmpv OpenGL render API in the same player instance. That
+fall-through happens only when the VO itself fails to start: the DMA-BUF VO
+presents only VA-API or DRM PRIME surfaces and uploads software-decoded frames
+to VA-API, so on a GPU desktop without a VA driver that initializes it starts,
+then cannot build the video chain for any file, even with `hwdec=no`, and a
+file without audio ends with error -16 (#1227). OK Player therefore initializes
+VA-API on the DRI render node once at startup (off the main thread, through the
+libva the engine loads) and requests the DMA-BUF VO only when that succeeds;
+otherwise the native plane uses the OpenGL render API from the start and logs
+`Wayland DMA-BUF video output needs VA-API (...)`. Development
 and Fedora system libmpv builds reject the first embed option before
 initialization, so OK Player selects the same OpenGL path. Shipped Debian and
 AppImage payloads must pass `scripts/verify-linux-bundled-mpv.sh`; packaging

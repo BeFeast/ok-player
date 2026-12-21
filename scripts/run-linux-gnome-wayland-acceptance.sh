@@ -22,7 +22,7 @@ AIM="$ROOT/scripts/wayland-drag-harness/aim.py"
 BINARY=""
 FIXTURE=""
 OUT_DIR=""
-ALL_ROWS="gnome-file-chooser,wayland-clipboard,desktop-portal,wayland-compositor-fullscreen,wayland-double-click-fullscreen,wayland-always-on-top-unavailable,keyboard-focus-navigation"
+ALL_ROWS="gnome-file-chooser,wayland-clipboard,desktop-portal,wayland-compositor-fullscreen,wayland-double-click-fullscreen,wayland-always-on-top-menu,keyboard-focus-navigation"
 ROWS="$ALL_ROWS"
 PACKAGE_SHA256=""
 NEGATIVE_CONTROL="${OKP_ACCEPTANCE_NEGATIVE_CONTROL:-}"
@@ -50,6 +50,21 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown argument: $1" >&2; usage; exit 64 ;;
   esac
 done
+
+# A negative control only proves anything if this run withholds that row's stimulus. A
+# name that is misspelled, or that the --rows selection leaves out, matches no stimulus:
+# every row would then run normally and pass, and the run would look like a successful
+# proof that never happened. Refuse it before anything touches the session (#758).
+if [[ -n "$NEGATIVE_CONTROL" ]]; then
+  if [[ ",$ALL_ROWS," != *",$NEGATIVE_CONTROL,"* ]]; then
+    echo "negative control '$NEGATIVE_CONTROL' is not an automatable row (expected one of: $ALL_ROWS)" >&2
+    exit 64
+  fi
+  if [[ ",$ROWS," != *",$NEGATIVE_CONTROL,"* ]]; then
+    echo "negative control '$NEGATIVE_CONTROL' is not among the selected rows ($ROWS); the run would withhold no stimulus" >&2
+    exit 64
+  fi
+fi
 
 [[ -x "$BINARY" ]] || { echo "missing or non-executable --binary: $BINARY" >&2; exit 64; }
 [[ -f "$FIXTURE" ]] || { echo "missing --fixture: $FIXTURE" >&2; exit 64; }
@@ -154,7 +169,14 @@ export XDG_STATE_HOME="$RUN/state"
 export XDG_CACHE_HOME="$RUN/cache"
 export XDG_DATA_HOME="$RUN/data"
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
-"$BINARY" "$FIXTURE" >"$APP_LOG" 2>&1 &
+if wants wayland-always-on-top-menu; then
+  # Keep only the two protocol events needed for Pin, never the input stream.
+  WAYLAND_DEBUG=client "$BINARY" "$FIXTURE" > >(
+    LC_ALL=C grep --line-buffered -E '^(interaction: |fullscreen geometry: )|Frame copied to clipboard|xdg_toplevel[@#][0-9]+\.show_window_menu\(|wl_keyboard[@#][0-9]+\.leave\(' >"$APP_LOG"
+  ) 2>&1 &
+else
+  "$BINARY" "$FIXTURE" >"$APP_LOG" 2>&1 &
+fi
 APP_PID=$!
 
 for _ in $(seq 1 120); do
@@ -427,29 +449,27 @@ if wants wayland-double-click-fullscreen; then
   if [[ "$(geometry_field window fullscreen)" == "1" ]]; then key 1:1 1:0; sleep 2; fi
 fi
 
-if wants wayland-always-on-top-unavailable; then
-  say "wayland-always-on-top-unavailable"
+if wants wayland-always-on-top-menu; then
+  say "wayland-always-on-top-menu"
   # The pin control is aimed from the geometry record, not guessed at in the titlebar.
-  before="$(grep -c 'interaction: always-on-top=' "$APP_LOG" || true)"
-  if stimulus_withheld wayland-always-on-top-unavailable; then
+  before="$(wc -l <"$APP_LOG")"
+  if stimulus_withheld wayland-always-on-top-menu; then
     echo "negative control: the pin gesture is withheld"
   else
     aim_click window-pin-0 || true
   fi
   sleep 2
-  capture wayland-always-on-top-unavailable.png >/dev/null
-  excerpt 'interaction: always-on-top=' wayland-always-on-top-unavailable.log
-  after="$(grep -c 'interaction: always-on-top=' "$APP_LOG" || true)"
-  verdict="$(grep 'interaction: always-on-top=' "$APP_LOG" | tail -1 || true)"
-  if (( after > before )) && [[ "$verdict" == *"always-on-top=unavailable"* ]]; then
-    record wayland-always-on-top-unavailable pass \
-      "the pin control reported the state as unavailable on this Wayland session"
-  elif (( after > before )); then
-    record wayland-always-on-top-unavailable fail \
-      "the pin control reported ${verdict##*interaction: }, but Wayland exposes no such protocol"
+  capture wayland-always-on-top-menu.png >/dev/null
+  if awk -v before="$before" -f "$HARNESS/pin-menu.awk" "$APP_LOG" >"$ARTIFACTS/wayland-always-on-top-menu.log"; then
+    record wayland-always-on-top-menu pass \
+      "Pin requested the window menu and the compositor took keyboard focus"
   else
-    record wayland-always-on-top-unavailable fail \
-      "the pin control never reported an always-on-top result"
+    record wayland-always-on-top-menu fail \
+      "missing the Pin menu request or compositor keyboard grab"
+  fi
+  if grep -q 'always-on-top=window-menu' "$ARTIFACTS/wayland-always-on-top-menu.log"; then
+    key 1:1 1:0
+    sleep 0.5
   fi
 fi
 

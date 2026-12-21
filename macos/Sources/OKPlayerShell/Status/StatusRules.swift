@@ -5,6 +5,7 @@ enum StatusDisplay: Equatable {
     case clear
     /// A spinner with a line under it: a source opening, or a cache stall.
     case progress(String)
+    case urlOpening(UrlOpenView)
     /// The session's failure card for the current source.
     case failure(FailureCard)
     /// A failure of the shell itself (no renderer, no session, the engine quit):
@@ -13,6 +14,15 @@ enum StatusDisplay: Equatable {
 
     /// Whether anything covers the video.
     var isClear: Bool { self == .clear }
+
+    /// Volume, seek feedback and command errors stay available above a wait.
+    /// A failure card owns the message and actions for the failed source.
+    var allowsToast: Bool {
+        switch self {
+        case .clear, .progress, .urlOpening: return true
+        case .failure, .shellFailure: return false
+        }
+    }
 }
 
 /// Turns what the session reports into what the status layer shows. The session
@@ -29,6 +39,7 @@ enum StatusRules {
         switch surface {
         case .clear: return .clear
         case .loading(let label), .buffering(_, let label): return .progress(label)
+        case .urlOpening(let view): return .urlOpening(view)
         case .failed(let card): return .failure(card)
         }
     }

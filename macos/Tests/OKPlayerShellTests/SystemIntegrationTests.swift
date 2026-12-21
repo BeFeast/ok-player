@@ -124,6 +124,22 @@ final class SystemIntegrationTests: XCTestCase {
         XCTAssertNil(menu.items[0].action, "an empty list has nothing to clear")
     }
 
+    func testPrivateSessionHidesRecentsAndInvalidatesStaleActionsWithoutClearing() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("example.mov")
+        let list = FakeRecentDocumentList(urls: [url])
+        let recent = OpenRecentMenu(list: list) { _ in XCTFail("Opened a hidden recent item") }
+        let menu = try XCTUnwrap(recent.item.submenu)
+        let old = try XCTUnwrap(menu.items.first)
+        recent.privateSession = true
+        recent.menuNeedsUpdate(menu)
+        XCTAssertTrue(menu.items.isEmpty)
+        recent.openEntry(old)
+        recent.clearEntries(old)
+        recent.privateSession = false
+        XCTAssertEqual(menu.items.first?.title, url.lastPathComponent)
+        XCTAssertEqual(list.urls, [url])
+    }
+
     // MARK: Dock menu
 
     func testTheDockMenuFollowsTheSessionState() {
@@ -202,6 +218,19 @@ final class SystemIntegrationTests: XCTestCase {
         rig.system.update(Snapshots.media(.playing))
         XCTAssertTrue(rig.recents.noted.isEmpty)
         XCTAssertEqual(rig.center.writes.count, 1, "Now Playing still shows the file")
+    }
+
+    func testGuestQueueRemainsOutOfSystemRecentsAndNowPlayingAfterPrivateEnds() {
+        let rig = Rig()
+        rig.system.privateSession = true
+        rig.system.update(Snapshots.media(.paused, title: "Guest"), guestQueue: true)
+        rig.system.privateSession = false
+        rig.system.update(Snapshots.media(.playing, path: "/m/second.wav", title: "Secret"), guestQueue: true)
+        XCTAssertTrue(rig.recents.noted.isEmpty)
+        XCTAssertEqual(rig.center.last?.info?[MPMediaItemPropertyTitle] as? String, "OK Player")
+        rig.system.update(Snapshots.media(.paused, path: "/m/public.wav", title: "Public"))
+        XCTAssertEqual(rig.recents.noted.map(\.lastPathComponent), ["public.wav"])
+        XCTAssertEqual(rig.center.last?.info?[MPMediaItemPropertyTitle] as? String, "Public")
     }
 
     func testThePlaylistFeedsTheQueuePositionNextPreviousAndTheDockMenu() throws {

@@ -26,8 +26,10 @@ name: macOS player preview
 #   2. `verify` (macos-26 matrix): downloads the built ZIP once per shard and runs its
 #      deterministic duration-balanced subset of scenarios + negative controls in
 #      parallel, uploading per-shard `macos-verify-shard-*` evidence.
-#   3. `aggregate` (ubuntu-latest): merges the build receipt and all shard outputs into
-#      the canonical evidence layout, fails if any shard or scenario is missing,
+#   3. `aggregate` (ubuntu-latest): first names why an earlier job failed (no hosted
+#      runner, a failed step, or a failed upload; #1226), then merges the build receipt
+#      and all shard outputs into the canonical evidence layout, fails if any shard or
+#      scenario is missing,
 #      duplicated or failed, and publishes the single `macos-player-<sha>-<run_id>`
 #      artifact that scripts/mac-ci-bridge.py and scripts/publish-macos-beta.py expect.
 #
@@ -57,10 +59,12 @@ on:
       - 'macos/**'
       - 'LICENSE*'
       - 'THIRD-PARTY-NOTICES.md'
-      - 'scripts/build-macos-preview.sh'
+      - 'scripts/build-macos-*.sh'
+      - 'scripts/tests/macos-beta-publisher.Tests.py'
       - 'scripts/publish-macos-beta.py'
       - 'scripts/linux-appimage.py'
       - 'scripts/generate-macos-*.py'
+      - 'scripts/check-macos-*.py'
       - 'scripts/macos-*.sh'
       - 'scripts/tests/macos-*.sh'
       - 'scripts/mac-ci-bridge.py'
@@ -479,6 +483,12 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # actions/checks read: the jobs of this run and GitHub's notes on a job it never
+    # placed on a hosted runner (#1226).
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -486,7 +496,25 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # Before any download: a build or shard that never got a macos-26 runner has no
+      # artifact, and the summary says so instead of reporting only a missing ZIP.
+      - name: Name why an earlier job failed
+        id: earlier
+        continue-on-error: true
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/verify-macos-shards.py classify-jobs \
+            --source-sha "$SOURCE_SHA" \
+            --write-jobs "$RUNNER_TEMP/run-jobs.json" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --github-output "$GITHUB_OUTPUT"
+
       - name: Download built app receipt
+        # A build that failed with a runner allocation cause never ran: there is no receipt.
+        if: needs.build.result == 'success' || steps.earlier.outputs.runner_allocation != 'true'
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -515,7 +543,8 @@ jobs:
             --output "$RUNNER_TEMP/merged" \
             --summary "$GITHUB_STEP_SUMMARY" \
             --build-result "${{ needs.build.result }}" \
-            --verify-result "${{ needs.verify.result }}"
+            --verify-result "${{ needs.verify.result }}" \
+            --jobs-json "$RUNNER_TEMP/run-jobs.json"
 
       - name: Upload player and native evidence
         if: always()

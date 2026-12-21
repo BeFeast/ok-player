@@ -4,7 +4,7 @@ import XCTest
 
 /// A session that answers `open_paths` with a scripted plan and records what the
 /// router asked and sent.
-final class FakeOpenSession: OpenSession {
+final class FakeOpenSession: OpenSession, HandoffSession {
     var plan: OpenPlan
     var reply = DispatchResult.accepted(requestId: 1)
     /// The paths of each `open_paths` query, and the folders among them.
@@ -52,6 +52,42 @@ final class OpenRouterTests: XCTestCase {
         XCTAssertTrue(router.held.isEmpty)
         XCTAssertNil(router.connect(session), "nothing is opened twice")
         XCTAssertEqual(session.dispatched.count, 1)
+    }
+
+    func testOneEpisodeOpenedAtLaunchIsTheSameOpenAsWhileRunning() throws {
+        // #1178: a single episode held at launch goes to the session as the same
+        // playlist open as when the app is running, so the session lists its
+        // sibling episodes and plays the next at EOF. A one-item title open here
+        // would leave the episode alone in the queue.
+        let episode = "/Volumes/NAS/Show/S01E01.mp4"
+        let plan = OpenPlan.open(sources: [local(episode)])
+
+        let launching = OpenRouter()
+        XCTAssertEqual(launching.open([file(episode)]), .held)
+        let atLaunch = FakeOpenSession(plan: plan)
+        let launched = try XCTUnwrap(launching.connect(atLaunch))
+
+        let running = OpenRouter()
+        let whileRunning = FakeOpenSession(plan: plan)
+        XCTAssertNil(running.connect(whileRunning))
+        let opened = running.open([file(episode)])
+
+        let command = Command.playlist(action: .open(sources: [local(episode)]))
+        XCTAssertEqual(atLaunch.dispatched, [command], "a playlist open, which brings in the siblings")
+        XCTAssertEqual(atLaunch.dispatched, whileRunning.dispatched, "launch and running open alike")
+        XCTAssertEqual(atLaunch.asked, whileRunning.asked)
+        XCTAssertEqual(launched, opened)
+        XCTAssertEqual(launched, .opened(command: command, result: .accepted(requestId: 1), title: "S01E01.mp4"))
+    }
+
+    func testAnIndividualFinderLaunchDoesNotQueueItsDirectory() {
+        let router = OpenRouter()
+        let movie = local("/media/Film.mkv")
+        XCTAssertEqual(router.open([file(movie.location)]), .held)
+        let session = FakeOpenSession(plan: .open(sources: [movie]))
+        router.connect(session, singleTitle: true)
+        XCTAssertEqual(session.dispatched, [.playlist(action: .openTitle(source: movie))])
+        XCTAssertTrue(router.held.isEmpty)
     }
 
     func testAnOpenEventWhileRunningOpensAtOnce() {

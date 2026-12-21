@@ -2,14 +2,18 @@ import AppKit
 
 final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     let searchField = NSSearchField()
-    let themeControl = NSSegmentedControl(labels: ["Light", "Auto"], trackingMode: .selectOne, target: nil, action: nil)
+    let themeControl = SettingsThemePicker(namedThemes: Riviera.enabled)
     let privateSessionSwitch = NSSwitch()
     let retentionPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     let clearHistoryButton = NSButton(title: "Clear Watch History…", target: nil, action: nil)
     let content = SettingsScrollView()
     private let rail = SettingsScrollView()
+    private let pageTitle = SettingsStyle.heading("", size: 23)
+    private(set) lazy var sectionsButton = SettingsSections(scroll: content)
     private let problem = NSTextField(wrappingLabelWithString: "")
     private let themeNote = NSTextField(wrappingLabelWithString: "")
+    private weak var appearancePreview: SettingsScene?
+    private let appearanceDefaults: UserDefaults
     private let historyCountNote = NSTextField(wrappingLabelWithString: "")
     private let privacyProblemLabel = NSTextField(wrappingLabelWithString: "")
     private let destinations: [SettingsDestination]
@@ -37,6 +41,11 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var videoPane: VideoSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var integrationPane: IntegrationSettingsPane?
+    /// The YouTube sign-in card under Integration; `nil` without a model.
+    var youTubeAccount: YouTubeAccountModel?
+    private(set) var youTubeAccountPane: YouTubeAccountPane?
+    var jellyfinLibrary: JellyfinLibrary?
+    private(set) var jellyfinPane: JellyfinSettingsPane?
     private(set) var replayCacheView: ReplayCacheView = .empty
     private(set) var replayCachePane: ReplayCacheSettingsPane?
     private(set) var karaokeServiceView: KaraokeServiceSnapshot = .empty
@@ -63,8 +72,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onStepSubtitleDelay: ((Bool) -> Void)?
     var onResetSubtitleDelay: (() -> Void)?
     var onAddSubtitleFile: (() -> Void)?
-    var onAttemptScribe: (() -> Void)?
-    var onAttemptOnlineSearch: (() -> Void)?
+    var onOpenSubtitleServices: (() -> Void)?
     var onShowAudio: (() -> Void)?
     var onAudioCommand: ((Command) -> Void)?
     var onEditShortcuts: ((ShortcutEdit) -> Void)?
@@ -89,11 +97,12 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var updates: PlayerUpdates?
     var openUpdateURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
-    init(state: SettingsState, playback: PlaybackSettingsState = .default) {
+    init(state: SettingsState, playback: PlaybackSettingsState = .default, appearanceDefaults: UserDefaults = .standard) {
+        self.appearanceDefaults = appearanceDefaults
         shownTheme = state.theme
         playbackState = playback
         destinations = state.sections + [state.about]
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 940, height: 698),
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 840, height: 570),
                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
                    backing: .buffered, defer: false)
         title = "Settings"
@@ -102,7 +111,9 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         // instead of switching the display back to the desktop (#1011).
         collectionBehavior.formUnion([.moveToActiveSpace, .fullScreenAuxiliary])
         contentMinSize = NSSize(width: 620, height: 450)
-        backgroundColor = PaletteRole.canvas.color
+        backgroundColor = SettingsStyle.canvas
+        titlebarAppearsTransparent = true
+        titlebarSeparatorStyle = .none
         build(sections: state.sections, about: state.about)
         navigate(to: .appearance)
     }
@@ -129,11 +140,17 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     }
 
     private func build(sections: [SettingsDestination], about: SettingsDestination) {
-        let root = SettingsBackdrop(.canvas)
+        let root = PalettePanel(fill: SettingsStyle.canvas, border: .clear, radius: 0)
         contentView = root
-        let sidebar = SettingsBackdrop(.canvas, shaded: true)
-        let divider = SettingsBackdrop(.borderSubtle)
-        let footerLine = SettingsBackdrop(.borderSubtle)
+        let sidebar = NSVisualEffectView()
+        sidebar.material = .sidebar
+        sidebar.blendingMode = .behindWindow
+        sidebar.state = .followsWindowActiveState
+        sidebar.wantsLayer = true
+        sidebar.layer?.cornerRadius = 17
+        sidebar.layer?.cornerCurve = .continuous
+        sidebar.layer?.masksToBounds = true
+        let footerLine = SettingsStyle.divider()
         aboutButton = makeButton(about)
         searchField.placeholderString = "Search settings"
         searchField.setAccessibilityLabel("Search settings")
@@ -145,8 +162,6 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         themeControl.setAccessibilityLabel("App theme")
         themeControl.target = self
         themeControl.action = #selector(selectTheme)
-        themeControl.setWidth(90, forSegment: 0)
-        themeControl.setWidth(90, forSegment: 1)
         privateSessionSwitch.setAccessibilityLabel("Private session")
         privateSessionSwitch.target = self
         privateSessionSwitch.action = #selector(togglePrivateSession)
@@ -161,10 +176,13 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         rail.list.spacing = 2
         railButtons = sections.map { makeButton($0) }
         rail.setRows(railButtons)
+        for button in railButtons where button.page == .audio || button.page == .integration {
+            rail.list.setCustomSpacing(10, after: button)
+        }
         content.list.spacing = 16
-        content.list.edgeInsets = NSEdgeInsets(top: 28, left: 24, bottom: 28, right: 44)
+        content.list.edgeInsets = NSEdgeInsets(top: 8, left: 22, bottom: 22, right: 22)
 
-        for view in [sidebar, divider, content] as [NSView] {
+        for view in [sidebar, pageTitle, sectionsButton, content] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(view)
         }
@@ -172,20 +190,20 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             view.translatesAutoresizingMaskIntoConstraints = false
             sidebar.addSubview(view)
         }
-        let width = sidebar.widthAnchor.constraint(equalTo: root.widthAnchor, multiplier: 0.30)
-        width.priority = .defaultHigh
+        // A proportional sidebar with a lower bound can make AppKit enlarge
+        // the window when the user asks for its minimum content size.
         NSLayoutConstraint.activate([
-            width, sidebar.widthAnchor.constraint(lessThanOrEqualToConstant: 282),
-            sidebar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            sidebar.topAnchor.constraint(equalTo: root.topAnchor),
-            sidebar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            divider.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
-            divider.topAnchor.constraint(equalTo: root.topAnchor),
-            divider.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            divider.widthAnchor.constraint(equalToConstant: 1),
-            content.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            sidebar.widthAnchor.constraint(equalToConstant: 180),
+            sidebar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
+            sidebar.topAnchor.constraint(equalTo: root.topAnchor, constant: 4),
+            sidebar.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -5),
+            content.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
             content.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            content.topAnchor.constraint(equalTo: root.topAnchor),
+            pageTitle.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 22),
+            pageTitle.topAnchor.constraint(equalTo: root.topAnchor, constant: 13),
+            sectionsButton.centerYAnchor.constraint(equalTo: pageTitle.centerYAnchor),
+            sectionsButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+            content.topAnchor.constraint(equalTo: pageTitle.bottomAnchor, constant: 10),
             content.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             searchField.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 10),
             searchField.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -10),
@@ -198,10 +216,9 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             footerLine.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 19),
             footerLine.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -19),
             footerLine.bottomAnchor.constraint(equalTo: aboutButton.topAnchor, constant: -10),
-            footerLine.heightAnchor.constraint(equalToConstant: 1),
             aboutButton.leadingAnchor.constraint(equalTo: searchField.leadingAnchor),
             aboutButton.trailingAnchor.constraint(equalTo: searchField.trailingAnchor),
-            aboutButton.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -11)
+            aboutButton.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -6)
         ])
     }
 
@@ -214,6 +231,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         let text = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { showPage(); return }
         let hits = search(text)
+        sectionsButton.show([])
         aboutPane = nil
         playbackPane = nil
         subtitlesPane = nil
@@ -223,19 +241,25 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         picturePane = nil
         videoPane = nil
         integrationPane = nil
+        jellyfinPane = nil
         replayCachePane = nil
         karaokeServicePane = nil
         resultButtons = hits.map { hit in
             let label = hit.label == hit.destination.title ? hit.label : "\(hit.label) — \(hit.destination.title)"
             return makeButton(hit.destination, label: label)
         }
-        let heading = label(hits.isEmpty ? "No matching settings" : "Search results", weight: .semibold)
-        content.setRows([card([heading] + resultButtons.map { $0 as NSView })])
+        pageTitle.stringValue = hits.isEmpty ? "No matching settings" : "Search results"
+        if hits.isEmpty {
+            let hint = label("Try a setting such as volume, language or history.", muted: true)
+            content.setRows([hint])
+        } else {
+            content.setRows([SettingsStyle.form(resultButtons, spacing: 4)])
+        }
     }
 
     @objc private func openFirstSearchResult() {
         guard !searchField.stringValue.isEmpty else { showPage(); return }
-        if let button = resultButtons.first { navigate(to: button.page) }
+        if let button = resultButtons.first { openPage(button) }
     }
 
     private func makeButton(_ destination: SettingsDestination, label: String? = nil) -> SettingsRailButton {
@@ -246,7 +270,12 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     }
 
     @objc private func openPage(_ sender: SettingsRailButton) {
+        let showJellyfin = sender.page == .integration && sender.title.hasPrefix("Jellyfin · ")
         navigate(to: sender.page)
+        if showJellyfin, let jellyfinPane {
+            contentView?.layoutSubtreeIfNeeded()
+            sectionsButton.reveal(jellyfinPane)
+        }
     }
 
     func navigate(to page: SettingsPage) {
@@ -260,11 +289,13 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
 
     private func showPage() {
         resultButtons = []
+        sectionsButton.show([])
         for button in railButtons + [aboutButton!] {
             button.state = button.page == selectedPage ? .on : .off
             button.needsDisplay = true
         }
         guard let destination = destinations.first(where: { $0.id == selectedPage }) else { return }
+        pageTitle.stringValue = destination.title
         aboutPane = nil
         playbackPane = nil
         subtitlesPane = nil
@@ -273,6 +304,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         picturePane = nil
         videoPane = nil
         integrationPane = nil
+        jellyfinPane = nil
         replayCachePane = nil
         karaokeServicePane = nil
         if destination.available && selectedPage == .appearance {
@@ -292,10 +324,10 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             pane.onStepDelay = { [weak self] later in self?.onStepSubtitleDelay?(later) }
             pane.onResetDelay = { [weak self] in self?.onResetSubtitleDelay?() }
             pane.onAddSubtitle = { [weak self] in self?.onAddSubtitleFile?() }
-            pane.onAttemptScribe = { [weak self] in self?.onAttemptScribe?() }
-            pane.onAttemptOnlineSearch = { [weak self] in self?.onAttemptOnlineSearch?() }
+            pane.onOpenSubtitleServices = { [weak self] in self?.onOpenSubtitleServices?() }
             subtitlesPane = pane
             content.setRows([pane])
+            sectionsButton.show(pane.sections)
         } else if destination.available && selectedPage == .audio {
             let pane = AudioSettingsPane(view: .empty)
             pane.onCommand = { [weak self] command in self?.onAudioCommand?(command) }
@@ -328,6 +360,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             picturePane = picture
             videoPane = pane
             content.setRows([picture, pane])
+            sectionsButton.show([("Picture", picture), ("Screenshots", pane)])
         } else if destination.available && selectedPage == .integration {
             let pane = IntegrationSettingsPane(status: integrationStatus)
             pane.show(integrationStatus, problem: integrationProblem)
@@ -350,15 +383,29 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             karaokePane.onTest = { [weak self] url, token in self?.onTestKaraokeService?(url, token) }
             karaokeServicePane = karaokePane
 
-            content.setRows([pane, replayPane, karaokePane, integrationCard()])
+            var sections: [(String, NSView)] = [("System", pane)]
+            if let jellyfinLibrary {
+                let card = JellyfinSettingsPane(library: jellyfinLibrary)
+                jellyfinPane = card
+                sections.append(("Jellyfin", card))
+            }
+            if let youTubeAccount {
+                let youTubePane = YouTubeAccountPane(model: youTubeAccount)
+                youTubeAccountPane = youTubePane
+                sections.append(("YouTube", youTubePane))
+            }
+            sections += [("Replay Cache", replayPane), ("Karaoke", karaokePane), ("Privacy", integrationCard())]
+            content.setRows(sections.map { $0.1 })
+            sectionsButton.show(sections)
         } else if destination.available && selectedPage == .updates, let updates {
-            content.setRows([updatesCard(updates.view)])
+            content.setRows(updateSections(updates.view))
         } else if destination.available && selectedPage == .about {
             let pane = AboutPane(diagnostics: aboutDiagnostics())
             aboutPane = pane
             content.setRows([pane])
+            sectionsButton.show([("App", pane), ("Engine", pane.cards[1]), ("Host", pane.cards[2])])
         } else {
-            content.setRows([card([
+            content.setRows([SettingsStyle.form([
                 label(destination.title, weight: .semibold),
                 label("This section is unavailable in this version of OK Player.", muted: true)
             ])])
@@ -374,7 +421,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         shortcutsPane?.show(rows)
     }
 
-    private func updatesCard(_ updates: ZipUpdateView) -> NSView {
+    private func updateSections(_ updates: ZipUpdateView) -> [NSView] {
         let channel = NSSegmentedControl(labels: ["Beta", "Stable"], trackingMode: .selectOne,
                                          target: self, action: #selector(selectUpdateChannel(_:)))
         channel.setAccessibilityLabel("Update channel")
@@ -382,56 +429,61 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         channel.isEnabled = updates.canCheck
         let check = NSButton(title: "Check for Updates", target: self, action: #selector(checkForUpdates))
         check.isEnabled = updates.canCheck
-        let automatic = NSButton(checkboxWithTitle: "Automatic checks", target: self,
-                                 action: #selector(changeAutomaticChecks(_:)))
-        automatic.state = updates.preferences.automatic == false ? .off : .on
-        automatic.isEnabled = updates.canConfigure
+        let modes = ZipUpdateMode.allCases
+        let mode = NSSegmentedControl(labels: modes.map(\.title), trackingMode: .selectOne,
+                                      target: self, action: #selector(selectUpdateMode(_:)))
+        mode.setAccessibilityLabel("Automatic updates")
+        mode.selectedSegment = modes.firstIndex(of: updates.preferences.mode ?? .background) ?? 0
+        mode.isEnabled = updates.canConfigure
 
-        let identities = NSStackView(views: [
-            updateRow("Current version", label("\(updates.version) · Build \(updates.build)")),
-            updateRow("Install", label(updates.installKind)),
-            updateRow("Update channel", NSStackView(views: [channel, NSView()])),
-            updateRow("Update feed", label(updates.feedUrl?.absoluteString ?? "Unavailable", muted: true)),
+        let current = label("\(updates.version) · Build \(updates.build)", weight: .medium)
+        let install = label(updates.installKind, muted: true)
+        let policy = SettingsStyle.form([
+            SettingsStyle.row([label("Update channel")], control: channel),
+            SettingsStyle.row([label("Automatic updates"), label(updates.modeDescription, muted: true)], control: mode),
+        ])
+        let details = SettingsStyle.form([
             updateRow("Last checked", label(
                 updates.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "Never")),
+            updateRow("Update feed", label(updates.feedUrl?.absoluteString ?? "Unavailable", muted: true)),
         ])
-        identities.orientation = .vertical
-        identities.alignment = .leading
-        identities.spacing = 8
-        for row in identities.arrangedSubviews {
-            row.widthAnchor.constraint(equalTo: identities.widthAnchor).isActive = true
-        }
-
-        var views: [NSView] = [
-            label("Updates", weight: .semibold), identities, automatic,
-            label(updates.message, weight: .medium),
-        ]
+        let status = label(updates.message, size: 15, weight: .semibold)
+        if updates.problem != nil { status.textColor = .systemRed }
+        let identity = SettingsStyle.row([current, install], control: check)
+        var views: [NSView] = [identity, SettingsStyle.divider(), status]
         if let offer = updates.offer {
             views.append(label("Available version \(offer.version) · Build \(offer.build)"))
         }
-        if let guidance = updates.installGuidance, !updates.canInstall {
+        if let guidance = updates.installGuidance, !updates.canDownload, !updates.canRestart {
             views.append(label(guidance, muted: true))
         }
 
         let releases = NSButton(title: "Open Releases", target: self, action: #selector(openUpdateReleases))
         releases.isEnabled = updates.releasesUrl != nil
-        let checkActions = NSStackView(views: [check, releases, NSView()])
-        checkActions.spacing = 8
-        views.append(checkActions)
-        if updates.downloadUrl != nil {
+        releases.bezelStyle = .inline
+        if updates.canRestart {
+            let restart = NSButton(title: "Restart Now", target: self, action: #selector(restartIntoUpdate))
+            let restartActions = NSStackView(views: [restart, NSView()])
+            restartActions.spacing = 8
+            views.append(restartActions)
+        } else if updates.downloadUrl != nil {
             var actions = [NSButton(title: "Open Download", target: self, action: #selector(openUpdateDownload))]
             if updates.canSkip {
                 actions.append(NSButton(title: "Skip This Build", target: self, action: #selector(skipUpdate)))
             }
-            if updates.canInstall {
-                actions.insert(NSButton(title: updates.skipped ? "Install Anyway" : "Install & Relaunch",
-                                        target: self, action: #selector(installUpdate)), at: 0)
+            if updates.canDownload {
+                actions.insert(NSButton(title: updates.skipped ? "Download Anyway" : "Download Update",
+                                        target: self, action: #selector(downloadUpdate)), at: 0)
+            }
+            if updates.canDownload, let first = actions.first {
+                views.append(NSStackView(views: [first, NSView()]))
+                actions.removeFirst()
             }
             let offerActions = NSStackView(views: actions.map { $0 as NSView } + [NSView()])
             offerActions.spacing = 8
             views.append(offerActions)
         }
-        return card(views)
+        return [SettingsStyle.form(views, spacing: 11), policy, details, NSStackView(views: [releases, NSView()])]
     }
 
     private func updateRow(_ title: String, _ value: NSView) -> NSStackView {
@@ -448,8 +500,12 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     }
 
     @objc private func checkForUpdates() { updates?.check() }
-    @objc private func changeAutomaticChecks(_ sender: NSButton) { updates?.setAutomatic(sender.state == .on) }
-    @objc private func installUpdate() { updates?.install() }
+    @objc private func selectUpdateMode(_ sender: NSSegmentedControl) {
+        let modes = ZipUpdateMode.allCases
+        if modes.indices.contains(sender.selectedSegment) { updates?.setMode(modes[sender.selectedSegment]) }
+    }
+    @objc private func downloadUpdate() { updates?.download() }
+    @objc private func restartIntoUpdate() { updates?.restart() }
     @objc private func skipUpdate() { updates?.skip() }
 
     @objc private func openUpdateDownload() {
@@ -530,21 +586,18 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     }
 
     private func updateThemeControls() {
-        switch shownTheme {
-        case .light: themeControl.selectedSegment = 0
-        case .auto: themeControl.selectedSegment = 1
-        case .dark: themeControl.selectedSegment = -1
-        }
-        themeNote.stringValue = shownTheme == .dark
-            ? "Dark is set in your existing profile. Auto follows macOS appearance."
-            : "Auto follows macOS appearance."
+        themeControl.show(shownTheme, azure: appearanceDefaults.bool(forKey: Riviera.azureKey))
+        appearancePreview?.azure = themeControl.azure
+        let light = AppearanceTheme.light.paletteName(azure: themeControl.azure)
+        themeNote.stringValue = themeControl.namedThemes
+            ? "Auto follows your Mac with \(light) in light mode and Scope in dark mode."
+            : "Auto follows your Mac. Playback controls stay dark over video."
         problem.stringValue = saveProblem ?? ""
         problem.isHidden = saveProblem == nil
     }
 
     @objc private func selectTheme() {
-        guard themeControl.selectedSegment >= 0 else { return }
-        onSelectTheme?(themeControl.selectedSegment == 0 ? .light : .auto)
+        onSelectTheme?(themeControl.selection)
     }
 
     func showPrivacy(privateSession: Bool, retention: HistoryRetention, options: [HistoryRetentionOption],
@@ -592,108 +645,63 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     }
 
     private func integrationCard() -> NSView {
-        let title = label("Privacy", size: 11, weight: .semibold, muted: true)
-        let intro = label("Keep track of what you’ve watched and where you left off. Turn on Private session when you don’t want anything saved.",
-                          muted: true)
-        let privateTitle = label("Private session")
-        let privateNote = label("Pause recording for this session only. Turns off automatically when OK Player restarts.",
-                                muted: true)
-        let privateText = NSStackView(views: [privateTitle, privateNote])
-        privateText.orientation = .vertical
-        privateText.alignment = .leading
-        privateText.spacing = 2
-        privateText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let privateRow = NSStackView(views: [privateText, NSView(), privateSessionSwitch])
-        privateRow.alignment = .centerY
+        let title = SettingsStyle.heading("Privacy")
+        let privateRow = SettingsStyle.row([
+            label("Private session"),
+            label("Pause history until you quit OK Player.", muted: true)
+        ], control: privateSessionSwitch)
 
-        let retentionTitle = label("Keep history for")
-        let retentionNote = label("Older entries are removed automatically when you lower this limit or reopen OK Player.",
-                                  muted: true)
-        let retentionText = NSStackView(views: [retentionTitle, retentionNote])
-        retentionText.orientation = .vertical
-        retentionText.alignment = .leading
-        retentionText.spacing = 2
-        retentionText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         retentionPopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 124).isActive = true
-        let retentionRow = NSStackView(views: [retentionText, NSView(), retentionPopUp])
-        retentionRow.alignment = .centerY
+        let retentionRow = SettingsStyle.row([
+            label("Keep history for"),
+            label("Older entries are removed when you shorten the period or reopen OK Player.", muted: true)
+        ], control: retentionPopUp)
 
-        let clearTitle = label("Watch history")
         historyCountNote.font = .systemFont(ofSize: 12)
-        historyCountNote.textColor = PaletteRole.textMuted.color
-        let clearText = NSStackView(views: [clearTitle, historyCountNote])
-        clearText.orientation = .vertical
-        clearText.alignment = .leading
-        clearText.spacing = 2
-        clearText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let clearRow = NSStackView(views: [clearText, NSView(), clearHistoryButton])
-        clearRow.alignment = .centerY
+        historyCountNote.textColor = .secondaryLabelColor
+        let clearRow = SettingsStyle.row([label("Watch history"), historyCountNote], control: clearHistoryButton)
 
         privacyProblemLabel.font = .systemFont(ofSize: 12)
         privacyProblemLabel.textColor = PaletteRole.danger.color
         updatePrivacyControls()
-        return card([title, intro, privateRow, retentionRow, clearRow, privacyProblemLabel])
+        return SettingsStyle.form([title, privateRow, retentionRow, clearRow, privacyProblemLabel])
     }
 
     private func appearanceCard() -> NSView {
-        let title = label("Appearance", size: 11, weight: .semibold, muted: true)
-        let themeTitle = label("App theme", muted: true)
         themeNote.font = .systemFont(ofSize: 12)
-        themeNote.textColor = PaletteRole.textMuted.color
+        themeNote.textColor = .secondaryLabelColor
         problem.font = .systemFont(ofSize: 12)
         problem.textColor = PaletteRole.danger.color
-        let notes = NSStackView(views: [themeTitle, themeNote, problem])
-        notes.orientation = .vertical
-        notes.alignment = .leading
-        notes.spacing = 2
-        notes.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let theme = NSStackView(views: [notes, NSView(), themeControl])
-        theme.alignment = .centerY
-        let details = [
-            ("Player surface", "Dark video plane"),
-            ("Window chrome", "Native window controls"),
-            ("Fullscreen caption", "Hidden"),
-            ("Accent", "BeFeast blue"),
-        ].map { name, value -> NSView in
-            let name = label(name, muted: true)
-            name.widthAnchor.constraint(equalToConstant: 112).isActive = true
-            let value = label(value)
-            value.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-            let row = NSStackView(views: [name, value, NSView()])
-            row.spacing = 0
-            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
-            return row
+        let theme: NSStackView
+        if themeControl.namedThemes {
+            theme = NSStackView(views: [themeControl, themeNote])
+            theme.orientation = .vertical
+            theme.alignment = .centerX
+            theme.spacing = 8
+            themeNote.alignment = .center
+            themeNote.widthAnchor.constraint(equalTo: theme.widthAnchor).isActive = true
+        } else {
+            theme = SettingsStyle.row([SettingsStyle.heading("App theme"), themeNote], control: themeControl)
         }
+        let scene = SettingsScene()
+        scene.setAccessibilityElement(true)
+        scene.setAccessibilityRole(.image)
+        scene.setAccessibilityLabel("Player appearance preview")
+        scene.showsPalette = themeControl.namedThemes
+        appearancePreview = scene
         updateThemeControls()
-        return card([title, theme] + details)
+        let preferred = scene.heightAnchor.constraint(equalTo: scene.widthAnchor, multiplier: 0.46)
+        preferred.priority = .defaultHigh
+        NSLayoutConstraint.activate([preferred, scene.heightAnchor.constraint(lessThanOrEqualToConstant: 268)])
+        return SettingsStyle.form([scene, theme, problem], spacing: 18)
     }
 
     private func label(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                        muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 
-    private func card(_ rows: [NSView]) -> NSView {
-        let panel = PalettePanel(radius: 8)
-        let stack = NSStackView(views: rows)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 18
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 18, right: 17)
-        panel.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor)
-        ])
-        for row in rows {
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
-        return panel
-    }
 }

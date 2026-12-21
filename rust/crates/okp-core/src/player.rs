@@ -137,7 +137,10 @@ pub enum PlayerCommand {
     Seek(SeekRequest),
     /// Set the paused flag explicitly (`true` = pause, `false` = resume).
     SetPaused(bool),
-    /// Toggle the paused flag.
+    /// Toggle the paused flag. The core resolves the toggle against its own status;
+    /// an engine should be told the resolved flag
+    /// ([`PlayerMachine::pause_request`]) rather than a relative toggle, so the
+    /// engine ends where the core says it is.
     TogglePause,
     /// Select an audio or subtitle track (`None` deselects / turns it off).
     SelectTrack { kind: TrackKind, id: Option<i64> },
@@ -306,6 +309,25 @@ pub struct PlaybackSnapshot {
 pub struct PlayerMachine {
     snapshot: PlaybackSnapshot,
     next_request_id: u64,
+    /// The newest pause/resume command the engine has not settled yet.
+    pause_request: Option<PauseRequest>,
+}
+
+/// A pause or resume the core asked the engine for, still in flight: the engine
+/// has neither replied to it nor reported the paused flag it asked for.
+///
+/// Until then a paused report that contradicts it is stale. Consider a quick
+/// pause then resume: the engine may report `paused` for the first command after
+/// the core already shows the second one's `Playing`. Folding that report in
+/// would show `Paused` until the second report arrives, and a toggle in that
+/// window would decide from the wrong state (#1300). Only the newest request is
+/// kept; it supersedes older ones, whose replies are then ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseRequest {
+    /// The id [`PlayerMachine::apply_command`] handed out for the command.
+    pub request_id: u64,
+    /// The paused flag the command asked for.
+    pub paused: bool,
 }
 
 impl PlayerMachine {
@@ -327,6 +349,14 @@ impl PlayerMachine {
         self.snapshot.status
     }
 
+    /// The newest pause/resume command still in flight, if any. While one is,
+    /// [`PropertyChange::Paused`] reports that contradict it are ignored; once it
+    /// settles, the engine's paused report is authoritative again.
+    #[must_use]
+    pub fn pause_request(&self) -> Option<PauseRequest> {
+        self.pause_request
+    }
+
     /// Validate `command` against the current state, apply the optimistic lifecycle
     /// transition, and report whether it should be forwarded to the engine. Only an
     /// [`CommandOutcome::Accepted`] consumes a request id.
@@ -346,6 +376,7 @@ impl PlayerMachine {
                 let volume = self.snapshot.volume;
                 let mute = self.snapshot.mute;
                 let speed = self.snapshot.speed;
+                self.pause_request = None;
                 self.snapshot = PlaybackSnapshot {
                     status: PlaybackStatus::Opening,
                     source: Some(request.source.clone()),
@@ -364,6 +395,7 @@ impl PlayerMachine {
                 let volume = self.snapshot.volume;
                 let mute = self.snapshot.mute;
                 let speed = self.snapshot.speed;
+                self.pause_request = None;
                 self.snapshot = PlaybackSnapshot {
                     volume,
                     mute,
@@ -422,6 +454,8 @@ impl PlayerMachine {
             }
             PlayerEvent::Ended(reason) => {
                 if self.snapshot.status != PlaybackStatus::Idle {
+                    // Nothing is left to pause; a late reply changes nothing.
+                    self.pause_request = None;
                     self.snapshot.status = PlaybackStatus::Ended;
                     self.snapshot.end_reason = Some(reason);
                 }
@@ -431,6 +465,14 @@ impl PlayerMachine {
             PlayerEvent::Chapters(chapters) => self.snapshot.chapters = chapters,
             PlayerEvent::Error(error) => self.snapshot.last_error = Some(error),
             PlayerEvent::Reply(reply) => {
+                // The engine has carried out (or refused) the newest pause request:
+                // its next paused report describes the result, so trust it again.
+                if self
+                    .pause_request
+                    .is_some_and(|request| request.request_id == reply.request_id)
+                {
+                    self.pause_request = None;
+                }
                 if let CommandResult::Failed(message) = reply.result {
                     self.snapshot.last_error = Some(PlayerError {
                         kind: PlayerErrorKind::CommandFailed,
@@ -446,6 +488,16 @@ impl PlayerMachine {
             PropertyChange::TimePos(value) => self.snapshot.time_pos = value,
             PropertyChange::Duration(value) => self.snapshot.duration = value,
             PropertyChange::Paused(paused) => {
+                // A report that contradicts the newest in-flight request is stale:
+                // the engine has not caught up with it yet. A matching report
+                // confirms the request, so later reports (EOF, media keys, the
+                // engine pausing on its own) apply at once again.
+                if let Some(request) = self.pause_request {
+                    if request.paused != paused {
+                        return;
+                    }
+                    self.pause_request = None;
+                }
                 // Reconcile the lifecycle only while media is interactive; ignore stray
                 // pause echoes while Idle/Opening/Ended.
                 if self.snapshot.status.is_active() {
@@ -481,7 +533,11 @@ impl PlayerMachine {
             } else {
                 PlaybackStatus::Playing
             };
-            self.accept()
+            let outcome = self.accept();
+            if let CommandOutcome::Accepted { request_id } = outcome {
+                self.pause_request = Some(PauseRequest { request_id, paused });
+            }
+            outcome
         } else {
             CommandOutcome::Rejected(RejectReason::NoActiveMedia)
         }
@@ -621,6 +677,166 @@ mod tests {
             machine.apply_command(&PlayerCommand::TogglePause),
             CommandOutcome::Accepted { .. }
         ));
+        assert_eq!(machine.status(), PlaybackStatus::Paused);
+    }
+
+    fn reply(request_id: u64) -> PlayerEvent {
+        PlayerEvent::Reply(CommandReply {
+            request_id,
+            result: CommandResult::Ok,
+        })
+    }
+
+    fn paused_report(paused: bool) -> PlayerEvent {
+        PlayerEvent::Property(PropertyChange::Paused(paused))
+    }
+
+    /// #1300: pause then resume before the engine reports the first one. The
+    /// late `paused` report from the pause must not flip the status back.
+    #[test]
+    fn a_late_paused_report_from_an_earlier_toggle_does_not_revert_the_status() {
+        let mut machine = playing();
+        let pause = request_id(machine.apply_command(&PlayerCommand::TogglePause));
+        assert_eq!(machine.status(), PlaybackStatus::Paused);
+        let resume = request_id(machine.apply_command(&PlayerCommand::TogglePause));
+        assert_eq!(machine.status(), PlaybackStatus::Playing);
+        assert_eq!(
+            machine.pause_request(),
+            Some(PauseRequest {
+                request_id: resume,
+                paused: false,
+            })
+        );
+
+        // The engine reports the first toggle's result, then replies to it.
+        machine.apply_event(paused_report(true));
+        assert_eq!(machine.status(), PlaybackStatus::Playing);
+        machine.apply_event(reply(pause));
+        assert_eq!(machine.status(), PlaybackStatus::Playing);
+        machine.apply_event(paused_report(true));
+        assert_eq!(machine.status(), PlaybackStatus::Playing);
+
+        // The second toggle lands: confirmed, nothing in flight any more.
+        machine.apply_event(paused_report(false));
+        assert_eq!(machine.status(), PlaybackStatus::Playing);
+        assert_eq!(machine.pause_request(), None);
+        machine.apply_event(reply(resume));
+        assert_eq!(machine.status(), PlaybackStatus::Playing);
+
+        // An engine-initiated pause afterwards applies at once.
+        machine.apply_event(paused_report(true));
+        assert_eq!(machine.status(), PlaybackStatus::Paused);
+    }
+
+    #[test]
+    fn a_toggle_inside_the_stale_window_decides_from_the_requested_state() {
+        let mut machine = playing();
+        let _ = machine.apply_command(&PlayerCommand::TogglePause);
+        let _ = machine.apply_command(&PlayerCommand::TogglePause);
+        machine.apply_event(paused_report(true));
+
+        // The core still shows Playing, so a third toggle pauses.
+        let third = request_id(machine.apply_command(&PlayerCommand::TogglePause));
+        assert_eq!(machine.status(), PlaybackStatus::Paused);
+        assert_eq!(
+            machine.pause_request(),
+            Some(PauseRequest {
+                request_id: third,
+                paused: true,
+            })
+        );
+        // The second toggle's `playing` report is now the stale one.
+        machine.apply_event(paused_report(false));
+        assert_eq!(machine.status(), PlaybackStatus::Paused);
+        machine.apply_event(paused_report(true));
+        assert_eq!(machine.status(), PlaybackStatus::Paused);
+        assert_eq!(machine.pause_request(), None);
+    }
+
+    #[test]
+    fn engine_pause_and_resume_apply_at_once_with_nothing_in_flight() {
+        let mut machine = playing();
+        assert_eq!(machine.pause_request(), None);
+        machine.apply_event(paused_report(true));
+        assert_eq!(machine.status(), PlaybackStatus::Paused);
+        machine.apply_event(paused_report(false));
+        assert_eq!(machine.status(), PlaybackStatus::Playing);
+    }
+
+    #[test]
+    fn the_reply_settles_a_request_the_engine_never_echoes() {
+        // Pausing while already paused changes nothing in the engine, so no
+        // paused report follows; the reply alone must settle the request.
+        let mut machine = playing();
+        let _ = machine.apply_command(&PlayerCommand::SetPaused(true));
+        machine.apply_event(paused_report(true));
+        let again = request_id(machine.apply_command(&PlayerCommand::SetPaused(true)));
+        assert!(machine.pause_request().is_some());
+        machine.apply_event(reply(again));
+        assert_eq!(machine.pause_request(), None);
+
+        // A media key resuming in the engine then applies at once.
+        machine.apply_event(paused_report(false));
+        assert_eq!(machine.status(), PlaybackStatus::Playing);
+    }
+
+    #[test]
+    fn an_engine_pause_after_the_reply_applies_even_without_a_matching_report() {
+        // The engine resumed, then paused on its own before the pump read the flag:
+        // only the reply and a `paused` report arrive. The report is the truth.
+        let mut machine = playing();
+        let _ = machine.apply_command(&PlayerCommand::SetPaused(true));
+        let resume = request_id(machine.apply_command(&PlayerCommand::TogglePause));
+        assert_eq!(machine.status(), PlaybackStatus::Playing);
+        machine.apply_event(reply(resume));
+        machine.apply_event(paused_report(true));
+        assert_eq!(machine.status(), PlaybackStatus::Paused);
+    }
+
+    #[test]
+    fn only_the_newest_request_settles_and_a_failed_reply_releases_it() {
+        let mut machine = playing();
+        let first = request_id(machine.apply_command(&PlayerCommand::TogglePause));
+        let second = request_id(machine.apply_command(&PlayerCommand::TogglePause));
+
+        // The superseded request's reply leaves the newest one in flight.
+        machine.apply_event(reply(first));
+        assert_eq!(
+            machine.pause_request().map(|request| request.request_id),
+            Some(second)
+        );
+
+        machine.apply_event(PlayerEvent::Reply(CommandReply {
+            request_id: second,
+            result: CommandResult::Failed("refused".to_owned()),
+        }));
+        assert_eq!(machine.pause_request(), None);
+        assert_eq!(
+            machine.snapshot().last_error.as_ref().map(|e| e.kind),
+            Some(PlayerErrorKind::CommandFailed)
+        );
+        // The engine's report is authoritative again.
+        machine.apply_event(paused_report(true));
+        assert_eq!(machine.status(), PlaybackStatus::Paused);
+    }
+
+    #[test]
+    fn end_of_file_and_a_new_open_drop_the_request_in_flight() {
+        let mut machine = playing();
+        let _ = machine.apply_command(&PlayerCommand::TogglePause);
+        machine.apply_event(PlayerEvent::Ended(EndReason::Eof));
+        assert_eq!(machine.status(), PlaybackStatus::Ended);
+        assert_eq!(machine.pause_request(), None);
+
+        let mut machine = playing();
+        let _ = machine.apply_command(&PlayerCommand::TogglePause);
+        let _ = machine.apply_command(&PlayerCommand::Open(OpenRequest::new(local(
+            "/media/b.mkv",
+        ))));
+        assert_eq!(machine.pause_request(), None);
+        machine.apply_event(PlayerEvent::Loaded { duration: None });
+        // The engine kept the pause across the load and reports it: it applies.
+        machine.apply_event(paused_report(true));
         assert_eq!(machine.status(), PlaybackStatus::Paused);
     }
 

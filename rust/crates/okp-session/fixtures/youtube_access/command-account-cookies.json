@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "command": {
+    "youtube_access": {
+      "action": {
+        "account_cookies": {
+          "generation": 31,
+          "cookies": [
+            {
+              "name": "SAPISID",
+              "value": "example-value",
+              "domain": ".youtube.com",
+              "path": "/",
+              "secure": true,
+              "http_only": true,
+              "expires": 1900000000
+            }
+          ]
+        }
+      }
+    }
+  }
+}

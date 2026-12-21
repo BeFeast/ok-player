@@ -22,6 +22,35 @@ enum ClipExportFormat: String, Codable, CaseIterable, Equatable {
     }
 }
 
+enum ClipExportAudio: String, Codable, Equatable {
+    case original
+    case muted
+}
+
+enum ClipLook: String, Codable, CaseIterable {
+    case neutral, warm, cool, custom
+}
+
+struct ClipEdits: Codable, Equatable {
+    var look: ClipLook
+    var cubePath: String?
+    var portraitPosition: UInt8?
+    var assumeUntagged = false
+}
+
+enum ClipRenderOutput: Codable, Equatable {
+    case preview
+    case file(destination: String, audio: ClipExportAudio)
+}
+
+struct ClipFrameSteps: Codable, Equatable {
+    var fps: Double
+    var previousStart: String?
+    var nextStart: String?
+    var previousEnd: String?
+    var nextEnd: String?
+}
+
 enum ClipExporterMode: String, Codable, CaseIterable, Equatable {
     case auto
     case executable
@@ -31,6 +60,12 @@ enum ClipExporterMode: String, Codable, CaseIterable, Equatable {
 enum ClipExportAction: Codable, Equatable {
     case configure(mode: ClipExporterMode, executable: String? = nil)
     case start(startSeconds: Double, endSeconds: Double, format: ClipExportFormat, destination: String)
+    case startWithAudio(startSeconds: Double, endSeconds: Double, format: ClipExportFormat,
+                        destination: String, audio: ClipExportAudio)
+    case startForSource(sourceGeneration: UInt64, startSeconds: Double, endSeconds: Double,
+                        format: ClipExportFormat, destination: String, audio: ClipExportAudio)
+    case render(sourceGeneration: UInt64, startSeconds: Double, endSeconds: Double,
+                edits: ClipEdits, output: ClipRenderOutput)
     case cancel
     case dismiss
 }
@@ -38,6 +73,7 @@ enum ClipExportAction: Codable, Equatable {
 enum ClipExportActionResult: Codable, Equatable {
     case configured
     case started(jobId: UInt64, destination: String, requestedDurationSeconds: Double)
+    case previewStarted(jobId: UInt64)
     case cancelling(jobId: UInt64)
     case dismissed
     case rejected(reason: String)
@@ -87,6 +123,8 @@ struct ClipExportView: Codable, Equatable {
     var defaultEndLabel = "00:00"
     var evaluatedStartSeconds: Double?
     var evaluatedEndSeconds: Double?
+    var evaluatedStartLabel: String?
+    var evaluatedEndLabel: String?
     var rangeReady = false
     var rangeReason = ""
     var requestedDurationSeconds: Double?
@@ -94,4 +132,7 @@ struct ClipExportView: Codable, Equatable {
     var suggestedFilename = "clip.mp4"
     var format: ClipExportFormat = .videoClip
     var job = ClipExportJobView()
+    var sourceGeneration: UInt64?
+    var frameSteps: ClipFrameSteps?
+    var previewPath: String?
 }

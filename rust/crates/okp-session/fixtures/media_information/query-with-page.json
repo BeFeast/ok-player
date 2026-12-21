@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "query": {
+    "media_information_with_page": { "app_build": "test", "platform": "macOS / libmpv" }
+  }
+}

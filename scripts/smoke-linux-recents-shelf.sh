@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# X11/Xvfb regression for the Continue-watching shelf layout (#702).
+# X11/Xvfb regression for the Home card grid below the hero card (#702, #1329).
 #
 # The shelf is a grid of fixed-width cards, and the defect it regressed from was a shelf
 # sized by its text: an ellipsized label reports its whole text as its natural width, so a
@@ -8,20 +8,23 @@
 # The real player is launched idle over a fixture history that carries exactly the content
 # that broke it - a very long title with emoji and hashtags, a short title, a long path, and
 # an item with no thumbnail - and the per-plane rectangles the geometry diagnostic publishes
-# (#690) are checked: every card rectangle must be the same width, the cards must share a
-# row, the shelf must stay inside its container, and the "more" affordance must stay a
-# control rather than a block sized by whatever space is left. The window is then narrowed
-# and the same widths must survive the reflow.
+# (#690) are checked: every card rectangle must be the same width, the cards must sit on the
+# rows and columns of one grid, the shelf must stay inside its container, and the History
+# affordance must stay a control rather than a block sized by whatever space is left. The
+# cards share the row on 16px gaps (#1329): a row that wrapped must leave no room for one
+# more card. The window is then narrowed and the same holds after the reflow.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ISOLATED_XVFB="$ROOT/scripts/run-linux-isolated-xvfb-session.sh"
 ISOLATED_DBUS="$ROOT/scripts/run-linux-isolated-dbus-session.sh"
 
-# Width the window is narrowed to. Wide enough to keep the designed three-card row, narrow
-# enough that the flow box has to re-lay the shelf out and would hand cards any width it had
-# left over.
+# Width the window is narrowed to. Narrow enough that the flow box has to wrap the card grid
+# onto a second row and would hand cards any width it had left over.
 NARROW_WIDTH=700
+# The outer button gap between cards in home_view.rs (column_spacing=2; each card carries
+# 6px internal hover padding on each side, for a 14px visual gap between pictures).
+CARD_GAP=2
 
 if [[ "${1:-}" == "--inner" ]]; then
   shift
@@ -124,10 +127,12 @@ size $(field recents-more-0 w "$log")x$(field recents-more-0 h "$log")" >&2
   }
 
   # Fail unless the shelf the record describes is a uniform grid. Called once per window
-  # width: a layout that only holds at the width it was designed at is not a grid.
+  # width: a layout that only holds at the width it was designed at is not a grid. Cards may
+  # wrap onto later rows, but every card starts on a column the first row opened.
   assert_uniform_shelf() {
     local log="$1" label="$2" expected_cards="$3"
-    local index=0 first_width="" first_y="" left="" right=""
+    local index=0 first_width="" first_y="" first_height="" left="" right=""
+    local -a columns=()
 
     while (( index < expected_cards )); do
       local width height x y
@@ -142,19 +147,34 @@ size $(field recents-more-0 w "$log")x$(field recents-more-0 h "$log")" >&2
       if [[ -z "$first_width" ]]; then
         first_width="$width"
         first_y="$y"
+        first_height="$height"
         left="$x"
         right=$((x + width))
+        columns+=("$x")
       else
         (( width >= first_width - 1 && width <= first_width + 1 )) || {
           echo "$label: card $index is ${width}px wide but card 0 is ${first_width}px" >&2
           dump_shelf_state "$log"
           return 1
         }
-        (( y == first_y )) || {
-          echo "$label: card $index sits at y=${y} but card 0 sits at y=${first_y}" >&2
-          dump_shelf_state "$log"
-          return 1
-        }
+        if (( y == first_y )); then
+          columns+=("$x")
+        else
+          (( y >= first_y + first_height )) || {
+            echo "$label: card $index sits at y=${y}, inside the first row at y=${first_y}" >&2
+            dump_shelf_state "$log"
+            return 1
+          }
+          local column on_grid=0
+          for column in "${columns[@]}"; do
+            if (( x >= column - 1 && x <= column + 1 )); then on_grid=1; fi
+          done
+          (( on_grid == 1 )) || {
+            echo "$label: card $index starts at x=${x}, off the columns ${columns[*]}" >&2
+            dump_shelf_state "$log"
+            return 1
+          }
+        fi
         if (( x < left )); then left="$x"; fi
         if (( x + width > right )); then right=$((x + width)); fi
       fi
@@ -165,6 +185,32 @@ size $(field recents-more-0 w "$log")x$(field recents-more-0 h "$log")" >&2
       echo "$label: the cards have no width" >&2
       return 1
     }
+
+    # The columns of the first row sit one card and one gap apart: the flow box hands
+    # nothing it has left over to the gutters.
+    local column_index=1
+    while (( column_index < ${#columns[@]} )); do
+      local gap=$(( columns[column_index] - columns[column_index - 1] - first_width ))
+      (( gap >= CARD_GAP - 2 && gap <= CARD_GAP + 2 )) || {
+        echo "$label: columns ${columns[*]} leave a ${gap}px gutter between ${first_width}px cards" >&2
+        dump_shelf_state "$log"
+        return 1
+      }
+      column_index=$((column_index + 1))
+    done
+
+    # A row that wrapped must have used its width: no room left for one more card.
+    local shelf_x shelf_w row_right
+    shelf_x="$(field idle-shelf-0 local-x "$log")"
+    shelf_w="$(field idle-shelf-0 w "$log")"
+    row_right=$(( columns[${#columns[@]} - 1] + first_width ))
+    if (( ${#columns[@]} < expected_cards )) && [[ -n "$shelf_x" && -n "$shelf_w" ]]; then
+      (( shelf_x + shelf_w - row_right < first_width + CARD_GAP )) || {
+        echo "$label: the first row ends at ${row_right} but the shelf runs to $((shelf_x + shelf_w))" >&2
+        dump_shelf_state "$log"
+        return 1
+      }
+    fi
 
     local container_x container_w
     container_x="$(field welcome local-x "$log")"
@@ -180,8 +226,8 @@ size $(field recents-more-0 w "$log")x$(field recents-more-0 h "$log")" >&2
       return 1
     }
 
-    # The affordance that opens History shares the shelf's grid. It must be a control
-    # inside its cell, not the cell-sized slab that leftover space used to make of it.
+    # The affordance that opens History heads the grid. It must be a control, not a
+    # block sized by whatever space is left around the cards.
     local more_w more_y more_h
     more_w="$(field recents-more-0 w "$log")"
     more_y="$(field recents-more-0 local-y "$log")"
@@ -230,7 +276,7 @@ size $(field recents-more-0 w "$log")x$(field recents-more-0 h "$log")" >&2
   # has been built, so wait for the last card rather than a fixed sleep.
   shelf_ready=0
   for _ in $(seq 1 160); do
-    if [[ -n "$(field recent-card-2 w "$OUT_DIR/app.log")" ]]; then
+    if [[ -n "$(field recent-card-3 w "$OUT_DIR/app.log")" ]]; then
       shelf_ready=1
       break
     fi
@@ -241,9 +287,10 @@ size $(field recents-more-0 w "$log")x$(field recents-more-0 h "$log")" >&2
     cat "$OUT_DIR/app.log" >&2
     exit 1
   }
-  # A fourth card would mean the shelf stopped capping itself at the welcome item limit.
-  [[ -z "$(field recent-card-3 w "$OUT_DIR/app.log")" ]] || {
-    echo "the shelf rendered more cards than the welcome item limit" >&2
+  # The newest row is the hero card, not a grid card: a fifth card would mean the hero was
+  # also repeated in the grid.
+  [[ -z "$(field recent-card-4 w "$OUT_DIR/app.log")" ]] || {
+    echo "the grid repeated the hero row as a card" >&2
     exit 1
   }
 
@@ -256,7 +303,7 @@ size $(field recents-more-0 w "$log")x$(field recents-more-0 h "$log")" >&2
     echo "the layout never settled at the default window width" >&2
     exit 1
   }
-  wide_width="$(assert_uniform_shelf "$OUT_DIR/app.log" wide 3)" || exit 1
+  wide_width="$(assert_uniform_shelf "$OUT_DIR/app.log" wide 4)" || exit 1
 
   xdotool windowsize "$window_id" "$NARROW_WIDTH" 680
   narrowed=0
@@ -278,11 +325,11 @@ size $(field recents-more-0 w "$log")x$(field recents-more-0 h "$log")" >&2
   if command -v import >/dev/null 2>&1; then
     import -window "$window_id" "$OUT_DIR/shelf-narrow.png" || true
   fi
-  narrow_width="$(assert_uniform_shelf "$OUT_DIR/app.log" narrow 3)" || exit 1
+  narrow_width="$(assert_uniform_shelf "$OUT_DIR/app.log" narrow 4)" || exit 1
 
-  # The card is a fixed tile, so narrowing the window may change how many cards share a row
-  # but must never change how wide one is.
-  (( narrow_width >= wide_width - 1 && narrow_width <= wide_width + 1 )) || {
+  # Cards share the row, so a narrower window may give them a different width, but never
+  # wider than at the default width.
+  (( narrow_width <= wide_width + 1 )) || {
     echo "cards are ${wide_width}px wide at the default width but ${narrow_width}px when narrowed" >&2
     exit 1
   }
@@ -298,7 +345,7 @@ size $(field recents-more-0 w "$log")x$(field recents-more-0 h "$log")" >&2
   fi
 
   printf '%s\n' \
-    "card_width_survives_reflow=${wide_width}" \
+    "card_width_reflow=${wide_width}..${narrow_width}" \
     'fatal_diagnostics=absent' >>"$OUT_DIR/results.txt"
   exit 0
 fi

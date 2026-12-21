@@ -24,5 +24,51 @@ if [[ "$owner" == 0 ]]; then
   exit 0
 fi
 
-chown -R "$owner:$group" -- "$@"
+workspace_abs="$(cd -- "$WORKSPACE" && pwd -P)"
+
+# Collect workspace-relative output paths and every non-symlink directory
+# ancestor strictly between the workspace root and each output (#1262).
+declare -A ancestor_dirs=()
+output_paths=()
+
+for rel in "$@"; do
+  if [[ "$rel" == /* ]]; then
+    abs="$(realpath -ms -- "$rel")"
+  else
+    abs="$(realpath -ms -- "$WORKSPACE/$rel")"
+  fi
+  case "$abs" in
+    "$workspace_abs"/*) ;;
+    *)
+      echo "container-fixup-ownership: path escapes workspace: $rel" >&2
+      exit 1
+      ;;
+  esac
+  output_paths+=("$abs")
+
+  cur="$(dirname -- "$abs")"
+  while [[ "$cur" != "$workspace_abs" ]]; do
+    case "$cur" in
+      "$workspace_abs"/*) ;;
+      *)
+        echo "container-fixup-ownership: ancestor escapes workspace: $cur" >&2
+        exit 1
+        ;;
+    esac
+    if [[ -L "$cur" ]]; then
+      echo "container-fixup-ownership: refusing symlink ancestor: $cur" >&2
+      exit 1
+    fi
+    ancestor_dirs["$cur"]=1
+    cur="$(dirname -- "$cur")"
+  done
+done
+
+for dir in "${!ancestor_dirs[@]}"; do
+  if [[ -e "$dir" || -L "$dir" ]]; then
+    chown "$owner:$group" -- "$dir"
+  fi
+done
+
+chown -R "$owner:$group" -- "${output_paths[@]}"
 echo "container-fixup-ownership: outputs chowned to $owner:$group (rootful runtime)"

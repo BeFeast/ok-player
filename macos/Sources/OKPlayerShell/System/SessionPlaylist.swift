@@ -1,5 +1,15 @@
 import Foundation
 
+extension PlaylistState {
+    /// Opening the page again would replace Up Next with a single URL.
+    /// Jump to the failed occurrence, even if the same song appears twice.
+    func retryURL(_ source: MediaSource) -> Command {
+        guard items.count > 1, let index = currentIndex, items.indices.contains(index),
+              items[index].source == source else { return .open(source: source) }
+        return .playlist(action: .jump(index: index))
+    }
+}
+
 /// Next and previous item over the session playlist (docs/session-abi.md, Playlist).
 /// The session steps in play order and wraps at both ends whatever the repeat mode,
 /// so both steps go somewhere exactly when the playlist has two items or more.

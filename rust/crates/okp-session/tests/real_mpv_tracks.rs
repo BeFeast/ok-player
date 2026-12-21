@@ -501,3 +501,70 @@ fn subtitle_settings_language_autoload_secondary_and_style_apply_on_real_libmpv(
     drop(session);
     root.close().expect("fixture directory is removed");
 }
+
+#[test]
+fn real_mpv_replays_a_line_from_off_and_pauses_again_with_subtitles_off() {
+    use okp_session::protocol::{SeekMode, SeekPrecision, SubtitleAction, SubtitleActionResult};
+
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-real-dialogue");
+    let media = write_media_fixture(root.path());
+    fs::write(
+        root.path().join("movie.en.srt"),
+        "1\n00:00:00,700 --> 00:00:01,600\nA short line\n",
+    )
+    .unwrap();
+    let session = Session::new(&headless_config(root.path())).unwrap();
+    open(&session, &media);
+    assert!(wait_for(
+        || subtitle_count(&session) == 1 && session.snapshot().status == Status::Paused
+    ));
+    accepted(session.dispatch(&Command::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id: None,
+    }));
+    accepted(session.dispatch(&Command::Seek {
+        seconds: 1.3,
+        mode: SeekMode::Absolute,
+        precision: SeekPrecision::Exact,
+    }));
+    assert!(
+        wait_for(|| {
+            let snapshot = session.snapshot();
+            snapshot.status == Status::Paused
+                && snapshot.time_pos.is_some_and(|p| (p - 1.3).abs() < 0.1)
+                && tracks(&session).subtitles[0].selected
+        }),
+        "Could not position fixture: {:?}",
+        session.snapshot()
+    );
+    let result = session.dispatch(&Command::Subtitles {
+        action: SubtitleAction::ReplayDialogue {},
+    });
+    assert!(
+        matches!(result, DispatchResult::Subtitles { result: SubtitleActionResult::Done {ref message, ..} } if message == "Replaying the line"),
+        "{result:?}"
+    );
+    assert!(
+        wait_for(|| {
+            let snapshot = session.snapshot();
+            snapshot.status == Status::Playing
+                && snapshot.time_pos.is_some_and(|p| p < 1.2)
+                && !tracks(&session).subtitles[0].selected
+        }),
+        "Replay did not start with the temporary track: {:?}",
+        session.snapshot()
+    );
+    assert!(
+        wait_for(|| {
+            let snapshot = session.snapshot();
+            snapshot.status == Status::Paused
+                && snapshot.time_pos.is_some_and(|p| (1.2..1.75).contains(&p))
+                && tracks(&session).subtitles[0].selected
+        }),
+        "Replay did not restore Off and pause: {:?}",
+        session.snapshot()
+    );
+    drop(session);
+    root.close().unwrap();
+}

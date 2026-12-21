@@ -28,6 +28,7 @@ extension NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(PlayerCommandResponder.performPlayerCommand(_:)),
                               keyEquivalent: "")
         item.applyPlayerKeyEquivalent(keyEquivalent)
+        item.image = CommandSymbols.image(for: id)
         item.representedObject = id
         return item
     }

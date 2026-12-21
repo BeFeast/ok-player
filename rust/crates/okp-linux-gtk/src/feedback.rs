@@ -57,6 +57,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         .destroy_with_parent(true)
         .default_width(520)
         .build();
+    window_frame::native_title(&window);
     state.borrow().feedback_window.set(Some(&window));
     apply_settings_window_theme(&window, appearance);
 

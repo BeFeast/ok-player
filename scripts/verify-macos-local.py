@@ -4,7 +4,9 @@ import argparse
 from contextlib import contextmanager
 from email import policy
 from email.parser import BytesParser
+from functools import lru_cache
 import hashlib
+import importlib.util
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -111,7 +113,7 @@ ACTION_CONTROLS = {
     **QUEUE_CONTROLS,
     **HISTORY_CONTROLS,
     **CHAPTERS_CONTROLS,
-    "window-drag": ("window_drag_disabled", {"window_drag:video_moves_window"}),
+    "window-drag": ("window_drag_disabled", {"window_drag:video_moves_window", "window_drag:background_moves_window"}),
     "window-chrome": ("title_misaligned", {f"window_chrome:alignment:{checkpoint}"
                                          for checkpoint in ("welcome", "playing", "revealed")}),
     "welcome-return": ("inactive_video_visible", {f"welcome_return:canvas:{checkpoint}" for checkpoint in
@@ -144,11 +146,8 @@ ACTION_CONTROLS = {
         {"settings_integration:limit_persistence"},
     ),
     "integration-replay-cache": (
-        "replay_cache_history_scope_swapped",
-        {
-            "integration_replay_cache:plain_reopen_streams",
-            "integration_replay_cache:cached_hit_and_coverage",
-        },
+        "replay_cache_cleared_before_reopen",
+        {"integration_replay_cache:plain_reopen_plays_copy"},
     ),
     "capture-clean-and-subtitled": (
         "screenshot_subtitles_omitted",
@@ -210,8 +209,37 @@ def digest(path):
     return sha.hexdigest()
 
 
+def tree_digest(root):
+    """One digest over every path, link target and file byte under ROOT."""
+    sha = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        sha.update(str(path.relative_to(root)).encode() + b"\0")
+        if path.is_symlink():
+            sha.update(b"link:" + os.readlink(path).encode())
+        elif path.is_file():
+            sha.update(digest(path).encode())
+        sha.update(b"\0")
+    return sha.hexdigest()
+
+
+# Update controls that end without an install: the installed app must stay byte for byte.
+UPDATE_KEEPS_INSTALLED = ("quit-before-restart", "crash-before-restart", "withdrawn")
+
+
 def command(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=kwargs.pop("timeout", 30), **kwargs)
+
+
+@lru_cache(maxsize=1)
+def unified_driver():
+    spec = importlib.util.spec_from_file_location("unified", ROOT / "scripts/verify-macos-unified.py")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    return driver
+
+
+def is_unified(name):
+    return (name.startswith("unified-") or name == "jellyfin-history") and name in unified_driver().HOSTED
 
 
 def read_scenario(path):
@@ -247,7 +275,7 @@ def read_scenario(path):
                "check_queue_shuffle_eof_and_m3u",
                "enter_mini", "drag_mini", "resize_mini", "restore_mini", "wheel_mini", "seek_mini",
                "idle_mini", "accessible_mini", "feedback_open", "feedback_send",
-               "history_play", "history_arrow", "history_footer", "history_search", "history_clear",
+               "history_play", "history_arrow", "history_search", "history_clear",
                "history_back", "history_resume", "history_more", "history_compact",
                "welcome_private_prepare", "welcome_private_drag_enter", "welcome_private_drop_play",
                "history_privacy_session", "history_privacy_record_and_retain", "history_privacy_arm_relaunch",
@@ -323,7 +351,7 @@ def read_scenario(path):
                         "about_resize", "about_footer", "about_close",
                         "about_first_settings", "about_first_menu"})
     if path.stem == "window-drag":
-        actions.update({"drag_video", "drag_scrubber"})
+        actions.update({"drag_background", "drag_video", "drag_scrubber"})
     if (spec["schema_version"] != 1 or spec["id"] != path.stem
             or spec["appearances"] != ["light", "dark"] or not spec["steps"]):
         raise ValueError("Unsupported scenario ID, schema or appearances")
@@ -382,9 +410,14 @@ def read_scenario(path):
             if (not isinstance(labels, list) or not all(isinstance(label, str) for label in labels)
                     or step["selected_subtitle"] not in labels):
                 raise ValueError("Subtitle menu check needs labels and an expected selected item")
+    if is_unified(path.stem):
+        if spec["fixture"] != unified_driver().fixture_name(path.stem) or spec["steps"] != [{"action": "open"}]:
+            raise ValueError("Invalid unified scenario fixture or steps")
+        return spec
     if spec["fixture"] not in {*FIXTURE_SUBTITLES, "01-h264-1080p24-tone.mp4", "landscape-4k.mp4",
                                "04-mkv-2audio-2subs.mkv", "mini-landscape.mp4", "welcome-return.mp4",
-                               "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3", "karaoke-song.mp3",
+                               "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
+                               "karaoke-song.mp3", "karaoke-song.flac",
                                "modes-a.mp4", "playback-eligible.mp4", "replay-cache.mp4",
                                "01-chaptered.mkv", "bookmarks-clip.mkv", "interval-markers.mp4",
                                "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv", "save-video-fixture.mp4",
@@ -399,7 +432,14 @@ def fixture(ffmpeg, temporary, spec, receipt):
     video = temporary / spec["fixture"]
     version = command(ffmpeg, "-version", capture_output=True, text=True).stdout.splitlines()[0]
     receipt["fixture"] = {"ffmpeg_version": version, "ffmpeg_sha256": digest(Path(ffmpeg))}
-    if spec["id"] == BACKGROUND_LAUNCH:
+    if is_unified(spec["id"]):
+        # No adjacent media for Finder to enqueue and no user-provided sidecars.
+        media = temporary.resolve() / "media"
+        media.mkdir(mode=0o700)
+        video = media / video.name
+        seconds = unified_driver().generate_movie(command, ffmpeg, video)
+        receipt["fixture"].update(seconds=seconds, **{video.name: digest(video)})
+    elif spec["id"] == BACKGROUND_LAUNCH:
         short_clip = video.with_name("landscape-hevc.mov")
         command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=3", "-t", "4",
@@ -764,8 +804,14 @@ def karaoke_fixtures(ffmpeg, audio, provenance):
         (assets / "karaoke-vocals.mp3", "sine=frequency=880:sample_rate=44100:duration=40", "Vocals"),
     ]
     for path, source, title in tracks:
-        command(*prefix, "-f", "lavfi", "-i", source, "-c:a", "libmp3lame", "-b:a", "64k",
-                "-fflags", "+bitexact", "-id3v2_version", "3", "-metadata", f"title={title}",
+        if path.suffix == ".flac":
+            # Quiet 24-bit audio with enough entropy to exercise upload preparation.
+            source = "anoisesrc=sample_rate=192000:duration=40:seed=13:amplitude=0.001"
+            codec = ["-ac", "2", "-c:a", "flac", "-sample_fmt", "s32"]
+        else:
+            codec = ["-c:a", "libmp3lame", "-b:a", "64k", "-id3v2_version", "3"]
+        command(*prefix, "-f", "lavfi", "-i", source, *codec,
+                "-fflags", "+bitexact", "-metadata", f"title={title}",
                 "-metadata", "artist=Fixture Band", "-metadata", "album=Karaoke Sessions", str(path))
         provenance[str(path.relative_to(audio.parent))] = digest(path)
 
@@ -872,9 +918,13 @@ def karaoke_fixture(video, folder, live=False):
                     jobs[job_id] = {"title": title, "polls": 0, "cancelled": False,
                                     "ws_connections": 0, "ws_frames": 0, "ws_dropped": False}
                     payload = job_json(job_id)
+                compact = video.suffix == ".flac" and title == "Karaoke Fixture"
+                filename = b"upload.m4a" if compact else b"upload.mp3"
                 self.note("upload", title=title, bytes=length,
                           chunked="chunked" in self.headers.get("Transfer-Encoding", ""),
-                          has_file=b'name="file"; filename="upload.mp3"' in body)
+                          has_file=b'name="file"; filename="' + filename + b'"' in body,
+                          compact_audio=compact and b"ftypM4A" in body and b"mp4a" in body
+                          and length < 2_000_000 and length < video.stat().st_size)
                 self.send_json(201, payload)
                 return
             match = re.fullmatch(r"/jobs/(\d+)/cancel", path)
@@ -1425,7 +1475,7 @@ def prepare_app(args, temporary, receipt):
                      "CARGO_TARGET_DIR": str(temporary / "cargo")})
         args.zip = build / ARCHIVE
     relocated = temporary / "relocated"
-    relocated.mkdir()
+    relocated.mkdir(mode=0o700)
     if args.zip:
         receipt["app_zip_sha256"] = digest(args.zip)
         command("ditto", "-x", "-k", args.zip, relocated)
@@ -1443,6 +1493,11 @@ def prepare_app(args, temporary, receipt):
         raise ValueError("Unexpected bundle identifier")
     if plist.get("OKPPackageKind") != "ZIP preview":
         raise ValueError("The packaged app is missing the ZIP delivery marker")
+    if is_unified(args.scenario) and (
+            plist.get("OKPUpdateSigningMode") not in {"ad-hoc", "self-signed"}
+            or plist.get("CFBundleExecutable") != executable.name
+            or executable.resolve(strict=True) != temporary.resolve() / "relocated/OK Player.app/Contents/MacOS/ok-player"):
+        raise ValueError("Expected the executable inside the relocated OK Player ZIP")
     receipt["bundle_revision"] = plist["OKPSourceRevision"]
     receipt["bundle_source_sha"] = plist["OKPSourceSHA"]
     receipt["bundle_version"] = plist["CFBundleShortVersionString"]
@@ -2417,6 +2472,28 @@ print("OKP-OUTPUT\\t" + json.dumps(out), flush=True)
                 (folder / "save-video-loopback.json").write_text(json.dumps(requests_log, indent=2) + "\n")
 
 
+def verify_history_checkpoints(scenario, checkpoints):
+    """Validate the visible rows independently of the app's own verdict."""
+    for checkpoint in checkpoints:
+        name = checkpoint["name"]
+        rows = checkpoint.get("rows")
+        if (scenario == "welcome-private-and-drop"
+                or (scenario == HISTORY_RETENTION and name == "private-history")):
+            if checkpoint.get("private_session") is not True or rows != []:
+                raise ValueError(f"{name} exposed earlier activity or lost Private Session")
+        elif scenario == "welcome-resume-shelf" and name == "shelf":
+            if (checkpoint.get("surface") != "continue-watching"
+                    or [row["title"] for row in rows] != ["Episode 3", "Dark fallback", "Finished"]
+                    or [row.get("state") for row in rows] != ["progress", "progress", "finished"]
+                    or any(row.get("available") is not True for row in rows)):
+                raise ValueError("Home must show the three newest available fixtures in viewing order")
+        elif scenario == "history-page" and name == "history":
+            if (checkpoint.get("surface") != "history"
+                    or [row["title"] for row in rows] != ["Episode 3", "Dark fallback", "Finished", "Missing episode"]
+                    or rows[2].get("state") != "finished" or rows[3].get("available") is not False):
+                raise ValueError("History dropped or reordered a finished or unavailable item")
+
+
 def run_process(executable, scenario, video, profile, output, folder, appearance, negative_control, phase=None,
                 extra_env=None, ffmpeg=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
@@ -2429,6 +2506,13 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
     if scenario.stem == "capture-clean-and-subtitled":
         env["OKP_SCREENSHOT_TIMESTAMP_MS"] = "1700000000000"
     env.update(extra_env or {})
+    if scenario.stem == "karaoke-stems" and ffmpeg:
+        # Hosted runners provide a versioned binary outside PATH. Exercise the
+        # regular executable discovery with that same pinned fixture encoder.
+        tools = profile / "encoder"
+        tools.mkdir()
+        (tools / "ffmpeg").symlink_to(Path(ffmpeg).resolve())
+        env["PATH"] = str(tools) + os.pathsep + env.get("PATH", os.defpath)
     argv = [executable, f"--verify-scenario={scenario}", f"--verify-fixture={video}",
             f"--verify-output={folder}", f"--verify-profile={profile}",
             f"--verify-appearance={appearance}"]
@@ -2505,6 +2589,11 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                     if step["action"] in {"capture", "check_update"} and step.get("phase") == phase]
         if [point["name"] for point in result["checkpoints"]] != expected:
             return {**result, "status": "error", "error": "App did not return every checkpoint"}
+        if scenario.stem in HISTORY_CONTROLS and not negative_control:
+            try:
+                verify_history_checkpoints(scenario.stem, result["checkpoints"])
+            except (ValueError, KeyError, TypeError) as error:
+                return {**result, "status": "error", "error": str(error)}
         if scenario.stem == "feedback-dialog":
             requests = json.loads((folder / "feedback-loopback.json").read_text())
             if (len(requests) != 1 or requests[0]["source_sha"] != result.get("source_sha")
@@ -2539,6 +2628,7 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
             titles = [req["title"] for req in uploads]
             cancels = [req["job"] for req in requests if req["kind"] == "cancel"]
             if (titles != ["Karaoke Fixture", "Karaoke Fixture", "Broken Fixture"] or cancels != [1]
+                    or not all(req["compact_audio"] for req in uploads[:2])
                     or not all(req["has_file"] and not req["chunked"] for req in uploads)
                     or not all(req["user_agent"] == "OK Player karaoke" for req in requests)
                     or not all(req["authorization"] == "Bearer verify-token" for req in requests)):
@@ -2715,11 +2805,17 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                            "provenance_sha256": digest(asset_provenance)}
                 path.write_text(json.dumps(release, sort_keys=True, separators=(",", ":")) + "\n")
                 signature = path.parent / "manifests" / (digest(path) + ".sig")
-                signature.parent.mkdir(parents=True)
+                signature.parent.mkdir(parents=True, exist_ok=True)
                 command(*gpg, "--output", signature, "--detach-sign", path)
                 return signature
 
             manifest_sig = sign_manifest(latest, "beta", content, key, provenance)
+            if control == "withdrawn":
+                # The same channel later pointing back at the running build: signed
+                # now, swapped in after the app has staged the update.
+                withdrawn = latest.with_name("withdrawn.json")
+                sign_manifest(withdrawn, "beta", {**content, "build": prior},
+                              f"ok-player/macos/builds/{prior}/{ARCHIVE}", provenance)
             if manual:
                 stable = feed / "ok-player/macos/stable/latest.json"
                 stable.parent.mkdir()
@@ -2757,6 +2853,12 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
 
         def do_GET(self):
             requests.append(self.path)
+            if control == "withdrawn" and self.path == "/fixture/withdraw":
+                latest.write_bytes(latest.with_name("withdrawn.json").read_bytes())
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if manual:
                 if self.path in {"/fixture/release-current", "/fixture/offline"}:
                     (current_released if self.path.endswith("release-current") else offline).set()
@@ -2772,6 +2874,7 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                     return
             super().do_GET()
 
+    installed_tree = tree_digest(app)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
@@ -2783,7 +2886,14 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                                      "OKP_VERIFY_UPDATE_RESTART_PROFILE": str(profile),
                                      "OKP_VERIFY_UPDATE_FAIL_STARTUP": str(int(control == "rollback")),
                                      "OKP_VERIFY_UPDATE_WRONG_CERTIFICATE": str(int(control == "wrong-certificate")),
+                                     "OKP_VERIFY_UPDATE_CONTROL": control,
                                  })
+            if (control == "crash-before-restart" and result.get("exit_code") == -signal.SIGKILL
+                    and result.get("left_before_restart") == control
+                    and result.get("error") == "App status and exit code disagree"):
+                # The verdict was written just before the app killed itself on purpose.
+                result.pop("error")
+                result["status"] = "passed"
             (folder / "requests.json").write_text(json.dumps(requests, indent=2) + "\n")
             if manual and result["status"] in {"passed", "failed"}:
                 observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
@@ -2807,6 +2917,21 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                         or any(path.startswith("/ok-player/macos/builds/") for path in requests)):
                     raise ValueError("Bad manifest reached download or changed the installed app")
                 result["refused_before_download"] = True
+            elif control in UPDATE_KEEPS_INSTALLED:
+                # The updater exits on its own once the app has gone or refused;
+                # give it time, then require that nothing was installed or relaunched.
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline and list(work.glob(".okp-update-*")):
+                    time.sleep(0.1)
+                time.sleep(3)
+                observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+                if (observed["CFBundleVersion"] != prior or tree_digest(app) != installed_tree
+                        or restarted.exists() or (profile / "rollback.json").exists()
+                        or list(work.glob(".okp-update-*")) or f"/{key}" not in requests
+                        or (control == "withdrawn") != ("/fixture/withdraw" in requests)
+                        or (control != "withdrawn" and result.get("left_before_restart") != control)):
+                    raise ValueError(f"The {control} control changed, relaunched or left staging behind")
+                result["installed_unchanged"] = True
             elif control == "wrong-certificate":
                 observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
                 if (observed["CFBundleVersion"] != prior or restarted.exists()
@@ -3033,9 +3158,16 @@ def run_advanced_settings_appearance(executable, scenario, video, profile, outpu
     }
 
 
-def run_appearance(executable, scenario, video, temporary, output, appearance, negative_control, ffmpeg=None):
+def run_appearance(executable, scenario, video, temporary, output, appearance, negative_control, ffmpeg=None,
+                   source_sha=None):
     folder = output / appearance
     folder.mkdir()
+    if is_unified(scenario.stem):
+        try:
+            return unified_driver().run_hosted(executable, scenario, video, temporary, folder,
+                                               appearance, ffmpeg, source_sha)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            return {"appearance": appearance, "status": "error", "error": str(error)}
     profile = temporary / appearance
     for subdir in ("data", "config", "cache", "pictures"):
         (profile / subdir).mkdir(parents=True)
@@ -3180,10 +3312,17 @@ def main():
         if platform.system() != "Darwin" or platform.machine() != "arm64":
             receipt["status"] = "blocked_environment"
             raise ValueError("This AppKit verifier requires Apple Silicon macOS")
+        if is_unified(args.scenario) and (
+                not args.zip or not args.source_sha or len(args.source_sha) != 40
+                or any(char not in "0123456789abcdef" for char in args.source_sha)):
+            raise ValueError("Unified hosted verification requires --zip and the full --source-sha")
         if not args.ffmpeg:
             raise ValueError("Set OKP_VERIFY_FFMPEG to the pinned ffmpeg executable")
-        with tempfile.TemporaryDirectory(prefix="okp-verify-") as work:
-            temporary = Path(work)
+        parent = None
+        if is_unified(args.scenario):
+            parent = command("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR", capture_output=True, text=True).stdout.strip()
+        with tempfile.TemporaryDirectory(prefix="okp-verify-", dir=parent) as work:
+            temporary = Path(work).resolve() if parent else Path(work)
             executable = prepare_app(args, temporary, receipt)
             if spec["id"] == "about-identity" and not args.negative_control:
                 receipt["about_expected"] = about_expected(executable, receipt)
@@ -3204,7 +3343,7 @@ def main():
                         "/Support/lsregister", "-f", executable.parents[2])
             for appearance in spec["appearances"]:
                 result = run_appearance(executable, scenario, video, temporary, output, appearance,
-                                        args.negative_control, ffmpeg=args.ffmpeg)
+                                        args.negative_control, ffmpeg=args.ffmpeg, source_sha=args.source_sha)
                 if result["status"] in {"passed", "failed"}:
                     if result.get("source_sha") != receipt["bundle_source_sha"]:
                         result.update(status="error", error="Running bundle SHA differed from the relocated package")
@@ -3216,7 +3355,7 @@ def main():
             states = {result["status"] for result in receipt["appearances"]}
             if spec["id"] == UPDATES and not args.negative_control and states == {"passed"}:
                 receipt["additional_controls"] = []
-                for case in ("wrong-certificate", "rollback"):
+                for case in ("wrong-certificate", "rollback", *UPDATE_KEEPS_INSTALLED):
                     profile, folder = temporary / case, output / case
                     folder.mkdir()
                     for directory in ("data", "config", "cache", "pictures"):

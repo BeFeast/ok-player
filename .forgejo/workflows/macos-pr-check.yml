@@ -49,12 +49,13 @@ permissions:
 jobs:
   bridge:
     name: Apple Silicon app (GitHub-hosted)
-    # The job only waits for a GitHub-hosted run, so it does not need a build slot.
-    # The repository variable MAC_CI_BRIDGE_RUNNER names a cheap polling label (host
-    # runner with Python, Git and Node); unset, it stays on ubuntu-latest. Manual runs,
-    # which can publish a Beta with sudo-installed packages, always stay on ubuntu-latest.
+    # PR and main builds can use a dedicated polling runner. Manual Beta
+    # publication still needs the standard image and its package manager.
     runs-on: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 75
+    # Matches the 90-minute standard runner ceiling: mac-ci-bridge.py caps wall-clock wait
+    # at 82 minutes (75 min active + queue headroom, 35 min stall limit), leaving 8 minutes
+    # for checkout, artifact download, optional beta publish and Forgejo artifact upload.
+    timeout-minutes: 90
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.beta_source || github.sha }}
       # Empty for a manual run, which builds without the path check.

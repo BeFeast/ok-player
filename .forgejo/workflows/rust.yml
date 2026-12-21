@@ -31,10 +31,18 @@ jobs:
   rust:
     name: Rust workspace (Linux)
     runs-on: ubuntu-latest
+    # Not every runner behind ubuntu-latest honours this: a runner's own job
+    # timeout wins when it is shorter, and one of them stops a job at 60
+    # minutes, post steps included (#1235). Keep a cold-cache pull request
+    # well inside 60 minutes rather than relying on this value.
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0
+      # The smokes launch the player many times with fresh profiles: keep it
+      # from downloading its own yt-dlp and Deno on each launch. The Open URL
+      # smoke turns the copy on with a local release for its own case (#1230).
+      OKP_MANAGED_TOOLS: "off"
     steps:
       # Full history: the source-text-only test check compares the allowlist
       # against its state on the base commit to prove the allowlist only shrank.
@@ -76,6 +84,9 @@ jobs:
           python3 scripts/check-source-grep-tests.py --root .
           ${{ github.event_name == 'pull_request' && '--require-base-ref' || '' }}
 
+      - name: Source-grep detector tests
+        run: python3 -B scripts/tests/check-source-grep-tests.Tests.py
+
       - name: AppImage publication and managed install policy
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/linux-appimage.Tests.py
 
@@ -94,11 +105,24 @@ jobs:
           echo "/usr/bin" >> "$GITHUB_PATH"
 
       - name: Install Linux dependencies
+        shell: bash
         run: |
           sudo apt-get update
+          # The job container is thrown away afterwards, so the large Docker
+          # install skips durability syncs (#1235, #1268). The image already
+          # sets dpkg's force-unsafe-io, yet the install still makes ~26k
+          # fsync calls (dpkg database journal, triggers, maintainer scripts);
+          # on a runner with a slow disk they turned 78 s into 13-28 min.
+          # eatmydata turns them into no-ops for this one process tree only.
+          # Hosts without /.dockerenv keep the defaults, nothing persistent is
+          # written, and a failed eatmydata install falls back to plain apt.
+          apt_prefix=()
+          if [[ -f /.dockerenv ]] && sudo apt-get install -y --no-install-recommends eatmydata; then
+            apt_prefix=(eatmydata)
+          fi
           # dbus backs the mock-portal file-reveal tests; xvfb, xfwm4 and xdotool back the
           # display-backed toast and window-geometry smokes.
-          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick gnupg
+          sudo "${apt_prefix[@]}" apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick gnupg
 
       # Named one by one rather than globbed: a suite CI never reaches looks exactly like
       # a suite with nothing to say (#720). It runs after the dependency step because it
@@ -121,8 +145,10 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       # One cache entry per toolchain and lock file, written only by main. Keying on
-      # the ref gave every pull request its own 2-3 GB entry; pull requests now
-      # restore main's entry and never save.
+      # the ref gave every pull request its own 2-3 GB entry, and compressing it after
+      # the last smoke took over three minutes, long enough to push a green pull
+      # request past the runner's deadline (#1235). Use a fixed main- prefix
+      # so fallback across lock files cannot restore old refs/pull/... entries.
       - name: Restore Cargo dependencies and build outputs
         id: cargo-cache
         uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -131,8 +157,8 @@ jobs:
             ~/.cargo/registry/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-ok-player-cargo-1.98.1-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
 
       - name: Forgejo declaration reader tests
         run: python3 scripts/tests/read-forgejo-pr-declaration.Tests.py
@@ -155,6 +181,9 @@ jobs:
       - name: macOS Beta publisher tests
         run: python3 -B scripts/tests/macos-beta-publisher.Tests.py
 
+      - name: macOS update-capable bundle check tests
+        run: python3 -B scripts/tests/macos-update-bundle.Tests.py
+
       - name: macOS verification shard planner and aggregator tests
         env:
           PYTHONDONTWRITEBYTECODE: 1
@@ -163,6 +192,7 @@ jobs:
       - name: Signed AppImage updater transaction tests
         run: |
           cargo build --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
+          cargo test --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
           python3 -B scripts/tests/signed-updater.Tests.py rust/target/debug/okp-updater
 
       - name: Candidate gate split tests
@@ -176,6 +206,9 @@ jobs:
 
       - name: Linux window regression smoke runner policy tests
         run: ./scripts/tests/linux-window-regression-smokes.Tests.sh
+
+      - name: Painted-window capture wait recovers only from a late first paint
+        run: ./scripts/tests/x11-painted-window-wait.Tests.sh
 
       - name: Linux package version scheme tests
         run: ./scripts/tests/linux-package-version.Tests.sh
@@ -249,6 +282,18 @@ jobs:
           cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
           ./scripts/smoke-linux-window-geometry.sh
 
+      # A single click on the video toggles play/pause at once, and a
+      # double-click undoes it before toggling fullscreen (#1182). Verdicts come
+      # from the interaction log, the presentation log and X geometry, so no
+      # image tooling is needed.
+      - name: Playback and click timing probe verdicts
+        run: |
+          python3 -B scripts/tests/presentation-playback-probe.Tests.py
+          python3 -B scripts/tests/measure-linux-video-click.Tests.py
+
+      - name: Video click play/pause latency and double-click under a virtual display
+        run: ./scripts/smoke-linux-video-click.sh "$PWD/rust/target/debug/okp-linux-gtk"
+
       - name: Continue-watching shelf stays a grid under a virtual display
         run: ./scripts/smoke-linux-recents-shelf.sh
 
@@ -258,6 +303,8 @@ jobs:
         run: ./scripts/smoke-linux-idle-narrow-canvas.sh
       - name: Playback OSC reflows instead of clipping at a narrow window
         run: ./scripts/smoke-linux-osc-narrow-bar.sh
+      - name: Volume thumb follows the pointer under a virtual display
+        run: ./scripts/smoke-linux-volume-pointer.sh "$PWD/rust/target/debug/okp-linux-gtk"
       - name: Chrome icons come out of the binary, not the host icon theme
         run: ./scripts/smoke-linux-chrome-icons.sh
       # Named on its own rather than folded into another playback smoke: a file watched
@@ -321,8 +368,9 @@ jobs:
       - name: Save video downloads through the session worker
         run: ./scripts/smoke-linux-save-video-session.sh
 
+      # Last, so a pull request never pays for it and a failing main run saves nothing.
       - name: Save Cargo dependencies and build outputs
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
         uses: https://code.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |

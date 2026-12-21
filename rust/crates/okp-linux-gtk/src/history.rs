@@ -30,12 +30,22 @@ pub struct HistoryStore(ShellHistory);
 
 impl Default for HistoryStore {
     fn default() -> Self {
-        Self::open()
+        // Test players must never read or overwrite the desktop user's history.
+        // Persistence tests explicitly open a file inside their own directory.
+        #[cfg(test)]
+        {
+            Self(ShellHistory::in_memory())
+        }
+        #[cfg(not(test))]
+        {
+            Self::open()
+        }
     }
 }
 
 impl HistoryStore {
     /// Open the history file in the XDG state directory.
+    #[cfg(not(test))]
     pub fn open() -> Self {
         Self(ShellHistory::open_path(
             history_path(),
@@ -80,6 +90,11 @@ impl HistoryStore {
     /// Say how the load of `source` went; see [`ShellHistory::dispatched`].
     pub fn dispatched(&mut self, source: PlaylistItem, loaded: bool, intent: HistoryOpenIntent) {
         self.0.dispatched(source, loaded, intent);
+    }
+
+    /// Get the remembered choices for a repeat from the start.
+    pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<PlaybackPreferences> {
+        self.0.repeat_choices(source)
     }
 
     /// Report what the engine shows; see [`ShellHistory::refresh`].
@@ -213,6 +228,7 @@ pub(crate) fn report_history_events(events: Vec<HistoryEvent>) -> bool {
     changed
 }
 
+#[cfg(not(test))]
 fn history_path() -> PathBuf {
     history_path_from(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
 }
@@ -241,6 +257,28 @@ mod tests {
     use okp_core::nfo_metadata::HistoryTitleUpdate;
     use okp_core::playlist::PlaylistItem;
     use std::fs;
+
+    #[test]
+    fn default_test_history_never_leaks_into_another_player() {
+        let mut history = HistoryStore::default();
+        let item = PlaylistItem::Url("https://example.invalid/history-isolation".into());
+        history.record_source_with_title(
+            &item,
+            120.0,
+            600.0,
+            false,
+            false,
+            HistoryTitleUpdate::Preserve,
+        );
+        history.save();
+        history.written();
+        assert_eq!(history.search_including_missing("").len(), 1);
+        assert!(
+            HistoryStore::default()
+                .search_including_missing("")
+                .is_empty()
+        );
+    }
 
     /// A `history.json` as the Linux build wrote it before the store moved to
     /// okp-session: media under `/home/example/Videos`, plus the fields other builds

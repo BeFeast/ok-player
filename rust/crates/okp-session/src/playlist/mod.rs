@@ -39,6 +39,7 @@
 
 pub(crate) mod scan;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,6 +48,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use okp_core::m3u::{self, SaveM3uError, SavedM3u};
 use okp_core::media_formats;
 use okp_core::playlist::{Playlist, PlaylistItem, QueueInsertMode, RepeatMode as CoreRepeatMode};
+use okp_core::url_resolver::youtube_playlist::{FlatEntry, PlaylistPage};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{Command, DispatchResult, MediaSource, RejectReason};
@@ -56,9 +58,15 @@ pub use scan::{FOLDER_SCAN_LIMIT, Filesystem as FolderReader, Notify, is_playlis
 
 /// A playlist command, carried as `{"command":{"playlist":{"action":{...}}}}`.
 /// Indexes count from 0 in the order of [`PlaylistState::items`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlaylistAction {
+    /// Open an individual title without adding other files from its directory.
+    OpenTitle {
+        source: MediaSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_from: Option<f64>,
+    },
     /// Open files, folders, M3U playlists or URLs, replacing the playlist. One
     /// local media file plays at once with its folder as the playlist; several
     /// sources play in the given order, folders expanded in natural order. An
@@ -68,6 +76,14 @@ pub enum PlaylistAction {
         /// Load these external subtitles onto the first opened media, once loaded.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         subtitles: Vec<String>,
+    },
+    /// Restore the exact saved order and play the selected occurrence.
+    OpenSaved {
+        sources: Vec<MediaSource>,
+        index: usize,
+        /// Optional positional display names for the canonical YouTube pages.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        youtube_titles: Vec<Option<String>>,
     },
     /// The next item in play order, wrapping at the end.
     Next {},
@@ -149,6 +165,12 @@ pub enum QueueMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaylistState {
+    /// This queue still belongs to the private session that opened it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest: bool,
+    /// Canonical container identity survives track changes and queue edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_url: Option<String>,
     pub items: Vec<PlaylistEntry>,
     pub current_index: Option<usize>,
     pub repeat: RepeatMode,
@@ -205,8 +227,9 @@ enum Effect {
     /// A new local file: it plays while its folder is listed, followed only by
     /// what was `queued` while the open that found it was being read.
     Folder { queued: Vec<PlaylistItem> },
-    /// A new list, starting with its first item.
-    List(Vec<PlaylistItem>),
+    /// A new list and the exact occurrence to play, even among duplicates,
+    /// with per-row labels and the display names its URL entries came with.
+    List(Vec<PlaylistItem>, usize, Vec<Option<String>>, scan::Titles),
 }
 
 impl PlannedOpen {
@@ -323,17 +346,32 @@ pub enum M3uReadError {
 /// entries resolved against its folder. This reads the file on the caller's
 /// thread; [`SessionPlaylist::open`] reads it off the thread instead.
 pub fn read_m3u(path: &Path) -> Result<Vec<PlaylistItem>, M3uReadError> {
+    read_titled_m3u(path).map(|playlist| playlist.items)
+}
+
+/// A playlist file's entries and the names it gives its URL entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedPlaylist {
+    pub items: Vec<PlaylistItem>,
+    /// Display labels only, keyed by URL; never an address or stream locator.
+    pub titles: HashMap<String, String>,
+}
+
+/// [`read_m3u`] that also keeps each URL entry's `#EXTINF` name, so a saved
+/// copy opened again shows the names it was saved with
+/// ([`SessionPlaylist::open_saved`]).
+pub fn read_titled_m3u(path: &Path) -> Result<SavedPlaylist, M3uReadError> {
     if !scan::is_playlist_file(path) {
         return Err(M3uReadError::NotPlaylist);
     }
     let text = HostFilesystem
         .read_to_string(path)
         .map_err(|_| M3uReadError::ReadFailed)?;
-    let items = scan::m3u_items(&text, path);
+    let (items, titles) = scan::m3u_titled_items(&text, path);
     if items.is_empty() {
         Err(M3uReadError::Empty)
     } else {
-        Ok(items)
+        Ok(SavedPlaylist { items, titles })
     }
 }
 
@@ -362,11 +400,20 @@ enum JobKind {
 /// The session's playlist, its folder jobs and its change tracking.
 pub struct SessionPlaylist {
     list: Playlist,
+    /// Display labels only. The URL remains the identity for playback and history.
+    url_titles: HashMap<String, String>,
+    original_url: Option<String>,
+    guest: bool,
+    /// The opening request and how many more candidates it can try if the
+    /// first track turns out to be unavailable. Any queue edit ends this.
+    initial_candidates: Option<(u64, usize)>,
     active: Option<ActiveJob>,
     next_job: u64,
     /// The current item reached its end; what plays next is decided as soon
     /// as no folder or playlist file is being read.
     advance_due: bool,
+    /// The current item was opened by automatic advance, not by the user.
+    automatic_open: bool,
     /// Bumped on every change a shell can see.
     revision: u64,
     published: u64,
@@ -416,9 +463,14 @@ impl SessionPlaylist {
         list.reseed(clock_seed());
         Self {
             list,
+            url_titles: HashMap::new(),
+            original_url: None,
+            guest: false,
+            initial_candidates: None,
             active: None,
             next_job: 0,
             advance_due: false,
+            automatic_open: false,
             revision: 0,
             published: 0,
             fs: reader,
@@ -441,8 +493,12 @@ impl SessionPlaylist {
 
     /// Save the current playlist in its displayed order to the chosen local destination.
     /// A native picker can pass a path without converting its filename to UTF-8.
+    /// URL entries keep the names Up Next shows for them, so the copy opens
+    /// again with the same labels.
     pub fn save_m3u(&self, destination: PathBuf) -> Result<SavedM3u, SaveM3uError> {
-        m3u::save_items(destination, self.list.items())
+        m3u::save_titled_items(destination, self.list.items(), |item| {
+            self.entry_title(item)
+        })
     }
 
     /// Whether a folder or an open's sources are being read.
@@ -458,15 +514,44 @@ impl SessionPlaylist {
             .is_some_and(|active| matches!(active.kind, JobKind::Resolve { .. }))
     }
 
+    pub(crate) fn is_guest(&self) -> bool {
+        self.guest
+    }
+
+    pub(crate) fn set_guest(&mut self, guest: bool) {
+        if self.guest != guest {
+            self.guest = guest;
+            // A privacy change does not invalidate pending retry candidates.
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// A public retry can reuse a guest's folder read, but cannot inherit
+    /// its Play Next rows. Leave the visible guest queue intact until success.
+    pub(crate) fn discard_pending_additions(&mut self) {
+        if let Some(ActiveJob {
+            kind: JobKind::Resolve { queued, .. },
+            ..
+        }) = &mut self.active
+        {
+            queued.clear();
+        }
+    }
+
     pub fn state(&self) -> PlaylistState {
         PlaylistState {
+            guest: self.guest && !self.list.is_empty(),
+            original_url: self.original_url.clone(),
             items: self
                 .list
                 .items()
                 .iter()
-                .map(|item| PlaylistEntry {
+                .enumerate()
+                .map(|(index, item)| PlaylistEntry {
                     source: MediaSource::from_item(item),
-                    title: item.display_name(),
+                    title: self
+                        .row_title(Some(index), item)
+                        .unwrap_or_else(|| item.display_name()),
                 })
                 .collect(),
             current_index: self.list.current_index(),
@@ -476,11 +561,16 @@ impl SessionPlaylist {
         }
     }
 
+    fn next_available_index(&self) -> Option<usize> {
+        self.list
+            .auto_advance_matching(|item| unavailable_reason(item).is_none())
+    }
+
     pub fn queue_view(&self, media_title: Option<&str>) -> crate::queue::QueueView {
-        crate::queue::QueueView::project(
+        let mut view = crate::queue::QueueView::project(
             self.list.items(),
             self.list.current_index(),
-            self.list.auto_advance_target_index(),
+            self.next_available_index(),
             media_title,
             self.active.is_some(),
         )
@@ -488,7 +578,137 @@ impl SessionPlaylist {
             self.list.repeat().into(),
             self.list.shuffle(),
             self.list.auto_advance(),
-        )
+        );
+        if self.list.labels().is_empty()
+            && self.url_titles.is_empty()
+            && !self.list.items().iter().any(|item| {
+                matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url))
+            })
+        {
+            return view;
+        }
+        for row in &mut view.rows {
+            let Some(item) = self.list.get(row.index) else {
+                continue;
+            };
+            if let Some(reason) = unavailable_reason(item) {
+                row.unavailable_reason = Some(reason.to_owned());
+                row.title = reason.to_owned();
+                // Show the row even for a single item, so Retry stays reachable.
+                view.heading.get_or_insert_with(|| "QUEUE · 1".to_owned());
+            } else if (Some(row.index) != view.current_index
+                || media_title.is_none_or(str::is_empty))
+                && let Some(title) = self.row_title(Some(row.index), item)
+            {
+                row.title = title;
+            }
+        }
+        view
+    }
+
+    /// Whether the current queue carries titles from a playlist lookup.
+    #[must_use]
+    pub fn has_entry_titles(&self) -> bool {
+        !self.url_titles.is_empty()
+    }
+
+    pub fn set_url_title(&mut self, url: String, title: String) {
+        let title = title.trim();
+        if !title.is_empty() {
+            self.url_titles.insert(url, title.to_owned());
+        }
+    }
+
+    pub(crate) fn planned_title(&self, open: &PlannedOpen) -> Option<String> {
+        match &open.effect {
+            Effect::Cursor(index) => self.row_title(Some(*index), open.item()),
+            Effect::List(items, index, labels, titles) => labels
+                .get(*index)
+                .and_then(Clone::clone)
+                .or_else(|| match items.get(*index) {
+                    Some(PlaylistItem::Url(url)) => titles.get(url).cloned(),
+                    _ => None,
+                }),
+            Effect::Folder { .. } => None,
+        }
+    }
+
+    pub fn entry_title(&self, item: &PlaylistItem) -> Option<String> {
+        let index = self
+            .list
+            .current_index()
+            .filter(|&i| self.list.get(i) == Some(item));
+        self.row_title(index, item)
+    }
+
+    fn row_title(&self, index: Option<usize>, item: &PlaylistItem) -> Option<String> {
+        if let Some(reason) = unavailable_reason(item) {
+            return Some(reason.to_owned());
+        }
+        match item {
+            PlaylistItem::Url(url) => index
+                .and_then(|i| self.list.labels().get(i))
+                .and_then(Clone::clone)
+                .or_else(|| self.url_titles.get(url).cloned())
+                .or_else(|| okp_core::jellyfin::direct_play_title(url)),
+            PlaylistItem::Local(_) => None,
+        }
+    }
+
+    fn prune_titles(&mut self) {
+        if self.url_titles.is_empty() {
+            return;
+        }
+        let remaining: HashSet<_> = self
+            .list
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                PlaylistItem::Url(url) => Some(url.as_str()),
+                PlaylistItem::Local(_) => None,
+            })
+            .collect();
+        self.url_titles
+            .retain(|url, _| remaining.contains(url.as_str()));
+    }
+
+    pub fn expand_playlist(
+        &mut self,
+        entries: Vec<FlatEntry>,
+        request_id: u64,
+    ) -> Option<PlaylistItem> {
+        // Flat metadata can be stale. Never turn an unavailable first video
+        // into an unbounded series of full stream lookups.
+        const MAX_INITIAL_ATTEMPTS: usize = 3;
+        let attempts = entries.len().min(MAX_INITIAL_ATTEMPTS);
+        let items = entries
+            .iter()
+            .map(|entry| PlaylistItem::Url(entry.url.clone()))
+            .collect();
+        if !self.list.expand_current(items) {
+            return None;
+        }
+        self.url_titles.extend(
+            entries
+                .into_iter()
+                .filter_map(|entry| Some((entry.url, entry.title?))),
+        );
+        self.touch();
+        self.initial_candidates = Some((request_id, attempts - 1));
+        self.list.current().cloned()
+    }
+
+    pub fn skip_unavailable_start(&mut self, request_id: u64) -> Option<PlaylistItem> {
+        let (opening, remaining) = self.initial_candidates.take()?;
+        if opening != request_id || remaining == 0 {
+            return None;
+        }
+        let index = self.list.current_index()?;
+        if !self.list.set_current_index(index + 1) || !self.remove(index) {
+            return None;
+        }
+        self.initial_candidates = Some((request_id, remaining - 1));
+        self.list.current().cloned()
     }
 
     /// Apply persisted playback defaults when a session starts.
@@ -542,11 +762,28 @@ impl SessionPlaylist {
     /// Remove a source that became unavailable (such as a file moved to Trash).
     /// Returns whether the playlist changed.
     pub fn remove_unavailable_source(&mut self, source: &PlaylistItem) -> bool {
-        let removed = self.list.remove_unavailable_source(source) > 0;
+        self.remove_unavailable_matching(|item| item == source)
+    }
+
+    pub fn remove_unavailable_matching(
+        &mut self,
+        unavailable: impl Fn(&PlaylistItem) -> bool,
+    ) -> bool {
+        let removed = self.list.remove_unavailable_matching(unavailable) > 0;
         if removed {
+            self.prune_titles();
             self.touch();
         }
         removed
+    }
+
+    /// A parked queue can lose its selected source when an account disconnects.
+    pub fn select_first_remaining(&mut self) -> bool {
+        if self.list.current().is_some() || !self.list.set_current_index(0) {
+            return false;
+        }
+        self.touch();
+        true
     }
 
     /// The state, if it changed since the last call.
@@ -564,6 +801,26 @@ impl SessionPlaylist {
         current: Option<&PlaylistItem>,
     ) -> Step {
         match action {
+            PlaylistAction::OpenTitle {
+                source,
+                resume_from,
+            } => {
+                let item = source.to_item();
+                // A playlist file explicitly requests its contents.
+                if matches!(&item, PlaylistItem::Local(path) if is_playlist_file(path)) {
+                    return self.dispatch(
+                        &PlaylistAction::Open {
+                            sources: vec![source.clone()],
+                            subtitles: Vec::new(),
+                        },
+                        current,
+                    );
+                }
+                Self::planned(self.open_list(vec![item]).map(|mut open| {
+                    open.resume_from = *resume_from;
+                    open
+                }))
+            }
             PlaylistAction::Open { sources, subtitles } => {
                 let sources: Vec<PlaylistItem> = sources.iter().map(MediaSource::to_item).collect();
                 let subtitles = subtitles.iter().map(PathBuf::from).collect();
@@ -572,6 +829,42 @@ impl SessionPlaylist {
                     Opening::Reading => Step::Reply(DispatchResult::Applied {}),
                     Opening::Nothing => Step::Reply(DispatchResult::NoOp {}),
                 }
+            }
+            PlaylistAction::OpenSaved {
+                sources,
+                index,
+                youtube_titles,
+            } => {
+                let items: Vec<_> = sources.iter().map(MediaSource::to_item).collect();
+                if *index >= items.len()
+                    || !items.iter().all(is_saved_item)
+                    || (!youtube_titles.is_empty() && youtube_titles.len() != items.len())
+                {
+                    return Step::Reply(DispatchResult::Rejected {
+                        reason: RejectReason::InvalidArgument,
+                        message: "This playlist or track is unavailable.".to_owned(),
+                    });
+                }
+                // Each URL above is either a verified page or a live Jellyfin
+                // grant. Only the server may supply titles for the latter.
+                let titles = items
+                    .iter()
+                    .zip(youtube_titles)
+                    .map(|(item, label)| match item {
+                        PlaylistItem::Url(url) if !okp_core::jellyfin::is_direct_play(url) => label
+                            .as_ref()
+                            .filter(|s| okp_core::playlist_library::valid_label(s))
+                            .cloned(),
+                        _ => None,
+                    })
+                    .collect();
+                Step::Open(PlannedOpen {
+                    subtitles: Vec::new(),
+                    automatic: false,
+                    item: items[*index].clone(),
+                    resume_from: None,
+                    effect: Effect::List(items, *index, titles, scan::Titles::new()),
+                })
             }
             PlaylistAction::Next {} => Self::planned(self.step(1)),
             PlaylistAction::Previous {} => Self::planned(self.step(-1)),
@@ -678,8 +971,17 @@ impl SessionPlaylist {
                 automatic: false,
                 item: items[0].clone(),
                 resume_from: None,
-                effect: Effect::List(items),
+                effect: Effect::List(items, 0, Vec::new(), scan::Titles::new()),
             }),
+            Classified::Resolved(scan::Resolution::Saved(items, titles)) => {
+                Opening::Play(PlannedOpen {
+                    subtitles,
+                    automatic: false,
+                    item: items[0].clone(),
+                    resume_from: None,
+                    effect: Effect::List(items, 0, Vec::new(), titles),
+                })
+            }
             Classified::NeedsFilesystem => {
                 // The same sources opened again while they are still being read
                 // keep that read: a thread stuck in a read of a hung mount cannot
@@ -716,13 +1018,28 @@ impl SessionPlaylist {
     /// shell has read, or a launch's list. Unlike [`Self::open`] nothing is
     /// expanded and repeats stay; entries that cannot play are dropped.
     pub fn open_list(&self, items: Vec<PlaylistItem>) -> Option<PlannedOpen> {
-        let items: Vec<PlaylistItem> = items.into_iter().filter(is_playable).collect();
+        self.open_saved(SavedPlaylist {
+            items,
+            titles: HashMap::new(),
+        })
+    }
+
+    /// [`Self::open_list`] for a playlist file read with its names
+    /// ([`read_titled_m3u`]): Up Next shows each URL entry by the name it was
+    /// saved with until the media's own title is known.
+    pub fn open_saved(&self, playlist: SavedPlaylist) -> Option<PlannedOpen> {
+        let items: Vec<PlaylistItem> = playlist.items.into_iter().filter(is_playable).collect();
+        let titles = playlist
+            .titles
+            .into_iter()
+            .filter_map(|(url, title)| Some((url, m3u::display_title(&title)?)))
+            .collect();
         Some(PlannedOpen {
             subtitles: Vec::new(),
             automatic: false,
             item: items.first()?.clone(),
             resume_from: None,
-            effect: Effect::List(items),
+            effect: Effect::List(items, 0, Vec::new(), titles),
         })
     }
 
@@ -759,12 +1076,18 @@ impl SessionPlaylist {
     /// Remove the item at `index`; never the current item or the last one.
     pub fn remove(&mut self, index: usize) -> bool {
         let changed = self.list.remove(index);
+        if changed {
+            self.prune_titles();
+        }
         self.changed(changed)
     }
 
     /// Remove every item except the current one.
     pub fn clear_queue(&mut self) -> bool {
         let changed = self.list.clear_queue();
+        if changed {
+            self.prune_titles();
+        }
         self.changed(changed)
     }
 
@@ -828,7 +1151,7 @@ impl SessionPlaylist {
             PlaylistItem::Local(path) if media_formats::is_media(path) => {
                 Effect::Folder { queued: Vec::new() }
             }
-            _ => Effect::List(vec![item.clone()]),
+            _ => Effect::List(vec![item.clone()], 0, Vec::new(), scan::Titles::new()),
         };
         self.opened(
             PlannedOpen {
@@ -842,10 +1165,35 @@ impl SessionPlaylist {
         );
     }
 
+    /// The claimed queue already includes folder expansion and all edits.
+    /// Listing the folder again would replace them and lose duplicate rows.
+    pub(crate) fn restored(
+        &mut self,
+        queue: okp_core::queue_resume::ResumeQueue,
+        history: &crate::history::SessionHistory,
+    ) {
+        self.closed();
+        queue.restore(&mut self.list);
+        // The handoff only carries public IDs. Build the profile's title
+        // index once, and only for a queue containing videos.
+        let mut titles = std::cell::LazyCell::new(|| history.visible_youtube_titles());
+        for item in self.list.items() {
+            if let PlaylistItem::Url(url) = item
+                && let Some(title) = titles.remove(url)
+                && okp_core::playlist_library::valid_label(&title)
+            {
+                self.url_titles.insert(url.clone(), title);
+            }
+        }
+    }
+
     /// The media was closed: the playlist empties and any read stops.
     pub fn closed(&mut self) {
+        self.guest = false;
         self.stop_reading();
         self.list.clear();
+        self.original_url = None;
+        self.url_titles.clear();
         self.touch();
     }
 
@@ -896,6 +1244,7 @@ impl SessionPlaylist {
             OpenOutcome::Refused => return,
         };
         self.advance_due = false;
+        self.automatic_open = accepted && open.automatic;
         match open.effect {
             Effect::Cursor(index) => {
                 // An item picked from the playlist an open is still being read
@@ -907,9 +1256,15 @@ impl SessionPlaylist {
                 {
                     self.supersede();
                 }
-                self.list.set_current_index(index);
+                if open.automatic {
+                    self.list.commit_auto_advance(index);
+                } else {
+                    self.list.set_current_index(index);
+                }
             }
             Effect::Folder { queued } => {
+                self.original_url = None;
+                self.url_titles.clear();
                 let file = match &open.item {
                     PlaylistItem::Local(path) if accepted => Some(path.clone()),
                     _ => None,
@@ -945,12 +1300,35 @@ impl SessionPlaylist {
                     self.start(Job::Folder(file));
                 }
             }
-            Effect::List(items) => {
+            Effect::List(mut items, index, labels, titles) => {
+                self.url_titles = titles;
                 self.supersede();
-                self.list.reset(items, &open.item);
+                for item in &mut items {
+                    canonicalize_playlist_page(item);
+                }
+                self.original_url = match items.as_slice() {
+                    [PlaylistItem::Url(url)] => {
+                        PlaylistPage::parse(url).map(PlaylistPage::into_url)
+                    }
+                    _ => None,
+                };
+                let current = items[index].clone();
+                self.list.reset(items, &current);
+                self.list.set_labels(labels);
+                self.list.set_current_index(index);
+                self.prune_titles();
             }
         }
         self.touch();
+    }
+
+    /// Whether a failed load of `ended` is an automatic step onto a saved
+    /// Jellyfin row that the server withdrew after Play. Skip it like a row
+    /// that was missing from the start. A failed explicit Retry still reports.
+    pub fn skips_failed_load(&self, ended: &PlaylistItem) -> bool {
+        self.automatic_open
+            && self.list.current() == Some(ended)
+            && unavailable_reason(ended).is_some()
     }
 
     /// The current item reached its end of file. [`Self::poll`] decides what
@@ -998,13 +1376,17 @@ impl SessionPlaylist {
         // A newer open of the user's wins over advancing the old playlist, and
         // nothing advances once the session has left the item that ended.
         if steps.iter().any(|step| matches!(step, Background::Open(_)))
-            || !ended.is_some_and(|ended| self.list.current() == Some(ended))
+            || !ended.is_some_and(|ended| match (self.list.current(), ended) {
+                (Some(PlaylistItem::Url(queued)), PlaylistItem::Url(playing)) => {
+                    queued == playing || okp_core::url_start::url_identity(queued) == *playing
+                }
+                (current, _) => current == Some(ended),
+            })
         {
             return steps;
         }
         match self
-            .list
-            .auto_advance_target_index()
+            .next_available_index()
             .and_then(|index| Some((index, self.list.get(index)?)))
         {
             Some((index, item)) => {
@@ -1047,22 +1429,34 @@ impl SessionPlaylist {
                     queued: queued.collect(),
                 },
             }),
-            scan::Resolution::List(mut items) => {
-                for item in queued {
-                    if !items.contains(&item) {
-                        items.push(item);
-                    }
-                }
-                Background::Open(PlannedOpen {
-                    subtitles,
-                    automatic: false,
-                    item: items[0].clone(),
-                    resume_from: None,
-                    effect: Effect::List(items),
-                })
+            scan::Resolution::List(items) => {
+                Self::resolved_list(items, scan::Titles::new(), queued, subtitles)
+            }
+            scan::Resolution::Saved(items, titles) => {
+                Self::resolved_list(items, titles, queued, subtitles)
             }
             scan::Resolution::Nothing => Background::NothingPlayable { subtitles },
         }
+    }
+
+    fn resolved_list(
+        mut items: Vec<PlaylistItem>,
+        titles: scan::Titles,
+        queued: impl Iterator<Item = PlaylistItem>,
+        subtitles: Vec<PathBuf>,
+    ) -> Background {
+        for item in queued {
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        Background::Open(PlannedOpen {
+            subtitles,
+            automatic: false,
+            item: items[0].clone(),
+            resume_from: None,
+            effect: Effect::List(items, 0, Vec::new(), titles),
+        })
     }
 
     /// Add `items` around `current`, the media open now. Only media files and
@@ -1075,7 +1469,8 @@ impl SessionPlaylist {
         current: Option<&PlaylistItem>,
     ) -> QueueOutcome {
         let mut additions = Vec::new();
-        for item in items {
+        for mut item in items {
+            canonicalize_playlist_page(&mut item);
             if item.is_queueable() && !additions.contains(&item) {
                 additions.push(item);
             }
@@ -1115,6 +1510,48 @@ impl SessionPlaylist {
         }
     }
 
+    /// Append in-process Jellyfin direct-play streams (`okpjellyfin://`) around `current`.
+    /// External callers keep using [`Self::queue`], which restricts URLs to public `http(s)`.
+    pub fn queue_direct_play_items(
+        &mut self,
+        items: Vec<PlaylistItem>,
+        current: Option<&PlaylistItem>,
+    ) -> QueueOutcome {
+        let mut additions = Vec::new();
+        for item in items {
+            let allowed = matches!(
+                &item,
+                PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url)
+            );
+            if allowed && !additions.contains(&item) {
+                additions.push(item);
+            }
+        }
+        if additions.is_empty() {
+            return QueueOutcome::NothingQueueable;
+        }
+        let Some(current) = current else {
+            return QueueOutcome::NothingLoaded;
+        };
+        let (current_file, current_url) = match current {
+            PlaylistItem::Local(path) => (Some(path.as_path()), None),
+            PlaylistItem::Url(url) => (None, Some(url.as_str())),
+        };
+        let inserted = self.list.queue_insert(
+            current_file,
+            current_url,
+            additions,
+            QueueInsertMode::Append,
+        );
+        match inserted {
+            Some(count) => {
+                self.touch();
+                QueueOutcome::Queued(count)
+            }
+            None => QueueOutcome::AlreadyQueued,
+        }
+    }
+
     /// Fill in a finished folder listing: the folder's media in natural order,
     /// then anything queued while it was being listed.
     fn merge_folder(&mut self, file: &Path, siblings: Vec<PathBuf>) {
@@ -1140,6 +1577,7 @@ impl SessionPlaylist {
     }
 
     fn touch(&mut self) {
+        self.initial_candidates = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -1178,6 +1616,38 @@ impl SessionPlaylist {
     fn supersede(&mut self) {
         if let Some(active) = self.active.take() {
             active.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Match the page identity used by the session while metadata is pending,
+/// including when more items are queued before the first video opens.
+fn canonicalize_playlist_page(item: &mut PlaylistItem) {
+    if let PlaylistItem::Url(url) = item
+        && let Some(page) = PlaylistPage::parse(url)
+    {
+        *url = page.into_url();
+    }
+}
+
+fn unavailable_reason(item: &PlaylistItem) -> Option<&'static str> {
+    match item {
+        PlaylistItem::Url(url) if okp_core::jellyfin::is_unavailable_playlist_stream(url) => {
+            Some("Jellyfin item unavailable")
+        }
+        _ => None,
+    }
+}
+
+/// An edited or stale snapshot must fail as a whole. Filtering its entries
+/// would play a different occurrence at the selected index.
+fn is_saved_item(item: &PlaylistItem) -> bool {
+    use okp_core::playlist_library::PlaylistSource;
+    match item {
+        PlaylistItem::Local(path) => PlaylistSource::Local { path: path.clone() }.valid(),
+        PlaylistItem::Url(url) => {
+            okp_core::jellyfin::is_saved_playlist_stream(url)
+                || PlaylistSource::YouTube { url: url.clone() }.valid()
         }
     }
 }

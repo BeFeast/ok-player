@@ -21,6 +21,8 @@ pub struct QueueRow {
     pub title: String,
     pub state: QueueRowState,
     pub can_play_next: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 const fn default_auto_advance() -> bool {
@@ -88,6 +90,7 @@ impl QueueView {
                     .map_or_else(|| item.display_name(), str::to_owned);
                 QueueRow {
                     index,
+                    unavailable_reason: None,
                     source: MediaSource::from_item(item),
                     title,
                     state,
@@ -109,7 +112,7 @@ impl QueueView {
             let label = if from_folder { "FROM THIS FOLDER" } else { "QUEUE" };
             format!("{label} · {}", items.len())
         });
-        let can_save_playlist = !rows.is_empty();
+        let can_save_playlist = okp_core::m3u::can_save(items);
         Self {
             rows,
             current_index,
@@ -134,6 +137,19 @@ impl QueueView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_queue_can_play_but_cannot_export_temporary_jellyfin_streams() {
+        let items = [
+            PlaylistItem::Local("song.flac".into()),
+            PlaylistItem::Url("okpjellyfin://temporary/Jellyfin.mkv".into()),
+        ];
+        let queue = QueueView::project(&items, Some(0), Some(1), None, false);
+        assert!(!queue.can_save_playlist);
+        assert_eq!(queue.rows.len(), 2);
+        assert_eq!(queue.rows[1].state, QueueRowState::Next);
+        assert!(QueueView::project(&items[..1], Some(0), None, None, false).can_save_playlist);
+    }
 
     #[test]
     fn queue_projects_identity_order_and_the_supplied_next_target() {

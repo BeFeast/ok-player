@@ -53,13 +53,9 @@ final class IntegrationSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = PalettePanel(radius: 8)
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(panel)
-
-        let title = makeLabel("System Integration", size: 11, weight: .semibold, muted: true)
+        let title = SettingsStyle.heading("System Integration")
         let intro = makeLabel(
-            "Native macOS handoffs, media controls, browser extension, and companion-library status. Registration never claims default app ownership unless macOS reports it.",
+            "Registering OK Player leaves your default apps unchanged.",
             muted: true
         )
 
@@ -67,16 +63,10 @@ final class IntegrationSettingsPane: NSView {
         uriSchemeSwitch.action = #selector(toggleUriScheme)
         uriSchemeSwitch.setAccessibilityLabel("Open ok-player:// links")
 
-        let switchText = NSStackView(views: [
-            makeLabel("Open ok-player:// links", muted: false),
-            makeLabel("Accept validated ok-player://open, add, and next links from browsers and local pages.", muted: true),
-        ])
-        switchText.orientation = .vertical
-        switchText.alignment = .leading
-        switchText.spacing = 2
-        switchText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let switchRow = NSStackView(views: [switchText, NSView(), uriSchemeSwitch])
-        switchRow.alignment = .centerY
+        let switchRow = SettingsStyle.row([
+            makeLabel("Open ok-player:// links"),
+            makeLabel("Allow links to open media, add to the queue or play next.", muted: true)
+        ], control: uriSchemeSwitch)
 
         rowsStack.orientation = .vertical
         rowsStack.alignment = .leading
@@ -93,7 +83,7 @@ final class IntegrationSettingsPane: NSView {
         copyDiagnosticsButton.setAccessibilityLabel("Copy integration diagnostics")
 
         feedbackLabel.font = .systemFont(ofSize: 12)
-        feedbackLabel.textColor = PaletteRole.textMuted.color
+        feedbackLabel.textColor = .secondaryLabelColor
         feedbackLabel.isHidden = true
 
         let actions = NSStackView(views: [refreshButton, copyDiagnosticsButton, feedbackLabel, NSView()])
@@ -105,27 +95,7 @@ final class IntegrationSettingsPane: NSView {
         problemLabel.isHidden = true
 
         let sections: [NSView] = [title, intro, switchRow, rowsStack, actions, problemLabel]
-        let stack = NSStackView(views: sections)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 16
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 18, right: 17)
-        panel.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            panel.trailingAnchor.constraint(equalTo: trailingAnchor),
-            panel.topAnchor.constraint(equalTo: topAnchor),
-            panel.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
-        ])
-        for section in sections {
-            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
+        SettingsStyle.column([SettingsStyle.form(sections)], in: self)
     }
 
     private func rebuildRows(_ rows: [IntegrationStatusRow]) {
@@ -144,62 +114,29 @@ final class IntegrationSettingsPane: NSView {
     private func makeStatusRow(_ row: IntegrationStatusRow) -> NSView {
         let titleLabel = makeLabel(row.title, size: 12, weight: .medium, muted: false)
         let detailLabel = makeLabel(row.detail, size: 11.5, weight: .regular, muted: true)
-        let textStack = NSStackView(views: [titleLabel, detailLabel])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 2
-        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let badge = makeBadge(value: row.value, level: row.level)
-        rowBadges[row.id] = badge.label
-
-        let container = NSStackView(views: [textStack, NSView(), badge.view])
-        container.alignment = .centerY
-        container.spacing = 12
-        return container
-    }
-
-    private func makeBadge(value: String, level: IntegrationStatusLevel) -> (view: NSView, label: NSTextField) {
-        let fill: NSColor
-        let border: NSColor
-        let textColor: NSColor
-        switch level {
-        case .good:
-            fill = PaletteRole.selected.color
-            border = PaletteRole.accent.color.withAlphaComponent(0.35)
-            textColor = PaletteRole.link.color
-        case .warning:
-            fill = PaletteRole.surfaceRaised.color
-            border = PaletteRole.borderSubtle.color
-            textColor = PaletteRole.text.color
-        case .unavailable:
-            fill = PaletteRole.surfaceRaised.color
-            border = PaletteRole.danger.color.withAlphaComponent(0.45)
-            textColor = PaletteRole.danger.color
+        let field = NSTextField(labelWithString: row.value)
+        field.font = .systemFont(ofSize: 12, weight: .medium)
+        let icon = NSImageView()
+        icon.setAccessibilityElement(false)
+        let symbol: String
+        switch row.level {
+        case .good: symbol = "checkmark.circle.fill"; icon.contentTintColor = .systemGreen
+        case .warning: symbol = "exclamationmark.triangle.fill"; icon.contentTintColor = .systemOrange
+        case .unavailable: symbol = "minus.circle"; icon.contentTintColor = .secondaryLabelColor
         }
-        let pill = PalettePanel(fill: fill, border: border, radius: 10)
-        pill.translatesAutoresizingMaskIntoConstraints = false
-        let field = NSTextField(labelWithString: value)
-        field.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
-        field.textColor = textColor
-        field.translatesAutoresizingMaskIntoConstraints = false
-        pill.addSubview(field)
-        NSLayoutConstraint.activate([
-            field.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 9),
-            field.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -9),
-            field.topAnchor.constraint(equalTo: pill.topAnchor, constant: 3),
-            field.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -3),
-        ])
-        pill.setContentHuggingPriority(.required, for: .horizontal)
-        pill.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return (pill, field)
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        let status = NSStackView(views: [icon, field])
+        status.alignment = .centerY
+        status.spacing = 5
+        rowBadges[row.id] = field
+        return SettingsStyle.row([titleLabel, detailLabel], control: status)
     }
 
     private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                            muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 }

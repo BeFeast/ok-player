@@ -1,0 +1,302 @@
+import XCTest
+@testable import OKPlayerShell
+
+/// Keep authorization and directory lookup in the real library. The decoder
+/// double lets each test choose when the serial worker acknowledges a command.
+final class JellyfinMusicSwitchTests: XCTestCase {
+    private final class Decoder: MusicDecoding {
+        var starts: [Int] = []
+        var openingLevels: [Double] = []
+        var stops = 0
+        var commands: [[String: Any]] = []
+        var replies: [(MusicSnapshot?) -> Void] = []
+        var grants: [(String, (JellyfinReply) -> Void)] = []
+
+        func open(_ stream: String, index: Int, count: Int, silent: Bool, volume: Double) {
+            starts.append(index)
+            openingLevels.append(volume)
+        }
+
+        func stop(_ completion: @escaping () -> Void) {
+            stops += 1
+            completion()
+        }
+
+        func send(_ command: [String: Any], reply: @escaping (MusicSnapshot?) -> Void) {
+            commands.append(command)
+            replies.append(reply)
+        }
+
+        func answer(index: Int = 0, time: Double = 37, paused: Bool = false,
+                    order: [Int]? = nil, next: Int? = nil) throws {
+            let reply = try XCTUnwrap(replies.first)
+            replies.removeFirst()
+            reply(MusicSnapshot(index: index, next: next, position: time, paused: paused, failed: false,
+                                finished: false, codec: "flac", prepared: nil, order: order))
+        }
+
+        func allow(_ id: String) throws {
+            let pending = try XCTUnwrap(grants.first)
+            XCTAssertEqual(pending.0, id)
+            grants.removeFirst()
+            pending.1(JellyfinReply(stream: "okpjellyfin://test/Music.flac"))
+        }
+    }
+
+    private func node(_ id: String, kind: String) throws -> JellyfinNode {
+        var row: [String: Any] = ["id": id, "title": id, "kind": kind, "folder": kind != "Audio"]
+        if kind == "CollectionFolder" { row["collection"] = "music" }
+        return try JSONDecoder().decode(JellyfinNode.self, from: JSONSerialization.data(withJSONObject: row))
+    }
+
+    private func playing(_ decoder: Decoder, pause: MusicPrimaryPause = .paused) throws -> JellyfinLibrary {
+        let grid = try node("studio", kind: "CollectionFolder")
+        let album = try node("record", kind: "MusicAlbum")
+        let songs = try ["one", "two", "three"].map { try node($0, kind: "Audio") }
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Listener"))
+            case "visibility": reply(JellyfinReply(libraries: [grid]))
+            case "resume", "recent", "history": reply(JellyfinReply(items: []))
+            case "children":
+                reply(JellyfinReply(entries: request["parent"] as? String == grid.id ? [album] : songs))
+            case "playmusic": decoder.grants.append((request["id"] as? String ?? "", reply))
+            case "logout": reply(JellyfinReply())
+            default: XCTFail("Unexpected album request")
+            }
+        }
+        library.musicSession.decoder = decoder
+        library.musicSession.suspendPlayer = { pause }
+        library.username = "Listener"
+        library.connect(password: "fixture")
+        library.openLibrary(grid)
+        library.openAlbum(album)
+        library.playMusic(album, from: songs[0])
+        try decoder.allow("one")
+        return library
+    }
+
+    func testMusicGainFollowsPrimaryMuteWithoutSeekingOrRestarting() throws {
+        let decoder = Decoder()
+        let library = try playing(decoder)
+        try decoder.answer(time: 41)
+        let chrome = BrowserChrome()
+        var primary = SessionSnapshot(volume: 100)
+        var commands: [Command] = []
+        let session = library.musicSession
+        session.bindVolume(to: chrome, snapshot: { primary }) { [weak library, weak chrome] command in
+            commands.append(command)
+            switch command {
+            case .setVolume(let level): primary.volume = level
+            case .setMute(let muted): primary.mute = muted
+            default: XCTFail("Unexpected transport command"); return false
+            }
+            chrome?.updatePlayback(primary, title: nil)
+            library?.syncMusicVolume()
+            return true
+        }
+
+        session.updateVolume?(37)
+        try decoder.answer(time: 42)
+        chrome.toggleMute()
+        try decoder.answer(time: 43)
+        XCTAssertTrue(chrome.muted)
+        XCTAssertEqual(chrome.level, 37)
+        XCTAssertFalse(library.musicPaused)
+        chrome.toggleMute()
+        try decoder.answer(time: 44)
+        XCTAssertFalse(chrome.muted)
+        XCTAssertEqual(library.musicPosition, 44)
+        XCTAssertEqual(decoder.commands.compactMap { $0["op"] as? String }, ["state", "volume", "volume", "volume"])
+        XCTAssertEqual(decoder.commands.compactMap { $0["volume"] as? Double }, [37, 0, 37])
+        XCTAssertEqual(decoder.starts, [0])
+        XCTAssertEqual(decoder.stops, 0)
+
+        chrome.toggleMute()
+        try decoder.answer(time: 45)
+        library.stepMusic(1)
+        try decoder.allow("two")
+        try decoder.answer(index: 1, time: 1)
+        XCTAssertEqual(decoder.openingLevels, [100, 0])
+        XCTAssertTrue(chrome.muted)
+        XCTAssertEqual(chrome.level, 37)
+        session.updateVolume?(0)
+        XCTAssertEqual(Array(commands.suffix(2)), [.setVolume(volume: 0), .setMute(muted: false)])
+        XCTAssertFalse(chrome.muted)
+        XCTAssertEqual(chrome.level, 0)
+        chrome.toggleMute()
+        chrome.toggleMute()
+        XCTAssertEqual(session.volume(), 0)
+        XCTAssertFalse(chrome.muted)
+        XCTAssertEqual(decoder.commands.last?["op"] as? String, "state")
+
+        primary.volume = 63
+        chrome.updatePlayback(primary, title: nil)
+        library.syncMusicVolume()
+        XCTAssertEqual(decoder.commands.last?["volume"] as? Double, 63)
+        XCTAssertEqual(chrome.level, 63)
+        XCTAssertEqual(decoder.starts, [0, 1])
+    }
+
+    func testReturnWaitsForPauseAndRestoresTheSameDecoderWithItsEditedQueue() throws {
+        let decoder = Decoder()
+        let library = try playing(decoder)
+        try decoder.answer()
+        XCTAssertFalse(library.primaryQueueIsComplete)
+        var handoffs: [String] = []
+        library.musicSession.restorePlayer = { handoffs.append("movie") }
+        library.musicSession.suspendPlayer = { handoffs.append("album"); return .paused }
+        let song = try XCTUnwrap(library.musicQueue.last)
+        library.editMusicQueue(song, .playNext)
+        XCTAssertEqual(decoder.commands.last?["target"] as? Int, 2)
+        XCTAssertEqual(decoder.commands.last?["action"] as? String, "playNext")
+        try decoder.answer(order: [0, 2, 1])
+        XCTAssertEqual(library.musicQueue.map(\.id), ["one", "three", "two"])
+        XCTAssertEqual(library.directory?.entries.map(\.id), ["one", "two", "three"])
+        library.returnToPlaylist()
+        library.returnToPlaylist()
+        XCTAssertTrue(handoffs.isEmpty)
+        XCTAssertEqual(decoder.commands.last?["paused"] as? Bool, true)
+        try decoder.answer(index: 2, time: 1.25, paused: true, order: [0, 2, 1])
+        XCTAssertEqual(handoffs, ["movie"])
+        XCTAssertNil(library.musicTrack)
+        XCTAssertTrue(library.musicQueue.isEmpty)
+        XCTAssertTrue(library.parkedMusicTrack === song)
+        XCTAssertEqual(library.parkedMusicAlbum?.id, "record")
+        XCTAssertEqual(library.musicPosition, 1.25)
+        library.musicSession.volume = { 37 }
+        library.resumeMusic()
+        library.resumeMusic()
+        XCTAssertEqual(handoffs, ["movie", "album"])
+        XCTAssertEqual(decoder.commands.suffix(2).compactMap { $0["op"] as? String }, ["volume", "pause"])
+        XCTAssertEqual(decoder.commands.last?["paused"] as? Bool, false)
+        try decoder.answer(index: 2, time: 1.25, paused: true)
+        try decoder.answer(index: 2, time: 1.3, order: [0, 2, 1])
+        XCTAssertTrue(library.musicTrack === song)
+        XCTAssertFalse(library.musicPaused)
+        XCTAssertTrue(library.musicCanReturn)
+        XCTAssertNil(library.parkedMusicTrack)
+        XCTAssertEqual(library.musicQueue.map(\.id), ["one", "three", "two"])
+        XCTAssertEqual(decoder.starts, [0])
+        XCTAssertEqual(decoder.stops, 0)
+        library.stepMusic(1)
+        try decoder.allow("two")
+        XCTAssertEqual(decoder.starts, [0, 2])
+        XCTAssertEqual(library.musicQueue.map(\.id), ["one", "three", "two"])
+        XCTAssertEqual(library.directory?.entries.map(\.id), ["one", "two", "three"])
+        XCTAssertEqual(library.musicTrack?.id, "two")
+    }
+
+    func testChangingSuccessorRejectsAnOldGrantAndAStaleMenuRow() throws {
+        let decoder = Decoder()
+        let library = try playing(decoder)
+        try decoder.answer(next: 1)
+        library.editMusicQueue(try node("two", kind: "Audio"), .remove)
+        library.editMusicQueue(try XCTUnwrap(library.musicTrack), .remove)
+        XCTAssertEqual(decoder.commands.count, 1)
+        library.editMusicQueue(try XCTUnwrap(library.musicQueue.dropFirst().first), .remove)
+        try decoder.answer(order: [0, 2], next: 2)
+        try decoder.allow("two")
+        XCTAssertEqual(decoder.commands.count, 2)
+        try decoder.allow("three")
+        XCTAssertEqual(decoder.commands.last?["op"] as? String, "append")
+        XCTAssertEqual(decoder.commands.last?["index"] as? Int, 2)
+        XCTAssertEqual(library.musicQueue.map(\.id), ["one", "three"])
+    }
+
+    func testBothAlbumStartsWaitForTheOriginalMovieToPause() throws {
+        let movie = MediaSource(kind: .local, location: "film.mkv")
+        let decoder = Decoder()
+        let library = try playing(decoder, pause: .waiting(movie))
+        XCTAssertTrue(library.musicLoading)
+        XCTAssertTrue(decoder.starts.isEmpty)
+        library.musicSession.primaryChanged(SessionSnapshot(status: .playing, source: movie))
+        XCTAssertTrue(decoder.starts.isEmpty)
+        library.musicSession.primaryChanged(SessionSnapshot(status: .paused, source: movie))
+        XCTAssertEqual(decoder.starts, [0])
+        try decoder.answer()
+        library.returnToPlaylist()
+        try decoder.answer(paused: true)
+        var presented = false
+        library.resumeMusic { presented = true }
+        XCTAssertFalse(presented)
+        XCTAssertNil(library.musicTrack)
+        XCTAssertEqual(decoder.commands.last?["paused"] as? Bool, true)
+        library.musicSession.primaryChanged(SessionSnapshot(status: .paused, source: movie))
+        XCTAssertTrue(presented)
+        XCTAssertEqual(library.musicTrack?.id, "one")
+        XCTAssertEqual(decoder.commands.last?["paused"] as? Bool, false)
+        XCTAssertEqual(decoder.starts, [0])
+    }
+
+    func testRapidReturnDoesNotMistakeTheOldPauseForANewAcknowledgement() throws {
+        let movie = MediaSource(kind: .local, location: "film.mkv")
+        let decoder = Decoder()
+        let library = try playing(decoder)
+        try decoder.answer()
+        library.returnToPlaylist()
+        try decoder.answer(paused: true)
+        let session = library.musicSession
+        session.primaryWillResume(movie)
+        library.resumeMusic()
+        session.primaryChanged(SessionSnapshot(status: .paused, source: movie))
+        XCTAssertNil(library.musicTrack)
+        XCTAssertTrue(library.musicLoading)
+        var pauses = 0
+        session.suspendPlayer = { pauses += 1; return .waiting(movie) }
+        session.primaryChanged(SessionSnapshot(status: .playing, source: movie))
+        XCTAssertEqual(pauses, 1)
+        XCTAssertNil(library.musicTrack)
+        session.primaryChanged(SessionSnapshot(status: .paused, source: movie))
+        XCTAssertEqual(library.musicTrack?.id, "one")
+        XCTAssertEqual(decoder.starts, [0])
+        XCTAssertEqual(decoder.stops, 0)
+    }
+
+    func testWrongSourceTimeoutAndFailedPauseCannotStartMusic() throws {
+        let movie = MediaSource(kind: .local, location: "film.mkv")
+        let replacement = MediaSource(kind: .local, location: "new.mkv")
+        let decoder = Decoder()
+        let library = try playing(decoder, pause: .waiting(movie))
+        let album = try XCTUnwrap(library.directory?.node)
+        library.musicSession.primaryChanged(SessionSnapshot(status: .paused, source: replacement))
+        XCTAssertFalse(library.musicLoading)
+        XCTAssertNotNil(library.musicError)
+        var timeout: (() -> Void)?
+        library.musicSession.schedulePauseTimeout = { timeout = $0 }
+        library.playMusic(album, from: nil)
+        try decoder.allow("one")
+        try XCTUnwrap(timeout)()
+        library.musicSession.primaryChanged(SessionSnapshot(status: .paused, source: movie))
+        XCTAssertFalse(library.musicLoading)
+        XCTAssertNotNil(library.musicError)
+        library.musicSession.suspendPlayer = { .unavailable }
+        library.playMusic(album, from: nil)
+        try decoder.allow("one")
+        XCTAssertNotNil(library.musicError)
+        XCTAssertTrue(decoder.starts.isEmpty)
+        XCTAssertNil(library.musicTrack)
+    }
+
+    func testSigningOutCancelsPendingHandoffAndClearsParkedRecordings() throws {
+        for parked in [false, true] {
+            let decoder = Decoder()
+            let library = try playing(decoder)
+            try decoder.answer()
+            var returns = 0
+            library.musicSession.restorePlayer = { returns += 1 }
+            library.returnToPlaylist()
+            if parked { try decoder.answer(paused: true) }
+            library.signOut()
+            if !parked { try decoder.answer(paused: true) }
+            library.resumeMusic()
+            XCTAssertEqual(returns, parked ? 1 : 0)
+            XCTAssertNil(library.musicTrack)
+            XCTAssertNil(library.parkedMusicTrack)
+            XCTAssertNil(library.parkedMusicAlbum)
+            XCTAssertFalse(library.musicCanReturn)
+            XCTAssertEqual(decoder.stops, 1)
+            XCTAssertEqual(decoder.starts, [0])
+        }
+    }
+}

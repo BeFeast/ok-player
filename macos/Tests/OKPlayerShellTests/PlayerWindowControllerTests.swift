@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import OKPlayerShell
 
@@ -9,8 +10,7 @@ private final class FlaggedWindow: PlayerWindow {
     override var isInFullscreen: Bool { flagged }
 }
 
-/// The session's window rules as the test answers them: the fits it hands out
-/// once each, and core's click rules.
+/// Record the releases sent by the window and supply a fit once per open.
 private final class StandInRules: WindowRules {
     struct FitRequest {
         var minSize: CGSize
@@ -29,21 +29,10 @@ private final class StandInRules: WindowRules {
         return fits.isEmpty ? nil : fits.removeFirst()
     }
 
-    func videoClickIntent(clickCount: Int) -> VideoClickIntent { WindowBehaviourTests.coreRules(clickCount) }
-}
-
-/// A held single click the test releases by hand, at most once.
-private final class HeldClick: ClickTimer {
-    private var body: (() -> Void)?
-
-    init(body: @escaping () -> Void) { self.body = body }
-
-    func cancel() { body = nil }
-
-    func fire() {
-        let body = self.body
-        self.body = nil
-        body?()
+    var releases: [Int] = []
+    func releaseVideoClick(count: Int) -> Bool {
+        releases.append(count)
+        return count == 2
     }
 }
 
@@ -56,9 +45,8 @@ final class PlayerWindowControllerTests: XCTestCase {
     private var controller: PlayerWindowController!
     private var video: VideoView!
     private var rules: StandInRules!
-    private var held: [HeldClick] = []
     private var fullscreenToggles = 0
-    private var pauses = 0
+    private var pauses: Int { rules.releases.filter { $0 == 1 }.count }
 
     private let wide = VideoGeometry(width: 640, height: 360, displayAspect: 16 / 9)
 
@@ -84,11 +72,7 @@ final class PlayerWindowControllerTests: XCTestCase {
         ])
         controller.install(in: root, videoArea: video)
         rules = StandInRules()
-        controller.connect(rules, togglePause: { [unowned self] in self.pauses += 1 }) { [unowned self] _, body in
-            let click = HeldClick(body: body)
-            self.held.append(click)
-            return click
-        }
+        controller.connect(rules)
     }
 
     override func tearDown() {
@@ -120,6 +104,78 @@ final class PlayerWindowControllerTests: XCTestCase {
 
     private var contentFrame: CGRect { window.contentRect(forFrameRect: window.frame) }
 
+    func testResizeCueFollowsNativeEdgesWithoutTakingClicks() throws {
+        let root = try XCTUnwrap(window.contentView)
+        root.layoutSubtreeIfNeeded()
+        let cue = try XCTUnwrap(root.subviews.compactMap { $0 as? WindowResizeHighlight }.first)
+        XCTAssertTrue(root.trackingAreas.contains { ($0.owner as? NSView) === cue })
+        let shadow = window.hasShadow
+        func hover(_ x: CGFloat, _ y: CGFloat) throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: NSPoint(x: x, y: y),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+            cue.mouseMoved(with: event)
+        }
+        let w = root.bounds.width, h = root.bounds.height
+        XCTAssertTrue(cue.isHidden)
+        for x in [2, w / 2, w - 2] {
+            for y in [2, h / 2, h - 2] {
+                try hover(x, y)
+                if x == w / 2 && y == h / 2 {
+                    XCTAssertTrue(cue.isHidden)
+                } else {
+                    XCTAssertFalse(cue.isHidden)
+                    XCTAssertTrue(cue.segment.contains(NSPoint(x: x, y: y)))
+                    XCTAssertNil(cue.hitTest(NSPoint(x: x, y: y)))
+                }
+            }
+        }
+        try hover(16, h - 15)
+        XCTAssertTrue(cue.isHidden)
+        try hover(3, h - 3)
+        XCTAssertEqual(cue.segment, NSRect(x: 0, y: h - 26, width: 26, height: 26))
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        XCTAssertTrue(cue.isHidden)
+        window.flagged = true
+        try hover(1, h / 2)
+        XCTAssertTrue(cue.isHidden)
+        window.flagged = false
+        window.isMiniPlayer = true
+        try hover(1, h / 2)
+        XCTAssertTrue(cue.isHidden)
+        XCTAssertEqual(window.hasShadow, shadow)
+    }
+
+    func testWebSourceUsesARealTitleOrTheAppNameOnly() {
+        let source = MediaSource(kind: .url, location: "https:///watch?clip=1")
+        // The opening path assigns the native window title before the first snapshot.
+        window.title = OpenNotice.windowTitle(loaded: source)
+        XCTAssertEqual(window.title, "OK Player")
+        var state = SessionSnapshot(status: .opening, source: source)
+        controller.sessionChanged(state)
+        XCTAssertEqual(controller.titleChrome.title, "OK Player")
+        state.status = .ended
+        state.endReason = .error
+        for title in ["Untitled media", "  ", source.location, "https:///alternate"] {
+            state.title = title
+            controller.sessionChanged(state)
+            XCTAssertEqual(controller.titleChrome.title, "OK Player")
+            XCTAssertEqual(window.title, "OK Player")
+        }
+        state.title = "Winter tide"
+        controller.sessionChanged(state)
+        XCTAssertEqual(controller.titleChrome.title, "Winter tide")
+        XCTAssertEqual(window.title, "Winter tide — OK Player")
+        state.title = "https:///watch Live performance"
+        controller.sessionChanged(state)
+        XCTAssertEqual(controller.titleChrome.title, "https:///watch Live performance")
+        XCTAssertEqual(window.title, "https:///watch Live performance — OK Player")
+
+        controller.sessionChanged(SessionSnapshot(status: .opening,
+                                                  source: MediaSource(kind: .local, location: "film.mkv")))
+        XCTAssertEqual(window.title, "film.mkv — OK Player")
+    }
+
     func testExplicitFitSizesActualVideoAreaFromRotatedDimensions() {
         let workArea = CGRect(x: 0, y: 0, width: 1200, height: 950)
         controller.verificationWorkArea = workArea
@@ -132,6 +188,50 @@ final class PlayerWindowControllerTests: XCTestCase {
         XCTAssertNotEqual(window.frame.size, original.size)
         XCTAssertTrue(workArea.contains(window.frame))
         XCTAssertEqual(video.bounds.width / video.bounds.height, 9 / 16, accuracy: 0.025)
+    }
+
+    func testLibraryTracksChangesToTabOrderAndRestoresThePlayerSetting() {
+        for original in [false, true] {
+            window.autorecalculatesKeyViewLoop = original
+            controller.setLibraryVisible(true)
+            controller.setLibraryVisible(true)
+            XCTAssertTrue(window.autorecalculatesKeyViewLoop)
+            controller.setLibraryVisible(false)
+            XCTAssertEqual(window.autorecalculatesKeyViewLoop, original)
+        }
+    }
+
+    func testLibraryKeepsWindowControlsVisibleAndOwnsInputUntilDismissal() throws {
+        controller.sessionChanged(playing(wide))
+        controller.oscVisibilityChanged(false, animated: false)
+        var playerEvents = 0
+        var pastes = 0
+        window.onPlayerInput = { _ in playerEvents += 1; return false }
+        window.onPasteURL = { pastes += 1 }
+        controller.setLibraryVisible(true)
+        controller.sessionChanged(playing(wide))
+        XCTAssertEqual(window.title, "Jellyfin Library — OK Player")
+        XCTAssertEqual(window.titleVisibility, .hidden)
+        XCTAssertTrue(controller.titleChrome.label.isHidden)
+        XCTAssertTrue(window.titlebarAppearsTransparent)
+        XCTAssertTrue(controller.trafficLights.allSatisfy { !$0.isHidden })
+        XCTAssertFalse(controller.canChangePresentation)
+        window.sendEvent(try key("f", keyCode: 3))
+        window.paste(nil)
+        XCTAssertEqual(playerEvents, 0)
+        XCTAssertEqual(fullscreenToggles, 0)
+        XCTAssertEqual(pastes, 0)
+        controller.setLibraryVisible(false)
+        XCTAssertEqual(window.title, "clip.mp4 — OK Player")
+        XCTAssertEqual(window.titleVisibility, .hidden)
+        XCTAssertTrue(controller.trafficLights.allSatisfy(\.isHidden))
+        XCTAssertTrue(controller.canChangePresentation)
+        XCTAssertTrue(window.makeFirstResponder(video))
+        window.sendEvent(try key("f", keyCode: 3))
+        window.paste(nil)
+        XCTAssertEqual(playerEvents, 1)
+        XCTAssertEqual(fullscreenToggles, 1)
+        XCTAssertEqual(pastes, 1)
     }
 
     // MARK: Fullscreen command routing
@@ -234,24 +334,29 @@ final class PlayerWindowControllerTests: XCTestCase {
 
     // MARK: Clicks on the video
 
-    func testASingleClickPausesAfterTheIntervalAndADoubleClickOnlyTogglesFullscreen() throws {
+    func testSingleClickDispatchesBeforeMouseUpReturns() throws {
+        controller.sessionChanged(playing(wide))
         try release(clickCount: 1)
-        XCTAssertEqual(pauses, 0, "the pause waits for a possible second click")
-        XCTAssertEqual(held.count, 1)
-        try XCTUnwrap(held.first, "the click reached no arbiter").fire()
         XCTAssertEqual(pauses, 1)
+    }
 
-        try release(clickCount: 1)
-        try release(clickCount: 2)
+    func testDoubleClickAndThirdReleaseReachTheSessionInOrder() throws {
+        for count in 1...3 { try release(clickCount: count) }
+        XCTAssertEqual(rules.releases, [1, 2, 3])
         XCTAssertEqual(fullscreenToggles, 1)
-        for click in held { click.fire() }
-        XCTAssertEqual(pauses, 1, "the double click's first click does not pause")
+    }
+
+    func testCompactClicksUseTheSameSession() {
+        controller.compactVideoClick(count: 1)
+        controller.cancelVideoClick()
+        controller.compactVideoClick(count: 2)
+        XCTAssertEqual(rules.releases, [1, 0, 2])
     }
 
     // MARK: Window drag (#1012)
 
-    /// Press at `start` on the video, drag through `path` (offsets in points) and release.
-    private func drag(from start: NSPoint, through path: [CGVector]) throws {
+    /// Press at `start`, drag through `path` (screen offsets in points) and release.
+    private func drag(from start: NSPoint, through path: [CGVector], dispatchThroughWindow: Bool = false) throws {
         let screenStart = window.convertPoint(toScreen: start)
         func event(_ type: NSEvent.EventType, _ offset: CGVector) throws -> NSEvent {
             let screen = CGPoint(x: screenStart.x + offset.dx, y: screenStart.y + offset.dy)
@@ -260,9 +365,103 @@ final class PlayerWindowControllerTests: XCTestCase {
                                                     windowNumber: window.windowNumber, context: nil, eventNumber: 0,
                                                     clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
         }
-        video.mouseDown(with: try event(.leftMouseDown, CGVector(dx: 0, dy: 0)))
-        for offset in path { video.mouseDragged(with: try event(.leftMouseDragged, offset)) }
-        video.mouseUp(with: try event(.leftMouseUp, path.last ?? CGVector(dx: 0, dy: 0)))
+        let down = try event(.leftMouseDown, .zero)
+        if dispatchThroughWindow {
+            window.sendEvent(down)
+            for offset in path { window.sendEvent(try event(.leftMouseDragged, offset)) }
+            window.sendEvent(try event(.leftMouseUp, path.last ?? .zero))
+        } else {
+            video.mouseDown(with: down)
+            for offset in path { video.mouseDragged(with: try event(.leftMouseDragged, offset)) }
+            video.mouseUp(with: try event(.leftMouseUp, path.last ?? .zero))
+        }
+    }
+
+    private func checkBackgroundDrag(_ view: NSView, x: CGFloat = 12,
+                                     file: StaticString = #filePath, line: UInt = #line) throws {
+        window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        let limit = Date().addingTimeInterval(0.15)
+        repeat {
+            window.contentView?.layoutSubtreeIfNeeded()
+            window.contentView?.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        } while Date() < limit
+        XCTAssertFalse(view.isHiddenOrHasHiddenAncestor, file: file, line: line)
+        XCTAssertFalse(view.bounds.isEmpty, file: file, line: line)
+        let margin = view.convert(NSPoint(x: x, y: view.bounds.midY), to: nil)
+        let before = window.frame
+        try drag(from: margin, through: [CGVector(dx: 2, dy: 1)], dispatchThroughWindow: true)
+        XCTAssertEqual(window.frame, before, file: file, line: line)
+        try drag(from: margin, through: [CGVector(dx: 10, dy: -8), CGVector(dx: 30, dy: -20)], dispatchThroughWindow: true)
+        XCTAssertEqual(window.frame, before.offsetBy(dx: 30, dy: -20), file: file, line: line)
+        XCTAssertEqual(pauses, 0, file: file, line: line)
+        XCTAssertEqual(fullscreenToggles, 0, file: file, line: line)
+    }
+
+    func testFirstRunHomeBackgroundMovesTheWindow() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let welcome = WelcomeFirstRun()
+        welcome.frame = root.bounds
+        root.addSubview(welcome)
+        welcome.openButton.onOpen = { XCTFail("A drag triggered Open") }
+        try checkBackgroundDrag(welcome)
+    }
+
+    func testPopulatedHomeBackgroundMovesTheWindowWithoutOpeningMedia() throws {
+        let reply = try HistoryFixtures.shelfReply()
+        let history = HistoryIntegration(session: HistorySessionLink(query: { _ in reply }, dispatch: { _ in .noOp }),
+            open: { _, _ in XCTFail("A window drag opened a poster") }, openFile: { XCTFail("Unexpected Open") })
+        history.install(in: try XCTUnwrap(window.contentView))
+        history.present(.home)
+        XCTAssertFalse(history.welcome.entries.isEmpty)
+        try checkBackgroundDrag(history.shelfView)
+    }
+
+    func testHistoryMarginMovesTheWindowWhileBrowsing() throws {
+        let reply = try HistoryFixtures.pageReply()
+        let history = HistoryIntegration(session: HistorySessionLink(query: { _ in reply }, dispatch: { _ in .noOp }),
+            open: { _, _ in XCTFail("A window drag opened History media") }, openFile: { XCTFail("Unexpected Open") })
+        history.install(in: try XCTUnwrap(window.contentView))
+        history.present(.history)
+        controller.setLibraryVisible(true, title: "History")
+        try checkBackgroundDrag(history.historyPane)
+    }
+
+    func testBrowserToolbarBackgroundMovesTheWindowWhileBrowsing() throws {
+        let browser = BrowserLayout()
+        browser.install(in: try XCTUnwrap(window.contentView), video: video, full: [])
+        controller.setLibraryVisible(true)
+        let bar = try XCTUnwrap(browser.tabs)
+        bar.superview?.layoutSubtreeIfNeeded()
+        try checkBackgroundDrag(bar, x: bar.bounds.midX)
+    }
+
+    @MainActor func testJellyfinMarginInsideScrollViewMovesTheWindowWhileBrowsing() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let page = FirstClickHostingView(rootView: JellyfinView(library: JellyfinLibrary(), close: {},
+                                                               play: { _, _ in XCTFail("Unexpected Play") }))
+        page.sizingOptions = []
+        page.frame = root.bounds
+        root.addSubview(page)
+        controller.setLibraryVisible(true)
+        try checkBackgroundDrag(page)
+    }
+
+    func testBackgroundDoesNotMoveTheWindowInFullscreenOrWhenDisabled() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let welcome = WelcomeFirstRun()
+        welcome.frame = root.bounds
+        root.addSubview(welcome)
+        root.layoutSubtreeIfNeeded()
+        let before = window.frame
+        let margin = welcome.convert(NSPoint(x: 12, y: welcome.bounds.midY), to: nil)
+        window.flagged = true
+        try drag(from: margin, through: [CGVector(dx: 30, dy: -20)], dispatchThroughWindow: true)
+        XCTAssertEqual(window.frame, before)
+        window.flagged = false
+        controller.allowWindowDrag = false
+        try drag(from: margin, through: [CGVector(dx: 30, dy: -20)], dispatchThroughWindow: true)
+        XCTAssertEqual(window.frame, before)
     }
 
     func testADragOnTheVideoMovesTheWindowAndIsNotAClick() throws {
@@ -272,7 +471,7 @@ final class PlayerWindowControllerTests: XCTestCase {
         XCTAssertEqual(window.frame.minX - before.minX, 30, accuracy: 0.5)
         XCTAssertEqual(window.frame.minY - before.minY, -20, accuracy: 0.5)
         XCTAssertEqual(window.frame.size, before.size)
-        XCTAssertTrue(held.isEmpty, "the release after a drag is not a click")
+        XCTAssertEqual(rules.releases, [0])
         XCTAssertEqual(pauses, 0)
     }
 
@@ -281,16 +480,14 @@ final class PlayerWindowControllerTests: XCTestCase {
         let before = window.frame
         try drag(from: NSPoint(x: 300, y: 200), through: [CGVector(dx: 3, dy: 2)])
         XCTAssertEqual(window.frame, before)
-        XCTAssertEqual(held.count, 1, "a jittery click still pauses")
-        try XCTUnwrap(held.first).fire()
         XCTAssertEqual(pauses, 1)
     }
 
-    func testADragCancelsTheSingleClickBeforeIt() throws {
+    func testADragCancelsThePairAndKeepsTheCommittedSingleClick() throws {
         try release(clickCount: 1)
         try drag(from: NSPoint(x: 300, y: 200), through: [CGVector(dx: 40, dy: 0)])
-        for click in held { click.fire() }
-        XCTAssertEqual(pauses, 0, "a click followed by a drag is not a pause")
+        XCTAssertEqual(rules.releases, [1, 0])
+        XCTAssertEqual(pauses, 1)
     }
 
     func testADragInFullscreenDoesNotMoveTheWindow() throws {
@@ -300,6 +497,7 @@ final class PlayerWindowControllerTests: XCTestCase {
         try drag(from: NSPoint(x: 300, y: 200), through: [CGVector(dx: 40, dy: -30)])
         XCTAssertEqual(window.frame, before)
         XCTAssertFalse(controller.canDragWindow)
+        XCTAssertEqual(rules.releases, [0])
     }
 
     func testTheNegativeControlKeepsTheWindowInPlace() throws {
@@ -311,6 +509,77 @@ final class PlayerWindowControllerTests: XCTestCase {
     }
 
     // MARK: Fit and aspect
+
+    func testBrowserReopenConsumesTheSameVideosFitWithoutResizing() {
+        controller.verificationWorkArea = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        let fit = CGRect(x: 200, y: 150, width: 640, height: 408)
+        rules.fits = [fit]
+        controller.sessionChanged(playing(wide))
+        window.setFrame(CGRect(x: 90, y: 100, width: 800, height: 498), display: false)
+        controller.windowDidEndLiveResize()
+        let chosen = window.frame
+
+        controller.setLibraryVisible(true, title: "Home")
+        controller.setLibraryVisible(true, title: "History")
+        controller.sessionChanged(playing(wide))
+        controller.setLibraryVisible(false)
+        controller.sessionChanged(playing(nil))
+        rules.fits = [fit]
+        controller.sessionChanged(playing(wide))
+        XCTAssertTrue(rules.fits.isEmpty)
+        XCTAssertEqual(window.frame, chosen)
+        controller.sessionChanged(playing(wide))
+        XCTAssertEqual(window.frame, chosen)
+
+        rules.manualFit = fit
+        controller.fitWindow(to: wide)
+        XCTAssertEqual(contentFrame, fit)
+    }
+
+    func testSameEditionHasNewJellyfinRoutesButOnlyChangingEditionOrAccountRefits() {
+        controller.verificationWorkArea = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        let fit = CGRect(x: 200, y: 150, width: 640, height: 408)
+        let chosen = CGRect(x: 90, y: 100, width: 800, height: 498)
+        func open(_ id: String, account: Int, version: String) {
+            var state = playing(wide)
+            state.source = MediaSource(kind: .url, location: "okpjellyfin://" + id)
+            rules.fits = [fit]
+            controller.setLibraryVisible(false)
+            controller.sessionChanged(state, edition: .init(account: account, item: "film", version: version))
+            XCTAssertTrue(rules.fits.isEmpty)
+        }
+        open("first", account: 1, version: "theatrical")
+        window.setFrame(chosen, display: false)
+        controller.setLibraryVisible(true)
+        open("second", account: 1, version: "theatrical")
+        XCTAssertEqual(window.frame, chosen)
+        controller.setLibraryVisible(true)
+        open("third", account: 1, version: "extended")
+        XCTAssertEqual(contentFrame, fit)
+        window.setFrame(chosen, display: false)
+        controller.setLibraryVisible(true)
+        open("fourth", account: 2, version: "extended")
+        XCTAssertEqual(contentFrame, fit)
+    }
+
+    func testBrowserSelectionOfAnotherVideoStillFitsAndPreservesBrowserResizeOnClose() {
+        controller.verificationWorkArea = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        controller.sessionChanged(playing(wide))
+        controller.setLibraryVisible(true)
+        window.setFrame(CGRect(x: 90, y: 100, width: 790, height: 530), display: false)
+        controller.windowDidEndLiveResize()
+        let chosen = window.frame
+        controller.setLibraryVisible(false)
+
+        var next = playing(wide)
+        next.source = MediaSource(kind: .local, location: "another.mp4")
+        let fit = CGRect(x: 200, y: 150, width: 640, height: 408)
+        rules.fits = [fit]
+        controller.sessionChanged(next)
+        XCTAssertEqual(contentFrame, fit)
+        controller.sessionChanged(SessionSnapshot())
+        XCTAssertEqual(window.frame, chosen)
+    }
 
     func testTheWindowTakesTheFitTheSessionOwesWithTheControlBarsRoom() {
         let fit = CGRect(x: 200, y: 150, width: 640, height: 408)

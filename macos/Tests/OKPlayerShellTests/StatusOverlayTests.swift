@@ -74,6 +74,219 @@ final class StatusOverlayTests: XCTestCase {
         hit(at: view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: root))
     }
 
+    func testLongLocalPathUsesAvailableWidthAndWrapsInsteadOfElidingTheMiddle() {
+        var failure = StatusTests.card
+        let path = "/Movies/" + String(repeating: "sample-folder/", count: 9) + "episode.ts"
+        failure.source.location = path
+        failure.detail = "Unavailable\nPath: " + path + "\nReason: unsupported"
+        show(.failed(card: failure))
+        let overlay = layer.overlay
+        XCTAssertGreaterThan(overlay.cardPanel.bounds.width, 440)
+        XCTAssertTrue(overlay.sourceLabel.isSelectable)
+        XCTAssertTrue(overlay.sourceLabel.stringValue.contains(path))
+        XCTAssertGreaterThan(overlay.sourceLabel.bounds.height, 20)
+        XCTAssertNotEqual(overlay.sourceLabel.lineBreakMode, .byTruncatingMiddle)
+        XCTAssertTrue(root.bounds.contains(overlay.cardPanel.convert(overlay.cardPanel.bounds, to: root)))
+    }
+
+    @MainActor
+    func testLocalFailuresWithSameFilenameOnlyCopyTheCurrentFullPath() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let profile = directory.appendingPathComponent("config")
+        try files.createDirectory(at: profile, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let config = SessionConfig(
+            app: AppIdentity(name: "OK Player", platform: .macos),
+            dataDir: directory.appendingPathComponent("data").path, configDir: profile.path,
+            cacheDir: directory.appendingPathComponent("cache").path, hwdec: "no",
+            mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")])
+        let client = try SessionClient(config: config)
+        defer { client.close() }
+        let status = try XCTUnwrap(layer)
+        status.query = { [weak client] in
+            guard case .statusSurface(let surface)? = client?.query(.statusSurface) else { return nil }
+            return surface
+        }
+        @MainActor
+        func openMissing(in folder: String) async -> String {
+            let file = directory.appendingPathComponent(folder).appendingPathComponent("Missing #1.mkv")
+            let source = MediaSource(kind: .local, location: file.path)
+            let failed = expectation(description: "libmpv reported the missing file in \(folder)")
+            var observed = false
+            client.onBatch = { _ in
+                guard !observed, case .failed(let card)? = status.query?(), card.source == source else { return }
+                observed = true
+                failed.fulfill()
+            }
+            defer { client.onBatch = nil }
+            client.dispatch(.open(source: source))
+            await fulfillment(of: [failed], timeout: 5)
+            return file.path
+        }
+
+        let first = await openMissing(in: "First cut")
+        status.refresh()
+        let overlay = status.overlay
+        XCTAssertEqual(overlay.sourceLabel.stringValue, first)
+        XCTAssertEqual(overlay.sourceLabel.toolTip, first)
+        let oldCopy = try XCTUnwrap(overlay.button(for: .copyDetails))
+
+        // Hold the second batch back from the UI until after the old click.
+        let second = await openMissing(in: "Second cut")
+        oldCopy.performClick(nil)
+        XCTAssertTrue(copied.isEmpty)
+        XCTAssertEqual(overlay.messageLabel.stringValue, "Playback changed. No action was taken.")
+        status.refresh()
+        XCTAssertEqual(overlay.sourceLabel.stringValue, second)
+        XCTAssertEqual(overlay.sourceLabel.toolTip, second)
+        try XCTUnwrap(overlay.button(for: .copyDetails)).performClick(nil)
+        XCTAssertEqual(copied.count, 1)
+        let details = try XCTUnwrap(copied.last)
+        XCTAssertTrue(details.contains("Path: " + second))
+        XCTAssertFalse(details.contains(first))
+    }
+
+    func testLocalFailureDoesNotResizeTheWindowOrPreventTheNextVideoFit() {
+        // Model the priority at which AppKit holds a window to the fitted video size.
+        let container = NSView(frame: root.bounds)
+        let overlay = StatusOverlay()
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(overlay)
+        let width = overlay.widthAnchor.constraint(equalToConstant: 800)
+        let height = overlay.heightAnchor.constraint(equalToConstant: 450)
+        width.priority = .windowSizeStayPut
+        height.priority = .windowSizeStayPut
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            overlay.topAnchor.constraint(equalTo: container.topAnchor),
+            width, height,
+        ])
+
+        overlay.show(.failure(StatusTests.card))
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overlay.cardPanel.frame.width, 680, accuracy: 0.5)
+
+        overlay.show(.progress("Opening film.mkv"))
+        width.constant = 640
+        height.constant = 360
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overlay.frame.size, NSSize(width: 640, height: 360))
+        overlay.show(.clear)
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overlay.frame.size, NSSize(width: 640, height: 360))
+
+        overlay.show(.failure(StatusTests.card))
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overlay.frame.size, NSSize(width: 640, height: 360))
+        XCTAssertEqual(overlay.cardPanel.frame.width, 608, accuracy: 0.5)
+    }
+
+    func testFailedLocalFileActionsUseExactSourceAndNeverOfferFinderForURLs() {
+        var revealed: MediaSource?
+        var forgotten: MediaSource?
+        var closed: MediaSource?
+        let overlay = layer.overlay
+        overlay.onReveal = { revealed = $0; return "File unavailable" }
+        overlay.onForget = { forgotten = $0; return nil }
+        overlay.onClose = { closed = $0; return nil }
+        show(.failed(card: StatusTests.card))
+        XCTAssertTrue(hit(overlay.revealButton) === overlay.revealButton)
+        overlay.revealButton.performClick(nil)
+        XCTAssertEqual(revealed, StatusTests.card.source)
+        XCTAssertEqual(overlay.messageLabel.stringValue, "File unavailable")
+        overlay.forgetButton.performClick(nil)
+        XCTAssertEqual(forgotten, StatusTests.card.source)
+        overlay.closeButton.performClick(nil)
+        XCTAssertEqual(closed, StatusTests.card.source)
+        for (address, label) in [
+            ("https://media.example.org/clip?secret=value", "Source: Network stream"),
+            ("okpjellyfin://fixture/ticket", "Source: Jellyfin"),
+        ] {
+            var online = StatusTests.card
+            online.source = MediaSource(kind: .url, location: address)
+            online.detail = "OK Player could not open the stream.\n\(label)\nReason: libmpv error -13"
+            show(.failed(card: online))
+            XCTAssertNil(overlay.revealButton.superview)
+            XCTAssertNil(overlay.forgetButton.superview)
+            XCTAssertEqual(overlay.sourceLabel.stringValue, label)
+            XCTAssertEqual(overlay.sourceLabel.toolTip, label)
+            overlay.button(for: .copyDetails)?.performClick(nil)
+            XCTAssertEqual(copied.last, online.detail)
+            overlay.button(for: .retry)?.performClick(nil)
+            XCTAssertEqual(retried.last, online.source)
+        }
+    }
+
+    func testFileActionsAndCloseRemainClickableWithoutSessionActions() {
+        var card = StatusTests.card
+        card.actions = []
+        show(.failed(card: card))
+        let overlay = layer.overlay
+        for button in [overlay.revealButton, overlay.forgetButton, overlay.closeButton] {
+            XCTAssertTrue(hit(button) === button, button.title)
+        }
+
+        card.source = MediaSource(kind: .url, location: "https://media.example.org/clip")
+        card.detail = "Could not open the URL."
+        show(.failed(card: card))
+        XCTAssertTrue(hit(overlay.closeButton) === overlay.closeButton)
+        XCTAssertTrue(overlay.buttonRow.isHidden)
+        XCTAssertNil(overlay.revealButton.superview)
+        XCTAssertNil(overlay.forgetButton.superview)
+
+        layer.showShellFailure("The playback engine stopped")
+        XCTAssertTrue(overlay.closeButton.isHidden)
+        XCTAssertTrue(overlay.buttonRow.isHidden)
+    }
+
+    func testStaleFailureReportsInactionUntilTheNextSessionUpdate() {
+        let overlay = layer.overlay
+        var handled: [MediaSource] = []
+        overlay.onReveal = { handled.append($0); return nil }
+        overlay.onForget = { handled.append($0); return nil }
+        overlay.onClose = { handled.append($0); return nil }
+        show(.failed(card: StatusTests.card))
+        var next = StatusTests.card
+        next.source.location = "/Movies/next.mkv"
+        next.message = "Missing codec"
+        // The session has moved on but the event batch has not reached AppKit.
+        surface = .failed(card: next)
+        for button in [overlay.revealButton, overlay.forgetButton, overlay.closeButton] {
+            button.performClick(nil)
+            XCTAssertEqual(overlay.messageLabel.stringValue, "Playback changed. No action was taken.")
+        }
+        XCTAssertTrue(handled.isEmpty)
+        for (_, button) in overlay.buttons { button.performClick(nil) }
+        XCTAssertTrue(copied.isEmpty)
+        XCTAssertTrue(retried.isEmpty)
+        XCTAssertEqual(openedAnother, 0)
+        layer.refresh()
+        XCTAssertEqual(overlay.messageLabel.stringValue, next.message)
+        overlay.forgetButton.performClick(nil)
+        XCTAssertEqual(handled, [next.source])
+    }
+
+    func testClicksFromReplacedButtonsCannotActOnTheNextFailure() throws {
+        let overlay = layer.overlay
+        var handled: [MediaSource] = []
+        overlay.onReveal = { handled.append($0); return nil }
+        overlay.onForget = { handled.append($0); return nil }
+        overlay.onClose = { handled.append($0); return nil }
+        show(.failed(card: StatusTests.card))
+        let previous = [overlay.revealButton, overlay.forgetButton, overlay.closeButton,
+                        try XCTUnwrap(overlay.button(for: .retry))]
+        var next = StatusTests.card
+        next.source.location = "/Movies/next.mkv"
+        show(.failed(card: next))
+        for button in previous { button.performClick(nil) }
+        XCTAssertTrue(handled.isEmpty)
+        XCTAssertTrue(retried.isEmpty)
+        XCTAssertEqual(overlay.messageLabel.stringValue, next.message)
+        overlay.closeButton.performClick(nil)
+        XCTAssertEqual(handled, [next.source])
+    }
+
     func testAFailureShowsTheSessionsCardWithItsButtonsInOrderAndTakesItsClicksOnly() throws {
         show(.failed(card: StatusTests.card))
         let overlay = layer.overlay
@@ -87,6 +300,22 @@ final class StatusOverlayTests: XCTestCase {
         let retry = try XCTUnwrap(overlay.button(for: .retry))
         XCTAssertTrue(hit(retry) === retry)
         XCTAssertTrue(hit(at: NSPoint(x: 10, y: 10)) === video)
+    }
+
+    func testRecoveryActionsStayAboveTheTransportAtMinimumSize() throws {
+        window.setContentSize(NSSize(width: 440, height: 252))
+        show(.failed(card: StatusTests.card))
+        let overlay = layer.overlay
+        let card = overlay.cardPanel.convert(overlay.cardPanel.bounds, to: root)
+        XCTAssertTrue(root.bounds.contains(card))
+        XCTAssertGreaterThanOrEqual(card.minY, 98)
+        let heading = overlay.titleLabel.convert(overlay.titleLabel.bounds, to: root)
+        let symbol = overlay.iconView.convert(overlay.iconView.bounds, to: root)
+        XCTAssertLessThan(symbol.maxX, heading.minX)
+        for (_, action) in overlay.buttons { XCTAssertTrue(hit(action) === action) }
+        let copy = try XCTUnwrap(overlay.button(for: .copyDetails))
+        XCTAssertEqual(copy.accessibilityLabel(), "Copy details")
+        XCTAssertNotNil(copy.image)
     }
 
     func testTheCardsButtonsRetryItsSourceOpenAnotherAndCopyItsDetails() throws {
@@ -115,6 +344,37 @@ final class StatusOverlayTests: XCTestCase {
         XCTAssertTrue(overlay.progressPanel.isHidden)
         XCTAssertTrue(overlay.cardPanel.isHidden)
         XCTAssertEqual(layer.display, .clear)
+    }
+
+    func testUrlOpeningShowsRecoveryAndCancelsTheDisplayedRequest() {
+        var cancelled: [UInt64] = []
+        layer.onCancelUrlOpen = { cancelled.append($0) }
+        let progress = UrlOpenProgress(
+            requestId: 42, step: .resolve(access: .alternativeClients),
+            attempt: 2, maxAttempts: 4, startedAtUnixMs: 1000)
+        var view = UrlOpenView(
+            progress: progress, label: "YouTube asked for verification — trying another way (attempt 2 of 4)…",
+            elapsedSeconds: 0, highlight: false, title: nil, thumbnailUrl: nil, cancelLabel: "Cancel")
+        show(.urlOpening(view: view))
+        let overlay = layer.overlay
+        XCTAssertEqual(overlay.progressLabel.stringValue, view.label)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "0 s")
+        XCTAssertTrue(overlay.progressTitle.isHidden)
+        XCTAssertEqual(overlay.progressLabel.textColor?.cgColor, PaletteRole.text.color.cgColor)
+
+        view.title = "Video title"
+        view.elapsedSeconds = 4
+        view.highlight = true
+        show(.urlOpening(view: view))
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "4 s")
+        XCTAssertEqual(overlay.progressTitle.stringValue, "Video title")
+        XCTAssertFalse(overlay.progressTitle.isHidden)
+        XCTAssertEqual(overlay.progressLabel.textColor?.cgColor, PaletteRole.warning.color.cgColor)
+        XCTAssertTrue(hit(overlay.cancelButton) === overlay.cancelButton)
+        overlay.cancelButton.performClick(nil)
+        XCTAssertEqual(cancelled, [42])
+        show(.clear)
+        XCTAssertTrue(overlay.cancelButton.isHidden)
     }
 
     func testAShellFailureShowsACardWithoutActionsOverAnySurface() {

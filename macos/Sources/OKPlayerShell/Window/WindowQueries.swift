@@ -1,3 +1,4 @@
+import COKPCore
 import CoreGraphics
 import Foundation
 
@@ -61,8 +62,8 @@ protocol WindowRules: AnyObject {
     func windowFit(video: VideoGeometry, backingScale: CGFloat, visibleFrame: CGRect,
                    minSize: CGSize, chrome: CGSize) -> CGRect?
     func initialWindowFit(backingScale: CGFloat, visibleFrame: CGRect, minSize: CGSize, chrome: CGSize) -> CGRect?
-    /// What a release with `clickCount` clicks on the video means.
-    func videoClickIntent(clickCount: Int) -> VideoClickIntent
+    /// Commit a release immediately. Zero cancels a gesture.
+    func releaseVideoClick(count: Int) -> Bool
 }
 
 extension SessionClient: WindowRules {
@@ -109,6 +110,11 @@ extension SessionClient: WindowRules {
             chrome: WindowSize(points: chrome))
         guard case .windowFit(let frame)? = query(request) else { return nil }
         return frame?.cgRect
+    }
+
+    func releaseVideoClick(count: Int) -> Bool {
+        guard let handle else { return false }
+        return okp_session_video_click(handle, Int32(clamping: count))
     }
 
     /// What a release with `clickCount` clicks on the video means; `ignore` when

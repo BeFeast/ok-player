@@ -315,9 +315,11 @@ fn present_screenshot_event(
     match event {
         ScreenshotEvent::CaptureDispatched { .. } => {
             // `vo=libmpv` completes a paused capture only once a frame is rendered.
-            if let Some(render_loop) = state.borrow().native_render_loop.as_ref() {
+            let state = state.borrow();
+            if let Some(render_loop) = state.native_render_loop.as_ref() {
                 render_loop.render_for_screenshot();
             }
+            crate::mpv_bridge::request_video_redraw(&state);
         }
         ScreenshotEvent::Saved { .. } => {
             let path = event.file_path().unwrap_or_default();
@@ -395,6 +397,7 @@ fn dispatch_screenshot_capture(
             if let Some(render_loop) = state.native_render_loop.as_ref() {
                 render_loop.render_for_screenshot();
             }
+            crate::mpv_bridge::request_video_redraw(&state);
         }
         Err(error) => {
             screenshots::remove_temporary_capture(&target.temp_path);
@@ -750,6 +753,7 @@ pub(crate) fn step_frame(state: &Rc<RefCell<PlayerState>>, forward: bool) -> boo
 fn advance_seek_generation(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     state.seek_generation = state.seek_generation.wrapping_add(1);
+    state.resolved_playback.seeked();
 }
 
 pub(crate) fn toggle_fullscreen(window: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerState>>) {
@@ -957,7 +961,15 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     state.private_session = enabled;
+    if let Some(view) = state.youtube.upgrade() {
+        view.set_private(enabled);
+    }
     state.history.set_private(enabled);
+    state.karaoke.set_private(enabled);
+    state.url_resolver.set_private(enabled);
+    if let Some(posters) = &state.url_posters {
+        posters.set_private(enabled);
+    }
 }
 
 pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {

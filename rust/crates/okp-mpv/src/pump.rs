@@ -58,6 +58,7 @@ const OBSERVED_PROPERTIES: &[(&str, libc::c_int)] = &[
     // decoder by the hardware-decoding guard.
     ("core-idle", ffi::MPV_FORMAT_NONE),
     ("paused-for-cache", ffi::MPV_FORMAT_NONE),
+    ("seeking", ffi::MPV_FORMAT_NONE),
     // How far the cache has refilled towards resuming, for a buffering readout.
     ("cache-buffering-state", ffi::MPV_FORMAT_NONE),
     // Subtitle state surfaced in the subtitle popover / saved preferences.
@@ -550,6 +551,17 @@ fn drain_events(
                     lock(&shared.wayland_presentation_feedback).push(feedback);
                     continue;
                 }
+                if okp_core::open_trace::enabled()
+                    && let Some(message) = log_message(event)
+                {
+                    let level = unsafe { event.data.cast::<ffi::mpv_event_log_message>().as_ref() }
+                        .map_or(0, |entry| entry.log_level);
+                    okp_core::open_trace::mark(&format!("mpv log[{level}] {message}"));
+                    // Below warnings only the trace wants the line.
+                    if level > MPV_LOG_LEVEL_WARN {
+                        continue;
+                    }
+                }
                 if let Some(message) = log_message(event) {
                     {
                         let mut messages = lock(&shared.diagnostic_messages);
@@ -557,6 +569,15 @@ fn drain_events(
                             messages.pop_front();
                         }
                         messages.push_back(message.clone());
+                    }
+                    if okp_core::playback_failure::is_mpv_external_file_failure(&message) {
+                        lifecycle.push(MpvEvent::ExternalFileFailed {
+                            path: shared.reader.path(),
+                            diagnostic_messages: lock(&shared.diagnostic_messages)
+                                .iter()
+                                .cloned()
+                                .collect(),
+                        });
                     }
                     if is_audio_graph_failure(&message) {
                         lifecycle.push(MpvEvent::AudioGraphFailed {
@@ -817,6 +838,9 @@ fn is_audio_graph_failure(message: &str) -> bool {
         || message.contains("parsing the filter graph failed")
         || message.contains("lavfi-complex")
 }
+
+/// libmpv's `MPV_LOG_LEVEL_WARN`; larger numbers are less severe.
+const MPV_LOG_LEVEL_WARN: libc::c_int = 30;
 
 fn log_message(event: &ffi::mpv_event) -> Option<String> {
     let message = unsafe { event.data.cast::<ffi::mpv_event_log_message>().as_ref() }?;

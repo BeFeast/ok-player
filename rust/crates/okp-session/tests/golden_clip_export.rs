@@ -7,6 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use okp_session::SCHEMA_VERSION;
+use okp_session::clip_export::ClipExportAudio;
 use okp_session::protocol::{
     ClipExportAction, ClipExportActionResult, ClipExportFormat, ClipExportJobState,
     ClipExportJobView, ClipExportView, ClipExporterMode, Command, CommandEnvelope, DispatchReply,
@@ -122,6 +123,34 @@ fn every_clip_export_command_and_reply_matches_its_fixture() {
 }
 
 #[test]
+fn explicit_mp4_audio_has_its_own_command_and_only_accepts_named_choices() {
+    let mut document: Value = serde_json::from_str(
+        &fs::read_to_string(fixtures_dir().join("command-start.json")).unwrap(),
+    )
+    .unwrap();
+    let action = &mut document["command"]["clip_export"]["action"];
+    let old = action.as_object_mut().unwrap().remove("start").unwrap();
+    action["start_with_audio"] = old;
+    assert!(serde_json::from_value::<CommandEnvelope>(document.clone()).is_err());
+    for (name, audio) in [
+        ("original", ClipExportAudio::Original),
+        ("muted", ClipExportAudio::Muted),
+    ] {
+        document["command"]["clip_export"]["action"]["start_with_audio"]["audio"] = name.into();
+        let envelope: CommandEnvelope = serde_json::from_value(document.clone()).unwrap();
+        assert!(matches!(
+            &envelope.command,
+            Command::ClipExport {
+                action: ClipExportAction::StartWithAudio { audio: choice, .. }
+            } if *choice == audio
+        ));
+        assert_eq!(serde_json::to_value(envelope).unwrap(), document);
+    }
+    document["command"]["clip_export"]["action"]["start_with_audio"]["audio"] = 2.into();
+    assert!(serde_json::from_value::<CommandEnvelope>(document).is_err());
+}
+
+#[test]
 fn clip_export_queries_and_events_match_fixtures() {
     golden(
         "query-clip-export.json",
@@ -140,6 +169,9 @@ fn clip_export_queries_and_events_match_fixtures() {
             schema_version: SCHEMA_VERSION,
             result: QueryResult::ClipExport {
                 view: ClipExportView {
+                    source_generation: None,
+                    frame_steps: None,
+                    preview_path: None,
                     source_eligible: true,
                     source_reason: None,
                     ffmpeg_available: true,
@@ -153,6 +185,8 @@ fn clip_export_queries_and_events_match_fixtures() {
                     default_end_label: "00:05".to_owned(),
                     evaluated_start_seconds: Some(2.0),
                     evaluated_end_seconds: Some(5.0),
+                    evaluated_start_label: None,
+                    evaluated_end_label: None,
                     range_ready: true,
                     range_reason: "Ready to export (3.0 s)".to_owned(),
                     requested_duration_seconds: Some(3.0),

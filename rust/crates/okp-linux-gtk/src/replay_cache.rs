@@ -89,6 +89,12 @@ impl ReplayCacheRuntime {
         self.cache.armed_url()
     }
 
+    /// The session cache itself, for shared session policy such as the queue
+    /// prefetch (#1242).
+    pub(crate) fn session_cache(&mut self) -> &mut SessionReplayCache {
+        &mut self.cache
+    }
+
     pub(crate) fn acquire(
         &mut self,
         source_url: &str,
@@ -98,7 +104,7 @@ impl ReplayCacheRuntime {
     }
 
     /// The saved copy a History reopen of `source_url` plays; see
-    /// [`SessionReplayCache::history_replay`]. The setting and the private session are the
+    /// [`SessionReplayCache::open_replay`]. The setting and the private session are the
     /// shell's as of now, not of the last poll.
     pub(crate) fn history_replay(
         &mut self,
@@ -108,7 +114,7 @@ impl ReplayCacheRuntime {
         private_session: bool,
     ) -> Option<AcquiredReplay> {
         self.sync(enabled, private_session);
-        self.cache.history_replay(source_url, format_selector)
+        self.cache.open_replay(source_url, format_selector)
     }
 
     /// Drop the cached file the engine refused and stop re-caching that selection for the
@@ -132,6 +138,17 @@ impl ReplayCacheRuntime {
         self.cache
             .poll(source_generation, current_url, duration, playing, false)
             .notices
+    }
+
+    pub(crate) fn set_tools(&mut self, executable: Option<PathBuf>, js_runtime: Vec<String>) {
+        self.cache.set_tools(executable, js_runtime);
+    }
+
+    pub(crate) fn set_youtube_cookies(
+        &mut self,
+        cookies: Option<&okp_core::youtube_access::ExternalCookies>,
+    ) {
+        self.cache.set_youtube_cookies(cookies);
     }
 
     fn set_enabled(&mut self, enabled: bool) {
@@ -169,6 +186,17 @@ fn report_replay_cache_status(state: &Rc<RefCell<PlayerState>>) {
 }
 
 pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
+    {
+        let mut st = state.borrow_mut();
+        let yt_dlp = st
+            .url_resolver
+            .discover()
+            .or_else(|| find_executable(youtube_open::YOUTUBE_RESOLVER));
+        let js_runtime = st.url_resolver.js_runtime_args();
+        let cookies = st.settings.youtube_external_cookies();
+        st.replay_cache.set_tools(yt_dlp, js_runtime);
+        st.replay_cache.set_youtube_cookies(cookies.as_ref());
+    }
     report_replay_cache_status(state);
     let snapshot = {
         let state = state.borrow();

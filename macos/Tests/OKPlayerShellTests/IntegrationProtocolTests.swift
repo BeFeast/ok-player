@@ -23,6 +23,9 @@ private final class FakeHandoffSession: HandoffSession {
 
 final class IntegrationProtocolTests: XCTestCase {
     static let covered = [
+        "command-restore-queue.json",
+        "command-discard-queue-resume.json",
+        "command-close-for-quit.json",
         "command-handle-link.json",
         "command-handle-launch-args.json",
         "command-set-uri-scheme-handling.json",
@@ -54,6 +57,9 @@ final class IntegrationProtocolTests: XCTestCase {
 
     func testIntegrationGoldenFixturesRoundTrip() throws {
         let commands: [String: Command] = [
+            "integration/command-restore-queue.json": .restoreQueue,
+            "integration/command-discard-queue-resume.json": .discardQueueResume,
+            "integration/command-close-for-quit.json": .closeForQuit,
             "integration/command-handle-link.json": .handleLink(
                 uri: "ok-player://open?url=https%3A%2F%2Fexample.com%2Fclip.mp4&t=90",
                 origin: .launchServices

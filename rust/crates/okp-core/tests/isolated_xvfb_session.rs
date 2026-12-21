@@ -597,6 +597,85 @@ fn kept_captures(out_dir: &Path) -> usize {
 }
 
 #[test]
+fn chapters_panel_smoke_reaims_after_fit_to_video() {
+    let smoke = include_str!("../../../../scripts/smoke-linux-chapters-panel.sh");
+    assert!(
+        smoke.contains("chapters-detect-0"),
+        "the smoke should aim at the published Detect row geometry"
+    );
+    assert!(smoke.contains("wait_for_fitted_window"));
+    assert!(smoke.contains("detect_click_point"));
+    assert!(!smoke.contains("width - 170"));
+
+    let window_rs = include_str!("../../../../rust/crates/okp-linux-gtk/src/window.rs");
+    assert!(
+        window_rs.contains("prefix: \"chapters-detect\"")
+            && window_rs.contains("css_class: \"okp-detect-row\"")
+    );
+
+    let probe = r#"set -euo pipefail
+OUT_DIR=${1:?}
+mkdir -p "$OUT_DIR"
+PLAIN_LOG="$OUT_DIR/plain.log"
+cat >"$PLAIN_LOG" <<'GEO'
+interaction: geometry part=window reason=map seq=1 w=1120.0 h=680.0
+interaction: geometry part=side-panel reason=map seq=1 local-x=804.0 local-y=44.0 w=316.0 h=556.0 interactive=1
+interaction: geometry part=chapters-detect-0 reason=map seq=1 local-x=816.0 local-y=200.0 w=292.0 h=52.0 interactive=1
+interaction: geometry part=window reason=resize seq=2 w=640.0 h=360.0
+interaction: geometry part=side-panel reason=resize seq=2 local-x=324.0 local-y=44.0 w=316.0 h=236.0 interactive=1
+interaction: geometry part=chapters-detect-0 reason=resize seq=2 local-x=336.0 local-y=200.0 w=292.0 h=52.0 interactive=1
+GEO
+
+detect_click_point() {
+  python3 - "$PLAIN_LOG" <<'PY'
+import sys
+log = sys.argv[1]
+window_seq = ""
+planes = {}
+for line in open(log, encoding="utf-8", errors="replace"):
+    if not line.startswith("interaction: geometry "):
+        continue
+    tokens = dict(item.split("=", 1) for item in line.split()[2:] if "=" in item)
+    part = tokens.get("part")
+    if not part:
+        continue
+    seq = tokens.get("seq", "")
+    if part == "window" and seq:
+        window_seq = seq
+        planes[part] = tokens
+    elif window_seq and seq == window_seq:
+        planes[part] = tokens
+row = planes["chapters-detect-0"]
+x = float(row["local-x"]); y = float(row["local-y"])
+w = float(row["w"]); h = float(row["h"])
+print(round(x + w / 2), round(y + h / 2))
+PY
+}
+
+stale_width=1120
+stale_x=$((stale_width - 170))
+point="$(detect_click_point)"
+read -r aim_x aim_y <<<"$point"
+if [[ "$stale_x" -eq "$aim_x" ]]; then
+  echo "stale_and_fresh_agree=x=$aim_x"
+  exit 2
+fi
+if [[ "$aim_x" -lt 324 || "$aim_x" -gt 616 ]]; then
+  echo "aim_outside_panel=x=$aim_x"
+  exit 3
+fi
+printf 'stale_x=%s aim_x=%s aim_y=%s\n' "$stale_x" "$aim_x" "$aim_y"
+"#;
+
+    let root = unique_temp_dir("okp-chapters-panel-fit-aim");
+    let observed = run_probe(
+        &probe.replace("${1:?}", &format!("\"{}\"", root.path().display())),
+        "chapters panel fit aim probe",
+    );
+    assert_eq!(observed.trim(), "stale_x=950 aim_x=482 aim_y=226");
+}
+
+#[test]
 fn fullscreen_portability_capture_reads_the_application_toplevel() {
     let fullscreen = include_str!("../../../../scripts/smoke-linux-fullscreen-chrome.sh");
     assert_eq!(

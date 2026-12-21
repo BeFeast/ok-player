@@ -3,6 +3,7 @@
 
 import fcntl
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -49,6 +50,217 @@ def fixture(seed):
     image[8:11] = b"AI\x02"
     image[18:20] = b"\x3e\x00"
     return bytes(image)
+
+
+class AppImageGateTests(unittest.TestCase):
+    def test_gate_distro_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            image = work / "test.AppImage"
+            image.touch()
+            runtime = work / "docker"
+            runtime.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ "$1" == info ]]; then exit 0; fi\n'
+                '[[ "$1" == run ]] || exit 1\n'
+                'echo "${@: -2:1}" >> "$RUNS"\n'
+            )
+            runtime.chmod(0o755)
+            for selection, expected in (
+                (" \t\n ", []),
+                ("", []),
+                ("unknown", []),
+                ("debian unknown", []),
+                (None, ["--inner", "--inner-ubuntu"]),
+                ("ubuntu", ["--inner-ubuntu"]),
+                ("ubuntu\ndebian", ["--inner-ubuntu", "--inner"]),
+            ):
+                with self.subTest(selection=selection):
+                    runs = work / "runs"
+                    runs.write_text("")
+                    env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", RUNS=str(runs))
+                    env.pop("OKP_GATE_DISTROS", None)
+                    if selection is not None:
+                        env["OKP_GATE_DISTROS"] = selection
+                    result = subprocess.run(
+                        [SCRIPT.with_name("linux-appimage-release-gate.sh"), image, work / "out"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0 if expected else 2, result.stdout)
+                    self.assertEqual(runs.read_text().splitlines(), expected)
+                    self.assertEqual("Release gate PASSED" in result.stdout, bool(expected))
+
+    def _run_launch_loop(self, script_body, runs=10):
+        td = tempfile.TemporaryDirectory(prefix="okp-launch-loop-")
+        self.addCleanup(td.cleanup)
+        work = Path(td.name)
+        smoke = work / "fake-smoke.sh"
+        smoke.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + script_body)
+        smoke.chmod(0o755)
+        image = work / "test.AppImage"
+        media = work / "launch.mkv"
+        image.touch()
+        media.touch()
+        out = work / "out"
+        calls = work / "calls.txt"
+        calls.touch()
+        env = dict(os.environ, CALLS=str(calls))
+        result = subprocess.run(
+            [
+                SCRIPT.with_name("linux-appimage-release-gate.sh"),
+                "--launch-loop-only",
+                str(runs),
+                str(smoke),
+                str(image),
+                str(media),
+                str(out),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        return result, out, calls.read_text().splitlines()
+
+    def test_launch_loop_all_ten_pass(self):
+        result, out, calls = self._run_launch_loop(
+            'evidence=$3\n'
+            'mkdir -p "$evidence"\n'
+            'echo "$(basename "$evidence")" >> "$CALLS"\n'
+            'echo "Observed 10 warm-up and 50 steady-state video frames at distinct playback positions"\n'
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [f"launch-{i}" for i in range(1, 11)])
+        lines = (out / "summary.txt").read_text().splitlines()
+        self.assertEqual(len(lines), 10)
+        for i, line in enumerate(lines, 1):
+            self.assertTrue(line.startswith(f"launch run={i} PASS "), line)
+            self.assertNotIn("retried", line)
+            self.assertNotIn(" FAIL", line)
+
+    def test_launch_loop_single_transient_failure_retries_and_passes(self):
+        result, out, calls = self._run_launch_loop(
+            'evidence=$3\n'
+            'name=$(basename "$evidence")\n'
+            'mkdir -p "$evidence"\n'
+            'count=$(grep -cx "$name" "$CALLS" || true)\n'
+            'echo "$name" >> "$CALLS"\n'
+            'if [[ "$name" == "launch-5" && "$count" == "0" ]]; then\n'
+            '  echo "attempt1 marker" > "$evidence/marker.txt"\n'
+            '  echo "Expected playback to advance by 1 s in 4 s, it advanced 0 ms"\n'
+            '  exit 1\n'
+            'fi\n'
+            'echo "retry marker" > "$evidence/marker.txt"\n'
+            'echo "Observed 11 warm-up and 52 steady-state video frames at distinct playback positions"\n'
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(calls), 11)
+        self.assertEqual(calls.count("launch-5"), 2)
+        lines = (out / "summary.txt").read_text().splitlines()
+        self.assertEqual(len(lines), 10)
+        verdicts = [line.split(" PASS", 1)[0] for line in lines]
+        self.assertEqual(verdicts, [f"launch run={i}" for i in range(1, 11)])
+        for line in lines:
+            self.assertNotIn(" FAIL", line)
+        run5_line = lines[4]
+        self.assertIn("retried after attempt1 rc=1", run5_line)
+        self.assertIn("Expected playback to advance by 1 s in 4 s, it advanced 0 ms", run5_line)
+        self.assertIn("Observed 11 warm-up and 52 steady-state video frames", run5_line)
+        self.assertIn(
+            "Expected playback to advance by 1 s in 4 s, it advanced 0 ms",
+            (out / "launch-5-attempt1.log").read_text(),
+        )
+        self.assertEqual((out / "launch-5-attempt1" / "marker.txt").read_text().strip(), "attempt1 marker")
+        self.assertEqual((out / "launch-5" / "marker.txt").read_text().strip(), "retry marker")
+
+    def test_launch_loop_single_transient_failure_sanitizes_uppercase_fail_in_summary(self):
+        result, out, _ = self._run_launch_loop(
+            'evidence=$3\n'
+            'name=$(basename "$evidence")\n'
+            'mkdir -p "$evidence"\n'
+            'count=$(grep -cx "$name" "$CALLS" || true)\n'
+            'echo "$name" >> "$CALLS"\n'
+            'if [[ "$name" == "launch-2" && "$count" == "0" ]]; then\n'
+            '  echo "FAIL transient stall"\n'
+            '  exit 1\n'
+            'fi\n'
+            'echo "Observed 8 warm-up and 44 steady-state video frames"\n',
+            runs=3,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        summary = (out / "summary.txt").read_text()
+        self.assertNotIn(" FAIL", summary)
+        self.assertIn("fail transient stall", summary)
+        self.assertIn("FAIL transient stall", (out / "launch-2-attempt1.log").read_text())
+
+    def test_launch_loop_single_failure_retry_fails_aborts_gate(self):
+        result, out, calls = self._run_launch_loop(
+            'evidence=$3\n'
+            'name=$(basename "$evidence")\n'
+            'mkdir -p "$evidence"\n'
+            'count=$(grep -cx "$name" "$CALLS" || true)\n'
+            'echo "$name" >> "$CALLS"\n'
+            'if [[ "$name" == "launch-5" ]]; then\n'
+            '  if [[ "$count" == "0" ]]; then\n'
+            '    echo "attempt1 stall 0 ms"\n'
+            '  else\n'
+            '    echo "retry stall 0 ms"\n'
+            '  fi\n'
+            '  exit 1\n'
+            'fi\n'
+            'echo "Observed 10 warm-up and 50 steady-state video frames"\n'
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(calls, ["launch-1", "launch-2", "launch-3", "launch-4", "launch-5", "launch-5"])
+        lines = (out / "summary.txt").read_text().splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(lines[-1].startswith("launch run=5 FAIL rc=1 "), lines[-1])
+        self.assertIn("retry failed after attempt1 rc=1", lines[-1])
+        self.assertIn("attempt1 stall 0 ms", lines[-1])
+        self.assertIn("retry stall 0 ms", lines[-1])
+        self.assertIn("attempt1 stall 0 ms", (out / "launch-5-attempt1.log").read_text())
+        self.assertIn("retry stall 0 ms", (out / "launch-5.log").read_text())
+
+    def test_launch_loop_two_distinct_failures_aborts_immediately(self):
+        result, out, calls = self._run_launch_loop(
+            'evidence=$3\n'
+            'name=$(basename "$evidence")\n'
+            'mkdir -p "$evidence"\n'
+            'count=$(grep -cx "$name" "$CALLS" || true)\n'
+            'echo "$name" >> "$CALLS"\n'
+            'if [[ "$name" == "launch-2" && "$count" == "0" ]]; then\n'
+            '  echo "first flake on run 2"\n'
+            '  exit 1\n'
+            'fi\n'
+            'if [[ "$name" == "launch-5" ]]; then\n'
+            '  echo "second flake on run 5"\n'
+            '  exit 1\n'
+            'fi\n'
+            'echo "Observed 10 warm-up and 50 steady-state video frames"\n'
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        # Run 2 is retried once and passes; run 5 fails immediately without retry; runs 6..10 do not run.
+        self.assertEqual(calls, ["launch-1", "launch-2", "launch-2", "launch-3", "launch-4", "launch-5"])
+        lines = (out / "summary.txt").read_text().splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(lines[1].startswith("launch run=2 PASS (retried after attempt1 rc=1"), lines[1])
+        self.assertTrue(lines[4].startswith("launch run=5 FAIL rc=1 "), lines[4])
+        self.assertIn("aborting: >=2 launch runs failed", lines[4])
+        self.assertIn("second flake on run 5", lines[4])
+        self.assertFalse((out / "launch-5-attempt1.log").exists())
+
+
+class PortablePackageOwnershipTests(unittest.TestCase):
+    def test_container_lane_pre_creates_workspace_parents_before_run(self):
+        script = SCRIPT.with_name("build-linux-portable-package.sh")
+        text = script.read_text(encoding="utf-8")
+        prepare = 'mkdir -p "$ROOT/artifacts" "$ROOT/rust/target"'
+        run = '"$CONTAINER_RUNTIME" run'
+        self.assertIn(prepare, text, "host must own artifacts/ and rust/target/ before bind-mount (#1262)")
+        self.assertLess(
+            text.index(prepare),
+            text.index(run),
+            "parent dirs must exist on the host before container run (#1262)",
+        )
 
 
 class AppImageBuildTests(unittest.TestCase):

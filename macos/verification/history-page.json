@@ -11,7 +11,7 @@
       "action": "history_play"
     },
     {
-      "action": "history_footer"
+      "action": "history_arrow"
     },
     {
       "action": "capture",
@@ -47,7 +47,7 @@
       "expect": "history_evidence"
     },
     {
-      "action": "history_footer"
+      "action": "history_arrow"
     },
     {
       "action": "history_compact"

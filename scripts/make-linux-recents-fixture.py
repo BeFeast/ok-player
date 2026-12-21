@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Write the Continue-watching fixture the shelf-layout smoke renders (#702).
 
-The point of the fixture is the content the shelf used to be sized by, so the four rows
-are chosen to be hostile: a very long title carrying emoji and hashtags, a short title, a
-deep path with a long file name, and one item deliberately left without a poster. A fourth
-row sits behind the welcome item limit so the shelf is genuinely truncating.
+The point of the fixture is the content the shelf used to be sized by, so the rows are
+chosen to be hostile: a very long title carrying emoji and hashtags, a short title, a deep
+path with a long file name, and one item deliberately left without a poster. Home shows the
+newest row as its hero card, so a plain newest row sits in front of them and the four
+hostile rows all land in the card grid below it.
 
 Everything lands under one directory: `media/` holds the (empty) files history rows must
 point at to be listable, `posters/` holds poster frames keyed by file stem for
@@ -58,10 +59,11 @@ def main():
     now = int(time.time())
     # (relative path, title, poster wanted, seconds since it was last opened)
     rows = [
+        ("hero.mkv", "Hero", True, 5),
         ("long-title.mkv", LONG_TITLE, True, 10),
         ("short.mkv", "Short", True, 20),
         (LONG_RELATIVE_PATH, None, False, 30),
-        ("overflow.mkv", "Overflow item that never reaches the shelf", True, 900),
+        ("overflow.mkv", "Oldest item on the shelf", True, 900),
     ]
 
     files = {}

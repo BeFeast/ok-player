@@ -128,8 +128,7 @@ pub(crate) fn open_url_dialog(
         .transient_for(parent)
         .modal(true)
         .build();
-    dialog.set_decorated(false);
-    dialog.add_css_class("okp-command-dialog");
+    window_frame::command(&dialog);
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Open", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Accept);
@@ -152,7 +151,17 @@ pub(crate) fn open_url_dialog(
     let entry = gtk::Entry::new();
     entry.set_placeholder_text(Some(&open_url.placeholder));
     entry.set_activates_default(true);
-    entry.set_width_chars(52);
+    // Room for a long link, without holding the dialog wider than a 440 px column.
+    entry.set_width_chars(28);
+    entry.set_max_width_chars(44);
+    let prefetch_state = Rc::clone(&state);
+    entry.connect_changed(move |entry| {
+        let text = entry.text();
+        prefetch_state
+            .borrow_mut()
+            .url_resolver
+            .prefetch(Some(text.as_str()));
+    });
     content.append(&entry);
 
     // The session's resolver probes the host for yt-dlp and says what it means up front. This
@@ -165,7 +174,7 @@ pub(crate) fn open_url_dialog(
     youtube_hint.add_css_class("okp-info-label");
     youtube_hint.set_xalign(0.0);
     youtube_hint.set_wrap(true);
-    youtube_hint.set_max_width_chars(52);
+    youtube_hint.set_max_width_chars(44);
     if !resolver_available {
         youtube_hint.add_css_class("okp-info-label-muted");
     }
@@ -180,6 +189,8 @@ pub(crate) fn open_url_dialog(
                 }
                 status_toast.show(&notice);
             }
+        } else {
+            state.borrow_mut().url_resolver.prefetch(None);
         }
         dialog.close();
     });
@@ -235,8 +246,7 @@ pub(crate) fn open_go_to_time_dialog(
         .transient_for(parent)
         .modal(true)
         .build();
-    dialog.set_decorated(false);
-    dialog.add_css_class("okp-command-dialog");
+    window_frame::command(&dialog);
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Go", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Accept);
@@ -337,8 +347,7 @@ pub(crate) fn open_clear_history_dialog(
         .transient_for(parent)
         .modal(true)
         .build();
-    dialog.set_decorated(false);
-    dialog.add_css_class("okp-command-dialog");
+    window_frame::command(&dialog);
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Clear", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Cancel);
@@ -390,7 +399,7 @@ pub(crate) fn open_subtitle_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     dialog.add_filter(&subtitle_file_filter());
     dialog.add_filter(&all_files_filter());
 
@@ -422,7 +431,7 @@ pub(crate) fn open_playlist_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     dialog.add_filter(&playlist_file_filter());
     dialog.add_filter(&all_files_filter());
 
@@ -454,7 +463,7 @@ pub(crate) fn save_playlist_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     dialog.set_current_name("OK Player Playlist.m3u");
     dialog.add_filter(&playlist_file_filter());
     dialog.add_filter(&all_files_filter());
@@ -492,7 +501,7 @@ pub(crate) fn open_queue_media_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     dialog.set_select_multiple(true);
     dialog.add_filter(&media_file_filter());
     dialog.add_filter(&all_files_filter());

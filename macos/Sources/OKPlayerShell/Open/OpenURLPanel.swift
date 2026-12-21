@@ -8,14 +8,14 @@ import AppKit
 /// playback untouched.
 @MainActor
 final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
-    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 196),
+    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 432, height: 196),
                          styleMask: [.titled], backing: .buffered, defer: false)
     let urlField = NSTextField()
     let hintIcon = NSImageView()
     let hintLabel = NSTextField(wrappingLabelWithString: "")
     let errorContainer = PalettePanel(
         fill: PaletteRole.danger.color.withAlphaComponent(0.10),
-        border: PaletteRole.danger.color.withAlphaComponent(0.35),
+        border: NSColor.clear,
         radius: 6
     )
     let errorLabel = NSTextField(wrappingLabelWithString: "")
@@ -29,6 +29,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     private let state: OpenUrlStateView
     private let planURL: (String) -> OpenUrlPlan
+    private let onCandidateChanged: (String?) -> Void
     private let onOpen: (String) -> Void
     private let onOpenLink: ((String) -> Void)?
     private let onCancel: () -> Void
@@ -39,6 +40,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
          hostWindow: NSWindow? = nil,
          pasteboardText: @escaping () -> String? = { NSPasteboard.general.string(forType: .string) },
          planURL: @escaping (String) -> OpenUrlPlan,
+         onCandidateChanged: @escaping (String?) -> Void = { _ in },
          onOpen: @escaping (String) -> Void,
          onOpenLink: ((String) -> Void)? = nil,
          onCancel: @escaping () -> Void = {}) {
@@ -46,6 +48,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         self.hostWindow = hostWindow
         self.pasteboardText = pasteboardText
         self.planURL = planURL
+        self.onCandidateChanged = onCandidateChanged
         self.onOpen = onOpen
         self.onOpenLink = onOpenLink
         self.onCancel = onCancel
@@ -71,6 +74,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func submit() -> Bool {
         let raw = urlField.stringValue
         if let onOpenLink, HandoffRouter.isOkPlayerURI(raw) {
+            onCandidateChanged(nil)
             hideError()
             dismiss()
             onOpenLink(raw.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -110,11 +114,13 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             return
         }
         urlField.stringValue = text
+        onCandidateChanged(text)
         hideError()
         window.makeFirstResponder(urlField)
     }
 
     func cancel() {
+        onCandidateChanged(nil)
         dismiss()
         onCancel()
     }
@@ -128,7 +134,10 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     func controlTextDidChange(_ obj: Notification) {
-        if !errorContainer.isHidden { hideError() }
+        // Match Paste: let the session start (or cancel) candidate work
+        // before AppKit synchronously measures a previously invalid sheet.
+        onCandidateChanged(urlField.stringValue)
+        hideError()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -154,6 +163,8 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     private func hideError() {
+        // A valid paste followed by Return needs no window fitting pass.
+        guard !errorContainer.isHidden else { return }
         errorLabel.stringValue = ""
         errorContainer.isHidden = true
         relayoutSheetHeight()
@@ -163,7 +174,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         guard let content = window.contentView else { return }
         content.layoutSubtreeIfNeeded()
         let fitting = content.fittingSize
-        let targetHeight = max(188, ceil(fitting.height))
+        let targetHeight = window.frameRect(forContentRect: NSRect(origin: .zero, size: fitting)).height.rounded(.up)
         var frame = window.frame
         if abs(frame.height - targetHeight) > 1 {
             frame.size.height = targetHeight
@@ -179,23 +190,21 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
         window.isReleasedWhenClosed = false
 
-        let root = PaletteSurface(fill: .surface)
+        let root = PlayerCanvas()
         window.contentView = root
 
         let titleLabel = NSTextField(labelWithString: "Open URL")
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = PaletteRole.text.color
-
-        let subtitleLabel = NSTextField(labelWithString: "Enter a direct stream URL or YouTube link to play.")
-        subtitleLabel.font = .systemFont(ofSize: 12)
-        subtitleLabel.textColor = PaletteRole.textMuted.color
+        let header = PlayerSheet.heading(titleLabel, symbol: "link", in: window)
 
         urlField.placeholderString = state.placeholder
-        urlField.font = .systemFont(ofSize: 13)
+        urlField.font = .systemFont(ofSize: 14)
         urlField.usesSingleLineMode = true
+        urlField.controlSize = .large
         urlField.lineBreakMode = .byTruncatingHead
         urlField.bezelStyle = .roundedBezel
         urlField.delegate = self
+        urlField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        urlField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         urlField.setAccessibilityLabel("Stream URL")
         window.initialFirstResponder = urlField
 
@@ -204,13 +213,13 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let symbolName = state.ytDlpAvailable ? "checkmark.circle.fill" : "info.circle"
         hintIcon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
-        hintIcon.contentTintColor = state.ytDlpAvailable ? PaletteRole.accent.color : PaletteRole.textMuted.color
+        hintIcon.contentTintColor = .secondaryLabelColor
         hintIcon.setContentHuggingPriority(.required, for: .horizontal)
 
         hintLabel.stringValue = state.ytDlpHint
-        hintLabel.font = .systemFont(ofSize: 11.5)
-        hintLabel.textColor = PaletteRole.textMuted.color
-        hintLabel.preferredMaxLayoutWidth = 396
+        hintLabel.font = .systemFont(ofSize: 12)
+        hintLabel.textColor = .secondaryLabelColor
+        hintLabel.preferredMaxLayoutWidth = 366
 
         let hintRow = NSStackView(views: [hintIcon, hintLabel])
         hintRow.orientation = .horizontal
@@ -218,6 +227,8 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         hintRow.spacing = 6
 
         pasteButton.bezelStyle = .rounded
+        pasteButton.controlSize = .large
+        pasteButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         pasteButton.target = self
         pasteButton.action = #selector(pasteClicked)
 
@@ -232,16 +243,23 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let actions = NSStackView(views: [pasteButton, spacer, cancelButton, openButton])
+        pasteButton.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)
+        pasteButton.imagePosition = .imageLeading
+        let input = NSStackView(views: [urlField, pasteButton])
+        input.orientation = .horizontal
+        input.alignment = .centerY
+        input.spacing = 8
+        let actions = NSStackView(views: [spacer, cancelButton, openButton])
         actions.orientation = .horizontal
         actions.alignment = .centerY
         actions.spacing = 8
 
-        let stack = NSStackView(views: [titleLabel, subtitleLabel, urlField, errorContainer, hintRow, actions])
+        let stack = NSStackView(views: [header, input, errorContainer, hintRow, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
-        stack.setCustomSpacing(4, after: titleLabel)
+        stack.spacing = 12
+        stack.setCustomSpacing(16, after: header)
+        stack.setCustomSpacing(8, after: input)
         stack.setCustomSpacing(14, after: hintRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -251,7 +269,9 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
-            urlField.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            input.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            input.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
+            openButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 84),
             errorContainer.widthAnchor.constraint(equalTo: stack.widthAnchor),
             hintRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             actions.widthAnchor.constraint(equalTo: stack.widthAnchor),
@@ -271,7 +291,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         errorLabel.font = .systemFont(ofSize: 12, weight: .medium)
         errorLabel.textColor = PaletteRole.danger.color
         errorLabel.maximumNumberOfLines = 3
-        errorLabel.preferredMaxLayoutWidth = 380
+        errorLabel.preferredMaxLayoutWidth = 350
 
         let row = NSStackView(views: [icon, errorLabel])
         row.orientation = .horizontal

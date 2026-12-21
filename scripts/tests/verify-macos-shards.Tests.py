@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
 """Tests for sharded macOS 2x verification planning, execution, and aggregation."""
+from contextlib import redirect_stdout
 import hashlib
+import http.client
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
+import runpy
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
+import zlib
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -155,6 +163,15 @@ class DiscoveryAndShardingTests(unittest.TestCase):
         self.assertLessEqual(max(totals) - min(totals), 15.0, totals)
         self.assertLess(max(totals), ideal + 15.0, totals)
 
+    def test_hosted_plan_separates_the_two_longest_verifications(self):
+        # In run 50222053731 the update scenario took 131s and a single
+        # Jellyfin tools attempt took 339s. Both ran on the same worker,
+        # where cancellation left 25 tasks unstarted.
+        tasks = shards_mod.discover_tasks(ROOT)
+        plan = shards_mod.plan_shards(tasks, shards_mod.DEFAULT_SHARD_COUNT)
+        placement = {task.task_id: i for i, bucket in enumerate(plan) for task in bucket}
+        self.assertNotEqual(placement["updates-status"], placement["unified-jellyfin-tools"])
+
     def test_validate_shard_plan_fails_if_a_scenario_is_dropped(self):
         tasks = shards_mod.discover_tasks(ROOT)
         shards = shards_mod.plan_shards(tasks, 4)
@@ -268,6 +285,393 @@ class LocalCheckpointTests(unittest.TestCase):
                         self.assertEqual([point["name"] for point in result["checkpoints"]], names)
                         for point in result["checkpoints"]:
                             self.assertEqual(point["png_sha256"], verifier.digest(output / point["png"]))
+
+
+# Native interaction records for the ten one-step specs. Fixture success
+# alone cannot establish that the app actually ran the requested case.
+UNIFIED_INTERACTIONS = {
+    "unified-copies": "verified-local-copy", "unified-finder": "native-open-event",
+    "unified-folders": "folder-scope", "unified-history": "close-private-reopen-eof",
+    "unified-jellyfin-tools": "jellyfin-quick-connect", "unified-libraries": "library-access",
+    "unified-queue": "play-next", "unified-series": "explicit-next-episode",
+    "unified-shelf": "shelf-groups", "jellyfin-history": "verified-jellyfin-viewing",
+}
+
+
+def exercise_loopback(name, video, port):
+    """Drive each real HTTP handler from the substitute app, including its request accounting."""
+    fixture = runpy.run_path(str(ROOT / "scripts/verify-jellyfin-history.py"))
+    movie, edition = fixture["hover"].MOVIE, fixture["hover"].EDITION
+    auth = 'Token="fixture"'
+
+    def request(path, data=None, **headers):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            connection.request("GET" if data is None else "POST", "/" + path, data, {"Authorization": auth, **headers})
+            response = connection.getresponse()
+            assert response.status in (200, 204, 206), (path, response.status)
+            response.read()
+        finally:
+            connection.close()
+
+    if name == "unified-jellyfin-tools":
+        request(f"Videos/{movie}/Trickplay/160/0.jpg?mediaSourceId={edition}")
+        for track in (0, 1):
+            request(f"Videos/{movie}/{edition}/Subtitles/{track}/0/Stream.srt")
+    elif name == "unified-series":
+        for i, number in enumerate((4, 4, 5)):
+            item, source = fixture["EPISODES"][number], fixture["EDITIONS"][number]
+            request(f"Videos/{item}/stream?mediaSourceId={source}", Range="bytes=0-0")
+            request(f"Shows/{fixture['SHOW']}/Episodes?startItemId={item}&limit=2&isMissing=false")
+            if not i:
+                request("Items?searchTerm=Midnight+Line")
+    elif name == "unified-libraries":
+        lib = fixture["Libraries"]
+
+        def page(node, private=False, offset=0, music=""):
+            request(f"Items?parentId={node['Id']}&startIndex={offset}&limit=36&enableTotalRecordCount=true"
+                    f"&collapseBoxSetItems=false&recursive={str(bool(music)).lower()}"
+                    f"&enableUserData={str(not (private or music)).lower()}{music}")
+
+        views = "UserViews?includeExternalContent=false"
+        ancestry = f"Items/{lib.studio['Id']}/Ancestors"
+        for viewer in ("Viewer", "Guest"):
+            auth = ""
+            request("Users/AuthenticateByName", json.dumps({"Username": viewer, "Pw": "fixture"}))
+            auth = f'Token="{lib.accounts[viewer][1]}"'
+            request(views)
+            if viewer == "Viewer":
+                page(lib.vinyl)
+                request(ancestry)
+                page(lib.studio)
+                page(lib.album)
+                page(lib.album, offset=36)
+                page(lib.live, music="&includeItemTypes=MusicAlbum&sortBy=SortName&sortOrder=Ascending")
+                page(lib.stage, music="&includeItemTypes=Audio&sortBy=ParentIndexNumber,IndexNumber,SortName&sortOrder=Ascending")
+            page(lib.cinema)
+            if viewer == "Viewer":
+                film = lib.pages[lib.cinema["Id"]][1][0]["Id"]
+                request(f"Items/{film}/PlaybackInfo")
+                request(f"Items?ids={film}&fields=People&enableUserData=false")
+                request(views)
+                page(lib.vinyl, private=True)
+                request(ancestry)
+            request("Sessions/Logout", b"")
+    else:
+        for _ in range(2):
+            request(f"UserItems/{movie}/UserData")
+            if name == "unified-copies":
+                for byte_range, etag in fixture["comparison_ranges"](video.stat().st_size):
+                    request(f"Videos/{movie}/stream", Range=byte_range, **({"If-Range": etag} if etag else {}))
+        request("Sessions/Playing/Stopped", json.dumps({
+            "ItemId": movie, "MediaSourceId": edition, "PositionTicks": 90_000_000, "Failed": False,
+        }))
+
+
+def snapshot_png(width, height):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    rows = (b"\0" + b"\x11\x22\x33\xff" * width) * height
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def run_unified_case(fault=None):
+    """Exercise the real ZIP verifier. Stand in only for platform commands and the AppKit process."""
+    verifier = shards_mod.load_local_verifier(ROOT)
+    calls = []
+    profiles = []
+    encoder = Path(os.environ["OKP_VERIFY_FFMPEG"])
+    fixture_sha = hashlib.sha256(b"synthetic").hexdigest()
+
+    def run(argv, **kwargs):
+        cmd = str(argv[0])
+        if cmd == "/usr/bin/getconf":
+            assert argv[1] == "DARWIN_USER_TEMP_DIR"
+            return subprocess.CompletedProcess(argv, 0, stdout=tempfile.gettempdir())
+        if cmd == "ditto":
+            assert argv[1:3] == ("-x", "-k")
+            with zipfile.ZipFile(argv[-2]) as archive:
+                archive.extractall(argv[-1])
+            if fault == "bundle":
+                path = Path(argv[-1]) / "OK Player.app/Contents/Info.plist"
+                path.write_bytes(plistlib.dumps({**plistlib.loads(path.read_bytes()), "OKPSourceSHA": "b" * 40}))
+        elif cmd == "codesign":
+            assert argv[1:4] == ("--verify", "--deep", "--strict")
+            assert Path(argv[-1]).parent.name == "relocated"
+            if fault == "signature":
+                raise subprocess.CalledProcessError(1, argv)
+            calls.append("signature")
+        elif Path(cmd).resolve() == encoder.resolve():
+            if "-version" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="pinned ffmpeg")
+            if argv[-1] == "-":
+                return subprocess.CompletedProcess(argv, 0, stdout=b"\xff\xd8jpeg", stderr=b"Duration: 00:00:30.00, ")
+            Path(argv[-1]).write_bytes(b"synthetic")
+        else:
+            assert Path(cmd).parts[-5:] == ("relocated", "OK Player.app", "Contents", "MacOS", "ok-player")
+            assert calls[0] == "signature"
+            args = dict(arg.split("=", 1) for arg in argv[1:])
+            assert args["--verify-zip-source"] == SHA
+            name = Path(args["--verify-scenario"]).stem
+            theme = args["--verify-appearance"]
+            out = Path(args["--verify-output"])
+            profile = Path(args["--verify-profile"])
+            video = Path(args["--verify-fixture"])
+            env = kwargs["env"]
+            assert profile.is_dir() and profile not in profiles and not profile.stat().st_mode & 0o077
+            assert env["HOME"] == env["CFFIXED_USER_HOME"] != os.environ.get("HOME")
+            assert Path(env["HOME"]) == profile.parent / "home"
+            assert out == profile.parent / "evidence" and video.parent == profile.parent / "media"
+            assert Path(args["--verify-scenario"]) == profile.parent / f"{name}.json"
+            assert Path(env["TMPDIR"]) == profile.parents[2]
+            assert Path(cmd).parents[4].resolve() == profile.parents[1]
+            assert json.loads(Path(args["--verify-scenario"]).read_text())["id"] == name
+            assert not any(out.iterdir()) and not any(Path(env["HOME"]).iterdir())
+            if name != "unified-shelf":
+                assert not any(profile.iterdir())
+            assert "OKP_SCENE_REFERENCE" not in env and "DYLD_INSERT_LIBRARIES" not in env
+            assert Path(shutil.which("ffmpeg", path=env["PATH"])).resolve() == encoder.resolve()
+            profiles.append(profile)
+            calls.append(theme)
+            if name == "unified-shelf":
+                history = json.loads((profile / "data/history.json").read_text())["files"]
+                assert len(history) == 20 and all(Path(k).is_file() for k in history)
+            if name in {"unified-copies", "unified-series", "unified-libraries", "jellyfin-history",
+                        "unified-jellyfin-tools"}:
+                assert video.name == "Midnight.mp4"
+                if fault != "no-requests" or theme != "dark":
+                    exercise_loopback(name, video, int(env["OKP_VERIFY_JELLYFIN_PORT"]))
+            else:
+                assert "OKP_VERIFY_JELLYFIN_PORT" not in env and video.name == "movie.mov"
+                assert verifier.digest(video) == fixture_sha
+            issue = fault if theme == "dark" else None
+            if issue == "missing":
+                return subprocess.CompletedProcess(argv, 0)
+            failed = issue == "assertion"
+            captures = []
+            if name != "unified-finder" and issue != "absent":
+                png = snapshot_png(8, 6) if issue == "1x" else snapshot_png(16, 12)
+                if issue == "invalid":
+                    png = b"snapshot"
+                if issue == "truncated":
+                    png = png[:-1]
+                (out / "example.png").write_bytes(png)
+                captures.append({
+                    "name": "example", "capture": "app_content_2x", "render_scale": 1 if issue == "scale" else 2,
+                    "window_bounds_points": {"width": 8, "height": 6}, "png_pixels": [16, 12],
+                    "png_sha256": hashlib.sha256(png).hexdigest(),
+                })
+                if issue == "unmeasured":
+                    del captures[0]["window_bounds_points"]
+                if issue == "alias":
+                    captures.append(dict(captures[0]))
+                if issue == "replaced":
+                    captures[0]["png_sha256"] = hashlib.sha256(snapshot_png(8, 6)).hexdigest()
+                if issue == "wrong-pixels":
+                    captures[0]["png_pixels"] = [8, 6]
+                if issue == "wrong-bounds":
+                    captures[0]["window_bounds_points"]["width"] = 16
+                if issue == "bad-crc":
+                    png = png[:32] + bytes([png[32] ^ 1]) + png[33:]
+                    (out / "example.png").write_bytes(png)
+                    captures[0]["png_sha256"] = hashlib.sha256(png).hexdigest()
+                if issue == "orphan":
+                    (out / "unreported.png").write_bytes(png)
+                if issue == "panel":
+                    panel = snapshot_png(9, 5)
+                    (out / "panel.png").write_bytes(panel)
+                    captures.append({
+                        "name": "panel", "capture": "app_composite_2x", "render_scale": 2,
+                        "window_bounds_points": {"width": 4.25, "height": 2.5}, "png_pixels": [9, 5],
+                        "png_sha256": hashlib.sha256(panel).hexdigest(),
+                    })
+            if name == "unified-jellyfin-tools":
+                captures.append({"name": "jellyfin-trickplay", "first_ms": 10, "same_sheet_ms": 5, "cached_ms": 0})
+            interaction = {"name": UNIFIED_INTERACTIONS[name]}
+            if name == "unified-finder" and issue != "not-closed":
+                interaction["window_closed_at_eof"] = True
+            (out / "app-result.json").write_text(json.dumps({
+                "status": "failed" if failed else "passed", "source_sha": "b" * 40 if issue == "sha" else SHA,
+                "control": "none", "appearance": "light" if issue == "theme" else theme,
+                "window_backing_scale": 3 if issue == "backing" else (1 if theme == "light" else 2),
+                "checkpoints": captures, "verified_zip_scenario": "other" if issue == "different" else name,
+                "interaction_checks": [] if issue == "incomplete" else [interaction],
+                "assertion_failures": ["failure"] if failed else [],
+            }))
+            return subprocess.CompletedProcess(argv, int(failed))
+        return subprocess.CompletedProcess(argv, 0)
+
+    with patch.object(verifier.platform, "system", return_value="Darwin"), \
+            patch.object(verifier.platform, "machine", return_value="arm64"), \
+            patch.object(verifier.subprocess, "run", side_effect=run):
+        code = verifier.main()
+    assert not any(p.exists() for p in profiles)
+    return code, calls
+
+
+class UnifiedRoutingTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.build = self.root / "build"
+        make_fake_build_dir(self.build)
+        self.archive = self.build / "ok-player-macos-arm64.zip"
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            archive.writestr("OK Player.app/Contents/MacOS/ok-player", b"application")
+            archive.writestr("OK Player.app/Contents/Info.plist", plistlib.dumps({
+                "CFBundleIdentifier": "uk.oklabs.ok-player", "CFBundleExecutable": "ok-player",
+                "OKPUpdateSigningMode": "ad-hoc", "OKPPackageKind": "ZIP preview", "OKPSourceSHA": SHA,
+                "OKPSourceRevision": "test", "CFBundleShortVersionString": "1", "CFBundleVersion": "1.0",
+            }))
+        self.zip_digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        (self.build / "SHA256SUMS.txt").write_text(f"{self.zip_digest}  {self.archive.name}\n")
+        self.encoder = self.root / "encoder"
+        self.encoder.write_bytes(b"pinned")
+        self.encoder.chmod(0o700)
+        environment = patch.dict(os.environ, OKP_VERIFY_FFMPEG=str(self.encoder), OKP_SCENE_REFERENCE="do not use")
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def verify(self, name, fault):
+        out = self.root / (name + "-" + str(fault))
+        argv = ["verify", name, "--source-sha", SHA, "--zip", str(self.archive), "--output", str(out)]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()):
+            code, calls = run_unified_case(fault)
+        return code, calls, json.loads((out / "result.json").read_text())
+
+    def test_all_ten_tasks_reach_the_relocated_executable_and_keep_both_verdicts(self):
+        names = set(UNIFIED_INTERACTIONS)
+        discovered = [t.scenario for t in shards_mod.discover_tasks() if t.scenario in names]
+        self.assertEqual(sorted(names), sorted(discovered))
+        for name in sorted(names):
+            with self.subTest(name=name):
+                code, calls, result = self.verify(name, None)
+                self.assertEqual(calls, ["signature", "light", "dark"])
+                self.assertEqual(code, 0, result)
+                self.assertEqual([a["appearance"] for a in result["appearances"]], ["light", "dark"])
+                self.assertEqual([a["status"] for a in result["appearances"]], ["passed", "passed"])
+                self.assertEqual(result["app_zip_sha256"], self.zip_digest)
+                self.assertEqual(result["bundle_source_sha"], SHA)
+                self.assertEqual(result["status"], "passed")
+                if name == "unified-jellyfin-tools":
+                    for theme in result["appearances"]:
+                        self.assertEqual(theme["interaction_checks"][-1]["name"], "jellyfin-trickplay")
+                        self.assertEqual(len(theme["checkpoints"]), 1)
+
+    def test_measures_each_surface_independently_of_the_screen(self):
+        code, _, result = self.verify("unified-folders", "panel")
+        self.assertEqual(code, 0, result)
+        light, dark = result["appearances"]
+        self.assertEqual([light["window_backing_scale"], dark["window_backing_scale"]], [1, 2])
+        self.assertEqual(light["checkpoints"][0]["png_pixels"], [16, 12])
+        self.assertEqual(dark["checkpoints"][1]["png_pixels"], [9, 5])
+        self.assertEqual(dark["checkpoints"][1]["png"], "dark/panel.png")
+
+    def test_finder_requires_the_native_eof_interaction_without_a_capture(self):
+        code, _, result = self.verify("unified-finder", "not-closed")
+        self.assertEqual(code, 2)
+        self.assertEqual([run["status"] for run in result["appearances"]], ["passed", "error"])
+
+    def test_passing_app_cannot_hide_a_failed_loopback_verdict(self):
+        code, _, result = self.verify("jellyfin-history", "no-requests")
+        self.assertEqual(code, 2)
+        self.assertEqual([a["status"] for a in result["appearances"]], ["passed", "error"])
+        self.assertIn("loopback", result["appearances"][1]["error"])
+
+    def test_standalone_preview_preflight_still_rejects_the_regular_app(self):
+        app = self.root / "OK Player.app"
+        (app / "Contents/MacOS").mkdir(parents=True)
+        (app / "Contents/MacOS/ok-player").write_bytes(b"application")
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "uk.oklabs.ok-player", "CFBundleExecutable": "ok-player",
+        }))
+        with self.assertRaises(ValueError):
+            runpy.run_path(str(ROOT / "scripts/verify-macos-unified.py"))["preflight"](app)
+        with self.assertRaises(SystemExit):
+            runpy.run_path(str(ROOT / "scripts/verify-jellyfin-history.py"))["preview_executable"](app)
+
+    def test_unified_requires_a_zip_and_full_source_even_for_direct_invocations(self):
+        for i, flags in enumerate((["--app", "app", "--source-sha", SHA],
+                                   ["--zip", str(self.archive), "--source-sha", SHA[:8]])):
+            out = self.root / str(i)
+            argv = ["verify", "unified-finder", "--output", str(out), *flags]
+            with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()):
+                code, calls = run_unified_case()
+            self.assertEqual((code, calls), (2, []))
+            self.assertEqual(json.loads((out / "result.json").read_text())["status"], "error")
+
+    def test_rejects_bad_bundle_or_native_evidence(self):
+        for fault in ("bundle", "signature", "scale", "theme", "sha", "missing", "incomplete", "different",
+                      "backing", "absent", "invalid", "truncated", "1x", "unmeasured", "alias", "replaced",
+                      "wrong-pixels", "wrong-bounds", "bad-crc", "orphan"):
+            with self.subTest(fault=fault):
+                code, calls, result = self.verify("unified-shelf", fault)
+                self.assertEqual(code, 2)
+                self.assertEqual(result["status"], "error")
+                if fault in {"bundle", "signature"}:
+                    self.assertNotIn("light", calls)
+
+    def test_shard_and_aggregate_require_passing_native_evidence(self):
+        scenarios = ["unified-shelf", "jellyfin-history"]
+        repo = make_fake_repo(self.root / "plan", scenarios, {})
+        for name in scenarios:
+            scenario = Path("macos/verification") / (name + ".json")
+            shutil.copyfile(ROOT / scenario, repo / scenario)
+        runner = self.root / "verifier"
+        runner.write_text("#!/usr/bin/env python3\nimport runpy, os\n"
+                          f"run = runpy.run_path({str(Path(__file__).resolve())!r})['run_unified_case']\n"
+                          "raise SystemExit(run(os.environ.get('TEST_APP_FAULT'))[0])\n")
+        runner.chmod(0o700)
+        for fault, expected in (("", 0), ("assertion", 1)):
+            with self.subTest(fault=fault), patch.dict(os.environ, TEST_APP_FAULT=fault), redirect_stdout(io.StringIO()):
+                shards = self.root / ("shards-" + fault)
+                common = ["--root", str(repo), "--source-sha", SHA]
+                code = shards_mod.main(["run-shard", *common, "--shard", "1", "--total", "1",
+                                        "--zip", str(self.archive), "--output", str(shards),
+                                        "--verifier", str(runner), "--error-retries", "0"])
+                self.assertEqual(code, expected)
+                verdict = json.loads((shards / "verify/unified-shelf/result.json").read_text())
+                self.assertEqual(verdict["status"], "failed" if fault else "passed")
+                self.assertEqual(verdict["appearances"][1]["checkpoints"][0]["png"], "dark/example.png")
+                args = ["aggregate", *common, "--expected-shards", "1", "--build-dir", str(self.build),
+                        "--shards-dir", str(shards), "--verify-result", "success", "--output"]
+                self.assertEqual(shards_mod.main([*args, str(self.root / ("merged-" + fault))]), expected)
+                if not fault:
+                    dark = shards / "verify/unified-shelf/dark"
+                    for path in (self.archive, self.build / "source-sha.txt", dark / "example.png", dark / "app-result.json",
+                                 shards / "verify/jellyfin-history/dark/fixture-result.json"):
+                        original = path.read_bytes()
+                        if path.name == "app-result.json":
+                            path.unlink()
+                        else:
+                            path.write_bytes(original + b"changed")
+                        self.assertEqual(shards_mod.main([*args, str(self.root / ("corrupt-" + path.name))]), 1)
+                        path.write_bytes(original)
+                    meta = shards / "shard-meta/shard-1.json"
+                    original = meta.read_bytes()
+                    meta.write_text(json.dumps({**json.loads(original), "source_sha": "b" * 40}))
+                    self.assertEqual(shards_mod.main([*args, str(self.root / "foreign-shard")]), 1)
+                    meta.write_bytes(original)
+                    original_png = self.root / "outside.png"
+                    image = dark / "example.png"
+                    image.rename(original_png)
+                    image.symlink_to(original_png)
+                    self.assertEqual(shards_mod.main([*args, str(self.root / "linked-png")]), 1)
+                    image.unlink()
+                    original_png.rename(image)
+                    report = json.loads((dark / "app-result.json").read_text())
+                    # Both JSON reports agree on the forged 2x claim and digest. Only the PNG disagrees.
+                    small = snapshot_png(8, 6)
+                    (dark / "example.png").write_bytes(small)
+                    for record in (report, verdict["appearances"][1]):
+                        record["checkpoints"][0]["png_sha256"] = hashlib.sha256(small).hexdigest()
+                    (dark.parent / "result.json").write_text(json.dumps(verdict))
+                    (dark / "app-result.json").write_text(json.dumps(report))
+                    self.assertEqual(shards_mod.main([*args, str(self.root / "wrong-scale")]), 1)
 
 
 class PlanCliTests(unittest.TestCase):
@@ -572,6 +976,37 @@ class ExecutionAndAggregationTests(unittest.TestCase):
         self.assertNotIn("Missing shard manifest", summary)
         self.assertTrue((merged / "swift-test.log").is_file())
 
+    def test_cancelled_retry_keeps_first_diagnostics_outside_the_verdict(self):
+        output = self.root / "cancelled"
+        destinations = []
+
+        def run(verifier, task, sha, archive, target):
+            if destinations:
+                self.assertFalse(target.exists(), "a retry must start clean")
+                raise InterruptedError("job cancelled during retry")
+            destinations.append(target)
+            (target / "light").mkdir(parents=True)
+            (target / "light" / "app.log").write_text("last completed step")
+            (target / "light" / "fixture-result.json").write_text('{"trickplay_requests": 0}')
+            (target / "verify.log").write_text("first failure")
+            (target / "result.json").write_text('{"status": "error"}')
+            return 2, 3.0, "error"
+
+        with patch.object(shards_mod, "run_verifier_task", side_effect=run):
+            with self.assertRaises(InterruptedError):
+                shards_mod.main([
+                    "run-shard", "--root", str(self.repo), "--shard", "1", "--total", "1",
+                    "--source-sha", SHA, "--zip", str(self.archive), "--output", str(output),
+                    "--error-retries", "1",
+                ])
+        saved = output / "shard-meta" / "retries" / destinations[0].name / "1"
+        self.assertTrue((saved / "verify.log").is_file())
+        self.assertEqual((saved / "verify.log").read_text(), "first failure")
+        self.assertEqual((saved / "light" / "app.log").read_text(), "last completed step")
+        self.assertEqual(json.loads((saved / "light" / "fixture-result.json").read_text())["trickplay_requests"], 0)
+        self.assertEqual(json.loads((saved / "result.json").read_text())["status"], "error")
+        self.assertFalse((output / "shard-meta" / "shard-1.json").exists())
+
     def test_transient_harness_error_retries_once_but_assertion_failure_never_retries(self):
         state_file = self.root / "attempts.json"
         state_file.write_text("{}", encoding="utf-8")
@@ -649,6 +1084,170 @@ raise SystemExit(code)
         self.assertEqual(by_id["feedback-dialog"]["attempts"], 2)
 
 
+RECORDED_RUNS = ROOT / "scripts" / "tests" / "mac-ci-bridge-runs.json"
+
+
+class EarlierJobCauseTests(unittest.TestCase):
+    """#1226: the aggregate names why the build or a shard failed before any download."""
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="okp-jobs-test-")
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+        self.recorded = json.loads(RECORDED_RUNS.read_text(encoding="utf-8"))
+
+    def jobs_file(self, case, jobs=None, annotations=None):
+        recorded = self.recorded[case]
+        path = self.root / f"{case}.json"
+        path.write_text(json.dumps({
+            "jobs": recorded["jobs"] if jobs is None else jobs,
+            "annotations": recorded["annotations"] if annotations is None else annotations,
+        }), encoding="utf-8")
+        return path
+
+    def classify(self, case, **kwargs):
+        summary = self.root / f"{case}-summary.md"
+        output = self.root / f"{case}-output.txt"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = shards_mod.main([
+                "classify-jobs", "--source-sha", SHA,
+                "--jobs-json", str(self.jobs_file(case, **kwargs)),
+                "--summary", str(summary), "--github-output", str(output),
+            ])
+        self.assertEqual(code, 0)
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        text = summary.read_text() if summary.exists() else ""
+        return values, text, stdout.getvalue()
+
+    def test_build_that_never_got_a_runner_is_named_with_the_capacity_notice(self):
+        values, summary, log = self.classify("allocation_with_capacity_annotation")
+        self.assertEqual(values, {"cause": "runner_allocation", "runner_allocation": "true"})
+        self.assertIn("### Why this run failed", summary)
+        self.assertIn("::error::Cause: hosted runner allocation failure: "
+                      "'Build Apple Silicon app (GitHub-hosted)' never got a macos-26 runner", log)
+        self.assertIn("GitHub noted a macOS arm64 capacity constraint.", summary)
+
+    def test_zero_step_shard_without_an_annotation_is_a_runner_allocation_failure(self):
+        values, summary, _ = self.classify("allocation_without_annotation")
+        self.assertEqual(values["cause"], "runner_allocation")
+        self.assertIn("'Verify relocated ZIP at 2× (shard 3/3)' never got a macos-26 runner "
+                      "(no runner was assigned and no step ran)", summary)
+        self.assertNotIn("capacity constraint", summary)
+
+    def test_build_failure_is_an_application_failure_not_allocation(self):
+        values, summary, _ = self.classify("build_failure")
+        self.assertEqual(values, {"cause": "application", "runner_allocation": "false"})
+        self.assertIn("Cause: build or test failure in 'Build Apple Silicon app (GitHub-hosted)': "
+                      "'Build app' failure.", summary)
+        self.assertNotIn("allocation", summary)
+
+    def test_shard_that_failed_while_running_is_a_verification_failure(self):
+        values, summary, _ = self.classify("verification_failure_after_steps_ran")
+        self.assertEqual(values["cause"], "application")
+        self.assertNotIn("allocation", summary)
+
+    def test_failed_receipt_upload_is_an_artifact_upload_failure(self):
+        values, summary, _ = self.classify("artifact_upload_failure_after_build_ran")
+        self.assertEqual(values, {"cause": "artifact_upload", "runner_allocation": "false"})
+        self.assertIn("Cause: artifact upload failed after 'Build Apple Silicon app (GitHub-hosted)' ran", summary)
+
+    def test_jobs_still_queued_are_not_an_allocation_failure_inside_the_run(self):
+        # The bridge deadline (#1154) is the bridge's call; inside the run a job that is
+        # still queued has not failed, so the aggregate names no cause for it.
+        values, summary, log = self.classify("bridge_deadline_while_queued")
+        self.assertEqual(values["cause"], "none")
+        self.assertEqual(summary, "")
+        self.assertIn("No build or verify job failed.", log)
+
+    def test_the_aggregate_job_itself_is_ignored(self):
+        recorded = self.recorded["allocation_with_capacity_annotation"]
+        aggregate = [dict(job, status="in_progress", conclusion=None) for job in recorded["jobs"]
+                     if job["name"] == "Aggregate macOS build and verification"]
+        values, _, _ = self.classify("allocation_with_capacity_annotation", jobs=aggregate, annotations={})
+        self.assertEqual(values["cause"], "none")
+
+    def test_live_read_saves_jobs_and_annotations_of_zero_step_jobs_only(self):
+        recorded = self.recorded["allocation_with_capacity_annotation"]
+        bridge = shards_mod.load_bridge()
+        reads = []
+
+        class FakeGitHub:
+            def __init__(self, repo, token, api):
+                self.repo, self.token = repo, token
+
+            def jobs(self, run_id):
+                return recorded["jobs"]
+
+            def annotations(self, job_id):
+                reads.append(job_id)
+                return recorded["annotations"][str(job_id)]
+
+        saved = self.root / "run-jobs.json"
+        output = self.root / "live-output.txt"
+        with patch.object(bridge, "GitHub", FakeGitHub), \
+                patch.object(shards_mod, "load_bridge", return_value=bridge), \
+                patch.dict(os.environ, {"GITHUB_TOKEN": "t"}), redirect_stdout(io.StringIO()):
+            code = shards_mod.main(["classify-jobs", "--source-sha", SHA, "--repo", "o/r", "--run-id", "1",
+                                    "--write-jobs", str(saved), "--github-output", str(output)])
+        self.assertEqual(code, 0)
+        self.assertEqual(reads, [151975818810])
+        self.assertIn("runner_allocation=true", output.read_text())
+        jobs, annotations = shards_mod.read_recorded_jobs(saved)
+        self.assertEqual(len(jobs), len(recorded["jobs"]))
+        self.assertEqual(list(annotations), [151975818810])
+
+    def test_unreadable_jobs_are_a_warning_and_name_no_cause(self):
+        bridge = shards_mod.load_bridge()
+
+        class DeniedGitHub:
+            def __init__(self, *args):
+                pass
+
+            def jobs(self, run_id):
+                raise bridge.BridgeError("GitHub GET jobs answered 403")
+
+        output = self.root / "denied-output.txt"
+        stdout = io.StringIO()
+        with patch.object(bridge, "GitHub", DeniedGitHub), \
+                patch.object(shards_mod, "load_bridge", return_value=bridge), redirect_stdout(stdout):
+            code = shards_mod.main(["classify-jobs", "--source-sha", SHA, "--repo", "o/r", "--run-id", "1",
+                                    "--github-output", str(output)])
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::could not read this run's jobs", stdout.getvalue())
+        self.assertIn("runner_allocation=false", output.read_text())
+
+    def test_aggregate_lists_the_allocation_cause_before_the_missing_receipt(self):
+        merged = self.root / "merged"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = shards_mod.main([
+                "aggregate", "--mode", "", "--source-sha", SHA,
+                "--build-dir", str(self.root / "absent-build"),
+                "--shards-dir", str(self.root / "absent-shards"),
+                "--output", str(merged),
+                "--build-result", "cancelled", "--verify-result", "skipped",
+                "--jobs-json", str(self.jobs_file("allocation_with_capacity_annotation")),
+            ])
+        self.assertEqual(code, 1)
+        errors = [line for line in stdout.getvalue().splitlines() if line.startswith("::error::")]
+        self.assertTrue(errors[0].startswith("::error::Cause: hosted runner allocation failure: "
+                                             "'Build Apple Silicon app (GitHub-hosted)'"), errors)
+        self.assertIn("::error::Build job did not succeed (result=cancelled)", errors)
+        self.assertIn("Cause: hosted runner allocation failure", (merged / "verify-summary.txt").read_text())
+
+    def test_aggregate_without_a_jobs_file_behaves_as_before(self):
+        merged = self.root / "merged-plain"
+        with redirect_stdout(io.StringIO()):
+            code = shards_mod.main([
+                "aggregate", "--mode", "", "--source-sha", SHA, "--output", str(merged),
+                "--build-result", "cancelled", "--verify-result", "skipped",
+                "--jobs-json", str(self.root / "never-written.json"),
+            ])
+        self.assertEqual(code, 1)
+        self.assertNotIn("Cause:", (merged / "verify-summary.txt").read_text())
+
+
 class WorkflowContractTests(unittest.TestCase):
     def test_workflow_builds_once_shards_verify_and_publishes_one_final_player_artifact(self):
         try:
@@ -672,6 +1271,28 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(len(player_uploads), 1, uploaded)
         self.assertEqual(player_uploads[0][0], "aggregate")
         self.assertEqual(player_uploads[0][1], "macos-player-${{ env.SOURCE_SHA }}-${{ github.run_id }}")
+
+    def test_aggregate_names_the_cause_before_it_downloads_anything(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        workflow = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())
+        aggregate = workflow["jobs"]["aggregate"]
+        self.assertEqual(aggregate["permissions"].get("actions"), "read")
+        self.assertEqual(aggregate["permissions"].get("checks"), "read")
+        steps = aggregate["steps"]
+        names = [step.get("name", step.get("uses", "")) for step in steps]
+        classify = names.index("Name why an earlier job failed")
+        downloads = [i for i, step in enumerate(steps)
+                     if step.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertTrue(downloads and all(classify < i for i in downloads), names)
+        self.assertIn("classify-jobs", steps[classify]["run"])
+        self.assertTrue(steps[classify].get("continue-on-error"))
+        receipt = steps[names.index("Download built app receipt")]
+        self.assertIn("steps.earlier.outputs.runner_allocation", receipt["if"])
+        merge = steps[names.index("Merge evidence and verify shard completeness")]
+        self.assertIn('--jobs-json "$RUNNER_TEMP/run-jobs.json"', merge["run"])
 
 
 if __name__ == "__main__":

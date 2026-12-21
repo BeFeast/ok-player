@@ -1,15 +1,18 @@
 import AppKit
 
 extension SessionConfig {
+    static let previewID = "uk.oklabs.ok-player.unified-preview"
+    static var isPreview: Bool { Bundle.main.bundleIdentifier == previewID }
+
     /// The app's own session: per-user directories named after the bundle id, as
     /// the core's `AppIdentity::macos` does, the session's engine defaults, and the
     /// registry commands the shell carries out (`PlayerCommands.shellCommands`).
     static func forApp(shellCommands: [String] = []) -> SessionConfig {
         let files = FileManager.default
-        let bundleID = "uk.oklabs.ok-player"
+        let bundleID = isPreview ? previewID : "uk.oklabs.ok-player"
         let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(bundleID)
         let caches = files.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent(bundleID)
-        if let fixture = PlayerUpdates.restartedFixture {
+        if !isPreview, let fixture = PlayerUpdates.restartedFixture {
             return SessionConfig(app: AppIdentity(name: "OK Player", platform: .macos),
                                  dataDir: fixture.appendingPathComponent("data").path,
                                  configDir: fixture.appendingPathComponent("config").path,
@@ -46,9 +49,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let screenshots = ScreenshotController()
     /// Asynchronous Save Video presenter (SaveVideo/).
     let saveVideo = SaveVideoController()
+    /// The player's own YouTube web views for the bot-wall recovery (#1117).
+    lazy var youTubeAccess = YouTubeAccessController(web: YouTubeWebAccess())
     var client: SessionClient?
     /// Where opened, dropped and Finder-opened files go (Open/).
     let openRouter = OpenRouter()
+    var receivedOpenEvent = false
+    var usesQueueResume = false
+    var queueRestorePending = false
     /// Arrival-ordered `ok-player://` Launch Services and companion CLI handoff router.
     let handoffRouter = HandoffRouter()
     /// Validated Finder reveal helper (`File > Open File Location` and History reveal).
@@ -61,7 +69,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let snapshotDirectory = CommandLine.arguments.first { $0.hasPrefix("--snapshot-dir=") }
         .map { String($0.dropFirst("--snapshot-dir=".count)) }
     var smokeRun: SmokeRun?
-    let verification = VerificationOptions(arguments: CommandLine.arguments)
+    let verification = VerificationOptions.launch
     /// Now Playing, remote commands, display sleep, recent documents, Dock menu.
     lazy var system: SystemIntegration = SystemIntegration(
         session: { [weak self] command in
@@ -72,8 +80,22 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var playlist: SessionPlaylist = SessionPlaylist { [weak self] command in
         self?.client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
     }
-    /// The idle Welcome view (Continue watching) and the History window.
+    let navigation = PlayerNavigation()
+    let browser = BrowserLayout()
+    /// The Continue and History pages remain mounted in the player window.
     lazy var history: HistoryIntegration = HistoryIntegration(app: self)
+    var localCatalog: LocalCatalog?
+    lazy var jellyfinLibrary = JellyfinLibrary()
+    @MainActor lazy var jellyfinSubtitleFiles = JellyfinSubtitleFiles()
+    @MainActor lazy var jellyfinSubtitlePreloader = JellyfinSubtitlePreloader()
+    @MainActor lazy var focus = FocusOverlay()
+    @MainActor var focusLocation: String?
+    @MainActor var focusButton: NSButton?
+    @MainActor var checkedFocusSource: MediaSource?
+    @MainActor var localFocusMovie: Data?
+    var jellyfinHost: NSView?
+    var validatePictureSearch: (() -> Void)?
+    private var sceneSelection: SceneSelection?
     lazy var companionSpace = CompanionSpace(commands: commands)
     var companionSpaceMonitor: Any?
     /// The registry commands of the menu bar and the window keys (Menu/).
@@ -94,10 +116,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private(set) var keyPresses = 0
     var shuttingDown = false
     var closing = false
+    private var waitingForViewing = false
 
     /// Whether live macOS Now Playing / MPRemoteCommandCenter / display sleep integration is active.
     var shouldRunSystemIntegration: Bool {
-        if verification?.control == "system_media_controls_disabled" { return false }
+        if SessionConfig.isPreview || verification?.control == "system_media_controls_disabled" { return false }
         guard let verification else { return true }
         return verification.scenarioID == "system-media-controls"
             || verification.scenarioID == "integration-browser-and-companion"
@@ -115,22 +138,28 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
+        receivedOpenEvent = true
+        cancelPendingQueueRestore()
         guard let raw = event.paramDescriptor(forKeyword: AppleEventCodes.directObject)?.stringValue else { return }
         if HandoffRouter.isOkPlayerURI(raw) {
             _ = handoffRouter.handleLink(raw, origin: .launchServices)
+        } else if HandoffRouter.isWebURL(raw) {
+            _ = handoffRouter.handleLaunchArgs([raw.trimmingCharacters(in: .whitespacesAndNewlines)],
+                                               origin: .launchServices)
         } else if let url = URL(string: raw), url.isFileURL {
             open([url])
         }
     }
 
     func presentPlayerWindowForHandoff() {
+        closeJellyfinLibrary()
         windowPresentCount += 1
         guard NSApp.isActive, !NSApp.isHidden else { return }
         window?.makeKeyAndOrderFront(nil)
     }
 
     private func showInitialWindowIfActive() {
-        guard NSApp.isActive, !NSApp.isHidden, let window,
+        guard !closing, !shuttingDown, NSApp.isActive, !NSApp.isHidden, let window,
               !window.isVisible, !window.isMiniaturized else { return }
         window.makeKeyAndOrderFront(nil)
     }
@@ -145,30 +174,37 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menuBar.install()
         let behaviour = PlayerWindowController(contentRect: NSRect(x: 0, y: 0, width: 960, height: 580))
         windowBehaviour = behaviour; window = behaviour.window
-        if verification?.control == "title_misaligned" { behaviour.titleChrome.verificationOffset = 5 }
+        if verification?.control == "title_misaligned" {
+            behaviour.titleChrome.verificationOffset = 5
+            osc.verificationTitleOffset = 5
+        }
         behaviour.allowVideoFullscreen = verification?.control != "video_fullscreen_disabled"
         behaviour.applyInitialFit = verification?.control != "initial_fit_disabled"
         behaviour.applyFloatingLevel = verification?.control != "floating_level_disabled"
         window.title = "OK Player"; window.delegate = self; window.isReleasedWhenClosed = false
         // Keep the video and essential playback controls usable at the window floor.
         window.minSize = NSSize(width: 440, height: 280)
-        window.backgroundColor = PaletteRole.canvas.color
+        window.backgroundColor = .windowBackgroundColor
         let root = PlayerCanvas(); window.contentView = makeDropTarget(content: root)
         // The video area keeps its place in the layout even when no renderer exists.
         let surface = GLSurface.make()
         let videoArea: NSView = surface.map { VideoView(surface: $0) as NSView } ?? NSView()
         video = videoArea as? VideoView
         video?.hidesInactiveVideo = verification?.control != "inactive_video_visible"
+        history.install(in: root)
+        var videoLayout: [NSLayoutConstraint] = []
         for view in [videoArea, osc] {
             view.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(view)
-            NSLayoutConstraint.activate([
+            let constraints = [
                 view.topAnchor.constraint(equalTo: root.topAnchor),
                 view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
                 view.leadingAnchor.constraint(equalTo: root.leadingAnchor), view.trailingAnchor.constraint(equalTo: root.trailingAnchor)
-            ])
+            ]
+            NSLayoutConstraint.activate(constraints)
+            if view === videoArea { videoLayout = constraints }
         }
         let open = AccentButton(label: "Open…", target: self, action: #selector(openFile))
-        status.textColor = PaletteRole.textMuted.color
+        status.textColor = .secondaryLabelColor
         prompt.addArrangedSubview(open); prompt.addArrangedSubview(status)
         prompt.orientation = .vertical; prompt.alignment = .centerX; prompt.spacing = 10
         prompt.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(prompt)
@@ -176,10 +212,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             prompt.centerXAnchor.constraint(equalTo: root.centerXAnchor), prompt.centerYAnchor.constraint(equalTo: root.centerYAnchor),
             prompt.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor, constant: 12)
         ])
-        history.install(in: root)
         behaviour.install(in: root, videoArea: videoArea)
+        browser.install(in: root, video: videoArea, full: videoLayout)
+        connectBrowser()
         history.firstRun.openButton.allowsKeyFocus = verification?.control != "welcome_focus_disabled"
-        upNext.install(in: root, above: osc.panel)
+        upNext.install(in: root, below: browser.tabs, above: osc.panel)
         lyrics.install(in: root, above: videoArea, below: osc)
         lyrics.syncsActiveLine = verification?.control != "lyrics_active_highlight_disabled"
         lyrics.allowsCancel = verification?.control != "lyrics_lookup_cancel_disabled"
@@ -195,6 +232,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         upNext.onVisibilityChange = { [weak self] visible in
             guard let self, !["panel_pin_disabled", "queue_pin_disabled"].contains(self.verification?.control ?? "") else { return }
+            self.osc.showPanel(visible ? self.upNext.panel.selectedTab : nil)
+            if visible { MainActor.assumeIsolated { _ = self.dismissFocus() } }
             if self.music.isActive {
                 if visible { self.lyrics.hide() }
                 self.music.setQueueShown(visible)
@@ -202,18 +241,30 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.osc.setPinned(visible, by: .panel)
             }
         }
+        behaviour.onRestoreContent = { [weak self] in
+            guard let self, !shuttingDown else { return }
+            history.setWelcomeShown(history.showsWelcome)
+            syncBrowserChrome()
+            video?.reconcileVideoVisibility()
+            video?.redraw()
+        }
         behaviour.dismissTransient = { [weak self] in
             guard let self else { return false }
             if self.tracks.dismissPopover() || self.osc.dismissVolume() || self.upNext.panel.dismissRowMenu() { return true }
+            if MainActor.assumeIsolated({ self.dismissFocus() }) { return true }
             guard self.upNext.isShown else { return false }
             self.upNext.hide()
             return true
         }
         behaviour.onPinChanged = { [weak self] pinned in self?.pinItem.state = pinned ? .on : .off }
         tracks.install(in: osc, over: root)
-        osc.addTrailingControl(upNext.button, id: "chapters")
+        osc.onChapters = { [weak self] in self?.upNext.toggle(.chapters) }
+        osc.onQueue = { [weak self] in self?.upNext.toggle(.upNext) }
+        upNext.panel.onTabChange = { [weak self] tab in
+            guard let self, upNext.isShown else { return }
+            osc.showPanel(tab)
+        }
         osc.addTrailingControl(screenshots.button, id: "screenshot")
-        osc.installVolume(in: root, above: upNext.panel)
         osc.moreActions = { [weak self] in self?.oscMenuActions() ?? [] }
         osc.collapsesSlots = verification?.control != "slot_collapse_disabled"
         osc.acceptsVolumeWheel = verification?.control != "volume_wheel_disabled"
@@ -223,6 +274,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         miniPlayer.liftsSubtitles = verification?.control != "compact_clearance_disabled"
         miniPlayer.onModeChange = { [weak self] active in
             guard let self else { return }
+            if active { MainActor.assumeIsolated { _ = self.dismissFocus() } }
             self.commandPopover.dismiss()
             self.tracks.dismissPopover()
             self.upNext.hide()
@@ -266,10 +318,24 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         tracks.window = window
         // The status layer's toast goes on top of everything installed so far.
-        statusLayer.install(in: root, above: music.view)
+        statusLayer.install(in: root, above: music.view, belowNavigation: browser.tabs)
         installCommandPopover(in: root, behaviour: behaviour)
-        statusLayer.onRetry = { [weak self] source in self?.play(source) }
+        statusLayer.onRetry = { [weak self] source in self?.retryPlayback(source) }
         statusLayer.onOpenAnother = { [weak self] in self?.openFile() }
+        statusLayer.overlay.onReveal = { [weak self] source in
+            guard let self, self.client?.store.snapshot.source == source else {
+                return "Playback changed. Finder was not opened."
+            }
+            if case .failure(let error) = fileReveal.reveal(source: source) { return error.userMessage }
+            return nil
+        }
+        statusLayer.overlay.onClose = { [weak self] in self?.closeFailedSource($0, forget: false) }
+        statusLayer.overlay.onForget = { [weak self] in self?.closeFailedSource($0, forget: true) }
+        statusLayer.onSignInToYouTube = { [weak self] source in
+            self?.youTubeAccess.signIn { signedIn in
+                if signedIn { self?.retryPlayback(source) }
+            }
+        }
         statusLayer.onToast = { [weak self] text in self?.smokeRun?.toastShown(text) }
         statusLayer.onRevealSavedScreenshot = { [weak self] path in self?.revealSavedScreenshotInFinder(path) }
         // The track readouts (delay, size, a subtitle file that did not load) are toasts.
@@ -289,7 +355,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         behaviour.window.onKeyDown = { [weak self] in self?.keyPressed() }
         behaviour.window.onPasteURL = { [weak self] in self?.pasteURLFromClipboard() }
-        window.center()
+        let rememberWindow = !smoke && verification == nil && PlayerUpdates.restartedFixture == nil
+        behaviour.placeWindow(using: rememberWindow ? .standard : nil)
         if smoke || verification != nil {
             // The hosted UI checks launch the executable directly.
             window.makeKeyAndOrderFront(nil)
@@ -326,7 +393,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } catch {
             fail("\(error)"); return
         }
+        // Exercise the native launch path without registering a document handler.
+        if let verification, verification.permitsUnifiedChecks, verification.scenarioID == "unified-finder" {
+            application(NSApp, open: [verification.fixture])
+        }
         self.client = client
+        connectViewing(sessionConfig)
         if verification == nil && !smoke {
             MainActor.assumeIsolated { cadenceProbe = PlaybackCadenceProbe.startIfRequested(app: self) }
         }
@@ -334,12 +406,17 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .appendingPathComponent("bookmark-thumbs", isDirectory: true))
         miniPlayer.session = client
         music.session = client
+        if case .openFormats(let formats)? = client.query(.openFormats) {
+            music.artworkLoader = MusicArtworkLoader(posters: history.posters, audioExtensions: formats.audio)
+        }
+        settings.jellyfinLibrary = jellyfinLibrary
         settings.onClearHistory = { [weak self] in
             self?.history.requestClearHistory(from: self?.settings.window)
         }
         settings.onAddSubtitleFile = { [weak self] in
             _ = self?.tracks.carryOut(TrackMenus.addSubtitle)
         }
+        settings.onOpenSubtitleServices = { [weak self] in self?.tracks.openSubtitleServices?() }
         if verification?.control == "subtitle_style_apply_disabled" {
             settings.writeSubtitleSettings = { [weak self] patch in
                 guard let self else { return .failure(SessionClientError(description: "No settings")) }
@@ -386,23 +463,30 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.refreshPlayerShortcuts(rows)
         }
         settings.connect(client)
-        behaviour.connect(client) { [weak self] in self?.togglePause() }
+        behaviour.connect(client)
         if verification?.control != "subtitle_secondary_guard_and_clearance_disabled" {
             behaviour.subtitleSession = client
         }
         client.onBatch = { [weak self] batch in self?.sessionChanged(batch) }
         playlist.state = client.store.playlist
+        osc.playlist = playlist
+        jellyfinLibrary.playbackThumbnailChanged = { [weak self] source, image in
+            self?.osc.showArtwork(image, for: source)
+            self?.upNext.panel.showArtwork(image, for: source)
+            self?.browser.chrome.updateArtwork(image, for: source)
+        }
+        osc.mediaTitle = { [weak behaviour] in behaviour?.titleChrome.title }
         if shouldRunSystemIntegration {
             system.acceptsRemotePlaylistModes = verification?.control != "remote_playlist_modes_disabled"
             system.playlist = playlist
+            system.onArtwork = { [weak self] source, image in
+                self?.upNext.panel.showArtwork(image, for: source)
+                self?.osc.showArtwork(image, for: source)
+                self?.browser.chrome.updateArtwork(image, for: source)
+            }
             system.artworkLoader = { [weak self] request in
-                switch request.mediaKind {
-                case .audio: return await EmbeddedMusicArtwork.load(request.source)
-                case .video:
-                    guard let posters = self?.history.posters, let duration = request.duration else { return nil }
-                    return await posters.image(path: request.source.location, duration: duration,
-                                               privateSession: request.privateSession)
-                }
+                guard let posters = self?.history.posters else { return nil }
+                return await request.load(posters: posters, music: self?.music.artworkLoader)
             }
             system.start()
             settings.refreshIntegration()
@@ -411,6 +495,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLayer.query = { [weak client] in
             guard case .statusSurface(let surface)? = client?.query(.statusSurface) else { return nil }
             return surface
+        }
+        statusLayer.onCancelUrlOpen = { [weak client] requestId in
+            _ = client?.dispatch(.cancelUrlOpen(requestId: requestId))
         }
         osc.dispatch = { [weak client] command in _ = client?.dispatch(command) }
         // The negative control leaves the real panel in place and disconnects only its subtitle feedback.
@@ -432,6 +519,19 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         osc.copyPreviewFrame = { [weak client] key in
             client?.copyPreviewFrame(key: key)
         }
+        osc.scrubber.toolTip = "Seek · Option-drag to export a clip · I to mark the start, O to finish"
+        osc.scrubber.queryClip = { [weak client] in
+            guard case .clipExport(let view)? = client?.query(.clipExport()) else { return nil }
+            return view
+        }
+        osc.scrubber.onClipDrag = { [weak self] generation, range in
+            MainActor.assumeIsolated {
+                self?.finishClip(generation: generation, start: range.lowerBound, end: range.upperBound)
+            }
+        }
+        inputRouter.clipKey = { [weak self] start in
+            MainActor.assumeIsolated { self?.markClip(start: start) ?? false }
+        }
         osc.onClearAbLoop = { [weak self] in self?.clearAbLoop() }
         osc.seekPreview.ignoreStaleGuardForVerification = verification?.control == "seek_preview_stale_guard_disabled"
         osc.queryLayout = { [weak client] width, slots in client?.oscLayout(width: width, slots: slots) }
@@ -449,6 +549,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         tracks.searchSubtitles = { [weak client] query in
             guard case .subtitleSearch(let view)? = client?.query(.subtitleSearch(query: query)) else { return nil }
             return view
+        }
+        tracks.openScenes = { [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated { ScenesWindow.show(player: self) }
+        }
+        tracks.openSubtitleServices = { [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated { SubtitleServicesWindow.show(player: self) }
         }
         tracks.openSubtitleSettings = { [weak self] in
             guard let self else { return }
@@ -479,6 +587,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         saveVideo.showToast = { [weak self] message in self?.statusLayer.show(toast: message) }
         saveVideo.showSavedToast = { [weak self] path, displayPath in
             self?.statusLayer.showSavedVideoToast(path: path, displayPath: displayPath)
+        }
+        youTubeAccess.dispatch = { [weak client] command in
+            client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
+        }
+        // Hosted checks run against a fake yt-dlp and no network: they keep the
+        // web view, its Settings card and the managed yt-dlp copy off.
+        if verification == nil && !smoke {
+            settings.youTubeAccount = YouTubeAccountModel(access: youTubeAccess)
+            youTubeAccess.start()
         }
         saveVideo.exposePreparedAsCompletedForVerification =
             verification?.control == "save_video_prepared_exposed_as_completed"
@@ -515,21 +632,18 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         upNext.verifyAutoAdvanceDisabled = verification?.control == "auto_advance_toggle_disabled"
         upNext.verifyChapterArrowsDisabled = verification?.control == "chapter_arrows_disabled"
         upNext.verifyIntervalMarkersDisabled = verification?.control == "interval_markers_disabled"
-        upNext.verifyBookmarkPrivateGuardDisabled = verification?.control == "bookmark_private_guard_disabled"
         statusLayer.overlay.focusReturn = video
         video.videoLayer.onError = { [weak self] message, transient in self?.fail(message, clearsOnOpen: transient) }
         if let handle = client.handle { video.videoLayer.attach(session: handle) }
         connectPlayerCommands(client)
         updateWelcome(client.store.snapshot)
-        PlayerUpdates.confirmStartup()
+        if !SessionConfig.isPreview { PlayerUpdates.confirmStartup() }
         if let error = ProcessInfo.processInfo.environment["OKP_UPDATE_RESTART_ERROR"] {
             settings.updates.relaunchFailed(error)
             statusLayer.show(toast: error)
         }
-        if verification == nil && !smoke && PlayerUpdates.restartedFixture == nil {
-            settings.updates.available = { [weak self] offer in
-                self?.statusLayer.show(toast: "OK Player build \(offer.build) is available in Settings → Updates.")
-            }
+        if !SessionConfig.isPreview && verification == nil && !smoke && PlayerUpdates.restartedFixture == nil {
+            settings.updates.notice = { [weak self] text in self?.statusLayer.show(toast: text) }
             settings.updates.start()
         }
         if let verification {
@@ -544,21 +658,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             smokeRun = SmokeRun(app: self, path: smokePath)
             smokeRun?.start()
         } else {
-            let hadHeldHandoff = handoffRouter.connect(client)
-            let hadHeldOpen = connectOpenRouter(client)
-            if !hadHeldHandoff && !hadHeldOpen {
-                let launchArgs = HandoffRouter.extractLaunchArgs(from: Array(CommandLine.arguments.dropFirst()))
-                if !launchArgs.isEmpty {
-                    let hasLinkOrFlags = launchArgs.contains {
-                        HandoffRouter.isOkPlayerURI($0) || $0.hasPrefix("-")
-                    }
-                    if hasLinkOrFlags {
-                        _ = handoffRouter.handleLaunchArgs(launchArgs, origin: .commandLine)
-                    } else if let path = launchArgs.first {
-                        self.open([URL(fileURLWithPath: path)])
-                    }
-                }
-            }
+            connectLaunch(client, arguments: Array(CommandLine.arguments.dropFirst()),
+                          normalProfile: PlayerUpdates.restartedFixture == nil)
         }
     }
     private func oscMenuActions() -> [NSMenuItem] {
@@ -566,17 +667,42 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pin.state = pinItem.state
         let close = NSMenuItem(title: "Close Media", action: #selector(closeMedia), keyEquivalent: "")
         for item in [pin, close] { item.target = self }
-        return [pin, close]
+        guard client?.store.snapshot.source?.kind == .url else { return [pin, close] }
+        // A watch page's whole title, description and facts (#1328).
+        let about = NSMenuItem(title: "About This Video…", action: #selector(showVideoAbout), keyEquivalent: "")
+        about.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        about.target = self
+        return [about, .separator(), pin, close]
+    }
+
+    @objc func showVideoAbout() {
+        MainActor.assumeIsolated { showMediaInformation(selecting: .videoDescription) }
     }
 
     func play(_ path: String) {
         play(MediaSource(kind: .local, location: path))
     }
+
+    private func retryPlayback(_ source: MediaSource) {
+        // Sign-in can outlive the failure card and the queue it belonged to.
+        guard let client, case .failed(let card)? = statusLayer.query?(), card.source == source else { return }
+        guard source.kind == .url, case .playlist(let queue)? = client.query(.playlist) else {
+            play(source)
+            return
+        }
+        let result = client.dispatch(queue.retryURL(source))
+        statusLayer.opened(result)
+        if case .rejected = result { return }
+        showOpening(OpenNotice.displayName(for: source))
+    }
+
     /// Open `source`; `resumeFrom` `nil` leaves the start position to the session's
     /// resume rule. The status layer shows it loading, or the session's failure card.
     func play(_ source: MediaSource, resumeFrom: Double? = nil) {
         guard let client else { return }
-        let result = client.dispatch(.open(source: source, resumeFrom: resumeFrom))
+        let single = source.kind == .local && navigation.section != nil
+        let result = client.dispatch(single ? .playlist(action: .openTitle(source: source, resumeFrom: resumeFrom)) :
+                                         .open(source: source, resumeFrom: resumeFrom))
         statusLayer.opened(result)
         if case .rejected = result { return }
         showOpening(OpenNotice.displayName(for: source))
@@ -586,7 +712,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// on Linux).
     func playFromHistory(_ source: MediaSource, resumeFrom: Double? = nil) {
         guard let client else { return }
-        let result = client.dispatch(.history(action: .open(source: source, resumeFrom: resumeFrom)))
+        let result = client.dispatch(source.kind == .local ?
+            .playlist(action: .openTitle(source: source, resumeFrom: resumeFrom)) :
+            .history(action: .open(source: source, resumeFrom: resumeFrom)))
         statusLayer.opened(result)
         if case .rejected = result { return }
         showOpening(OpenNotice.displayName(for: source))
@@ -603,12 +731,20 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// A file or folder named `name` is opening: the status layer shows it loading,
     /// in the Welcome view's and the Open prompt's place.
     func showOpening(_ name: String) {
-        window.title = "\(name) — OK Player"
+        if jellyfinLibrary.parkedMusicTrack == nil { jellyfinLibrary.musicSession.stop() }
+        MainActor.assumeIsolated { _ = dismissFocus() }
+        navigation.opening()
+        leaveBrowser(keepingSelection: false)
+        // Retire the old shelf and frame before uncovering the canvas.
         history.setWelcomeShown(false)
-        dropTarget?.usesInlineHighlight = false
         prompt.isHidden = true
+        dropTarget?.usesInlineHighlight = false
+        window.title = "\(name) — OK Player"
     }
-    @objc func togglePause() { client?.dispatch(.togglePause) }
+    @objc func togglePause() {
+        if jellyfinLibrary.musicTrack != nil { jellyfinLibrary.toggleMusic() }
+        else { client?.dispatch(.togglePause) }
+    }
 
     func stepFrame(forward: Bool) {
         _ = client?.dispatch(.seekDetails(action: .frameStep(forward: forward)))
@@ -683,7 +819,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @MainActor
-    func openClipExportSheet() {
+    func openClipExportSheet(selection: ClosedRange<Double>? = nil) {
         guard let client, let window else { return }
         if let existing = clipExportPanel, window.attachedSheet === existing.window {
             existing.refreshFromSession()
@@ -713,6 +849,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.clipExportPanel = nil
             }
         )
+        if let selection { panel.selectRange(selection.lowerBound, selection.upperBound) }
         panel.ignoreStreamGuardForVerification = verification?.control == "clip_export_stream_guard_disabled"
         clipExportPanel = panel
         panel.present(on: window) { [weak self] in
@@ -722,6 +859,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The transport controls showed or hid.
     func oscRevealChanged(_ revealed: Bool) {
         windowBehaviour?.oscVisibilityChanged(revealed, animated: true)
+        syncBrowserChrome()
+        MainActor.assumeIsolated { syncFocusButton() }
         smokeRun?.oscRevealChanged(revealed)
     }
     func keyPressed() {
@@ -737,8 +876,38 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The session reported a batch; the store already holds the new state.
     func sessionChanged(_ batch: EventBatch) {
         guard !shuttingDown, let client else { return }
+        if client.store.snapshot.source != nil || client.store.privateSession { queueRestorePending = false }
+        jellyfinLibrary.musicSession.primaryChanged(client.store.snapshot)
+        if jellyfinLibrary.musicTrack != nil, client.store.snapshot.status == .playing,
+           batch.events.contains(where: { event in
+               guard case .snapshotChanged(let changes) = event else { return false }
+               return changes.contains { if case .status(.playing) = $0 { return true }; return false }
+           }) {
+            jellyfinLibrary.musicSession.stop()
+        }
+        if jellyfinLibrary.musicTrack != nil, batch.events.contains(where: { event in
+            guard case .snapshotChanged(let changes) = event else { return false }
+            return changes.contains { change in
+                switch change {
+                case .volume, .mute: return true
+                default: return false
+                }
+            }
+        }) {
+            jellyfinLibrary.syncMusicVolume()
+        }
+        updateViewing(client.store, batch: batch)
         history.sessionChanged(batch)
-        if batch.events.contains(where: { if case .history = $0 { return true } else { return false } }) {
+        MainActor.assumeIsolated {
+            jellyfinSubtitleFiles.clearUnlessPlaying(client.store.snapshot.source?.location)
+            updateFocus()
+        }
+        validatePictureSearch?()
+        let historyChanged = batch.events.contains { if case .history = $0 { return true } else { return false } }
+        if historyChanged {
+            if browser.chrome.local && (navigation.section == .library || client.store.snapshot.source == nil) {
+                localCatalog?.refreshHistory()
+            }
             settings.refreshPrivacy()
             if settings.window?.isVisible == true && settings.window?.selectedPage == .integration {
                 settings.refreshIntegration()
@@ -762,13 +931,24 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
         }
+        if subtitleSnapshotChanged || historyChanged {
+            MainActor.assumeIsolated {
+                jellyfinSubtitlePreloader.observe(client, files: jellyfinSubtitleFiles)
+            }
+        }
         if subtitleSnapshotChanged {
+            if case .sceneSelection(let path?, let trackId?, let generation)? = client.query(.sceneSelection) {
+                sceneSelection = SceneSelection(path: path, trackId: trackId, sourceGeneration: generation)
+            } else {
+                sceneSelection = nil
+            }
             settings.refreshSubtitles()
             tracks.refreshPanel()
             MainActor.assumeIsolated {
                 if mediaInformationPanel?.isVisible == true { mediaInformationPanel?.refresh() }
             }
         }
+        MainActor.assumeIsolated { ScenesWindow.observe(player: self, selection: sceneSelection) }
         if settings.window?.isVisible == true && settings.window?.audioPane != nil,
            batch.events.contains(where: { event in
                if case .audioSettingsChanged = event { return true }
@@ -788,9 +968,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if settings.window?.isVisible == true { settings.refreshVideoSettings() }
         }
         playlist.state = client.store.playlist
+        if browser.chrome.queueShown { browser.chrome.playlist = client.store.playlist }
+        system.privateSession = client.store.privateSession
         if shouldRunSystemIntegration {
-            system.privateSession = client.store.privateSession
-            system.update(client.store.snapshot)
+            system.update(client.store.snapshot, guestQueue: client.store.playlist.guest == true)
         }
         // Up Next only renders the store, and its rows send playlist commands by
         // index into the session's playlist, so it follows every batch, also while
@@ -800,7 +981,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return false
         }
         upNext.sessionChanged(playlist: client.store.playlist, snapshot: client.store.snapshot,
-                              playlistChanged: playlistChanged)
+                              playlistChanged: playlistChanged,
+                              framesChanged: batch.events.contains(.chapterFramesChanged))
         // An error against a track surface's own request (a subtitle file libmpv
         // cannot read) shows in the track readout, and an open that found nothing
         // leaves what plays alone and comes with the session's notice
@@ -816,9 +998,18 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLayer.sessionChanged(shown)
         let snapshot = client.store.snapshot
         if HistoryIntegration.shouldCloseAtEOF(snapshot, scanning: playlist.state.scanning, errorShown: errorShown) {
+            if advanceServerQueue(snapshot) { return }
+            jellyfinLibrary.offerNextEpisode(for: snapshot)
             video?.hasVideo = false
+            // Drop the previous playback readout here. A later notice in
+            // the batch that restores the browser belongs to the new page.
+            if statusLayer.toast.content?.revealPath == nil { statusLayer.toast.dismiss() }
+            let closeWindow = navigation.externalLaunch && !navigation.inCorner
             let result = client.dispatch(.close)
-            if case .accepted = result { return }
+            if case .accepted = result {
+                if closeWindow { window.close() }
+                return
+            }
         }
         music.sessionChanged(snapshot)
         lyrics.sessionChanged(snapshot: snapshot, audioMetadata: music.audioMetadata, batch: batch)
@@ -826,11 +1017,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var presented = snapshot
         if music.audioMetadata != nil { presented.video = nil }
         miniPlayer.sessionChanged(presented)
-        windowBehaviour?.sessionChanged(presented, standardFrame: music.savedFrame)
-        video?.hasVideo = presented.source != nil && presented.video != nil && presented.status != .ended
+        windowBehaviour?.sessionChanged(presented, standardFrame: music.savedFrame,
+                                        edition: jellyfinLibrary.playbackEdition(for: presented.source))
+        browser.chrome.updatePlayback(snapshot, title: windowBehaviour?.titleChrome.title)
+        video?.hasVideo = presented.presentsVideoFrame
         if snapshot.source == nil { upNext.hide() }
         refreshCommandPopover(batch)
         osc.sessionChanged(snapshot)
+        jellyfinLibrary.updatePlaybackThumbnail(snapshot, guestQueue: client.store.playlist.guest == true)
         for event in batch.events {
             switch event {
             case .seekDetailsChanged:
@@ -843,6 +1037,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 MainActor.assumeIsolated { clipExportPanel?.refreshFromSession() }
             case .saveVideo(let saveVideoEvent):
                 saveVideo.handle(saveVideoEvent)
+            case .youtubeAccess(let youTubeEvent):
+                youTubeAccess.handle(youTubeEvent)
             default:
                 break
             }
@@ -858,7 +1054,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var errorShown: Bool {
         switch statusLayer.display {
         case .failure, .shellFailure: return true
-        case .clear, .progress: return false
+        case .clear, .progress, .urlOpening: return false
         }
     }
     /// The shell itself cannot play: no renderer, no session, the engine quit, or a
@@ -876,8 +1072,18 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Close, then destroy the render context, then free the session.
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
+        statusLayer.query = nil
+        statusLayer.refresh()
+        windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)
+        // The primary session owns this handoff. Never substitute a parked
+        // movie for the active, independently decoded Music queue.
+        let resumePrimary = usesQueueResume && jellyfinLibrary.primaryQueueIsComplete
+        if resumePrimary { client?.dispatch(.closeForQuit) }
+        jellyfinLibrary.musicSession.stop()
         saveVideo.shutdown()
         MainActor.assumeIsolated {
+            jellyfinSubtitlePreloader.stop()
+            jellyfinSubtitleFiles.clearUnlessPlaying(nil)
             cadenceProbe?.stop()
             cadenceProbe = nil
             mediaInformationPanel?.close()
@@ -886,7 +1092,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         smokeRun?.cancel()
         if shouldRunSystemIntegration { system.shutdown() }
         if let client {
-            client.dispatch(.close)
+            if !resumePrimary { client.dispatch(.close) }
             video?.shutdown()
             client.close()
         }
@@ -896,7 +1102,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         windowBehaviour?.windowWillResize(to: frameSize) ?? frameSize
     }
-    func windowDidEndLiveResize(_ notification: Notification) { windowBehaviour?.windowDidEndLiveResize() }
+    func windowDidEndLiveResize(_ notification: Notification) {
+        windowBehaviour?.windowDidEndLiveResize(privateSession: client?.store.privateSession ?? true)
+    }
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { windowBehaviour?.fullscreenFailed() }
     func windowDidFailToExitFullScreen(_ window: NSWindow) { windowBehaviour?.fullscreenFailed() }
 
@@ -906,11 +1114,36 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return item
     }
 
-    @objc func closeMedia() { client?.dispatch(.close) }
+    private func closeFailedSource(_ source: MediaSource, forget: Bool) -> String? {
+        guard let client, client.store.snapshot.source == source else {
+            return "Playback changed. No action was taken."
+        }
+        if forget {
+            guard source.kind == .local else { return "Only local files can be removed from this card." }
+            let reply = client.dispatch(.history(action: .remove(source: source)))
+            if let error = HistoryPageModel.failure(of: reply) { return error }
+            history.page.onPosterEvict(source.location)
+            history.page.refresh()
+        }
+        switch client.dispatch(.close) {
+        case .accepted, .noOp: return nil
+        case .failed(_, let message), .rejected(_, let message): return message
+        default: return "Could not close this file."
+        }
+    }
+
+    @objc func closeMedia() {
+        jellyfinLibrary.musicSession.stop()
+        client?.dispatch(.close)
+    }
 
     @objc func closeKeyWindow(_ sender: Any?) {
         guard let keyWindow = NSApp.keyWindow else { return }
         if keyWindow === window, window.attachedSheet != nil { return }
+        if keyWindow === window, windowBehaviour?.window.isBrowsingLibrary == true {
+            closeJellyfinLibrary()
+            return
+        }
         if keyWindow === window, client?.store.snapshot.source != nil {
             closeMedia()
         } else {
@@ -926,8 +1159,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Terminating closes the window again; the first close does the work.
         guard !closing else { return }
         closing = true
-        shutdown()
+        if verification?.scenarioID == "unified-finder" || verification?.scenarioID == "about-geometry" {
+            shutdown()
+            return
+        }
         if smokeRun?.finished == true {
+            shutdown()
             if let problem = system.smokeCheckWithdrawn() { fputs("OK Player: \(problem)\n", stderr); exit(1) }
             print("OKP_SMOKE teardown=clean"); fflush(stdout)
         }
@@ -936,12 +1173,27 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) { shutdown() }
     func applicationDidBecomeActive(_ notification: Notification) {
         showInitialWindowIfActive()
-        settings.updates.automaticallyCheck()
+        if !SessionConfig.isPreview && verification == nil { settings.updates.automaticallyCheck() }
     }
     func applicationDidUnhide(_ notification: Notification) { showInitialWindowIfActive() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Let the geometry verifier inspect the windows after the real close path.
-        verification?.scenarioID == "about-geometry" ? .terminateCancel : .terminateNow
+        // Keep the verification process alive to record the real close path.
+        if verification?.scenarioID == "about-geometry" || verification?.scenarioID == "unified-finder" {
+            return .terminateCancel
+        }
+        if waitingForViewing { return .terminateLater }
+        let complete: () -> Void = { [weak self, weak sender] in
+            guard let self, waitingForViewing else { return }
+            waitingForViewing = false
+            sender?.reply(toApplicationShouldTerminate: true)
+        }
+        guard jellyfinLibrary.flushViewingBeforeQuit(complete) else { return .terminateNow }
+        waitingForViewing = true
+        _ = client?.dispatch(.setPaused(paused: true))
+        // A stalled remote must never prevent quitting. The core commits the
+        // profile before attempting the conditional report to the server.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: complete)
+        return .terminateLater
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? { system.makeDockMenu() }
@@ -1395,7 +1647,14 @@ public enum PlayerLauncher {
     @MainActor
     public static func run() {
         if let status = DocumentTypeCheck.runIfRequested(CommandLine.arguments) { exit(status) }
-        enablePresentationLogIfRequested()
+        // A malformed verification invocation must never start an ordinary session.
+        if CommandLine.arguments.contains(where: { $0.hasPrefix("--verify-") }),
+           VerificationOptions.launch == nil {
+            fputs("Invalid or incomplete verification arguments.\n", stderr)
+            exit(64)
+        }
+        if !SessionConfig.isPreview { enablePresentationLogIfRequested() }
+        Riviera.registerDefaults(in: .standard)
         let application = NSApplication.shared
         // The app bundle is already registered as a regular application by
         // Launch Services. Promote only a bare executable run from the CLI.

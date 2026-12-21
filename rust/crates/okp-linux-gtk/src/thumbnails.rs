@@ -23,10 +23,24 @@ use okp_mpv::Chapter;
 
 const THUMB_WIDTH: u32 = 144;
 const THUMB_HEIGHT: u32 = 81;
+/// A history poster is shown as wide as the Home lead, so it is kept at a size that
+/// survives that on a 2x panel: the band is about 1230 logical pixels wide there, and a
+/// 960 pixel frame was upscaled 2.6 times.
+const POSTER_WIDTH: u32 = 1600;
+const POSTER_HEIGHT: u32 = 900;
+/// File name suffix of a poster at [`POSTER_WIDTH`].
+const POSTER_SUFFIX: &str = ".p1600";
+/// Posters written before, newest first: one of them is shown until its replacement at
+/// [`POSTER_WIDTH`] has been generated, so a row is never blank meanwhile.
+const EARLIER_POSTER_SUFFIXES: [&str; 2] = [".p960", ""];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThumbnailEvent {
     ChapterReady,
+    StoryboardBatch {
+        generation: u64,
+        frames: Vec<(i64, Vec<u8>)>,
+    },
 }
 
 pub fn request_key(media_path: &Path, chapters: &[Chapter]) -> String {
@@ -157,7 +171,7 @@ fn cache_root() -> PathBuf {
 /// The `ok-player` root under the XDG cache home (with `$HOME/.cache` and the system temp dir
 /// as fallbacks). Every thumbnail family — chapter, hover, and Continue Watching posters —
 /// hangs off this so they share one prunable location.
-fn cache_base() -> PathBuf {
+pub(crate) fn cache_base() -> PathBuf {
     if let Some(cache_home) = env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(cache_home).join("ok-player");
     }
@@ -186,7 +200,7 @@ fn media_fingerprint(path: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-fn chapter_time_key(seconds: f64) -> i64 {
+pub(crate) fn chapter_time_key(seconds: f64) -> i64 {
     (seconds.max(0.0) * 1000.0).round() as i64
 }
 
@@ -442,6 +456,12 @@ impl PosterShelf {
     /// online source. Audio/network paths and a local file whose durable sentinel says it has
     /// no usable frame keep the honest placeholder.
     fn resolve(&self, item: &HistoryItem, allow_generation: bool) -> Option<String> {
+        if let Some(existing) = item.poster_path.as_deref()
+            && is_nonempty_file(Path::new(existing))
+        {
+            return Some(existing.to_owned());
+        }
+
         // Deterministic render hook for the visual smokes: a poster placed by file stem in
         // OKP_POSTER_FIXTURE_DIR is used verbatim, so the render/projection path can be proven
         // without invoking a decoder. Never enqueues generation.
@@ -450,9 +470,11 @@ impl PosterShelf {
                 .file_stem()
                 .and_then(|stem| stem.to_str())
         {
-            let candidate = fixture.join(format!("{stem}.jpg"));
-            if is_nonempty_file(&candidate) {
-                return Some(candidate.to_string_lossy().into_owned());
+            for ext in ["jpg", "png", "webp"] {
+                let candidate = fixture.join(format!("{stem}.{ext}"));
+                if is_nonempty_file(&candidate) {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
             }
         }
 
@@ -471,8 +493,12 @@ impl PosterShelf {
         let PlaylistItem::Local(media_path) = item.source() else {
             return None;
         };
-        if classify_source(&media_path.to_string_lossy()) != PosterSource::LocalVideo {
-            return None; // audio-only / network path: honest non-video fallback, no decode
+        let source = classify_source(&media_path.to_string_lossy());
+        if source == PosterSource::Audio {
+            return resolve_audio_poster(&self.dir, &media_path, allow_generation);
+        }
+        if source != PosterSource::LocalVideo {
+            return None; // network / unknown path: honest non-video fallback, no decode
         }
         let metadata = fs::metadata(&media_path).ok()?;
         if !metadata.is_file() {
@@ -480,7 +506,7 @@ impl PosterShelf {
         }
         let (modified_secs, modified_nanos) = modified_parts(&metadata);
         let key = poster_cache_key(&item.path, metadata.len(), modified_secs, modified_nanos);
-        let poster = self.dir.join(format!("{key}.jpg"));
+        let poster = self.dir.join(format!("{key}{POSTER_SUFFIX}.jpg"));
         if is_nonempty_file(&poster) {
             return Some(poster.to_string_lossy().into_owned());
         }
@@ -502,7 +528,12 @@ impl PosterShelf {
                 sentinel,
             });
         }
-        None
+        // A poster from before stands in until the sharp one above is written.
+        EARLIER_POSTER_SUFFIXES
+            .iter()
+            .map(|suffix| self.dir.join(format!("{key}{suffix}.jpg")))
+            .find(|earlier| is_nonempty_file(earlier))
+            .map(|earlier| earlier.to_string_lossy().into_owned())
     }
 
     fn enqueue(&self, job: PosterJob) {
@@ -563,6 +594,48 @@ pub(crate) fn project_posters(items: &mut [HistoryItem], private_session: bool) 
     let shelf = poster_shelf();
     shelf.resume();
     shelf.project(items, private_session);
+    for item in items.iter_mut() {
+        if let Some(title) = tag_title(item) {
+            item.title = title;
+        }
+    }
+}
+
+/// A song that History names after its file is named by its title tag instead, as Music
+/// and Home name it. Read once per file revision: History is rebuilt often.
+fn tag_title(item: &HistoryItem) -> Option<String> {
+    use std::collections::HashMap;
+    /// Title tags by history key, file size and modification time.
+    type TitleCache = Mutex<HashMap<(String, u64, u64), Option<String>>>;
+    static TITLES: OnceLock<TitleCache> = OnceLock::new();
+    let PlaylistItem::Local(path) = item.source() else {
+        return None;
+    };
+    if !okp_core::media_formats::is_audio(&path) {
+        return None;
+    }
+    let shown = okp_core::playlist::history_key_display(&item.path);
+    let from_file_name = okp_core::recents_shelf::file_title(&shown);
+    if item.title != okp_core::recents_shelf::audio_track_title(&shown, &from_file_name) {
+        return None; // a title of its own, kept as it is
+    }
+    let metadata = fs::metadata(&path).ok()?;
+    let (modified, _) = modified_parts(&metadata);
+    let key = (item.path.clone(), metadata.len(), modified);
+    let titles = TITLES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(known) = titles
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+    {
+        return known.clone();
+    }
+    let title = okp_core::music_library::track_title(&path).filter(|title| !title.is_empty());
+    titles
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, title.clone());
+    title
 }
 
 /// Stop idle-only poster work as soon as loading/playback/error content replaces Welcome.
@@ -674,6 +747,15 @@ fn decode_frame_luma(media_path: &Path, seconds: f64, cancel: &PosterCancel) -> 
     Some(image_luma::mean_bgra(&output, image_luma::DEFAULT_STRIDE))
 }
 
+/// The ffmpeg filter that fits a frame to the poster's 16:9, cropping what overflows.
+/// A frame smaller than the poster is not blown up beyond its own pixels by more than the
+/// crop needs: the scale is by aspect, to the poster's size.
+fn poster_scale_filter() -> String {
+    format!(
+        "scale={POSTER_WIDTH}:{POSTER_HEIGHT}:force_original_aspect_ratio=increase,crop={POSTER_WIDTH}:{POSTER_HEIGHT}"
+    )
+}
+
 fn generate_poster_thumbnail(
     media_path: &Path,
     seconds: f64,
@@ -686,9 +768,7 @@ fn generate_poster_thumbnail(
 
     let tmp = output.with_extension("tmp.jpg");
     let timestamp = format!("{:.3}", seconds.max(0.0));
-    let filter = format!(
-        "scale={THUMB_WIDTH}:{THUMB_HEIGHT}:force_original_aspect_ratio=increase,crop={THUMB_WIDTH}:{THUMB_HEIGHT}"
-    );
+    let filter = poster_scale_filter();
     let mut command = Command::new("ffmpeg");
     command
         .arg("-hide_banner")
@@ -806,6 +886,7 @@ fn write_poster_sentinel(sentinel: &Path) {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
@@ -872,7 +953,7 @@ mod tests {
         let dir = unique_dir("cached");
         let media = dir.join("movie.mkv");
         touch(&media, b"fake video bytes");
-        let poster = dir.join(format!("{}.jpg", key_for(&media)));
+        let poster = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
         touch(&poster, b"jpeg");
 
         let (shelf, processed) = recording_shelf(dir.clone());
@@ -887,6 +968,59 @@ mod tests {
             processed.recv_timeout(Duration::from_millis(100)).is_err(),
             "a cache hit must not enqueue generation"
         );
+    }
+
+    #[test]
+    fn a_small_poster_from_before_is_shown_while_its_sharp_replacement_is_made() {
+        let dir = unique_dir("upgrade");
+        let media = dir.join("movie.mkv");
+        touch(&media, b"fake video bytes");
+        // What earlier builds wrote: a 144 pixel frame under the bare key.
+        let small = dir.join(format!("{}.jpg", key_for(&media)));
+        touch(&small, b"small jpeg");
+
+        let (shelf, processed) = recording_shelf(dir.clone());
+        let mut items = vec![video_item(&media.to_string_lossy(), 600.0)];
+        shelf.project(&mut items, false);
+        // The row is never blank while the replacement is generated...
+        assert_eq!(items[0].poster_path.as_deref(), small.to_str());
+        // ...and the replacement is asked for, under the sharp name.
+        assert_eq!(
+            processed.recv_timeout(Duration::from_secs(1)),
+            Ok(media.clone())
+        );
+
+        // Once the sharp poster exists it is the one served, and nothing more is generated.
+        let sharp = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
+        touch(&sharp, b"sharp jpeg");
+        let (shelf, processed) = recording_shelf(dir);
+        let mut items = vec![video_item(&media.to_string_lossy(), 600.0)];
+        shelf.project(&mut items, false);
+        assert_eq!(items[0].poster_path.as_deref(), sharp.to_str());
+        assert!(processed.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(poster_scale_filter().starts_with("scale=1600:900:"));
+    }
+
+    #[test]
+    fn the_960_poster_of_the_last_build_stands_in_for_the_sharper_one() {
+        let dir = unique_dir("upgrade-960");
+        let media = dir.join("movie.mkv");
+        touch(&media, b"fake video bytes");
+        let small = dir.join(format!("{}.jpg", key_for(&media)));
+        touch(&small, b"small jpeg");
+        let previous = dir.join(format!("{}.p960.jpg", key_for(&media)));
+        touch(&previous, b"960 jpeg");
+
+        let (shelf, processed) = recording_shelf(dir.clone());
+        let mut items = vec![video_item(&media.to_string_lossy(), 600.0)];
+        shelf.project(&mut items, false);
+        // The sharper of the two earlier posters is shown, and the 1600 one is asked for.
+        assert_eq!(items[0].poster_path.as_deref(), previous.to_str());
+        assert_eq!(
+            processed.recv_timeout(Duration::from_secs(1)),
+            Ok(media.clone())
+        );
+        assert_eq!(POSTER_SUFFIX, ".p1600");
     }
 
     #[test]
@@ -1078,7 +1212,7 @@ mod tests {
         let dir = unique_dir("corrupt");
         let media = dir.join("movie.mkv");
         touch(&media, b"fake video bytes");
-        let poster = dir.join(format!("{}.jpg", key_for(&media)));
+        let poster = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
         touch(&poster, b""); // interrupted write left a 0-byte file at the final name
 
         let (shelf, processed) = recording_shelf(dir.clone());
@@ -1095,7 +1229,7 @@ mod tests {
         let dir = unique_dir("invalidate");
         let media = dir.join("movie.mkv");
         touch(&media, b"original bytes");
-        let old_poster = dir.join(format!("{}.jpg", key_for(&media)));
+        let old_poster = dir.join(format!("{}{POSTER_SUFFIX}.jpg", key_for(&media)));
         touch(&old_poster, b"jpeg");
 
         // The unchanged file serves the cached poster.
@@ -1214,4 +1348,77 @@ mod tests {
             "the in-flight processor observes the cancellation signal"
         );
     }
+}
+
+fn resolve_audio_poster(dir: &Path, media_path: &Path, allow_generation: bool) -> Option<String> {
+    use okp_core::local_artwork::{LocalPoster, POSTER_HEIGHT, POSTER_WIDTH};
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static AUDIO_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    let path_str = media_path.to_str()?;
+    let local = LocalPoster::discover(path_str)?;
+    let key = local.key();
+    let output = dir.join(format!("{key}.png"));
+    if is_nonempty_file(&output) {
+        return Some(output.to_string_lossy().into_owned());
+    }
+    let sentinel = dir.join(format!("{key}.png.none"));
+    if sentinel.is_file() || !allow_generation {
+        return None;
+    }
+
+    let in_flight = AUDIO_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut guard = in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+    }
+
+    let media_string = path_str.to_owned();
+    let dir = dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("okp-audio-poster".to_owned())
+        .spawn(move || {
+            let outcome = LocalPoster::discover(&media_string).and_then(|discovered| {
+                use super::gdk::prelude::TextureExt;
+                let mut pixels = discovered.artwork()?;
+                let stride = POSTER_WIDTH * 4;
+                if pixels.len() < POSTER_HEIGHT * stride {
+                    return None;
+                }
+                for px in pixels[..POSTER_HEIGHT * stride].as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+                let bytes =
+                    super::glib::Bytes::from_owned(pixels[..POSTER_HEIGHT * stride].to_vec());
+                let texture = super::gdk::MemoryTexture::new(
+                    POSTER_WIDTH as i32,
+                    POSTER_HEIGHT as i32,
+                    super::gdk::MemoryFormat::B8g8r8a8,
+                    &bytes,
+                    stride,
+                );
+                let _ = fs::create_dir_all(&dir);
+                let staging = dir.join(format!("{key}.png.tmp"));
+                texture.save_to_png(&staging).ok()?;
+                fs::rename(&staging, &output).ok()?;
+                Some(())
+            });
+            if outcome.is_none() {
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::write(&sentinel, b"");
+            }
+            if let Some(in_flight) = AUDIO_IN_FLIGHT.get()
+                && let Ok(mut guard) = in_flight.lock()
+            {
+                guard.remove(&key);
+            }
+            POSTERS_FINISHED.fetch_add(1, Ordering::Release);
+        });
+    None
 }

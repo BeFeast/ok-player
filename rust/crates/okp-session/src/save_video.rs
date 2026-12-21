@@ -14,6 +14,7 @@
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,7 +23,11 @@ use okp_core::media_download::{
     DownloadContainer, DownloadJobId, DownloadPurpose, DownloadTarget, MediaDownloadEvent,
     MediaDownloadOutcome, MediaDownloadRequest,
 };
-use okp_core::replay_cache::{AcquiredReplay, ReplayCachePin};
+use okp_core::replay_cache::{
+    AcquiredReplay, PinnedReplayCandidate, ReplayCache, ReplayCachePin, ReplayIntegrityVerdict,
+    verify_pinned_candidate,
+};
+use okp_core::replay_handoff::is_transient_verify_io_error;
 use okp_core::save_export::{
     SaveExportCancellation, SaveExportError, SaveExportProgress, SaveExportRequest, SaveMediaPlan,
     SavePickerDecision, SavePickerOutcome, SaveProgressStage, SaveVideoSnapshot, SavedVideo,
@@ -176,6 +181,7 @@ pub enum SaveVideoEvent {
 
 enum SaveSourceGuard {
     ReplayCache { _pin: ReplayCachePin },
+    PinnedReplay(Box<PinnedReplayCandidate>),
     DownloadStaging { _directory: tempfile::TempDir },
 }
 
@@ -201,9 +207,16 @@ struct ActiveDownloadJob {
     cancel_requested: bool,
 }
 
+enum CopyOutcome {
+    Saved(SavedVideo),
+    ExportError(SaveExportError),
+    CorruptSource(String),
+    TransientIo(String),
+}
+
 enum CopyEvent {
     Progress(SaveExportProgress),
-    Terminal(Result<SavedVideo, SaveExportError>),
+    Terminal(CopyOutcome),
 }
 
 struct ActiveCopyJob {
@@ -213,6 +226,7 @@ struct ActiveCopyJob {
     from_cache: bool,
     target: PathBuf,
     cancellation: SaveExportCancellation,
+    verify_cancel: Arc<AtomicBool>,
     receiver: mpsc::Receiver<CopyEvent>,
     worker: Option<JoinHandle<()>>,
     phase: SaveVideoPhase,
@@ -252,6 +266,7 @@ pub struct PrepareInput {
 /// download or copy to the published file and the remembered URL-to-file mapping.
 pub struct SessionSaveVideo {
     store: Option<SavedVideoStore>,
+    replay_cache: Option<ReplayCache>,
     notify: Notify,
     next_job_id: u64,
     state: SaveJobState,
@@ -263,6 +278,7 @@ impl SessionSaveVideo {
         let store = data_dir.map(|dir| SavedVideoStore::open_path(dir.join("saved-videos.json")));
         Self {
             store,
+            replay_cache: None,
             notify,
             next_job_id: 1,
             state: SaveJobState::Idle,
@@ -270,7 +286,21 @@ impl SessionSaveVideo {
         }
     }
 
+    /// Optionally attach the core [`ReplayCache`] so off-lock verification failures
+    /// during export can also persist a versioned quarantine tombstone directly.
+    pub fn set_replay_cache(&mut self, cache: Option<ReplayCache>) {
+        self.replay_cache = cache;
+    }
+
     pub fn prepare(&mut self, input: PrepareInput) -> SaveVideoActionResult {
+        self.prepare_with_pinned(input, None)
+    }
+
+    pub fn prepare_with_pinned(
+        &mut self,
+        input: PrepareInput,
+        pinned_replay: Option<PinnedReplayCandidate>,
+    ) -> SaveVideoActionResult {
         if self.closing || !matches!(self.state, SaveJobState::Idle) {
             return SaveVideoActionResult::Unavailable {
                 message: "A video save is already open".to_owned(),
@@ -300,26 +330,41 @@ impl SessionSaveVideo {
             input.history_title,
         );
 
-        let (media, source_guard, from_cache) = if let Some(acquired) =
-            input.acquired_replay.filter(|_| !input.private_at_start)
-        {
-            (
-                SaveMediaPlan::ReadyCache {
-                    source: acquired.path,
-                    extension: acquired.extension,
-                },
-                Some(Arc::new(SaveSourceGuard::ReplayCache {
-                    _pin: acquired.pin,
-                })),
-                true,
-            )
-        } else {
-            if !input.yt_dlp_available {
+        let (media, source_guard, from_cache) = if !input.private_at_start {
+            if let Some(pinned) = pinned_replay {
+                (
+                    SaveMediaPlan::ReadyCache {
+                        source: pinned.path.clone(),
+                        extension: pinned.extension.clone(),
+                    },
+                    Some(Arc::new(SaveSourceGuard::PinnedReplay(Box::new(pinned)))),
+                    true,
+                )
+            } else if let Some(acquired) = input.acquired_replay {
+                (
+                    SaveMediaPlan::ReadyCache {
+                        source: acquired.path,
+                        extension: acquired.extension,
+                    },
+                    Some(Arc::new(SaveSourceGuard::ReplayCache {
+                        _pin: acquired.pin,
+                    })),
+                    true,
+                )
+            } else if !input.yt_dlp_available {
                 return SaveVideoActionResult::Unavailable {
                     message: "yt-dlp is required to save this video. Install yt-dlp and try again."
                         .to_owned(),
                 };
+            } else {
+                (SaveMediaPlan::DownloadMatroska, None, false)
             }
+        } else if !input.yt_dlp_available {
+            return SaveVideoActionResult::Unavailable {
+                message: "yt-dlp is required to save this video. Install yt-dlp and try again."
+                    .to_owned(),
+            };
+        } else {
             (SaveMediaPlan::DownloadMatroska, None, false)
         };
 
@@ -568,6 +613,7 @@ impl SessionSaveVideo {
             }
             SaveJobState::Copying(active) => {
                 active.cancel_requested = true;
+                active.verify_cancel.store(true, Ordering::Release);
                 active.cancellation.cancel();
                 if active.phase != SaveVideoPhase::Canceling {
                     active.phase = SaveVideoPhase::Canceling;
@@ -781,15 +827,15 @@ impl SessionSaveVideo {
                     }
                 }
 
-                if let Some(result) = terminal {
+                if let Some(outcome) = terminal {
                     if let Some(worker) = active.worker.take()
                         && worker.thread().id() != thread::current().id()
                     {
                         let _ = worker.join();
                     }
                     let job_id = active.job_id;
-                    match result {
-                        Ok(saved) => {
+                    match outcome {
+                        CopyOutcome::Saved(saved) => {
                             let private_at_start = active.snapshot.private_at_start;
                             let store_result = match self.store.as_mut() {
                                 Some(store) => store.record_completed(
@@ -839,14 +885,14 @@ impl SessionSaveVideo {
                                 notice,
                             });
                         }
-                        Err(SaveExportError::Cancelled) => {
+                        CopyOutcome::ExportError(SaveExportError::Cancelled) => {
                             drop(active);
                             out.push(SaveVideoEvent::Canceled {
                                 job_id,
                                 message: "Save canceled".to_owned(),
                             });
                         }
-                        Err(SaveExportError::DestinationExists) => {
+                        CopyOutcome::ExportError(SaveExportError::DestinationExists) => {
                             let prepared = PreparedJob {
                                 job_id,
                                 snapshot: active.snapshot,
@@ -867,12 +913,28 @@ impl SessionSaveVideo {
                                 required_extension,
                             });
                         }
-                        Err(error) => {
+                        CopyOutcome::ExportError(error) => {
                             eprintln!("Save video copy failed: {error}");
                             drop(active);
                             out.push(SaveVideoEvent::Failed {
                                 job_id,
                                 message: error.user_message().to_owned(),
+                            });
+                        }
+                        CopyOutcome::CorruptSource(reason) => {
+                            eprintln!("Save video cached source failed verification: {reason}");
+                            drop(active);
+                            out.push(SaveVideoEvent::Failed {
+                                job_id,
+                                message: "The cached video is unavailable or damaged".to_owned(),
+                            });
+                        }
+                        CopyOutcome::TransientIo(reason) => {
+                            eprintln!("Save video cached source read failed: {reason}");
+                            drop(active);
+                            out.push(SaveVideoEvent::Failed {
+                                job_id,
+                                message: "Could not read the cached video".to_owned(),
                             });
                         }
                     }
@@ -1014,6 +1076,7 @@ impl SessionSaveVideo {
                 None
             }
             SaveJobState::Copying(mut active) => {
+                active.verify_cancel.store(true, Ordering::Release);
                 active.cancellation.cancel();
                 active
                     .worker
@@ -1119,7 +1182,10 @@ impl SessionSaveVideo {
         let (sender, receiver) = mpsc::channel();
         let cancellation = SaveExportCancellation::default();
         let worker_cancellation = cancellation.clone();
+        let verify_cancel = Arc::new(AtomicBool::new(false));
+        let worker_verify_cancel = Arc::clone(&verify_cancel);
         let source_guard = prepared.source_guard.clone();
+        let replay_cache = self.replay_cache.clone();
         let notify = Arc::clone(&self.notify);
         let target = request.target.clone();
         let job_id = prepared.job_id;
@@ -1128,13 +1194,71 @@ impl SessionSaveVideo {
             .name(format!("okp-save-video-copy-{job_id}"))
             .spawn(move || {
                 let _source_guard = source_guard;
+                if let Some(SaveSourceGuard::PinnedReplay(candidate)) = _source_guard.as_deref() {
+                    match verify_pinned_candidate(candidate, &worker_verify_cancel) {
+                        ReplayIntegrityVerdict::Verified => {
+                            if let Some(cache) = replay_cache.as_ref()
+                                && let Err(err) = cache.open_pinned_for_read(candidate)
+                            {
+                                let outcome = if is_transient_verify_io_error(&err) {
+                                    CopyOutcome::TransientIo(err.to_string())
+                                } else {
+                                    let reason = err.to_string();
+                                    let _ = cache.quarantine_versioned(
+                                        &candidate.canonical_source_key,
+                                        candidate.format_selector.as_deref(),
+                                        candidate.version(),
+                                        true,
+                                        &reason,
+                                    );
+                                    CopyOutcome::CorruptSource(reason)
+                                };
+                                let _ = sender.send(CopyEvent::Terminal(outcome));
+                                notify();
+                                return;
+                            }
+                        }
+                        ReplayIntegrityVerdict::Cancelled => {
+                            let _ = sender.send(CopyEvent::Terminal(CopyOutcome::ExportError(
+                                SaveExportError::Cancelled,
+                            )));
+                            notify();
+                            return;
+                        }
+                        ReplayIntegrityVerdict::CorruptOrInvalid(reason) => {
+                            if let Some(cache) = replay_cache.as_ref() {
+                                let _ = cache.quarantine_versioned(
+                                    &candidate.canonical_source_key,
+                                    candidate.format_selector.as_deref(),
+                                    candidate.version(),
+                                    true,
+                                    &reason,
+                                );
+                            }
+                            let _ = sender
+                                .send(CopyEvent::Terminal(CopyOutcome::CorruptSource(reason)));
+                            notify();
+                            return;
+                        }
+                        ReplayIntegrityVerdict::TransientIo(reason) => {
+                            let _ =
+                                sender.send(CopyEvent::Terminal(CopyOutcome::TransientIo(reason)));
+                            notify();
+                            return;
+                        }
+                    }
+                }
                 let progress_sender = sender.clone();
                 let progress_notify = Arc::clone(&notify);
                 let result = export_saved_video(request, &worker_cancellation, move |progress| {
                     let _ = progress_sender.send(CopyEvent::Progress(progress));
                     progress_notify();
                 });
-                let _ = sender.send(CopyEvent::Terminal(result));
+                let outcome = match result {
+                    Ok(saved) => CopyOutcome::Saved(saved),
+                    Err(err) => CopyOutcome::ExportError(err),
+                };
+                let _ = sender.send(CopyEvent::Terminal(outcome));
                 notify();
             }) {
             Ok(worker) => worker,
@@ -1150,6 +1274,7 @@ impl SessionSaveVideo {
             from_cache: prepared.from_cache,
             target,
             cancellation,
+            verify_cancel,
             receiver,
             worker: Some(worker),
             phase: SaveVideoPhase::Copying,
@@ -1211,4 +1336,255 @@ fn unix_now_i64() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    use okp_core::media_download::DownloadedMedia;
+    use okp_core::replay_handoff::{CachedMediaMetadata, compute_content_fingerprint};
+
+    fn valid_1s_wav() -> Vec<u8> {
+        let sample_rate: u32 = 8000;
+        let channels: u16 = 1;
+        let bits_per_sample: u16 = 16;
+        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let block_align = channels * (bits_per_sample / 8);
+        let data_size = byte_rate;
+        let riff_size = 36 + data_size;
+        let mut out = Vec::with_capacity((44 + data_size) as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_size.to_le_bytes());
+        out.resize((44 + data_size) as usize, 0);
+        out
+    }
+
+    fn seed_cached_wav(
+        root: &std::path::Path,
+        url: &str,
+    ) -> (ReplayCache, std::path::PathBuf, Vec<u8>) {
+        let cache = ReplayCache::open(root.join("cache"), 1024 * 1024).unwrap();
+        let wav = valid_1s_wav();
+        let staging = cache
+            .begin_download_for_format(url, DownloadJobId(1), None)
+            .unwrap();
+        let staged_file = staging
+            .download_target()
+            .staging_directory
+            .join("media.wav");
+        fs::write(&staged_file, &wav).unwrap();
+        let fp = compute_content_fingerprint(&staged_file).unwrap();
+        let meta = CachedMediaMetadata {
+            video_id: Some("dQw4w9WgXcQ".to_owned()),
+            duration_ms: Some(1_000),
+            verified_duration_ms: Some(1_000),
+            has_video: Some(false),
+            has_audio: Some(true),
+            container_verified: true,
+            audio_tracks: vec![okp_core::replay_handoff::TrackDescriptor {
+                id: 1,
+                lang: Some("und".to_owned()),
+                ..Default::default()
+            }],
+            availability: Some("public".to_owned()),
+            ..CachedMediaMetadata::default()
+        };
+        let commit = cache
+            .complete_download_with_metadata(
+                staging,
+                DownloadedMedia::new(staged_file, wav.len() as u64).unwrap(),
+                1_700_000_000,
+                Some(fp),
+                Some(meta),
+            )
+            .unwrap();
+        (cache, commit.path, wav)
+    }
+
+    fn wait_terminal_events(save: &mut SessionSaveVideo) -> Vec<SaveVideoEvent> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut collected = Vec::new();
+        while Instant::now() < deadline {
+            let batch = save.poll(false);
+            let done = batch.iter().any(|ev| {
+                matches!(
+                    ev,
+                    SaveVideoEvent::Saved { .. }
+                        | SaveVideoEvent::Failed { .. }
+                        | SaveVideoEvent::Canceled { .. }
+                )
+            });
+            collected.extend(batch);
+            if done {
+                return collected;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for SaveVideo terminal event: {collected:?}");
+    }
+
+    #[test]
+    fn pinned_replay_copies_verified_media_and_releases_pin_on_dismiss() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let (cache, _cached_path, wav) = seed_cached_wav(root.path(), url);
+
+        let mut save = SessionSaveVideo::new(None, Arc::new(|| {}));
+        save.set_replay_cache(Some(cache.clone()));
+
+        let pinned = cache.pin_for_verification(url, None).unwrap().unwrap();
+        assert_eq!(cache.stats().unwrap().pinned_count, 1);
+
+        let job_id = match save.prepare_with_pinned(
+            PrepareInput {
+                original_url: url.to_owned(),
+                requested_title: Some("Verified Clip".to_owned()),
+                current_title: None,
+                history_title: None,
+                format_selector: None,
+                private_at_start: false,
+                is_live: false,
+                yt_dlp_available: false,
+                acquired_replay: None,
+            },
+            Some(pinned),
+        ) {
+            SaveVideoActionResult::Prepared {
+                job_id,
+                from_cache: true,
+                required_extension,
+                ..
+            } => {
+                assert_eq!(required_extension, "wav");
+                job_id
+            }
+            other => panic!("expected Prepared from_cache=true, got {other:?}"),
+        };
+        assert_eq!(cache.stats().unwrap().pinned_count, 1);
+
+        // Dismissing releases the held pin cleanly.
+        let (res, events) = save.dismiss_picker(job_id, None);
+        assert_eq!(res, SaveVideoActionResult::Done {});
+        assert!(matches!(
+            events.as_slice(),
+            [SaveVideoEvent::Dismissed { .. }]
+        ));
+        assert_eq!(cache.stats().unwrap().pinned_count, 0);
+
+        // Confirming destination verifies off-lock and copies exact bytes.
+        let pinned2 = cache.pin_for_verification(url, None).unwrap().unwrap();
+        let job_id2 = match save.prepare_with_pinned(
+            PrepareInput {
+                original_url: url.to_owned(),
+                requested_title: Some("Verified Clip".to_owned()),
+                current_title: None,
+                history_title: None,
+                format_selector: None,
+                private_at_start: false,
+                is_live: false,
+                yt_dlp_available: false,
+                acquired_replay: None,
+            },
+            Some(pinned2),
+        ) {
+            SaveVideoActionResult::Prepared { job_id, .. } => job_id,
+            other => panic!("expected Prepared, got {other:?}"),
+        };
+        let dest = root.path().join("Verified Clip.wav");
+        let (start_res, _) =
+            save.confirm_destination(job_id2, dest.to_string_lossy().into_owned(), None);
+        assert!(matches!(start_res, SaveVideoActionResult::Started { .. }));
+
+        let events = wait_terminal_events(&mut save);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, SaveVideoEvent::Saved { .. })),
+            "expected Saved event, got {events:?}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), wav);
+        assert_eq!(cache.stats().unwrap().pinned_count, 0);
+    }
+
+    #[test]
+    fn pinned_replay_defers_sha256_to_copy_worker_and_rejects_tamper_without_writing_dest() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let (cache, cached_path, _wav) = seed_cached_wav(root.path(), url);
+
+        let pinned = cache.pin_for_verification(url, None).unwrap().unwrap();
+        // Tamper payload bytes while preserving exact length and mtime.
+        let meta = fs::metadata(&cached_path).unwrap();
+        let mtime = meta.modified().unwrap();
+        {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&cached_path)
+                .unwrap();
+            let offset = meta.len() / 2;
+            let mut b = [0u8; 1];
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.read_exact(&mut b).unwrap();
+            b[0] ^= 0xFF;
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&b).unwrap();
+            file.flush().unwrap();
+            file.set_modified(mtime).unwrap();
+        }
+
+        let mut save = SessionSaveVideo::new(None, Arc::new(|| {}));
+        save.set_replay_cache(Some(cache.clone()));
+
+        // Prepare must succeed in O(1) without synchronous SHA-256 on caller thread.
+        let job_id = match save.prepare_with_pinned(
+            PrepareInput {
+                original_url: url.to_owned(),
+                requested_title: Some("Tampered Clip".to_owned()),
+                current_title: None,
+                history_title: None,
+                format_selector: None,
+                private_at_start: false,
+                is_live: false,
+                yt_dlp_available: false,
+                acquired_replay: None,
+            },
+            Some(pinned),
+        ) {
+            SaveVideoActionResult::Prepared {
+                job_id,
+                from_cache: true,
+                ..
+            } => job_id,
+            other => panic!("expected O(1) Prepared, got {other:?}"),
+        };
+
+        let dest = root.path().join("Tampered Clip.wav");
+        let (start_res, _) =
+            save.confirm_destination(job_id, dest.to_string_lossy().into_owned(), None);
+        assert!(matches!(start_res, SaveVideoActionResult::Started { .. }));
+
+        let events = wait_terminal_events(&mut save);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, SaveVideoEvent::Failed { .. })),
+            "expected off-lock verification to fail tampered copy, got {events:?}"
+        );
+        assert!(!dest.exists(), "tampered bytes must never be exported");
+        assert_eq!(cache.stats().unwrap().pinned_count, 0);
+    }
 }

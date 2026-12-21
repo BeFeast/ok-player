@@ -55,10 +55,20 @@ okp_linux_namespaced_media_soname() {
 # declares them as Depends and the portability launch gate proves
 # resolvability on both supported distro eras. The directly linked VA clients
 # are required even when no usable VA device or driver is present; mpv can then
-# take its existing software-decode fallback.
+# take its existing software-decode fallback. The AppImage covers hosts that
+# lack libjack or the VA clients with host fallbacks outside this closure
+# (okp_linux_appimage_host_fallback_unit below, #1227).
+# Optional X11 extensions (libXpresent, libXss, libXv), libxcb-shape,
+# libwebpmux, libwayland-cursor, and libdecor are not guaranteed on a stock
+# Ubuntu 24.04 desktop with GTK4/libadwaita (#1163), so keep them out of the
+# host platform list and bundle them alongside libmpv with $ORIGIN RUNPATH.
 okp_is_linux_platform_runtime() {
   okp_is_linux_glibc_runtime "$1" && return 0
   case "$1" in
+    libXpresent.so.* | libXss.so.* | libXv.so.* | libxcb-shape.so.* | \
+      libwebpmux.so.* | libwayland-cursor.so.* | libdecor-0.so.*)
+      return 1
+      ;;
     libcrypt.so.* | libgcc_s.so.* | libGL.so.* | libEGL.so.* | libGLX.so.* | \
       libGLdispatch.so.* | libOpenGL.so.* | libdrm.so.* | libgbm.so.* | \
       libvulkan.so.* | libglib-2.0.so.* | libgobject-2.0.so.* | \
@@ -81,6 +91,77 @@ okp_is_linux_platform_runtime() {
       return 1
       ;;
   esac
+}
+
+# AppImage-only host fallbacks (#1227). The bundled FFmpeg and libmpv link the
+# JACK client and the VA-API client family directly, so a host without them
+# cannot even start the player: a clean Ubuntu 24.04 desktop has neither
+# libjack nor libva, and Ubuntu 26.04 ships libva without libva-wayland. The
+# .deb declares them as Depends; the AppImage has no dependency resolver, so it
+# carries builder copies of exactly these SONAMEs in usr/bin/host-fallback/,
+# one directory per unit. They are not part of the bundled closure: AppRun adds
+# a unit to the library path only when the host cannot resolve one of its
+# SONAMEs, so a host copy - and with it the host VA driver ABI (#809) and the
+# host JACK server protocol - always wins. libva, libva-drm and libva-x11 form
+# one unit because they share one driver loader and must come from one release;
+# libva-wayland is its own unit so a host that has libva but lacks only
+# libva-wayland keeps its own libva and drivers.
+okp_linux_appimage_host_fallback_unit() {
+  case "${1:?okp_linux_appimage_host_fallback_unit requires a SONAME}" in
+    libjack.so.0) printf 'jack\n' ;;
+    libva.so.2 | libva-drm.so.2 | libva-x11.so.2) printf 'va\n' ;;
+    libva-wayland.so.2) printf 'va-wayland\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+# Refuse a host fallback directory that carries anything but whole policy units.
+okp_verify_linux_appimage_host_fallbacks() {
+  local root="${1:?okp_verify_linux_appimage_host_fallbacks requires a directory}"
+  local manifest="$root/host-fallback.sha256" checksum file_name extra soname unit expected
+  local -A listed=()
+  [[ -f "$manifest" ]] || {
+    echo "Host fallback manifest is missing: $manifest" >&2
+    return 1
+  }
+  (cd "$root" && sha256sum --check --quiet host-fallback.sha256) >/dev/null || {
+    echo "Host fallback files do not match their manifest" >&2
+    return 1
+  }
+  while read -r checksum file_name extra; do
+    [[ "$checksum" =~ ^[0-9a-f]{64}$ && -n "$file_name" && -z "${extra:-}" ]] || {
+      echo "Host fallback manifest contains a malformed entry" >&2
+      return 1
+    }
+    file_name="${file_name#\*}"
+    unit="${file_name%%/*}"
+    soname="${file_name#*/}"
+    expected="$(okp_linux_appimage_host_fallback_unit "$soname")" || {
+      echo "Host fallback carries a library outside the policy: $file_name" >&2
+      return 1
+    }
+    [[ "$unit" == "$expected" && "$soname" != */* ]] || {
+      echo "Host fallback $soname belongs in unit $expected, not $file_name" >&2
+      return 1
+    }
+    listed[$file_name]=1
+  done <"$manifest"
+  local object
+  for object in "$root"/*/*; do
+    [[ -e "$object" || -L "$object" ]] || continue
+    [[ -n "${listed[${object#"$root"/}]+present}" ]] || {
+      echo "Host fallback file is not in the manifest: ${object#"$root"/}" >&2
+      return 1
+    }
+  done
+  if [[ -d "$root/va" ]]; then
+    for soname in libva.so.2 libva-drm.so.2 libva-x11.so.2; do
+      [[ -n "${listed[va/$soname]+present}" ]] || {
+        echo "Host fallback unit va is incomplete: no $soname" >&2
+        return 1
+      }
+    done
+  fi
 }
 
 okp_verify_linux_bundled_runtime_manifest() {

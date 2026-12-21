@@ -10,6 +10,94 @@ pub enum PlaybackFailureKind {
     MissingCodec,
     Renderer,
     Application,
+    /// YouTube needs the player's own YouTube sign-in (#1117): the card
+    /// offers "Sign in to YouTube".
+    SignInRequired,
+}
+
+impl PlaybackFailureKind {
+    /// Stable kebab-case identifier emitted in machine-readable `okp-decoder:`
+    /// log markers.
+    #[must_use]
+    pub const fn as_marker_str(self) -> &'static str {
+        match self {
+            Self::MissingCodec => "missing-codec",
+            Self::Renderer => "renderer",
+            Self::Application => "application",
+            Self::SignInRequired => "sign-in-required",
+        }
+    }
+}
+
+/// Stable line prefixes emitted on stderr by desktop shells for machine-readable
+/// decoder diagnostic observation (e.g. the no-DRI Flatpak smoke gate).
+pub const DECODER_NOTICE_MARKER_PREFIX: &str = "okp-decoder: notice";
+pub const DECODER_FATAL_MARKER_PREFIX: &str = "okp-decoder: fatal";
+
+/// Where a fatal decoder verdict originated once libmpv confirmed the source
+/// failed or ended without playing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecoderFatalOrigin {
+    EndFileError(i32),
+    EndFileEof,
+}
+
+/// Counts of machine-readable `okp-decoder:` markers observed in a session log.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct DecoderMarkerCounts {
+    pub notice: u64,
+    pub fatal: u64,
+}
+
+/// Format the stable stderr marker for a non-fatal runtime decoder notice.
+#[must_use]
+pub fn format_decoder_notice_marker(diagnostic: &PlaybackFailureDiagnostic) -> String {
+    format!(
+        "{DECODER_NOTICE_MARKER_PREFIX} kind={}",
+        diagnostic.kind.as_marker_str()
+    )
+}
+
+/// Format the stable stderr marker for a fatal, libmpv-confirmed decoder verdict.
+#[must_use]
+pub fn format_decoder_fatal_marker(
+    origin: DecoderFatalOrigin,
+    diagnostic: &PlaybackFailureDiagnostic,
+) -> String {
+    let kind = diagnostic.kind.as_marker_str();
+    match origin {
+        DecoderFatalOrigin::EndFileError(error) => {
+            format!("{DECODER_FATAL_MARKER_PREFIX} source=endfile-error error={error} kind={kind}")
+        }
+        DecoderFatalOrigin::EndFileEof => {
+            format!("{DECODER_FATAL_MARKER_PREFIX} source=endfile-eof kind={kind}")
+        }
+    }
+}
+
+/// Parse a captured stderr/session log and count machine-readable `okp-decoder:`
+/// notice and fatal markers. Only lines starting with the exact prefix (after
+/// optional leading whitespace) and followed by whitespace or end-of-line count,
+/// so free-text mentions mid-line never match.
+#[must_use]
+pub fn parse_decoder_markers(log: &str) -> DecoderMarkerCounts {
+    let mut counts = DecoderMarkerCounts::default();
+    for line in log.lines() {
+        let trimmed = line.trim_start();
+        if matches_marker_prefix(trimmed, DECODER_NOTICE_MARKER_PREFIX) {
+            counts.notice += 1;
+        } else if matches_marker_prefix(trimmed, DECODER_FATAL_MARKER_PREFIX) {
+            counts.fatal += 1;
+        }
+    }
+    counts
+}
+
+fn matches_marker_prefix(line: &str, prefix: &str) -> bool {
+    let Some(rest) = line.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +122,16 @@ impl PlaybackFailureDiagnostic {
             kind: PlaybackFailureKind::Application,
             title: "Playback failed".to_owned(),
             message: "OK Player could not open this source. You can retry or choose another."
+                .to_owned(),
+            detail: detail.into(),
+        }
+    }
+
+    pub fn software_renderer_unavailable(detail: impl Into<String>) -> Self {
+        Self {
+            kind: PlaybackFailureKind::Renderer,
+            title: "Graphics access unavailable".to_owned(),
+            message: "OK Player could not use its software video renderer. Check GPU/DRI access and restart the player."
                 .to_owned(),
             detail: detail.into(),
         }
@@ -133,6 +231,33 @@ pub fn diagnose_mpv_runtime(
 /// module so shells never parse libmpv log text.
 pub fn is_mpv_codec_failure(message: &str) -> bool {
     is_runtime_codec_failure(&message.to_ascii_lowercase())
+}
+
+/// The HTTP status a stream host refused libmpv with (403, 410 or 429), read
+/// from the log lines libmpv reported for the source. A resolved stream that a
+/// host refuses this way is worth resolving again; any other failure is not.
+#[must_use]
+pub fn mpv_stream_refusal(engine_messages: &[String]) -> Option<u16> {
+    engine_messages.iter().find_map(|message| {
+        let message = message.to_ascii_lowercase();
+        let (_, rest) = message.split_once("http error ")?;
+        let status: u16 = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?;
+        matches!(status, 403 | 410 | 429).then_some(status)
+    })
+}
+
+/// libmpv could not open an external file it was given with the source, such
+/// as the separate audio stream of a resolved page. The source itself goes on
+/// playing without it, so no `EndFile` reports this.
+#[must_use]
+pub fn is_mpv_external_file_failure(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("can not open external file")
 }
 
 /// libmpv probes hardware decoders before falling back to software, and a
@@ -242,6 +367,40 @@ fn is_renderer_failure(message: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_stream_refusal_is_read_from_the_libmpv_log() {
+        assert_eq!(
+            mpv_stream_refusal(&messages(&["ffmpeg: https: HTTP error 403 Forbidden"])),
+            Some(403)
+        );
+        assert_eq!(
+            mpv_stream_refusal(&messages(&[
+                "vd: x",
+                "ffmpeg: https: HTTP error 429 Too Many Requests"
+            ])),
+            Some(429)
+        );
+        assert_eq!(
+            mpv_stream_refusal(&messages(&["stream: HTTP error 410 Gone"])),
+            Some(410)
+        );
+        assert_eq!(
+            mpv_stream_refusal(&messages(&["stream: HTTP error 404"])),
+            None
+        );
+        assert_eq!(mpv_stream_refusal(&messages(&["Loading failed."])), None);
+    }
+
+    #[test]
+    fn an_external_file_failure_is_recognised() {
+        assert!(is_mpv_external_file_failure(
+            "cplayer: Can not open external file https://example.invalid/videoplayback?itag=251."
+        ));
+        assert!(!is_mpv_external_file_failure(
+            "cplayer: Setting option 'audio-files-append'"
+        ));
+    }
     use super::*;
 
     fn messages(values: &[&str]) -> Vec<String> {
@@ -419,6 +578,56 @@ mod tests {
         assert_eq!(
             diagnostic.detail,
             "libmpv software render context initialization failed"
+        );
+    }
+
+    #[test]
+    fn decoder_markers_format_and_parse_notices_and_fatals() {
+        let notice = diagnose_mpv_runtime(
+            &messages(&["vd: Failed to initialize a decoder for codec h264"]),
+            CodecEnvironment::Flatpak,
+        )
+        .expect("runtime codec warning");
+        let notice_line = format_decoder_notice_marker(&notice);
+        assert_eq!(notice_line, "okp-decoder: notice kind=missing-codec");
+
+        let eof_fatal = diagnose_mpv_eof(
+            &messages(&["vd: Failed to initialize a decoder for codec h264"]),
+            CodecEnvironment::Flatpak,
+        )
+        .expect("eof codec failure");
+        let eof_line = format_decoder_fatal_marker(DecoderFatalOrigin::EndFileEof, &eof_fatal);
+        assert_eq!(
+            eof_line,
+            "okp-decoder: fatal source=endfile-eof kind=missing-codec"
+        );
+
+        let err_fatal = diagnose_mpv_failure(
+            -13,
+            &messages(&["[ffmpeg/video] Decoder not found for codec hevc"]),
+            CodecEnvironment::Flatpak,
+        );
+        let err_line =
+            format_decoder_fatal_marker(DecoderFatalOrigin::EndFileError(-13), &err_fatal);
+        assert_eq!(
+            err_line,
+            "okp-decoder: fatal source=endfile-error error=-13 kind=missing-codec"
+        );
+
+        let log = format!(
+            "Renderer policy: mode=software-no-dri\n\
+             {notice_line}\n\
+             unrelated line mentioning okp-decoder: fatal source=endfile-eof\n\
+             okp-decoder: notice_extra_not_a_marker\n\
+             {eof_line}\n\
+             {err_line}\n"
+        );
+        assert_eq!(
+            parse_decoder_markers(&log),
+            DecoderMarkerCounts {
+                notice: 1,
+                fatal: 2,
+            }
         );
     }
 }

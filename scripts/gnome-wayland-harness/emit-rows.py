@@ -22,7 +22,7 @@ AUTOMATABLE = [
     "desktop-portal",
     "wayland-compositor-fullscreen",
     "wayland-double-click-fullscreen",
-    "wayland-always-on-top-unavailable",
+    "wayland-always-on-top-menu",
     "keyboard-focus-navigation",
 ]
 

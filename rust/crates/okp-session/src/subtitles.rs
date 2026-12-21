@@ -51,6 +51,22 @@ impl From<SubtitleCueStep> for SubtitleCueDirection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubtitleAction {
+    /// Register a downloaded sidecar without changing either selected track.
+    PreloadJellyfin {
+        path: String,
+        language: String,
+        source_generation: u64,
+    },
+    /// Replay a recent line. Temporarily show captions when the primary is Off.
+    ReplayDialogue {},
+    /// Show the second track only when paused or replaying. Session-only.
+    SecondaryOnPause { enabled: bool },
+    /// Mark A at the live position, or fit A and B and return a new plain SRT.
+    DriftAnchor {
+        cue_index: u64,
+        context: SubtitleCueContext,
+        first: bool,
+    },
     /// Select or turn off (`id: null`) the secondary subtitle track (`secondary-sid`).
     SelectSecondary {
         #[serde(default)]
@@ -78,6 +94,13 @@ pub enum SubtitleAction {
         start_seconds: f64,
         context: SubtitleCueContext,
     },
+    /// Align a result of the latest search to the current playhead without seeking.
+    SyncCue {
+        cue_index: u64,
+        context: SubtitleCueContext,
+    },
+    /// Restore the delay before the most recent alignment on this track.
+    UndoCueSync { context: SubtitleCueContext },
     /// Cycle the curated text appearance preset (`Default` → `Bold` → `Classic` → `Contrast`).
     CycleStyle {},
     /// Attempt Scribe generation; returns the truthful reserved capability message.
@@ -90,6 +113,9 @@ pub enum SubtitleAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubtitleActionResult {
+    RetimedSrt {
+        text: String,
+    },
     Done {
         message: String,
         settings: Box<SubtitleSettingsView>,
@@ -171,6 +197,8 @@ pub struct SubtitleSettingsView {
     pub secondary_label: String,
     pub primary_tracks: Vec<TrackChoice>,
     pub can_offer_secondary: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secondary_on_pause: bool,
     pub secondary_tracks: Vec<SecondaryTrackChoice>,
     /// Per-file subtitle delay.
     pub delay: SubtitleValue,
@@ -203,6 +231,91 @@ pub struct SubtitleCueContext {
     pub track_id: i64,
 }
 
+/// Only the bounded search hits are needed to sync. Avoid reading the file
+/// again at the instant the user hears a line, or trusting a shell timestamp.
+pub(crate) struct CueSync {
+    context: SubtitleCueContext,
+    path: PathBuf,
+    hits: Vec<(u64, f64)>,
+    revision: Option<u64>,
+    first_anchor: Option<subtitle_search::DialogueAnchor>,
+    /// Previous and applied delays. A later manual edit takes precedence.
+    pub(crate) undo: Option<(f64, f64)>,
+}
+
+impl CueSync {
+    pub(crate) fn drift_anchor(
+        &mut self,
+        cue_index: u64,
+        position: Option<f64>,
+        first: bool,
+    ) -> Result<Option<String>, String> {
+        if !self
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
+        {
+            return Err("Drift correction needs an external SubRip (.srt) file.".to_owned());
+        }
+        let cue = self
+            .hits
+            .iter()
+            .find(|(id, _)| *id == cue_index)
+            .map(|(_, start)| *start)
+            .ok_or("Search again to select a current subtitle line.")?;
+        let movie = position.ok_or("Playback position is unavailable.")?;
+        subtitle_search::delay_for_cue_at_position(cue, movie)
+            .ok_or("Choose a line within ten minutes of the current position.")?;
+        let (index, revision) = load_with_revision(&self.path)?;
+        if self.revision != Some(revision) {
+            self.first_anchor = None;
+            return Err("Subtitle text changed. Search again and mark A.".to_owned());
+        }
+        let anchor = subtitle_search::DialogueAnchor { cue, movie };
+        if first {
+            self.first_anchor = Some(anchor);
+            return Ok(None);
+        }
+        let start = self
+            .first_anchor
+            .ok_or("Mark A on the first line before setting B.")?;
+        subtitle_search::retime_srt(&index, start, anchor)
+            .map(Some)
+            .map_err(str::to_owned)
+    }
+
+    pub(crate) fn is_current(
+        &self,
+        context: SubtitleCueContext,
+        tracks: &TrackState,
+        snapshot: &SessionSnapshot,
+        source_generation: u64,
+    ) -> bool {
+        context == self.context
+            && context.source_generation == source_generation
+            && matches!(snapshot.status, Status::Playing | Status::Paused)
+            && primary_track_id(tracks, snapshot) == Some(context.track_id)
+            && searchable_path(tracks, snapshot).as_ref() == Some(&self.path)
+    }
+
+    pub(crate) fn delay_for_hit(
+        &self,
+        cue_index: u64,
+        position: Option<f64>,
+    ) -> Result<f64, &'static str> {
+        let (_, start) = self
+            .hits
+            .iter()
+            .find(|(index, _)| *index == cue_index)
+            .ok_or("Search again to select a current subtitle line.")?;
+        let position = position
+            .filter(|time| time.is_finite() && *time >= 0.0)
+            .ok_or("Playback position is unavailable.")?;
+        subtitle_search::delay_for_cue_at_position(*start, position)
+            .ok_or("This line is more than 10 minutes from the current position.")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubtitleSearchView {
@@ -218,6 +331,7 @@ pub(crate) fn project_settings_view(
     tracks: &TrackState,
     snapshot: &SessionSnapshot,
     private_session: bool,
+    secondary_on_pause: bool,
 ) -> SubtitleSettingsView {
     let default_scale = store.map_or(subtitle_style::DEFAULT_SCALE, SettingsStore::subtitle_scale);
     let position = store.map_or(
@@ -344,6 +458,7 @@ pub(crate) fn project_settings_view(
         secondary_label,
         primary_tracks,
         can_offer_secondary,
+        secondary_on_pause,
         secondary_tracks,
         delay: tracks_view.subtitle_delay,
         live_scale: tracks_view.subtitle_scale,
@@ -382,6 +497,11 @@ pub(crate) fn resolve_search_source(
 }
 
 pub(crate) fn load_cue_index(path: &Path) -> Result<SubtitleCueIndex, String> {
+    load_with_revision(path).map(|(index, _)| index)
+}
+
+fn load_with_revision(path: &Path) -> Result<(SubtitleCueIndex, u64), String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
     let metadata = fs::metadata(path).map_err(|_| "Could not read subtitle file".to_owned())?;
     if !metadata.is_file() {
         return Err("Could not read subtitle file".to_owned());
@@ -405,7 +525,10 @@ pub(crate) fn load_cue_index(path: &Path) -> Result<SubtitleCueIndex, String> {
     if index.is_empty() {
         return Err("No searchable subtitle cues".to_owned());
     }
-    Ok(index)
+    // Local stale-result token. It is never persisted or used as a file identity.
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    Ok((index, hasher.finish()))
 }
 
 pub(crate) fn search_cues(
@@ -414,18 +537,39 @@ pub(crate) fn search_cues(
     source_generation: u64,
     query: &str,
     limit: Option<u32>,
+    cue_sync: &mut Option<CueSync>,
 ) -> SubtitleSearchView {
     let secondary_id = tracks.effective_secondary_subtitle_id(snapshot);
     let source = resolve_search_source(tracks, snapshot, secondary_id);
     let primary_id = primary_track_id(tracks, snapshot);
     let (SubtitleSearchSource::Available(path), Some(track_id)) = (&source, primary_id) else {
+        *cue_sync = None;
         return SubtitleSearchView {
             available: false,
             status: source.message().to_owned(),
             matches: Vec::new(),
         };
     };
-    let index = match load_cue_index(path) {
+    let context = SubtitleCueContext {
+        source_generation,
+        track_id,
+    };
+    if cue_sync
+        .as_ref()
+        .is_some_and(|sync| sync.context != context || sync.path != *path)
+    {
+        *cue_sync = None;
+    }
+    let sync = cue_sync.get_or_insert_with(|| CueSync {
+        context,
+        path: path.clone(),
+        hits: Vec::new(),
+        revision: None,
+        first_anchor: None,
+        undo: None,
+    });
+    sync.hits.clear();
+    let (index, revision) = match load_with_revision(path) {
         Ok(index) => index,
         Err(status) => {
             return SubtitleSearchView {
@@ -435,6 +579,9 @@ pub(crate) fn search_cues(
             };
         }
     };
+    if sync.revision.replace(revision) != Some(revision) {
+        sync.first_anchor = None;
+    }
     if query.trim().is_empty() {
         return SubtitleSearchView {
             available: true,
@@ -451,15 +598,14 @@ pub(crate) fn search_cues(
         .into_iter()
         .map(|hit| SubtitleCueMatchView {
             cue_index: hit.cue_index as u64,
-            context: SubtitleCueContext {
-                source_generation,
-                track_id,
-            },
+            context,
             start_seconds: hit.start_seconds,
             timestamp_label: time_code::format(hit.start_seconds),
             text: hit.text,
         })
         .collect();
+    sync.hits
+        .extend(matches.iter().map(|hit| (hit.cue_index, hit.start_seconds)));
     let status = if matches.is_empty() {
         "No matching cues".to_owned()
     } else if matches.len() == 1 {
@@ -538,7 +684,6 @@ pub(crate) fn primary_preset_applicability(
     subtitle_tracks::primary_preset_applicability(items, secondary_id)
 }
 
-#[allow(dead_code)]
 pub(crate) fn searchable_path(tracks: &TrackState, snapshot: &SessionSnapshot) -> Option<PathBuf> {
     let secondary_id = tracks.effective_secondary_subtitle_id(snapshot);
     match resolve_search_source(tracks, snapshot, secondary_id) {

@@ -112,8 +112,8 @@ const UP_NEXT_ROW_CLASSES: &[&str] = &[
 /// Marks a list view row whose drop target is already installed (rows are recycled).
 const WIRED_ROW_NAME: &str = "okp-up-next-row";
 
-/// Project the shared queue into Up Next rows: the pinned now-playing card, then the
-/// section heading and one row per item, or the "Add files" affordance of a short queue.
+/// Project the shared queue into Up Next rows: the section heading and one row per item,
+/// or, for a single item with no list, the pinned now-playing card and "Add files".
 pub(crate) fn up_next_entries(snapshot: &SidePanelSnapshot) -> Vec<UpNextEntry> {
     let current_index = snapshot.queue_current.or_else(|| {
         snapshot.playlist.iter().position(|item| {
@@ -123,17 +123,25 @@ pub(crate) fn up_next_entries(snapshot: &SidePanelSnapshot) -> Vec<UpNextEntry> 
             )
         })
     });
-    let queue = QueueView::project(
-        &snapshot.playlist,
-        current_index,
-        snapshot.queue_next,
-        snapshot.current_title.as_deref(),
-        false,
-    );
+    let queue = snapshot.titled_queue.clone().unwrap_or_else(|| {
+        QueueView::project(
+            &snapshot.playlist,
+            current_index,
+            snapshot.queue_next,
+            snapshot.current_title.as_deref(),
+            false,
+        )
+    });
     let mut entries = Vec::with_capacity(queue.rows.len() + 2);
-    let pinned = queue
-        .current_index
-        .or_else(|| (queue.heading.is_none() && !queue.rows.is_empty()).then_some(0));
+    // The card says what is playing where there is no list to say it: a queue of one. A
+    // list names the playing item once, by its own row with the NOW badge, however long it
+    // is (a card above it would repeat the first row); the drawer scrolls that row into
+    // view when it opens, as a music queue does.
+    let pinned = if queue.heading.is_none() && !queue.rows.is_empty() {
+        Some(queue.current_index.unwrap_or(0))
+    } else {
+        None
+    };
     if let Some(index) = pinned {
         entries.push(UpNextEntry::Pinned {
             item: snapshot.playlist[index].clone(),
@@ -511,7 +519,7 @@ fn connect_row_drop_target(
 /// (source icon + ellipsizing title) without the reorder / remove controls, so the lone
 /// entry of a short queue reads as a calm pinned card instead of a row of greyed controls.
 fn now_playing_pinned_content(item: &PlaylistItem, entry: &QueueRow) -> gtk::Box {
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row_box.set_hexpand(true);
 
     let thumbnail = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -529,12 +537,14 @@ fn now_playing_pinned_content(item: &PlaylistItem, entry: &QueueRow) -> gtk::Box
     let labels = gtk::Box::new(gtk::Orientation::Vertical, 1);
     labels.set_hexpand(true);
     labels.set_valign(gtk::Align::Center);
-    let title = gtk::Label::new(Some(&entry.title));
+    let title = gtk::Label::new(Some(okp_core::shell_layout::presentation_title(
+        &entry.title,
+    )));
     title.add_css_class("okp-now-playing-title");
     title.set_xalign(0.0);
     title.set_hexpand(true);
     title.set_ellipsize(pango::EllipsizeMode::End);
-    let state = gtk::Label::new(Some("NOW PLAYING"));
+    let state = gtk::Label::new(Some("Now playing"));
     state.add_css_class("okp-now-playing-state");
     state.set_xalign(0.0);
     labels.append(&title);
@@ -546,7 +556,7 @@ fn now_playing_pinned_content(item: &PlaylistItem, entry: &QueueRow) -> gtk::Box
 }
 
 fn heading_content(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
+    let label = gtk::Label::new(Some(&okp_core::shell_layout::sentence_case(text)));
     label.add_css_class("okp-panel-heading");
     label.set_xalign(0.0);
     label.set_hexpand(true);
@@ -556,7 +566,7 @@ fn heading_content(text: &str) -> gtk::Label {
 /// The "Add files to queue" affordance of the short-queue state. Activation is dispatched
 /// through [`SidePanelAction::AddFiles`] by the list's activate handler.
 fn add_files_content() -> gtk::Box {
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row_box.set_hexpand(true);
 
     let icon = gtk::Image::from_icon_name("okp-list-add-symbolic");
@@ -587,7 +597,7 @@ fn playlist_row_content(
     let is_next = entry.state == QueueRowState::Next;
     let is_behind = entry.state == QueueRowState::Behind;
 
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row_box.set_hexpand(true);
 
     // A fixed-width lane keeps the now/next badge or queue number in a single
@@ -600,9 +610,9 @@ fn playlist_row_content(
     lane.set_halign(gtk::Align::Start);
     lane.set_valign(gtk::Align::Center);
     if is_current {
-        lane.append(&now_playing_badge("NOW"));
+        lane.append(&now_playing_badge("Now"));
     } else if is_next {
-        lane.append(&up_next_badge("NEXT"));
+        lane.append(&up_next_badge("Next"));
     } else if is_behind {
         let watched = gtk::Image::from_icon_name("okp-object-select-symbolic");
         watched.add_css_class("okp-up-next-watched-icon");
@@ -620,7 +630,10 @@ fn playlist_row_content(
 
     let icon = playlist_row_icon(item);
 
-    let title = gtk::Label::new(Some(&entry.title));
+    // The title as the top strip names it: a file is not introduced by its extension.
+    let title = gtk::Label::new(Some(okp_core::shell_layout::presentation_title(
+        &entry.title,
+    )));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
     title.set_hexpand(true);
@@ -723,6 +736,10 @@ pub(crate) fn playlist_actions_popover(
     content.append(&clear_queue);
 
     let popover = gtk::Popover::new();
+    popover.add_css_class("okp-track-popover");
+    crate::controls::sync_popover_theme(&popover);
+    let theme_popover = popover.clone();
+    popover.connect_map(move |_| crate::controls::sync_popover_theme(&theme_popover));
     popover.set_has_arrow(false);
     popover.set_child(Some(&content));
     popover

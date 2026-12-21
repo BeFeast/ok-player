@@ -4,6 +4,12 @@
   "version": "1.0.0",
   "description": "Open a video link, video source, or page in the installed OK Player.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuFmE+pL9RrdQE0ZZVkQkmoHs1CAVRfAj5xoGOYd+WHPEmGTXaz7GhfLBRDEVoSnfswkc4UyCBAPzRmtVDn9OhOBLJPSFc/BD92+ibXkzreEzPBOjrHbLyIcWbwCVaGPXNZ8MatLLgV65WrJ8TzEHkgYOTgHDFeXkcSa1OTLfIJUMowCHt3Zrk75bd4om1aZiIzbOoePqthwGkjN0H3Av7GPC6YJlBsxtSNjnifqDnFbpxzWBnf1QzUrt4d8MA14su/qJPN+qLAnR9tncp10xg+7snmnesC6w21n3swKnBbXENc1YqvWBaOWX3miM1rkA9Tg98cs2wr8grhGgpE3NYQIDAQAB",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "activeTab",
     "contextMenus",
@@ -14,6 +20,10 @@
     "type": "module"
   },
   "action": {
-    "default_title": "Open current page in OK Player"
+    "default_title": "Open current page in OK Player",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
   }
 }

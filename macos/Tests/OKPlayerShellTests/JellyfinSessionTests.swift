@@ -1,0 +1,365 @@
+import XCTest
+@testable import OKPlayerShell
+
+private final class MemorySignIn: JellyfinSessionStore {
+    var session: JellyfinSavedSession?
+    var locked = false
+    var denied = false
+    var reads = 0
+    var saves = 0
+    var removals = 0
+
+    init(_ session: JellyfinSavedSession? = nil) { self.session = session }
+
+    func read(_ completion: @escaping (Result<JellyfinSavedSession?, Error>) -> Void) {
+        reads += 1
+        if denied { completion(.failure(JellyfinStoreError.denied)) }
+        else if locked { completion(.failure(JellyfinStoreError.locked)) }
+        else { completion(.success(session)) }
+    }
+
+    func save(_ session: JellyfinSavedSession, completion: @escaping (Bool) -> Void) {
+        saves += 1
+        if !locked { self.session = session }
+        completion(!locked)
+    }
+
+    func forget(_ completion: @escaping (Bool) -> Void) {
+        removals += 1
+        session = nil
+        completion(true)
+    }
+}
+
+final class JellyfinSessionTests: XCTestCase {
+    private let saved = JellyfinSavedSession(server: "https://video.example.org/base", credential: "opaque-grant")
+
+    func testRelaunchUsesSavedServerAndGrantBeforeVisibilityAndHome() throws {
+        let store = MemorySignIn()
+        var actions: [String] = []
+        func launch() -> JellyfinLibrary {
+            let library = JellyfinLibrary { [saved] request, reply in
+                let action = request["action"] as? String ?? ""
+                actions.append(action)
+                if action != "login" { XCTAssertNil(request["password"]); XCTAssertNil(request["username"]) }
+                if action != "restore" { XCTAssertNil(request["credential"]) }
+                switch action {
+                case "login":
+                    XCTAssertEqual(request["password"] as? String, "fixture-password")
+                    reply(JellyfinReply(user: "Viewer"))
+                case "credential": reply(JellyfinReply(server: saved.server, credential: saved.credential))
+                case "restore":
+                    XCTAssertEqual(request["server"] as? String, saved.server)
+                    XCTAssertEqual(request["credential"] as? String, saved.credential)
+                    reply(JellyfinReply(user: "Viewer"))
+                case "visibility":
+                    XCTAssertEqual(request["libraries"] as? Bool, true)
+                    XCTAssertEqual(request["show_adult"] as? Bool, false)
+                    XCTAssertEqual(request["private_libraries"] as? [String], ["hidden"])
+                    reply(JellyfinReply())
+                case "resume", "recent": reply(JellyfinReply(items: []))
+                case "logout": break // Local sign-out must work offline.
+                default: XCTFail("Unexpected action: \(action)")
+                }
+            }
+            library.lanRoute = { ["server": "https://fallback.example.org"] }
+            library.useConfiguredServerIfEmpty()
+            library.privateLibraries = { ["hidden"] }
+            library.configureSignInStore(store)
+            return library
+        }
+        let first = launch()
+        XCTAssertTrue(actions.isEmpty)
+        first.server = saved.server + "/"
+        first.username = "Viewer"
+        first.connect(password: "fixture-password")
+        XCTAssertEqual(actions, ["login", "visibility", "credential", "resume", "recent"])
+        let record = try JSONEncoder().encode(XCTUnwrap(store.session))
+        XCTAssertFalse(String(decoding: record, as: UTF8.self).contains("fixture-password"))
+        actions.removeAll()
+        let updated = launch()
+        XCTAssertEqual(actions, ["restore", "visibility", "resume", "recent"])
+        XCTAssertEqual(updated.user, "Viewer")
+        XCTAssertEqual(updated.server, saved.server)
+        XCTAssertFalse(updated.syncEnabled)
+        XCTAssertEqual(store.saves, 1)
+        updated.signOut()
+        XCTAssertNil(store.session)
+        actions.removeAll()
+        XCTAssertNil(launch().user)
+        XCTAssertTrue(actions.isEmpty)
+    }
+
+    func testQuickConnectSavesOnlyAfterPollAndQuitWaitsForGrant() throws {
+        let store = MemorySignIn()
+        let requested = expectation(description: "Exported after pairing")
+        var export: ((JellyfinReply) -> Void)?
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "connect": reply(JellyfinReply(code: "012345"))
+            case "poll": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply())
+            case "credential": export = reply; requested.fulfill()
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            default: XCTFail("Unexpected action")
+            }
+        }
+        library.server = saved.server
+        library.quickConnectPollInterval = 0
+        library.configureSignInStore(store)
+        library.connect()
+        XCTAssertEqual(library.code, "012345")
+        XCTAssertNil(store.session)
+        wait(for: [requested], timeout: 2)
+        XCTAssertEqual(library.user, "Viewer")
+        XCTAssertNil(library.code)
+        let done = expectation(description: "Sign-in saved before quitting")
+        XCTAssertTrue(library.flushViewingBeforeQuit {
+            XCTAssertNotNil(store.session)
+            done.fulfill()
+        })
+        let respond = try XCTUnwrap(export)
+        respond(JellyfinReply(server: saved.server, credential: saved.credential))
+        wait(for: [done], timeout: 2)
+        XCTAssertFalse(library.flushViewingBeforeQuit { XCTFail("Already saved") })
+
+        var online = false
+        let next = JellyfinLibrary { [saved] request, reply in
+            switch request["action"] as? String {
+            case "restore":
+                XCTAssertEqual(request["credential"] as? String, saved.credential)
+                XCTAssertEqual(request["server"] as? String, saved.server)
+                reply(online ? JellyfinReply(user: "Viewer") : JellyfinReply(error: "Unavailable"))
+            case "visibility": reply(JellyfinReply())
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            default: XCTFail("Unexpected action")
+            }
+        }
+        next.configureSignInStore(store)
+        XCTAssertNil(next.user)
+        XCTAssertTrue(next.canRetryRestore)
+        XCTAssertEqual(store.session?.credential, saved.credential)
+        online = true
+        next.retryRestore()
+        XCTAssertEqual(next.user, "Viewer")
+        XCTAssertFalse(next.canRetryRestore)
+        XCTAssertEqual(store.saves, 1)
+    }
+
+    func testLockedStoreAndOfflineServerRetainGrantButRevocationForgetsIt() {
+        let store = MemorySignIn(saved)
+        store.locked = true
+        var revoked = false
+        let library = JellyfinLibrary { request, reply in
+            XCTAssertEqual(request["action"] as? String, "restore")
+            reply(JellyfinReply(error: "Unavailable", expired: revoked))
+        }
+        library.configureSignInStore(store)
+        XCTAssertTrue(library.canRetryRestore)
+        XCTAssertNotNil(library.sessionNotice)
+        store.locked = false
+        library.retryRestore()
+        XCTAssertTrue(library.canRetryRestore)
+        XCTAssertEqual(store.removals, 0)
+        revoked = true
+        library.retryRestore()
+        XCTAssertNil(library.user)
+        XCTAssertNil(store.session)
+        XCTAssertFalse(library.canRetryRestore)
+        XCTAssertNotNil(library.sessionNotice)
+    }
+
+    func testChangedServerIdentityShowsCoreWarningAndRetainsGrant() {
+        let store = MemorySignIn(saved)
+        let warning = "The server identity changed. Check the address and sign in again."
+        let library = JellyfinLibrary { request, reply in
+            XCTAssertEqual(request["action"] as? String, "restore")
+            reply(JellyfinReply(error: warning, expired: false, serverChanged: true))
+        }
+        library.configureSignInStore(store)
+        XCTAssertTrue(library.sessionNotice?.contains(warning) == true)
+        XCTAssertFalse(library.canRetryRestore)
+        XCTAssertTrue(library.canForgetSignIn)
+        XCTAssertEqual(store.removals, 0)
+        XCTAssertEqual(store.session?.credential, saved.credential)
+        XCTAssertNil(library.user)
+    }
+
+    func testDeniedKeychainAccessOffersANewSignInWithoutRetryLoop() {
+        let store = MemorySignIn(saved)
+        store.denied = true
+        let library = JellyfinLibrary { _, _ in XCTFail("No server contact") }
+        library.configureSignInStore(store)
+        XCTAssertFalse(library.canRetryRestore)
+        XCTAssertTrue(library.canForgetSignIn)
+        XCTAssertTrue(library.sessionNotice?.contains("Sign in again") == true)
+        XCTAssertEqual(store.removals, 0)
+    }
+
+    func testOfflineSignOutAlsoForgetsSavedSession() {
+        let store = MemorySignIn(saved)
+        let library = JellyfinLibrary { request, reply in
+            if request["action"] as? String == "restore" { reply(JellyfinReply(error: "Offline")) }
+        }
+        library.configureSignInStore(store)
+        library.signOut()
+        XCTAssertNil(store.session)
+        XCTAssertFalse(library.canRetryRestore)
+    }
+
+    func testPrivateDetachesRestoredAccountAndReverifiesOnlyOnReturn() {
+        let store = MemorySignIn(saved)
+        var policies: [Bool] = []
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "disconnect": reply(JellyfinReply())
+            case "restore": reply(JellyfinReply(user: "Viewer"))
+            case "visibility":
+                let guest = request["private_session"] as? Bool == true
+                policies.append(guest)
+                if guest { XCTAssertNil(request["viewing"]) }
+                reply(JellyfinReply(viewing: !guest, writable: !guest, sync: !guest))
+            case "resume", "recent", "history": reply(JellyfinReply(items: []))
+            default: XCTFail("Unexpected action")
+            }
+        }
+        library.configureSignInStore(store)
+        XCTAssertTrue(library.syncEnabled)
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        XCTAssertNil(library.user)
+        XCTAssertEqual(library.server, "")
+        XCTAssertEqual(store.reads, 1)
+        XCTAssertEqual(store.session?.credential, saved.credential)
+        XCTAssertFalse(library.syncEnabled)
+        XCTAssertFalse(library.viewingAvailable)
+        library.observePlayback(SessionSnapshot(), privateSession: false)
+        XCTAssertEqual(library.user, "Viewer")
+        XCTAssertTrue(library.syncEnabled)
+        XCTAssertEqual(policies, [false, false])
+        XCTAssertEqual(store.reads, 2)
+        XCTAssertEqual(store.saves, 0)
+        XCTAssertEqual(store.removals, 0)
+    }
+
+    func testPrivateSignInNeverReadsReplacesOrErasesNormalGrant() {
+        let store = MemorySignIn(saved)
+        var actions: [String] = []
+        let library = JellyfinLibrary { request, reply in
+            let action = request["action"] as? String ?? ""
+            actions.append(action)
+            switch action {
+            case "login": reply(JellyfinReply(user: "Guest"))
+            case "restore": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply())
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            case "logout", "disconnect": break
+            default: XCTFail("Unexpected action: \(action)")
+            }
+        }
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        library.configureSignInStore(store)
+        XCTAssertEqual(store.reads, 0)
+        library.connect(password: "fixture")
+        XCTAssertEqual(library.user, "Guest")
+        library.signOut()
+        XCTAssertEqual(store.removals, 0)
+        XCTAssertEqual(store.saves, 0)
+        library.observePlayback(SessionSnapshot(), privateSession: false)
+        XCTAssertEqual(store.reads, 1)
+        XCTAssertEqual(library.user, "Viewer")
+        XCTAssertEqual(library.server, saved.server)
+        XCTAssertEqual(Array(actions.suffix(5)), ["disconnect", "restore", "visibility", "resume", "recent"])
+    }
+
+    func testDismissDoesNotRevokeAndPrivateTransitionDropsLateRestore() {
+        let store = MemorySignIn(saved)
+        var delayed: ((JellyfinReply) -> Void)?
+        var actions: [String] = []
+        let library = JellyfinLibrary { request, reply in
+            let action = request["action"] as? String ?? ""
+            actions.append(action)
+            if action == "restore" { delayed = reply }
+        }
+        library.configureSignInStore(store)
+        library.dismiss()
+        XCTAssertTrue(library.restoring)
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        delayed?(JellyfinReply(user: "Viewer"))
+        XCTAssertEqual(actions, ["restore", "disconnect"])
+        XCTAssertNil(library.user)
+        XCTAssertFalse(library.restoring)
+        XCTAssertEqual(store.removals, 0)
+        XCTAssertEqual(library.server, "")
+    }
+
+    func testFailureApplyingVisibilityDoesNotExposeOrRevokeRestoredProfile() {
+        let store = MemorySignIn(saved)
+        var actions: [String] = []
+        let library = JellyfinLibrary { request, reply in
+            let action = request["action"] as? String ?? ""
+            actions.append(action)
+            if action == "restore" { reply(JellyfinReply(user: "Viewer")) }
+            if action == "visibility" { reply(JellyfinReply(error: "Offline")) }
+        }
+        library.configureSignInStore(store)
+        XCTAssertEqual(actions, ["restore", "visibility", "disconnect"])
+        XCTAssertTrue(library.canRetryRestore)
+        XCTAssertNil(library.user)
+        XCTAssertEqual(store.removals, 0)
+    }
+
+    func testOptOutAndHTTPNeverRequestGrant() {
+        for (http, password) in [(false, false), (false, true), (true, false)] {
+            let store = MemorySignIn()
+            let library = JellyfinLibrary { request, reply in
+                switch request["action"] as? String {
+                case "connect", "login": reply(JellyfinReply(user: "Viewer"))
+                case "visibility": reply(JellyfinReply())
+                case "resume", "recent": reply(JellyfinReply(items: []))
+                default: XCTFail("Unexpected action")
+                }
+            }
+            library.configureSignInStore(store)
+            library.keepSignedIn = http
+            library.server = http ? "http://video.example.org" : saved.server
+            library.connect(password: password ? "fixture" : nil, allowLANHTTP: http)
+            XCTAssertEqual(library.user, "Viewer")
+            XCTAssertEqual(store.saves, 0)
+            let next = JellyfinLibrary { _, _ in XCTFail("Unexpected restore") }
+            next.configureSignInStore(store)
+            XCTAssertNil(next.user)
+        }
+        for url in ["http://video.example.org", "https://user@example.org", "https://example.org/?secret"] {
+            XCTAssertFalse(JellyfinSavedSession(server: url, credential: "fixture").valid)
+        }
+    }
+
+    func testFailedSaveLeavesLoginUsableAndLateExportCannotUndoSignOut() {
+        let store = MemorySignIn()
+        var export: ((JellyfinReply) -> Void)?
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply())
+            case "credential": export = reply
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            case "logout": break
+            default: XCTFail("Unexpected action")
+            }
+        }
+        library.configureSignInStore(store)
+        let grant = JellyfinReply(server: saved.server, credential: saved.credential)
+        store.locked = true
+        library.connect(password: "fixture")
+        export?(grant)
+        XCTAssertEqual(library.user, "Viewer")
+        XCTAssertNotNil(library.sessionNotice)
+        library.signOut()
+        store.locked = false
+        library.connect(password: "fixture")
+        library.signOut()
+        export?(grant)
+        XCTAssertNil(store.session)
+        XCTAssertEqual(store.saves, 1)
+    }
+}

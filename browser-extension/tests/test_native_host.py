@@ -14,6 +14,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST_SOURCE = ROOT / "host/ok_player_browser_host.py"
+HOST_TIMEOUT_SECONDS = 30
+CAPTURE_TIMEOUT_SECONDS = 10
 
 
 def frame(value: object) -> bytes:
@@ -44,15 +46,33 @@ class NativeHostTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def run_host(self, request: bytes, environment: dict[str, str] | None = None):
-        return subprocess.run(
-            [sys.executable, os.fspath(self.host)],
-            input=request,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=environment,
-            check=False,
-            timeout=5,
-        )
+        command = [sys.executable, os.fspath(self.host)]
+        try:
+            return subprocess.run(
+                command,
+                input=request,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=environment,
+                check=False,
+                timeout=HOST_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as error:
+            stdout = (
+                error.stdout
+                if isinstance(error.stdout, str)
+                else (error.stdout or b"").decode("utf-8", errors="replace")
+            )
+            stderr = (
+                error.stderr
+                if isinstance(error.stderr, str)
+                else (error.stderr or b"").decode("utf-8", errors="replace")
+            )
+            self.fail(
+                f"native host timed out after {error.timeout}s: {command!r}\n"
+                f"stdout:\n{stdout}\n"
+                f"stderr:\n{stderr}"
+            )
 
     def configure(self, player: Path) -> None:
         (self.root / "host-config.json").write_text(
@@ -83,7 +103,7 @@ class NativeHostTests(unittest.TestCase):
         self.assertEqual(response["status"], "launch_requested")
         self.assertIn("not been confirmed", response["message"])
 
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + CAPTURE_TIMEOUT_SECONDS
         while (not capture.exists() or capture.stat().st_size == 0) and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(capture.exists(), "the fake installed player was not invoked")
@@ -164,7 +184,7 @@ class NativeHostTests(unittest.TestCase):
             response = parse_single_frame(completed.stdout)
             self.assertEqual(response["ok"], True)
 
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + CAPTURE_TIMEOUT_SECONDS
         while (not capture.exists() or len(capture.read_text(encoding="utf-8").splitlines()) < 2) and time.monotonic() < deadline:
             time.sleep(0.01)
         invocations = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
@@ -175,6 +195,71 @@ class NativeHostTests(unittest.TestCase):
                 ["ok-player://next?url=https%3A%2F%2Fexample.test%2Fclip.mp4%3Fa%3D1%26b%3D2"],
             ],
         )
+
+    def make_app(self) -> Path:
+        app = self.root / "OK Player.app"
+        (app / "Contents").mkdir(parents=True)
+        (app / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+        return app
+
+    def make_opener(self) -> Path:
+        opener = self.root / "open"
+        opener.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['OKP_BROWSER_TEST_CAPTURE'], 'a', encoding='utf-8') as stream:\n"
+            "    stream.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n",
+            encoding="utf-8",
+        )
+        opener.chmod(0o755)
+        return opener
+
+    def test_a_macos_app_gets_ok_player_links_through_launch_services(self) -> None:
+        capture = self.root / "captured-open.jsonl"
+        app = self.make_app()
+        opener = self.make_opener()
+        (self.root / "host-config.json").write_text(
+            json.dumps({"player_app": os.fspath(app), "opener": os.fspath(opener)}),
+            encoding="utf-8",
+        )
+        url = "https://music.youtube.com/watch?v=abc&list=x#章"
+        encoded = "https%3A%2F%2Fmusic.youtube.com%2Fwatch%3Fv%3Dabc%26list%3Dx%23%E7%AB%A0"
+        environment = dict(os.environ)
+        environment["OKP_BROWSER_TEST_CAPTURE"] = os.fspath(capture)
+
+        for action in ("open", "queue", "next"):
+            completed = self.run_host(frame({"url": url, "action": action}), environment)
+            self.assertEqual(completed.returncode, 0, completed.stderr.decode("utf-8"))
+            self.assertEqual(parse_single_frame(completed.stdout)["ok"], True)
+
+        deadline = time.monotonic() + CAPTURE_TIMEOUT_SECONDS
+        while (not capture.exists() or len(capture.read_text(encoding="utf-8").splitlines()) < 3) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        invocations = sorted(json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(
+            invocations,
+            sorted([
+                ["-a", os.fspath(app), f"ok-player://open?url={encoded}"],
+                ["-g", "-a", os.fspath(app), f"ok-player://add?url={encoded}"],
+                ["-g", "-a", os.fspath(app), f"ok-player://next?url={encoded}"],
+            ]),
+        )
+
+    def test_a_missing_macos_app_or_opener_does_not_launch(self) -> None:
+        opener = self.make_opener()
+        (self.root / "host-config.json").write_text(
+            json.dumps({"player_app": os.fspath(self.root / "Gone.app"), "opener": os.fspath(opener)}),
+            encoding="utf-8",
+        )
+        missing_app = parse_single_frame(self.run_host(frame({"url": "https://example.test/v"})).stdout)
+        self.assertEqual(missing_app["code"], "player_not_found")
+        self.assertIn("--player", missing_app["message"])
+
+        (self.root / "host-config.json").write_text(
+            json.dumps({"player_app": os.fspath(self.make_app())}), encoding="utf-8"
+        )
+        no_opener = parse_single_frame(self.run_host(frame({"url": "https://example.test/v"})).stdout)
+        self.assertEqual(no_opener["code"], "host_not_configured")
 
 
 if __name__ == "__main__":

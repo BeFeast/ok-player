@@ -92,12 +92,192 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === video, "Left/Right would seek through hidden controls")
     }
 
+    func testTimelineAndCenteredPlaybackStayReachableAcrossOverflowWidths() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("okp-osc-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let client = try SessionClient(config: SessionConfig(
+            app: AppIdentity(name: "OK Player", platform: .macos),
+            dataDir: root.appendingPathComponent("data").path,
+            configDir: root.appendingPathComponent("config").path,
+            cacheDir: root.appendingPathComponent("cache").path,
+            hwdec: "no",
+            mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")]))
+        defer { overlay.queryLayout = nil; client.close() }
+        overlay.queryLayout = { client.oscLayout(width: $0, slots: $1) }
+        for id in ["subtitles", "audio", "chapters", "screenshot"] {
+            overlay.addTrailingControl(NSButton(), id: id)
+        }
+        let state = snapshot(.playing, duration: 4000)
+        let playlist = SessionPlaylist { _ in .noOp }
+        let movie = PlaylistEntry(source: try XCTUnwrap(state.source), title: "Film")
+        playlist.state = PlaylistState(items: [movie, movie], currentIndex: 0)
+        overlay.playlist = playlist
+        overlay.mediaTitle = { String(repeating: "A long title ", count: 18) }
+        overlay.sessionChanged(state)
+        for width: CGFloat in [440, 476, 580, 636, 728, 831, 832, 960, 1091, 1092, 1120, 1440, 440] {
+            window.setContentSize(NSSize(width: width, height: 280))
+            let host = try XCTUnwrap(window.contentView)
+            overlay.frame = host.bounds
+            host.layoutSubtreeIfNeeded()
+            let panel = overlay.panel
+            let play = overlay.playButton.frame
+            let seek = overlay.scrubber.frame
+            XCTAssertEqual(play.midX, panel.bounds.midX, accuracy: 0.5)
+            XCTAssertGreaterThan(seek.minY, play.maxY)
+            XCTAssertGreaterThan(seek.width, panel.bounds.width * 0.55)
+            let extras: [NSView] = [overlay.artwork, overlay.titleLabel, overlay.detailLabel, overlay.volumeCapsule,
+                                    overlay.chaptersButton, overlay.queueButton]
+            let live = (overlay.slots.map(\.view) + extras).filter { !$0.isHidden }
+            for (index, control) in live.enumerated() {
+                XCTAssertFalse(control.frame.isEmpty)
+                XCTAssertTrue(panel.bounds.contains(control.frame))
+                for other in live.dropFirst(index + 1) {
+                    XCTAssertFalse(control.frame.intersects(other.frame), "\(width) · \(control) and \(other)")
+                }
+            }
+            XCTAssertEqual(overlay.playButton.convert(overlay.playButton.bounds, to: host).midX, host.bounds.midX, accuracy: 0.5)
+            XCTAssertLessThan(overlay.titleLabel.frame.midX, play.midX)
+            XCTAssertGreaterThan(overlay.muteButton.frame.midX, play.midX)
+            XCTAssertEqual(overlay.queueButton.title, width >= 1092 ? "Up Next" : "")
+            for button in [overlay.playButton, overlay.muteButton, overlay.moreButton, overlay.chaptersButton,
+                           overlay.queueButton, overlay.queuePreviousButton, overlay.queueNextButton] {
+                let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: panel.superview)
+                let hit = try XCTUnwrap(panel.hitTest(point))
+                XCTAssertTrue(hit === button || hit.isDescendant(of: button))
+            }
+            if width == 440 { XCTAssertFalse(overlay.collapsed.isEmpty) }
+            if width == 1120 { XCTAssertTrue(overlay.collapsed.isEmpty) }
+        }
+        overlay.playButton.performClick(nil)
+        overlay.muteButton.performClick(nil)
+        XCTAssertEqual(dispatched, [.togglePause, .toggleMute])
+    }
+
+    func testPanelActionsAndPlaylistStepsStayIndependentOfChapterSteps() throws {
+        var commands: [Command] = []
+        let playlist = SessionPlaylist { commands.append($0); return .noOp }
+        overlay.playlist = playlist
+        let state = snapshot(.paused, duration: 4000)
+        let movie = PlaylistEntry(source: try XCTUnwrap(state.source), title: "Film")
+        playlist.state = PlaylistState(items: [movie], currentIndex: 0)
+        overlay.sessionChanged(state)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let center = overlay.playButton.frame.midX
+        XCTAssertTrue(overlay.queuePreviousButton.isHidden)
+        XCTAssertTrue(overlay.queueNextButton.isHidden)
+        XCTAssertFalse(overlay.chaptersButton.isHidden)
+        var tabs: [UpNextPanel.Tab] = []
+        overlay.onChapters = { tabs.append(.chapters) }
+        overlay.onQueue = { tabs.append(.upNext) }
+        overlay.chaptersButton.performClick(nil)
+        overlay.showPanel(.chapters)
+        XCTAssertEqual(overlay.chaptersButton.state, .on)
+        XCTAssertEqual(overlay.queueButton.state, .off)
+        overlay.queueButton.performClick(nil)
+        overlay.showPanel(.upNext)
+        XCTAssertEqual(tabs, [.chapters, .upNext])
+        XCTAssertEqual(overlay.chaptersButton.state, .off)
+        XCTAssertEqual(overlay.queueButton.state, .on)
+        playlist.state.items.append(movie)
+        reply.chapterTicks = []
+        overlay.sessionChanged(state)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(overlay.chaptersButton.isHidden)
+        XCTAssertFalse(overlay.queueNextButton.isHidden)
+        XCTAssertFalse(overlay.queuePreviousButton.isHidden)
+        XCTAssertEqual(overlay.playButton.frame.midX, center)
+        overlay.queueNextButton.performClick(nil)
+        overlay.queuePreviousButton.performClick(nil)
+        XCTAssertEqual(commands, [.playlist(action: .next), .playlist(action: .previous)])
+        XCTAssertTrue(dispatched.isEmpty)
+    }
+
     func testAScrubberThatCanNoLongerSeekGivesItsFocusBack() {
         focusScrubber()
         seekable = false
         overlay.sessionChanged(snapshot(.ended, duration: nil))
         XCTAssertFalse(overlay.scrubber.isEnabled)
         XCTAssertTrue(window.firstResponder === video)
+    }
+
+    func testOpeningAndFailedLoadsCannotExposeThePreviousClockOrSeek() {
+        // The query can still carry the previous duration, even for the same source.
+        focusScrubber()
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        for status in [Status.opening, .ended] {
+            var state = snapshot(status, duration: 4000)
+            if status == .ended { state.endReason = .error }
+            overlay.sessionChanged(state)
+            XCTAssertEqual(overlay.transport, reply, "Only the displayed controls should change")
+            XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+            XCTAssertEqual(overlay.trailingLabel.title, "--:--")
+            overlay.trailingLabel.performClick(nil)
+            XCTAssertEqual(overlay.trailingLabel.title, "--:--")
+            XCTAssertFalse(overlay.playButton.isEnabled)
+            XCTAssertFalse(overlay.scrubber.isEnabled)
+            XCTAssertFalse(overlay.scrubber.accessibilityPerformIncrement())
+            XCTAssertEqual(overlay.scrubber.progress, 0)
+            XCTAssertEqual(overlay.scrubber.buffered, 0)
+            XCTAssertTrue(overlay.scrubber.ticks.isEmpty)
+            XCTAssertTrue(window.firstResponder === video)
+            XCTAssertTrue(overlay.fullscreenButton.isEnabled)
+        }
+        XCTAssertTrue(dispatched.isEmpty)
+
+        for status in [Status.playing, .paused, .ended] {
+            var state = snapshot(status, duration: 4000)
+            state.buffering = status != .ended
+            if status == .ended { state.endReason = .eof }
+            overlay.sessionChanged(state)
+            XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+            XCTAssertEqual(overlay.trailingLabel.title, reply.total)
+            XCTAssertTrue(overlay.playButton.isEnabled)
+            XCTAssertTrue(overlay.scrubber.isEnabled)
+        }
+    }
+
+    func testFailureCardAtEOFKeepsPlaybackUnavailableUntilTheCardClears() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let status = StatusOverlay(frame: root.bounds)
+        root.addSubview(status)
+        var ended = snapshot(.ended, duration: 4000)
+        ended.endReason = .eof
+        status.show(.failure(StatusTests.card))
+        overlay.sessionChanged(ended)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+        XCTAssertFalse(overlay.playButton.isEnabled)
+        XCTAssertFalse(overlay.scrubber.isEnabled)
+        XCTAssertFalse(status.cardPanel.isHidden)
+        status.show(.clear)
+        overlay.sessionChanged(ended)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        XCTAssertTrue(overlay.playButton.isEnabled)
+    }
+
+    func testFailedLoadCancelsAnActiveScrubEvenWithoutANewTransportReply() throws {
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        overlay.scrubber.mouseDown(with: try pointer(.leftMouseDown))
+        XCTAssertEqual(overlay.autoHide.pins, 1)
+        dispatched.removeAll()
+        overlay.query = { _ in nil }
+        var failed = snapshot(.ended, duration: 4000)
+        failed.endReason = .error
+        overlay.sessionChanged(failed)
+        XCTAssertEqual(overlay.autoHide.pins, 0)
+        XCTAssertFalse(overlay.playButton.isEnabled)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+        overlay.scrubber.mouseUp(with: try pointer(.leftMouseUp))
+        XCTAssertTrue(dispatched.isEmpty)
+
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        overlay.trailingLabel.performClick(nil)
+        XCTAssertEqual(overlay.trailingLabel.title, "--:--")
+        XCTAssertFalse(overlay.scrubber.isEnabled)
+        overlay.query = { [unowned self] _ in self.reply }
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        XCTAssertEqual(overlay.trailingLabel.title, reply.remaining)
+        XCTAssertTrue(overlay.scrubber.isEnabled)
     }
 
     func testTheFileEndingUnderAPressEndsTheDragAndReleasesItsHold() throws {
@@ -236,11 +416,10 @@ final class TransportOverlayTests: XCTestCase {
         return overlay.handleWindowInput(event)
     }
 
-    /// The controls shown over playing media, with the volume capsule installed
-    /// in the window as the player does.
+    /// Inline volume is available as soon as the controls are revealed.
     private func showControls() {
-        overlay.installVolume(in: window.contentView!, above: overlay)
         overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        window.contentView?.layoutSubtreeIfNeeded()
         dispatched = []
     }
 
@@ -253,7 +432,6 @@ final class TransportOverlayTests: XCTestCase {
 
     func testOptionClickOnTheOpenSliderSetsExactlyUnityInsteadOfItsPosition() throws {
         showControls()
-        overlay.openVolume()
         XCTAssertTrue(try press(overlay.volumeSlider, at: 0.25))
         XCTAssertEqual(dispatched, [.setVolume(volume: 100)])
     }
@@ -267,7 +445,6 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertTrue(dispatched.isEmpty)
         overlay.muteButton.performClick(nil)
         XCTAssertEqual(dispatched, [.toggleMute])
-        overlay.openVolume()
         XCTAssertFalse(try press(overlay.volumeSlider, at: 0.25, modifiers: []))
         XCTAssertEqual(dispatched, [.toggleMute])
     }
@@ -290,7 +467,6 @@ final class TransportOverlayTests: XCTestCase {
 
     func testTheExactVolumeFieldHoldsOnlyTheNumberAndTheUnitSitsBesideIt() throws {
         showControls()
-        overlay.openVolume()
         let field = overlay.volumeReadout
         let shown = VolumeEntry.display(reply.volume.readout)
         XCTAssertEqual(field.stringValue, shown.number)
@@ -304,7 +480,6 @@ final class TransportOverlayTests: XCTestCase {
 
     func testEnteringTheExactVolumeSelectsItAndTypingIsFilteredToANumber() throws {
         showControls()
-        overlay.openVolume()
         let field = overlay.volumeReadout
         field.beginEntry()
         let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
@@ -319,7 +494,6 @@ final class TransportOverlayTests: XCTestCase {
     /// Negative control: an entry with no digits commits nothing.
     func testAnEntryWithoutDigitsCommitsNothing() throws {
         showControls()
-        overlay.openVolume()
         let field = overlay.volumeReadout
         field.beginEntry()
         let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
@@ -333,5 +507,22 @@ final class TransportOverlayTests: XCTestCase {
         showControls()
         XCTAssertEqual(overlay.muteButton.toolTip, "Mute (M) · Option-click: 100%")
         XCTAssertEqual(overlay.muteButton.accessibilityLabel(), "Mute")
+    }
+
+    func testSpeakerShowsGainChangesAndKeepsMuteActionDistinct() throws {
+        reply.volume.level = 15
+        showControls()
+        let low = try XCTUnwrap(overlay.muteButton.image)
+        reply.volume.level = 90
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        let high = try XCTUnwrap(overlay.muteButton.image)
+        XCTAssertFalse(low === high)
+        XCTAssertEqual(overlay.muteButton.accessibilityLabel(), "Mute")
+        reply.volume.muted = true
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        XCTAssertFalse(overlay.muteButton.image === high)
+        XCTAssertEqual(overlay.muteButton.accessibilityLabel(), "Unmute")
+        XCTAssertNil(overlay.speedButton.image)
+        XCTAssertEqual(overlay.speedButton.alignment, .center)
     }
 }

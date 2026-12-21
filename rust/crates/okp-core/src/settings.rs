@@ -216,6 +216,114 @@ pub struct AppearanceSettings {
     /// Windows `AccentSource` — `System` / `OkTeal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent_source: Option<String>,
+    /// Opt-in OK Player appearance palette — `BeFeast` (default), `Riviera`,
+    /// `AzureLight`, `Scope`, or `Auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette: Option<String>,
+    /// Last chosen light palette used when `palette` is `Auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_palette: Option<String>,
+    /// Last chosen dark palette used when `palette` is `Auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark_palette: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppearancePalette {
+    #[default]
+    BeFeast,
+    Riviera,
+    AzureLight,
+    Scope,
+    Auto,
+}
+
+impl AppearancePalette {
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("Riviera") => Self::Riviera,
+            Some(value)
+                if value.eq_ignore_ascii_case("AzureLight")
+                    || value.eq_ignore_ascii_case("Azure Light")
+                    || value.eq_ignore_ascii_case("azure_light")
+                    || value.eq_ignore_ascii_case("azure") =>
+            {
+                Self::AzureLight
+            }
+            Some(value) if value.eq_ignore_ascii_case("Scope") => Self::Scope,
+            Some(value) if value.eq_ignore_ascii_case("Auto") => Self::Auto,
+            _ => Self::BeFeast,
+        }
+    }
+
+    pub const fn as_setting(self) -> &'static str {
+        match self {
+            Self::BeFeast => "BeFeast",
+            Self::Riviera => "Riviera",
+            Self::AzureLight => "AzureLight",
+            Self::Scope => "Scope",
+            Self::Auto => "Auto",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::BeFeast => "BeFeast",
+            Self::Riviera => "Riviera",
+            Self::AzureLight => "Azure Light",
+            Self::Scope => "Scope",
+            Self::Auto => "Auto",
+        }
+    }
+}
+
+/// Concrete palette resolved for rendering.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResolvedPalette {
+    BeFeastLight,
+    #[default]
+    BeFeastDark,
+    Riviera,
+    AzureLight,
+    Scope,
+}
+
+impl ResolvedPalette {
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::BeFeastDark | Self::Scope)
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::BeFeastLight | Self::BeFeastDark => "BeFeast",
+            Self::Riviera => "Riviera",
+            Self::AzureLight => "Azure Light",
+            Self::Scope => "Scope",
+        }
+    }
+
+    pub const fn accent_label(self) -> &'static str {
+        match self {
+            Self::BeFeastLight | Self::BeFeastDark => "BeFeast blue",
+            Self::Riviera => "Riviera teal",
+            Self::AzureLight => "Azure blue",
+            Self::Scope => "Scope apricot",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolvedAppearance {
+    pub light_palette: ResolvedPalette,
+    pub dark_palette: ResolvedPalette,
+    pub active: ResolvedPalette,
+}
+
+impl ResolvedAppearance {
+    pub const fn is_dark(self) -> bool {
+        self.active.is_dark()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -247,7 +355,11 @@ impl AppearanceTheme {
 
 impl AppearanceSettings {
     fn is_empty(&self) -> bool {
-        self.theme.is_none() && self.accent_source.is_none()
+        self.theme.is_none()
+            && self.accent_source.is_none()
+            && self.palette.is_none()
+            && self.light_palette.is_none()
+            && self.dark_palette.is_none()
     }
 }
 
@@ -475,6 +587,21 @@ impl PrivacySettings {
     }
 }
 
+/// Opt-in cookie source for YouTube bot-check / sign-in recovery on shells
+/// without an embedded web view (e.g. Linux GTK, #1264). Defaults to `Off`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum YoutubeCookiesSource {
+    /// Pass `--cookies-from-browser <browser>` to `yt-dlp`.
+    Browser,
+    /// Read YouTube/Google cookies from a user-selected Netscape `cookies.txt` file.
+    File,
+    /// Never read browser profiles or cookie files.
+    #[default]
+    #[serde(other)]
+    Off,
+}
+
 /// Online-video preferences shared by desktop shells.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OnlineVideoSettings {
@@ -484,6 +611,15 @@ pub struct OnlineVideoSettings {
     /// Optional byte budget override for completed cached replays; absent uses the 5 GiB default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_cache_max_bytes: Option<u64>,
+    /// Explicit opt-in cookie source for YouTube recovery; absent means `Off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube_cookies_source: Option<YoutubeCookiesSource>,
+    /// Browser name (or `browser:profile`) used when `youtube_cookies_source` is `Browser`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube_cookies_browser: Option<String>,
+    /// Path to a Netscape `cookies.txt` file used when `youtube_cookies_source` is `File`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube_cookies_file: Option<String>,
 }
 
 impl Default for OnlineVideoSettings {
@@ -491,6 +627,9 @@ impl Default for OnlineVideoSettings {
         Self {
             replay_cache_enabled: default_replay_cache_enabled(),
             replay_cache_max_bytes: None,
+            youtube_cookies_source: None,
+            youtube_cookies_browser: None,
+            youtube_cookies_file: None,
         }
     }
 }
@@ -586,6 +725,9 @@ impl WindowsSettings {
             appearance: AppearanceSettings {
                 theme: self.theme,
                 accent_source: self.accent_source,
+                palette: None,
+                light_palette: None,
+                dark_palette: None,
             },
             updates: UpdateSettings {
                 auto_check: self.auto_check_updates.unwrap_or_else(default_auto_check),
@@ -1050,5 +1192,54 @@ mod tests {
         assert_eq!(settings.playback.volume, None);
         assert!(settings.updates.auto_check); // default-on when the key is absent
         assert!(settings.online_video.replay_cache_enabled);
+    }
+
+    #[test]
+    fn youtube_cookies_settings_are_absent_by_default_and_round_trip() {
+        let default = Settings::default();
+        let default_json = serde_json::to_value(&default).unwrap();
+        assert!(
+            default_json["online_video"]
+                .get("youtube_cookies_source")
+                .is_none()
+        );
+        assert!(
+            default_json["online_video"]
+                .get("youtube_cookies_browser")
+                .is_none()
+        );
+        assert!(
+            default_json["online_video"]
+                .get("youtube_cookies_file")
+                .is_none()
+        );
+
+        let mut browser = Settings::default();
+        browser.online_video.youtube_cookies_source = Some(YoutubeCookiesSource::Browser);
+        browser.online_video.youtube_cookies_browser = Some("firefox".to_owned());
+        let raw = serde_json::to_string(&browser).unwrap();
+        let loaded = Settings::load(&raw).expect("browser cookies settings should load");
+        assert_eq!(
+            loaded.online_video.youtube_cookies_source,
+            Some(YoutubeCookiesSource::Browser)
+        );
+        assert_eq!(
+            loaded.online_video.youtube_cookies_browser.as_deref(),
+            Some("firefox")
+        );
+
+        let mut file = Settings::default();
+        file.online_video.youtube_cookies_source = Some(YoutubeCookiesSource::File);
+        file.online_video.youtube_cookies_file = Some("/tmp/cookies.txt".to_owned());
+        let raw = serde_json::to_string(&file).unwrap();
+        let loaded = Settings::load(&raw).expect("file cookies settings should load");
+        assert_eq!(
+            loaded.online_video.youtube_cookies_source,
+            Some(YoutubeCookiesSource::File)
+        );
+        assert_eq!(
+            loaded.online_video.youtube_cookies_file.as_deref(),
+            Some("/tmp/cookies.txt")
+        );
     }
 }

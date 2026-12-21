@@ -3,8 +3,7 @@ import AppKit
 /// The status states over the video and the toast, wired to the session. After
 /// each drained batch, and after the shell opens a source, it asks the session for
 /// the status surface (`query`) and shows it; it toasts the batch's notices and the
-/// errors no card shows. Nothing here decides a state: the session classifies the
-/// failure and words every line.
+/// errors no card shows. The session decides when playback is waiting or failed.
 final class StatusLayer {
     let overlay = StatusOverlay()
     let toastView = ToastView()
@@ -15,6 +14,9 @@ final class StatusLayer {
     var onRetry: ((MediaSource) -> Void)?
     /// Open another: let the user choose a source.
     var onOpenAnother: (() -> Void)?
+    var onCancelUrlOpen: ((UInt64) -> Void)?
+    /// "Sign in to YouTube" on a card YouTube's bot wall left: sign in, then retry `source`.
+    var onSignInToYouTube: ((MediaSource) -> Void)?
     /// Copy details: put the card's detail on the pasteboard.
     var copyFailureDetails = true
     var copy: (String) -> Void = { text in
@@ -30,6 +32,8 @@ final class StatusLayer {
     private(set) var shellFailure: String?
     /// Whether the next accepted open clears `shellFailure`.
     private(set) var shellFailureClearsOnOpen = false
+    private var elapsedTimer: Timer?
+    private var bufferingTimer: Timer?
     var display: StatusDisplay { overlay.display }
 
     init(timer: HideTimer = MainQueueHideTimer()) {
@@ -38,15 +42,23 @@ final class StatusLayer {
             if let text { self?.onToast?(text) }
         }
         toast.onContentChange = { [weak self] content in
-            self?.toastView.showContent(self?.display.isClear == true ? content : nil)
+            self?.toastView.showContent(self?.display.allowsToast == true ? content : nil)
         }
         toastView.onReveal = { [weak self] path in self?.onRevealSavedScreenshot?(path) }
         overlay.onAction = { [weak self] action, card in self?.perform(action, card) }
+        // The session can advance before its next event batch refreshes the card.
+        overlay.isCurrentFailure = { [weak self] card in self?.query?() == .failed(card: card) }
+        overlay.onCancelUrlOpen = { [weak self] requestId in self?.onCancelUrlOpen?(requestId) }
+    }
+
+    deinit {
+        elapsedTimer?.invalidate()
+        bufferingTimer?.invalidate()
     }
 
     /// Put the overlay above the playback surface and the toast above everything, near
     /// the top of the window under the title bar.
-    func install(in root: NSView, below strip: NSView? = nil, above playback: NSView) {
+    func install(in root: NSView, below strip: NSView? = nil, above playback: NSView, belowNavigation tabs: NSView? = nil) {
         overlay.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(overlay, positioned: .above, relativeTo: playback)
         toastView.translatesAutoresizingMaskIntoConstraints = false
@@ -56,7 +68,7 @@ final class StatusLayer {
             overlay.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             overlay.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             overlay.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            toastView.topAnchor.constraint(equalTo: strip?.bottomAnchor ?? root.safeAreaLayoutGuide.topAnchor, constant: 12),
+            toastView.topAnchor.constraint(equalTo: tabs?.bottomAnchor ?? strip?.bottomAnchor ?? root.safeAreaLayoutGuide.topAnchor, constant: 8),
             toastView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             toastView.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor, constant: 16),
         ])
@@ -64,21 +76,65 @@ final class StatusLayer {
 
     /// The session reported a batch.
     func sessionChanged(_ batch: EventBatch) {
+        if bufferingTimer != nil, case .snapshotChanged(let changes)? = batch.events.first,
+           changes.contains(where: { if case .source = $0 { return true }; return false }) {
+            cancelBufferingDelay()
+        }
         refresh()
         for text in StatusRules.toasts(in: batch) { toast.show(text) }
     }
 
     /// Ask the session for the surface again and show it.
     func refresh() {
-        if let surface = query?() { self.surface = surface }
+        refresh(afterBufferingDelay: false)
+    }
+
+    private func refresh(afterBufferingDelay: Bool) {
+        if let current = query?() {
+            surface = current
+        } else {
+            // An unavailable session cannot confirm an old wait. Keep recovery
+            // actions on an existing failure card until a real reply replaces it.
+            if case .failed = surface { return }
+            surface = .clear
+        }
+        // A fast seek should never flash a spinner. Keep an existing loading
+        // panel up through the first refill, and never defer a clear or a failure.
+        if case .buffering = surface, display.isClear, !afterBufferingDelay {
+            guard bufferingTimer == nil else { return }
+            let timer = Timer(fire: Date(timeIntervalSinceNow: 0.18), interval: 0, repeats: false) { [weak self] timer in
+                guard let self, self.bufferingTimer === timer else { return }
+                // A seek can finish without another batch reaching AppKit yet.
+                self.refresh(afterBufferingDelay: true)
+            }
+            bufferingTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+            return
+        }
         showStatus(StatusRules.display(surface, shellFailure: shellFailure))
     }
 
-    // Progress or a failure takes the status slot. Dismiss any previous readout
-    // immediately so it cannot reappear when the persistent state clears.
+    private func cancelBufferingDelay() {
+        bufferingTimer?.invalidate()
+        bufferingTimer = nil
+    }
+
     private func showStatus(_ next: StatusDisplay) {
-        if !next.isClear { toast.dismiss() }
+        cancelBufferingDelay()
+        if !next.allowsToast { toast.dismiss() }
         overlay.show(next)
+        if case .urlOpening = next {
+            if elapsedTimer == nil {
+                let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                    self?.refresh()
+                }
+                elapsedTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        } else {
+            elapsedTimer?.invalidate()
+            elapsedTimer = nil
+        }
     }
 
     /// The shell itself failed. A failure that `clearsOnOpen` (a frame that did not
@@ -103,6 +159,7 @@ final class StatusLayer {
             refresh()
             toast.show(message)
         } else {
+            cancelBufferingDelay()
             toast.dismiss()
             if shellFailureClearsOnOpen {
                 shellFailure = nil
@@ -131,6 +188,7 @@ final class StatusLayer {
         switch action {
         case .retry: onRetry?(card.source)
         case .openAnother: onOpenAnother?()
+        case .signInToYoutube: onSignInToYouTube?(card.source)
         case .copyDetails:
             if copyFailureDetails {
                 copy(card.detail)

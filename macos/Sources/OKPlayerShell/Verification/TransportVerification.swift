@@ -22,8 +22,9 @@ extension VerifyRun {
             app.window.contentView?.layoutSubtreeIfNeeded()
         case .checkSeek:
             osc.trailingLabel.performClick(nil)
-            if osc.trailingLabel.title != osc.transport?.total { failures.append("osc_layout:total_time") }
+            if osc.trailingLabel.title != osc.transport?.remaining { failures.append("osc_layout:remaining_time") }
             osc.trailingLabel.performClick(nil)
+            if osc.trailingLabel.title != osc.transport?.total { failures.append("osc_layout:total_time") }
             let before = swaps
             try seek(2.5)
             try await wait("seek responder reached 2.5 seconds and swapped") {
@@ -43,7 +44,7 @@ extension VerifyRun {
             try await checkPins()
         case .showVolume:
             try movePointer(over: osc.muteButton)
-            try await wait("speaker hover opened the volume capsule") { !self.osc.volumeCapsule.isHidden }
+            try await wait("inline volume is available") { !self.osc.volumeCapsule.isHiddenOrHasHiddenAncestor }
         case .setUnity:
             try await typeVolume("99.5", expecting: 99.5)
             try await typeVolume("100", expecting: 100)
@@ -55,10 +56,7 @@ extension VerifyRun {
             try await checkUnityReset()
         case .openStall:
             app.play(try source("stall.mp4"))
-            try await wait("HTTP source shows a loading surface") {
-                if case .progress = self.app.statusLayer.display { return true }
-                return false
-            }
+            try await wait("HTTP source shows a loading surface") { self.showsOpening }
         case .releaseStall:
             try await tellFixture("release-stall")
             try await wait("released stream is playing with video and clear status") {
@@ -67,11 +65,11 @@ extension VerifyRun {
             }
         case .openBuffer:
             app.play(try source("buffer.mp4"))
-            try await wait("partially delivered video played and entered buffering") {
-                if case .buffering = self.app.statusLayer.surface {
-                    return (self.snapshot.timePos ?? 0) > 0.3
-                }
-                return false
+            try await wait("partially delivered video played and shows the buffering indicator") {
+                let status = self.app.statusLayer
+                guard case .buffering(_, let label) = status.surface else { return false }
+                return (self.snapshot.timePos ?? 0) > 0.3 && status.display == .progress(label)
+                    && !status.overlay.progressPanel.isHiddenOrHasHiddenAncestor
             }
         case .releaseBuffer:
             let stalled = snapshot.timePos ?? 0
@@ -224,7 +222,7 @@ extension VerifyRun {
 
         try await typeVolume("40", expecting: 40)
         try movePointer(over: osc.muteButton)
-        try await wait("speaker hover opened the volume capsule") { !self.osc.volumeCapsule.isHidden }
+        try await wait("inline volume is available") { !self.osc.volumeCapsule.isHiddenOrHasHiddenAncestor }
         // A quarter of the way along the track: a plain click there is not 100 %.
         try optionClick(osc.volumeSlider, at: 0.25)
         if !(try await waitUntil(condition: unity)) {
@@ -317,7 +315,9 @@ extension VerifyRun {
         clipboard.clearContents()
         clipboard.setString("unchanged", forType: .string)
         copy.performClick(nil)
-        if clipboard.string(forType: .string) != card.detail {
+        let copied = clipboard.string(forType: .string)
+        if copied != card.detail || !card.detail.contains("Source: Network stream") ||
+            card.detail.contains(card.source.location) || card.detail.contains("failure.mp4") {
             failures.append("osc_status:copy_details")
         }
         if !app.statusLayer.toastView.isHidden { failures.append("osc_status:multiple_surfaces") }
@@ -333,12 +333,20 @@ extension VerifyRun {
         }
     }
 
+    /// An opening source shows the spinner line, or, for a URL the session
+    /// resolves first, the URL-opening card with its step and Cancel.
+    private var showsOpening: Bool {
+        let layer = app.statusLayer
+        guard !layer.overlay.progressPanel.isHiddenOrHasHiddenAncestor else { return false }
+        switch layer.surface {
+        case .loading, .urlOpening: return true
+        default: return false
+        }
+    }
+
     private func checkStale() async throws {
         app.play(try source("stale.mp4"))
-        try await wait("second stalled source is opening") {
-            if case .progress = self.app.statusLayer.display { return true }
-            return false
-        }
+        try await wait("second stalled source is opening") { self.showsOpening }
         app.application(NSApp, open: [options.fixture])
         try await tellFixture("release-stale")
         try await wait("late HTTP failure did not cover the replacement source") {
@@ -359,18 +367,54 @@ extension VerifyRun {
         let hit = osc.hitTest(panel.convert(NSPoint(x: panel.bounds.midX, y: panel.bounds.midY),
                                             to: osc.superview)) != nil
         let visible = !panel.isHiddenOrHasHiddenAncestor && panel.alphaValue > 0
-        let progress = !app.statusLayer.overlay.progressPanel.isHidden
-        let failed = !app.statusLayer.overlay.cardPanel.isHidden
-        let toast = !app.statusLayer.toastView.isHidden
-        if [progress, failed, toast].filter({ $0 }).count > 1 { failures.append("osc_status:multiple_surfaces") }
+        let overlay = app.statusLayer.overlay
+        let progress = !overlay.progressPanel.isHiddenOrHasHiddenAncestor
+        let progressRect = overlay.progressPanel.convert(overlay.progressPanel.bounds, to: root)
+        if progress {
+            let label = overlay.progressLabel
+            let text = label.convert(label.bounds, to: root)
+            if label.window !== app.window || overlay.alphaValue == 0 || overlay.progressPanel.alphaValue == 0 ||
+                label.isHiddenOrHasHiddenAncestor || label.alphaValue == 0 || text.isEmpty || !progressRect.contains(text) ||
+                !root.bounds.contains(progressRect) || (visible && progressRect.intersects(panelRect)) {
+                failures.append("osc_status:obscured_progress")
+            }
+        }
+        let failed = !overlay.cardPanel.isHidden
+        let readout = app.statusLayer.toastView
+        let toast = !readout.isHidden
+        if (failed && (progress || toast)) ||
+            (progress && toast && progressRect.intersects(readout.convert(readout.bounds, to: root))) {
+            failures.append("osc_status:multiple_surfaces")
+        }
         switch expected {
         case .oscRow:
-            let row = live.allSatisfy { panel.bounds.contains($0.view.frame) &&
-                abs($0.view.frame.midY - osc.scrubber.frame.midY) < 0.5 }
-            let nonoverlap = zip(live, live.dropFirst()).allSatisfy { $0.0.view.frame.maxX <= $0.1.view.frame.minX }
-            if !visible || !hit || !row || !nonoverlap || live.last?.id != "overflow" ||
-                osc.scrubber.frame.minX <= osc.elapsedLabel.frame.maxX ||
-                osc.scrubber.frame.maxX >= osc.trailingLabel.frame.minX ||
+            let time: Set<String> = ["timeline", "elapsed", "duration"]
+            let play = osc.playButton.frame
+            let track = osc.scrubber.frame
+            let aligned = live.allSatisfy { slot in
+                let frame = slot.view.frame
+                let center = time.contains(slot.id) ? track.midY : slot.id == "volume" ? osc.volumeCapsule.frame.midY : play.midY
+                return !frame.isEmpty && panel.bounds.contains(frame) && abs(frame.midY - center) < 0.5
+            }
+            let controls = live.map(\.view) + [osc.titleLabel, osc.detailLabel, osc.artwork, osc.volumeCapsule,
+                                               osc.chaptersButton, osc.queueButton].filter { !$0.isHidden }
+            let disjoint = controls.indices.allSatisfy { i in
+                panel.bounds.contains(controls[i].frame) &&
+                    controls.dropFirst(i + 1).allSatisfy { !controls[i].frame.intersects($0.frame) }
+            }
+            let targets: [NSView] = [osc.playButton, osc.scrubber, osc.trailingLabel, osc.muteButton, osc.moreButton,
+                                     osc.volumeSlider, osc.volumeReadout, osc.queueButton]
+            let reachable = targets.allSatisfy { view in
+                let center = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: panel)
+                guard let target = panel.hitTest(panel.convert(center, to: panel.superview)) else { return false }
+                return target === view || target.isDescendant(of: view)
+            }
+            if (name == "floor" && abs(root.bounds.width - 440) > 1) ||
+                !visible || !hit || !aligned || !disjoint || !reachable || live.last?.id != "overflow" ||
+                abs(play.midX - panel.bounds.midX) > 0.5 || play.maxY > track.minY ||
+                osc.queuePreviousButton.frame.maxX > play.minX || osc.queueNextButton.frame.minX < play.maxX ||
+                track.width < panel.bounds.width * 0.55 || track.minX <= osc.elapsedLabel.frame.maxX ||
+                track.maxX >= osc.trailingLabel.frame.minX ||
                 (name == "default" ? !osc.collapsed.isEmpty : osc.collapsed.isEmpty) {
                 failures.append("osc_layout:\(name)")
             }
@@ -381,9 +425,9 @@ extension VerifyRun {
                 failures.append("osc_idle_and_pins:\(name)")
             }
         case .volume:
-            let capsule = osc.volumeCapsule.convert(osc.volumeCapsule.bounds, to: osc)
-            if !visible || osc.volumeCapsule.isHidden || capsule.minY <= panel.frame.maxY ||
-                !osc.bounds.contains(capsule) || osc.volumeSlider.accessibilityRole() != .slider ||
+            let capsule = osc.volumeCapsule.frame
+            if !visible || osc.volumeCapsule.isHiddenOrHasHiddenAncestor || capsule.minX < osc.muteButton.frame.maxX ||
+                !panel.bounds.contains(capsule) || osc.volumeSlider.accessibilityRole() != .slider ||
                 abs((osc.transport?.volume.unityFraction ?? 0) - 100.0 / 130.0) > 0.001 ||
                 (name == "unity" && osc.transport?.volume.level != 100) ||
                 (name == "boost" && osc.transport?.volume.boosted != true && !options.negativeControl) {
@@ -392,7 +436,8 @@ extension VerifyRun {
         case .speed:
             if snapshot.speed != 1.5 || !toast { failures.append("osc_volume_speed:\(name)") }
         case .loading:
-            if !progress || failed || !app.statusLayer.overlay.progressLabel.stringValue.contains("Opening") {
+            let line = overlay.progressLabel.stringValue
+            if !progress || failed || !showsOpening || !(line.contains("Opening") || line == "Loading…") {
                 failures.append("osc_status:\(name)")
             }
         case .buffering:
@@ -400,8 +445,10 @@ extension VerifyRun {
                 failures.append("osc_status:\(name)")
             }
         case .failure:
-            if !failed || progress || failureCard?.detail.isEmpty != false ||
-                !app.statusLayer.overlay.sourceLabel.stringValue.contains("failure.mp4") {
+            let expectedSource = try source("failure.mp4")
+            let label = app.statusLayer.overlay.sourceLabel
+            if !failed || progress || failureCard?.source != expectedSource || failureCard?.detail.isEmpty != false ||
+                label.stringValue != "Source: Network stream" || label.toolTip != label.stringValue {
                 failures.append("osc_status:\(name)")
             }
         case .recovered:
@@ -442,6 +489,7 @@ extension VerifyRun {
             "name": name, "png": file.lastPathComponent, "capture": mode, "render_scale": 2,
             "window_bounds_points": dimensions(root.bounds), "video_bounds_points": dimensions(video.bounds),
             "osc_rect_points": dimensions(panelRect), "osc_visible": visible, "osc_hit_testable": hit,
+            "wait_visible": progress, "wait_rect_points": dimensions(progressRect),
             "cursor_hidden": osc.cursorHidden, "pin_count": osc.autoHide.pins,
             "slots": live.map { ["id": $0.id, "rect": dimensions($0.view.frame)] },
             "collapsed": osc.collapsed.map(\.id), "playback": snapshot.status.rawValue,

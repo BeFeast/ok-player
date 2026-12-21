@@ -17,8 +17,12 @@ use thiserror::Error;
 use crate::ffi;
 use crate::pump::EventPump;
 
+mod album;
+pub use album::{AlbumPlayer, AlbumState};
+mod jellyfin;
 mod poster;
 mod upright;
+mod youtube;
 
 pub use poster::{
     MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, decode_frame_at,
@@ -239,6 +243,8 @@ pub struct PlaybackDiagnostics {
     /// mpv's `paused-for-cache`: playback is held while the demuxer cache
     /// refills. Distinct from the user-facing `pause` property.
     pub paused_for_cache: bool,
+    /// A seek can wait for a remote keyframe without pausing for cache.
+    pub seeking: bool,
     /// mpv's `cache-buffering-state`: how far, in percent (0-100), the cache
     /// has refilled towards resuming playback; `None` without a cache.
     pub cache_buffering_state: Option<i64>,
@@ -332,6 +338,14 @@ pub enum MpvEvent {
     /// diagnostic only: the engine has not said the source failed, and the
     /// shell must not stop playback on it. `EndFile` is the failure event.
     DecoderWarning {
+        path: Option<String>,
+        diagnostic_messages: Vec<String>,
+    },
+    /// libmpv could not open an external file it was given with the source,
+    /// such as the separate audio stream of a resolved page. The source plays
+    /// on without it (a silent video), so no `EndFile` follows. Carries the
+    /// log lines up to the failure, which name the HTTP status of a refusal.
+    ExternalFileFailed {
         path: Option<String>,
         diagnostic_messages: Vec<String>,
     },
@@ -517,37 +531,13 @@ impl RawReader {
             vo_drops: self.get_i64("frame-drop-count")?.unwrap_or(0).max(0),
             core_idle: self.get_flag("core-idle")?.unwrap_or(false),
             paused_for_cache: self.get_flag("paused-for-cache")?.unwrap_or(false),
+            seeking: self.get_flag("seeking")?.unwrap_or(false),
             cache_buffering_state: self.get_i64("cache-buffering-state")?,
         })
     }
 
     pub(crate) fn video_dimensions(&self) -> Result<Option<VideoDimensions>, MpvError> {
-        // The window matches the image delivered to the renderer. Decoder
-        // dimensions come first during startup, but may lack filter changes.
-        for (width, height, rotation) in [
-            ("dwidth", "dheight", "video-out-params/rotate"),
-            ("video-params/dw", "video-params/dh", "video-params/rotate"),
-            ("width", "height", "video-dec-params/rotate"),
-        ] {
-            if let (Some(width), Some(height)) = (self.get_i64(width)?, self.get_i64(height)?)
-                && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
-                && width > 0
-                && height > 0
-            {
-                let rotated = self
-                    .get_i64(rotation)?
-                    .is_some_and(|degrees| degrees.rem_euclid(180) == 90);
-                return Ok(Some(if rotated {
-                    VideoDimensions {
-                        width: height,
-                        height: width,
-                    }
-                } else {
-                    VideoDimensions { width, height }
-                }));
-            }
-        }
-        Ok(None)
+        display_dimensions(|name| self.get_i64(name))
     }
 
     pub fn ab_loop_state(&self) -> Result<AbLoopState, MpvError> {
@@ -1431,7 +1421,8 @@ pub struct Mpv {
     next_request_id: AtomicU64,
     loadfile_has_index: bool,
     default_video_aspect: String,
-    discover_sidecars: bool,
+    discover_subtitles: bool,
+    discover_audio: bool,
     native_subtitle_autoload: String,
     auto_load_external_subtitles: Arc<AtomicBool>,
     software_rotation: Arc<SoftwareRotation>,
@@ -1470,6 +1461,22 @@ pub(crate) fn embedded_pre_init_options(
     ]
 }
 
+/// See [`Mpv::option_screener`]. Options written here never reach a playing
+/// engine: the handle is dropped without `mpv_initialize`.
+pub struct MpvOptionScreener(Mpv);
+
+impl MpvOptionScreener {
+    pub fn check(&self, name: &str, value: &str) -> Result<(), String> {
+        self.0.set_option(name, value).map_err(|error| {
+            let detail = match error {
+                MpvError::LibMpv(code) => error_description(code),
+                other => other.to_string(),
+            };
+            format!("libmpv rejected {name} ({detail}).")
+        })
+    }
+}
+
 impl Mpv {
     pub fn new() -> Result<Self, MpvError> {
         Self::new_with_options("no", &[])
@@ -1482,6 +1489,19 @@ impl Mpv {
     pub fn new_with_options(hwdec: &str, options: &[(String, String)]) -> Result<Self, MpvError> {
         let mut this = Self::new_uninitialized()?;
         this.configure_before_initialize(hwdec, "libmpv", options)?;
+        this.initialize()
+    }
+
+    /// Create a headless libmpv handle (`vo=null`, `hwdec=no`) and disable
+    /// scripting hooks (`load-scripts`, `ytdl`) when the runtime exposes them.
+    /// Bundled no-Lua runtimes (such as macOS) omit those options, so a missing
+    /// option means the hook is already absent.
+    pub fn new_headless_with_options(options: &[(String, String)]) -> Result<Self, MpvError> {
+        let mut this = Self::new_uninitialized()?;
+        this.configure_before_initialize("no", "null", options)?;
+        for name in ["load-scripts", "ytdl"] {
+            this.set_option_if_supported(name, "no")?;
+        }
         this.initialize()
     }
 
@@ -1514,8 +1534,20 @@ impl Mpv {
         Ok(())
     }
 
+    /// An isolated, never-initialized handle that asks this libmpv build to
+    /// parse one option at a time, so a startup snippet can drop exactly the
+    /// lines libmpv refuses instead of failing engine creation as a whole (#770).
+    pub fn option_screener() -> Result<MpvOptionScreener, MpvError> {
+        Self::new_uninitialized().map(MpvOptionScreener)
+    }
+
     pub fn deband_option(&self) -> Result<Option<String>, MpvError> {
         self.reader().get_string("options/deband")
+    }
+
+    /// Read the effective value, including an active file-local override.
+    pub fn load_unsafe_playlists(&self) -> Result<Option<bool>, MpvError> {
+        self.reader().get_flag("options/load-unsafe-playlists")
     }
 
     pub fn set_deband_option(&self, value: &str) -> Result<(), MpvError> {
@@ -1567,7 +1599,8 @@ impl Mpv {
             next_request_id: AtomicU64::new(1),
             loadfile_has_index: true,
             default_video_aspect: "no".to_owned(),
-            discover_sidecars: true,
+            discover_subtitles: true,
+            discover_audio: true,
             native_subtitle_autoload: "exact".to_owned(),
             auto_load_external_subtitles: Arc::new(AtomicBool::new(true)),
             software_rotation: Arc::default(),
@@ -1595,9 +1628,16 @@ impl Mpv {
         // Auto honors an embedded track marked as default. libmpv 0.36, used
         // by the macOS bundle, defaults to disabling this fallback.
         self.set_option_if_supported("subs-fallback", "default")?;
-        self.discover_sidecars = !options
+        self.discover_subtitles = !options
             .iter()
             .any(|(name, _)| name == "sub-auto" || name.starts_with("sub-file-paths"));
+        // An explicit audio-file-auto=no is an opt-out even though it is also
+        // mpv's default. Leave custom match rules and search paths to mpv.
+        self.discover_audio = !options.iter().any(|(name, _)| {
+            name == "audio-file-auto"
+                || name.starts_with("audio-file-paths")
+                || name.starts_with("audio-exts")
+        });
         if let Some((_, value)) = options.iter().rev().find(|(name, _)| name == "sub-auto") {
             self.native_subtitle_autoload.clone_from(value);
         }
@@ -1616,6 +1656,8 @@ impl Mpv {
 
     fn initialize(mut self) -> Result<Self, MpvError> {
         check(unsafe { ffi::mpv_initialize(self.handle.as_ptr()) })?;
+        jellyfin::register(self.handle)?;
+        youtube::register(self.handle)?;
         // Read once before the UI/event pump starts; URL loads never query properties.
         let reader = RawReader::new(self.handle);
         self.loadfile_has_index =
@@ -1625,7 +1667,13 @@ impl Mpv {
         if let Some(value) = reader.get_string("option-info/video-aspect-override/default-value")? {
             self.default_video_aspect = value;
         }
-        let warning_level = CString::new("warn").expect("static log level has no nul");
+        // The open trace also wants libmpv's verbose stream and network lines.
+        let level = if okp_core::open_trace::enabled() {
+            "v"
+        } else {
+            "warn"
+        };
+        let warning_level = CString::new(level).expect("static log level has no nul");
         check(unsafe {
             ffi::mpv_request_log_messages(self.handle.as_ptr(), warning_level.as_ptr())
         })?;
@@ -1672,14 +1720,26 @@ impl Mpv {
     /// about, register the wakeup callback, and spawn the thread that reads
     /// state off the UI thread. Idempotent; call once after the handle is
     /// created (and, in the shell, after `mark_ui_thread`).
+    ///
+    /// On Linux, `audio-device-list` / `audio-device` observation is skipped
+    /// when no PipeWire daemon socket is reachable so libmpv's PipeWire hotplug
+    /// teardown cannot stall the core thread in `pw_thread_loop_stop` (#1285).
     pub fn start_event_pump(&mut self) {
         if self.pump.is_none() {
             self.enable_sidecar_discovery();
-            self.pump = Some(EventPump::start(
-                self.handle,
-                Arc::clone(&self.auto_load_external_subtitles),
-                Arc::clone(&self.software_rotation),
-            ));
+            self.pump = Some(if audio_device_observation_available() {
+                EventPump::start(
+                    self.handle,
+                    Arc::clone(&self.auto_load_external_subtitles),
+                    Arc::clone(&self.software_rotation),
+                )
+            } else {
+                EventPump::start_without_audio_devices(
+                    self.handle,
+                    Arc::clone(&self.auto_load_external_subtitles),
+                    Arc::clone(&self.software_rotation),
+                )
+            });
         }
     }
 
@@ -1701,9 +1761,13 @@ impl Mpv {
     }
 
     fn enable_sidecar_discovery(&mut self) {
-        self.discover_sidecars =
-            self.discover_sidecars && crate::sidecar_subtitles::register(self.handle);
-        if self.discover_sidecars
+        let registered = crate::sidecar_subtitles::register(
+            self.handle,
+            self.discover_subtitles,
+            self.discover_audio,
+        );
+        self.discover_subtitles &= registered;
+        if self.discover_subtitles
             && let Err(error) = self.set_string_property("options/sub-auto", "no")
         {
             eprintln!("[okp-mpv] could not switch subtitle discovery: {error}");
@@ -1802,6 +1866,66 @@ impl Mpv {
             .as_ref()
             .map(EventPump::chapters)
             .unwrap_or_default()
+    }
+
+    /// Replace the chapter list of the loaded media without reopening it.
+    pub fn set_chapters(&self, chapters: &[(f64, Option<&str>)]) -> Result<(), MpvError> {
+        let titles: Vec<_> = chapters
+            .iter()
+            .map(|(_, title)| CString::new(title.unwrap_or_default()))
+            .collect::<Result<_, _>>()?;
+        let mut entries: Vec<_> = chapters
+            .iter()
+            .zip(&titles)
+            .map(|((seconds, _), title)| {
+                [
+                    ffi::mpv_node {
+                        value: ffi::mpv_node_value { double_: *seconds },
+                        format: ffi::MPV_FORMAT_DOUBLE,
+                    },
+                    ffi::mpv_node {
+                        value: ffi::mpv_node_value {
+                            string: title.as_ptr().cast_mut(),
+                        },
+                        format: ffi::MPV_FORMAT_STRING,
+                    },
+                ]
+            })
+            .collect();
+        let mut keys = [c"time".as_ptr().cast_mut(), c"title".as_ptr().cast_mut()];
+        let mut maps: Vec<_> = entries
+            .iter_mut()
+            .map(|entry| ffi::mpv_node_list {
+                num: entry.len() as c_int,
+                values: entry.as_mut_ptr(),
+                keys: keys.as_mut_ptr(),
+            })
+            .collect();
+        let mut values: Vec<_> = maps
+            .iter_mut()
+            .map(|map| ffi::mpv_node {
+                value: ffi::mpv_node_value { list: map },
+                format: ffi::MPV_FORMAT_NODE_MAP,
+            })
+            .collect();
+        let mut list = ffi::mpv_node_list {
+            num: values.len() as c_int,
+            values: values.as_mut_ptr(),
+            keys: ptr::null_mut(),
+        };
+        let mut node = ffi::mpv_node {
+            value: ffi::mpv_node_value { list: &mut list },
+            format: ffi::MPV_FORMAT_NODE_ARRAY,
+        };
+        // SAFETY: all node lists and strings live through the synchronous call.
+        check(unsafe {
+            ffi::mpv_set_property(
+                self.handle.as_ptr(),
+                c"chapter-list".as_ptr(),
+                ffi::MPV_FORMAT_NODE,
+                (&mut node as *mut ffi::mpv_node).cast(),
+            )
+        })
     }
 
     pub fn observed_tracks(&self) -> Vec<Track> {
@@ -1932,7 +2056,7 @@ impl Mpv {
     }
 
     /// Create libmpv's CPU-only render context. This is the no-device fallback
-    /// used when a Flatpak has no accessible DRI node.
+    /// used when the Linux renderer policy selects playback without a DRI device.
     pub fn create_software_render_context(&mut self) -> Result<(), MpvError> {
         if self.render_context.is_some() {
             return Ok(());
@@ -2145,6 +2269,21 @@ impl Mpv {
 
     pub fn toggle_ab_loop(&self) -> Result<(), MpvError> {
         self.command(&["ab-loop"])
+    }
+
+    pub fn set_ab_loop_points(&self, a: f64, b: f64) -> Result<(), MpvError> {
+        self.set_ab_loop(a, b)
+    }
+
+    /// Install explicit rehearsal boundaries in seconds. A missing B endpoint
+    /// must not leave a stray A marker behind if this engine rejects the pair.
+    pub fn set_ab_loop(&self, start: f64, end: f64) -> Result<(), MpvError> {
+        self.set_string_property("ab-loop-a", &format!("{start:.6}"))?;
+        if let Err(error) = self.set_string_property("ab-loop-b", &format!("{end:.6}")) {
+            let _ = self.clear_ab_loop();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn clear_ab_loop(&self) -> Result<(), MpvError> {
@@ -2374,7 +2513,7 @@ impl Mpv {
     /// Enable or disable automatic loading of external same-stem and tagged sidecar subtitles
     /// on subsequent opens.
     pub fn set_external_subtitle_autoload(&self, enabled: bool) -> Result<(), MpvError> {
-        let native = if enabled && (!self.discover_sidecars || self.pump.is_none()) {
+        let native = if enabled && (!self.discover_subtitles || self.pump.is_none()) {
             self.native_subtitle_autoload.as_str()
         } else {
             "no"
@@ -2429,6 +2568,13 @@ impl Mpv {
 
     pub fn set_subtitle_scale(&self, scale: f64) -> Result<(), MpvError> {
         self.set_double("sub-scale", scale.clamp(0.25, 4.0))
+    }
+
+    /// Queue a subtitle-scale update without waiting for libmpv's core thread.
+    /// Used on the UI thread during source loads so a busy core cannot stall
+    /// the window (#1285).
+    pub fn set_subtitle_scale_async(&self, scale: f64) -> Result<(), MpvError> {
+        self.set_double_async("sub-scale", scale.clamp(0.25, 4.0))
     }
 
     pub fn set_subtitle_position(&self, position: f64) -> Result<(), MpvError> {
@@ -2647,6 +2793,86 @@ impl Mpv {
             )
         })
     }
+
+    fn set_double_async(&self, name: &str, mut value: f64) -> Result<(), MpvError> {
+        let name = CString::new(name)?;
+
+        // SAFETY: libmpv copies the double payload before `mpv_set_property_async`
+        // returns, so the stack local remains valid for the full FFI call.
+        check(unsafe {
+            ffi::mpv_set_property_async(
+                self.handle.as_ptr(),
+                0,
+                name.as_ptr(),
+                ffi::MPV_FORMAT_DOUBLE,
+                &mut value as *mut _ as *mut c_void,
+            )
+        })
+    }
+}
+
+/// Whether observing `audio-device-list` is safe in the current session.
+///
+/// On Linux, libmpv's PipeWire hotplug init spawns a `pw_thread_loop` and tears
+/// it down via `pw_thread_loop_stop()` when no daemon accepts the connection;
+/// libpipewire can lose the stop wakeup and hang libmpv's core thread (#1285).
+/// Probing for a listening PipeWire Unix socket avoids entering that teardown
+/// path in headless or non-PipeWire sessions while preserving full audio-device
+/// enumeration whenever PipeWire is running.
+pub fn audio_device_observation_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let paths = pipewire_socket_paths(
+            std::env::var_os("PIPEWIRE_REMOTE").as_deref(),
+            std::env::var_os("PIPEWIRE_RUNTIME_DIR").as_deref(),
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        );
+        any_unix_socket_reachable(&paths)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+const DEFAULT_PIPEWIRE_SOCKET: &str = "pipewire-0";
+#[cfg(target_os = "linux")]
+const SYSTEM_PIPEWIRE_RUNTIME_DIR: &str = "/run/pipewire";
+
+#[cfg(target_os = "linux")]
+fn pipewire_socket_paths(
+    pipewire_remote: Option<&std::ffi::OsStr>,
+    pipewire_runtime_dir: Option<&std::ffi::OsStr>,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+) -> Vec<std::path::PathBuf> {
+    let remote = pipewire_remote
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsStr::new(DEFAULT_PIPEWIRE_SOCKET));
+    let remote_path = std::path::Path::new(remote);
+    if remote_path.is_absolute() {
+        return vec![remote_path.to_path_buf()];
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(runtime_dir) = pipewire_runtime_dir
+        .filter(|value| !value.is_empty())
+        .or_else(|| xdg_runtime_dir.filter(|value| !value.is_empty()))
+    {
+        candidates.push(std::path::Path::new(runtime_dir).join(remote_path));
+    }
+    let system_candidate = std::path::Path::new(SYSTEM_PIPEWIRE_RUNTIME_DIR).join(remote_path);
+    if !candidates.contains(&system_candidate) {
+        candidates.push(system_candidate);
+    }
+    candidates
+}
+
+#[cfg(target_os = "linux")]
+fn any_unix_socket_reachable(paths: &[std::path::PathBuf]) -> bool {
+    paths
+        .iter()
+        .any(|path| std::os::unix::net::UnixStream::connect(path).is_ok())
 }
 
 fn subtitle_style_options_for_engine<'a>(
@@ -2804,15 +3030,22 @@ fn command_args(args: &[&str]) -> Result<(Vec<CString>, Vec<*const c_char>), Mpv
 /// mpv 0.38 inserted the index argument before per-file options. Distribution
 /// suffixes do not change the command ABI; an unavailable version retains modern syntax.
 fn loadfile_has_index_argument(version: Option<&str>) -> bool {
-    let Some(version) = version else { return true };
+    version_pair(version).is_none_or(|v| v >= (0, 38))
+}
+
+fn version_pair(version: Option<&str>) -> Option<(u32, u32)> {
+    let version = version?;
     let version = version.trim_start_matches("mpv ").trim_start_matches('v');
     let mut parts = version.split('.');
     let major = parts.next().and_then(|part| part.parse::<u32>().ok());
     let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
-    match (major, minor) {
-        (Some(major), Some(minor)) => (major, minor) >= (0, 38),
-        _ => true,
-    }
+    major.zip(minor)
+}
+
+/// From mpv 0.40, stream_edl marks its origin as FS. Older versions
+/// inherit DIRECT from loadfile and can already open a stream callback.
+pub fn edl_restricts_callbacks(version: Option<&str>) -> bool {
+    version_pair(version).is_some_and(|v| v >= (0, 40))
 }
 
 /// Construct file-local options in the syntax supported by the initialized engine.
@@ -3151,6 +3384,40 @@ fn video_adjustment(value: f64) -> f64 {
     }
 }
 
+/// The display size of the image delivered to the renderer, from mpv's
+/// properties as `read` reports them.
+///
+/// Prefer the renderer's output, then the display size entering the filters.
+/// Each must include its own rotation, including an explicit zero. At startup
+/// `width` and `height` can be stored dimensions and `video-dec-params/rotate`
+/// can already be zero before mpv applies rotation and pixel aspect corrections.
+/// Taking that size would spend the window's one initial fit too early (#1179).
+fn display_dimensions<E>(
+    read: impl Fn(&str) -> Result<Option<i64>, E>,
+) -> Result<Option<VideoDimensions>, E> {
+    for (width, height, rotation) in [
+        ("dwidth", "dheight", "video-out-params/rotate"),
+        ("video-params/dw", "video-params/dh", "video-params/rotate"),
+    ] {
+        if let (Some(width), Some(height)) = (read(width)?, read(height)?)
+            && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
+            && width > 0
+            && height > 0
+            && let Some(degrees) = read(rotation)?
+        {
+            return Ok(Some(if degrees.rem_euclid(180) == 90 {
+                VideoDimensions {
+                    width: height,
+                    height: width,
+                }
+            } else {
+                VideoDimensions { width, height }
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn normalized_video_rotation(degrees: i64) -> i64 {
     degrees.rem_euclid(360) / 90 * 90
 }
@@ -3210,6 +3477,16 @@ fn format_duration(seconds: f64) -> String {
     } else {
         format!("{minutes:02}:{seconds:02}")
     }
+}
+
+/// `GL_RENDERER` of the current OpenGL context, if one is current.
+pub fn current_gl_renderer() -> Option<String> {
+    let name = unsafe { ffi::glGetString(ffi::GL_RENDERER) };
+    if name.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name.cast()) };
+    Some(name.to_string_lossy().into_owned())
 }
 
 pub fn current_render_target_size() -> Option<RenderTargetSize> {
@@ -3498,6 +3775,110 @@ mod tests {
 
     use super::*;
 
+    fn read_properties<'a>(
+        properties: &'a [(&'static str, i64)],
+    ) -> impl Fn(&str) -> Result<Option<i64>, ()> + 'a {
+        move |name| {
+            Ok(properties
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value))
+        }
+    }
+
+    #[test]
+    fn a_portrait_phone_video_is_not_sized_from_its_container_before_the_first_frame() {
+        // Before the first decoded frame mpv answers `width`/`height` from the
+        // container's codec parameters, without a rotation (#1179).
+        let before_first_frame = [("width", 3840), ("height", 2160)];
+        assert_eq!(
+            display_dimensions(read_properties(&before_first_frame)),
+            Ok(None),
+            "a size whose rotation is unknown is not known yet"
+        );
+
+        let decoded = [
+            ("video-params/dw", 3840),
+            ("video-params/dh", 2160),
+            ("video-params/rotate", 270),
+        ];
+        assert_eq!(
+            display_dimensions(read_properties(&decoded)),
+            Ok(Some(VideoDimensions {
+                width: 2160,
+                height: 3840,
+            }))
+        );
+
+        // The output filter has already turned and scaled the frame.
+        let filtered = [
+            ("dwidth", 1080),
+            ("dheight", 1920),
+            ("video-out-params/rotate", 0),
+            ("video-params/dw", 3840),
+            ("video-params/dh", 2160),
+            ("video-params/rotate", 270),
+        ];
+        assert_eq!(
+            display_dimensions(read_properties(&filtered)),
+            Ok(Some(VideoDimensions {
+                width: 1080,
+                height: 1920,
+            }))
+        );
+    }
+
+    #[test]
+    fn raw_decoder_rotation_cannot_set_the_initial_display_size() {
+        // At FILE_LOADED a raw zero can precede both the effective rotation
+        // and pixel aspect correction. Neither stored dimension is safe yet.
+        let mut properties = vec![
+            ("width", 640),
+            ("height", 360),
+            ("video-dec-params/rotate", 0),
+        ];
+        assert_eq!(display_dimensions(read_properties(&properties)), Ok(None));
+
+        properties.extend([("video-params/dw", 1280), ("video-params/dh", 360)]);
+        assert_eq!(display_dimensions(read_properties(&properties)), Ok(None));
+
+        properties.push(("video-params/rotate", 90));
+        assert_eq!(
+            display_dimensions(read_properties(&properties)),
+            Ok(Some(VideoDimensions {
+                width: 360,
+                height: 1280,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_landscape_video_keeps_its_size_through_every_tier() {
+        // Negative control: an unrotated source reads the same at every tier.
+        for properties in [
+            vec![
+                ("video-params/dw", 1920),
+                ("video-params/dh", 1080),
+                ("video-params/rotate", 0),
+            ],
+            vec![
+                ("dwidth", 1920),
+                ("dheight", 1080),
+                ("video-out-params/rotate", 0),
+            ],
+        ] {
+            assert_eq!(
+                display_dimensions(read_properties(&properties)),
+                Ok(Some(VideoDimensions {
+                    width: 1920,
+                    height: 1080,
+                })),
+                "{properties:?}"
+            );
+        }
+        assert_eq!(display_dimensions(read_properties(&[])), Ok(None));
+    }
+
     const REAL_MPV_CASE_ENV: &str = "OKP_REAL_MPV_TEST_CASE";
     const REAL_MPV_CASE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -3629,6 +4010,27 @@ mod tests {
             .unwrap();
         wait_loaded(&mpv);
         assert_eq!(selector(&mpv).as_deref(), Some(edited));
+    }
+
+    #[test]
+    fn option_screener_reports_each_rejected_option_and_accepts_the_rest() {
+        let screener = Mpv::option_screener().expect("libmpv must be loadable for okp-mpv tests");
+        assert_eq!(screener.check("cache", "yes"), Ok(()));
+        assert_eq!(screener.check("msg-level", "all=v"), Ok(()));
+        let invalid = screener
+            .check("cache", "not-a-bool")
+            .expect_err("an unparsable value is refused");
+        assert!(invalid.starts_with("libmpv rejected cache ("), "{invalid}");
+        assert!(
+            !invalid.contains("not-a-bool"),
+            "values stay out: {invalid}"
+        );
+        let unknown = screener
+            .check("okp-no-such-option", "1")
+            .expect_err("an unknown option is refused");
+        assert!(unknown.starts_with("libmpv rejected okp-no-such-option ("));
+        // A refusal does not poison the handle for the lines after it.
+        assert_eq!(screener.check("cache", "no"), Ok(()));
     }
 
     fn enter_real_mpv_case(case: &str, test_name: &str) -> bool {
@@ -4167,6 +4569,131 @@ mod tests {
             "1\n00:00:00,000 --> 00:00:02,000\nSRT SIDECAR\n",
             "subrip",
         );
+    }
+
+    #[test]
+    fn language_tagged_audio_sidecar_is_selectable_without_replacing_main_audio() {
+        if !enter_real_mpv_case(
+            "audio-sidecar",
+            "player::tests::language_tagged_audio_sidecar_is_selectable_without_replacing_main_audio",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-audio-sidecar");
+        let media = root.path().join("Film.mp4");
+        let unflagged = root.path().join("Film.mkv");
+        let sidecar = root.path().join("Film.ru.m4a");
+        let encode = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=s=64x36:r=10:d=3"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=3"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=880:duration=3"])
+            .args(["-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "aac"])
+            .arg(&media)
+            .args(["-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "aac"])
+            .args(["-disposition:a:0", "0"])
+            .arg(&unflagged)
+            .args(["-map", "2:a", "-c:a", "aac", "-disposition:a:0", "default"])
+            .arg(&sidecar)
+            .status()
+            .expect("ffmpeg is required for this test");
+        assert!(encode.success());
+        fs::write(
+            root.path().join("Film.ru.srt"),
+            "1\n00:00:00,000 --> 00:00:02,000\nSUBTITLE\n",
+        )
+        .unwrap();
+
+        let open = |media: &Path, option: Option<(&str, &str)>| {
+            let mut options = vec![
+                ("vo".to_owned(), "null".to_owned()),
+                ("ao".to_owned(), "null".to_owned()),
+                ("pause".to_owned(), "yes".to_owned()),
+            ];
+            if let Some((name, value)) = option {
+                options.push((name.to_owned(), value.to_owned()));
+            }
+            let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+            mpv.start_event_pump_without_audio_devices();
+            mpv.load_file(media).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !mpv
+                .take_lifecycle_events()
+                .iter()
+                .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+            {
+                assert!(Instant::now() < deadline, "video failed to open");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            mpv
+        };
+        let mpv = open(&media, None);
+        let tracks = mpv.observed_tracks();
+        let audio: Vec<_> = tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Audio)
+            .collect();
+        assert_eq!(audio.len(), 2, "{tracks:?}");
+        assert!(audio[0].selected && !audio[0].external);
+        let russian = audio[1];
+        assert!(russian.external && !russian.selected);
+        assert_eq!(russian.title.as_deref(), Some("Russian"));
+        assert_eq!(russian.lang.as_deref(), Some("ru"));
+        assert!(
+            tracks
+                .iter()
+                .any(|t| t.kind == TrackKind::Subtitle && t.external)
+        );
+        mpv.select_audio(Some(russian.id)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !mpv
+            .observed_tracks()
+            .iter()
+            .any(|t| t.kind == TrackKind::Audio && t.external && t.selected)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "external audio should be selectable"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(mpv);
+
+        for (option, prefer_external) in [(None, false), (Some(("alang", "rus")), true)] {
+            let mpv = open(&unflagged, option);
+            let tracks = mpv.observed_tracks();
+            let audio: Vec<_> = tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Audio)
+                .collect();
+            assert_eq!(audio.len(), 2, "{tracks:?}");
+            // mpv 0.36 keeps the M4A disposition. In 0.41 audio-add takes
+            // it from the command flags instead. Selection must agree on both.
+            assert!(!audio[0].default && !audio[0].external, "{tracks:?}");
+            assert!(audio[1].external, "{tracks:?}");
+            assert_eq!(audio[1].title.as_deref(), Some("Russian"));
+            assert_eq!(audio[0].selected, !prefer_external, "{tracks:?}");
+            assert_eq!(audio[1].selected, prefer_external, "{tracks:?}");
+        }
+
+        for (option, audio, subtitles) in [
+            ("audio-file-auto", false, true),
+            ("sub-auto", true, false),
+            ("autoload-files", false, false),
+        ] {
+            let mpv = open(&media, Some((option, "no")));
+            let tracks = mpv.observed_tracks();
+            let external = |kind| {
+                tracks
+                    .iter()
+                    .any(|track| track.kind == kind && track.external)
+            };
+            assert_eq!(external(TrackKind::Audio), audio, "{option}: {tracks:?}");
+            assert_eq!(
+                external(TrackKind::Subtitle),
+                subtitles,
+                "{option}: {tracks:?}"
+            );
+        }
     }
 
     #[test]
@@ -5209,5 +5736,211 @@ mod tests {
             Some("2"),
             "scale must be forwarded unchanged"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_socket_paths_follow_env_precedence_and_system_fallback() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            pipewire_socket_paths(None, None, Some(OsStr::new("/run/user/1000"))),
+            vec![
+                PathBuf::from("/run/user/1000/pipewire-0"),
+                PathBuf::from("/run/pipewire/pipewire-0"),
+            ]
+        );
+        assert_eq!(
+            pipewire_socket_paths(
+                Some(OsStr::new("pipewire-custom")),
+                Some(OsStr::new("/run/pw-runtime")),
+                Some(OsStr::new("/run/user/1000")),
+            ),
+            vec![
+                PathBuf::from("/run/pw-runtime/pipewire-custom"),
+                PathBuf::from("/run/pipewire/pipewire-custom"),
+            ]
+        );
+        assert_eq!(
+            pipewire_socket_paths(
+                Some(OsStr::new("/custom/abs/pipewire-0")),
+                Some(OsStr::new("/run/pw-runtime")),
+                Some(OsStr::new("/run/user/1000")),
+            ),
+            vec![PathBuf::from("/custom/abs/pipewire-0")]
+        );
+        assert_eq!(
+            pipewire_socket_paths(Some(OsStr::new("")), Some(OsStr::new("")), None),
+            vec![PathBuf::from("/run/pipewire/pipewire-0")]
+        );
+        assert_eq!(
+            pipewire_socket_paths(None, Some(OsStr::new("/run/pipewire")), None),
+            vec![PathBuf::from("/run/pipewire/pipewire-0")]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_socket_reachability_distinguishes_live_listener_from_missing_and_stale_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = socket_test_dir(
+            &[std::env::temp_dir(), std::path::PathBuf::from("/tmp")],
+            "stale-pipewire-0",
+        );
+        std::fs::create_dir_all(&dir).expect("create temp dir for socket reachability test");
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let missing = dir.join("pipewire-0");
+        assert!(!any_unix_socket_reachable(std::slice::from_ref(&missing)));
+
+        let live_path = dir.join("live-pipewire-0");
+        let listener = UnixListener::bind(&live_path).expect("bind test unix socket");
+        assert!(any_unix_socket_reachable(&[
+            missing.clone(),
+            live_path.clone()
+        ]));
+
+        drop(listener);
+
+        // A stale socket file: a socket inode with no listener behind it. It is
+        // created by binding a socket that never calls listen(), rather than by
+        // dropping a listener: other tests in this binary spawn child processes
+        // concurrently, and a child forked before exec holds a copy of the
+        // listener fd, keeping it accepting connections after drop (#1348).
+        let stale_path = dir.join("stale-pipewire-0");
+        bind_unix_socket_without_listening(&stale_path);
+        assert!(stale_path.exists());
+        assert!(!any_unix_socket_reachable(&[missing, stale_path]));
+    }
+
+    /// `sockaddr_un.sun_path` on Linux, the terminating NUL included.
+    #[cfg(target_os = "linux")]
+    const SUN_PATH_LEN: usize = 108;
+
+    /// A fresh, not yet created directory under the first of `bases` in which
+    /// `<dir>/<longest_name>` still fits `sun_path`. A build sandbox's long
+    /// `TMPDIR` plus a 7-digit process id and a timestamp can reach 108 bytes,
+    /// and bind() then fails for a reason unrelated to the code under test.
+    #[cfg(target_os = "linux")]
+    fn socket_test_dir(bases: &[std::path::PathBuf], longest_name: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after unix epoch")
+            .as_nanos();
+        let leaf = format!("okp-sock-{}-{:08x}", std::process::id(), nanos as u32);
+        bases
+            .iter()
+            .map(|base| base.join(&leaf))
+            .find(|dir| dir.join(longest_name).as_os_str().len() < SUN_PATH_LEN)
+            .unwrap_or_else(|| panic!("no socket directory short enough among {bases:?}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn socket_test_dir_skips_a_base_that_leaves_no_room_for_the_socket_name() {
+        let long_base = std::env::temp_dir().join("b".repeat(SUN_PATH_LEN));
+        let dir = socket_test_dir(
+            &[long_base, std::path::PathBuf::from("/tmp")],
+            "stale-pipewire-0",
+        );
+        assert!(dir.starts_with("/tmp"), "{}", dir.display());
+        std::fs::create_dir_all(&dir).expect("create short socket test dir");
+        let stale_path = dir.join("stale-pipewire-0");
+        bind_unix_socket_without_listening(&stale_path);
+        let reachable = any_unix_socket_reachable(std::slice::from_ref(&stale_path));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!reachable);
+    }
+
+    /// Creates a Unix stream socket file at `path` that never accepts connections.
+    #[cfg(target_os = "linux")]
+    fn bind_unix_socket_without_listening(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: plain libc socket calls on a zero-initialised sockaddr_un; the
+        // path length is checked against sun_path (leaving the NUL terminator)
+        // and the fd is closed before returning.
+        unsafe {
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            assert!(bytes.len() < addr.sun_path.len(), "socket path too long");
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+                *dst = *src as libc::c_char;
+            }
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            let rc = libc::bind(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            );
+            let bind_error = std::io::Error::last_os_error();
+            libc::close(fd);
+            assert_eq!(rc, 0, "bind {}: {bind_error}", path.display());
+        }
+    }
+
+    #[test]
+    fn set_subtitle_scale_async_updates_observed_scale() {
+        let mut mpv = Mpv::new().expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.set_subtitle_scale_async(1.35)
+            .expect("async subtitle scale update should queue");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (mpv.observed_subtitle_scale() - 1.35).abs() >= 0.005
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            (mpv.observed_subtitle_scale() - 1.35).abs() < 0.005,
+            "expected observed subtitle scale near 1.35, got {}",
+            mpv.observed_subtitle_scale()
+        );
+    }
+
+    #[test]
+    fn new_headless_with_options_uses_null_vo_and_disables_supported_scripting() {
+        let options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+            ("audio-display".to_owned(), "no".to_owned()),
+            ("idle".to_owned(), "yes".to_owned()),
+        ];
+        let mpv = Mpv::new_headless_with_options(&options)
+            .expect("headless handle must initialize even when scripting options are absent");
+        let reader = RawReader::new(mpv.handle);
+        assert_eq!(
+            reader.get_string("vo").ok().flatten().as_deref(),
+            Some("null")
+        );
+        assert_eq!(
+            reader.get_string("ao").ok().flatten().as_deref(),
+            Some("null")
+        );
+        assert_eq!(
+            reader.get_string("hwdec").ok().flatten().as_deref(),
+            Some("no")
+        );
+        // When this libmpv build includes Lua scripting, both hooks are turned off.
+        if let Ok(Some(ytdl)) = reader.get_string("ytdl") {
+            assert_eq!(ytdl, "no");
+        }
+        if let Ok(Some(load_scripts)) = reader.get_string("load-scripts") {
+            assert_eq!(load_scripts, "no");
+        }
     }
 }

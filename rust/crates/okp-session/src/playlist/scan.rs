@@ -68,6 +68,9 @@ pub(crate) fn media_in_directory(
     dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<Vec<PathBuf>, ListingStopped> {
+    if media_formats::in_macos_package(dir) {
+        return Ok(Vec::new());
+    }
     let entries = fs.read_dir(dir).map_err(|_| ListingStopped::Unreadable)?;
     let mut files = Vec::new();
     for (count, path) in entries.enumerate() {
@@ -116,12 +119,30 @@ pub fn is_playlist_file(path: &Path) -> bool {
 
 /// The playable entries of an M3U document, in document order, with relative
 /// entries resolved against the playlist file's directory.
+#[cfg(test)]
 pub(crate) fn m3u_items(text: &str, playlist_file: &Path) -> Vec<PlaylistItem> {
-    m3u::parse(text, playlist_file.parent())
-        .iter()
-        .filter_map(|entry| PlaylistItem::from_m3u_entry(entry))
-        .collect()
+    m3u_titled_items(text, playlist_file).0
 }
+
+/// [`m3u_items`] and the `#EXTINF` names the document gives its URL entries,
+/// keyed by URL. Local entries keep their file names.
+pub(crate) fn m3u_titled_items(text: &str, playlist_file: &Path) -> (Vec<PlaylistItem>, Titles) {
+    let mut titles = Titles::new();
+    let items = m3u::parse_titled(text, playlist_file.parent())
+        .into_iter()
+        .filter_map(|entry| {
+            let item = PlaylistItem::from_m3u_entry(&entry.location)?;
+            if let (PlaylistItem::Url(url), Some(title)) = (&item, entry.title) {
+                titles.entry(url.clone()).or_insert(title);
+            }
+            Some(item)
+        })
+        .collect();
+    (items, titles)
+}
+
+/// Display names of URL entries, keyed by URL.
+pub(crate) type Titles = std::collections::HashMap<String, String>;
 
 /// What an open of several sources plays.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +151,9 @@ pub enum Resolution {
     Folder(PathBuf),
     /// These items, in this order, starting with the first.
     List(Vec<PlaylistItem>),
+    /// The entries of a playlist file, in its order, with the names it gives
+    /// its URL entries.
+    Saved(Vec<PlaylistItem>, Titles),
     /// Nothing playable was found.
     Nothing,
 }
@@ -204,14 +228,16 @@ pub(crate) fn resolve(
     if media.is_empty()
         && let Some(path) = playlist_file
     {
-        let items = fs
+        let (items, titles) = fs
             .read_to_string(path)
-            .map(|text| m3u_items(&text, path))
+            .map(|text| m3u_titled_items(&text, path))
             .unwrap_or_default();
         return Ok(if items.is_empty() {
             Resolution::Nothing
-        } else {
+        } else if titles.is_empty() {
             Resolution::List(items)
+        } else {
+            Resolution::Saved(items, titles)
         });
     }
     Ok(resolution_of(media))
@@ -369,6 +395,23 @@ mod tests {
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["Episode 1.mkv", "Episode 2.MP4", "Episode 10.mkv"]);
+    }
+
+    #[test]
+    fn package_resources_never_become_automatic_siblings() {
+        let root = unique_temp_dir("okp-session-package");
+        let resources = root.path().join("Tool.BuNdLe/Resources");
+        fs::create_dir_all(&resources).unwrap();
+        let selected = resources.join("clip.mov");
+        fs::write(&selected, []).unwrap();
+        fs::write(resources.join("helper.ts"), []).unwrap();
+
+        let siblings = media_in_directory(&HostFilesystem, &resources, &not_cancelled()).unwrap();
+        assert!(siblings.is_empty());
+        assert_eq!(
+            folder_playlist(&selected, siblings),
+            [PlaylistItem::Local(selected)]
+        );
     }
 
     #[test]

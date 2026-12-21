@@ -7,12 +7,15 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+loopback-fixtures = []
 signed-updates = ["dep:sequoia-openpgp"]
 
 [dependencies]
 base64 = "0.22.1"
+encoding_rs = "=0.8.35"
 image.workspace = true
 libc.workspace = true
+lofty = { version = "0.26.0", default-features = false }
 roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true

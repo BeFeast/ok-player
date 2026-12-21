@@ -26,7 +26,8 @@ pub enum HistoryBucket {
 /// fill, because there is no fraction to show. The kind is presentation only. Nothing
 /// filters on it (shelf and History membership is recency, #776), and such an entry never
 /// resumes: [`crate::recents_shelf::is_resumable`] needs a finite positive duration (#796).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HistoryStateKind {
     Finished,
     Progress,
@@ -191,6 +192,13 @@ pub fn derive_state(position: f64, duration: f64, finished: bool) -> HistoryRowS
 pub fn folder_label(path: &str) -> String {
     if path.is_empty() {
         return String::new();
+    }
+    if let Some((_, rest)) = path.split_once("://") {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        if !host.is_empty() {
+            return host.to_owned();
+        }
     }
     let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
     if parts.len() <= 1 {
@@ -392,6 +400,11 @@ mod tests {
             (r"C:\Movies\film.mkv", "Movies"),
             (r"C:\film.mkv", "C:"), // drive-root file: fall back to the drive
             ("D:/a/b/c/clip.mp4", "b › c"), // forward slashes
+            ("https://www.youtube.com/watch?v=ecsQ4FNXjOM", "youtube.com"),
+            (
+                "http://media.local:8096/Videos/1/stream",
+                "media.local:8096",
+            ),
             ("", ""),
         ];
         for (path, expected) in cases {

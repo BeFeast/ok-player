@@ -1,0 +1,418 @@
+import AppKit
+import COKPCore
+import Observation
+
+struct LocalCatalogItem: Decodable, Identifiable, Equatable {
+    enum Kind: String, Decodable { case movie, episode, file }
+    let path, filename, title: String
+    let kind: Kind
+    let year: Int?
+    let lookupTitle: String?
+    var filmHint: String? = nil
+    var id: String { path }
+    var source: MediaSource { MediaSource(kind: .local, location: path) }
+}
+
+struct LocalCatalogFolder: Decodable, Identifiable, Equatable {
+    let path: String
+    let online, available: Bool
+    var partial: Bool? = nil
+    var id: String { path }
+    var name: String { URL(fileURLWithPath: path).lastPathComponent }
+}
+
+struct LocalCatalogDetails: Decodable {
+    let overview: String
+    let cast: [String]
+    let poster: Data?
+}
+
+struct LocalCatalogReply: Decodable {
+    var error: String?
+    var folders: [LocalCatalogFolder]?
+    var items: [LocalCatalogItem]?
+    var partial, available: Bool?
+    var details: LocalCatalogDetails?
+}
+
+/// All enumeration, NFO parsing and optional metadata requests are off the UI
+/// thread. The private switch also interrupts a multi-request lookup in Rust.
+private final class LocalCatalogAccess {
+    private let queue = DispatchQueue(label: "OKPlayer.LocalCatalog", qos: .utility)
+    private let handle: OpaquePointer?
+    private let lock = NSLock()
+    private var revision = 0
+
+    init(directory: URL) {
+        handle = directory.isFileURL ? directory.path.withCString { okp_local_catalog_new($0) } : nil
+    }
+
+    deinit {
+        if let handle { okp_local_catalog_free(handle) }
+    }
+
+    func setPrivate(_ enabled: Bool) {
+        lock.withLock {
+            revision &+= 1
+            if let handle { okp_local_catalog_set_private(handle, enabled) }
+        }
+    }
+
+    func send(_ request: [String: Any], reply: @escaping (LocalCatalogReply) -> Void) {
+        let start = lock.withLock { revision }
+        queue.async { [self] in
+            guard lock.withLock({ revision == start }) else { return }
+            let response = execute(request)
+            DispatchQueue.main.async { reply(response) }
+        }
+    }
+
+    private func execute(_ request: [String: Any]) -> LocalCatalogReply {
+        let failure = LocalCatalogReply(error: "Could not read the folder list.")
+        guard let handle, let bytes = try? JSONSerialization.data(withJSONObject: request),
+              let raw = String(decoding: bytes, as: UTF8.self).withCString({ okp_local_catalog_request(handle, $0) })
+        else { return failure }
+        defer { okp_string_free(raw) }
+        return (try? JSONDecoder().decode(LocalCatalogReply.self, from: Data(String(cString: raw).utf8))) ?? failure
+    }
+}
+
+/// A visible grid tile and its detail card share this exact image and request.
+/// Only mounted covers retain a frame outside the bounded decoder cache.
+@Observable
+final class LocalPreview {
+    fileprivate(set) var image: CGImage?
+    fileprivate(set) var failed = false
+    @ObservationIgnored fileprivate var fingerprint: String?
+    @ObservationIgnored fileprivate var users = 0
+    @ObservationIgnored fileprivate var task: Task<Void, Never>?
+
+    fileprivate var mounted: (key: String, image: CGImage)? {
+        guard let fingerprint, let image else { return nil }
+        return (fingerprint, image)
+    }
+
+    fileprivate func reset() {
+        task?.cancel()
+        task = nil
+        fingerprint = nil
+        image = nil
+        failed = false
+    }
+
+    deinit { task?.cancel() }
+}
+
+@Observable
+final class LocalCatalog {
+    typealias Send = ([String: Any], @escaping (LocalCatalogReply) -> Void) -> Void
+    enum Shelf: String, CaseIterable { case all = "All", movies = "Movies", series = "Series", files = "Files" }
+    private(set) var folders: [LocalCatalogFolder] = []
+    private(set) var items: [LocalCatalogItem] = []
+    private(set) var privateSession = true
+    private(set) var busy = false
+    private(set) var partial = false
+    private(set) var problem: String?
+    private(set) var selection: LocalCatalogItem?
+    private(set) var details: LocalCatalogDetails?
+    private(set) var loaded = false
+    var managingFolders = false {
+        didSet { if !managingFolders { candidateFolder = nil } }
+    }
+    var candidateFolder: URL?
+    @ObservationIgnored var searchControls: (([String: HistoryControl]) -> Void)?
+    @ObservationIgnored var gridControls: (([String: HistoryControl]) -> Void)?
+    @ObservationIgnored var folderControls: (([String: HistoryControl]) -> Void)?
+    @ObservationIgnored var readHistory: ([String]) -> QueryResult? = { _ in nil }
+    private var marks: [String: LibraryMark] = [:]
+    var query = ""
+    var shelf = Shelf.all
+    var year: Int?
+    // Library owns its poster references independently of History.
+    private let posters: HistoryPosters
+    private(set) var previews: [String: LocalPreview] = [:]
+    @ObservationIgnored var loadPreview: @MainActor (String, Double, Bool) async -> CGImage?
+    var affectedFolders: [LocalCatalogFolder] { folders.filter { !$0.available || $0.partial == true } }
+
+    @ObservationIgnored private let send: Send
+    @ObservationIgnored private let privacyChanged: (Bool) -> Void
+    @ObservationIgnored private var revision = 0
+
+    convenience init(configDirectory: URL, cacheDirectory: URL? = nil, sharing history: HistoryPosters? = nil) {
+        let access = LocalCatalogAccess(directory: configDirectory)
+        let directory = cacheDirectory?.appendingPathComponent("local-posters-v1", isDirectory: true)
+        self.init(send: access.send, privacyChanged: access.setPrivate,
+                  posters: HistoryPosters(directory: directory, diskLimit: 256, sharing: history))
+    }
+
+    init(send: @escaping Send, privacyChanged: @escaping (Bool) -> Void = { _ in },
+         posters: HistoryPosters = HistoryPosters()) {
+        self.posters = posters
+        loadPreview = { path, duration, retry in
+            await posters.image(path: path, duration: duration, privateSession: false, retry: retry)
+        }
+        self.send = send
+        self.privacyChanged = privacyChanged
+        posters.setPrivate(true)
+    }
+
+    func setPrivate(_ enabled: Bool) {
+        guard privateSession != enabled else { return }
+        privacyChanged(enabled)
+        revision &+= 1
+        privateSession = enabled
+        marks = [:]
+        busy = false
+        selection = nil
+        details = nil
+        managingFolders = false
+        problem = nil
+        query = ""
+        year = nil
+        shelf = .all
+        posters.setPrivate(enabled)
+        posters.clear(removeFiles: false)
+        reloadVisiblePreviews()
+        // Catalog access is explicit. Do not initiate a scan on a privacy switch.
+    }
+
+    func showPreview(_ item: LocalCatalogItem) {
+        if let active = previews[item.path] {
+            active.users += 1
+            return
+        }
+        let preview = LocalPreview()
+        preview.users = 1
+        previews[item.path] = preview
+        if !privateSession { load(item.path, preview, retry: false) }
+    }
+
+    func hidePreview(_ item: LocalCatalogItem) {
+        guard let preview = previews[item.path] else { return }
+        preview.users -= 1
+        if preview.users == 0 {
+            preview.reset()
+            previews.removeValue(forKey: item.path)
+        }
+    }
+
+    func retryPreview(_ item: LocalCatalogItem) {
+        guard !privateSession, let preview = previews[item.path], preview.failed,
+              items.contains(item) else { return }
+        load(item.path, preview, retry: true)
+    }
+
+    private func reloadVisiblePreviews(cacheCleared: Bool = false) {
+        guard !previews.isEmpty else { return }
+        let allowed = privateSession ? Set<String>() : Set(items.map(\.path))
+        for (path, preview) in previews {
+            guard allowed.contains(path) else {
+                preview.reset()
+                continue
+            }
+            // An ordinary scan must not cancel and requeue every pending decode.
+            // Removing a grant invalidates pending requests, but a still from
+            // a retained folder can be revalidated without blanking the tile.
+            if !cacheCleared && preview.image == nil && preview.task != nil { continue }
+            preview.task?.cancel()
+            load(path, preview, retry: false)
+        }
+    }
+
+    private func load(_ path: String, _ preview: LocalPreview, retry: Bool) {
+        let duration = marks[path]?.duration ?? 0
+        preview.failed = false
+        preview.task = Task { @MainActor [weak preview, posters, loadPreview] in
+            guard !Task.isCancelled else { return }
+            let cached = await posters.cachedPreview(path: path, mounted: preview?.mounted)
+            guard !Task.isCancelled else { return }
+            // Keep a mounted still while validating its fingerprint. A cache miss
+            // must remove a replaced file's old frame before waiting for libmpv.
+            preview?.fingerprint = cached?.key
+            preview?.image = cached?.image
+            if cached?.image != nil {
+                preview?.task = nil
+                return
+            }
+            let image = await loadPreview(path, duration, retry)
+            guard !Task.isCancelled, let preview else { return }
+            preview.image = image
+            preview.failed = image == nil
+            preview.task = nil
+        }
+    }
+
+    /// Project the current session's exact local paths. A similarly named
+    /// edition, remote entry or previous profile cannot supply a position.
+    func refreshHistory() {
+        guard !privateSession, !items.isEmpty else {
+            marks = [:]
+            return
+        }
+        var current: [String: LibraryMark] = [:]
+        for start in stride(from: 0, to: items.count, by: 512) {
+            let paths = items[start...].prefix(512).map(\.path)
+            guard case .history(.libraryMarks(false, let entries))? = readHistory(paths) else {
+                marks = [:]
+                return
+            }
+            for entry in entries { current[entry.path] = entry }
+        }
+        if marks != current { marks = current }
+    }
+
+    func mark(for item: LocalCatalogItem) -> LibraryMark? {
+        privateSession ? nil : marks[item.path]
+    }
+
+    func possibleEditions(of item: LocalCatalogItem) -> [LocalCatalogItem] {
+        guard item.kind == .movie else { return [] }
+        return editions(matching: item.filmHint).filter { $0.path != item.path }
+    }
+
+    func possibleEditions(of title: JellyfinTitle) -> [LocalCatalogItem] {
+        guard !privateSession, title.kind == "Movie" else { return [] }
+        return editions(matching: title.filmHint)
+    }
+
+    private func editions(matching hint: String?) -> [LocalCatalogItem] {
+        guard let hint, !hint.isEmpty else { return [] }
+        return items.filter { $0.kind == .movie && $0.filmHint == hint }
+    }
+
+    /// Native localized matching uses only library titles, filenames and years.
+    /// Directory names and History are deliberately absent from the search text.
+    func matches(_ query: String) -> [LocalCatalogItem] {
+        let words = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !words.isEmpty else { return items }
+        return items.filter { row in
+            let text = [row.title, row.filename, row.year.map { String($0) } ?? ""].joined(separator: " ")
+            return words.allSatisfy { text.localizedStandardContains($0) }
+        }
+    }
+
+    var visibleItems: [LocalCatalogItem] {
+        matches(query).filter { row in
+            guard year == nil || row.year == year else { return false }
+            switch shelf {
+            // A .file is an unclassified video from a folder in the catalog.
+            case .all, .files: return true
+            case .movies: return row.kind == .movie
+            case .series: return row.kind == .episode
+            }
+        }
+    }
+
+    func manageFolders() {
+        guard !privateSession else { return }
+        managingFolders = true
+        if !loaded { refresh() }
+    }
+
+    func selectedFolders(_ urls: [URL]) {
+        guard !privateSession, managingFolders, !busy, urls.count == 1, let selected = urls.first,
+              selected.isFileURL else { return }
+        candidateFolder = selected
+    }
+
+    func refresh() {
+        guard !busy else { return }
+        update(["action": "scan"])
+    }
+
+    func add(_ directory: URL, online: Bool) {
+        guard !privateSession, !busy, directory.isFileURL else { return }
+        update(["action": "add", "path": directory.path, "online": online])
+    }
+
+    func remove(_ folder: LocalCatalogFolder) {
+        guard !privateSession, !busy, folders.contains(folder) else { return }
+        update(["action": "remove", "path": folder.path])
+    }
+
+    func setOnline(_ allowed: Bool, for folder: LocalCatalogFolder) {
+        guard !privateSession, !busy, folders.contains(folder) else { return }
+        update(["action": "permission", "path": folder.path, "online": allowed])
+    }
+
+    private func update(_ request: [String: Any]) {
+        busy = true
+        problem = nil
+        send(request) { [weak self, current = revision] reply in
+            guard let self, current == revision else { return }
+            busy = false
+            guard let rows = reply.items, let roots = reply.folders else {
+                problem = folderProblem(reply.error ?? "Could not read the folder list.",
+                                        path: request["path"] as? String)
+                // A failed refresh cannot vouch for previously available files.
+                if request["action"] as? String == "scan" {
+                    items = []
+                    folders = []
+                    marks = [:]
+                    reloadVisiblePreviews()
+                    select(nil)
+                }
+                return
+            }
+            let removed = request["action"] as? String == "remove"
+            if removed {
+                if roots.isEmpty {
+                    posters.clear()
+                } else {
+                    let retained = Set(rows.map(\.path))
+                    posters.evict(paths: items.map(\.path).filter { !retained.contains($0) })
+                }
+            }
+            items = rows
+            folders = roots
+            refreshHistory()
+            reloadVisiblePreviews(cacheCleared: removed)
+            partial = reply.partial == true
+            loaded = true
+            if let selection, !rows.contains(selection) { select(nil) }
+            if let year, !rows.contains(where: { $0.year == year }) { self.year = nil }
+        }
+    }
+
+    private func folderProblem(_ message: String, path: String?) -> String {
+        guard !privateSession, let path else { return message }
+        return message + "\n" + path
+    }
+
+    func select(_ item: LocalCatalogItem?) {
+        if let item, !items.contains(item) { return }
+        selection = item
+        details = nil
+    }
+
+    func loadDetails(for item: LocalCatalogItem) {
+        guard !privateSession, !busy, selection == item, item.lookupTitle != nil else { return }
+        busy = true
+        problem = nil
+        send(["action": "details", "path": item.path]) { [weak self, current = revision] reply in
+            guard let self, current == revision else { return }
+            busy = false
+            guard selection == item, !privateSession else { return }
+            problem = reply.error
+            details = reply.details
+        }
+    }
+
+    /// Revalidate the folder grant and file after a scan, including for
+    /// context menus and search results that could outlive the selection.
+    func open(_ item: LocalCatalogItem, perform: @escaping (MediaSource) -> Void) {
+        guard !busy, items.contains(item) else { return }
+        busy = true
+        problem = nil
+        send(["action": "check", "path": item.path]) { [weak self, current = revision] reply in
+            guard let self, current == revision else { return }
+            busy = false
+            guard reply.available == true, items.contains(item) else {
+                let grant = folders.first { item.path.hasPrefix($0.path + "/") }
+                problem = folderProblem(reply.error ?? "This file is unavailable.", path: grant?.path)
+                return
+            }
+            perform(item.source)
+        }
+    }
+}

@@ -186,8 +186,15 @@ impl Feed {
     fn new(origin: String, cert: &[u8]) -> Result<Self> {
         use pgp::parse::Parse;
         let cert = pgp::Cert::from_bytes(cert).map_err(|e| format!("Invalid release key: {e}"))?;
+        // No connection reuse: an HTTP/1.0 server or proxy that answers with a
+        // Content-Length but without `Connection: close` still closes the socket,
+        // and ureq would put that socket back in its pool. The next request of the
+        // same check then fails with "Peer disconnected" (#1279). A check makes a
+        // handful of requests, so a fresh connection per request costs nothing.
         let agent = ureq::Agent::config_builder()
             .max_redirects(0)
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .timeout_resolve(Some(Duration::from_secs(15)))
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_send_request(Some(Duration::from_secs(15)))
@@ -308,4 +315,79 @@ pub fn matches_payload(release: &Release, path: &Path) -> Result<bool> {
     let (hash, bytes) =
         hash_reader(&mut file.take(release.size + 1)).map_err(|error| error.to_string())?;
     Ok(bytes == release.size && hash == release.sha256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Reads one request head; `false` when the peer closed the connection first.
+    fn read_request(reader: &mut BufReader<TcpStream>) -> bool {
+        let mut line = String::new();
+        let mut saw_any = false;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return false,
+                Ok(_) if line == "\r\n" && saw_any => return true,
+                Ok(_) => saw_any = true,
+            }
+        }
+    }
+
+    /// An HTTP/1.0 server that answers with a Content-Length and no
+    /// `Connection: close`, then drops any further request on the same socket
+    /// unanswered. This turns the timing race from #1279 (a server closing the
+    /// socket right after the response) into a deterministic failure for any
+    /// client that reuses the connection.
+    fn http10_server() -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reused = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reused);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let counter = Arc::clone(&counter);
+                std::thread::spawn(move || {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    if !read_request(&mut reader) {
+                        return;
+                    }
+                    writer
+                        .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .unwrap();
+                    writer.flush().unwrap();
+                    if read_request(&mut reader) {
+                        // A second request on a connection the server considers
+                        // finished: close it without an answer.
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        (port, reused)
+    }
+
+    #[test]
+    fn feed_does_not_reuse_connections_after_http10_responses() {
+        let (port, reused) = http10_server();
+        let feed = Feed::new(format!("http://127.0.0.1:{port}"), CERT).unwrap();
+        for key in [
+            "linux/beta/latest.json",
+            "linux/beta/manifests/x.sig",
+            "provenance.json",
+        ] {
+            assert_eq!(feed.metadata(key).as_deref(), Ok(&b"ok"[..]), "{key}");
+        }
+        assert_eq!(reused.load(Ordering::SeqCst), 0);
+    }
 }

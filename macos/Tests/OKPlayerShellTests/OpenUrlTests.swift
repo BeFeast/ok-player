@@ -4,6 +4,61 @@ import XCTest
 
 @MainActor
 final class OpenUrlTests: XCTestCase {
+    private final class SheetLayoutProbe: NSView {
+        var onMeasure: () -> Void = {}
+        override var fittingSize: NSSize {
+            onMeasure()
+            return frame.size
+        }
+    }
+
+    func testCorrectedCandidateStartsBeforeLayoutAndValidOpenSkipsResizing() throws {
+        let url = "https://www.youtube.com/watch?v=SampleVid01"
+        var events: [String] = []
+        let panel = OpenURLPanel(
+            state: OpenUrlStateView(ytDlpAvailable: true, ytDlpHint: "", placeholder: ""),
+            planURL: { $0 == url ? .playResolved(url: url) : .invalid(message: "Invalid URL") },
+            onCandidateChanged: { events.append($0 == url ? "candidate" : "cancel") },
+            onOpen: { events.append("open " + $0) }
+        )
+        XCTAssertFalse(panel.submit())
+        XCTAssertNotNil(panel.inlineErrorText)
+        let content = try XCTUnwrap(panel.window.contentView)
+        let probe = SheetLayoutProbe(frame: content.bounds)
+        panel.window.contentView = probe
+        probe.addSubview(content)
+        panel.urlField.stringValue = url
+        probe.onMeasure = { events.append("measure") }
+
+        panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: panel.urlField))
+        XCTAssertEqual(events.first, "candidate")
+        XCTAssertTrue(events.contains("measure"))
+        XCTAssertNil(panel.inlineErrorText)
+
+        events.removeAll()
+        XCTAssertTrue(panel.submit())
+        XCTAssertEqual(events, ["open " + url])
+    }
+
+    func testPastedCandidateIsCancelledWithoutOpeningOrInspectingClipboardOnLaunch() {
+        let url = "https://www.youtube.com/watch?v=SampleVid02"
+        var candidates: [String?] = []
+        var reads = 0
+        let panel = OpenURLPanel(
+            state: OpenUrlStateView(ytDlpAvailable: true, ytDlpHint: "", placeholder: ""),
+            pasteboardText: { reads += 1; return url },
+            planURL: { _ in XCTFail("Cancel should not plan an open"); return .invalid(message: "") },
+            onCandidateChanged: { candidates.append($0) },
+            onOpen: { _ in XCTFail("Cancel should not open media") }
+        )
+        XCTAssertEqual(reads, 0)
+        XCTAssertTrue(candidates.isEmpty)
+        panel.pasteFromClipboard()
+        panel.cancel()
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(candidates, [url, nil])
+    }
+
     func testOpenURLPanelValidSubmissionOpensCanonicalURL() {
         var opened: [String] = []
         let state = OpenUrlStateView(
@@ -58,7 +113,7 @@ final class OpenUrlTests: XCTestCase {
         XCTAssertNil(panel.inlineErrorText)
     }
 
-    func testOpenURLPanelPasteFillsFieldAndClearsError() {
+    func testOpenURLPanelPasteFillsFieldAndClearsError() throws {
         let state = OpenUrlStateView(
             ytDlpAvailable: true,
             ytDlpHint: "Web page links (YouTube, X and others) open via yt-dlp.",
@@ -73,7 +128,15 @@ final class OpenUrlTests: XCTestCase {
         XCTAssertFalse(panel.submit())
         XCTAssertNotNil(panel.inlineErrorText)
 
-        panel.pasteFromClipboard()
+        let root = try XCTUnwrap(panel.window.contentView)
+        root.layoutSubtreeIfNeeded()
+        let field = panel.urlField.convert(panel.urlField.bounds, to: root)
+        let paste = panel.pasteButton.convert(panel.pasteButton.bounds, to: root)
+        XCTAssertEqual(field.midY, paste.midY, accuracy: 1)
+        XCTAssertGreaterThan(field.width, 210)
+        XCTAssertLessThan(field.maxX, paste.minX)
+        XCTAssertTrue(root.bounds.contains(paste))
+        panel.pasteButton.performClick(nil)
         XCTAssertEqual(panel.urlField.stringValue, "https://example.com/pasted.mp4")
         XCTAssertNil(panel.inlineErrorText)
     }

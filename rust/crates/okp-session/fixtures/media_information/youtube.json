@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "result": {
+    "media_information_with_page": {
+      "source_generation": 1,
+      "status": "playing",
+      "information": {
+        "title": "First",
+        "path": "https://www.youtube.com/watch?v=fixture0001",
+        "youtube": {
+          "page_url": "https://www.youtube.com/watch?v=fixture0001",
+          "description": "First line\n\n第二行",
+          "channel": "Fixture Channel",
+          "published": "2026-12-20",
+          "view_count": 1234567,
+          "like_count": 890,
+          "categories": ["Music"],
+          "tags": ["live", "encore"]
+        },
+        "streams": [
+          { "title": "File", "rows": [
+            { "label": "Container", "value": "MP4", "highlight": false }
+          ] }
+        ],
+        "track_groups": [],
+        "streams_empty": null,
+        "stats": [],
+        "stats_empty": "No playback diagnostics available",
+        "clipboard_text": "OK Player Media Information\nApp: OK Player test\nPlatform: macOS / libmpv\n\nFirst\nPath: https://www.youtube.com/watch?v=fixture0001\n\nFile\nContainer: MP4"
+      }
+    }
+  }
+}

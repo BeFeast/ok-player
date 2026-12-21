@@ -69,8 +69,9 @@ extension VerifyRun {
         let rows = app.tracks.panel.choiceButtons
         if rows.first(where: { $0.trackAction == .addSubtitle })?.isEnabled != true ||
             rows.first(where: { $0.trackAction == .openSearch })?.isEnabled != false ||
-            rows.first(where: { $0.trackAction == .attemptScribe })?.isEnabled != false ||
-            rows.first(where: { $0.trackAction == .attemptOnlineSearch })?.isEnabled != false {
+            rows.first(where: { $0.trackAction == .openSubtitleServices })?.isEnabled != true ||
+            rows.first(where: { $0.trackAction == .replayDialogue })?.isEnabled != true ||
+            rows.first(where: { $0.trackAction == .openScenes })?.isEnabled != true {
             failures.append("subtitle_extended:no_subs_controls")
         }
         app.tracks.dismissPopover()
@@ -388,8 +389,7 @@ extension VerifyRun {
             pane.positionControl.selectedSegment != 0 ||
             pane.styleControl.selectedSegment != 0 ||
             pane.autoLoadSwitch.state != .on ||
-            pane.scribeButton.isEnabled || pane.onlineButton.isEnabled ||
-            pane.scribeBadgeLabel.stringValue != "SOON" || pane.onlineBadgeLabel.stringValue != "SOON" {
+            pane.servicesButton.isEnabled {
             failures.append("settings_subtitles:defaults")
         }
 
@@ -404,14 +404,30 @@ extension VerifyRun {
                 self.snapshot.tracks.contains { $0.kind == .subtitle && $0.selected }
         }
         try await wait("OSC auto-hidden before measuring baseline caption pixels") {
-            !self.app.osc.isRevealed
+            !self.app.osc.isRevealed && self.app.osc.panel.alphaValue < 0.01
         }
-
-        let baseline = try await waitForSubtitleFrame(label: "baseline Default/Normal/Standard caption") {
-            $0.glyphPixels > 80 && $0.captionBounds != nil
+        // A static clip behind Settings can stop presenting window swaps. Sample fresh
+        // libmpv frames until the caption settles back inside the hidden panel's band.
+        guard let video = app.video else { throw VerifyError("Missing video for subtitle baseline") }
+        video.renderForScreenshot()
+        let panel = app.osc.panel
+        var previousY: CGFloat?
+        var settled = false
+        let baseline = try await waitForSubtitleFrame(label: "baseline Default/Normal/Standard caption") { frame in
+            guard !self.app.osc.isRevealed, panel.alphaValue < 0.01, frame.glyphPixels > 80,
+                  let bounds = frame.captionBounds, bounds.minY > 0,
+                  bounds.minY / 2 < panel.convert(panel.bounds, to: video).maxY else {
+                previousY = nil
+                return false
+            }
+            settled = previousY == bounds.minY
+            previousY = bounds.minY
+            return settled
         }
-        guard let baseBounds = baseline.captionBounds else {
-            throw VerifyError("Baseline subtitle caption was not painted")
+        guard settled, let baseBounds = baseline.captionBounds else {
+            throw VerifyError("Subtitle baseline did not settle after auto-hide " +
+                "(glyphs \(baseline.glyphPixels), bounds \(String(describing: baseline.captionBounds)), " +
+                "OSC revealed \(app.osc.isRevealed), alpha \(panel.alphaValue))")
         }
 
         // 1. Style -> Classic (yellow glyphs)
@@ -661,7 +677,7 @@ extension VerifyRun {
         _ = window.makeFirstResponder(nil)
         root.layoutSubtreeIfNeeded()
         if name == "settings-subtitles-services", let pane = window.subtitlesPane {
-            pane.onlineButton.scrollToVisible(pane.onlineButton.bounds)
+            pane.servicesButton.scrollToVisible(pane.servicesButton.bounds)
         }
         window.displayIfNeeded()
         let shown = window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])

@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -76,6 +77,9 @@ class FakeGitHub:
         return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)", "conclusion": "failure",
                  "steps": [{"name": "Build app", "conclusion": "failure"}]}]
 
+    def annotations(self, job_id):
+        return []
+
     def job_log(self, job_id):
         return "error: cannot find 'PaletteRole' in scope\n"
 
@@ -114,12 +118,12 @@ class Clock:
         self.now += seconds
 
 
-def run_bridge(github, remote=None, timeout=3600, download_dir=None):
+def run_bridge(github, remote=None, timeout=3600, download_dir=None, **kwargs):
     clock, lines = Clock(), []
     remote = remote or FakeRemote()
     subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
                             poll_seconds=30, start_timeout=300)
-    passed, report = subject.run(SHA, REF, timeout, download_dir)
+    passed, report = subject.run(SHA, REF, timeout, download_dir, **kwargs)
     return passed, report, lines, remote
 
 
@@ -254,6 +258,173 @@ class BridgeOutcomeTests(unittest.TestCase):
         self.assertIn("  ::error::Task osc-status (shard 2) exited 1, expected 0", lines)
 
 
+# Job lists and check-run annotations recorded from real GitHub runs of the macOS
+# workflow; mac-ci-bridge-runs.json says per case which run it comes from.
+RECORDED = json.loads((Path(__file__).with_name("mac-ci-bridge-runs.json")).read_text(encoding="utf-8"))
+
+
+class RecordedGitHub(FakeGitHub):
+    """A run that ends as a recorded GitHub run did, with that run's jobs."""
+
+    def __init__(self, case, artifact=None):
+        recorded = RECORDED[case]
+        state = (recorded["run"]["status"], recorded["run"]["conclusion"])
+        super().__init__([state], artifact)
+        self.recorded = recorded
+        self.annotation_reads = []
+
+    def jobs(self, run_id):
+        return self.recorded["jobs"]
+
+    def annotations(self, job_id):
+        self.annotation_reads.append(job_id)
+        if str(job_id) not in self.recorded["annotations"]:
+            raise bridge.BridgeError("GitHub GET check-runs annotations answered 403")
+        return self.recorded["annotations"][str(job_id)]
+
+    def job_log(self, job_id):
+        return f"log of job {job_id}\n"
+
+
+def diagnose_recorded(case, deadline=False):
+    recorded = RECORDED[case]
+    annotations = {int(job_id): notes for job_id, notes in recorded["annotations"].items()}
+    return bridge.diagnose(recorded["jobs"], annotations, SHA, deadline=deadline)
+
+
+class DiagnosisTests(unittest.TestCase):
+    """#1226: say why a run failed before looking for its ZIP."""
+
+    def assert_retry_hint(self, diagnosis):
+        self.assertIn(f"The check stays failed until {SHA[:12]} completes the build and every "
+                      "verification shard in one run; rerun the macOS PR check for this commit.",
+                      diagnosis.lines)
+
+    def test_zero_step_cancellation_with_the_capacity_annotation_is_a_runner_allocation_failure(self):
+        diagnosis = diagnose_recorded("allocation_with_capacity_annotation")
+        self.assertEqual(diagnosis.kind, "runner_allocation")
+        self.assertIn("Cause: hosted runner allocation failure: 'Build Apple Silicon app (GitHub-hosted)' "
+                      "never got a macos-26 runner (GitHub: the job was not acquired by a hosted runner). "
+                      "It ran no step and built nothing.", diagnosis.lines)
+        self.assertIn("GitHub noted a macOS arm64 capacity constraint.", diagnosis.lines)
+        self.assertFalse(any("build or test failure" in line for line in diagnosis.lines), diagnosis.lines)
+        self.assert_retry_hint(diagnosis)
+
+    def test_zero_step_cancellation_without_an_annotation_is_still_a_runner_allocation_failure(self):
+        diagnosis = diagnose_recorded("allocation_without_annotation")
+        self.assertEqual(diagnosis.kind, "runner_allocation")
+        self.assertIn("Cause: hosted runner allocation failure: 'Verify relocated ZIP at 2× (shard 3/3)' "
+                      "never got a macos-26 runner (no runner was assigned and no step ran). "
+                      "It ran no step and built nothing.", diagnosis.lines)
+        self.assertNotIn("GitHub noted a macOS arm64 capacity constraint.", diagnosis.lines)
+        self.assert_retry_hint(diagnosis)
+
+    def test_zero_step_job_cancelled_by_a_person_is_not_an_allocation_failure(self):
+        recorded = RECORDED["allocation_without_annotation"]
+        job = next(job for job in recorded["jobs"] if job["runner_id"] == 0)
+        notes = {job["id"]: [{"message": "The run was canceled by @someone.", "annotation_level": "failure"}]}
+        diagnosis = bridge.diagnose(recorded["jobs"], notes, SHA)
+        self.assertNotEqual(diagnosis.kind, "runner_allocation")
+
+    def test_build_failure_is_an_application_failure(self):
+        diagnosis = diagnose_recorded("build_failure")
+        self.assertEqual(diagnosis.kind, "application")
+        self.assertIn("Cause: build or test failure in 'Build Apple Silicon app (GitHub-hosted)': "
+                      "'Build app' failure.", diagnosis.lines)
+        self.assertFalse(any("allocation" in line for line in diagnosis.lines), diagnosis.lines)
+        self.assertEqual(diagnosis.quiet_jobs, set())
+
+    def test_shard_cancelled_while_its_tests_ran_is_a_verification_failure_not_allocation(self):
+        diagnosis = diagnose_recorded("verification_failure_after_steps_ran")
+        self.assertEqual(diagnosis.kind, "application")
+        self.assertIn("Cause: build or test failure in 'Verify relocated ZIP at 2× (shard 2/3)': "
+                      "'Run assigned 2× verification shard' cancelled.", diagnosis.lines)
+        self.assertFalse(any("allocation" in line for line in diagnosis.lines), diagnosis.lines)
+
+    def test_failed_upload_after_the_build_ran_is_an_artifact_upload_failure(self):
+        diagnosis = diagnose_recorded("artifact_upload_failure_after_build_ran")
+        self.assertEqual(diagnosis.kind, "artifact_upload")
+        self.assertIn("Cause: artifact upload failed after 'Build Apple Silicon app (GitHub-hosted)' ran: "
+                      "'Upload build receipt for verification shards'.", diagnosis.lines)
+        self.assertFalse(any("build or test failure" in line or "allocation" in line
+                             for line in diagnosis.lines), diagnosis.lines)
+
+    def test_bridge_deadline_is_its_own_cause(self):
+        diagnosis = diagnose_recorded("bridge_deadline_while_queued", deadline=True)
+        self.assertEqual(diagnosis.kind, "bridge_deadline")
+        self.assertTrue(diagnosis.lines[0].startswith("Cause: bridge deadline (#1154)"), diagnosis.lines)
+        self.assertIn("Still waiting for a hosted runner at the deadline: "
+                      "'Build Apple Silicon app (GitHub-hosted)'", diagnosis.lines)
+        self.assertFalse(any("allocation failure" in line for line in diagnosis.lines), diagnosis.lines)
+
+
+class RecordedBridgeTests(unittest.TestCase):
+    """The bridge's summary, log and exit for the recorded runs."""
+
+    def test_allocation_failure_is_reported_before_the_missing_zip_and_stays_red(self):
+        github = RecordedGitHub("allocation_with_capacity_annotation", artifact=None)
+        passed, report, lines, remote = run_bridge(github)
+        self.assertFalse(passed)
+        cause = next(i for i, line in enumerate(report) if line.startswith("Cause: hosted runner allocation"))
+        missing = report.index("The run published no macOS artifact: a job never got a runner.")
+        self.assertLess(report.index("Conclusion: failure"), cause)
+        self.assertLess(cause, missing)
+        self.assertIn("::error::" + report[cause], lines)
+        # The aggregate job only failed because the build never ran: its log is noise.
+        self.assertNotIn("Last 1 log lines of 'Aggregate macOS build and verification':", lines)
+        self.assertEqual(github.annotation_reads, [151975818810])
+        self.assertNotIn(REF, remote.refs)
+
+    def test_allocation_failure_without_readable_annotations_is_reported_and_red(self):
+        github = RecordedGitHub("allocation_without_annotation", artifact_zip())
+        passed, report, lines, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertTrue(any(line.startswith("Cause: hosted runner allocation failure: "
+                                            "'Verify relocated ZIP at 2× (shard 3/3)'") for line in report), report)
+        self.assertTrue(any(line.startswith("warning: could not read the annotations") for line in lines), lines)
+
+    def test_build_failure_prints_the_failing_logs(self):
+        github = RecordedGitHub("build_failure", artifact=None)
+        passed, report, lines, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertIn("Cause: build or test failure in 'Build Apple Silicon app (GitHub-hosted)': "
+                      "'Build app' failure.", report)
+        self.assertIn("Last 1 log lines of 'Build Apple Silicon app (GitHub-hosted)':", lines)
+        self.assertIn("Last 1 log lines of 'Aggregate macOS build and verification':", lines)
+        self.assertIn("The run published no macOS artifact.", report)
+
+    def test_upload_failure_is_reported(self):
+        github = RecordedGitHub("artifact_upload_failure_after_build_ran", artifact=None)
+        passed, report, _, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertIn("The build ran; its artifact did not reach GitHub, so later jobs had nothing to verify.",
+                      report)
+
+    def test_bridge_deadline_reads_the_jobs_cancels_and_stays_red(self):
+        github = RecordedGitHub("bridge_deadline_while_queued", artifact=None)
+        passed, report, _, remote = run_bridge(github, timeout=600)
+        self.assertFalse(passed)
+        self.assertIn("Conclusion: timed out (bridge deadline)", report)
+        self.assertTrue(any(line.startswith("Cause: bridge deadline (#1154)") for line in report), report)
+        self.assertEqual(github.cancelled, [100])
+        self.assertNotIn(REF, remote.refs)
+
+    def test_forgejo_status_names_the_cause(self):
+        class Statuses:
+            def __init__(self):
+                self.posted = []
+
+            def status(self, sha, state, description, target_url=None):
+                self.posted.append((state, description))
+
+        statuses, clock = Statuses(), Clock()
+        subject = bridge.Bridge(RecordedGitHub("allocation_with_capacity_annotation"), FakeRemote(),
+                                out=lambda line: None, sleep=clock.sleep, clock=clock, forgejo=statuses)
+        passed, _ = subject.run(SHA, REF, 3600)
+        self.assertFalse(passed)
+        self.assertEqual(statuses.posted[-1], ("failure", "macOS build failure: hosted runner not allocated"))
+
+
 class CommandLineTests(unittest.TestCase):
     def run_script(self, *args, env_extra=None, cwd=None):
         env = {key: value for key, value in os.environ.items()
@@ -350,6 +521,8 @@ class ScopeTests(unittest.TestCase):
 
     def test_path_set(self):
         needs = [
+            "macos/Helpers/okp-jellyfin-keychain.signed", "scripts/build-macos-jellyfin-keychain.sh",
+            "scripts/tests/macos-beta-publisher.Tests.py",
             "macos/Package.swift", "scripts/build-macos-preview.sh", "scripts/generate-macos-icon.py",
             "scripts/macos-signing-identity.sh", "scripts/tests/macos-signing-identity.Tests.sh",
             "scripts/mac-ci-bridge.py", "brand/palette.json",
@@ -394,6 +567,230 @@ class GitRemoteTests(unittest.TestCase):
             self.assertEqual(remote.sha_of(REF), second)
             self.assertTrue(remote.delete_if_at(REF, second))
             self.assertIsNone(remote.sha_of(REF))
+
+
+class DeadlineAndProgressTests(unittest.TestCase):
+    """#1154: collect long progressing runs with queue gaps, cancel stalled runs within a bound."""
+
+    def test_long_progressing_run_with_shard_queue_time_is_collected_without_premature_cancellation(self):
+        clock = Clock()
+
+        class TimelineGitHub(FakeGitHub):
+            def __init__(self):
+                super().__init__([("queued", None)], artifact_zip())
+
+            def _state_and_jobs(self):
+                t = clock.now
+                if t < 15 * 60:
+                    step_idx = int(t // 180) + 1
+                    steps = [{"name": f"build-step-{i}", "status": "completed", "conclusion": "success"}
+                             for i in range(1, step_idx)]
+                    steps.append({"name": f"build-step-{step_idx}", "status": "in_progress", "conclusion": None})
+                    return ("in_progress", None), [
+                        {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 10, "steps": steps},
+                    ]
+                if t < 40 * 60:
+                    # 25 minutes of pure shard queue time after build succeeded.
+                    return ("in_progress", None), [
+                        {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "completed", "conclusion": "success", "runner_id": 10,
+                         "steps": [{"name": "Build app", "status": "completed", "conclusion": "success"}]},
+                        {"id": 2, "name": "Verify relocated ZIP at 2× (shard 1/3)",
+                         "status": "queued", "conclusion": None, "runner_id": 0, "steps": []},
+                        {"id": 3, "name": "Verify relocated ZIP at 2× (shard 2/3)",
+                         "status": "queued", "conclusion": None, "runner_id": 0, "steps": []},
+                        {"id": 4, "name": "Verify relocated ZIP at 2× (shard 3/3)",
+                         "status": "queued", "conclusion": None, "runner_id": 0, "steps": []},
+                    ]
+                if t < 62 * 60:
+                    step_idx = int((t - 40 * 60) // 300) + 1
+                    steps = [{"name": f"shard-step-{i}", "status": "completed", "conclusion": "success"}
+                             for i in range(1, step_idx)]
+                    steps.append({"name": f"shard-step-{step_idx}", "status": "in_progress", "conclusion": None})
+                    return ("in_progress", None), [
+                        {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "completed", "conclusion": "success", "runner_id": 10,
+                         "steps": [{"name": "Build app", "status": "completed", "conclusion": "success"}]},
+                        {"id": 2, "name": "Verify relocated ZIP at 2× (shard 1/3)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 21, "steps": steps},
+                        {"id": 3, "name": "Verify relocated ZIP at 2× (shard 2/3)",
+                         "status": "completed", "conclusion": "success", "runner_id": 22,
+                         "steps": [{"name": "Run shard", "status": "completed", "conclusion": "success"}]},
+                        {"id": 4, "name": "Verify relocated ZIP at 2× (shard 3/3)",
+                         "status": "completed", "conclusion": "success", "runner_id": 23,
+                         "steps": [{"name": "Run shard", "status": "completed", "conclusion": "success"}]},
+                    ]
+                if t < 64 * 60:
+                    return ("in_progress", None), [
+                        {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "completed", "conclusion": "success", "runner_id": 10, "steps": []},
+                        {"id": 2, "name": "Verify relocated ZIP at 2× (shard 1/3)",
+                         "status": "completed", "conclusion": "success", "runner_id": 21, "steps": []},
+                        {"id": 5, "name": "Aggregate macOS build and verification",
+                         "status": "in_progress", "conclusion": None, "runner_id": 30,
+                         "steps": [{"name": "Merge evidence", "status": "in_progress", "conclusion": None}]},
+                    ]
+                return ("completed", "success"), [
+                    {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                     "status": "completed", "conclusion": "success", "runner_id": 10, "steps": []},
+                    {"id": 5, "name": "Aggregate macOS build and verification",
+                     "status": "completed", "conclusion": "success", "runner_id": 30, "steps": []},
+                ]
+
+            def _current(self):
+                (status, conclusion), _ = self._state_and_jobs()
+                run = self._run(100, status, conclusion)
+                run["head_sha"] = SHA
+                return run
+
+            def jobs(self, run_id):
+                _, jobs = self._state_and_jobs()
+                return jobs
+
+        github, remote, lines = TimelineGitHub(), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        # Active budget is 60 min, hard wall-clock ceiling is 82 min, stall limit is 35 min.
+        # Total wall-clock is 64 min (> 60 min), but active execution is only 39 min.
+        passed, report = subject.run(SHA, REF, 60 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertTrue(passed, report)
+        self.assertEqual(github.cancelled, [])
+        self.assertIn("Conclusion: success", report)
+        self.assertGreaterEqual(clock.now, 64 * 60)
+        self.assertNotIn(REF, remote.refs)
+
+    def test_stalled_queued_run_is_cancelled_at_stall_deadline(self):
+        clock = Clock()
+
+        class QueuedForeverGitHub(FakeGitHub):
+            def jobs(self, run_id):
+                return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "queued", "conclusion": None, "runner_id": 0, "steps": []}]
+
+        github, remote, lines = QueuedForeverGitHub([("queued", None)]), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 75 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertFalse(passed)
+        self.assertEqual(github.cancelled, [100])
+        self.assertIn("Conclusion: timed out (bridge deadline)", report)
+        self.assertTrue(any("no job or step progress" in line for line in report), report)
+        # Cancelled at ~35 min stall limit, well before the 82 min hard ceiling.
+        self.assertLess(clock.now, 40 * 60)
+
+    def test_stalled_in_progress_run_is_cancelled_at_stall_deadline(self):
+        clock = Clock()
+
+        class HungStepGitHub(FakeGitHub):
+            def jobs(self, run_id):
+                if clock.now < 60:
+                    return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                             "status": "in_progress", "conclusion": None, "runner_id": 10,
+                             "steps": [{"name": "Set up job", "status": "in_progress", "conclusion": None}]}]
+                return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 10,
+                         "steps": [{"name": "Set up job", "status": "completed", "conclusion": "success"},
+                                   {"name": "Build app", "status": "in_progress", "conclusion": None}]}]
+
+        github, remote, lines = HungStepGitHub([("in_progress", None)]), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 75 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertFalse(passed)
+        self.assertEqual(github.cancelled, [100])
+        self.assertIn("Conclusion: timed out (bridge deadline)", report)
+        self.assertTrue(any("no job or step progress" in line for line in report), report)
+        self.assertLess(clock.now, 40 * 60)
+
+    def test_continuously_changing_runaway_run_is_cancelled_at_hard_wall_clock_cap(self):
+        clock = Clock()
+
+        class RunawayGitHub(FakeGitHub):
+            def jobs(self, run_id):
+                step_num = int(clock.now // 300) + 1
+                return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 10,
+                         "steps": [{"name": f"step-{step_num}", "status": "in_progress", "conclusion": None}]}]
+
+        github, remote, lines = RunawayGitHub([("in_progress", None)]), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 90 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertFalse(passed)
+        self.assertEqual(github.cancelled, [100])
+        self.assertIn("Conclusion: timed out (bridge deadline)", report)
+        self.assertTrue(any("wall-clock limit" in line for line in report), report)
+        self.assertLess(clock.now, 84 * 60)
+
+    def test_transient_jobs_api_error_does_not_reset_stall_timer(self):
+        clock = Clock()
+
+        class FlakyJobsGitHub(FakeGitHub):
+            def __init__(self):
+                super().__init__([("in_progress", None)])
+                self.job_calls = 0
+
+            def jobs(self, run_id):
+                self.job_calls += 1
+                if self.job_calls % 2 == 0:
+                    raise bridge.BridgeError("GitHub GET jobs answered 502")
+                return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)",
+                         "status": "in_progress", "conclusion": None, "runner_id": 10,
+                         "steps": [{"name": "Build app", "status": "in_progress", "conclusion": None}]}]
+
+        github, remote, lines = FlakyJobsGitHub(), FakeRemote(), []
+        subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 75 * 60, max_timeout_seconds=82 * 60,
+                                     stall_timeout_seconds=35 * 60)
+        self.assertFalse(passed)
+        self.assertEqual(github.cancelled, [100])
+        self.assertLess(clock.now, 40 * 60)
+
+    def test_exact_revision_mismatch_in_run_or_artifact_is_rejected(self):
+        wrong_sha = "b" * 40
+
+        class WrongHeadShaGitHub(FakeGitHub):
+            def run(self, run_id):
+                result = super().run(run_id)
+                result["head_sha"] = wrong_sha
+                return result
+
+        github = WrongHeadShaGitHub([("in_progress", None), ("completed", "success")], artifact_zip())
+        passed, report, _, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertTrue(any("expected" in line for line in report), report)
+
+        # Also verify source-sha.txt inside the artifact is checked when present.
+        buffer = io.BytesIO()
+        archive = b"app bytes"
+        digest = hashlib.sha256(archive).hexdigest()
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            bundle.writestr("ok-player-macos-arm64.zip", archive)
+            bundle.writestr("SHA256SUMS.txt", f"{digest}  ok-player-macos-arm64.zip\n")
+            bundle.writestr("source-sha.txt", f"{wrong_sha}\n")
+        github2 = FakeGitHub([("completed", "success")], buffer.getvalue())
+        passed2, report2, _, _ = run_bridge(github2)
+        self.assertFalse(passed2)
+        self.assertTrue(any("source-sha.txt" in line for line in report2), report2)
+
+    def test_workflow_and_bridge_timeout_budgets_fit_runner_ceiling(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        workflow = yaml.safe_load((ROOT / ".forgejo/workflows/macos-pr-check.yml").read_text())
+        wf_timeout = workflow["jobs"]["bridge"]["timeout-minutes"]
+        self.assertGreaterEqual(bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES, 75)
+        self.assertGreater(bridge.DEFAULT_MAX_TIMEOUT_MINUTES, bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES)
+        self.assertLessEqual(bridge.DEFAULT_MAX_TIMEOUT_MINUTES + 5, wf_timeout)
+        self.assertGreaterEqual(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, 35)
+        self.assertLess(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, bridge.DEFAULT_MAX_TIMEOUT_MINUTES)
 
 
 if __name__ == "__main__":

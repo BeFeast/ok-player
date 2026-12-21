@@ -1,5 +1,6 @@
 use super::*;
-use okp_core::signed_updates::{CHECK_INTERVAL, Channel, FOCUS_THROTTLE, Platform, Release};
+use okp_core::signed_update_state::AppImageUpdateLifecycle;
+use okp_core::signed_updates::{CHECK_INTERVAL, Channel, Platform, Release};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
@@ -11,20 +12,10 @@ pub(crate) struct AppImageUpdates {
     root: PathBuf,
     helper: PathBuf,
     build: String,
-    view: RefCell<View>,
+    lifecycle: RefCell<AppImageUpdateLifecycle>,
     rows: RefCell<Vec<Rows>>,
     about: RefCell<Vec<glib::WeakRef<gtk::Label>>>,
-    last_automatic: Cell<Option<Instant>>,
     player: RefCell<std::rc::Weak<RefCell<PlayerState>>>,
-}
-
-struct View {
-    channel: Channel,
-    offer: Option<Release>,
-    problem: Option<String>,
-    last_check: Option<SystemTime>,
-    work: Option<&'static str>,
-    skipped: bool,
 }
 
 struct Rows {
@@ -71,17 +62,9 @@ impl AppImageUpdates {
             root,
             helper,
             build: build.to_owned(),
-            view: RefCell::new(View {
-                channel,
-                offer: None,
-                problem: None,
-                last_check: None,
-                work: None,
-                skipped: false,
-            }),
+            lifecycle: RefCell::new(AppImageUpdateLifecycle::new(channel)),
             rows: RefCell::new(Vec::new()),
             about: RefCell::new(Vec::new()),
-            last_automatic: Cell::new(None),
             player: RefCell::new(std::rc::Weak::new()),
         }))
     }
@@ -136,26 +119,46 @@ impl AppImageUpdates {
         result.add_css_class("okp-update-status");
 
         let channel = gtk::DropDown::from_strings(&["Beta", "Stable"]);
+        channel.add_css_class("okp-settings-dropdown");
         channel.update_property(&[gtk::accessible::Property::Label("Release channel")]);
-        channel.set_selected(u32::from(self.view.borrow().channel == Channel::Stable));
+        channel.set_selected(u32::from(
+            self.lifecycle.borrow().view().channel == Channel::Stable,
+        ));
+        let channel_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        channel_row.add_css_class("okp-settings-row");
         let channel_label = gtk::Label::new(Some("Release channel"));
+        channel_label.add_css_class("okp-info-label");
+        channel_label.set_hexpand(true);
         channel_label.set_xalign(0.0);
-        section.append(&channel_label);
-        section.append(&channel);
+        channel_row.append(&channel_label);
+        channel_row.append(&channel);
+        section.append(&channel_row);
 
-        let automatic = gtk::CheckButton::with_label("Automatic checks");
-        automatic.set_active(state.borrow().settings.auto_check_updates());
+        let automatic_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        automatic_row.add_css_class("okp-settings-switch-row");
+        let automatic_label = gtk::Label::new(Some("Automatic checks"));
+        automatic_label.add_css_class("okp-settings-row-title");
+        automatic_label.set_hexpand(true);
+        automatic_label.set_xalign(0.0);
+        automatic_row.append(&automatic_label);
+        let automatic = settings_switch_button(
+            state.borrow().settings.auto_check_updates(),
+            "Automatic checks",
+        );
         let settings = Rc::downgrade(state);
-        automatic.connect_toggled(move |control| {
+        automatic.connect_clicked(move |button| {
+            let enabled = !button.has_css_class("is-active");
+            set_settings_switch_active(button, enabled);
             if let Some(state) = settings.upgrade() {
                 let mut state = state.borrow_mut();
-                state.settings.set_auto_check_updates(control.is_active());
+                state.settings.set_auto_check_updates(enabled);
                 if let Err(error) = state.settings.save() {
                     eprintln!("Could not save automatic update checks: {error}");
                 }
             }
         });
-        section.append(&automatic);
+        automatic_row.append(&automatic);
+        section.append(&automatic_row);
         section.append(&result);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -182,25 +185,18 @@ impl AppImageUpdates {
             } else {
                 Channel::Stable
             };
-            let view = updates.view.borrow();
-            let can_change = view.channel != selection && view.work.is_none();
-            drop(view);
-            if can_change {
-                match updates.save_preference("update-channel", selection.name()) {
-                    Ok(()) => {
-                        let mut view = updates.view.borrow_mut();
-                        view.channel = selection;
-                        view.offer = None;
-                        view.last_check = None;
-                        view.skipped = false;
-                        drop(view);
-                        updates.check(false, None);
-                    }
-                    Err(error) => {
-                        updates.view.borrow_mut().problem = Some(error.to_string());
-                        updates.refresh();
-                    }
-                }
+            let changed = updates
+                .lifecycle
+                .borrow_mut()
+                .choose_channel(selection, |channel| {
+                    updates
+                        .save_preference("update-channel", channel.name())
+                        .map_err(|error| error.to_string())
+                });
+            if changed {
+                updates.check(false, None);
+            } else {
+                updates.refresh();
             }
         });
         let updates = Rc::clone(self);
@@ -209,17 +205,11 @@ impl AppImageUpdates {
         install.connect_clicked(move |_| updates.install());
         let updates = Rc::clone(self);
         skip.connect_clicked(move |_| {
-            let mut view = updates.view.borrow_mut();
-            if let Some(offer) = &view.offer {
-                match updates.save_preference(
-                    &format!("skipped-{}", view.channel.name()),
-                    &offer.build.to_string(),
-                ) {
-                    Ok(()) => view.skipped = true,
-                    Err(error) => view.problem = Some(error.to_string()),
-                }
-            }
-            drop(view);
+            updates.lifecycle.borrow_mut().skip(|channel, build| {
+                updates
+                    .save_preference(&format!("skipped-{}", channel.name()), build)
+                    .map_err(|error| error.to_string())
+            });
             updates.refresh();
         });
         self.refresh();
@@ -242,23 +232,15 @@ impl AppImageUpdates {
     }
 
     fn check(self: &Rc<Self>, automatic: bool, toast: Option<Rc<StatusToast>>) {
-        if self.view.borrow().work.is_some() {
+        let Some(channel) = self
+            .lifecycle
+            .borrow_mut()
+            .start_check(automatic, Instant::now())
+        else {
             return;
-        }
-        if automatic {
-            if self
-                .last_automatic
-                .get()
-                .is_some_and(|at| at.elapsed() < FOCUS_THROTTLE)
-            {
-                return;
-            }
-            self.last_automatic.set(Some(Instant::now()));
-        }
-        let channel = self.view.borrow().channel;
+        };
         let mut command = self.command("check", channel);
         self.work(
-            "Checking for updates…",
             move || {
                 let output = command.output().map_err(|error| error.to_string())?;
                 if !output.status.success() {
@@ -268,65 +250,33 @@ impl AppImageUpdates {
                     .map_err(|error| error.to_string())
             },
             move |updates, result| {
-                let mut view = updates.view.borrow_mut();
-                view.last_check = Some(SystemTime::now());
-                match result {
-                    Ok(offer) => {
-                        let skipped = std::fs::read_to_string(
-                            updates.root.join(format!("skipped-{}", channel.name())),
-                        )
-                        .ok();
-                        view.skipped = offer.as_ref().is_some_and(|release| {
-                            skipped
-                                .as_ref()
-                                .is_some_and(|value| value.trim() == release.build.to_string())
-                        });
-                        if let (Some(toast), Some(release)) = (toast, &offer)
-                            && !view.skipped
-                            && view.offer.as_ref() != Some(release)
-                        {
-                            toast.show(&format!(
-                                "OK Player build {} is available in Settings → Updates.",
-                                release.build
-                            ));
-                        }
-                        view.offer = offer;
-                    }
-                    Err(error) => view.problem = Some(error),
+                let skipped = std::fs::read_to_string(
+                    updates.root.join(format!("skipped-{}", channel.name())),
+                )
+                .ok();
+                let build = updates.lifecycle.borrow_mut().finish_check(
+                    result,
+                    skipped.as_deref(),
+                    SystemTime::now(),
+                );
+                if let (Some(toast), Some(build)) = (toast, build) {
+                    toast.show(&format!(
+                        "OK Player build {build} is available in Settings → Updates."
+                    ));
                 }
             },
         );
     }
 
     fn install(self: &Rc<Self>) {
-        let view = self.view.borrow();
-        let Some(offer) = &view.offer else { return };
-        if view.work.is_some() {
+        let Some((channel, sha256)) = self.lifecycle.borrow_mut().start_install() else {
             return;
-        }
-        let mut command = self.command("install", view.channel);
-        command
-            .arg(&offer.sha256)
-            .arg(std::process::id().to_string());
+        };
+        let mut command = self.command("install", channel);
+        command.arg(sha256).arg(std::process::id().to_string());
         let root = self.root.clone();
-        drop(view);
         self.work(
-            "Downloading and verifying update…",
-            move || {
-                let mut child =
-                    spawn_detached(&command, &root).map_err(|error| error.to_string())?;
-                let mut line = String::new();
-                BufReader::new(child.stdout.take().expect("piped stdout"))
-                    .read_line(&mut line)
-                    .map_err(|error| error.to_string())?;
-                if line.trim_end() != "ready" {
-                    let output = child
-                        .wait_with_output()
-                        .map_err(|error| error.to_string())?;
-                    return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-                }
-                Ok(child)
-            },
+            move || stage_and_confirm(spawn_detached(&command, &root).map_err(|e| e.to_string())?),
             |updates, result| {
                 let result = result.and_then(|mut child| {
                     let player = updates
@@ -335,32 +285,22 @@ impl AppImageUpdates {
                         .upgrade()
                         .ok_or("The player window has closed.")?;
                     save_current_progress(&player);
-                    child
-                        .stdin
-                        .take()
-                        .expect("piped stdin")
-                        .write_all(b"relaunch\n")
-                        .map_err(|error| error.to_string())?;
+                    commit(&mut child)?;
                     if !close_player_window() {
                         return Err("Could not close OK Player for restart.".into());
                     }
                     Ok(())
                 });
-                if let Err(error) = result {
-                    updates.view.borrow_mut().problem = Some(error);
-                }
+                updates.lifecycle.borrow_mut().finish_install(result);
             },
         );
     }
 
     fn work<T: Send + 'static>(
         self: &Rc<Self>,
-        message: &'static str,
         run: impl FnOnce() -> Result<T, String> + Send + 'static,
         finish: impl FnOnce(&Self, Result<T, String>) + 'static,
     ) {
-        self.view.borrow_mut().work = Some(message);
-        self.view.borrow_mut().problem = None;
         self.refresh();
         let updates = Rc::downgrade(self);
         let (sender, receiver) = mpsc::channel();
@@ -379,7 +319,6 @@ impl AppImageUpdates {
                     Err("The updater stopped unexpectedly.".into())
                 }
             };
-            updates.view.borrow_mut().work = None;
             finish.take().expect("one update result")(&updates, result);
             updates.refresh();
             glib::ControlFlow::Break
@@ -391,35 +330,19 @@ impl AppImageUpdates {
     }
 
     pub(crate) fn status(&self) -> String {
-        let view = self.view.borrow();
-        if let Some(work) = view.work {
-            work.to_owned()
-        } else if let Some(problem) = &view.problem {
-            problem.clone()
-        } else if let Some(offer) = &view.offer {
-            format!(
-                "Available version {} · Build {}{}",
-                offer.version,
-                offer.build,
-                if view.skipped { " (skipped)" } else { "" }
-            )
-        } else if view.last_check.is_some() {
-            "You’re up to date.".to_owned()
-        } else {
-            "No update check yet.".to_owned()
-        }
+        self.lifecycle.borrow().view().status
     }
 
     fn refresh(&self) {
-        let status = self.status();
+        let view = self.lifecycle.borrow().view();
+        let status = &view.status;
         self.about.borrow_mut().retain(|label| {
             let Some(label) = label.upgrade() else {
                 return false;
             };
-            label.set_text(&status);
+            label.set_text(status);
             true
         });
-        let view = self.view.borrow();
         let last = view
             .last_check
             .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
@@ -437,17 +360,13 @@ impl AppImageUpdates {
                 return false;
             };
             result.set_text(&format!("Last checked {last}\n{status}"));
-            channel.set_sensitive(view.work.is_none());
-            check.set_sensitive(view.work.is_none());
-            install.set_visible(view.offer.is_some());
-            install.set_sensitive(view.work.is_none());
-            install.set_label(if view.skipped {
-                "Install Anyway"
-            } else {
-                "Install & Relaunch"
-            });
-            skip.set_visible(view.offer.is_some());
-            skip.set_sensitive(view.work.is_none() && !view.skipped);
+            channel.set_sensitive(view.can_configure);
+            check.set_sensitive(view.can_check);
+            install.set_visible(view.has_offer);
+            install.set_sensitive(view.can_install);
+            install.set_label(view.install_label);
+            skip.set_visible(view.has_offer);
+            skip.set_sensitive(view.can_skip);
             true
         });
     }
@@ -462,6 +381,55 @@ impl AppImageUpdates {
     }
 }
 
+/// Wait for the updater to stage the verified download, then ask it to check
+/// the signed channel again. Only `confirmed` lets the caller go on to `commit`
+/// and close the player; the updater installs once the player has quit after
+/// that `commit`, and nothing if the player goes away before sending it. Any other reply closes
+/// the updater's input, and it exits without touching the installed app.
+fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
+    let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    if line.trim_end() != "ready" {
+        let output = child
+            .wait_with_output()
+            .map_err(|error| error.to_string())?;
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    child
+        .stdin
+        .as_mut()
+        .expect("piped stdin")
+        .write_all(b"confirm\n")
+        .map_err(|error| error.to_string())?;
+    line.clear();
+    reader
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    let problem = match line.trim_end() {
+        "confirmed" => return Ok(child),
+        "superseded" => "A newer build replaced this update. Check for updates again.".to_owned(),
+        "withdrawn" => "This update was withdrawn. OK Player stays on this version.".to_owned(),
+        other => match other.strip_prefix("retry ") {
+            Some(detail) => format!("Could not confirm the update. {detail}"),
+            None => "The updater stopped unexpectedly.".to_owned(),
+        },
+    };
+    drop(child.stdin.take());
+    let _ = child.wait();
+    Err(problem)
+}
+
+/// Authorize the install the updater confirmed; the caller closes the player next.
+fn commit(child: &mut Child) -> Result<(), String> {
+    let mut input = child.stdin.take().ok_or("The updater input is closed.")?;
+    input
+        .write_all(b"commit\n")
+        .map_err(|error| error.to_string())
+}
+
 fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
     // The old runtime can finish unmounting as soon as the player exits.
     // Execute from the managed filesystem, separate from the AppImage mount.
@@ -470,12 +438,13 @@ fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
         .tempdir_in(root)?;
     let executable = detached.path().join("okp-updater");
     std::fs::copy(command.get_program(), &executable)?;
-    let child = Command::new(executable)
+    let mut child_command = Command::new(executable);
+    child_command
         .args(command.get_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let child = okp_core::process_spawn::spawn(&mut child_command)?;
     // spawn returns after exec, so Linux retains the open inode.
     drop(detached);
     Ok(child)
@@ -485,12 +454,142 @@ fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
 mod tests {
     use super::*;
 
+    fn fake_updater(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn install_closes_the_player_only_after_the_updater_confirms_the_channel() {
+        // The updater sees `confirm`, then `commit` only after it answered
+        // `confirmed`; never the first-generation `relaunch`.
+        let mut confirmed = stage_and_confirm(fake_updater(
+            r#"echo ready; read -r a; [ "$a" = confirm ] && echo confirmed; read -r b; [ "$b" = commit ]"#,
+        ))
+        .unwrap();
+        commit(&mut confirmed).unwrap();
+        assert!(confirmed.wait().unwrap().success());
+
+        for (reply, problem) in [
+            (
+                "withdrawn",
+                "This update was withdrawn. OK Player stays on this version.",
+            ),
+            (
+                "superseded",
+                "A newer build replaced this update. Check for updates again.",
+            ),
+            ("retry Offline", "Could not confirm the update. Offline"),
+        ] {
+            // A refused install leaves the player open and lets the updater exit.
+            let script = format!(
+                r#"echo ready; read -r command; echo "{reply}"; read -r rest || echo closed >&2"#
+            );
+            assert_eq!(
+                stage_and_confirm(fake_updater(&script)).err().as_deref(),
+                Some(problem)
+            );
+        }
+        assert_eq!(
+            stage_and_confirm(fake_updater("echo 'bad signature' >&2; exit 1"))
+                .err()
+                .as_deref(),
+            Some("bad signature")
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn appimage_update_settings_project_check_skip_and_install_results() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let helper = root.path().join("okp-updater");
+            std::fs::write(
+                &helper,
+                r#"#!/bin/sh
+[ "$1" = check ] || exit 1
+printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","filename":"fixture","sha256":"expected-digest","size":1,"schema":1,"channel":"beta","platform":"linux-appimage","fingerprint":"fixture","key":"fixture","provenance_sha256":"fixture"}'
+"#,
+            ).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let updates = Rc::new(AppImageUpdates {
+                root: root.path().to_owned(),
+                helper,
+                build: "184".to_owned(),
+                lifecycle: RefCell::new(AppImageUpdateLifecycle::new(Channel::Beta)),
+                rows: RefCell::new(Vec::new()),
+                about: RefCell::new(Vec::new()),
+                player: RefCell::new(std::rc::Weak::new()),
+            });
+            let player = Rc::new(RefCell::new(PlayerState::default()));
+            let _section = updates.section(&player);
+            let (result, check, install, skip) = {
+                let rows = updates.rows.borrow();
+                let row = &rows[0];
+                (
+                    row.result.upgrade().unwrap(),
+                    row.check.upgrade().unwrap(),
+                    row.install.upgrade().unwrap(),
+                    row.skip.upgrade().unwrap(),
+                )
+            };
+
+            assert!(!install.is_visible());
+            check.emit_clicked();
+            assert!(!check.is_sensitive());
+            assert!(result.text().contains("Checking for updates"));
+            wait_for_update(&check);
+            assert!(install.is_visible());
+            assert!(skip.is_sensitive());
+            assert!(
+                result
+                    .text()
+                    .contains("Available version 0.11.0-beta.0.185")
+            );
+
+            skip.emit_clicked();
+            assert!(!skip.is_sensitive());
+            assert_eq!(install.label().as_deref(), Some("Install Anyway"));
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("skipped-beta")).unwrap(),
+                "185\n"
+            );
+
+            check.emit_clicked();
+            wait_for_update(&check);
+            assert!(result.text().contains("(skipped)"));
+            std::fs::remove_file(&updates.helper).unwrap();
+            let install_error = std::fs::metadata(&updates.helper).unwrap_err().to_string();
+            install.emit_clicked();
+            assert!(result.text().contains("Downloading and verifying update"));
+            wait_for_update(&check);
+            assert!(result.text().contains(&install_error));
+            assert!(install.is_sensitive());
+        });
+    }
+
+    fn wait_for_update(check: &gtk::Button) {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !check.is_sensitive() && Instant::now() < deadline {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(check.is_sensitive(), "updater did not finish");
+    }
+
     #[test]
     fn restart_helper_executes_outside_the_original_appimage_directory() {
         let original = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let helper = original.path().join("okp-updater");
-        std::fs::copy("/bin/sh", &helper).unwrap();
+        // Symlink instead of copy so no write descriptor is open while other test threads fork.
+        std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
         let mut command = Command::new(helper);
         command.args(["-c", r#"read -r message; printf '%s' "$message""#]);
         let mut child = spawn_detached(&command, managed.path()).unwrap();

@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "source": "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov",
+  "length": 372178639,
+  "sample": "5f0a608201cdad10b6c9d46e448547bdebbf641dc9bb6d68fbbeaba30c4f41bf",
+  "events": [
+    {"start":25,"end":35,"kind":"visible","text":"Vanja Rukavina · Thom"},
+    {"start":25,"end":35,"kind":"visible","text":"Denise Rebergen · Celia"},
+    {"start":31,"end":35,"kind":"fact","text":"The film combines live action with visual effects made in Blender.","source":"Production credits · 10:22"},
+    {"start":602,"end":608,"kind":"music","text":"End credits · Joram Letwory","source":"Music and sound credit · 10:03"},
+    {"start":606,"end":608,"kind":"fact","text":"The credits list two performers for Thom at different ages.","source":"Cast credits · 10:06"}
+  ]
+}

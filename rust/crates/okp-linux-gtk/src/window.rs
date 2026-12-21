@@ -157,7 +157,18 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
 
     let identity = AppIdentity::linux();
     let state = Rc::new(RefCell::new(PlayerState::default()));
-    state.borrow_mut().signed_appimage = crate::signed_appimage::AppImageUpdates::detect();
+    {
+        let mut state = state.borrow_mut();
+        state.karaoke = karaoke::ShellKaraoke::from_settings(&state.settings);
+        state.signed_appimage = crate::signed_appimage::AppImageUpdates::detect();
+        let external_cookies = state.settings.youtube_external_cookies();
+        state
+            .replay_cache
+            .set_youtube_cookies(external_cookies.as_ref());
+        state.url_resolver.set_external_cookies(external_cookies);
+        state.url_resolver.enable_managed_tools();
+        state.url_resolver.enable_guest_start();
+    }
     let retention = state.borrow().settings.history_retention();
     match state
         .borrow_mut()
@@ -192,14 +203,24 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title(&identity.name)
-        .default_width(1120)
-        .default_height(680)
+        .default_width(1280)
+        .default_height(800)
         .decorated(false)
         .build();
-    if env::var_os("OKP_NARROW_COMMAND_PREVIEW").is_some() {
-        window.set_default_size(480, 270);
+    if let Some((w, h)) = env::var("OKP_WINDOW_SIZE")
+        .ok()
+        .and_then(|raw| {
+            let (w, h) = raw.trim().split_once('x')?;
+            Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
+        })
+        .filter(|(w, h)| *w >= 320 && *h >= 240)
+    {
+        window.set_default_size(w, h);
+    } else if env::var_os("OKP_NARROW_COMMAND_PREVIEW").is_some() {
+        window.set_default_size(440, 520);
     }
     window.add_css_class("okp-player-window");
+    window_frame::custom_title(&window);
     apply_compact_accessibility_classes(&window);
     window.set_icon_name(Some(LINUX_ICON_NAME));
     let aspect_resize_state = AspectResizeState::new();
@@ -220,15 +241,66 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             );
         });
     }
+    {
+        let tiled_state = Rc::clone(&state);
+        window.connect_realize(move |window| {
+            let Some(toplevel) = window
+                .surface()
+                .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok())
+            else {
+                return;
+            };
+            let apply_tiled = {
+                let win = window.clone();
+                let tiled_state = Rc::clone(&tiled_state);
+                move |toplevel: &gdk::Toplevel| {
+                    let s = toplevel.state();
+                    let tiled = s.intersects(
+                        gdk::ToplevelState::TILED
+                            | gdk::ToplevelState::TOP_TILED
+                            | gdk::ToplevelState::RIGHT_TILED
+                            | gdk::ToplevelState::BOTTOM_TILED
+                            | gdk::ToplevelState::LEFT_TILED,
+                    );
+                    if tiled {
+                        win.add_css_class("is-tiled");
+                    } else {
+                        win.remove_css_class("is-tiled");
+                    }
+                    mpv_bridge::sync_native_plane_corner_radius(
+                        &tiled_state,
+                        mpv_bridge::shell_corner_radius(&win),
+                    );
+                }
+            };
+            apply_tiled(&toplevel);
+            toplevel.connect_state_notify(move |toplevel| apply_tiled(toplevel));
+        });
+    }
     connect_aspect_resize_shift(&window, &aspect_resize_state);
+    connect_resize_authority(&window, &aspect_resize_state);
 
-    let video_host = VideoHost::for_display(&gtk::prelude::WidgetExt::display(&window));
+    let (video_host, renderer_mode) =
+        VideoHost::for_display(&gtk::prelude::WidgetExt::display(&window));
+    state.borrow_mut().renderer_mode = renderer_mode;
     if video_host.is_native() {
         window.add_css_class("okp-native-video");
     }
 
+    let initial_appearance = resolve_live_appearance(&state.borrow().settings);
+    css::apply_palette_css(initial_appearance);
+    if initial_appearance.is_dark() {
+        window.add_css_class("is-dark");
+    } else {
+        window.add_css_class("is-light");
+    }
     let overlay = gtk::Overlay::new();
     overlay.add_css_class("okp-root");
+    if initial_appearance.is_dark() {
+        overlay.add_css_class("is-dark");
+    } else {
+        overlay.add_css_class("is-light");
+    }
     if video_host.is_native() {
         overlay.add_css_class("okp-native-video");
     }
@@ -249,9 +321,259 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let window_chrome = build_player_window_chrome(&window, Rc::clone(&status_toast));
     sync_player_window_chrome_fullscreen(&window_chrome, &window);
     let empty_surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&status_toast));
-    let lyrics_surface = build_lyrics_surface(state.borrow().settings.lrclib_base_url());
+    empty_surface.apply_theme_classes(initial_appearance.is_dark());
+    watch_system_settings_theme(window.upcast_ref(), Rc::clone(&state));
+    crate::music_scene::install(&empty_surface, &state);
+    {
+        // Back to browsing, on the page it was left on: a film opened from History goes
+        // back to History. The video keeps playing underneath and docks into the bar.
+        let browse_surface = empty_surface.clone();
+        let browse_window = window.clone();
+        let browse_state = Rc::clone(&state);
+        let browse_toast = Rc::clone(&status_toast);
+        window_chrome.browse_button.connect_clicked(move |_| {
+            browse_surface.open_browse(
+                browse_surface.browse_return_page(),
+                &browse_window,
+                Rc::clone(&browse_state),
+                Rc::clone(&browse_toast),
+            );
+        });
+        // Escape takes the same way back while a video owns the window (see `keyboard.rs`).
+        let browse_action = gtk::gio::SimpleAction::new(BROWSE_ACTION, None);
+        browse_action.set_enabled(false);
+        let action_button = window_chrome.browse_button.clone();
+        let panel = controls.up_next_revealer.clone();
+        let panel_fade = controls.side_panel_fade_revealer.clone();
+        let panel_toggle = controls.chapters_button.clone();
+        let panel_peer = controls.up_next_button.clone();
+        let panel_visible = Rc::clone(&controls.side_panel_user_visible);
+        let panel_pinned = Rc::clone(&controls.side_panel_pinned);
+        let panel_chrome = Rc::clone(&chrome);
+        browse_action.connect_activate(move |_, _| {
+            // An open drawer is what Escape dismisses first.
+            if panel_visible.get() {
+                set_side_panel_user_visible(
+                    &panel,
+                    &panel_fade,
+                    &panel_toggle,
+                    &panel_visible,
+                    &panel_pinned,
+                    &panel_chrome,
+                    false,
+                );
+                panel_peer.remove_css_class("is-selected");
+                return;
+            }
+            action_button.emit_clicked();
+        });
+        window.add_action(&browse_action);
+        // While Home/History/Music/Library is shown its own top bar owns the strip: the
+        // window chrome keeps only the window controls (see `set_surface_owns_top`).
+        let owns_chrome = window_chrome.clone();
+        owns_chrome.set_surface_owns_top(empty_surface.widget().can_target());
+        empty_surface
+            .widget()
+            .connect_notify_local(Some("can-target"), move |revealer, _| {
+                owns_chrome.set_surface_owns_top(revealer.can_target());
+            });
+        // Wire Keep on top in the top bar's More menu to the window's pin state.
+        let pin_state = window_chrome.always_on_top_state();
+        let pin_window = window.clone();
+        let pin_toast = Rc::clone(&status_toast);
+        let pin_surface = empty_surface.clone();
+        empty_surface
+            .top_bar
+            .more
+            .set_checks(state.borrow().private_session, pin_state.get());
+        empty_surface
+            .top_bar
+            .more
+            .keep_on_top
+            .connect_clicked(move |_| {
+                let next = !pin_state.get();
+                match set_window_always_on_top(&pin_window, next) {
+                    AlwaysOnTopResult::Applied => {
+                        pin_state.set(next);
+                        pin_toast.show(if next {
+                            "Window pinned on top"
+                        } else {
+                            "Window unpinned"
+                        });
+                    }
+                    AlwaysOnTopResult::Unavailable => {
+                        pin_toast.show("Keep on top is managed by your desktop compositor");
+                    }
+                }
+                pin_surface
+                    .top_bar
+                    .more
+                    .set_checks(pin_surface.private_session.get(), pin_state.get());
+            });
+        // Wire Up Next in the now-playing chip's context menu.
+        let chip_surface = empty_surface.clone();
+        let chip_up_next_btn = controls.up_next_button.clone();
+        empty_surface
+            .top_bar
+            .chip
+            .up_next
+            .connect_clicked(move |_| match chip_surface.chip_kind.get() {
+                ChipKind::Music => {
+                    chip_surface.show_now_playing();
+                    chip_surface.set_music_queue_open(true);
+                }
+                ChipKind::Video | ChipKind::ParkedVideo => {
+                    chip_surface.close_browse();
+                    chip_up_next_btn.emit_clicked();
+                }
+            });
+        // Ctrl+K focuses the top bar's command field from anywhere in the window.
+        let cmd_keys = gtk::EventControllerKey::new();
+        cmd_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let cmd_surface = empty_surface.clone();
+        let cmd_window = window.clone();
+        let cmd_state = Rc::clone(&state);
+        let cmd_toast = Rc::clone(&status_toast);
+        cmd_keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let ctrl_only = modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                && !modifiers.contains(gdk::ModifierType::ALT_MASK)
+                && !modifiers.contains(gdk::ModifierType::SUPER_MASK);
+            if ctrl_only
+                && modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                && matches!(key, gdk::Key::b | gdk::Key::B)
+            {
+                crate::feedback::open(&cmd_window, &cmd_state);
+                return glib::Propagation::Stop;
+            }
+            if ctrl_only && matches!(key, gdk::Key::k | gdk::Key::K) {
+                if !cmd_surface.widget().can_target() {
+                    cmd_surface.open_browse(
+                        cmd_surface.browse_return_page(),
+                        &cmd_window,
+                        Rc::clone(&cmd_state),
+                        Rc::clone(&cmd_toast),
+                    );
+                }
+                cmd_surface.top_bar.command.focus();
+                return glib::Propagation::Stop;
+            }
+            // Ctrl+O opens a file from anywhere, beside whatever key Open File is bound to:
+            // it is the chord the menu names when the binding is still the bare letter.
+            if ctrl_only
+                && !modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                && matches!(key, gdk::Key::o | gdk::Key::O)
+                && keyboard_action_for_event(&cmd_state.borrow().settings, key, modifiers).is_none()
+            {
+                open_media_dialog(&cmd_window, Rc::clone(&cmd_state), Rc::clone(&cmd_toast));
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(cmd_keys);
+    }
+    {
+        let refresh_overlay = overlay.clone();
+        let refresh_surface = empty_surface.clone();
+        let refresh_window = window.clone();
+        let refresh_timeline = controls.timeline_rail.clone();
+        let refresh_volume = controls.volume.clone();
+        state.borrow_mut().appearance_refresh = Some(Rc::new(move |resolved| {
+            let is_dark = resolved.is_dark();
+            refresh_surface.apply_theme_classes(is_dark);
+            sync_root_theme_classes(
+                &refresh_overlay,
+                refresh_overlay.has_css_class("has-video-scrim"),
+                is_dark,
+            );
+            if is_dark {
+                refresh_window.add_css_class("is-dark");
+                refresh_window.remove_css_class("is-light");
+            } else {
+                refresh_window.add_css_class("is-light");
+                refresh_window.remove_css_class("is-dark");
+            }
+            refresh_timeline.queue_draw();
+            refresh_volume.queue_draw();
+            refresh_overlay.queue_draw();
+        }));
+    }
+    let lyrics_surface = build_lyrics_surface(
+        Rc::clone(&state),
+        LyricsQueueTarget {
+            panel_toggle: controls.chapters_button.clone(),
+            up_next_tab: controls.up_next_tab.clone(),
+            panel_visible: Rc::clone(&controls.side_panel_user_visible),
+            panel_mode: Rc::clone(&controls.side_panel_mode),
+        },
+    );
     let media_state_overlay =
         MediaStateOverlay::new(&window, Rc::clone(&state), Rc::clone(&status_toast));
+    let xray_overlay = crate::xray::XRayOverlay::new(
+        Rc::clone(&state),
+        Rc::clone(&chrome),
+        Rc::clone(&status_toast),
+    );
+    {
+        let xray_toggle = Rc::clone(&xray_overlay);
+        window_chrome.xray_button.connect_clicked(move |_| {
+            xray_toggle.toggle();
+        });
+    }
+    {
+        let fb_win = window.clone();
+        let fb_state = Rc::clone(&state);
+        window_chrome.feedback_button.connect_clicked(move |_| {
+            crate::feedback::open(&fb_win, &fb_state);
+        });
+    }
+    {
+        let xray_keys = gtk::EventControllerKey::new();
+        xray_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let xray_for_key = Rc::clone(&xray_overlay);
+        xray_keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let ctrl_shift = modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                && modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                && !modifiers.contains(gdk::ModifierType::ALT_MASK)
+                && !modifiers.contains(gdk::ModifierType::SUPER_MASK);
+            if ctrl_shift && matches!(key, gdk::Key::j | gdk::Key::J) {
+                xray_for_key.toggle();
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::Escape && xray_for_key.is_visible() {
+                xray_for_key.hide();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(xray_keys);
+    }
+    {
+        let xray_weak = Rc::downgrade(&xray_overlay);
+        let btn_weak = window_chrome.xray_button.downgrade();
+        let state_ref = Rc::clone(&state);
+        glib::timeout_add_local(Duration::from_millis(450), move || {
+            let (Some(xray), Some(btn)) = (xray_weak.upgrade(), btn_weak.upgrade()) else {
+                return glib::ControlFlow::Break;
+            };
+            let (url, pos) = {
+                let st = state_ref.borrow();
+                (
+                    st.current_url.clone(),
+                    st.mpv
+                        .as_ref()
+                        .and_then(|m| m.observed_playback_state().time_pos),
+                )
+            };
+            let available = url
+                .as_deref()
+                .is_some_and(okp_core::jellyfin::is_direct_play);
+            if btn.is_visible() != available {
+                btn.set_visible(available);
+            }
+            xray.sync_source(url.as_deref(), pos);
+            glib::ControlFlow::Continue
+        });
+    }
     chrome.set_child(&control_bar);
     for widget in window_chrome.auto_hide_widgets() {
         chrome.add_linked_motion_widget(widget);
@@ -300,8 +622,12 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     // the non-modal error card captures input; paused/loading leave the canvas usable.
     overlay.add_overlay(media_state_overlay.widget());
     overlay.add_overlay(window_chrome.widget());
+    overlay.add_overlay(&xray_overlay.revealer);
     overlay.add_overlay(chrome.widget());
     overlay.add_overlay(&controls.up_next_revealer);
+    controls
+        .volume
+        .attach_readout_overlay(&overlay, &controls.osc_bar);
     let resize_handles = build_player_resize_handles(&window, &aspect_resize_state);
     let compact_mode = CompactMode::build(
         &window,
@@ -320,11 +646,8 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     }
     overlay.add_overlay(&update_surface);
     overlay.add_overlay(status_toast.widget());
-    let diagnostic_resize_handles = resize_handles.clone();
-    for resize_handle in resize_handles {
-        overlay.add_overlay(&resize_handle);
-    }
-    window.set_child(Some(&overlay));
+    install_resize_frame(&window, &overlay, &resize_handles);
+    let diagnostic_resize_handles = resize_handles;
     chrome.add_cursor_widget(&overlay);
     connect_chrome_activity(&overlay, Rc::clone(&chrome));
 
@@ -381,6 +704,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     connect_drop(&window, Rc::clone(&state), empty_surface.clone());
     connect_keyboard(
         &window,
+        empty_surface.clone(),
         Rc::clone(&state),
         Rc::clone(&status_toast),
         Rc::clone(&chrome),
@@ -460,8 +784,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         chrome.show_persistently();
         controls.more_button.clone()
     });
-    let volume_preview = env::var_os("OKP_VOLUME_PREVIEW")
-        .map(|mode| (controls.volume.clone(), mode.to_string_lossy().into_owned()));
+    let volume_preview = env::var_os("OKP_VOLUME_PREVIEW").map(|mode| {
+        chrome.set_has_media(true);
+        chrome.pin();
+        (controls.volume.clone(), mode.to_string_lossy().into_owned())
+    });
     // No Wayland client can be asked where its window is, so an input harness has to be
     // told. Under OKP_DEBUG_INTERACTIONS the shell reports the toplevel, the video plane
     // and the chrome planes it must avoid; everything else here stays untouched.
@@ -517,44 +844,44 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                 NestedPlanes {
                     host: "welcome",
                     prefix: "recent-card",
-                    css_class: "okp-recent-card",
+                    css_class: "okp-continue-item",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "recents-more",
-                    css_class: "okp-recents-history-button",
+                    css_class: "okp-home-section-link",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-headline",
-                    css_class: "okp-welcome-recents-title",
+                    css_class: "okp-lead-title",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-subtitle",
-                    css_class: "okp-welcome-recents-subtitle",
+                    css_class: "okp-lead-meta",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-shelf",
-                    css_class: "okp-recents-shelf",
+                    css_class: "okp-continue-shelf",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-actions",
-                    css_class: "okp-welcome-action-row",
+                    css_class: "okp-lead-actions",
                 },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-footer",
-                    css_class: "okp-idle-footer",
+                    css_class: "okp-topbar",
                 },
-                // Index 0 is the History affordance and index 1 the settings button - the
-                // one the operator's screenshot showed cut in half.
+                // Search / command control and the overflow menu in the top bar: every
+                // browse-bar action must stay inside narrow windows without clipping.
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-footer-button",
-                    css_class: "okp-idle-footer-button",
+                    css_class: "okp-topbar-control",
                 },
                 // The playback chrome, for the same reason: a headless check can
                 // only assert the OSC reflows at a narrow width if it can see the
@@ -597,6 +924,13 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                     prefix: "window-pin",
                     css_class: "okp-player-window-pin",
                 },
+                // The Chapters panel Detect chapters row, so headless smokes press the real
+                // action after the window fits to the video instead of guessing from width.
+                NestedPlanes {
+                    host: "side-panel",
+                    prefix: "chapters-detect",
+                    css_class: "okp-detect-row",
+                },
             ],
         },
     );
@@ -632,6 +966,10 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     // primary window first, then release the payload once the media engine is ready. This keeps
     // playback from starting behind an unmapped or transparent toplevel on GNOME/Wayland.
     window.present();
+    // A download run offers to install itself; an installed or updated run replaces the stock
+    // legacy launcher icon (#1332).
+    crate::appimage_install::migrate_launcher_icons_on_startup();
+    crate::appimage_install::offer_install_on_startup(&window);
     if let Some(more_button) = more_popover_preview {
         // Test-only mapped-anchor poll, symmetric with the volume preview below.
         // GtkMenuButton::popup is a no-op until its anchor is mapped.
@@ -652,6 +990,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     }
     open_clip_export_after_load_for_tests(&window, &state, &status_toast);
     start_save_video_after_load_for_tests(&window, &state, &status_toast);
+    crate::load_steps::start_main_loop_watchdog();
     if let Some(path) = env::var_os("OKP_SAVED_SCREENSHOT_TOAST_PREVIEW") {
         let preview_toast = Rc::clone(&status_toast);
         // A cold software-rendered X11 window can map before its first frame is painted.
@@ -690,6 +1029,33 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             } else {
                 glib::ControlFlow::Continue
             }
+        });
+    }
+    if let Ok(page) = env::var("OKP_OPEN_PAGE_ON_STARTUP") {
+        let surface = empty_surface.clone();
+        let parent = window.clone();
+        let state = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        glib::timeout_add_local_once(Duration::from_millis(350), move || match page.as_str() {
+            "library" => surface.show_library(),
+            "movies" => {
+                surface.library.open_collection("movies");
+                surface.show_library();
+            }
+            "music" => surface.show_music(),
+            "now" => surface.show_now_playing(),
+            "now-queue" => {
+                surface.show_now_playing();
+                surface.set_music_queue_open(true);
+            }
+            "history" => surface.show_history(&parent, state, toast),
+            "home-movies" => {
+                let surf = surface.clone();
+                glib::timeout_add_local_once(Duration::from_millis(3200), move || {
+                    surf.scroll_welcome_to(900.0);
+                });
+            }
+            _ => {}
         });
     }
     if env::var_os("OKP_OPEN_HISTORY_ON_STARTUP").is_some() {
@@ -770,18 +1136,19 @@ pub(crate) enum VideoHost {
 }
 
 impl VideoHost {
-    fn for_display(display: &gdk::Display) -> Self {
+    fn for_display(display: &gdk::Display) -> (Self, LinuxRendererMode) {
         let requested = env::var("OKP_VIDEO_BACKEND").unwrap_or_else(|_| "auto".to_owned());
         let wayland = is_wayland_display(display.type_().name());
-        if configured_linux_renderer_mode().requires_software_surface() {
+        let startup_mode = linux_renderer_mode(false);
+        if startup_mode.requires_software_surface() {
             if requested != "auto" && !requested.is_empty() {
                 eprintln!(
                     "Ignoring OKP_VIDEO_BACKEND={requested}; no-DRI playback requires the libmpv software surface"
                 );
             }
-            return Self::Software(software_video_area());
+            return (Self::Software(software_video_area()), startup_mode);
         }
-        let (use_native, auto_fallback) = match requested.as_str() {
+        let (use_native, mut auto_fallback) = match requested.as_str() {
             "gtk" | "gtk-glarea" => (false, false),
             "native" | "native-wayland-egl" if wayland => (true, false),
             "native" | "native-wayland-egl" => {
@@ -796,8 +1163,33 @@ impl VideoHost {
                 (wayland, wayland)
             }
         };
+        // An explicit native plane cannot start without a DRI render device or
+        // under forced software GL (#1174); take the automatic path instead of
+        // dropping the launch item.
+        let automatic = okp_core::linux_renderer::wayland_backend_uses_automatic_path(
+            use_native,
+            auto_fallback,
+            use_native && wayland_vaapi_interop_allowed(),
+        );
+        if automatic && !auto_fallback {
+            eprintln!(
+                "Ignoring OKP_VIDEO_BACKEND={requested}; the native Wayland/EGL plane needs an accessible DRI render device and hardware GL"
+            );
+            auto_fallback = true;
+        }
 
-        if use_native {
+        // Without an accessible DRI device, automatic Wayland already falls
+        // back from native EGL. GtkGLArea still uses the same software OpenGL
+        // render API, which can present black while playback advances (#1167).
+        let mode = linux_renderer_mode(auto_fallback);
+        if mode.requires_software_surface() {
+            eprintln!(
+                "No accessible DRI device for automatic Wayland video; using libmpv software rendering"
+            );
+            return (Self::Software(software_video_area()), mode);
+        }
+
+        let host = if use_native {
             let area = gtk::DrawingArea::new();
             area.set_hexpand(true);
             area.set_vexpand(true);
@@ -814,7 +1206,8 @@ impl VideoHost {
             }
         } else {
             Self::Gtk(gtk_video_area())
-        }
+        };
+        (host, mode)
     }
 
     pub(crate) fn widget(&self) -> &gtk::Widget {
@@ -1481,11 +1874,12 @@ pub(crate) fn sync_player_window_chrome_fullscreen(
     window_chrome: &PlayerWindowChrome,
     window: &gtk::ApplicationWindow,
 ) {
-    window_chrome.widget().set_visible(!window.is_fullscreen());
+    // A fullscreen window has no frame to manage; the title and the way back stay.
+    window_chrome.controls.set_visible(!window.is_fullscreen());
 
-    let fullscreen_chrome = window_chrome.widget().clone();
+    let fullscreen_controls = window_chrome.controls.clone();
     window.connect_notify_local(Some("fullscreened"), move |window, _| {
-        fullscreen_chrome.set_visible(!window.is_fullscreen());
+        fullscreen_controls.set_visible(!window.is_fullscreen());
     });
 }
 
@@ -1494,10 +1888,58 @@ impl PlayerWindowChrome {
         &self.revealer
     }
 
-    pub(crate) fn set_title(&self, title: &str) {
-        self.title_label.set_text(title);
-        self.media_icon.set_visible(!title.is_empty());
-        self.title_label.set_visible(!title.is_empty());
+    /// Name what is playing in the top strip: the title and, under it, the chapter or the
+    /// picture quality. An empty title hides the text and the way back to browsing.
+    pub(crate) fn set_media(&self, title: &str, detail: &str) {
+        let title = okp_core::shell_layout::presentation_title(title);
+        if self.title_label.text() != title {
+            self.title_label.set_text(title);
+            self.title_label
+                .set_tooltip_text((!title.is_empty()).then_some(title));
+        }
+        if self.detail_label.text() != detail {
+            self.detail_label.set_text(detail);
+            self.detail_label
+                .set_tooltip_text((!detail.is_empty()).then_some(detail));
+        }
+        self.detail_label.set_visible(!detail.is_empty());
+        let shown = !title.is_empty() && self.drag_zone.is_visible();
+        self.browse_button.set_visible(shown);
+        self.title_box.set_visible(shown);
+    }
+
+    /// Hand the top strip to the Home/History/Music/Library surface while it is shown.
+    ///
+    /// The chrome sits above that surface in the window overlay. With its full-width drag zone
+    /// it covered the surface's own navigation, so every click there went to the window-move
+    /// gesture instead. While the surface owns the window the chrome shrinks to the window
+    /// controls at the right edge; the surface's bar provides the drag area.
+    pub(crate) fn set_surface_owns_top(&self, owns: bool) {
+        self.bar.set_visible(!owns);
+        self.drag_zone.set_visible(!owns);
+        if owns {
+            self.browse_button.set_visible(false);
+            self.title_box.set_visible(false);
+        }
+        let align = if owns {
+            gtk::Align::End
+        } else {
+            gtk::Align::Fill
+        };
+        self.bar.set_halign(align);
+        self.revealer.set_halign(align);
+    }
+
+    /// Draw only the window buttons the desktop leaves to the application.
+    pub(crate) fn set_window_buttons(&self, buttons: okp_core::shell_layout::WindowButtons) {
+        self.minimize_button.set_visible(buttons.minimize);
+        self.maximize_button.set_visible(buttons.maximize);
+        self.close_button.set_visible(buttons.close);
+        if buttons.count() == 0 {
+            self.controls.add_css_class("is-pin-only");
+        } else {
+            self.controls.remove_css_class("is-pin-only");
+        }
     }
 
     pub(crate) fn auto_hide_widgets(&self) -> &[gtk::Widget] {
@@ -1532,27 +1974,65 @@ pub(crate) fn build_player_window_chrome(
     bar.set_valign(gtk::Align::Start);
     bar.set_margin_top(0);
 
+    // Watching hides the browsing furniture: one way back, then what is playing. The button
+    // sits outside the drag zone, directly in the bar, so a click on it is never seen by the
+    // window-move gesture.
+    let browse_button = gtk::Button::new();
+    browse_button.add_css_class("okp-player-browse-button");
+    browse_button.set_has_frame(false);
+    browse_button.set_valign(gtk::Align::Center);
+    browse_button.set_margin_start(10);
+    browse_button.set_tooltip_text(Some("Browse while this keeps playing (Esc)"));
+    browse_button.update_property(&[gtk::accessible::Property::Label("Browse")]);
+    let browse_icon = gtk::Image::from_icon_name("okp-go-previous-symbolic");
+    browse_icon.set_pixel_size(16);
+    browse_button.set_child(Some(&browse_icon));
+    browse_button.set_visible(false);
+    bar.append(&browse_button);
+
     let drag_zone = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     drag_zone.add_css_class("okp-window-drag-zone");
     drag_zone.set_hexpand(true);
     drag_zone.set_can_target(true);
-    drag_zone.set_margin_start(14);
 
-    let title_content = gtk::Box::new(gtk::Orientation::Horizontal, 9);
-    title_content.add_css_class("okp-top-chrome-motion");
-    title_content.add_css_class("okp-window-title-content");
-    let media_icon = canonical_brand_mark(20, 11, "okp-window-media-icon");
-    media_icon.set_visible(false);
+    let title_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    title_box.add_css_class("okp-player-title");
+    title_box.set_valign(gtk::Align::Center);
+    title_box.set_hexpand(true);
+    title_box.set_visible(false);
     let title_label = gtk::Label::new(None);
-    title_label.add_css_class("okp-window-media-title");
-    title_label.set_ellipsize(pango::EllipsizeMode::End);
+    title_label.add_css_class("okp-player-title-text");
     title_label.set_xalign(0.0);
-    title_label.set_visible(false);
-    title_content.append(&media_icon);
-    title_content.append(&title_label);
-    drag_zone.append(&title_content);
+    title_label.set_width_chars(1);
+    title_label.set_ellipsize(pango::EllipsizeMode::End);
+    title_box.append(&title_label);
+    let detail_label = gtk::Label::new(None);
+    detail_label.add_css_class("okp-player-title-detail");
+    detail_label.set_xalign(0.0);
+    detail_label.set_width_chars(1);
+    detail_label.set_ellipsize(pango::EllipsizeMode::End);
+    detail_label.set_visible(false);
+    title_box.append(&detail_label);
+    drag_zone.append(&title_box);
     connect_player_window_drag(&drag_zone, window);
     bar.append(&drag_zone);
+
+    let xray_button = gtk::Button::with_label("X-Ray");
+    xray_button.add_css_class("okp-player-xray-button");
+    xray_button.add_css_class("okp-top-chrome-motion");
+    xray_button.set_has_frame(false);
+    xray_button.set_valign(gtk::Align::Center);
+    xray_button.set_tooltip_text(Some("X-Ray: Cast & Scenes (Ctrl+Shift+J)"));
+    xray_button.set_visible(false);
+    bar.append(&xray_button);
+
+    let feedback_button = gtk::Button::with_label("Feedback");
+    feedback_button.add_css_class("okp-player-feedback-button");
+    feedback_button.add_css_class("okp-top-chrome-motion");
+    feedback_button.set_has_frame(false);
+    feedback_button.set_valign(gtk::Align::Center);
+    feedback_button.set_tooltip_text(Some("Send Feedback (Ctrl+Shift+B)"));
+    bar.append(&feedback_button);
 
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     controls.add_css_class("okp-player-window-controls");
@@ -1566,43 +2046,8 @@ pub(crate) fn build_player_window_chrome(
     pin.add_css_class("okp-player-window-control");
     pin.add_css_class("okp-player-window-pin");
     pin.set_has_frame(false);
-    pin.set_tooltip_text(Some("Always on top"));
-    let pin_window = window.clone();
-    let pin_button = pin.clone();
-    let pin_toast = Rc::clone(&status_toast);
     let pinned = Rc::new(Cell::new(false));
-    let pin_state = Rc::clone(&pinned);
-    pin.connect_clicked(move |_| {
-        let enabled = !pin_state.get();
-        let result = set_window_always_on_top(&pin_window, enabled);
-        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-            // The refusal is the row's whole content on Wayland, and until now it lived
-            // only in a toast that no log carries.
-            eprintln!(
-                "interaction: always-on-top={} requested={}",
-                match result {
-                    AlwaysOnTopResult::Applied => "applied",
-                    AlwaysOnTopResult::Unavailable => "unavailable",
-                },
-                u8::from(enabled)
-            );
-        }
-        match result {
-            AlwaysOnTopResult::Applied => {
-                pin_state.set(enabled);
-                if enabled {
-                    pin_button.add_css_class("is-selected");
-                    pin_button.set_tooltip_text(Some("Disable always on top"));
-                } else {
-                    pin_button.remove_css_class("is-selected");
-                    pin_button.set_tooltip_text(Some("Always on top"));
-                }
-            }
-            AlwaysOnTopResult::Unavailable => {
-                pin_toast.show("Always on top is unavailable on this desktop");
-            }
-        }
-    });
+    connect_window_pin(&pin, window, Rc::clone(&pinned), Rc::clone(&status_toast));
     transient_controls.append(&pin);
 
     let minimize = player_window_control(WindowControlKind::Minimize, "Minimize");
@@ -1646,18 +2091,33 @@ pub(crate) fn build_player_window_chrome(
     chrome_surface.set_child(Some(&scrim));
     chrome_surface.add_overlay(&bar);
     revealer.set_child(Some(&chrome_surface));
-    PlayerWindowChrome {
+    let chrome = PlayerWindowChrome {
         revealer,
         auto_hide_widgets: vec![
             scrim.upcast(),
-            title_content.upcast(),
             transient_controls.upcast(),
+            browse_button.clone().upcast(),
+            title_box.clone().upcast(),
+            xray_button.clone().upcast(),
+            feedback_button.clone().upcast(),
         ],
         persistent_widgets: Vec::new(),
-        media_icon,
+        bar,
+        drag_zone,
+        controls,
+        browse_button,
+        xray_button,
+        feedback_button,
+        title_box,
         title_label,
+        detail_label,
+        minimize_button: minimize,
+        maximize_button: maximize,
+        close_button: close,
         always_on_top: pinned,
-    }
+    };
+    chrome.set_window_buttons(window_frame::application_window_buttons());
+    chrome
 }
 
 #[repr(C)]
@@ -1894,6 +2354,7 @@ pub(crate) fn primary_pointer_down_on_x11(window: &gtk::ApplicationWindow) -> Op
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AlwaysOnTopBackend {
     X11Ewmh,
+    WaylandMenu,
     Unavailable,
 }
 
@@ -1903,12 +2364,86 @@ pub(crate) enum AlwaysOnTopResult {
     Unavailable,
 }
 
+pub(crate) const WAYLAND_PIN_HINT: &str = "Alt+Space → Always on Top";
+
 pub(crate) fn always_on_top_backend(display_type_name: &str) -> AlwaysOnTopBackend {
-    if display_type_name == "GdkX11Display" {
-        AlwaysOnTopBackend::X11Ewmh
-    } else {
-        AlwaysOnTopBackend::Unavailable
+    match display_type_name {
+        "GdkX11Display" => AlwaysOnTopBackend::X11Ewmh,
+        "GdkWaylandDisplay" => AlwaysOnTopBackend::WaylandMenu,
+        _ => AlwaysOnTopBackend::Unavailable,
     }
+}
+
+fn connect_window_pin(
+    pin: &gtk::Button,
+    window: &gtk::ApplicationWindow,
+    pinned: Rc<Cell<bool>>,
+    toast: Rc<StatusToast>,
+) {
+    let display = gtk::prelude::WidgetExt::display(window);
+    if always_on_top_backend(display.type_().name()) == AlwaysOnTopBackend::WaylandMenu {
+        // Mutter owns both the Above setting and its checkmark. Send the
+        // original input serial while the pointer or touch grab is valid.
+        pin.set_tooltip_text(Some("Choose Always on Top in the window menu"));
+        let press = gtk::GestureClick::new();
+        press.set_button(gdk::BUTTON_PRIMARY);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        press.connect_pressed(|gesture, _, _, _| {
+            let Some(event) = gesture.current_event() else {
+                return;
+            };
+            let Some(toplevel) = event.surface().and_downcast::<gdk::Toplevel>() else {
+                return;
+            };
+            if toplevel.show_window_menu(&event) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    eprintln!("interaction: always-on-top=window-menu");
+                }
+            }
+        });
+        pin.add_controller(press);
+        // Keyboard and accessibility activations have no pointer serial.
+        pin.connect_clicked(move |_| {
+            toast.show(WAYLAND_PIN_HINT);
+        });
+        return;
+    }
+
+    pin.set_tooltip_text(Some("Always on top"));
+    let window = window.downgrade();
+    pin.connect_clicked(move |button| {
+        let Some(window) = window.upgrade() else {
+            return;
+        };
+        let enabled = !pinned.get();
+        let result = set_window_always_on_top(&window, enabled);
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!(
+                "interaction: always-on-top={} requested={}",
+                match result {
+                    AlwaysOnTopResult::Applied => "applied",
+                    AlwaysOnTopResult::Unavailable => "unavailable",
+                },
+                u8::from(enabled)
+            );
+        }
+        match result {
+            AlwaysOnTopResult::Applied => {
+                pinned.set(enabled);
+                if enabled {
+                    button.add_css_class("is-selected");
+                    button.set_tooltip_text(Some("Disable always on top"));
+                } else {
+                    button.remove_css_class("is-selected");
+                    button.set_tooltip_text(Some("Always on top"));
+                }
+            }
+            AlwaysOnTopResult::Unavailable => {
+                toast.show("Always on top is unavailable on this desktop");
+            }
+        }
+    });
 }
 
 /// Center the fitted window where X11 permits explicit toplevel positioning.
@@ -1995,15 +2530,13 @@ pub(crate) fn set_window_always_on_top(
 ) -> AlwaysOnTopResult {
     use gtk::glib::translate::ToGlibPtr;
 
-    let Some(display) = gdk::Display::default() else {
-        return AlwaysOnTopResult::Unavailable;
-    };
-    if always_on_top_backend(display.type_().name()) != AlwaysOnTopBackend::X11Ewmh {
-        return AlwaysOnTopResult::Unavailable;
-    }
     let Some(surface) = window.surface() else {
         return AlwaysOnTopResult::Unavailable;
     };
+    let display = surface.display();
+    if always_on_top_backend(display.type_().name()) != AlwaysOnTopBackend::X11Ewmh {
+        return AlwaysOnTopResult::Unavailable;
+    }
 
     let state_name = c"_NET_WM_STATE";
     let above_name = c"_NET_WM_STATE_ABOVE";
@@ -2142,42 +2675,119 @@ pub(crate) fn set_player_window_control_kind(button: &gtk::Button, kind: WindowC
     }
 }
 
+/// Whether a press at `(x, y)` in `root` lands on something the user clicks rather than drags:
+/// a button, menu button, entry, dropdown, switch or slider. A missing pick counts as
+/// interactive so a press that cannot be classified is never turned into a window move.
+pub(crate) fn window_drag_point_is_interactive(root: &gtk::Widget, x: f64, y: f64) -> bool {
+    let Some(target) = root.pick(x, y, gtk::PickFlags::DEFAULT) else {
+        return true;
+    };
+    let mut current = Some(target);
+    while let Some(widget) = current {
+        if widget.is::<gtk::Button>()
+            || widget.is::<gtk::MenuButton>()
+            || widget.is::<gtk::ToggleButton>()
+            || widget.is::<gtk::CheckButton>()
+            || widget.is::<gtk::Entry>()
+            || widget.is::<gtk::SearchEntry>()
+            || widget.is::<gtk::PasswordEntry>()
+            || widget.is::<gtk::Text>()
+            || widget.is::<gtk::DropDown>()
+            || widget.is::<gtk::Switch>()
+            || widget.is::<gtk::Scale>()
+            || widget.is::<gtk::Scrollbar>()
+            || widget.is::<gtk::ScrolledWindow>()
+            || widget.is::<gtk::Paned>()
+            || widget.is::<gtk::ListBoxRow>()
+            || widget.is::<gtk::SpinButton>()
+            || widget.is::<gtk::Popover>()
+        {
+            return true;
+        }
+        if widget == *root {
+            return false;
+        }
+        current = widget.parent();
+    }
+    false
+}
+
+/// Make the empty parts of a title bar move the window, the way a native titlebar does.
+///
+/// A bare press never moves the window: the move starts only once the pointer has travelled
+/// `video_click::WINDOW_MOVE_THRESHOLD` pixels from a press that did not land on a control.
+/// Starting `begin_move` on the press itself makes Wayland compositors (Hyprland) take the
+/// pointer grab at once, which jolts the window and swallows the click on any button under
+/// it. A double click on empty bar space toggles maximize, never over a control.
 pub(crate) fn connect_player_window_drag(
     widget: &impl IsA<gtk::Widget>,
     window: &gtk::ApplicationWindow,
 ) {
-    let gesture = gtk::GestureClick::new();
-    gesture.set_button(gdk::BUTTON_PRIMARY);
-    let drag_window = window.clone();
-    gesture.connect_pressed(move |gesture, n_press, x, y| {
-        if n_press == 2 {
-            if drag_window.is_maximized() {
-                drag_window.unmaximize();
-            } else {
-                drag_window.maximize();
+    let root: gtk::Widget = widget.as_ref().clone();
+    // Mark the whole strip, including its children, for the canvas gesture.
+    root.add_css_class("okp-native-drag-owner");
+
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(gdk::BUTTON_PRIMARY);
+    let over_interactive = Rc::new(Cell::new(true));
+    let moving = Rc::new(Cell::new(false));
+    {
+        let root = root.clone();
+        let over_interactive = Rc::clone(&over_interactive);
+        let moving = Rc::clone(&moving);
+        drag.connect_drag_begin(move |_, x, y| {
+            over_interactive.set(window_drag_point_is_interactive(&root, x, y));
+            moving.set(false);
+        });
+    }
+    {
+        let window = window.clone();
+        let over_interactive = Rc::clone(&over_interactive);
+        let moving = Rc::clone(&moving);
+        drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+            let context = video_click::WindowDragContext {
+                fullscreen: window.is_fullscreen(),
+                maximized: window.is_maximized(),
+                over_interactive: over_interactive.get(),
+                already_moving: moving.get(),
+            };
+            if video_click::window_drag_action(context, offset_x, offset_y)
+                != video_click::WindowDragAction::BeginMove
+            {
+                return;
             }
+            moving.set(true);
+            if !begin_native_window_move_from_drag(gesture, &window) {
+                moving.set(false);
+                over_interactive.set(true);
+            }
+        });
+    }
+    {
+        let moving = Rc::clone(&moving);
+        drag.connect_drag_end(move |_, _, _| moving.set(false));
+    }
+    {
+        let moving = Rc::clone(&moving);
+        drag.connect_cancel(move |_, _| moving.set(false));
+    }
+    root.add_controller(drag);
+
+    let double_click = gtk::GestureClick::new();
+    double_click.set_button(gdk::BUTTON_PRIMARY);
+    let maximize_window = window.clone();
+    let click_root = root.clone();
+    double_click.connect_pressed(move |_, n_press, x, y| {
+        if n_press != 2 || window_drag_point_is_interactive(&click_root, x, y) {
             return;
         }
-
-        let Some(device) = gesture.current_event_device() else {
-            return;
-        };
-        let Some(surface) = drag_window.surface() else {
-            return;
-        };
-        let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() else {
-            return;
-        };
-
-        toplevel.begin_move(
-            &device,
-            gesture.current_button() as i32,
-            x,
-            y,
-            gesture.current_event_time(),
-        );
+        if maximize_window.is_maximized() {
+            maximize_window.unmaximize();
+        } else {
+            maximize_window.maximize();
+        }
     });
-    widget.add_controller(gesture);
+    root.add_controller(double_click);
 }
 
 /// Hand a thresholded pointer drag to the window manager using GTK's own
@@ -2267,6 +2877,11 @@ pub(crate) struct AspectResizeState {
     work_area: Rc<Cell<Option<window_fit::WindowRect>>>,
     start_position_x11: Rc<Cell<Option<window_fit::WindowPoint>>>,
     last_requested: Rc<Cell<Option<window_fit::WindowSize>>>,
+    /// Which side owns the toplevel size on Wayland, and whether the app pins it (#1166).
+    authority: Rc<Cell<resize_authority::ResizeAuthority>>,
+    /// Last laid-out size and whether it was maximized/fullscreen, to tell compositor-made
+    /// size changes from the app's own requests.
+    last_layout: Rc<Cell<Option<(window_fit::WindowSize, bool)>>>,
 }
 
 impl AspectResizeState {
@@ -2277,8 +2892,108 @@ impl AspectResizeState {
             work_area: Rc::new(Cell::new(None)),
             start_position_x11: Rc::new(Cell::new(None)),
             last_requested: Rc::new(Cell::new(None)),
+            authority: Rc::new(Cell::new(resize_authority::ResizeAuthority::new())),
+            last_layout: Rc::new(Cell::new(None)),
         }
     }
+
+    fn update_authority<R>(
+        &self,
+        change: impl FnOnce(&mut resize_authority::ResizeAuthority) -> R,
+    ) -> R {
+        let mut authority = self.authority.get();
+        let result = change(&mut authority);
+        self.authority.set(authority);
+        result
+    }
+}
+
+/// Pin the toplevel at its current size: a non-resizable GDK toplevel advertises
+/// `min == max == default size`, and GDK constrains even a stale `resizing` configure by those
+/// hints, so each later `set_default_size` takes effect. See `okp_core::resize_authority`.
+fn pin_window_size(window: &gtk::ApplicationWindow) {
+    if window.is_resizable() {
+        let size = current_client_size(window);
+        window.set_default_size(size.width, size.height);
+        window.set_resizable(false);
+    }
+}
+
+fn apply_pin_action(window: &gtk::ApplicationWindow, action: resize_authority::PinAction) {
+    if action == resize_authority::PinAction::Release {
+        window.set_resizable(true);
+        if env::var_os("OKP_DEBUG_WINDOW_RESIZE").is_some() {
+            eprintln!(
+                "resize pin released at {}x{}",
+                window.width(),
+                window.height()
+            );
+        }
+    }
+}
+
+/// End the app's part of an interactive resize and release the pin when that is safe.
+fn finish_aspect_resize(window: &gtk::ApplicationWindow, state: &AspectResizeState) {
+    clear_aspect_resize_session(state);
+    let action = state.update_authority(|authority| authority.end_drag());
+    apply_pin_action(window, action);
+}
+
+/// Feed toplevel observations into the resize authority: any state change arrives in a fresh
+/// configure, and a size change the app did not request came from the compositor.
+pub(crate) fn connect_resize_authority(window: &gtk::ApplicationWindow, state: &AspectResizeState) {
+    let realize_state = state.clone();
+    window.connect_realize(move |window| {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        if !is_wayland_display(surface.display().type_().name()) {
+            return;
+        }
+        let Ok(toplevel) = surface.clone().downcast::<gdk::Toplevel>() else {
+            return;
+        };
+        let state_window = window.downgrade();
+        let state_resize = realize_state.clone();
+        toplevel.connect_state_notify(move |_| {
+            let Some(window) = state_window.upgrade() else {
+                return;
+            };
+            let action = state_resize.update_authority(|authority| authority.configure_refreshed());
+            apply_pin_action(&window, action);
+        });
+        let layout_window = window.downgrade();
+        let layout_state = realize_state.clone();
+        let motion = gtk::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let motion_state = realize_state.clone();
+        motion.connect_motion(move |_, _, _| {
+            motion_state.update_authority(|authority| authority.pointer_seen());
+        });
+        let enter_state = realize_state.clone();
+        motion.connect_enter(move |_, _, _| {
+            enter_state.update_authority(|authority| authority.pointer_seen());
+        });
+        window.add_controller(motion);
+        // Compare the window's own size: the surface size can include CSD shadow margins.
+        surface.connect_layout(move |_, _, _| {
+            let Some(window) = layout_window.upgrade() else {
+                return;
+            };
+            let size = current_client_size(&window);
+            let (width, height) = (size.width, size.height);
+            let fixed_state = window.is_maximized() || window.is_fullscreen();
+            let previous = layout_state.last_layout.replace(Some((size, fixed_state)));
+            let Some((previous_size, previous_fixed)) = previous else {
+                return;
+            };
+            let requested = layout_state.last_requested.get() == Some(size)
+                || window.default_size() == (width, height);
+            if previous_size != size && !fixed_state && !previous_fixed && !requested {
+                layout_state.update_authority(|authority| authority.compositor_resized());
+            }
+        });
+    });
 }
 
 fn current_client_size(window: &gtk::ApplicationWindow) -> window_fit::WindowSize {
@@ -2332,9 +3047,9 @@ fn aspect_resize_edge(edge: gdk::SurfaceEdge) -> aspect_resize::ResizeEdge {
 }
 
 /// Track the aggregate modifier mask so left and right Shift remain independent:
-/// releasing one key while the other is held leaves the lock active. The resize
-/// gesture remains app-owned, so modifier transitions and pointer updates share
-/// one deterministic core session.
+/// releasing one key while the other is held leaves the lock active. On X11
+/// and for Shift-initiated Wayland drags, modifier and pointer updates share
+/// one app-owned session.
 pub(crate) fn connect_aspect_resize_shift(
     window: &gtk::ApplicationWindow,
     state: &AspectResizeState,
@@ -2357,9 +3072,12 @@ pub(crate) fn connect_aspect_resize_shift(
     let legacy = gtk::EventControllerLegacy::new();
     legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
     let end_state = state.clone();
+    let end_window = window.downgrade();
     legacy.connect_event(move |_, event| {
-        if event.event_type() == gdk::EventType::ButtonRelease {
-            clear_aspect_resize_session(&end_state);
+        if event.event_type() == gdk::EventType::ButtonRelease
+            && let Some(window) = end_window.upgrade()
+        {
+            finish_aspect_resize(&window, &end_state);
         }
         glib::Propagation::Proceed
     });
@@ -2394,106 +3112,134 @@ fn apply_shift(state: &AspectResizeState, pressed: bool) {
     }
 }
 
+/// Clip the picture, not the grip targets at the rounded corners.
+pub(crate) fn install_resize_frame(
+    window: &gtk::ApplicationWindow,
+    content: &gtk::Overlay,
+    grips: &[gtk::Box],
+) {
+    let layer = gtk::Overlay::new();
+    window.set_overflow(gtk::Overflow::Visible);
+    content.set_overflow(gtk::Overflow::Hidden);
+    layer.set_child(Some(content));
+    window_frame::add_outline(&layer);
+    for grip in grips {
+        layer.add_overlay(grip);
+    }
+    // The handles must also stop intercepting clicks when the window fills
+    // the screen. The outline is hidden by the corresponding CSS rules.
+    for state in ["maximized", "fullscreened"] {
+        let grips = grips.to_vec();
+        window.connect_notify_local(Some(state), move |window, _| {
+            for grip in &grips {
+                grip.set_visible(!window.is_maximized() && !window.is_fullscreen());
+            }
+        });
+    }
+    window.set_child(Some(&layer));
+}
+
+// The corner is a full square except where its inner part would cover
+// a real control. Ask the content below it, since buttons can move, disappear
+// or switch sides with the desktop's window-control layout.
+mod resize_grip {
+    use super::*;
+    use gtk::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub(super) struct Grip;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Grip {
+        const NAME: &'static str = "OkpResizeGrip";
+        type Type = super::ResizeGrip;
+        type ParentType = gtk::Box;
+    }
+
+    impl ObjectImpl for Grip {}
+    impl BoxImpl for Grip {}
+
+    impl WidgetImpl for Grip {
+        fn contains(&self, x: f64, y: f64) -> bool {
+            let grip = self.obj();
+            let (w, h) = (f64::from(grip.width()), f64::from(grip.height()));
+            if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
+                return false;
+            }
+            // Use half-open bounds even where GTK would include the right
+            // or bottom endpoint, shared with the next grip or the content.
+            if grip.halign() == gtk::Align::Fill || grip.valign() == gtk::Align::Fill {
+                return true;
+            }
+            let dx = if grip.halign() == gtk::Align::Start {
+                x
+            } else {
+                w - x
+            };
+            let dy = if grip.valign() == gtk::Align::Start {
+                y
+            } else {
+                h - y
+            };
+            if dx.min(dy) < 10.0 {
+                return true;
+            }
+            let Some(root) = grip.parent().and_downcast::<gtk::Overlay>() else {
+                return true;
+            };
+            let point = gtk::graphene::Point::new(x as f32, y as f32);
+            let Some(content) = root.child() else {
+                return true;
+            };
+            let Some(p) = grip.compute_point(&content, &point) else {
+                return true;
+            };
+            !content
+                .pick(p.x().into(), p.y().into(), gtk::PickFlags::DEFAULT)
+                .is_some_and(|target| player_context_menu_target_is_interactive(&root, &target))
+        }
+    }
+}
+
+glib::wrapper! {
+    struct ResizeGrip(ObjectSubclass<resize_grip::Grip>)
+        @extends gtk::Box, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
 pub(crate) fn build_player_resize_handles(
     window: &gtk::ApplicationWindow,
     aspect_resize_state: &AspectResizeState,
 ) -> Vec<gtk::Box> {
+    use gtk::Align::{End, Fill, Start};
     let specs = [
         (
             gdk::SurfaceEdge::NorthWest,
-            gtk::Align::Start,
-            gtk::Align::Start,
-            16,
-            16,
+            Start,
+            Start,
             "nwse-resize",
-            "okp-resize-corner",
+            "nw",
         ),
-        (
-            gdk::SurfaceEdge::North,
-            gtk::Align::Fill,
-            gtk::Align::Start,
-            -1,
-            6,
-            "ns-resize",
-            "okp-resize-edge-horizontal",
-        ),
-        (
-            gdk::SurfaceEdge::NorthEast,
-            gtk::Align::End,
-            gtk::Align::Start,
-            16,
-            16,
-            "nesw-resize",
-            "okp-resize-corner",
-        ),
-        (
-            gdk::SurfaceEdge::West,
-            gtk::Align::Start,
-            gtk::Align::Fill,
-            6,
-            -1,
-            "ew-resize",
-            "okp-resize-edge-vertical",
-        ),
-        (
-            gdk::SurfaceEdge::East,
-            gtk::Align::End,
-            gtk::Align::Fill,
-            6,
-            -1,
-            "ew-resize",
-            "okp-resize-edge-vertical",
-        ),
-        (
-            gdk::SurfaceEdge::SouthWest,
-            gtk::Align::Start,
-            gtk::Align::End,
-            16,
-            16,
-            "nesw-resize",
-            "okp-resize-corner",
-        ),
-        (
-            gdk::SurfaceEdge::South,
-            gtk::Align::Fill,
-            gtk::Align::End,
-            -1,
-            6,
-            "ns-resize",
-            "okp-resize-edge-horizontal",
-        ),
-        (
-            gdk::SurfaceEdge::SouthEast,
-            gtk::Align::End,
-            gtk::Align::End,
-            16,
-            16,
-            "nwse-resize",
-            "okp-resize-corner",
-        ),
+        (gdk::SurfaceEdge::North, Fill, Start, "ns-resize", "n"),
+        (gdk::SurfaceEdge::NorthEast, End, Start, "nesw-resize", "ne"),
+        (gdk::SurfaceEdge::West, Start, Fill, "ew-resize", "w"),
+        (gdk::SurfaceEdge::East, End, Fill, "ew-resize", "e"),
+        (gdk::SurfaceEdge::SouthWest, Start, End, "nesw-resize", "sw"),
+        (gdk::SurfaceEdge::South, Fill, End, "ns-resize", "s"),
+        (gdk::SurfaceEdge::SouthEast, End, End, "nwse-resize", "se"),
     ];
-
     specs
         .into_iter()
-        .map(
-            |(edge, halign, valign, width, height, cursor, class_name)| {
-                let handle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                handle.add_css_class("okp-resize-handle");
-                handle.add_css_class(class_name);
-                handle.set_halign(halign);
-                handle.set_valign(valign);
-                handle.set_can_target(true);
-                handle.set_cursor_from_name(Some(cursor));
-                if width > 0 {
-                    handle.set_width_request(width);
-                }
-                if height > 0 {
-                    handle.set_height_request(height);
-                }
-                connect_player_window_resize(&handle, window, edge, aspect_resize_state);
-                handle
-            },
-        )
+        .map(|(edge, halign, valign, cursor, side)| {
+            let handle: gtk::Box = glib::Object::new::<ResizeGrip>().upcast();
+            handle.add_css_class("okp-resize-handle");
+            handle.add_css_class(&format!("okp-resize-{side}"));
+            handle.set_halign(halign);
+            handle.set_valign(valign);
+            handle.set_cursor_from_name(Some(cursor));
+            connect_player_window_resize(&handle, window, edge, aspect_resize_state);
+            handle
+        })
         .collect()
 }
 
@@ -2530,9 +3276,10 @@ pub(crate) fn connect_player_window_resize(
 ) {
     let gesture = gtk::GestureDrag::new();
     gesture.set_button(gdk::BUTTON_PRIMARY);
-    let resize_window = window.clone();
+    let resize_window = window.downgrade();
     let resize_state = aspect_resize_state.clone();
     gesture.connect_drag_begin(move |gesture, x, y| {
+        let Some(resize_window) = resize_window.upgrade() else { return; };
         let debug_resize = env::var_os("OKP_DEBUG_WINDOW_RESIZE").is_some();
         if debug_resize {
             eprintln!("resize drag begin edge={edge:?} local=({x:.1},{y:.1})");
@@ -2550,6 +3297,41 @@ pub(crate) fn connect_player_window_resize(
                 .current_event_state()
                 .contains(gdk::ModifierType::SHIFT_MASK),
         );
+        // Only the compositor can move the top or left origin on Wayland, so ordinary
+        // drags are handed to it while the seat's implicit grab is still valid.
+        // Shift-initiated drags keep the app's aspect-locked geometry, and so does every
+        // drag while the app pins the size after a compositor resize (#1166). Shift pressed
+        // after the compositor took a drag never reaches the app: that drag stays unlocked.
+        clear_aspect_resize_session(&resize_state);
+        let wayland_toplevel = resize_window
+            .surface()
+            .filter(|surface| is_wayland_display(surface.display().type_().name()))
+            .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok());
+        let compositor_input = gesture
+            .current_event_device()
+            .zip(current_event_surface_position(gesture));
+        let route = resize_state.update_authority(|authority| {
+            authority.begin_drag(
+                resize_state.shift_held.get(),
+                wayland_toplevel.is_some() && compositor_input.is_some(),
+            )
+        });
+        if debug_resize {
+            eprintln!("resize route edge={edge:?} {route:?}");
+        }
+        match route {
+            resize_authority::DragRoute::Compositor => {
+                if let (Some(toplevel), Some((device, point))) = (wayland_toplevel, compositor_input) {
+                    toplevel.begin_resize(
+                        edge, Some(&device), gesture.current_button() as i32,
+                        point.x, point.y, gesture.current_event_time(),
+                    );
+                }
+                return;
+            }
+            resize_authority::DragRoute::Client { pin: true } => pin_window_size(&resize_window),
+            resize_authority::DragRoute::Client { pin: false } => {}
+        }
         let start_size = current_client_size(&resize_window);
         let start_position = current_player_position_on_x11(&resize_window);
         let max = aspect_resize::client_max_for_anchor(
@@ -2562,6 +3344,7 @@ pub(crate) fn connect_player_window_resize(
             if debug_resize {
                 eprintln!("resize drag begin edge={edge:?}: no stable pointer origin, aborting");
             }
+            finish_aspect_resize(&resize_window, &resize_state);
             return;
         };
         resize_state
@@ -2592,9 +3375,10 @@ pub(crate) fn connect_player_window_resize(
         }
     });
 
-    let update_window = window.clone();
+    let update_window = window.downgrade();
     let update_state = aspect_resize_state.clone();
     gesture.connect_drag_update(move |gesture, _offset_x, _offset_y| {
+        let Some(update_window) = update_window.upgrade() else { return; };
         apply_shift(
             &update_state,
             gesture
@@ -2643,7 +3427,12 @@ pub(crate) fn connect_player_window_resize(
     });
 
     let end_state = aspect_resize_state.clone();
-    gesture.connect_drag_end(move |_, _, _| clear_aspect_resize_session(&end_state));
+    let end_window = window.downgrade();
+    gesture.connect_drag_end(move |_, _, _| {
+        if let Some(window) = end_window.upgrade() {
+            finish_aspect_resize(&window, &end_state);
+        }
+    });
     widget.add_controller(gesture);
 }
 
@@ -2652,20 +3441,24 @@ pub(crate) fn build_empty_surface(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> EmptySurface {
+    let initial_dark = resolve_live_appearance(&state.borrow().settings).is_dark();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("okp-idle-canvas");
-    root.add_css_class(if idle_theme_is_dark() {
-        "is-dark"
-    } else {
-        "is-light"
-    });
+    root.add_css_class(if initial_dark { "is-dark" } else { "is-light" });
     if idle_theme_is_high_contrast() {
         root.add_css_class("is-high-contrast");
     }
-    root.append(&idle_titlebar());
+
+    let top_bar = Rc::new(crate::top_bar::TopBar::new(window));
+    // Empty bar space moves the window past a small threshold; its buttons never do.
+    connect_player_window_drag(&top_bar.bar, window);
+    top_bar.bar.set_halign(gtk::Align::Fill);
+    top_bar.bar.set_valign(gtk::Align::Start);
 
     let stack = gtk::Stack::new();
     stack.add_css_class("okp-idle-stack");
+    stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
     stack.set_hexpand(true);
     stack.set_vexpand(true);
     let animations_enabled = playback_animations_enabled();
@@ -2684,95 +3477,584 @@ pub(crate) fn build_empty_surface(
     history_host.set_vexpand(true);
     stack.add_named(&welcome_host, Some("welcome"));
     stack.add_named(&history_host, Some("history"));
+    let music = crate::music_view::MusicSurface::new(window, Rc::clone(&state));
+    stack.add_named(&music.music_page, Some("music"));
+    stack.add_named(&music.now_page, Some("now"));
+    let library = crate::jellyfin_view::LibrarySurface::new(Rc::clone(&state));
+    library.set_status_toast(Rc::clone(&status_toast));
+    state.borrow_mut().library = Rc::downgrade(&library);
+    stack.add_named(&library.page, Some("library"));
+    let youtube = youtube_view::YoutubeView::new(window, &state, Rc::clone(&status_toast));
+    state.borrow_mut().youtube = Rc::downgrade(&youtube);
+    stack.add_named(&youtube.page, Some("youtube"));
     stack.set_visible_child_name("welcome");
-    root.append(&stack);
 
-    let (footer, footer_left, footer_left_icon, footer_left_label, footer_status) =
-        idle_footer_widgets();
-    idle_footer_settings_button(&footer, window, Rc::clone(&state), Rc::clone(&status_toast));
-    root.append(&footer);
+    // Overlay top_bar above the stack so Home's lead bleeds to y = 0 behind it while
+    // subpages sit cleanly underneath with a hairline on scroll.
+    let content_overlay = gtk::Overlay::new();
+    content_overlay.set_hexpand(true);
+    content_overlay.set_vexpand(true);
+    content_overlay.set_child(Some(&stack));
+    content_overlay.add_overlay(&top_bar.bar);
+    content_overlay.set_measure_overlay(&top_bar.bar, false);
+    let results_shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    results_shell.set_halign(gtk::Align::End);
+    results_shell.set_valign(gtk::Align::Start);
+    results_shell.set_vexpand(false);
+    results_shell.set_margin_top(okp_core::shell_layout::TOP_BAR_HEIGHT + 4);
+    results_shell.set_margin_end(12);
+    results_shell.append(&top_bar.command.results);
+    top_bar
+        .command
+        .results
+        .bind_property("visible", &results_shell, "visible")
+        .sync_create()
+        .build();
+    content_overlay.add_overlay(&results_shell);
+    content_overlay.set_measure_overlay(&results_shell, false);
+
+    let content_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content_column.set_hexpand(true);
+    content_column.set_vexpand(true);
+    content_column.append(&content_overlay);
+    let music_bar = music.bar.clone();
+    content_column.append(&music_bar);
+
+    let drop_target = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    drop_target.add_css_class("okp-drop-overlay");
+    drop_target.set_halign(gtk::Align::Fill);
+    drop_target.set_valign(gtk::Align::Fill);
+    drop_target.set_can_target(false);
+    drop_target.set_visible(false);
+    let drop_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    drop_card.add_css_class("okp-drop-overlay-card");
+    drop_card.set_halign(gtk::Align::Center);
+    drop_card.set_valign(gtk::Align::Center);
+    drop_card.set_vexpand(true);
+    let drop_icon = gtk::Image::from_icon_name("okp-document-open-symbolic");
+    drop_icon.set_pixel_size(28);
+    drop_card.append(&drop_icon);
+    let drop_label = gtk::Label::new(Some("Drop files or folders to play"));
+    drop_label.add_css_class("okp-drop-overlay-title");
+    drop_card.append(&drop_label);
+    drop_target.append(&drop_card);
+
+    let column_overlay = gtk::Overlay::new();
+    column_overlay.set_hexpand(true);
+    column_overlay.set_vexpand(true);
+    column_overlay.set_child(Some(&content_column));
+    music
+        .volume
+        .attach_readout_overlay(&column_overlay, &music_bar);
+    column_overlay.add_overlay(&drop_target);
+    column_overlay.set_measure_overlay(&drop_target, false);
+    root.append(&column_overlay);
 
     let revealer = gtk::Revealer::new();
     revealer.add_css_class("okp-empty-surface");
     revealer.set_halign(gtk::Align::Fill);
     revealer.set_valign(gtk::Align::Fill);
-    // The idle surface is present before the window maps. A crossfade started in that
-    // pre-map state can remain partially opaque on GTK's software renderer, dimming the
-    // entire welcome canvas. Media loads already replace it atomically, so no transition
-    // is preferable to an unreadable first frame.
     revealer.set_transition_duration(0);
     revealer.set_transition_type(gtk::RevealerTransitionType::None);
     revealer.set_reveal_child(true);
     revealer.set_child(Some(&root));
 
+    let initial_private = state.borrow().private_session;
     let surface = EmptySurface {
         revealer,
         canvas: root,
+        is_dark: Rc::new(Cell::new(initial_dark)),
+        top_bar: Rc::clone(&top_bar),
         stack,
+        youtube,
         welcome_host,
         history_host,
-        footer,
-        footer_left_icon,
-        footer_left_label,
-        footer_status,
+        library: Rc::clone(&library),
+        music: Rc::clone(&music),
+        lead_active: Rc::new(RefCell::new(None)),
+        lead_music: Rc::new(RefCell::new(None)),
+        layout_class: Rc::new(Cell::new(None)),
+        home_movies: Rc::new(RefCell::new((Vec::new(), std::collections::HashMap::new()))),
+        home_movies_host: Rc::new(RefCell::new(None)),
+        home_jellyfin_lead_host: Rc::new(RefCell::new(None)),
+        music_owns: Rc::new(Cell::new(false)),
+        music_present: Rc::new(Cell::new(false)),
+        return_swaps_lanes: Rc::new(Cell::new(false)),
+        parked_video: Rc::new(RefCell::new(None)),
+        chip_kind: Rc::new(Cell::new(ChipKind::Video)),
+        browsing_overlay: Rc::new(Cell::new(false)),
+        has_active_media: Rc::new(Cell::new(false)),
         page: Rc::new(Cell::new(IdlePage::Welcome)),
+        private_session: Rc::new(Cell::new(initial_private)),
+        welcome_scrolled: Rc::new(Cell::new(false)),
+        history_scrolled: Rc::new(Cell::new(false)),
         model: Rc::new(RefCell::new(None)),
         history_model: Rc::new(RefCell::new(None)),
-        welcome_history_button: Rc::new(RefCell::new(None)),
         is_preview_substrate: Rc::new(Cell::new(false)),
+        drop_target,
         stale: Rc::new(Cell::new(true)),
         inputs: Rc::new(Cell::new(None)),
     };
-    // FlowBox can paint the margin-sized arrow column beyond its pointer allocation. Keep the
-    // native button for keyboard/accessibility activation, and route pointer presses through the
-    // window using the button's live bounds so wrapped narrow layouts remain correct.
-    let history_arrow_click = gtk::GestureClick::new();
-    history_arrow_click.set_button(gdk::BUTTON_PRIMARY);
-    history_arrow_click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let history_arrow_surface = surface.clone();
-    let history_arrow_parent = window.clone();
-    let history_arrow_state = Rc::clone(&state);
-    let history_arrow_toast = Rc::clone(&status_toast);
-    history_arrow_click.connect_pressed(move |_, _, x, y| {
-        if history_arrow_surface.page.get() != IdlePage::Welcome
-            || !history_arrow_surface.revealer.can_target()
-        {
-            return;
-        }
-        let history_button = history_arrow_surface.welcome_history_button.borrow();
-        let Some(history_button) = history_button.as_ref() else {
-            return;
-        };
-        let Some(bounds) = history_button.compute_bounds(&history_arrow_parent) else {
-            return;
-        };
-        if x >= f64::from(bounds.x())
-            && x <= f64::from(bounds.x() + bounds.width())
-            && y >= f64::from(bounds.y())
-            && y <= f64::from(bounds.y() + bounds.height())
-        {
-            history_arrow_surface.show_history(
-                &history_arrow_parent,
-                Rc::clone(&history_arrow_state),
-                Rc::clone(&history_arrow_toast),
+
+    // Resize sync for the top bar (tab fold < 640px, command width, results width) and for
+    // the pages that are one column in a narrow window.
+    {
+        let resize_surface = surface.clone();
+        window.connect_default_width_notify(move |_| {
+            resize_surface.sync_shell_chrome();
+        });
+        let resize_surface = surface.clone();
+        let resize_state = Rc::clone(&state);
+        let resize_toast = Rc::clone(&status_toast);
+        window.connect_realize(move |window| {
+            if let Some(surface) = window.surface() {
+                let resize_surface = resize_surface.clone();
+                let resize_state = Rc::clone(&resize_state);
+                let resize_toast = Rc::clone(&resize_toast);
+                let resize_window = window.downgrade();
+                let last_w = Cell::new(-1);
+                surface.connect_layout(move |_, width, _| {
+                    if last_w.replace(width) != width {
+                        let s = resize_surface.clone();
+                        let state = Rc::clone(&resize_state);
+                        let toast = Rc::clone(&resize_toast);
+                        let window = resize_window.clone();
+                        glib::idle_add_local_once(move || {
+                            s.sync_shell_chrome();
+                            if let Some(window) = window.upgrade() {
+                                s.sync_page_layout(width, &window, &state, toast);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    let played_surface = surface.clone();
+    surface.youtube.on_played.replace(Some(Box::new(move || {
+        played_surface.music_owns.set(false);
+        played_surface.return_swaps_lanes.set(false);
+        played_surface.close_browse();
+    })));
+
+    // Tabs and narrow fold dropdown.
+    for (page, button) in top_bar.tab_buttons.iter().chain(top_bar.fold_items.iter()) {
+        let page = *page;
+        let tab_surface = surface.clone();
+        let tab_parent = window.clone();
+        let tab_state = Rc::clone(&state);
+        let tab_toast = Rc::clone(&status_toast);
+        button.connect_clicked(move |_| {
+            tab_surface.show_tab(
+                page,
+                &tab_parent,
+                Rc::clone(&tab_state),
+                Rc::clone(&tab_toast),
             );
-        }
-    });
-    window.add_controller(history_arrow_click);
-    let toggle_surface = surface.clone();
-    let toggle_parent = window.clone();
-    let toggle_state = Rc::clone(&state);
-    let toggle_toast = Rc::clone(&status_toast);
-    footer_left.connect_clicked(move |_| match toggle_surface.page.get() {
-        IdlePage::Welcome => toggle_surface.show_history(
-            &toggle_parent,
-            Rc::clone(&toggle_state),
-            Rc::clone(&toggle_toast),
-        ),
-        IdlePage::History => toggle_surface.show_welcome(),
-    });
+        });
+    }
+
+    // Private session chip (click ends private session) and More menu toggle.
+    let toggle_private = {
+        let priv_surface = surface.clone();
+        let priv_state = Rc::clone(&state);
+        let priv_parent = window.clone();
+        let priv_toast = Rc::clone(&status_toast);
+        Rc::new(move |desired: bool| {
+            if priv_state.borrow().private_session != desired {
+                set_private_session(&mut priv_state.borrow_mut(), desired);
+                priv_surface.sync_private(desired);
+                priv_surface.mark_stale();
+                priv_surface.refresh(&priv_parent, &priv_state, Rc::clone(&priv_toast));
+                if !desired {
+                    priv_surface.library.auto_restore_and_fetch_home_movies();
+                }
+            }
+        })
+    };
+    {
+        let end_priv = Rc::clone(&toggle_private);
+        top_bar
+            .private_chip
+            .connect_clicked(move |_| end_priv(false));
+    }
+    {
+        let flip_priv = Rc::clone(&toggle_private);
+        let priv_state = Rc::clone(&state);
+        top_bar.more.private.connect_clicked(move |_| {
+            let next = !priv_state.borrow().private_session;
+            flip_priv(next);
+        });
+    }
+
+    // The menu names the keys that are bound now, read again each time it opens.
+    {
+        let hint_state = Rc::clone(&state);
+        let hint_bar = Rc::clone(&top_bar);
+        let sync_hints = move || {
+            let state = hint_state.borrow();
+            let open_file = shortcut_hint(&state.settings, ShortcutAction::OpenFile);
+            // Ctrl+O always opens a file; where Open File has its own key, that key is shown.
+            hint_bar.more.set_hints(
+                if open_file.is_empty() {
+                    "Ctrl+O"
+                } else {
+                    &open_file
+                },
+                &shortcut_hint(&state.settings, ShortcutAction::OpenUrl),
+                &shortcut_hint(&state.settings, ShortcutAction::OpenSettings),
+            );
+        };
+        sync_hints();
+        top_bar
+            .more
+            .button
+            .connect_notify_local(Some("active"), move |_, _| sync_hints());
+    }
+
+    // More menu actions.
+    {
+        let open_parent = window.clone();
+        let open_state = Rc::clone(&state);
+        let open_toast = Rc::clone(&status_toast);
+        top_bar.more.open_file.connect_clicked(move |_| {
+            open_media_dialog(&open_parent, Rc::clone(&open_state), Rc::clone(&open_toast));
+        });
+    }
+    {
+        let url_parent = window.clone();
+        let url_state = Rc::clone(&state);
+        let url_toast = Rc::clone(&status_toast);
+        top_bar.more.open_url.connect_clicked(move |_| {
+            open_url_dialog(&url_parent, Rc::clone(&url_state), Rc::clone(&url_toast));
+        });
+    }
+    {
+        let set_parent = window.clone();
+        let set_state = Rc::clone(&state);
+        let set_toast = Rc::clone(&status_toast);
+        top_bar.more.settings.connect_clicked(move |_| {
+            open_settings_window(&set_parent, Rc::clone(&set_state), Rc::clone(&set_toast));
+        });
+    }
+    {
+        let key_parent = window.clone();
+        let key_state = Rc::clone(&state);
+        let key_toast = Rc::clone(&status_toast);
+        top_bar.more.shortcuts.connect_clicked(move |_| {
+            open_settings_window_at_page(
+                &key_parent,
+                Rc::clone(&key_state),
+                Rc::clone(&key_toast),
+                Some(SettingsPage::Shortcuts),
+            );
+        });
+    }
+    {
+        let fb_parent = window.clone();
+        let fb_state = Rc::clone(&state);
+        top_bar.feedback_button.connect_clicked(move |_| {
+            crate::feedback::open(&fb_parent, &fb_state);
+        });
+    }
+    {
+        let fb_parent = window.clone();
+        let fb_state = Rc::clone(&state);
+        top_bar.more.feedback.connect_clicked(move |_| {
+            crate::feedback::open(&fb_parent, &fb_state);
+        });
+    }
+    {
+        let about_parent = window.clone();
+        let about_state = Rc::clone(&state);
+        let about_toast = Rc::clone(&status_toast);
+        top_bar.more.about.connect_clicked(move |_| {
+            open_settings_window_at_page(
+                &about_parent,
+                Rc::clone(&about_state),
+                Rc::clone(&about_toast),
+                Some(SettingsPage::About),
+            );
+        });
+    }
+
+    // Parked now-playing chip: body returns to media, play toggles play/pause.
+    {
+        let chip_surface = surface.clone();
+        let chip_state = Rc::clone(&state);
+        top_bar
+            .chip
+            .body
+            .connect_clicked(move |_| match chip_surface.chip_kind.get() {
+                ChipKind::Video => chip_surface.close_browse(),
+                ChipKind::Music => chip_surface.show_now_playing(),
+                ChipKind::ParkedVideo => {
+                    if crate::music_lane::swap_lanes(&chip_state).is_some() {
+                        chip_surface.music_owns.set(false);
+                        chip_surface.return_swaps_lanes.set(false);
+                    }
+                    chip_surface.close_browse();
+                }
+            });
+    }
+    {
+        let play_surface = surface.clone();
+        let play_state = Rc::clone(&state);
+        top_bar
+            .chip
+            .play
+            .connect_clicked(move |_| match play_surface.chip_kind.get() {
+                ChipKind::Video => toggle_play_pause(&play_state),
+                ChipKind::Music => crate::music_lane::toggle_music(&play_state),
+                ChipKind::ParkedVideo => {
+                    if crate::music_lane::swap_lanes(&play_state).is_some() {
+                        play_surface.music_owns.set(false);
+                        play_surface.return_swaps_lanes.set(false);
+                    }
+                    play_surface.close_browse();
+                }
+            });
+    }
+
+    // Command field: search History/Library, open pasted URLs first, Open file… always available.
+    {
+        let on_active_surface = surface.clone();
+        top_bar.command.set_on_active(Rc::new(move |_| {
+            on_active_surface.sync_shell_chrome();
+        }));
+    }
+    {
+        let cmd_state = Rc::clone(&state);
+        let cmd_surface = surface.clone();
+        top_bar.command.set_provider(Rc::new(move |query| {
+            let mut rows = Vec::new();
+            if let Some(url) = okp_core::command_field::link(query) {
+                rows.push(crate::top_bar::CommandRow {
+                    leading: crate::top_bar::CommandLeading::Icon("okp-insert-link-symbolic"),
+                    title: "Open link".to_owned(),
+                    detail: okp_core::command_field::link_display(url),
+                    group: "",
+                    hint: "Enter".to_owned(),
+                    action: crate::top_bar::CommandAction::OpenLink(url.to_owned()),
+                });
+            }
+            let trimmed = query.trim();
+            if !trimmed.is_empty() {
+                if "youtube".starts_with(&trimmed.to_lowercase()) {
+                    rows.push(crate::top_bar::CommandRow {
+                        leading: crate::top_bar::CommandLeading::Icon("okp-insert-link-symbolic"),
+                        title: "YouTube".into(),
+                        detail: "Browse videos".into(),
+                        group: "",
+                        hint: String::new(),
+                        action: crate::top_bar::CommandAction::Youtube,
+                    });
+                }
+                let history_items = cmd_state.borrow().history.welcome_shelf(60);
+                if let okp_core::recents_shelf::WelcomeShelf::Items(mut items) = history_items {
+                    crate::thumbnails::project_posters(
+                        &mut items,
+                        cmd_state.borrow().private_session,
+                    );
+                    let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
+                    for idx in okp_core::command_field::search(trimmed, titles, 5) {
+                        let item = &items[idx];
+                        let available = match item.source() {
+                            PlaylistItem::Local(path) => path.is_file(),
+                            PlaylistItem::Url(_) => true,
+                        };
+                        rows.push(crate::top_bar::CommandRow {
+                            leading: crate::top_bar::CommandLeading::Thumb(
+                                Box::new(item.clone()),
+                                available,
+                            ),
+                            title: item.title.clone(),
+                            detail: crate::home_view::item_meta(item),
+                            group: "History",
+                            hint: String::new(),
+                            action: crate::top_bar::CommandAction::History(item.source()),
+                        });
+                    }
+                }
+                for album in cmd_surface.music.search_albums(trimmed, 4) {
+                    rows.push(crate::top_bar::CommandRow {
+                        leading: crate::top_bar::CommandLeading::Cover {
+                            texture: album.texture,
+                            album: album.title.clone(),
+                            artist: album.artist,
+                        },
+                        title: album.title,
+                        detail: album.detail,
+                        group: "Music",
+                        hint: String::new(),
+                        action: crate::top_bar::CommandAction::Album(album.id),
+                    });
+                }
+                let (movies, _) = cmd_surface.home_movies.borrow().clone();
+                let movie_titles: Vec<&str> = movies.iter().map(|m| m.title.as_str()).collect();
+                for idx in okp_core::command_field::search(trimmed, movie_titles, 4) {
+                    let m = &movies[idx];
+                    rows.push(crate::top_bar::CommandRow {
+                        leading: crate::top_bar::CommandLeading::Icon(
+                            "okp-video-x-generic-symbolic",
+                        ),
+                        title: m.title.clone(),
+                        detail: "Jellyfin  ·  Movie".to_owned(),
+                        group: "Library",
+                        hint: String::new(),
+                        action: crate::top_bar::CommandAction::Movie {
+                            id: m.id.clone(),
+                            position: m.position.unwrap_or(0.0),
+                        },
+                    });
+                }
+            }
+            rows.push(crate::top_bar::CommandRow {
+                leading: crate::top_bar::CommandLeading::Icon("okp-document-open-symbolic"),
+                title: "Open file…".to_owned(),
+                detail: "Video, music or a folder".to_owned(),
+                group: "",
+                hint: {
+                    let key = shortcut_hint(&cmd_state.borrow().settings, ShortcutAction::OpenFile);
+                    if key.is_empty() {
+                        "Ctrl+O".to_owned()
+                    } else {
+                        key
+                    }
+                },
+                action: crate::top_bar::CommandAction::OpenFile,
+            });
+            rows
+        }));
+    }
+    {
+        let act_parent = window.clone();
+        let act_state = Rc::clone(&state);
+        let act_toast = Rc::clone(&status_toast);
+        let act_surface = surface.clone();
+        top_bar
+            .command
+            .set_activator(Rc::new(move |action| match action {
+                crate::top_bar::CommandAction::Youtube => act_surface.show_youtube(),
+                crate::top_bar::CommandAction::OpenLink(url) => {
+                    if let Some(notice) = route_open_url_text(&act_state, url) {
+                        act_toast.show(&notice);
+                    } else {
+                        act_surface.close_browse();
+                    }
+                }
+                crate::top_bar::CommandAction::History(source) => {
+                    if load_history_source(&act_state, source) {
+                        act_surface.close_browse();
+                    } else {
+                        act_toast.show(MISSING_HISTORY_FILE_NOTICE);
+                    }
+                }
+                crate::top_bar::CommandAction::Album(id) => {
+                    act_surface.music.open_album_by_id(&id);
+                    act_surface.show_music();
+                }
+                crate::top_bar::CommandAction::Movie { id, position } => {
+                    act_surface.library.play_home_movie(id, position);
+                }
+                crate::top_bar::CommandAction::OpenFile => {
+                    open_media_dialog(&act_parent, Rc::clone(&act_state), Rc::clone(&act_toast));
+                }
+            }));
+    }
+
+    // Library: what "This computer" offers while no server is connected.
+    {
+        let music_surface = surface.clone();
+        let file_parent = window.clone();
+        let file_state = Rc::clone(&state);
+        let file_toast = Rc::clone(&status_toast);
+        library.set_local_actions(
+            Rc::new(move || music_surface.show_music()),
+            Rc::new(move || {
+                open_media_dialog(&file_parent, Rc::clone(&file_state), Rc::clone(&file_toast));
+            }),
+        );
+    }
+
+    // Library & Music callbacks.
+    {
+        let movies_surface = surface.clone();
+        library.set_on_home_movies(Rc::new(move |movies, textures| {
+            movies_surface.set_home_movies(movies.to_vec(), textures.clone());
+        }));
+    }
+    {
+        music.set_library(&library);
+        let music_ref = Rc::clone(&music);
+        library.set_on_music_albums(Rc::new(move |albums, textures| {
+            music_ref.set_remote_albums(albums.to_vec(), textures.clone());
+        }));
+    }
+    let played_surface = surface.clone();
+    library.set_on_played(Rc::new(move |lane| match lane {
+        okp_core::media_lanes::MediaLane::Video => played_surface.close_browse(),
+        okp_core::media_lanes::MediaLane::Music => played_surface.show_now_playing(),
+    }));
+    {
+        let nav_surface = surface.clone();
+        music.set_nav(Rc::new(move |target| match target {
+            crate::music_view::MusicNav::Music => nav_surface.show_music(),
+            crate::music_view::MusicNav::NowPlaying => nav_surface.show_now_playing(),
+        }));
+    }
+
     surface.refresh(window, &state, Rc::clone(&status_toast));
+    if !state.borrow().private_session
+        && env::var("OKP_WELCOME_STATE").ok().as_deref() != Some("empty")
+    {
+        library.auto_restore_and_fetch_home_movies();
+    }
     surface
+}
+
+/// Window action that leaves a playing video for the browse pages.
+pub(crate) const BROWSE_ACTION: &str = "browse";
+
+/// Enable the way back to browsing only while a video owns the window.
+pub(crate) fn set_browse_action_enabled(window: &gtk::ApplicationWindow, enabled: bool) {
+    if let Some(action) = window
+        .lookup_action(BROWSE_ACTION)
+        .and_downcast::<gtk::gio::SimpleAction>()
+        && action.is_enabled() != enabled
+    {
+        action.set_enabled(enabled);
+    }
+}
+
+/// Leave the video for the browse pages, if one owns the window. Playback continues.
+pub(crate) fn browse_from_video(window: &gtk::ApplicationWindow) -> bool {
+    let Some(action) = window.lookup_action(BROWSE_ACTION) else {
+        return false;
+    };
+    if !action.is_enabled() {
+        return false;
+    }
+    action.activate(None);
+    true
+}
+
+/// Theme the window root. Over a picture the chrome is always the dark glass, so the
+/// transport, the drawer and the title stay legible on any frame; the browse pages carry
+/// the palette's own light or dark class on their canvas.
+pub(crate) fn sync_root_theme_classes(root: &gtk::Overlay, showing_video: bool, theme_dark: bool) {
+    let dark = showing_video || theme_dark;
+    if dark == root.has_css_class("is-dark") && dark != root.has_css_class("is-light") {
+        return;
+    }
+    if dark {
+        root.add_css_class("is-dark");
+        root.remove_css_class("is-light");
+    } else {
+        root.add_css_class("is-light");
+        root.remove_css_class("is-dark");
+    }
 }
 
 pub(crate) fn playback_animations_enabled() -> bool {
@@ -2786,9 +4068,7 @@ pub(crate) fn idle_theme_is_dark() -> bool {
     match env::var("OKP_IDLE_THEME").ok().as_deref() {
         Some("light") => false,
         Some("dark") => true,
-        _ => gtk::Settings::default()
-            .map(|settings| settings.property::<bool>("gtk-application-prefer-dark-theme"))
-            .unwrap_or(false),
+        _ => palette::active_palette().is_dark(),
     }
 }
 

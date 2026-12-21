@@ -5,6 +5,7 @@
 //! golden fixtures in `fixtures/history/` pin every shape.
 
 use okp_core::settings::HistoryRetention;
+use okp_core::watch_activity::{HistoryCandidate, HistoryCategory};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::MediaSource;
@@ -16,24 +17,51 @@ use crate::protocol::MediaSource;
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum HistoryAction {
     /// Turn the private session on or off. While it is on, nothing new is
-    /// recorded and nothing remembered is applied to an open; the history stays
-    /// readable and entries can still be removed.
-    SetPrivate { enabled: bool },
+    /// recorded, nothing remembered is applied to an open and past views
+    /// stay out of every history query.
+    SetPrivate {
+        enabled: bool,
+    },
+    SetContinueHidden {
+        source: MediaSource,
+        hidden: bool,
+    },
+    SetHistoryHidden {
+        source: MediaSource,
+        hidden: bool,
+    },
+    SetCategory {
+        source: MediaSource,
+        category: Option<HistoryCategory>,
+    },
+    /// Keyed by the profile-bound digest supplied by the authenticated library.
+    SetRemoteHidden {
+        id: String,
+        updated_at_unix: i64,
+        from_history: bool,
+        hidden: bool,
+    },
     /// Remove one entry. The media itself is untouched. Removing the media that
     /// is playing keeps it playing and stops recording it until it is opened
     /// again.
-    Remove { source: MediaSource },
+    Remove {
+        source: MediaSource,
+    },
     /// Clear every persisted history entry without deleting any media files.
     /// Suppresses incidental saves for currently playing media until an
     /// explicit reopen.
     Clear {},
     /// Persist the watch-history retention policy and prune entries strictly
     /// older than the chosen window.
-    SetRetention { retention: HistoryRetention },
+    SetRetention {
+        retention: HistoryRetention,
+    },
     /// Commit a confirmed native Trash operation for a local file: removes the
     /// persisted history row, prunes the source from the playlist and unloads
     /// matching active playback. URL sources are rejected.
-    CommitTrashed { source: MediaSource },
+    CommitTrashed {
+        source: MediaSource,
+    },
     /// Reopen an entry from the History page or the Continue watching shelf. It
     /// opens like `open` and answers like it. A URL plays its saved replay when a
     /// valid one exists: only a History reopen plays from the replay cache, as on
@@ -58,9 +86,26 @@ pub enum HistoryActionResult {
 }
 
 /// `{"history":{"query":{...}}}` inside a query envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum HistoryQuery {
+    /// Exact paths already listed by the folder scanner. No availability probes.
+    LibraryMarks { paths: Vec<String> },
+    ContinueWatching {
+        limit: u32,
+        utc_offset_seconds: i32,
+        #[serde(default)]
+        remote: Vec<HistoryCandidate>,
+    },
+    Timeline {
+        #[serde(default)]
+        search: String,
+        utc_offset_seconds: i32,
+        limit: u32,
+        category: Option<HistoryCategory>,
+        #[serde(default)]
+        remote: Vec<HistoryCandidate>,
+    },
     /// The newest entries for the welcome screen's Continue watching shelf.
     WelcomeShelf {
         limit: u32,
@@ -116,6 +161,10 @@ impl HistoryRetentionOption {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum HistoryQueryResult {
+    LibraryMarks {
+        private_session: bool,
+        marks: Vec<okp_core::local_catalog::LibraryMark>,
+    },
     WelcomeShelf {
         private_session: bool,
         entries: Vec<HistoryEntry>,
@@ -186,6 +235,25 @@ pub struct HistoryEntry {
     /// karaoke cache, never stored in the history file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub karaoke: Option<bool>,
+    /// Additional metadata on timeline and continue_watching queries only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<HistoryCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_from_continue: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_episode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

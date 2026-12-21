@@ -49,14 +49,15 @@ use okp_core::video_geometry::{VideoGeometry, VideoGeometryAction};
 use okp_core::{
     AppIdentity, aspect_resize, chapter_math, fullscreen_toggle, launch_args, lrc, m3u,
     media_formats, network_media, ok_player_uri, online_subtitles, progress_report,
-    scribe_subtitles, seek_readout, subtitle_delay, subtitle_import, subtitle_search, time_code,
-    timeline_buffer, video_click, volume, window_fit, youtube_open,
+    resize_authority, scribe_subtitles, seek_readout, subtitle_delay, subtitle_import,
+    subtitle_search, time_code, timeline_buffer, video_click, volume, window_fit, youtube_open,
 };
 use okp_mpv::{
     AbLoopState, Chapter, EndFileReason, InfoRow, InfoSection, InfoTrack, MediaInfo, Mpv, MpvEvent,
     NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
     current_render_target_size, resolve_render_target_size,
 };
+#[cfg(test)]
 use okp_session::advanced_settings::linux_startup_options as parse_raw_mpv_config;
 use okp_session::chapters::{
     BookmarkRow, ChapterDetector, ChapterRow, ChaptersInput, ChaptersView, DetectOutcome,
@@ -86,6 +87,7 @@ use velopack::{
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 mod about;
+mod appimage_install;
 mod branding;
 mod chrome_icons;
 mod clip_export;
@@ -100,14 +102,21 @@ mod geometry_diagnostics;
 mod history;
 mod history_actions;
 mod history_view;
+mod home_view;
 mod integration;
+mod jellyfin_view;
+mod karaoke;
 mod keyboard;
 mod link_dispatch;
+mod load_steps;
 mod lyrics;
 mod media_info;
 mod mimeapps;
 mod mpris;
 mod mpv_bridge;
+mod music_lane;
+mod music_scene;
+mod music_view;
 mod native_video;
 mod nfo_title;
 mod osc_bar;
@@ -123,13 +132,21 @@ mod settings;
 mod settings_pages;
 mod settings_switch;
 mod settings_window;
+mod shell_css;
 mod signed_appimage;
 mod thumbnails;
 mod toast_text;
+mod top_bar;
 mod track_popovers;
 mod up_next_view;
 mod updates;
+mod vaapi_probe;
+mod video_redraw;
 mod window;
+mod window_frame;
+mod xray;
+mod youtube_signin;
+mod youtube_view;
 pub(crate) use about::*;
 pub(crate) use branding::*;
 pub(crate) use chrome_icons::*;
@@ -208,9 +225,11 @@ const LINUX_CANDIDATE_FEED_URL: &str =
 // `.deb` install is updated by apt out of this repository, so the Updates page
 // points at it instead of at a file the app downloaded.
 const APT_REPOSITORY_URL: &str = "https://befeast.github.io/ok-player/apt";
+#[cfg(test)]
 const SETTINGS_REFERENCE_WIDTH: i32 = 760;
 const SETTINGS_TITLEBAR_HEIGHT: i32 = 42;
 const SETTINGS_RAIL_WIDTH: i32 = 192;
+#[cfg(test)]
 const SETTINGS_CONTENT_WIDTH: i32 = SETTINGS_REFERENCE_WIDTH - SETTINGS_RAIL_WIDTH;
 // The one bottom band both Settings columns end with (issue #711). The rail's About entry
 // and a page footer are built from these four numbers, so their rules land on a single
@@ -257,7 +276,6 @@ static MPRIS_EMBEDDED_ART_CACHE: OnceLock<
     Mutex<HashMap<MprisEmbeddedArtCacheKey, MprisEmbeddedArtCacheEntry>>,
 > = OnceLock::new();
 static MPRIS_APP_ICON_ART_URL: OnceLock<Option<String>> = OnceLock::new();
-static LINUX_RENDERER_MODE: OnceLock<LinuxRendererMode> = OnceLock::new();
 
 /// The session screenshot coordinator, polled on the shell's own tick (no wake-up needed).
 struct ShellScreenshots(SessionScreenshots);
@@ -282,13 +300,42 @@ impl DerefMut for ShellScreenshots {
     }
 }
 
-/// The session URL resolver: what Open URL shows and what a submitted text does (#993).
-/// URL playback itself still goes through libmpv's ytdl hook.
+/// The session URL resolver for Open URL presentation and off-thread page resolution.
 struct ShellUrlResolver(SessionUrlResolver);
 
 impl Default for ShellUrlResolver {
     fn default() -> Self {
-        Self(SessionUrlResolver::new(Arc::new(|| {}), Vec::new()))
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_settings_recovery(true);
+        Self(resolver)
+    }
+}
+
+impl ShellUrlResolver {
+    /// Keep the player's own `yt-dlp` and Deno under `$XDG_DATA_HOME/ok-player`
+    /// (#1230): the AppImage bundles neither, and without them a host with no
+    /// system `yt-dlp` cannot open YouTube. `OKP_MANAGED_TOOLS=off` keeps
+    /// discovery on `PATH` only; `OKP_MANAGED_TOOLS_SOURCE` installs from a
+    /// local release folder.
+    fn enable_managed_tools(&mut self) {
+        self.enable_managed_tools_with(
+            &okp_core::managed_tools::ManagedToolsSetting::from_env(),
+            integration::user_data_home(),
+        );
+    }
+
+    fn enable_managed_tools_with(
+        &mut self,
+        setting: &okp_core::managed_tools::ManagedToolsSetting,
+        data_home: Option<PathBuf>,
+    ) {
+        let (Some(source), Some(data_home)) = (setting.release_source(), data_home) else {
+            return;
+        };
+        self.0.set_data_dir(Some(data_home.join("ok-player")));
+        self.0.set_cache_dir(Some(thumbnails::cache_base()));
+        self.0.set_release_source(source);
+        self.0.configure_access(false, true);
     }
 }
 
@@ -308,7 +355,10 @@ impl DerefMut for ShellUrlResolver {
 
 #[derive(Default)]
 struct PlayerState {
+    youtube: std::rc::Weak<youtube_view::YoutubeView>,
+    library: std::rc::Weak<jellyfin_view::LibrarySurface>,
     mpv: Option<Mpv>,
+    renderer_mode: LinuxRendererMode,
     /// Watches the running engine for the hardware-decode stall of issue #675.
     /// `None` until an engine has been configured; rebuilt with every engine so
     /// it always carries that engine's `hwdec` provenance.
@@ -358,11 +408,16 @@ struct PlayerState {
     next_launch_directives: Option<LaunchDirectives>,
     pending_preferences: Option<(PlaylistItem, history::PlaybackPreferences)>,
     thumbnail_request_key: Option<String>,
+    storyboard: Option<okp_core::youtube_storyboard::Storyboard>,
+    storyboard_frames: HashMap<i64, Vec<u8>>,
+    storyboard_fetch_started: bool,
+    storyboard_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     chapters_snapshot: Vec<Chapter>,
     private_session: bool,
     progress_reporter: progress_report::ProgressReporter,
     scribe_subtitles: scribe_subtitles::ScribeSubtitleState,
     history: history::HistoryStore,
+    karaoke: karaoke::ShellKaraoke,
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
     screenshot_jobs: screenshots::ScreenshotJobs,
@@ -372,6 +427,13 @@ struct PlayerState {
     /// Export Clip: okp-session's clip export coordinator owns the job; this shell presents it.
     clip_export: ClipExportRuntime,
     url_resolver: ShellUrlResolver,
+    resolved_playback: okp_session::url_resolve::ResolvedPlayback,
+    /// Resolved stream identity for matching engine events. History keeps the page URL.
+    resolved_engine_url: Option<String>,
+    resolved_url_title: Option<String>,
+    url_posters: Option<okp_session::url_poster::SessionUrlPosters>,
+    /// A frame is ready but page thumbnail fetching has first claim on the poster.
+    deferred_url_poster: bool,
     feedback_window: glib::WeakRef<gtk::Window>,
     linux_update: LinuxUpdateSession,
     signed_appimage: Option<Rc<signed_appimage::AppImageUpdates>>,
@@ -384,6 +446,8 @@ struct PlayerState {
     render_target_size: Option<okp_mpv::RenderTargetSize>,
     native_video_plane: Option<Arc<NativeVideoPlane>>,
     native_render_loop: Option<NativeRenderLoop>,
+    /// Demand-driven redraw of the GtkGLArea / software video area (#1277).
+    video_redraw: Option<video_redraw::VideoRedrawSignal>,
     presentation_recorder: Option<Arc<PresentationRecorder>>,
     presentation_exercise: Option<okp_core::presentation_evidence::PresentationExercise>,
     video_transform: VideoGeometry,
@@ -403,18 +467,32 @@ struct PlayerState {
     /// Latest optimistic UI/shortcut projection awaiting the matching mpv observation.
     /// This prevents the poll loop from rebasing rapid nudges on an older snapshot.
     pending_volume: Option<f64>,
+    /// What the last engine startup made of the saved mpv.conf, for the editor
+    /// status line. `None` when every line was applied (#770).
+    mpv_conf_startup_problem: Option<String>,
+    /// The toast for skipped mpv.conf lines, shown once by the poll loop.
+    pending_mpv_conf_notice: Option<String>,
     /// The source most recently handed to the engine, kept so the failure surface's
     /// Retry action can replay the same source. Cleared on close.
     retry_load_source: Option<network_media::LoadFailureSource>,
     /// The short, copyable reason for the most recent load failure — surfaced
     /// through the in-canvas card's Copy details action instead of raw logs.
     last_load_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
+    settings_page_switcher: Option<Rc<dyn Fn(SettingsPage)>>,
+    appearance_refresh: Option<Rc<dyn Fn(okp_core::settings::ResolvedAppearance)>>,
     /// Intended fullscreen state for the double-click contract. The window's own
     /// `is_fullscreen` lags the Wayland compositor, so every toggle path decides
     /// from this eagerly-flipped intent and reconciles it with the `fullscreened`
     /// notify. See [`fullscreen_toggle`].
     fullscreen_toggle: fullscreen_toggle::FullscreenToggle,
     companion_windows: CompanionWindows,
+    /// The Video and Music lanes: which one the engine plays and the parked other one.
+    lanes: music_lane::Lanes,
+    /// Set while a lane change loads its item, so that open is not taken for an outside one.
+    lane_opening: bool,
+    /// Where a lane change starts its local file, handed to libmpv with the load itself so the
+    /// position never depends on a poll seeing the new file's duration.
+    lane_start: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -545,6 +623,9 @@ struct MprisSnapshot {
     shuffle: bool,
     can_go_next: bool,
     can_go_previous: bool,
+    /// The shell's source generation: changes only when another source loads,
+    /// unlike `track_id`, which follows the item's Up Next index (#1242).
+    source_generation: u64,
     track_id: OwnedObjectPath,
     title: String,
     uri: Option<String>,
@@ -575,6 +656,7 @@ impl Default for MprisSnapshot {
             shuffle: false,
             can_go_next: false,
             can_go_previous: false,
+            source_generation: 0,
             track_id: mpris_track_id(),
             title: "OK Player".to_owned(),
             uri: None,
@@ -964,6 +1046,15 @@ struct Controls {
     play_button: gtk::Button,
     next_button: gtk::Button,
     chapters_button: gtk::Button,
+    up_next_button: gtk::Button,
+    media_info_box: gtk::Box,
+    media_thumb_overlay: gtk::Overlay,
+    media_thumb_picture: gtk::Picture,
+    media_thumb_path: RefCell<Option<String>>,
+    media_title_label: gtk::Label,
+    media_meta_label: gtk::Label,
+    panel_divider: gtk::Box,
+    osc_bar: crate::osc_bar::OscBar,
     screenshot_button: gtk::Button,
     fullscreen_button: gtk::Button,
     more_button: gtk::MenuButton,
@@ -1021,8 +1112,22 @@ struct PlayerWindowChrome {
     revealer: gtk::Revealer,
     auto_hide_widgets: Vec<gtk::Widget>,
     persistent_widgets: Vec<gtk::Widget>,
-    media_icon: gtk::DrawingArea,
+    bar: gtk::Box,
+    drag_zone: gtk::Box,
+    /// The pin and the window buttons the desktop leaves to the application.
+    controls: gtk::Box,
+    /// Leaves the video for the browse pages while it keeps playing.
+    browse_button: gtk::Button,
+    /// Toggles the X-Ray (In Focus) cast/scene panel during Jellyfin playback.
+    xray_button: gtk::Button,
+    /// Opens the Feedback dialog during playback.
+    feedback_button: gtk::Button,
+    title_box: gtk::Box,
     title_label: gtk::Label,
+    detail_label: gtk::Label,
+    minimize_button: gtk::Button,
+    maximize_button: gtk::Button,
+    close_button: gtk::Button,
     always_on_top: Rc<Cell<bool>>,
 }
 
@@ -1155,33 +1260,92 @@ struct UpdateStepFailure {
     staged: bool,
 }
 
+/// The box an empty Home leaves for a Jellyfin lead, and the session it plays in.
+type JellyfinLeadHost = (gtk::Box, Rc<RefCell<PlayerState>>, Rc<StatusToast>);
+
 #[derive(Clone)]
 struct EmptySurface {
     revealer: gtk::Revealer,
     canvas: gtk::Box,
+    is_dark: Rc<Cell<bool>>,
+    /// The browse top bar: tabs, the now-playing chip, the command field and the menu.
+    top_bar: Rc<top_bar::TopBar>,
     stack: gtk::Stack,
+    youtube: Rc<youtube_view::YoutubeView>,
     welcome_host: gtk::Box,
     history_host: gtk::Box,
-    footer: gtk::Box,
-    footer_left_icon: gtk::Image,
-    footer_left_label: gtk::Label,
-    footer_status: gtk::Label,
+    /// OK Player III Library: Jellyfin sign-in, libraries and Direct Play.
+    library: Rc<jellyfin_view::LibrarySurface>,
+    /// Music and Now Playing, with the Music bar shown under them.
+    music: Rc<music_view::MusicSurface>,
+    /// The playing source the Home lead was last built for, so it rebuilds when that changes.
+    lead_active: Rc<RefCell<Option<String>>>,
+    /// The album track the poll last saw loaded: a new one makes Home stale.
+    lead_music: Rc<RefCell<Option<String>>>,
+    /// Whether Home and History were last built as one column, so a resize across either
+    /// width rebuilds them.
+    layout_class: Rc<Cell<Option<(bool, bool)>>>,
+    /// Cached Jellyfin movies rail for Home.
+    #[allow(clippy::type_complexity)]
+    home_movies: Rc<
+        RefCell<(
+            Vec<jellyfin_view::HomeMovieItem>,
+            std::collections::HashMap<String, gdk::Texture>,
+        )>,
+    >,
+    home_movies_host: Rc<RefCell<Option<gtk::Box>>>,
+    /// Where an empty Home puts a Jellyfin film to continue, on its backdrop, with what the
+    /// lead's button needs to play it.
+    home_jellyfin_lead_host: Rc<RefCell<Option<JellyfinLeadHost>>>,
+    /// The Music lane is loaded: the surface owns the window instead of the video.
+    music_owns: Rc<Cell<bool>>,
+    /// An album is loaded or parked.
+    music_present: Rc<Cell<bool>>,
+    /// A song parked a film: the now-playing chip brings the film back.
+    return_swaps_lanes: Rc<Cell<bool>>,
+    /// The film a song parked, by title and position.
+    parked_video: Rc<RefCell<Option<(String, f64)>>>,
+    /// What the now-playing chip stands for, so a click on it goes to the right place.
+    chip_kind: Rc<Cell<ChipKind>>,
+    browsing_overlay: Rc<Cell<bool>>,
+    has_active_media: Rc<Cell<bool>>,
     page: Rc<Cell<IdlePage>>,
+    private_session: Rc<Cell<bool>>,
+    /// Whether Home and History are scrolled away from their top: the bar draws its hairline.
+    welcome_scrolled: Rc<Cell<bool>>,
+    history_scrolled: Rc<Cell<bool>>,
     model: Rc<RefCell<Option<okp_core::recents_shelf::WelcomeShelf>>>,
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
-    welcome_history_button: Rc<RefCell<Option<gtk::Button>>>,
     is_preview_substrate: Rc<Cell<bool>>,
+    /// Shown across the whole window while a file is dragged over it.
+    drop_target: gtk::Box,
     /// Something Welcome and History show has changed since they were built.
     stale: Rc<Cell<bool>>,
     /// What else they were built from; see [`EmptySurface::refresh_when_stale`].
     inputs: Rc<Cell<Option<IdleInputs>>>,
 }
 
+/// What the now-playing chip in the top bar stands for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChipKind {
+    /// A film the browse pages cover.
+    #[default]
+    Video,
+    /// An album playing while another page is shown.
+    Music,
+    /// A film a song parked.
+    ParkedVideo,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum IdlePage {
     #[default]
     Welcome,
+    Youtube,
     History,
+    Music,
+    NowPlaying,
+    Library,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1200,24 +1364,95 @@ impl EmptySurface {
     }
 
     fn set_has_media(&self, has_media: bool) {
+        self.has_active_media.set(has_media);
+        if !has_media {
+            self.browsing_overlay.set(false);
+        }
         if self.is_preview_substrate.get() {
             self.revealer.set_reveal_child(true);
             self.revealer.set_can_target(false);
             return;
         }
-        self.revealer.set_reveal_child(!has_media);
-        self.revealer.set_can_target(!has_media);
-        if has_media {
-            self.revealer.add_css_class("has-media");
-        } else {
-            self.revealer.remove_css_class("has-media");
+        if has_media && self.music_owns.get() {
+            self.browsing_overlay.set(true);
         }
+        let browsing = has_media && self.browsing_overlay.get();
+        let show_surface = !has_media || browsing;
+        self.revealer.set_reveal_child(show_surface);
+        self.revealer.set_can_target(show_surface);
+        if show_surface {
+            self.revealer.remove_css_class("has-media");
+        } else {
+            self.revealer.add_css_class("has-media");
+        }
+    }
+
+    fn is_browsing_overlay(&self) -> bool {
+        self.has_active_media.get() && self.browsing_overlay.get()
+    }
+
+    /// The browse page a video returns to: the one it was opened from. Now Playing is a
+    /// music page; without an album it would be an empty stage, so Home stands in.
+    fn browse_return_page(&self) -> IdlePage {
+        match self.page.get() {
+            IdlePage::NowPlaying | IdlePage::Music if !self.music_present.get() => {
+                IdlePage::Welcome
+            }
+            page => page,
+        }
+    }
+
+    fn open_browse(
+        &self,
+        page: IdlePage,
+        parent: &gtk::ApplicationWindow,
+        state: Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+    ) {
+        self.browsing_overlay.set(true);
+        self.mark_stale();
+        self.refresh(parent, &state, Rc::clone(&status_toast));
+        match page {
+            IdlePage::Welcome => self.show_welcome(),
+            IdlePage::History => self.show_history(parent, state, status_toast),
+            IdlePage::Music => self.show_music(),
+            IdlePage::NowPlaying => self.show_now_playing(),
+            IdlePage::Library => self.show_library(),
+            IdlePage::Youtube => self.show_youtube(),
+        }
+        self.revealer.remove_css_class("has-media");
+        self.revealer.set_reveal_child(true);
+        self.revealer.set_can_target(true);
+    }
+
+    fn close_browse(&self) {
+        if !self.browsing_overlay.replace(false) {
+            return;
+        }
+        if self.has_active_media.get() {
+            self.revealer.set_reveal_child(false);
+            self.revealer.set_can_target(false);
+            self.revealer.add_css_class("has-media");
+        }
+    }
+
+    fn apply_theme_classes(&self, is_dark: bool) {
+        self.is_dark.set(is_dark);
+        if is_dark {
+            self.canvas.add_css_class("is-dark");
+            self.canvas.remove_css_class("is-light");
+        } else {
+            self.canvas.add_css_class("is-light");
+            self.canvas.remove_css_class("is-dark");
+        }
+        self.sync_shell_chrome();
+        self.canvas.queue_draw();
     }
 
     fn set_preview_substrate(&self, bright: bool) {
         self.is_preview_substrate.set(true);
         self.stack.set_visible(false);
-        self.footer.set_visible(false);
+        self.top_bar.bar.set_visible(false);
         self.revealer.add_css_class("is-preview-substrate");
         self.canvas.add_css_class("is-preview-substrate");
         if bright {
@@ -1237,15 +1472,13 @@ impl EmptySurface {
         self.canvas.remove_css_class("is-preview-bright");
         self.canvas.remove_css_class("is-preview-substrate");
         self.stack.set_visible(true);
-        self.footer.set_visible(true);
+        self.top_bar.bar.set_visible(true);
+        self.sync_shell_chrome();
     }
 
+    /// A file is over the window: the whole window says it can be dropped.
     fn set_drop_active(&self, active: bool) {
-        if active {
-            self.revealer.add_css_class("is-drop-target");
-        } else {
-            self.revealer.remove_css_class("is-drop-target");
-        }
+        self.drop_target.set_visible(active);
     }
 }
 
@@ -1256,9 +1489,40 @@ struct MediaStateOverlay {
     revealer: gtk::Revealer,
     stack: gtk::Stack,
     spinner: gtk::Spinner,
+    loading_label: gtk::Label,
     retry_button: gtk::Button,
+    youtube_settings_button: gtk::Button,
     error_title: gtk::Label,
     error_body: gtk::Label,
+    error_details: gtk::Label,
+    details_expander: gtk::Expander,
+    /// A load shows its spinner only after [`LOADING_REVEAL_DELAY`]: a local file that
+    /// opens at once never flashes one.
+    loading_reveal: Rc<RefCell<Option<glib::SourceId>>>,
+}
+
+/// How long a load runs before its spinner appears.
+const LOADING_REVEAL_DELAY: Duration = Duration::from_millis(150);
+
+/// What "Technical details" shows and copies for the failed load: the source and the
+/// short reason the core kept. Raw engine logs are never part of it.
+fn failure_details(state: &PlayerState) -> String {
+    let reason = state
+        .last_load_diagnostic
+        .as_ref()
+        .map(|diagnostic| diagnostic.detail.as_str())
+        .unwrap_or("");
+    state
+        .retry_load_source
+        .as_ref()
+        .map(|source| network_media::failure_detail(source, reason))
+        .unwrap_or_else(|| {
+            if reason.trim().is_empty() {
+                "OK Player could not open the media.".to_owned()
+            } else {
+                format!("OK Player could not open the media.\nReason: {reason}")
+            }
+        })
 }
 
 impl MediaStateOverlay {
@@ -1276,6 +1540,9 @@ impl MediaStateOverlay {
         spinner.add_css_class("okp-loading-ring");
         let loading_label = gtk::Label::new(Some("Loading"));
         loading_label.add_css_class("okp-loading-label");
+        loading_label.set_wrap(true);
+        loading_label.set_max_width_chars(46);
+        loading_label.set_justify(gtk::Justification::Center);
         let loading = gtk::Box::new(gtk::Orientation::Vertical, 10);
         loading.add_css_class("okp-loading-state");
         loading.set_halign(gtk::Align::Center);
@@ -1283,16 +1550,23 @@ impl MediaStateOverlay {
         loading.append(&spinner);
         loading.append(&loading_label);
 
+        // A calm card: what happened in words, one accented way forward, the rest neutral,
+        // and the technical reason folded away with a copy button.
         let error_icon = gtk::Image::from_icon_name("okp-dialog-error-symbolic");
         error_icon.add_css_class("okp-error-icon");
+        error_icon.set_pixel_size(40);
         let error_title = gtk::Label::new(Some("Playback failed"));
         error_title.add_css_class("okp-error-title");
+        error_title.set_wrap(true);
+        error_title.set_justify(gtk::Justification::Center);
         let error_body = gtk::Label::new(Some(
             "OK Player could not open this source. You can retry or choose another.",
         ));
         error_body.add_css_class("okp-error-body");
         error_body.set_wrap(true);
-        error_body.set_max_width_chars(46);
+        // About 480 pixels wide at most; narrower windows wrap it.
+        error_body.set_width_chars(34);
+        error_body.set_max_width_chars(52);
         error_body.set_justify(gtk::Justification::Center);
 
         let retry_button = gtk::Button::with_label("Retry");
@@ -1311,7 +1585,7 @@ impl MediaStateOverlay {
             }
         });
 
-        let open_button = gtk::Button::with_label("Open another");
+        let open_button = gtk::Button::with_label("Open another…");
         open_button.add_css_class("okp-error-secondary");
         let open_parent = parent.clone();
         let open_state = Rc::clone(&state);
@@ -1329,50 +1603,72 @@ impl MediaStateOverlay {
             }
         });
 
-        let copy_button = gtk::Button::with_label("Copy details");
-        copy_button.add_css_class("okp-error-secondary");
+        let youtube_settings_button = gtk::Button::with_label("YouTube settings…");
+        youtube_settings_button.add_css_class("okp-error-secondary");
+        youtube_settings_button.set_visible(false);
+        let yt_settings_parent = parent.clone();
+        let yt_settings_state = Rc::clone(&state);
+        let yt_settings_toast = Rc::clone(&status_toast);
+        youtube_settings_button.connect_clicked(move |_| {
+            open_settings_window_at_page(
+                &yt_settings_parent,
+                Rc::clone(&yt_settings_state),
+                Rc::clone(&yt_settings_toast),
+                Some(SettingsPage::Integration),
+            );
+        });
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        actions.add_css_class("okp-error-actions");
+        actions.set_halign(gtk::Align::Center);
+        actions.append(&retry_button);
+        actions.append(&youtube_settings_button);
+        actions.append(&open_button);
+
+        let error_details = gtk::Label::new(None);
+        error_details.add_css_class("okp-error-details");
+        error_details.set_xalign(0.0);
+        error_details.set_hexpand(true);
+        error_details.set_wrap(true);
+        error_details.set_wrap_mode(pango::WrapMode::WordChar);
+        error_details.set_selectable(true);
+        error_details.set_width_chars(30);
+        error_details.set_max_width_chars(52);
+        let copy_button = gtk::Button::from_icon_name("okp-edit-copy-symbolic");
+        copy_button.add_css_class("okp-error-copy");
+        copy_button.set_has_frame(false);
+        copy_button.set_valign(gtk::Align::Start);
+        copy_button.set_tooltip_text(Some("Copy details"));
+        copy_button.update_property(&[gtk::accessible::Property::Label("Copy details")]);
         let copy_state = Rc::clone(&state);
         let copy_toast = Rc::clone(&status_toast);
         copy_button.connect_clicked(move |_| {
-            let detail = {
-                let state = copy_state.borrow();
-                let reason = state
-                    .last_load_diagnostic
-                    .as_ref()
-                    .map(|diagnostic| diagnostic.detail.as_str())
-                    .unwrap_or("");
-                state
-                    .retry_load_source
-                    .as_ref()
-                    .map(|source| network_media::failure_detail(source, reason))
-                    .unwrap_or_else(|| {
-                        if reason.trim().is_empty() {
-                            "OK Player could not open the media.".to_owned()
-                        } else {
-                            format!("OK Player could not open the media.\nReason: {reason}")
-                        }
-                    })
-            };
+            let detail = failure_details(&copy_state.borrow());
             if let Some(display) = gdk::Display::default() {
                 display.clipboard().set_text(&detail);
                 copy_toast.show("Copied details");
             }
         });
-
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        actions.set_halign(gtk::Align::Center);
-        actions.append(&retry_button);
-        actions.append(&open_button);
-        actions.append(&copy_button);
+        let details_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        details_box.add_css_class("okp-error-details-box");
+        details_box.append(&error_details);
+        details_box.append(&copy_button);
+        let details_expander = gtk::Expander::new(Some("Technical details"));
+        details_expander.add_css_class("okp-error-expander");
+        details_expander.set_child(Some(&details_box));
 
         let error = gtk::Box::new(gtk::Orientation::Vertical, 8);
         error.add_css_class("okp-error-card");
         error.set_halign(gtk::Align::Center);
         error.set_valign(gtk::Align::Center);
+        // The page gutter: a narrow window keeps 16 pixels of canvas either side.
+        error.set_margin_start(16);
+        error.set_margin_end(16);
         error.append(&error_icon);
         error.append(&error_title);
         error.append(&error_body);
         error.append(&actions);
+        error.append(&details_expander);
 
         let stack = gtk::Stack::new();
         stack.set_halign(gtk::Align::Center);
@@ -1386,12 +1682,13 @@ impl MediaStateOverlay {
         revealer.set_halign(gtk::Align::Fill);
         revealer.set_valign(gtk::Align::Fill);
         revealer.set_transition_duration(if playback_animations_enabled() {
-            180
+            120
         } else {
             0
         });
         revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
         revealer.set_can_target(false);
+        revealer.set_sensitive(false);
         revealer.set_reveal_child(false);
         revealer.set_child(Some(&stack));
 
@@ -1399,9 +1696,14 @@ impl MediaStateOverlay {
             revealer,
             stack,
             spinner,
+            loading_label,
             retry_button,
+            youtube_settings_button,
             error_title,
             error_body,
+            error_details,
+            details_expander,
+            loading_reveal: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -1409,13 +1711,16 @@ impl MediaStateOverlay {
         &self.revealer
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &self,
         load_state: network_media::MediaLoadState,
         has_media: bool,
         paused: bool,
         can_retry: bool,
+        loading_text: Option<&str>,
         failure: Option<&okp_core::playback_failure::PlaybackFailureDiagnostic>,
+        details: Option<&str>,
     ) {
         let state = match load_state {
             network_media::MediaLoadState::Failed => Some("error"),
@@ -1424,23 +1729,59 @@ impl MediaStateOverlay {
             _ => None,
         };
 
+        if state != Some("loading")
+            && let Some(pending) = self.loading_reveal.borrow_mut().take()
+        {
+            pending.remove();
+        }
         if let Some(state) = state {
+            let was = self.stack.visible_child_name();
             self.stack.set_visible_child_name(state);
-            self.revealer.set_reveal_child(true);
             let is_error = state == "error";
+            self.revealer.set_sensitive(is_error);
             self.revealer.set_can_target(is_error);
+            if state == "loading" && !self.revealer.reveals_child() {
+                // Reveal after the delay unless the load is over by then.
+                if self.loading_reveal.borrow().is_none() {
+                    let revealer = self.revealer.clone();
+                    let stack = self.stack.clone();
+                    let pending = Rc::clone(&self.loading_reveal);
+                    let source = glib::timeout_add_local_once(LOADING_REVEAL_DELAY, move || {
+                        pending.borrow_mut().take();
+                        if stack.visible_child_name().as_deref() == Some("loading") {
+                            revealer.set_reveal_child(true);
+                        }
+                    });
+                    *self.loading_reveal.borrow_mut() = Some(source);
+                }
+            } else {
+                self.revealer.set_reveal_child(true);
+            }
+            if is_error && was.as_deref() != Some("error") {
+                self.details_expander.set_expanded(false);
+            }
+            if let Some(details) = details {
+                self.error_details.set_text(details);
+            }
             self.retry_button.set_sensitive(can_retry);
+            self.youtube_settings_button
+                .set_visible(failure.is_some_and(|f| {
+                    f.kind == okp_core::playback_failure::PlaybackFailureKind::SignInRequired
+                }));
             if let Some(failure) = failure {
                 self.error_title.set_text(&failure.title);
                 self.error_body.set_text(&failure.message);
             }
             if state == "loading" {
+                self.loading_label
+                    .set_text(loading_text.unwrap_or("Loading"));
                 self.spinner.start();
             } else {
                 self.spinner.stop();
             }
         } else {
             self.spinner.stop();
+            self.revealer.set_sensitive(false);
             self.revealer.set_can_target(false);
             self.revealer.set_reveal_child(false);
         }
@@ -1604,8 +1945,22 @@ impl ChromeVisibility {
     }
 
     fn show_now(&self) {
-        self.is_revealed.set(true);
+        if !self.is_revealed.replace(true) {
+            Self::report_revealed(true);
+        }
         self.set_all_revealed(true);
+    }
+
+    /// Trace each auto-hide edge at the moment the shell commits it.
+    ///
+    /// A harness cannot read this off the screen: under a software GL stack the
+    /// first fade can hold the main thread in shader compilation for seconds, so
+    /// a screenshot taken after a fixed delay still shows the last painted frame
+    /// with the OSC up (#1197). The line is printed before any of that work.
+    fn report_revealed(revealed: bool) {
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!("interaction: chrome revealed={revealed}");
+        }
     }
 
     fn set_all_revealed(&self, revealed: bool) {
@@ -1652,8 +2007,9 @@ impl ChromeVisibility {
     }
 
     fn set_revealer_state(revealer: &gtk::Revealer, revealed: bool) {
-        revealer.set_can_target(revealed);
-        revealer.set_reveal_child(revealed);
+        let reveal = revealed && revealer.is_sensitive();
+        revealer.set_can_target(reveal);
+        revealer.set_reveal_child(reveal);
     }
 
     fn schedule_hide(&self) {
@@ -1677,7 +2033,9 @@ impl ChromeVisibility {
         let source_id = glib::timeout_add_local(Duration::from_millis(2500), move || {
             hide_source.borrow_mut().take();
             if auto_hide_enabled.get() && pin_count.get() == 0 {
-                is_revealed.set(false);
+                if is_revealed.replace(false) {
+                    Self::report_revealed(false);
+                }
                 Self::apply_osc_visibility(
                     &revealer,
                     has_media.get(),
@@ -1788,6 +2146,7 @@ impl StatusToast {
         revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
         revealer.set_reveal_child(false);
         revealer.set_can_target(false);
+        revealer.set_sensitive(false);
         revealer.set_child(Some(&content));
 
         let reveal_path = Rc::new(RefCell::new(None::<PathBuf>));
@@ -1907,6 +2266,7 @@ impl StatusToast {
     }
 
     fn reveal_for(&self, interactive: bool, dwell: Duration) {
+        self.revealer.set_sensitive(interactive);
         self.revealer.set_can_target(interactive);
         self.revealer.set_reveal_child(true);
 
@@ -1921,6 +2281,7 @@ impl StatusToast {
         let source_id = glib::timeout_add_local(dwell, move || {
             revealer.set_reveal_child(false);
             revealer.set_can_target(false);
+            revealer.set_sensitive(false);
             path_button.set_visible(false);
             reveal_path.borrow_mut().take();
             hide_source.borrow_mut().take();
@@ -2105,10 +2466,10 @@ impl SeekHoverPreview {
         let (_, height, _, _) = self.content.measure(gtk::Orientation::Vertical, width);
         let width = width.max(1);
         let height = height.max(1);
-        let root_width = self.root.width().max(width + 16);
+        let root_width = self.root.width().max(width + 28);
         let left = (anchor_x - f64::from(width) / 2.0)
-            .clamp(8.0, f64::from((root_width - width - 8).max(8)));
-        let top = (anchor_y - f64::from(height) - 8.0).max(8.0);
+            .clamp(14.0, f64::from((root_width - width - 14).max(14)));
+        let top = (anchor_y - f64::from(height) - 10.0).max(8.0);
         self.root.move_(&self.content, left, top);
     }
 }
@@ -2126,6 +2487,7 @@ struct SidePanelSnapshot {
     current_url: Option<String>,
     current_title: Option<String>,
     playlist: Vec<PlaylistItem>,
+    titled_queue: Option<okp_session::queue::QueueView>,
     queue_current: Option<usize>,
     queue_next: Option<usize>,
     // Embedded chapters as mpv reports them, for the thumbnail cache warm-up.
@@ -2171,9 +2533,10 @@ enum SidePanelMode {
     UpNext,
 }
 
-const SIDE_PANEL_WIDTH: i32 = 316;
+#[cfg(test)]
+const SIDE_PANEL_WIDTH: i32 = okp_core::shell_layout::SIDE_PANEL_MIN_WIDTH;
 const SIDE_PANEL_TOP_INSET: i32 = 44;
-const SIDE_PANEL_BOTTOM_INSET: i32 = 80;
+const SIDE_PANEL_BOTTOM_INSET: i32 = 114;
 const SIDE_PANEL_TRANSITION_MS: u32 = 250;
 
 fn main() -> glib::ExitCode {
@@ -2181,6 +2544,15 @@ fn main() -> glib::ExitCode {
     // process was started from, the path can no longer be resolved from
     // `/proc/self/exe` (#707).
     record_startup_install();
+    // `--install-appimage`: install the running AppImage without opening a window (#1332).
+    if env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--install-appimage")])
+    {
+        return glib::ExitCode::from(
+            u8::try_from(appimage_install::install_from_command_line()).unwrap_or(1),
+        );
+    }
     await_replaced_instance_shutdown(APP_APPLICATION_ID);
     configure_linux_renderer_environment();
     // `VelopackApp::build` collects `std::env::args()`, which panics on an argument that is
@@ -2438,8 +2810,9 @@ impl LinuxUpdateSession {
 }
 
 #[derive(Clone, Copy)]
-enum IntegrationStatus {
+pub(crate) enum IntegrationStatus {
     Good,
+    Neutral,
     Warning,
     Bad,
 }
@@ -2448,6 +2821,7 @@ impl IntegrationStatus {
     fn css_class(self) -> &'static str {
         match self {
             Self::Good => "is-good",
+            Self::Neutral => "is-neutral",
             Self::Warning => "is-warning",
             Self::Bad => "is-bad",
         }

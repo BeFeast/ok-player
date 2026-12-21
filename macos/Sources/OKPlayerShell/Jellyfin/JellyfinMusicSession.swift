@@ -1,0 +1,483 @@
+import COKPCore
+import Foundation
+import Observation
+
+enum MusicQueueEdit: String {
+    case playNext, moveToEnd, remove
+}
+
+enum MusicPrimaryPause {
+    case idle, paused, waiting(MediaSource), unavailable
+}
+
+struct MusicSnapshot: Decodable {
+    let index: Int
+    let next: Int?
+    let position: Double?
+    let paused, failed, finished: Bool
+    let codec: String?
+    var prepared: Int?
+    var order: [Int]?
+}
+
+protocol MusicDecoding: AnyObject {
+    func open(_ stream: String, index: Int, count: Int, silent: Bool, volume: Double)
+    func stop(_ completion: @escaping () -> Void)
+    func send(_ command: [String: Any], reply: @escaping (MusicSnapshot?) -> Void)
+}
+
+/// The decoder has its own serial worker. Artwork and album requests may take
+/// seconds on a remote server and must never delay Pause or Seek.
+private final class MusicDecoder: MusicDecoding {
+    private let worker = DispatchQueue(label: "OKPlayer.Album", qos: .userInitiated)
+    private var handle: OpaquePointer?
+
+    deinit { okp_music_free(handle) }
+
+    func open(_ stream: String, index: Int, count: Int, silent: Bool, volume: Double) {
+        worker.async { [self] in
+            okp_music_free(handle)
+            handle = stream.withCString { okp_music_new($0, UInt(index), UInt(count), silent, volume) }
+        }
+    }
+
+    func stop(_ completion: @escaping () -> Void) {
+        worker.async { [self] in
+            okp_music_free(handle)
+            handle = nil
+            DispatchQueue.main.async { completion() }
+        }
+    }
+
+    func send(_ command: [String: Any], reply: @escaping (MusicSnapshot?) -> Void) {
+        worker.async { [self] in
+            let state = execute(command)
+            DispatchQueue.main.async { reply(state) }
+        }
+    }
+
+    private func execute(_ command: [String: Any]) -> MusicSnapshot? {
+        guard let handle, let bytes = try? JSONSerialization.data(withJSONObject: command),
+              let raw = String(decoding: bytes, as: UTF8.self).withCString({ okp_music_request(handle, $0) }) else { return nil }
+        defer { okp_string_free(raw) }
+        return try? JSONDecoder().decode(MusicSnapshot.self, from: Data(String(cString: raw).utf8))
+    }
+}
+
+/// A browsing selection never owns the playing queue. Keep the original
+/// objects so a delayed response cannot select a same-ID song after sign-out.
+@Observable
+final class JellyfinMusicSession {
+    var root: JellyfinDirectory?
+    var playing: JellyfinDirectory?
+    @ObservationIgnored var onPresenceChange: (Bool) -> Void = { _ in }
+    @ObservationIgnored var onTransportChange: () -> Void = {}
+    var track: JellyfinNode? {
+        didSet {
+            if (oldValue == nil) != (track == nil) { onPresenceChange(track != nil) }
+            if oldValue !== track { onTransportChange() }
+        }
+    }
+    private(set) var parkedTrack: JellyfinNode?
+    private var editedQueue: [JellyfinNode]?
+    var queue: [JellyfinNode] { editedQueue ?? playing?.entries ?? [] }
+    var position: Double = 0
+    var paused = false {
+        didSet { if oldValue != paused { onTransportChange() } }
+    }
+    var loading = false
+    var error: String?
+    var canReturn = false
+    var level: Double = 100
+    @ObservationIgnored var updateVolume: ((Double) -> Void)?
+    var codec: String?
+    var prepared: Int?
+    @ObservationIgnored var silent = false
+    @ObservationIgnored var suspendPlayer: () -> MusicPrimaryPause = { .idle }
+    @ObservationIgnored var schedulePauseTimeout: (@escaping () -> Void) -> Void = { timeout in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { timeout() }
+    }
+    @ObservationIgnored private var awaitingPause: (source: MediaSource, start: () -> Void)?
+    @ObservationIgnored private var resumingSource: MediaSource?
+    @ObservationIgnored var restorePlayer: () -> Void = {}
+    @ObservationIgnored var volume: () -> Double = { 100 }
+    @ObservationIgnored var decoder: MusicDecoding = MusicDecoder()
+    @ObservationIgnored private var parking = false
+    @ObservationIgnored private var request = 0
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var requestedNext: Int?
+    @ObservationIgnored private var pending: (JellyfinDirectory, JellyfinDirectory, JellyfinNode?)?
+    @ObservationIgnored private var awaitingPlayback = false
+    private(set) var recentAlbums: [JellyfinLibrary.HomeItem] = []
+
+    func clearRecentAlbums() {
+        awaitingPlayback = false
+        recentAlbums = []
+    }
+
+    func cancelStart() {
+        request &+= 1
+        awaitingPause = nil
+        pending = nil
+        loading = false
+    }
+
+    func stop(keepingReturn: Bool = false, then completion: (() -> Void)? = nil) {
+        cancelStart()
+        awaitingPlayback = false
+        resumingSource = nil
+        generation &+= 1
+        let hadPlayer = playing != nil
+        parking = false
+        parkedTrack = nil
+        editedQueue = nil
+        if !keepingReturn { canReturn = false }
+        playing = nil
+        track = nil
+        root = nil
+        error = nil
+        requestedNext = nil
+        prepared = nil
+        position = 0
+        codec = nil
+        paused = false
+        if hadPlayer {
+            decoder.stop { [weak self, epoch = generation] in
+                if self?.generation == epoch { completion?() }
+            }
+        } else {
+            completion?()
+        }
+    }
+
+    func start(_ page: JellyfinDirectory, from song: JellyfinNode?, in grid: JellyfinDirectory,
+               library: JellyfinLibrary) {
+        guard !parking else { return }
+        if let song, !page.entries.contains(where: { $0 === song }) { return }
+        cancelStart()
+        error = nil
+        loading = true
+        pending = (grid, page, song)
+        if page.nextOffset != nil { library.loadMore(page) }
+        else { ready(page, library: library) }
+    }
+
+    func ready(_ page: JellyfinDirectory, library: JellyfinLibrary) {
+        guard let (grid, requestedPage, song) = pending, requestedPage === page else { return }
+        pending = nil
+        guard page.error == nil, page.nextOffset == nil, let first = song ?? page.entries.first,
+              let index = page.entries.firstIndex(where: { $0 === first }) else {
+            loading = false
+            error = page.error ?? "This album has no available songs."
+            return
+        }
+        library.requestSong(root: grid, album: page.node, track: first) {
+            [weak self, weak library, token = request] reply in
+            guard let self, let library, token == request else { return }
+            loading = false
+            guard let stream = reply.stream, stream.hasPrefix("okpjellyfin://") else {
+                error = reply.error ?? "Could not open the original recording."
+                return
+            }
+            afterPrimaryPause { [weak self, weak library] in
+                guard let self, let library else { return }
+                // Opening replaces the decoder on its worker. Do not briefly
+                // hide the transport or close Up Next between two songs.
+                generation &+= 1
+                requestedNext = nil
+                prepared = nil
+                editedQueue = nil
+                parkedTrack = nil
+                position = 0
+                paused = false
+                codec = nil
+                root = grid
+                playing = page
+                awaitingPlayback = !library.privateSession
+                level = volume()
+                track = first
+                decoder.open(stream, index: index, count: page.entries.count, silent: silent, volume: level)
+                poll(library)
+                library.albumAppeared(page.node)
+            }
+        }
+    }
+
+    /// An accepted pause only means that the command reached the main
+    /// player. Do not start the other decoder until its source is silent.
+    private func afterPrimaryPause(_ start: @escaping () -> Void) {
+        if track != nil { start(); return }
+        if let source = resumingSource {
+            // The last paused snapshot predates the movie's resume command.
+            // Only ask for a new pause after that resume reaches the decoder.
+            loading = true
+            awaitingPause = (source, start)
+            return
+        }
+        switch suspendPlayer() {
+        case .idle:
+            canReturn = false
+            start()
+        case .paused:
+            canReturn = true
+            start()
+        case .unavailable:
+            error = "Could not pause the current video. Try again."
+        case .waiting(let source):
+            loading = true
+            awaitingPause = (source, start)
+            schedulePauseTimeout { [weak self, token = request] in
+                guard let self, request == token, awaitingPause != nil else { return }
+                cancelStart()
+                error = "The video did not pause in time. Try again."
+            }
+        }
+    }
+
+    func primaryWillResume(_ source: MediaSource) {
+        resumingSource = source
+        schedulePauseTimeout { [weak self, epoch = generation] in
+            guard let self, generation == epoch, resumingSource == source else { return }
+            resumingSource = nil
+            if awaitingPause != nil {
+                cancelStart()
+                error = "The video did not resume in time. Try again."
+            }
+        }
+    }
+
+    func primaryChanged(_ snapshot: SessionSnapshot) {
+        if let source = resumingSource {
+            if snapshot.source == source && snapshot.status == .paused { return }
+            resumingSource = nil
+            if let handoff = awaitingPause, snapshot.source == source, snapshot.status == .playing {
+                awaitingPause = nil
+                loading = false
+                afterPrimaryPause(handoff.start)
+                return
+            }
+        }
+        guard let handoff = awaitingPause else { return }
+        guard snapshot.source == handoff.source, snapshot.status == .playing || snapshot.status == .paused else {
+            cancelStart()
+            error = "Playback changed before the album could start."
+            return
+        }
+        guard snapshot.status == .paused else { return }
+        awaitingPause = nil
+        loading = false
+        canReturn = true
+        handoff.start()
+    }
+
+    /// Suspend the album in place. The worker may have already changed
+    /// songs or accepted a queue edit since the last UI poll.
+    func returnToPlayer() {
+        guard canReturn, !parking else { return }
+        cancelStart()
+        guard track != nil else {
+            canReturn = false
+            restorePlayer()
+            return
+        }
+        parking = true
+        generation &+= 1
+        requestedNext = nil
+        decoder.send(["op": "pause", "paused": true]) { [weak self, epoch = generation] state in
+            guard let self, epoch == generation else { return }
+            parking = false
+            guard let state, state.paused, apply(state) else {
+                stop(then: restorePlayer)
+                return
+            }
+            canReturn = false
+            parkedTrack = track
+            track = nil
+            restorePlayer()
+        }
+    }
+
+    func resume(in library: JellyfinLibrary, whenReady: @escaping () -> Void) {
+        guard let song = parkedTrack, track == nil, playing != nil, root != nil, awaitingPause == nil else { return }
+        cancelStart()
+        error = nil
+        afterPrimaryPause { [weak self, weak library] in
+            guard let self, let library else { return }
+            generation &+= 1
+            parkedTrack = nil
+            track = song
+            library.syncMusicVolume()
+            command(["op": "pause", "paused": false], library: library, pollAgain: true)
+            whenReady()
+        }
+    }
+
+    func edit(_ song: JellyfinNode, _ edit: MusicQueueEdit, in library: JellyfinLibrary) {
+        guard !loading, let track, let playing, track !== song,
+              queue.contains(where: { $0 === song }),
+              let current = playing.entries.firstIndex(where: { $0 === track }),
+              let target = playing.entries.firstIndex(where: { $0 === song }) else { return }
+        command(["op": "edit", "action": edit.rawValue, "current": current, "target": target], library: library)
+    }
+
+    private func apply(_ state: MusicSnapshot) -> Bool {
+        guard !state.failed, !state.finished, let entries = playing?.entries,
+              entries.indices.contains(state.index) else { return false }
+        if let order = state.order {
+            guard order.allSatisfy({ entries.indices.contains($0) }),
+                  order.contains(state.index) else { return false }
+            let updated = order.map { entries[$0] }
+            if !queue.elementsEqual(updated, by: { $0 === $1 }) {
+                editedQueue = updated
+                onTransportChange()
+            }
+        }
+        if track !== entries[state.index] {
+            position = 0
+            track = entries[state.index]
+        }
+        if let time = state.position, time.isFinite, time >= 0 { position = time }
+        paused = state.paused
+        codec = state.codec
+        prepared = state.prepared
+        return true
+    }
+
+    private func poll(_ library: JellyfinLibrary) {
+        command(["op": "state"], library: library, pollAgain: true)
+    }
+
+    func command(_ payload: [String: Any], library: JellyfinLibrary, pollAgain: Bool = false) {
+        guard !parking, track != nil, let playing, let root else { return }
+        decoder.send(payload) { [weak self, weak library, epoch = generation] state in
+            guard let self, let library, epoch == generation else { return }
+            guard let state, apply(state) else {
+                stop(keepingReturn: true)
+                if state?.finished != true { error = "Could not play this recording. Choose a song to try again." }
+                return
+            }
+            // A stream grant and an open command can both precede a decoder
+            // failure. Record the album once, after the playback clock moves.
+            if awaitingPlayback, !state.paused, let time = state.position, time.isFinite, time > 0 {
+                awaitingPlayback = false
+                if library.homeAvailable, library.libraries.contains(where: { $0 === root.node }) {
+                    recentAlbums.removeAll { $0.node === playing.node }
+                    recentAlbums.insert(.init(root: root.node, node: playing.node), at: 0)
+                    if recentAlbums.count > 12 { recentAlbums.removeLast() }
+                }
+            }
+            if payload["op"] as? String == "seek" { onTransportChange() }
+            if state.next == nil { requestedNext = nil }
+            if let next = state.next, requestedNext != next, playing.entries.indices.contains(next) {
+                requestedNext = next
+                library.requestSong(root: root, album: playing.node, track: playing.entries[next]) {
+                    [weak self, weak library] reply in
+                    guard let self, let library, epoch == generation, requestedNext == next else { return }
+                    guard let stream = reply.stream, stream.hasPrefix("okpjellyfin://") else {
+                        error = reply.error ?? "The next song is unavailable."
+                        return
+                    }
+                    command(["op": "append", "stream": stream, "index": next], library: library)
+                }
+            }
+            if pollAgain {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak library] in
+                    guard let self, let library, epoch == generation else { return }
+                    poll(library)
+                }
+            }
+        }
+    }
+}
+
+extension JellyfinLibrary {
+    var musicAlbum: JellyfinNode? { musicTrack == nil ? nil : musicSession.playing?.node }
+    var musicQueue: [JellyfinNode] { musicTrack == nil ? [] : musicSession.queue }
+    var parkedMusicTrack: JellyfinNode? { musicSession.parkedTrack }
+    var parkedMusicAlbum: JellyfinNode? { parkedMusicTrack == nil ? nil : musicSession.playing?.node }
+    var musicTrack: JellyfinNode? { musicSession.track }
+    var musicPosition: Double { musicSession.position }
+    var musicPaused: Bool { musicSession.paused }
+    var musicCanReturn: Bool { musicSession.canReturn }
+    var musicLoading: Bool { musicSession.loading }
+    var musicError: String? { musicSession.error }
+    var musicCodec: String? { musicSession.codec }
+    var musicPreparedIndex: Int? { musicSession.prepared }
+    var silentMusic: Bool {
+        get { musicSession.silent }
+        set { musicSession.silent = newValue }
+    }
+
+    func finishAlbumPage(_ page: JellyfinDirectory) { musicSession.ready(page, library: self) }
+
+    func playMusic(_ album: JellyfinNode, from song: JellyfinNode?) {
+        if let page = albumPage(album), let grid = musicGrid {
+            musicSession.start(page, from: song, in: grid, library: self)
+        } else if let playing = musicSession.playing, playing.node === album, let root = musicSession.root {
+            musicSession.start(playing, from: song, in: root, library: self)
+        }
+    }
+
+    func editMusicQueue(_ song: JellyfinNode, _ edit: MusicQueueEdit) {
+        musicSession.edit(song, edit, in: self)
+    }
+
+    func playQueuedMusic(_ song: JellyfinNode) {
+        guard let album = musicAlbum, let root = musicSession.root,
+              musicQueue.contains(where: { $0 === song }) else { return }
+        // Capture the working order without changing the browser page.
+        let page = JellyfinDirectory(album)
+        page.entries = musicQueue
+        page.nextOffset = nil
+        musicSession.start(page, from: song, in: root, library: self)
+    }
+
+    func stepMusic(_ offset: Int) {
+        if offset == -1, musicTrack === musicQueue.first { seekMusic(0); return }
+        guard offset == -1 || offset == 1, musicTrack != nil,
+              let index = musicQueue.firstIndex(where: { $0 === musicTrack }),
+              musicQueue.indices.contains(index + offset) else { return }
+        playQueuedMusic(musicQueue[index + offset])
+    }
+
+    func toggleMusic() { musicSession.command(["op": "toggle"], library: self) }
+
+    func syncMusicVolume() {
+        let volume = musicSession.volume()
+        guard volume != musicSession.level else { return }
+        musicSession.level = volume
+        musicSession.command(["op": "volume", "volume": volume], library: self)
+    }
+
+    func seekMusic(_ seconds: Double) {
+        guard seconds.isFinite, seconds >= 0 else { return }
+        musicSession.command(["op": "seek", "seconds": seconds], library: self)
+    }
+
+    func returnToPlaylist() { musicSession.returnToPlayer() }
+
+    func resumeMusic(whenReady: @escaping () -> Void = {}) {
+        musicSession.resume(in: self, whenReady: whenReady)
+    }
+}
+
+extension JellyfinMusicSession {
+    /// Keep the chosen level in the primary session. Only the album decoder
+    /// receives zero gain while muted, including when it opens the next song.
+    func bindVolume(to chrome: BrowserChrome, snapshot: @escaping () -> SessionSnapshot?,
+                    dispatch: @escaping (Command) -> Bool) {
+        chrome.toggleMute = {
+            guard let state = snapshot() else { return }
+            _ = dispatch(.setMute(muted: !state.mute))
+        }
+        updateVolume = { value in
+            guard let state = snapshot(), dispatch(.setVolume(volume: value)) else { return }
+            // Never expose the previous gain when editing a muted level.
+            if state.mute { _ = dispatch(.setMute(muted: false)) }
+        }
+        volume = {
+            guard let state = snapshot() else { return 100 }
+            return state.mute ? 0 : state.volume ?? 100
+        }
+    }
+}

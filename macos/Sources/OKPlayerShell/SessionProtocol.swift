@@ -81,6 +81,10 @@ enum TrackKind: String, Codable, CaseIterable {
 enum Command: Codable, Equatable {
     case open(source: MediaSource, resumeFrom: Double? = nil, audioTrack: Int64? = nil, subtitleTrack: Int64? = nil)
     case close
+    case restoreQueue
+    case discardQueueResume
+    case closeForQuit
+    case cancelUrlOpen(requestId: UInt64)
     case setPaused(paused: Bool)
     case togglePause
     case seek(seconds: Double, mode: SeekMode, precision: SeekPrecision)
@@ -119,6 +123,7 @@ enum Command: Codable, Equatable {
     case karaoke(action: KaraokeAction)
     /// Configure how `yt-dlp` is discovered or overridden for this session.
     case configureUrlResolver(mode: UrlResolverMode, executable: String? = nil, timeoutMs: UInt64? = nil)
+    case prefetchUrl(url: String?)
     /// Validate and execute an `ok-player://` link off the caller's thread.
     case handleLink(uri: String, origin: LinkOrigin)
     /// Route a command-line / companion / browser handoff argv.
@@ -142,6 +147,8 @@ enum Command: Codable, Equatable {
     case subtitles(action: SubtitleAction)
     /// Asynchronous Save Video preparation, destination confirmation, and cancellation.
     case saveVideo(action: SaveVideoAction)
+    /// The shell's part of YouTube's bot-wall recovery (YouTube/YouTubeAccessProtocol.swift).
+    case youtubeAccess(action: YoutubeAccessAction)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -201,6 +208,8 @@ enum Query: Codable, Equatable {
     /// Local sidecar, disk cache, and on-demand LRCLIB lyrics for the current
     /// audio track, projected at `at` or the current published playhead.
     case lyricsLookup(at: Double? = nil)
+    /// Opt in to current and upcoming word highlights for Karaoke Stage.
+    case lyricsStage(at: Double? = nil)
     /// Karaoke state for the current audio file.
     case karaoke
     /// Karaoke service settings and the last connection test (Settings → Integration).
@@ -228,6 +237,7 @@ enum Query: Codable, Equatable {
     case queueView
     /// Chapters, current chapter, OSC chapter step eligibility, and bookmarks.
     case chapters
+    case chapterFrames
     /// Scoped seek details: FPS/frame readout, Go to Time metadata, live fallback, and A–B loop.
     case seekDetails
     /// Hover preview projection (timecode, chapter, and scheduled thumbnail) at `fraction`.
@@ -255,6 +265,7 @@ enum Query: Codable, Equatable {
     case audioSettings
     /// The Media Information sheet; `appBuild` and `platform` head its Copy all text.
     case mediaInformation(appBuild: String, platform: String)
+    case mediaInformationWithPage(appBuild: String, platform: String)
     case settingsSearch(text: String)
     case engineDiagnostics
     /// Cheap pre-validation inspection of a candidate URI string.
@@ -269,6 +280,7 @@ enum Query: Codable, Equatable {
     case screenshotSettings
     /// Scoped subtitle defaults, live primary/secondary tracks, delay/size, style, and capabilities.
     case subtitleSettings
+    case sceneSelection
     /// Search cues in the active supported external text subtitle track.
     case subtitleSearch(query: String, limit: UInt32? = nil)
     /// Current Save Video phase, progress, and remembered saved path.
@@ -285,6 +297,7 @@ enum QueryResult: Codable, Equatable {
     case audioMetadata(source: MediaSource?, value: AudioMetadata?)
     case lyrics(lyrics: LyricsSnapshot)
     case lyricsLookup(lyrics: LyricsLookupSnapshot)
+    case lyricsStage(lyrics: LyricsLookupSnapshot)
     case karaoke(karaoke: KaraokeSnapshot)
     case karaokeService(karaokeService: KaraokeServiceSnapshot)
     case windowFit(frame: WindowRect?)
@@ -299,6 +312,7 @@ enum QueryResult: Codable, Equatable {
     case playlist(playlist: PlaylistState)
     case queueView(view: UpNextList)
     case chapters(view: ChaptersView)
+    case chapterFrames(replayPath: String?, frames: [ChapterFrame])
     case seekDetails(view: SeekDetailsView)
     case seekPreview(preview: SeekPreviewView)
     case clipExport(view: ClipExportView)
@@ -314,6 +328,7 @@ enum QueryResult: Codable, Equatable {
     case playbackSettings(playback: PlaybackSettingsState)
     case audioSettings(audio: AudioSettingsView)
     case mediaInformation(sourceGeneration: UInt64, status: Status, information: MediaInfoSheet?)
+    case mediaInformationWithPage(sourceGeneration: UInt64, status: Status, information: MediaInfoSheet?)
     case settingsSearch(hits: [SettingsSearchHit])
     case engineDiagnostics(diagnostics: EngineDiagnostics)
     case linkInspection(inspection: LinkInspection)
@@ -323,6 +338,7 @@ enum QueryResult: Codable, Equatable {
     case advancedSettings(settings: AdvancedSettingsView)
     case screenshotSettings(settings: ScreenshotSettingsView)
     case subtitleSettings(settings: SubtitleSettingsView)
+    case sceneSelection(path: String?, trackId: Int64?, sourceGeneration: UInt64)
     case subtitleSearch(search: SubtitleSearchView)
     case saveVideo(state: SaveVideoView)
     case rejected(reason: RejectReason, message: String)
@@ -538,6 +554,7 @@ enum Event: Codable, Equatable {
     case karaokeChanged
     /// Replay-cache status, progress, or storage changed; query `replayCache` again.
     case replayCacheChanged
+    case chapterFramesChanged
     case audioSettingsChanged
     /// A–B loop, source generation, or seek details changed; query `seek_details` again.
     case seekDetailsChanged
@@ -552,6 +569,10 @@ enum Event: Codable, Equatable {
     case videoSettingsChanged
     /// Asynchronous Save Video progress, destination retry, completion, cancellation, or failure.
     case saveVideo(event: SaveVideoEvent)
+    /// The session needs the player's YouTube web view, or hands back rotated sign-in cookies.
+    case youtubeAccess(event: YoutubeAccessEvent)
+    case urlOpenProgress(progress: UrlOpenProgress)
+    case urlOpenPreviewChanged
 }
 
 extension Event {
@@ -646,6 +667,10 @@ enum HistoryAction: Codable, Equatable {
     /// While the private session is on, nothing new is recorded and nothing
     /// remembered is applied to an open.
     case setPrivate(enabled: Bool)
+    case setContinueHidden(source: MediaSource, hidden: Bool)
+    case setHistoryHidden(source: MediaSource, hidden: Bool)
+    case setCategory(source: MediaSource, category: HistoryCategory?)
+    case setRemoteHidden(id: String, updatedAtUnix: Int64, fromHistory: Bool, hidden: Bool)
     /// Forget one entry; the media itself is untouched.
     case remove(source: MediaSource)
     /// Remove all persisted history rows without deleting user media.
@@ -667,7 +692,32 @@ enum HistoryActionResult: Codable, Equatable {
     case failed(message: String)
 }
 
+enum HistoryCategory: String, Codable, CaseIterable {
+    case movie, series, youtube, clip, concert, other
+}
+
+/// Snapshot for ranking only. The signed-in library retains the playback route.
+struct HistoryCandidate: Codable, Equatable {
+    var id: String
+    var title: String
+    var category: HistoryCategory
+    var position: Double
+    var duration: Double
+    var finished: Bool
+    var updatedAtUnix: Int64
+    var seriesId: String? = nil
+    var device: String? = nil
+    var nextEpisode: Bool = false
+    var previewFrom: Double? = nil
+    /// Same bytes, checked for the active profile and still valid at query time.
+    var equivalentPaths: [String] = []
+}
+
 enum HistoryQuery: Codable, Equatable {
+    case libraryMarks(paths: [String])
+    case continueWatching(limit: UInt32, utcOffsetSeconds: Int32, remote: [HistoryCandidate] = [])
+    case timeline(search: String, utcOffsetSeconds: Int32, limit: UInt32, category: HistoryCategory? = nil,
+                  remote: [HistoryCandidate] = [])
     /// The newest entries for the welcome screen's Continue watching shelf.
     /// `utcOffsetSeconds` is the shell's current offset from UTC, for the labels.
     case welcomeShelf(limit: UInt32, utcOffsetSeconds: Int32)
@@ -682,6 +732,15 @@ enum HistoryQuery: Codable, Equatable {
 
 enum HistoryState: String, Codable, CaseIterable {
     case finished, progress, barely
+}
+
+struct LibraryMark: Codable, Equatable {
+    var path: String
+    var duration, progress: Double
+    var state: HistoryState
+    var stateLabel: String
+    var resumeFrom, previewFrom: Double?
+    var label: String { state == .finished ? "✓ Finished" : stateLabel }
 }
 
 enum HistoryBucket: String, Codable, CaseIterable {
@@ -714,6 +773,15 @@ struct HistoryEntry: Codable, Equatable {
     /// `true` when a ready karaoke result is cached for the local file as it is now;
     /// omitted otherwise.
     var karaoke: Bool? = nil
+    var category: HistoryCategory? = nil
+    var previewFrom: Double? = nil
+    var group: String? = nil
+    var hiddenFromContinue: Bool? = nil
+    var recent: Bool? = nil
+    var remoteId: String? = nil
+    var seriesId: String? = nil
+    var nextEpisode: Bool? = nil
+    var device: String? = nil
 }
 
 /// One day group of the History page.
@@ -724,6 +792,7 @@ struct HistorySection: Codable, Equatable {
 }
 
 enum HistoryQueryResult: Codable, Equatable {
+    case libraryMarks(privateSession: Bool, marks: [LibraryMark])
     case welcomeShelf(privateSession: Bool, entries: [HistoryEntry])
     /// `readFailed`: the history file could not be read at start, so only what was
     /// recorded since is listed; `unreadableCopy` is where that file was moved.
@@ -758,8 +827,10 @@ enum QueueMode: String, Codable, CaseIterable {
 
 /// A playlist command. Indexes count from 0 in the order of `PlaylistState.items`.
 enum PlaylistAction: Codable, Equatable {
+    case openTitle(source: MediaSource, resumeFrom: Double? = nil)
     /// Files, folders, M3U playlists or URLs, replacing the playlist.
     case open(sources: [MediaSource], subtitles: [String]? = nil)
+    case openSaved(sources: [MediaSource], index: Int, youtubeTitles: [String?]? = nil)
     case next
     case previous
     case jump(index: Int)
@@ -789,6 +860,9 @@ struct PlaylistEntry: Codable, Equatable {
 }
 
 struct PlaylistState: Codable, Equatable {
+    /// Guest rows stay private until an explicit public open replaces them.
+    var guest: Bool? = nil
+    var originalUrl: String? = nil
     var items: [PlaylistEntry] = []
     var currentIndex: Int?
     var `repeat` = RepeatMode.off

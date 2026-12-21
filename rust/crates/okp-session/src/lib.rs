@@ -13,6 +13,7 @@
 
 pub mod advanced_settings;
 pub mod audio_settings;
+mod chapter_frames;
 pub mod chapters;
 pub mod clip_export;
 mod coalesce;
@@ -21,6 +22,7 @@ mod engine;
 pub mod history;
 pub mod integration;
 pub mod karaoke;
+mod local_handoff;
 pub mod lyrics;
 pub mod machine;
 pub mod media_download;
@@ -30,6 +32,7 @@ pub mod playlist;
 mod presentation;
 pub mod protocol;
 pub mod queue;
+pub mod queue_prefetch;
 pub mod reconcile;
 pub mod replay_cache;
 pub mod save_video;
@@ -46,6 +49,7 @@ pub mod url_resolve;
 pub mod video;
 pub mod window;
 pub mod wire_path;
+pub mod youtube_access;
 
 pub use coalesce::TIMELINE_INTERVAL;
 pub use commands::{CommandRegistry, WindowState};

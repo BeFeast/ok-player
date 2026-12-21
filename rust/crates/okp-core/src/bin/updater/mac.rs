@@ -143,10 +143,11 @@ impl Installation {
 
         // Keep the quarantine decision for the user's installed bundle. Fresh
         // update downloads are admitted by the detached signature and codesign.
-        let quarantine = Command::new("/usr/bin/xattr")
-            .args(["-px", "com.apple.quarantine"])
-            .arg(&self.target)
-            .output()?;
+        let quarantine = run_child(
+            Command::new("/usr/bin/xattr")
+                .args(["-px", "com.apple.quarantine"])
+                .arg(&self.target),
+        )?;
         if quarantine.status.success() {
             run(Command::new("/usr/bin/xattr")
                 .args(["-wx", "com.apple.quarantine"])
@@ -282,7 +283,7 @@ fn launch(app: &Path, receipt: Option<&Path>) -> Result<Child> {
 }
 
 fn run(command: &mut Command) -> Result<String> {
-    let output = command.output()?;
+    let output = run_child(command)?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(format!(

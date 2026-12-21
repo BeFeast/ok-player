@@ -15,11 +15,24 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 # 3 shards fit in a single parallel wave inside GitHub's 5 concurrent macOS runners on
 # public repos even while 1-2 other PRs or main builds run, avoiding wave-2 queueing and
-# GitHub's 15-minute macos-26 runner acquisition timeout. Each shard runs ~13 min (~26-27 min
-# total wall-clock vs ~53 min serial) with minimal runner-minute overhead.
+# GitHub's 15-minute macos-26 runner acquisition timeout. The 30-minute job limit
+# includes setup, retries and evidence upload.
 DEFAULT_SHARD_COUNT = 3
 DEFAULT_TASK_SECONDS = 25.0
 ESTIMATED_TASK_SECONDS = {
+    # Per-attempt planning allowances from run 50222053731, rounded up to 5s.
+    # These include failed attempts. Series did not start, so reserve a minute
+    # as for the other library scenarios. Replace with successful timings later.
+    "jellyfin-history": 60.0,
+    "unified-copies": 50.0,
+    "unified-finder": 35.0,
+    "unified-folders": 30.0,
+    "unified-history": 40.0,
+    "unified-jellyfin-tools": 340.0,
+    "unified-libraries": 60.0,
+    "unified-queue": 20.0,
+    "unified-series": 60.0,
+    "unified-shelf": 20.0,
     "background-launch": 85.0,
     "playback-cadence": 75.0,
     "media-information": 32.0,
@@ -35,7 +48,23 @@ MAX_SINGLE_REPEATS = 10
 # 45651512752 (0ee655d7, M28 replay cache), and 45689939187 (403d3bc5, M17 seek/A-B;
 # 96 tasks = 2531.8 s serial).
 MEASURED_TASK_SECONDS = {
-    "updates-status": 65.6,
+    # Median successful attempt times from runs 50196095892, 50213833862
+    # and 50222053731 where available. Exclude time spent on failed retries.
+    "karaoke-history": 58.0,
+    "karaoke-history-negative": 78.4,
+    "karaoke-live-progress": 67.9,
+    "karaoke-live-progress-negative": 89.0,
+    "karaoke-service-settings": 42.3,
+    "karaoke-service-settings-negative": 48.3,
+    "karaoke-stems": 82.8,
+    "karaoke-stems-negative": 71.8,
+    "karaoke-vocal-blend": 75.2,
+    "karaoke-vocal-blend-negative": 74.9,
+    "settings-audio": 9.9,
+    "settings-audio-negative": 17.3,
+    "settings-updates-route": 45.1,
+    "settings-updates-route-negative": 43.8,
+    "updates-status": 130.9,
     "osc-status-negative": 63.6,
     "osc-status": 63.5,
     "subtitle-lift": 57.2,
@@ -506,17 +535,27 @@ def cmd_run_shard(args):
                     f"on attempt {attempts}; retrying once",
                     flush=True,
                 )
-                prior_log = (task_output / "verify.log").read_text(encoding="utf-8") if (task_output / "verify.log").is_file() else ""
-                prior_result = (task_output / "result.json").read_text(encoding="utf-8") if (task_output / "result.json").is_file() else None
-                prior_attempts.append((attempts, prior_log, prior_result))
+                # A job timeout can cancel the next attempt. Save diagnostics
+                # under shard-meta first, outside the verifier's empty output.
+                saved = meta_root / "retries" / task.output_name / str(attempts)
+                saved.mkdir(parents=True)
+                for relative in ("verify.log", "result.json", "light/app.log", "dark/app.log",
+                                 "light/app-result.json", "dark/app-result.json",
+                                 "light/fixture-result.json", "dark/fixture-result.json"):
+                    path = task_output / relative
+                    if path.is_file() and not path.is_symlink() and not path.parent.is_symlink():
+                        (saved / relative).parent.mkdir(exist_ok=True)
+                        shutil.copyfile(path, saved / relative)
+                prior_attempts.append((attempts, saved))
                 shutil.rmtree(task_output)
                 continue
             break
 
-        for attempt_no, prior_log, prior_result in prior_attempts:
-            (task_output / f"verify-attempt-{attempt_no}.log").write_text(prior_log, encoding="utf-8")
-            if prior_result is not None:
-                (task_output / f"result-attempt-{attempt_no}.json").write_text(prior_result, encoding="utf-8")
+        for attempt_no, saved in prior_attempts:
+            for source, target in (("verify.log", f"verify-attempt-{attempt_no}.log"),
+                                   ("result.json", f"result-attempt-{attempt_no}.json")):
+                if (saved / source).is_file():
+                    shutil.copyfile(saved / source, task_output / target)
 
         ok = actual_exit == task.expected_exit
         if not ok:
@@ -642,6 +681,93 @@ def format_summary_markdown(merged_dir, source_sha, mode, manifests, errors, bui
     return "\n".join(lines)
 
 
+def load_bridge(root=ROOT):
+    """scripts/mac-ci-bridge.py: one place decides why a macOS run failed (#1226)."""
+    path = Path(root) / "scripts" / "mac-ci-bridge.py"
+    if not path.is_file():
+        path = ROOT / "scripts" / "mac-ci-bridge.py"
+    spec = importlib.util.spec_from_file_location("mac_ci_bridge", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_recorded_jobs(path):
+    """(jobs, annotations by job id) from a file written by `classify-jobs --write-jobs`."""
+    recorded = json.loads(Path(path).read_text(encoding="utf-8"))
+    annotations = {int(job_id): notes for job_id, notes in (recorded.get("annotations") or {}).items()}
+    return recorded.get("jobs") or [], annotations
+
+
+def fetch_run_jobs(bridge, repo, run_id, token, api="https://api.github.com"):
+    """The run's jobs and, for finished jobs that ran no step, their check-run annotations."""
+    github = bridge.GitHub(repo, token, api)
+    jobs = github.jobs(run_id)
+    annotations, warnings = {}, []
+    for job in jobs:
+        if job.get("steps") or job.get("conclusion") not in ("cancelled", "failure"):
+            continue
+        try:
+            annotations[int(job["id"])] = github.annotations(job["id"])
+        except bridge.BridgeError as error:
+            warnings.append(f"could not read the annotations of '{job.get('name')}': {error}")
+    return jobs, annotations, warnings
+
+
+def classify_earlier_jobs(bridge, jobs, annotations, source_sha):
+    """Diagnosis of the build and verify jobs, or None while none of them failed.
+
+    The aggregate job is still running when it asks, so it and any unfinished job are
+    left out: only a finished build or verify job explains a missing artifact.
+    """
+    finished = [job for job in jobs
+                if job.get("name") != bridge.AGGREGATE_JOB and job.get("status") == "completed"]
+    if not any(job.get("conclusion") in ("failure", "cancelled", "timed_out") for job in finished):
+        return None
+    return bridge.diagnose(finished, annotations, source_sha)
+
+
+def cmd_classify_jobs(args):
+    """Name why the build or a verify shard failed before the aggregate downloads anything."""
+    bridge = load_bridge(args.root)
+    if args.jobs_json:
+        jobs, annotations = read_recorded_jobs(args.jobs_json)
+    else:
+        token = os.environ.get("GITHUB_TOKEN", "")
+        try:
+            jobs, annotations, warnings = fetch_run_jobs(bridge, args.repo, args.run_id, token, args.api)
+        except bridge.BridgeError as error:
+            # Classification is advisory: the aggregate still fails on missing evidence.
+            print(f"::warning::could not read this run's jobs: {error}", flush=True)
+            jobs, annotations, warnings = [], {}, []
+        for warning in warnings:
+            print(f"::warning::{warning}", flush=True)
+        if args.write_jobs:
+            Path(args.write_jobs).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.write_jobs).write_text(json.dumps(
+                {"jobs": jobs, "annotations": {str(k): v for k, v in annotations.items()}}, indent=2) + "\n",
+                encoding="utf-8")
+
+    diagnosis = classify_earlier_jobs(bridge, jobs, annotations, args.source_sha)
+    kind = diagnosis.kind if diagnosis else "none"
+    if diagnosis:
+        for line in diagnosis.lines:
+            print(f"::error::{line}" if line.startswith("Cause:") else line, flush=True)
+        if args.summary:
+            with Path(args.summary).open("a", encoding="utf-8") as handle:
+                handle.write("### Why this run failed\n\n")
+                handle.writelines(f"- {line}\n" for line in diagnosis.lines)
+                handle.write("\n")
+    else:
+        print("No build or verify job failed.", flush=True)
+    if args.github_output:
+        write_github_output(args.github_output, {
+            "cause": kind,
+            "runner_allocation": "true" if kind == "runner_allocation" else "false",
+        })
+    return 0
+
+
 def cmd_aggregate(args):
     root = Path(args.root)
     merged = Path(args.output)
@@ -655,6 +781,15 @@ def cmd_aggregate(args):
     elif args.build_result == "success":
         errors.append("Build succeeded but build receipt directory is missing")
 
+    # A job that never got a hosted runner, or an upload that failed, explains any
+    # missing receipt or shard below: name it first (#1226).
+    if args.jobs_json and Path(args.jobs_json).is_file():
+        bridge = load_bridge(root)
+        jobs, annotations = read_recorded_jobs(args.jobs_json)
+        diagnosis = classify_earlier_jobs(bridge, jobs, annotations, args.source_sha)
+        if diagnosis:
+            errors[:0] = [line for line in diagnosis.lines if line.startswith("Cause:")]
+
     if args.build_result != "success":
         errors.append(f"Build job did not succeed (result={args.build_result})")
 
@@ -665,6 +800,7 @@ def cmd_aggregate(args):
 
     if mode != "skip" and args.build_result == "success":
         merged_verify = merged / "verify"
+        local = load_local_verifier()
         seen_task_dirs = {}
         for shard_dir in shard_dirs:
             meta_dir = shard_dir / "shard-meta"
@@ -700,6 +836,11 @@ def cmd_aggregate(args):
                         )
                         continue
                     seen_task_dirs[name] = shard_dir.name
+                    # copy2 would follow links and turn them into apparently regular captures.
+                    if local.is_unified(name) and (shard_verify.is_symlink() or entry.is_symlink()
+                                                   or any(path.is_symlink() for path in entry.rglob("*"))):
+                        errors.append(f"Unexpected link in unified evidence for {name}")
+                        continue
                     copy_tree_no_overwrite(entry, merged_verify / name)
 
         if mode == "single":
@@ -734,6 +875,8 @@ def cmd_aggregate(args):
             if unexpected_in_manifests:
                 errors.append(f"Unexpected task(s) in shard manifests: {', '.join(unexpected_in_manifests)}")
 
+            archive_digest = None
+            shard_sources = {manifest["shard"]: manifest.get("source_sha") for manifest in manifests}
             for task in expected_tasks:
                 task_dir = merged_verify / task.output_name
                 verdict_path = task_dir / "result.json"
@@ -742,6 +885,8 @@ def cmd_aggregate(args):
                     continue
                 try:
                     verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+                    if not isinstance(verdict, dict):
+                        raise ValueError("Expected a verification result object")
                 except (OSError, ValueError) as error:
                     errors.append(f"Unreadable verify/{task.output_name}/result.json: {error}")
                     continue
@@ -761,6 +906,27 @@ def cmd_aggregate(args):
                         f"Task {task.task_id} verdict status was {verdict.get('status')!r}, "
                         f"expected {expected_status!r}"
                     )
+                if local.is_unified(task.scenario) and verdict.get("status") == "passed":
+                    try:
+                        if archive_digest is None:
+                            archive_digest = local.digest(merged / local.ARCHIVE)
+                        shard, record = manifest_tasks[task.task_id]
+                        scenario = root / "macos/verification" / (task.scenario + ".json")
+                        if (record.get("verdict_status") != "passed" or shard_sources[shard] != args.source_sha
+                                or (merged / "source-sha.txt").read_text().strip() != args.source_sha
+                                or (merged / "SHA256SUMS.txt").read_text().split() != [archive_digest, local.ARCHIVE]
+                                or verdict["scenario_sha256"] != local.digest(scenario)
+                                or verdict["app_zip_sha256"] != archive_digest
+                                or verdict["bundle_source_sha"] != args.source_sha or verdict["control"] != "none"):
+                            raise ValueError("Wrong build receipt, archive or source")
+                        native = [local.unified_driver().hosted_result(task.scenario, task_dir / theme, theme, 0)
+                                  for theme in ("light", "dark")]
+                        if native != verdict["appearances"] or any(
+                                run["status"] != "passed" or run["control"] != "none"
+                                or run["source_sha"] != args.source_sha for run in native):
+                            raise ValueError("Incomplete or inconsistent native verdicts")
+                    except (OSError, ValueError, TypeError, KeyError) as error:
+                        errors.append(f"Task {task.task_id} has invalid unified evidence: {error}")
                 if task.task_id in manifest_tasks:
                     shard_no, record = manifest_tasks[task.task_id]
                     if not record.get("ok") or record.get("actual_exit") != task.expected_exit:
@@ -850,6 +1016,20 @@ def main(argv=None):
     agg_parser.add_argument("--summary", type=Path)
     agg_parser.add_argument("--build-result", default="success")
     agg_parser.add_argument("--verify-result", default="success")
+    agg_parser.add_argument("--jobs-json", type=Path,
+                            help="this run's jobs as `classify-jobs --write-jobs` saved them")
+
+    jobs_parser = subparsers.add_parser(
+        "classify-jobs", help="name why the build or a verify shard failed (runner allocation, upload, test)")
+    jobs_parser.add_argument("--root", type=Path, default=ROOT)
+    jobs_parser.add_argument("--source-sha", required=True)
+    jobs_parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    jobs_parser.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
+    jobs_parser.add_argument("--api", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+    jobs_parser.add_argument("--jobs-json", type=Path, help="recorded jobs instead of asking GitHub")
+    jobs_parser.add_argument("--write-jobs", type=Path)
+    jobs_parser.add_argument("--summary", type=Path)
+    jobs_parser.add_argument("--github-output", type=Path)
 
     args = parser.parse_args(argv)
     if args.command == "plan":
@@ -858,6 +1038,8 @@ def main(argv=None):
         return cmd_run_shard(args)
     if args.command == "aggregate":
         return cmd_aggregate(args)
+    if args.command == "classify-jobs":
+        return cmd_classify_jobs(args)
     raise AssertionError(f"Unhandled command {args.command}")
 
 

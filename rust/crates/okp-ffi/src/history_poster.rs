@@ -10,6 +10,34 @@ const POSTER_KEY_BUFFER_LEN: usize = 17;
 /// `continue-watching-posters/url-<64 hex>.jpg` and its terminating NUL.
 const URL_POSTER_PATH_BUFFER_LEN: usize = 99;
 
+/// Whether the page identifies one public YouTube video. An exact History
+/// cache path can exist even for arbitrary URLs and is not proof of this.
+///
+/// # Safety
+/// `url` must be null or a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_is_youtube_video_page(url: *const c_char) -> bool {
+    !url.is_null()
+        && unsafe { CStr::from_ptr(url) }
+            .to_str()
+            .ok()
+            .and_then(|page| okp_core::youtube_access::YoutubeVideo::from_page(page, None, None))
+            .is_some()
+}
+
+/// Whether a video label can be shown beside a poster, including when
+/// the decoder or queue supplied a locator instead of the title.
+///
+/// # Safety
+/// `title` must be null or a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_is_public_video_title(title: *const c_char) -> bool {
+    !title.is_null()
+        && unsafe { CStr::from_ptr(title) }
+            .to_str()
+            .is_ok_and(okp_core::youtube_access::is_video_title)
+}
+
 /// Write the local video's current 16-digit ASCII fingerprint, including a terminating NUL.
 /// Returns false when the source is ineligible, unavailable, or the buffer is not 17 bytes.
 ///
@@ -56,6 +84,23 @@ pub unsafe extern "C" fn okp_history_url_poster_path(
     output: *mut c_char,
     output_len: usize,
 ) -> bool {
+    unsafe { okp_history_url_poster_path_at(url, 0, output, output_len) }
+}
+
+/// Enumerate relative poster paths for offline lookup. Index 0 is the shared
+/// path, followed by older exact-URL paths for the same YouTube video. Stop
+/// at the first readable image or when this returns false. No disk or network I/O.
+///
+/// # Safety
+/// `url` must be a valid NUL-terminated C string and `output` must point to
+/// `output_len` writable bytes. The required size is 99 bytes including NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_history_url_poster_path_at(
+    url: *const c_char,
+    index: u32,
+    output: *mut c_char,
+    output_len: usize,
+) -> bool {
     if url.is_null() || output.is_null() || output_len != URL_POSTER_PATH_BUFFER_LEN {
         return false;
     }
@@ -66,7 +111,9 @@ pub unsafe extern "C" fn okp_history_url_poster_path(
     else {
         return false;
     };
-    let path = okp_core::url_poster::url_poster_relative_path(url);
+    let Some(path) = okp_core::url_poster::url_poster_relative_path_at(url, index) else {
+        return false;
+    };
     if path.len() != output_len - 1 {
         return false;
     }
@@ -147,6 +194,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_page_and_title_use_the_public_video_contract() {
+        assert!(unsafe {
+            okp_is_youtube_video_page(c"https://youtu.be/fixture0001?si=x".as_ptr())
+        });
+        for url in [
+            c"https://other.youtube.com/watch?v=fixture0001",
+            c"https://youtube.com/watch?v=fixture0001&v=fixture0002",
+            c"https://example.org/fixture0001",
+            c"https://user@youtube.com/watch?v=fixture0001",
+            c"okpjellyfin://private/fixture0001",
+        ] {
+            assert!(!unsafe { okp_is_youtube_video_page(url.as_ptr()) });
+            assert!(!unsafe { okp_is_public_video_title(url.as_ptr()) });
+        }
+        assert!(unsafe { okp_is_public_video_title(c"Winter tide".as_ptr()) });
+        assert!(!unsafe { okp_is_public_video_title(c"fixture0001?si=private".as_ptr()) });
+        for invalid in [ptr::null(), c"\xff".as_ptr()] {
+            assert!(!unsafe { okp_is_youtube_video_page(invalid) });
+            assert!(!unsafe { okp_is_public_video_title(invalid) });
+        }
+    }
+
+    #[test]
     fn poster_key_leaves_a_short_output_buffer_untouched() {
         let path = std::env::current_exe().expect("test binary path");
         let path = std::ffi::CString::new(path.to_str().expect("UTF-8 test binary path")).unwrap();
@@ -178,6 +248,53 @@ mod tests {
         assert!(!unsafe {
             okp_history_url_poster_path(empty.as_ptr(), bytes.as_mut_ptr(), bytes.len())
         });
+    }
+
+    #[test]
+    fn url_poster_candidates_start_with_the_shared_key_then_the_exact_legacy_key() {
+        let shared = c"https://youtu.be/fixture0001?si=old#fragment";
+        let watch = c"https://www.youtube.com/watch?v=fixture0001";
+        let mut bytes = [1 as c_char; URL_POSTER_PATH_BUFFER_LEN];
+        assert!(unsafe {
+            okp_history_url_poster_path(watch.as_ptr(), bytes.as_mut_ptr(), bytes.len())
+        });
+        let canonical = bytes;
+        let mut paths = std::collections::HashSet::new();
+        for index in 0..=12 {
+            if !unsafe {
+                okp_history_url_poster_path_at(
+                    shared.as_ptr(),
+                    index,
+                    bytes.as_mut_ptr(),
+                    bytes.len(),
+                )
+            } {
+                assert!(index >= 2);
+                break;
+            }
+            assert!(paths.insert(bytes), "duplicate lookup");
+            assert_eq!(bytes[bytes.len() - 1], 0);
+            if index == 0 {
+                assert_eq!(bytes, canonical);
+            } else if index == 1 {
+                assert_eq!(
+                    unsafe { CStr::from_ptr(bytes.as_ptr()) }.to_str().unwrap(),
+                    "continue-watching-posters/url-aaf7cc7848cf77dcb13b82c1d91eaf54d9744d706d6d253774cef84dbdbd08dc.jpg"
+                );
+            }
+        }
+        assert!(paths.len() <= 12);
+        for (url, index) in [
+            (shared, u32::MAX),
+            (c"https://other.youtube.com/watch?v=fixture0001", 1),
+            (c"https://example.com/a", 1),
+        ] {
+            let before = bytes;
+            assert!(!unsafe {
+                okp_history_url_poster_path_at(url.as_ptr(), index, bytes.as_mut_ptr(), bytes.len())
+            });
+            assert_eq!(bytes, before);
+        }
     }
 
     #[test]
