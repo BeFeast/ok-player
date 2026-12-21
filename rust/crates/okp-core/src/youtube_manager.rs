@@ -574,6 +574,15 @@ impl YoutubeUserState {
             .is_some_and(|mark| mark.starred)
     }
 
+    /// Whether OK Player's own history counts the video as watched to the end
+    /// (played to its end or past [`COMPLETED_RATIO`]).
+    #[must_use]
+    pub fn is_completed(&self, video_id: &str) -> bool {
+        self.watch_metrics
+            .get(video_id)
+            .is_some_and(|metrics| metrics.completed)
+    }
+
     /// The user's verdict for a video; `None` when there is none.
     #[must_use]
     pub fn viewed_override(&self, video_id: &str) -> Option<ViewedOverride> {
