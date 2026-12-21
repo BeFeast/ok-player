@@ -752,3 +752,56 @@ fn youtube_merge_rejects_combined_limits_atomically() {
         assert_eq!(state, before);
     }
 }
+
+#[test]
+fn finished_playback_clears_older_unviewed_override_and_marks_watched() {
+    use crate::youtube_ranker::{WatchStatus, watch_status};
+
+    let mut manager = YoutubeManager::new(YoutubeUserState::default(), false);
+    let item = video("vidRewatch1", "Rewatch", CH_A);
+
+    // User previously marked the video Unviewed at NOW.
+    assert_eq!(
+        manager.apply(
+            TriageAction::MarkViewed {
+                video_id: item.video_id.clone(),
+                state: ViewedOverride::Unviewed,
+            },
+            NOW,
+        ),
+        Ok(true)
+    );
+    assert_eq!(watch_status(&item, manager.state()), WatchStatus::Unwatched);
+
+    // An older history entry must NOT clear the newer manual Unviewed override.
+    assert!(manager.record_playback(&item.video_id, Some(CH_A), 600.0, 600.0, true, NOW - 60));
+    assert_eq!(
+        watch_status(&item, manager.state()),
+        WatchStatus::Unwatched,
+        "older completion must not override a newer manual Unviewed mark"
+    );
+
+    // Finishing the video AFTER the Unviewed mark clears the stale override and marks it Viewed.
+    assert!(manager.record_playback(&item.video_id, Some(CH_A), 0.0, 600.0, true, NOW + 120));
+    assert_eq!(
+        watch_status(&item, manager.state()),
+        WatchStatus::Viewed,
+        "finishing a YouTube video must mark it Viewed even after an earlier Unviewed mark"
+    );
+    assert_eq!(manager.state().viewed_override(&item.video_id), None);
+
+    // Negative control: Private Session must refuse to record completion or clear Unviewed.
+    let mut private_manager = YoutubeManager::new(YoutubeUserState::default(), true);
+    assert!(!private_manager.record_playback(
+        &item.video_id,
+        Some(CH_A),
+        0.0,
+        600.0,
+        true,
+        NOW + 180
+    ));
+    assert_eq!(
+        watch_status(&item, private_manager.state()),
+        WatchStatus::Unwatched
+    );
+}

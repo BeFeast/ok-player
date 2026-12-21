@@ -130,6 +130,7 @@ pub mod youtube_open;
 pub mod youtube_ranker;
 pub mod youtube_signing;
 pub mod youtube_storyboard;
+pub mod youtube_storyboard_timeline;
 pub mod youtube_stream;
 
 pub use app::{AppIdentity, Platform};

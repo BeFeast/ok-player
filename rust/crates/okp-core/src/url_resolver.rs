@@ -162,6 +162,9 @@ pub struct ResolvedUrlStream {
     pub thumbnail_url: Option<String>,
     /// A bounded, in-memory plan for chapter previews. Never serialized.
     pub storyboard: Option<crate::youtube_storyboard::Storyboard>,
+    /// The whole-timeline storyboard plan for seek hover previews, in memory only.
+    pub storyboard_timeline:
+        Option<std::sync::Arc<crate::youtube_storyboard_timeline::StoryboardTimeline>>,
     /// Exact byte length of `media_url` when reported by the resolver.
     pub media_content_length: Option<u64>,
     /// Exact byte length of `audio_url` when reported by the resolver.
@@ -1210,10 +1213,43 @@ pub fn parse_yt_dlp_json_with_format_policy(
                             .get(idx)
                             .and_then(|item| item.as_ref())
                             .and_then(|item| item.url.as_deref())
+                            .map(std::borrow::Cow::Borrowed)
                     }),
                 })
             }),
     );
+
+    let storyboard_timeline = crate::youtube_storyboard_timeline::StoryboardTimeline::from_formats(
+        original_url,
+        entry
+            .formats
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|format| {
+                let fragments = format.fragments.as_deref()?;
+                Some(crate::youtube_storyboard_timeline::TimelineFormat {
+                    format_id: format.format_id.clone(),
+                    protocol: format.protocol.clone(),
+                    width: format.width,
+                    height: format.height,
+                    columns: format.columns,
+                    rows: format.rows,
+                    fps: format.fps.and_then(|f| f.as_f64),
+                    frame_count: None,
+                    sheet_urls: fragments
+                        .iter()
+                        .map(|item| {
+                            item.as_ref()
+                                .and_then(|item| item.url.clone())
+                                .unwrap_or_default()
+                        })
+                        .collect(),
+                })
+            }),
+    )
+    .map(std::sync::Arc::new);
 
     Ok(ResolvedUrlStream {
         original_url: original_url.to_owned(),
@@ -1231,6 +1267,7 @@ pub fn parse_yt_dlp_json_with_format_policy(
         user_agent,
         referrer,
         storyboard,
+        storyboard_timeline,
         chapters,
         thumbnail_url,
         media_content_length: streams.media_content_length,
@@ -3619,6 +3656,25 @@ exit 1
         );
         assert_eq!(parsed.chapters.len(), 2);
         assert!(parsed.storyboard.is_some());
+        let timeline = parsed
+            .storyboard_timeline
+            .as_deref()
+            .expect("the seek hover gets the whole-timeline plan too");
+        assert_eq!(
+            timeline.cell_at(7.0),
+            Some(crate::youtube_storyboard_timeline::TimelineCell {
+                sheet: 0,
+                column: 2,
+                row: 1
+            })
+        );
+        // A chapterless video has no chapter plan but still a hover plan (#1441).
+        let chapterless = raw.replace(r#""chapters": ["#, r#""unused_chapters": ["#);
+        let parsed_chapterless =
+            parse_yt_dlp_json(&chapterless, "https://www.youtube.com/watch?v=fixture0001").unwrap();
+        assert!(parsed_chapterless.storyboard.is_none());
+        assert!(parsed_chapterless.storyboard_timeline.is_some());
+        assert!(!format!("{parsed:?}").contains("i.ytimg.com/sb/"));
         assert_eq!(parsed.user_agent.as_deref(), Some("TopUA"));
         assert_eq!(parsed.video_height, Some(1080));
         assert_eq!(parsed.media_content_length, Some(1000));

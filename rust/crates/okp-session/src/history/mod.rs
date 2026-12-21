@@ -906,6 +906,28 @@ impl SessionHistory {
             .filter(|title| okp_core::youtube_access::is_video_title(title))
     }
 
+    /// Look up the saved metadata title for any URL in history, never a card
+    /// fallback or raw address, and never in Private Session.
+    pub(crate) fn saved_url_title(&self, url: &str) -> Option<&str> {
+        if self.private_session {
+            return None;
+        }
+        let title = self
+            .store
+            .document()
+            .files
+            .get(url)
+            .filter(|entry| !entry.view.hidden_from_history)
+            .and_then(|entry| entry.title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty())?;
+        if okp_core::youtube_open::is_youtube_url(url) {
+            okp_core::youtube_access::is_video_title(title).then_some(title)
+        } else {
+            (!crate::media_info::is_address(title)).then_some(title)
+        }
+    }
+
     pub(crate) fn visible_youtube_titles(&self) -> BTreeMap<String, String> {
         if self.private_session {
             return BTreeMap::new();

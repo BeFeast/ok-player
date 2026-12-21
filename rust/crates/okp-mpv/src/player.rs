@@ -661,9 +661,12 @@ impl RawReader {
     }
 
     pub(crate) fn media_info(&self, path: Option<&Path>) -> Result<MediaInfo, MpvError> {
-        let title = path
-            .map(display_path_name)
-            .or_else(|| self.get_string("media-title").ok().flatten())
+        let title = self
+            .get_string("media-title")
+            .ok()
+            .flatten()
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| path.map(display_path_name))
             .unwrap_or_else(|| "Untitled media".to_owned());
         let path_text = path.map(|path| path.display().to_string());
         let mut sections = Vec::new();
@@ -2606,7 +2609,7 @@ impl Mpv {
 
     /// Move subtitles without waiting for the core while the host lays out its controls.
     pub fn set_subtitle_position_async(&self, position: f64) -> Result<(), MpvError> {
-        self.command_async(&["no-osd", "set", "sub-pos", &position.to_string()])
+        self.set_double_async("sub-pos", position.clamp(0.0, 100.0))
     }
 
     /// Apply one curated subtitle appearance preset live. The shell supplies the trusted option
@@ -3722,14 +3725,18 @@ pub(crate) fn audio_devices_from_entries(
 }
 
 pub(crate) fn media_info_with_source(info: Option<MediaInfo>, source: &Path) -> MediaInfo {
+    let source_path = source.display().to_string();
     let mut info = info.unwrap_or_else(|| MediaInfo {
         title: String::new(),
         path: None,
         sections: Vec::new(),
         tracks: Vec::new(),
     });
-    info.title = display_path_name(source);
-    info.path = Some(source.display().to_string());
+    let preserved = info.title.trim();
+    if preserved.is_empty() || preserved == "Untitled media" {
+        info.title = display_path_name(source);
+    }
+    info.path = Some(source_path);
     info
 }
 
@@ -5686,6 +5693,45 @@ mod tests {
     }
 
     #[test]
+    fn media_info_with_source_preserves_embedded_title_and_falls_back_to_filename() {
+        let source = Path::new("/videos/job-1703810-1797788324163213229-ac911207979076d6.mp4");
+        let with_embedded = media_info_with_source(
+            Some(MediaInfo {
+                title: "Quarterly Architecture Review".to_owned(),
+                path: None,
+                sections: Vec::new(),
+                tracks: Vec::new(),
+            }),
+            source,
+        );
+        assert_eq!(with_embedded.title, "Quarterly Architecture Review");
+        assert_eq!(
+            with_embedded.path.as_deref(),
+            Some("/videos/job-1703810-1797788324163213229-ac911207979076d6.mp4")
+        );
+
+        let fallback_none = media_info_with_source(None, source);
+        assert_eq!(
+            fallback_none.title,
+            "job-1703810-1797788324163213229-ac911207979076d6.mp4"
+        );
+
+        let fallback_untitled = media_info_with_source(
+            Some(MediaInfo {
+                title: "Untitled media".to_owned(),
+                path: None,
+                sections: Vec::new(),
+                tracks: Vec::new(),
+            }),
+            source,
+        );
+        assert_eq!(
+            fallback_untitled.title,
+            "job-1703810-1797788324163213229-ac911207979076d6.mp4"
+        );
+    }
+
+    #[test]
     fn embedded_playback_hands_window_dragging_to_the_host_shell() {
         // mpv would otherwise start a toplevel move on a press over the video
         // surface; embedded playback has no toplevel, so that call crashes the
@@ -5909,6 +5955,48 @@ mod tests {
             (mpv.observed_subtitle_scale() - 1.35).abs() < 0.005,
             "expected observed subtitle scale near 1.35, got {}",
             mpv.observed_subtitle_scale()
+        );
+    }
+
+    #[test]
+    fn set_subtitle_position_async_updates_and_clamps_sub_pos() {
+        let mut mpv = Mpv::new().expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.set_subtitle_position_async(82.5)
+            .expect("async subtitle position update should queue");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 82.5).abs() >= 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let observed = mpv.subtitle_position().ok().flatten();
+        assert!(
+            observed.is_some_and(|pos| (pos - 82.5).abs() < 0.01),
+            "expected subtitle position near 82.5, got {observed:?}"
+        );
+
+        mpv.set_subtitle_position_async(125.0)
+            .expect("async clamped subtitle position update should queue");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mpv
+            .subtitle_position()
+            .ok()
+            .flatten()
+            .is_none_or(|pos| (pos - 82.5).abs() < 0.01)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let clamped = mpv.subtitle_position().ok().flatten();
+        assert!(
+            clamped.is_some_and(|pos| (pos - 100.0).abs() < 0.01),
+            "expected out-of-range subtitle position to clamp to 100.0, got {clamped:?}"
         );
     }
 

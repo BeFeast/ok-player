@@ -202,6 +202,7 @@ fn guest_start_metadata_arrival_in_poll_url_resolution_does_not_double_borrow_st
         thumbnail_url: None,
         youtube: None,
         storyboard: None,
+        storyboard_timeline: None,
         media_content_length: None,
         audio_content_length: None,
         media_ext: None,

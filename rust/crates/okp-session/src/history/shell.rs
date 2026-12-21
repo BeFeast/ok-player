@@ -229,6 +229,13 @@ impl ShellHistory {
         &self.history.store
     }
 
+    /// Saved metadata title for a URL in watch history, or `None` in Private
+    /// Session or when no usable title was recorded.
+    #[must_use]
+    pub fn saved_url_title(&self, url: &str) -> Option<&str> {
+        self.history.saved_url_title(url)
+    }
+
     /// The store, to record progress, opens and per-file choices. What changed is
     /// written by the next [`ShellHistory::save`].
     pub fn store_mut(&mut self) -> &mut HistoryStore {
@@ -832,5 +839,49 @@ mod tests {
         let reloaded = HistoryStore::open_path(path);
         assert_eq!(reloaded.resume_position_for_source(&first), Some(120.0));
         assert_eq!(reloaded.resume_position_for_source(&second), Some(240.0));
+    }
+
+    #[test]
+    fn saved_url_title_returns_metadata_and_respects_private_session_and_filters() {
+        let mut history = ShellHistory::in_memory();
+        let yt = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let web = "https://example.com/lectures/1";
+        let raw_addr = "https://example.com/raw";
+        let yt_generic = "https://www.youtube.com/watch?v=abcdefghijk";
+
+        history.store_mut().record_source_opened(
+            &PlaylistItem::Url(yt.into()),
+            Some(100.0),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Set("Real YouTube Talk".into()),
+        );
+        history.store_mut().record_source_opened(
+            &PlaylistItem::Url(web.into()),
+            Some(100.0),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Set("Lecture 1: Systems".into()),
+        );
+        history.store_mut().record_source_opened(
+            &PlaylistItem::Url(raw_addr.into()),
+            Some(100.0),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Set(raw_addr.into()),
+        );
+        history.store_mut().record_source_opened(
+            &PlaylistItem::Url(yt_generic.into()),
+            Some(100.0),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Set("videoplayback".into()),
+        );
+
+        assert_eq!(history.saved_url_title(yt), Some("Real YouTube Talk"));
+        assert_eq!(history.saved_url_title(web), Some("Lecture 1: Systems"));
+        assert_eq!(history.saved_url_title(raw_addr), None);
+        assert_eq!(history.saved_url_title(yt_generic), None);
+
+        // Negative control: Private Session hides all saved history titles.
+        history.set_private(true);
+        assert_eq!(history.saved_url_title(yt), None);
+        assert_eq!(history.saved_url_title(web), None);
     }
 }

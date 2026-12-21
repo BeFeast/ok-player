@@ -6,8 +6,193 @@ pub(crate) const MEDIA_INFO_IDENTITY_RING_RADIUS: f64 = 7.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MediaInfoTab {
+    About,
     Streams,
     Stats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct YoutubeAboutViewModel {
+    pub(crate) title: String,
+    pub(crate) page_url: String,
+    pub(crate) channel: Option<String>,
+    pub(crate) facts: Vec<(String, String)>,
+    pub(crate) categories: Vec<String>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) description: Option<String>,
+}
+
+impl YoutubeAboutViewModel {
+    pub(crate) fn from_sheet(sheet: &MediaInfoSheet) -> Option<Self> {
+        let video = sheet.verified_youtube()?;
+        let mut facts = Vec::new();
+        if let Some(published) = video
+            .details
+            .published
+            .as_deref()
+            .and_then(format_youtube_published_date)
+        {
+            facts.push(("Published".to_owned(), published));
+        }
+        if let Some(views) = video.details.view_count {
+            facts.push(("Views".to_owned(), format_youtube_count(views)));
+        }
+        if let Some(likes) = video.details.like_count {
+            facts.push(("Likes".to_owned(), format_youtube_count(likes)));
+        }
+        if let Some(duration) = sheet
+            .streams
+            .iter()
+            .find(|section| section.title == "File")
+            .and_then(|section| section.rows.iter().find(|row| row.label == "Duration"))
+            .map(|row| row.value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            facts.push(("Duration".to_owned(), duration.to_owned()));
+        }
+        Some(Self {
+            title: sheet.title.clone(),
+            page_url: video.page_url.clone(),
+            channel: video.details.channel.clone(),
+            facts,
+            categories: video.details.categories.clone(),
+            tags: video.details.tags.clone(),
+            description: video.description.clone(),
+        })
+    }
+}
+
+pub(crate) fn format_youtube_published_date(raw: &str) -> Option<String> {
+    let mut parts = raw.trim().split('-');
+    let year: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=31).contains(&day) || year < 2005 {
+        return None;
+    }
+    let month_name = match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => return None,
+    };
+    Some(format!("{month_name} {day}, {year:04}"))
+}
+
+pub(crate) fn format_youtube_count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+pub(crate) fn is_safe_external_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn escape_pango_markup(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Convert plain YouTube description text into Pango markup with clickable
+/// `http://` and `https://` links. Non-HTTP(S) schemes remain plain text.
+pub(crate) fn description_to_pango_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next_https = rest.find("https://");
+        let next_http = rest.find("http://");
+        let offset = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => {
+                out.push_str(&escape_pango_markup(rest));
+                break;
+            }
+        };
+        let url_start = cursor + offset;
+        let preceded_by_word = text[..url_start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'));
+        if preceded_by_word {
+            let advance = url_start + 4;
+            out.push_str(&escape_pango_markup(&text[cursor..advance]));
+            cursor = advance;
+            continue;
+        }
+        out.push_str(&escape_pango_markup(&text[cursor..url_start]));
+        let url_tail = &text[url_start..];
+        let raw_end = url_tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .unwrap_or(url_tail.len());
+        let mut candidate = &url_tail[..raw_end];
+        while let Some(last) = candidate.chars().next_back() {
+            let strip = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => candidate.matches(')').count() > candidate.matches('(').count(),
+                ']' => candidate.matches(']').count() > candidate.matches('[').count(),
+                '}' => candidate.matches('}').count() > candidate.matches('{').count(),
+                _ => false,
+            };
+            if strip {
+                candidate = &candidate[..candidate.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        let has_host = candidate
+            .split_once("://")
+            .is_some_and(|(_, after)| !after.is_empty());
+        if has_host && is_safe_external_http_url(candidate) {
+            let escaped = escape_pango_markup(candidate);
+            out.push_str("<a href=\"");
+            out.push_str(&escaped);
+            out.push_str("\">");
+            out.push_str(&escaped);
+            out.push_str("</a>");
+            cursor = url_start + candidate.len();
+        } else {
+            out.push_str(&escape_pango_markup(&url_tail[..raw_end]));
+            cursor = url_start + raw_end;
+        }
+    }
+    out
+}
+
+fn open_external_http_url(url: &str) {
+    if !is_safe_external_http_url(url) {
+        return;
+    }
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 pub(crate) fn open_media_info_window(
@@ -25,10 +210,8 @@ pub(crate) fn open_media_info_window(
             return;
         };
 
-        mpv.observed_media_info().map(|media_info| {
-            let display_title = current_media_title(&state);
-            media_info_sheet(&media_info, Some(&display_title))
-        })
+        mpv.observed_media_info()
+            .map(|media_info| media_info_sheet_for_state(&state, media_info))
     };
 
     match sheet {
@@ -37,6 +220,67 @@ pub(crate) fn open_media_info_window(
             status_toast.show("Media information unavailable");
         }
     }
+}
+
+pub(crate) fn media_info_sheet_for_state(
+    state: &PlayerState,
+    mut media_info: MediaInfo,
+) -> MediaInfoSheet {
+    if state.current_file.is_some() {
+        if media_info.path.is_none() {
+            media_info.path = state
+                .current_file
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned());
+        }
+        let display_title = current_media_title(state);
+        return media_info_sheet(&media_info, Some(&display_title));
+    }
+
+    if let Some(url) = state.current_url.as_deref() {
+        let youtube = okp_core::youtube_access::YoutubeVideo::from_page(url, None, None).and_then(
+            |mut page| {
+                if state.replay_engine_path.is_some() {
+                    if !state.private_session
+                        && let Some(cached) = state.url_resolver.replay_youtube(url)
+                    {
+                        page.update_details(cached.clone());
+                    }
+                    Some(page)
+                } else {
+                    state
+                        .resolved_youtube
+                        .as_ref()
+                        .filter(|video| video.page_url == page.page_url)
+                        .cloned()
+                }
+            },
+        );
+        media_info.path = youtube.as_ref().map(|video| video.page_url.clone());
+        okp_session::media_info::remove_network_addresses(&mut media_info);
+        let fallback = if youtube.is_some() {
+            "YouTube"
+        } else {
+            "Network media"
+        };
+        let playlist_title = state
+            .playlist
+            .entry_title(&PlaylistItem::Url(url.to_owned()));
+        let engine_title = (!media_info.title.is_empty()).then_some(media_info.title.as_str());
+        let name = state
+            .resolved_url_title
+            .as_deref()
+            .or(playlist_title.as_deref())
+            .or(engine_title)
+            .filter(|text| !okp_session::media_info::is_address(text));
+        let display_title = okp_core::nfo_metadata::display_title(None, name, fallback);
+        let mut sheet = media_info_sheet(&media_info, Some(&display_title));
+        sheet.youtube = youtube;
+        return sheet;
+    }
+
+    let display_title = current_media_title(state);
+    media_info_sheet(&media_info, Some(&display_title))
 }
 
 /// The session's projection of `media_info` for this window (#993): the shell only
@@ -120,10 +364,18 @@ pub(crate) fn show_media_info_window(
     header.append(&close_button);
     card.append(&header);
 
+    let about_model = YoutubeAboutViewModel::from_sheet(sheet);
+    let has_about = about_model.is_some();
+
     let tab_strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     tab_strip.add_css_class("okp-media-info-tab-strip");
     tab_strip.set_halign(gtk::Align::Start);
-    tab_strip.set_size_request(280, -1);
+    tab_strip.set_size_request(if has_about { 360 } else { 280 }, -1);
+    let about_button = has_about.then(|| {
+        let button = media_info_tab_button("About");
+        tab_strip.append(&button);
+        button
+    });
     let streams_button = media_info_tab_button("Streams");
     let stats_button = media_info_tab_button("Stats for nerds");
     tab_strip.append(&streams_button);
@@ -133,6 +385,9 @@ pub(crate) fn show_media_info_window(
     tab_row.append(&tab_strip);
     card.append(&tab_row);
 
+    let about_scroller = about_model.as_ref().map(|about| {
+        media_info_scroller(&media_info_about_content(about, Rc::clone(&status_toast)))
+    });
     let streams_scroller = media_info_scroller(&media_info_streams_content(sheet));
     let stats_scroller = media_info_scroller(&media_info_stats_content(sheet));
     let stack = gtk::Stack::new();
@@ -142,6 +397,9 @@ pub(crate) fn show_media_info_window(
     stack.set_hhomogeneous(true);
     stack.set_vhomogeneous(false);
     stack.set_transition_type(gtk::StackTransitionType::None);
+    if let Some(scroller) = about_scroller.as_ref() {
+        stack.add_named(scroller, Some("about"));
+    }
     stack.add_named(&streams_scroller, Some("streams"));
     stack.add_named(&stats_scroller, Some("stats"));
     card.append(&stack);
@@ -154,7 +412,20 @@ pub(crate) fn show_media_info_window(
     path_label.set_hexpand(true);
     path_label.set_width_chars(1);
     path_label.set_ellipsize(pango::EllipsizeMode::Middle);
+    path_label.set_selectable(true);
+    path_label.set_tooltip_text(sheet.path.as_deref());
     footer.append(&path_label);
+
+    if let Some(about) = about_model.as_ref() {
+        let open_button = media_info_action_button("Open in Browser", "okp-insert-link-symbolic");
+        open_button.add_css_class("okp-media-info-open-browser");
+        open_button.set_tooltip_text(Some("Open this video on YouTube in the default browser"));
+        let page_url = about.page_url.clone();
+        open_button.connect_clicked(move |_| {
+            open_external_http_url(&page_url);
+        });
+        footer.append(&open_button);
+    }
 
     let copy_button = media_info_action_button("Copy all", "okp-edit-copy-symbolic");
     copy_button.add_css_class("okp-media-info-copy");
@@ -178,10 +449,34 @@ pub(crate) fn show_media_info_window(
     let done_window = window.clone();
     done_button.connect_clicked(move |_| done_window.close());
 
-    let current_tab = Rc::new(Cell::new(media_info_preview_tab()));
-    set_media_info_tab(current_tab.get(), &stack, &streams_button, &stats_button);
+    let current_tab = Rc::new(Cell::new(media_info_initial_tab(has_about)));
+    set_media_info_tab(
+        current_tab.get(),
+        &stack,
+        about_button.as_ref(),
+        &streams_button,
+        &stats_button,
+    );
+    if let Some(about_btn) = about_button.as_ref() {
+        let tab_state = Rc::clone(&current_tab);
+        let tab_stack = stack.clone();
+        let tab_about = about_button.clone();
+        let tab_streams = streams_button.clone();
+        let tab_stats = stats_button.clone();
+        about_btn.connect_clicked(move |_| {
+            tab_state.set(MediaInfoTab::About);
+            set_media_info_tab(
+                MediaInfoTab::About,
+                &tab_stack,
+                tab_about.as_ref(),
+                &tab_streams,
+                &tab_stats,
+            );
+        });
+    }
     let tab_state = Rc::clone(&current_tab);
     let streams_stack = stack.clone();
+    let streams_about = about_button.clone();
     let streams_tab = streams_button.clone();
     let streams_peer = stats_button.clone();
     streams_button.connect_clicked(move |_| {
@@ -189,23 +484,33 @@ pub(crate) fn show_media_info_window(
         set_media_info_tab(
             MediaInfoTab::Streams,
             &streams_stack,
+            streams_about.as_ref(),
             &streams_tab,
             &streams_peer,
         );
     });
     let tab_state = Rc::clone(&current_tab);
     let stats_stack = stack.clone();
+    let stats_about = about_button.clone();
     let stats_peer = streams_button.clone();
     let stats_tab = stats_button.clone();
     stats_button.connect_clicked(move |_| {
         tab_state.set(MediaInfoTab::Stats);
-        set_media_info_tab(MediaInfoTab::Stats, &stats_stack, &stats_peer, &stats_tab);
+        set_media_info_tab(
+            MediaInfoTab::Stats,
+            &stats_stack,
+            stats_about.as_ref(),
+            &stats_peer,
+            &stats_tab,
+        );
     });
 
     let key_controller = gtk::EventControllerKey::new();
     key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let close_from_key = window.clone();
+    let key_tab_state = Rc::clone(&current_tab);
     let key_stack = stack.clone();
+    let key_about = about_button.clone();
     let key_streams = streams_button.clone();
     let key_stats = stats_button.clone();
     key_controller.connect_key_pressed(move |_, key, _, modifiers| {
@@ -223,16 +528,45 @@ pub(crate) fn show_media_info_window(
             return glib::Propagation::Stop;
         }
         if key == gdk::Key::Left || key == gdk::Key::Right {
-            let tab = if key == gdk::Key::Left {
-                MediaInfoTab::Streams
+            let order: &[MediaInfoTab] = if key_about.is_some() {
+                &[
+                    MediaInfoTab::About,
+                    MediaInfoTab::Streams,
+                    MediaInfoTab::Stats,
+                ]
             } else {
-                MediaInfoTab::Stats
+                &[MediaInfoTab::Streams, MediaInfoTab::Stats]
             };
-            set_media_info_tab(tab, &key_stack, &key_streams, &key_stats);
-            if tab == MediaInfoTab::Streams {
-                key_streams.grab_focus();
+            let pos = order
+                .iter()
+                .position(|tab| *tab == key_tab_state.get())
+                .unwrap_or(0);
+            let next_pos = if key == gdk::Key::Left {
+                pos.saturating_sub(1)
             } else {
-                key_stats.grab_focus();
+                (pos + 1).min(order.len() - 1)
+            };
+            let tab = order[next_pos];
+            key_tab_state.set(tab);
+            set_media_info_tab(
+                tab,
+                &key_stack,
+                key_about.as_ref(),
+                &key_streams,
+                &key_stats,
+            );
+            match tab {
+                MediaInfoTab::About => {
+                    if let Some(btn) = key_about.as_ref() {
+                        btn.grab_focus();
+                    }
+                }
+                MediaInfoTab::Streams => {
+                    key_streams.grab_focus();
+                }
+                MediaInfoTab::Stats => {
+                    key_stats.grab_focus();
+                }
             }
             return glib::Propagation::Stop;
         }
@@ -249,17 +583,27 @@ pub(crate) fn show_media_info_window(
     window.set_child(Some(&window_overlay));
     connect_companion_play_pause_space(&window, Rc::clone(state));
     window.present();
-    if current_tab.get() == MediaInfoTab::Stats {
-        stats_button.grab_focus();
-    } else {
-        streams_button.grab_focus();
+    match current_tab.get() {
+        MediaInfoTab::About => {
+            if let Some(btn) = about_button.as_ref() {
+                btn.grab_focus();
+            } else {
+                streams_button.grab_focus();
+            }
+        }
+        MediaInfoTab::Stats => {
+            stats_button.grab_focus();
+        }
+        MediaInfoTab::Streams => {
+            streams_button.grab_focus();
+        }
     }
 
     if env::var_os("OKP_MEDIA_INFO_SCROLL_BOTTOM").is_some() {
-        let scroller = if current_tab.get() == MediaInfoTab::Stats {
-            stats_scroller
-        } else {
-            streams_scroller
+        let scroller = match current_tab.get() {
+            MediaInfoTab::About => about_scroller.unwrap_or(streams_scroller),
+            MediaInfoTab::Stats => stats_scroller,
+            MediaInfoTab::Streams => streams_scroller,
         };
         glib::timeout_add_local_once(Duration::from_millis(250), move || {
             let adjustment = scroller.vadjustment();
@@ -330,29 +674,187 @@ fn media_info_tab_button(label: &str) -> gtk::Button {
 fn set_media_info_tab(
     tab: MediaInfoTab,
     stack: &gtk::Stack,
+    about_button: Option<&gtk::Button>,
     streams_button: &gtk::Button,
     stats_button: &gtk::Button,
 ) {
-    let streams = tab == MediaInfoTab::Streams;
-    stack.set_visible_child_name(if streams { "streams" } else { "stats" });
-    if streams {
+    let target = match tab {
+        MediaInfoTab::About if about_button.is_some() => "about",
+        MediaInfoTab::Stats => "stats",
+        _ => "streams",
+    };
+    stack.set_visible_child_name(target);
+    if let Some(button) = about_button {
+        if target == "about" {
+            button.add_css_class("is-active");
+        } else {
+            button.remove_css_class("is-active");
+        }
+    }
+    if target == "streams" {
         streams_button.add_css_class("is-active");
-        stats_button.remove_css_class("is-active");
     } else {
-        stats_button.add_css_class("is-active");
         streams_button.remove_css_class("is-active");
+    }
+    if target == "stats" {
+        stats_button.add_css_class("is-active");
+    } else {
+        stats_button.remove_css_class("is-active");
     }
 }
 
-fn media_info_preview_tab() -> MediaInfoTab {
-    if env::var("OKP_MEDIA_INFO_TAB")
-        .ok()
-        .is_some_and(|value| value.eq_ignore_ascii_case("stats"))
+fn media_info_initial_tab(has_about: bool) -> MediaInfoTab {
+    match env::var("OKP_MEDIA_INFO_TAB")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
     {
-        MediaInfoTab::Stats
-    } else {
-        MediaInfoTab::Streams
+        "about" if has_about => MediaInfoTab::About,
+        "streams" => MediaInfoTab::Streams,
+        "stats" => MediaInfoTab::Stats,
+        _ if has_about => MediaInfoTab::About,
+        _ => MediaInfoTab::Streams,
     }
+}
+
+fn media_info_about_content(
+    about: &YoutubeAboutViewModel,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Box {
+    let content = media_info_content_box();
+
+    let header_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    header_card.add_css_class("okp-info-section");
+    let title = gtk::Label::new(Some(&about.title));
+    title.add_css_class("okp-media-info-about-title");
+    title.set_xalign(0.0);
+    title.set_wrap(true);
+    title.set_wrap_mode(pango::WrapMode::WordChar);
+    title.set_selectable(true);
+    header_card.append(&title);
+
+    if let Some(channel) = about.channel.as_deref() {
+        let channel_label = gtk::Label::new(Some(channel));
+        channel_label.add_css_class("okp-media-info-about-channel");
+        channel_label.set_xalign(0.0);
+        channel_label.set_wrap(true);
+        channel_label.set_wrap_mode(pango::WrapMode::WordChar);
+        channel_label.set_selectable(true);
+        header_card.append(&channel_label);
+    }
+
+    let link_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    link_row.add_css_class("okp-media-info-about-link-row");
+    let escaped_url = escape_pango_markup(&about.page_url);
+    let link_label = gtk::Label::new(None);
+    link_label.add_css_class("okp-media-info-about-link");
+    link_label.set_xalign(0.0);
+    link_label.set_hexpand(true);
+    link_label.set_width_chars(1);
+    link_label.set_ellipsize(pango::EllipsizeMode::Middle);
+    link_label.set_use_markup(true);
+    link_label.set_markup(&format!("<a href=\"{escaped_url}\">{escaped_url}</a>"));
+    link_label.set_tooltip_text(Some(&about.page_url));
+    link_label.connect_activate_link(|_, uri| {
+        open_external_http_url(uri);
+        glib::Propagation::Stop
+    });
+    link_row.append(&link_label);
+
+    let copy_link = media_info_action_button("Copy link", "okp-edit-copy-symbolic");
+    copy_link.add_css_class("okp-media-info-copy-link");
+    let link_to_copy = about.page_url.clone();
+    let link_toast = Rc::clone(&status_toast);
+    copy_link.connect_clicked(move |_| {
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(&link_to_copy);
+            link_toast.show("YouTube link copied");
+        }
+    });
+    link_row.append(&copy_link);
+    header_card.append(&link_row);
+    content.append(&header_card);
+
+    if !about.facts.is_empty() {
+        let section = SheetSection {
+            title: "Details".to_owned(),
+            rows: about
+                .facts
+                .iter()
+                .map(|(label, value)| okp_session::media_info::SheetRow {
+                    label: label.clone(),
+                    value: value.clone(),
+                    highlight: false,
+                })
+                .collect(),
+        };
+        content.append(&media_info_section_widget(&section));
+    }
+
+    if !about.categories.is_empty() || !about.tags.is_empty() {
+        let meta_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        meta_card.add_css_class("okp-info-section");
+        if !about.categories.is_empty() {
+            meta_card.append(&media_info_chip_group("CATEGORY", &about.categories));
+        }
+        if !about.tags.is_empty() {
+            meta_card.append(&media_info_chip_group("TAGS", &about.tags));
+        }
+        content.append(&meta_card);
+    }
+
+    let desc_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    desc_card.add_css_class("okp-info-section");
+    let desc_heading = gtk::Label::new(Some("DESCRIPTION"));
+    desc_heading.add_css_class("okp-info-section-title");
+    desc_heading.set_xalign(0.0);
+    desc_card.append(&desc_heading);
+    if let Some(description) = about.description.as_deref() {
+        let desc_label = gtk::Label::new(None);
+        desc_label.add_css_class("okp-media-info-about-description");
+        desc_label.set_xalign(0.0);
+        desc_label.set_wrap(true);
+        desc_label.set_wrap_mode(pango::WrapMode::WordChar);
+        desc_label.set_selectable(true);
+        desc_label.set_use_markup(true);
+        desc_label.set_markup(&description_to_pango_markup(description));
+        desc_label.connect_activate_link(|_, uri| {
+            open_external_http_url(uri);
+            glib::Propagation::Stop
+        });
+        desc_card.append(&desc_label);
+    } else {
+        let empty = gtk::Label::new(Some("No description available."));
+        empty.add_css_class("okp-media-info-empty");
+        empty.set_xalign(0.0);
+        desc_card.append(&empty);
+    }
+    content.append(&desc_card);
+
+    content
+}
+
+fn media_info_chip_group(title_text: &str, items: &[String]) -> gtk::Box {
+    let group = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let title = gtk::Label::new(Some(title_text));
+    title.add_css_class("okp-info-section-title");
+    title.set_xalign(0.0);
+    group.append(&title);
+
+    let flow = gtk::FlowBox::new();
+    flow.add_css_class("okp-media-info-chip-flow");
+    flow.set_selection_mode(gtk::SelectionMode::None);
+    flow.set_homogeneous(false);
+    flow.set_column_spacing(6);
+    flow.set_row_spacing(6);
+    for item in items {
+        let chip = gtk::Label::new(Some(item));
+        chip.add_css_class("okp-media-info-chip");
+        chip.set_selectable(true);
+        flow.insert(&chip, -1);
+    }
+    group.append(&flow);
+    group
 }
 
 fn media_info_scroller(content: &gtk::Box) -> gtk::ScrolledWindow {

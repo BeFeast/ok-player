@@ -196,6 +196,7 @@ mod tests {
             referrer: None,
             chapters: Vec::new(),
             storyboard: None,
+            storyboard_timeline: None,
             thumbnail_url: None,
             media_content_length: None,
             audio_content_length: None,

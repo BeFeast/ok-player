@@ -14,6 +14,7 @@ use okp_core::seek_preview::{
     PreviewCapability, PreviewChapter, PreviewCompletion, PreviewJob, PreviewScheduleDecision,
     PreviewScheduler, PreviewSource,
 };
+use okp_core::youtube_storyboard_timeline::StoryboardTimeline;
 use okp_core::{seek_readout, time_code};
 use okp_mpv::{AbLoopState, Mpv, MpvError};
 use serde::{Deserialize, Serialize};
@@ -372,6 +373,9 @@ impl SessionPreviewWorker {
                     PreviewSource::Jellyfin(location) => {
                         jellyfin::trickplay_preview(location, time)
                     }
+                    // The session ABI hands shells BGRx frames; storyboard cells
+                    // reach the native shells through `with_hover_decoders`.
+                    PreviewSource::Storyboard { .. } => None,
                 }
                 .filter(|bytes| bytes.len() == PREVIEW_FRAME_BYTES)
             },
@@ -427,10 +431,35 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
             notify_session,
             move |source, time| match source {
                 PreviewSource::Local(path) => decoder(path, time),
+                PreviewSource::Jellyfin(_) | PreviewSource::Storyboard { .. } => None,
+            },
+            capacity,
+        )
+    }
+
+    /// Like [`Self::with_decoder`], plus a decoder for YouTube storyboard
+    /// sources (#1441). Storyboard frames stay in this worker's memory.
+    pub fn with_hover_decoders(
+        notify_session: Arc<dyn Fn() + Send + Sync>,
+        local: impl Fn(&Path, f64) -> Option<F> + Send + 'static,
+        storyboard: impl Fn(&StoryboardTimeline, f64) -> Option<F> + Send + 'static,
+        capacity: usize,
+    ) -> Self {
+        Self::with_source_decoder(
+            notify_session,
+            move |source, time| match source {
+                PreviewSource::Local(path) => local(path, time),
+                PreviewSource::Storyboard { timeline, .. } => storyboard(timeline, time),
                 PreviewSource::Jellyfin(_) => None,
             },
             capacity,
         )
+    }
+
+    /// Switch to any hover source (a local file, a storyboard plan, or none).
+    /// A changed source drops every cached frame. Returns `(generation, changed)`.
+    pub fn set_hover_source(&self, source: Option<PreviewSource>) -> (u64, bool) {
+        self.set_preview_source(source)
     }
 
     fn with_source_decoder(
