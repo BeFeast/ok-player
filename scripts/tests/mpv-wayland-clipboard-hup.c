@@ -1,4 +1,5 @@
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -264,9 +265,12 @@ static void test_death_pipe_stops_and_cleans_up(void)
 
 int main(void)
 {
+    signal(SIGALRM, SIG_DFL);
+    alarm(10);
     test_unsupported_offer_is_retired();
     test_buffered_text_survives_hangup();
     test_death_pipe_stops_and_cleans_up();
+    alarm(0);
     puts("ok: actual mpv Wayland clipboard dispatch handles HUP, buffered text, and shutdown");
     return 0;
 }
