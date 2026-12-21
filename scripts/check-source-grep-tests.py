@@ -115,6 +115,25 @@ ANY_CALL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:::\s*[A-Za-z_][A-Za-z0-9_]
 # Where the name is looked up in a *set* of identifiers the substring problem
 # does not arise, so those sites are left alone.
 INCLUDE_STR_MACRO = re.compile(r"\binclude_str\s*!")
+# Source text read at runtime is the same binding as `include_str!`:
+# `fs::read_to_string("src/main.rs")`, `std::fs::read(Path::new("x.rs"))`,
+# `File::open("x.toml")`. Only a string literal ending in a source suffix counts;
+# a runtime read of a data file is a fixture, not source text (#648).
+RUNTIME_SOURCE_READ = re.compile(
+    r"(?:\b(?:std\s*::\s*)?fs\s*::\s*(?:read_to_string|read)|\bFile\s*::\s*open)"
+    r"\s*\(\s*(?=&?\s*(?:Path\s*::\s*new\s*\(\s*)?\"[^\"\\\n]*\.(?:rs|cs|xaml|toml)\"\s*\)*\s*[,)])"
+)
+
+
+def normalise_runtime_reads(src: str) -> str:
+    """Rewrite runtime source reads to `include_str!(` so one binding rule covers both.
+
+    The rewrite only feeds the analysis, never the repository, and keeps every
+    newline so reported line numbers stay right.
+    """
+    return RUNTIME_SOURCE_READ.sub(
+        lambda m: "include_str!(" + "\n" * m.group(0).count("\n"), src
+    )
 # Searching a string is not running the code under test, whatever the string is.
 # Without this, a grep against a constant that the detector does not track as
 # source text would count as evidence and clear the real greps beside it.
@@ -941,7 +960,7 @@ def scan(root: Path) -> tuple[list[tuple[str, TestFn, int, int]], set[str], dict
     for path in sorted(rust_root.rglob("*.rs")):
         if "target" in path.parts:
             continue
-        src = path.read_text(encoding="utf-8", errors="replace")
+        src = normalise_runtime_reads(path.read_text(encoding="utf-8", errors="replace"))
         if "#[test" not in src and "#[tokio::test" not in src:
             continue
         mask = mask_literals(src)
@@ -960,7 +979,144 @@ def scan(root: Path) -> tuple[list[tuple[str, TestFn, int, int]], set[str], dict
                 findings.append((rel, test, grep, behav))
             if uses_source:
                 still_binding.add(key)
+    scan_csharp(root, findings, still_binding, key_counts)
     return findings, still_binding, key_counts
+
+
+# --- C# test projects (#648) --------------------------------------------------
+CS_TEST_ATTR = re.compile(r"\[\s*(?:Fact|Theory)\b[^\]]*\]")
+CS_METHOD = re.compile(r"\b(?:void|Task(?:<[^>]*>)?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+CS_SOURCE_READ = re.compile(r"\bFile\s*\.\s*ReadAll(?:Text|Lines)(?:Async)?\s*\(")
+CS_SOURCE_LITERAL = re.compile(r"\"[^\"\n]*\.(?:cs|xaml|rs|toml)\"")
+CS_ASSERT = re.compile(r"\bAssert\s*\.\s*([A-Za-z]+)\s*\(")
+CS_TEXT_METHODS = {
+    "Contains", "Matches", "IsMatch", "StartsWith", "EndsWith", "IndexOf", "Replace",
+    "Trim", "Split", "ToString", "Any", "Count", "Where", "Select", "Join", "ToLower",
+    "ToLowerInvariant", "Substring", "Regex", "Match",
+}
+
+
+def mask_csharp(src: str) -> str:
+    """Blank comments and string contents, keeping length and newlines."""
+    out = list(src)
+    i, n = 0, len(src)
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, b):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        two = src[i : i + 2]
+        if two == "//":
+            j = src.find("\n", i)
+            j = n if j == -1 else j
+            blank(i, j)
+            i = j
+        elif two == "/*":
+            j = src.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+            blank(i, j)
+            i = j
+        elif src[i] == '"' or src[i : i + 2] in ('@"', '$"'):
+            verbatim = src[i] == "@" or src[i : i + 3] in ('$@"', '@$"')
+            j = src.index('"', i) + 1
+            while j < n:
+                if src[j] == "\\" and not verbatim:
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    if verbatim and src[j + 1 : j + 2] == '"':
+                        j += 2
+                        continue
+                    break
+                j += 1
+            blank(src.index('"', i) + 1, min(j, n))
+            i = j + 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def scan_csharp(
+    root: Path,
+    findings: list,
+    still_binding: set[str],
+    key_counts: dict[str, int],
+) -> None:
+    tests_root = root / "tests"
+    if not tests_root.is_dir():
+        return
+    for path in sorted(tests_root.rglob("*.cs")):
+        if {"bin", "obj"} & set(path.parts):
+            continue
+        src = path.read_text(encoding="utf-8", errors="replace")
+        if "[Fact" not in src and "[Theory" not in src:
+            continue
+        mask = mask_csharp(src)
+        rel = path.relative_to(root).as_posix()
+        for attr in CS_TEST_ATTR.finditer(mask):
+            decl = CS_METHOD.search(mask, attr.end())
+            if not decl:
+                continue
+            brace = mask.find("{", decl.end())
+            if brace == -1 or ";" in mask[decl.end() : brace] or "=>" in mask[decl.end() : brace]:
+                continue
+            end = match_delimiter(mask, brace, "{", "}")
+            if end == -1:
+                continue
+            body, body_mask = src[brace:end], mask[brace:end]
+            test = TestFn(
+                name=decl.group(1),
+                line=src.count("\n", 0, attr.start()) + 1,
+                body=body,
+                body_mask=body_mask,
+                start=brace,
+                end=end,
+            )
+            key = f"{rel}::{test.name}"
+            key_counts[key] = key_counts.get(key, 0) + 1
+            only, grep, behav, uses_source = classify_csharp(test)
+            if only:
+                findings.append((rel, test, grep, behav))
+            if uses_source:
+                still_binding.add(key)
+
+
+def classify_csharp(test: TestFn) -> tuple[bool, int, int, bool]:
+    names: set[str] = set()
+    paths: set[str] = set()
+    body, mask = test.body, test.body_mask
+    # A name bound from an expression mentioning a source-file literal is a path.
+    for m in re.finditer(r"\b(?:var|string)\s+([A-Za-z_]\w*)\s*=\s*([^;]*);", body):
+        if CS_SOURCE_LITERAL.search(m.group(2)):
+            paths.add(m.group(1))
+    for m in re.finditer(
+        r"\b(?:var|string|string\[\]|IEnumerable<string>)\s+([A-Za-z_]\w*)\s*=\s*([^;]*);", body
+    ):
+        rhs = m.group(2)
+        read = CS_SOURCE_READ.search(rhs)
+        if read and (
+            CS_SOURCE_LITERAL.search(rhs) or set(IDENT.findall(rhs)) & paths
+        ):
+            names.add(m.group(1))
+        elif set(IDENT.findall(rhs)) & names:
+            names.add(m.group(1))
+    if not names:
+        return False, 0, 0, False
+    grep = evidence = 0
+    for a in CS_ASSERT.finditer(mask):
+        close = match_delimiter(mask, mask.index("(", a.start()), "(", ")")
+        arg = mask[a.end() : close]
+        if not (set(IDENT.findall(arg)) & names):
+            evidence += 1
+            continue
+        calls = {c.group(1) for c in ANY_CALL.finditer(arg)} - CS_TEXT_METHODS
+        if calls - {"Assert"}:
+            evidence += 1
+        else:
+            grep += 1
+    return evidence == 0, grep, evidence, True
 
 
 def read_allowlist(text: str) -> list[str]:
