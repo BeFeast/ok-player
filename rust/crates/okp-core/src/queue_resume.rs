@@ -143,8 +143,26 @@ impl HttpEntry {
     }
 }
 
+// Percent-decode until stable, so `api%5Fkey` and `api%255Fkey` read as
+// `api_key`. `None` when the text is still encoded after the bounded passes.
+fn fully_decoded(text: &str) -> Option<String> {
+    let mut current = text.to_owned();
+    for _ in 0..4 {
+        let next = String::from_utf8_lossy(&crate::media_formats::percent_decode_lenient(&current))
+            .into_owned();
+        if next == current {
+            return Some(current);
+        }
+        current = next;
+    }
+    None
+}
+
 fn contains_credential_marker(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    let Some(decoded) = fully_decoded(text) else {
+        return true;
+    };
+    let lower = decoded.to_ascii_lowercase();
     [
         "bearer ",
         "authorization:",
@@ -346,7 +364,10 @@ fn sanitize_http(url: &str, normalize_scheme: bool) -> Option<String> {
         }
         for pair in query.split('&') {
             let (key, value) = pair.split_once('=')?;
-            if key.is_empty() || value.is_empty() || sensitive_query_key(key) {
+            // Match the key a server reads, not its spelling in the URL.
+            let key = fully_decoded(key)?;
+            if key.is_empty() || value.is_empty() || key.contains('%') || sensitive_query_key(&key)
+            {
                 return None;
             }
         }
@@ -1702,6 +1723,49 @@ mod tests {
             assert_eq!(take(config).unwrap(), None, "{bad_row}");
             assert!(!state.exists());
         }
+    }
+
+    #[test]
+    fn percent_encoded_credential_keys_are_rejected_on_capture_and_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let state = config.join(STATE);
+        let encoded = [
+            "https://media.example.org/clip.mp4?api%5Fkey=abc",
+            "https://media.example.org/clip.mp4?%74oken=abc",
+            "https://media.example.org/clip.mp4?%54OKEN=abc",
+            "https://media.example.org/clip.mp4?Api%5fKey=abc",
+            "https://media.example.org/clip.mp4?api%255Fkey=abc",
+            "https://media.example.org/clip.mp4?x%2Damz%2Dsignature=abc",
+            "https://media.example.org/clip.mp4?quality=hd&%73ig=abc",
+        ];
+        let current = PlaylistItem::Url("https://media.example.org/current.mp4".into());
+        for url in encoded {
+            let row = PlaylistItem::Url(url.into());
+            let mut list = Playlist::from_items(vec![current.clone(), row], Some(&current), false);
+            list.set_current_index(0);
+            assert_eq!(ResumeQueue::capture(&list, 5.0), None, "captured {url}");
+        }
+
+        // An ordinary encoded key or value still persists.
+        let plain =
+            PlaylistItem::Url("https://media.example.org/clip.mp4?file%20name=a%20b".into());
+        let mut list = Playlist::from_items(vec![current.clone(), plain], Some(&current), false);
+        list.set_current_index(0);
+        let queue = ResumeQueue::capture(&list, 5.0).expect("plain query");
+        save(config, &queue).unwrap();
+        let doc = read_document(config);
+        for url in encoded {
+            let mut bad = doc.clone();
+            bad["paths"][1] = json!({ "http": url });
+            fs::write(&state, bad.to_string()).unwrap();
+            assert_eq!(take(config).unwrap(), None, "loaded {url}");
+            assert!(!state.exists());
+        }
+        let mut bad = doc.clone();
+        bad["paths"][1] = json!({"smb": "smb://nas.example/share/%74oken=abc.mkv"});
+        fs::write(&state, bad.to_string()).unwrap();
+        assert_eq!(take(config).unwrap(), None);
     }
 
     #[test]
