@@ -1224,14 +1224,17 @@ impl Engine for MpvEngine {
                 seconds,
                 mode,
                 precision,
-            } => engine.command_async_with_userdata(
-                &[
-                    "seek",
-                    &seek_seconds(*seconds, *mode).to_string(),
-                    seek_flags(*mode, *precision),
-                ],
-                request_id,
-            ),
+            } => {
+                okp_core::open_trace::mark("mpv seek-command");
+                engine.command_async_with_userdata(
+                    &[
+                        "seek",
+                        &seek_seconds(*seconds, *mode).to_string(),
+                        seek_flags(*mode, *precision),
+                    ],
+                    request_id,
+                )
+            }
             Command::SetVolume { volume } => engine.set_volume(*volume),
             Command::SetMute { muted } => engine.command_async_with_userdata(
                 &["set", "mute", if *muted { "yes" } else { "no" }],

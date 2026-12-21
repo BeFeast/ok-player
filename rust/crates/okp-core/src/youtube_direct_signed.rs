@@ -7,11 +7,11 @@
 //! with [`youtube_access::probe_isolated_vod_for_open_with_control`], and leaves
 //! explicit `LOGIN_REQUIRED` refusals terminal without guest fallback.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -49,6 +49,11 @@ const MAX_PLAYER_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const PLAYER_CACHE_TTL_SECS: u64 = 6 * 60 * 60;
 const SIGNED_PLAYER_FILE: &str = "signed-player.json";
 const MAX_CHALLENGES_PER_KIND: usize = 8;
+/// How long a video's public `/next` title and chapters are reused.
+const NEXT_METADATA_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const MAX_NEXT_METADATA_ENTRIES: usize = 64;
+/// How long a resolved stream waits for its title and chapters.
+const NEXT_METADATA_WAIT: Duration = Duration::from_secs(3);
 
 /// Public player metadata cache (`player_id` and `sts` only; no secrets).
 #[derive(Default)]
@@ -316,10 +321,58 @@ impl From<PlayerMaterialErr> for DirectSignedOutcome {
     }
 }
 
+/// A video's public watch-page title and chapters from `/youtubei/v1/next`.
+/// They are fetched without cookies and hold no account data.
+#[derive(Clone)]
+struct NextMetadata {
+    title: Option<String>,
+    chapters: Vec<ResolvedChapter>,
+}
+
+/// Public `/next` metadata per video id, so reopening a video does not wait
+/// for the same title and chapters again (#1316). Only successful replies are
+/// kept; the signed player reply and its stream URLs are never cached here.
+#[derive(Default)]
+struct NextMetadataCache {
+    entries: Mutex<HashMap<String, (Instant, NextMetadata)>>,
+}
+
+impl NextMetadataCache {
+    fn get(&self, video_id: &str) -> Option<NextMetadata> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        match entries.get(video_id) {
+            Some((stored, metadata)) if stored.elapsed() < NEXT_METADATA_TTL => {
+                Some(metadata.clone())
+            }
+            Some(_) => {
+                entries.remove(video_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn store(&self, video_id: &str, metadata: NextMetadata) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, (stored, _)| stored.elapsed() < NEXT_METADATA_TTL);
+        if entries.len() >= MAX_NEXT_METADATA_ENTRIES
+            && !entries.contains_key(video_id)
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (stored, _))| *stored)
+                .map(|(id, _)| id.clone())
+        {
+            entries.remove(&oldest);
+        }
+        entries.insert(video_id.to_owned(), (Instant::now(), metadata));
+    }
+}
+
 /// Direct connected-account `tv_downgraded` VOD player resolver.
 pub struct DirectSignedPlayer {
     origin: String,
     allow_loopback_urls: bool,
+    next_metadata: Arc<NextMetadataCache>,
 }
 
 impl Default for DirectSignedPlayer {
@@ -327,6 +380,7 @@ impl Default for DirectSignedPlayer {
         Self {
             origin: ORIGIN.to_owned(),
             allow_loopback_urls: false,
+            next_metadata: Arc::default(),
         }
     }
 }
@@ -339,6 +393,7 @@ impl DirectSignedPlayer {
         Self {
             origin,
             allow_loopback_urls: true,
+            next_metadata: Arc::default(),
         }
     }
 
@@ -380,6 +435,9 @@ impl DirectSignedPlayer {
                 Ok(material) => material,
                 Err(err) => return err.into(),
             };
+        crate::open_trace::mark(&format!(
+            "direct signed player material cached={used_cached_meta}"
+        ));
         if control.is_cancelled() {
             return DirectSignedOutcome::Cancelled;
         }
@@ -394,6 +452,7 @@ impl DirectSignedPlayer {
                     return DirectSignedOutcome::FallbackToYtDlp(reason);
                 }
             };
+        crate::open_trace::mark("direct signed player reply");
         if control.is_cancelled() {
             return DirectSignedOutcome::Cancelled;
         }
@@ -432,22 +491,16 @@ impl DirectSignedPlayer {
             Err(reason) => return DirectSignedOutcome::FallbackToYtDlp(reason),
         };
 
-        // TVHTML5 player replies often omit videoDetails.title and chapters; fetch them
-        // Run the background /youtubei/v1/next fetch on a detached thread so early
-        // cancellation or fallback returns immediately without blocking on its timeout.
+        // TVHTML5 player replies often omit videoDetails.title and chapters;
+        // the public `/next` endpoint supplies them. A reopened video reuses
+        // them (#1316); otherwise the cookie-free fetch runs beside the
+        // challenge solve and the probe.
         let needs_next = parsed.title.is_none() || parsed.chapters.is_empty();
-        let next_rx = needs_next.then(|| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let origin_owned = self.origin.clone();
-            let video_id_owned = video_id.clone();
-            let _ = std::thread::Builder::new()
-                .name("okp-yt-next".to_owned())
-                .spawn(move || {
-                    let meta = fetch_next_metadata(&origin_owned, &video_id_owned);
-                    let _ = tx.send(meta);
-                });
-            rx
-        });
+        let mut next = if needs_next {
+            NextFetch::start(&self.origin, &video_id, &self.next_metadata)
+        } else {
+            NextFetch::Unavailable
+        };
 
         let broker_key = format!("tvd-{player_id}");
         let mut reqs = Vec::new();
@@ -483,6 +536,7 @@ impl DirectSignedPlayer {
                 }
             }
         };
+        crate::open_trace::mark("direct signed challenges solved");
         if control.is_cancelled() {
             return DirectSignedOutcome::Cancelled;
         }
@@ -507,19 +561,18 @@ impl DirectSignedPlayer {
             audio_url,
         );
         let (check, probed_tracks) = self.probe_isolated_pair(&stream, control);
+        crate::open_trace::mark("direct signed probe done");
         if control.is_cancelled() {
             return DirectSignedOutcome::Cancelled;
         }
         match check {
             youtube_access::StreamCheck::Served => {
-                if let Some(rx) = next_rx
-                    && let Ok((next_title, next_chapters)) = rx.recv_timeout(Duration::from_secs(3))
-                {
+                if let Some(metadata) = next.take(NEXT_METADATA_WAIT) {
                     if stream.title.is_none() {
-                        stream.title = next_title;
+                        stream.title = metadata.title;
                     }
-                    if stream.chapters.is_empty() && !next_chapters.is_empty() {
-                        stream.chapters = next_chapters;
+                    if stream.chapters.is_empty() && !metadata.chapters.is_empty() {
+                        stream.chapters = metadata.chapters;
                     }
                 }
                 if stream.storyboard.is_none() && !stream.chapters.is_empty() {
@@ -1259,7 +1312,64 @@ fn parse_hms_timestamp(token: &str) -> Option<f64> {
     Some(total as f64)
 }
 
-fn fetch_next_metadata(origin: &str, video_id: &str) -> (Option<String>, Vec<ResolvedChapter>) {
+/// The `/next` title and chapters for one resolve: already known, or being
+/// fetched on a detached thread, so cancellation or a fallback returns
+/// without waiting for its timeout. A successful fetch fills the cache even
+/// when this resolve no longer waits for it.
+enum NextFetch {
+    Cached(NextMetadata),
+    Pending(std::sync::mpsc::Receiver<NextMetadata>),
+    Unavailable,
+}
+
+impl NextFetch {
+    fn start(origin: &str, video_id: &str, cache: &Arc<NextMetadataCache>) -> Self {
+        if let Some(metadata) = cache.get(video_id) {
+            crate::open_trace::mark("direct signed metadata reused");
+            return Self::Cached(metadata);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let origin = origin.to_owned();
+        let video_id = video_id.to_owned();
+        let cache = Arc::clone(cache);
+        let spawned = std::thread::Builder::new()
+            .name("okp-yt-next".to_owned())
+            .spawn(move || {
+                let Some((title, chapters)) = fetch_next_metadata(&origin, &video_id) else {
+                    return;
+                };
+                let metadata = NextMetadata { title, chapters };
+                cache.store(&video_id, metadata.clone());
+                let _ = tx.send(metadata);
+            });
+        if spawned.is_ok() {
+            Self::Pending(rx)
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    fn take(&mut self, wait: Duration) -> Option<NextMetadata> {
+        match std::mem::replace(self, Self::Unavailable) {
+            Self::Cached(metadata) => Some(metadata),
+            Self::Pending(rx) => {
+                let metadata = rx.recv_timeout(wait).ok();
+                crate::open_trace::mark(&format!(
+                    "direct signed metadata waited ok={}",
+                    metadata.is_some()
+                ));
+                metadata
+            }
+            Self::Unavailable => None,
+        }
+    }
+}
+
+/// `None` when the request or its reply failed, so a failure is never cached.
+fn fetch_next_metadata(
+    origin: &str,
+    video_id: &str,
+) -> Option<(Option<String>, Vec<ResolvedChapter>)> {
     let payload = json!({
         "videoId": video_id,
         "context": {
@@ -1270,26 +1380,20 @@ fn fetch_next_metadata(origin: &str, video_id: &str) -> (Option<String>, Vec<Res
             }
         }
     });
-    let agent = cookie_free_agent(Duration::from_secs(3));
-    let Ok(resp) = agent
+    let agent = cookie_free_agent(NEXT_METADATA_WAIT);
+    let resp = agent
         .post(format!("{origin}{NEXT_PATH}"))
         .header("Content-Type", "application/json")
         .header("Origin", ORIGIN)
         .header("User-Agent", "Mozilla/5.0")
         .send(payload.to_string().as_bytes())
-    else {
-        return (None, Vec::new());
-    };
+        .ok()?;
     if !(200..300).contains(&resp.status().as_u16()) {
-        return (None, Vec::new());
+        return None;
     }
-    let Some(bytes) = read_bounded(resp.into_body(), MAX_PLAYER_REPLY_BYTES) else {
-        return (None, Vec::new());
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return (None, Vec::new());
-    };
-    extract_next_metadata(&value)
+    let bytes = read_bounded(resp.into_body(), MAX_PLAYER_REPLY_BYTES)?;
+    let value = serde_json::from_slice::<Value>(&bytes).ok()?;
+    Some(extract_next_metadata(&value))
 }
 
 fn renderer_text(value: &Value) -> Option<String> {
@@ -1931,8 +2035,7 @@ for line in sys.stdin:
         }
 
         #[test]
-        fn direct_signed_fetches_title_and_chapters_from_next_without_cookies_when_player_omits_them()
-         {
+        fn direct_signed_fetches_title_and_chapters_from_next_without_cookies_once_per_video() {
             let root = okp_test_fixtures::unique_temp_dir("okp-direct-signed-next");
             let ejs_cache = root.path().join("yt-ejs-account");
             let broker = setup_mock_broker(root.path(), &ejs_cache);
@@ -2075,14 +2178,23 @@ for line in sys.stdin:
             });
 
             let direct = DirectSignedPlayer::for_loopback_test(origin);
-            let out = direct.resolve_vod(
-                "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
-                &auth_cookies(),
-                &broker,
-                &player_cache,
-                Some(&ejs_cache),
-                &ResolveControl::new(),
-            );
+            let resolve = |id: &str| {
+                direct.resolve_vod(
+                    &format!("https://www.youtube.com/watch?v={id}"),
+                    &auth_cookies(),
+                    &broker,
+                    &player_cache,
+                    Some(&ejs_cache),
+                    &ResolveControl::new(),
+                )
+            };
+            let out = resolve("aqz-KE-bpKQ");
+            // Reopening the same video (#1316) resolves a fresh signed stream
+            // but reuses the public title and chapters instead of waiting for
+            // `/next` again. Another video still fetches its own.
+            let reopened = resolve("aqz-KE-bpKQ");
+            let next_after_reopen = next_hits.load(Ordering::Acquire);
+            let other = resolve("LXb3EKWsInQ");
             stop_server.store(true, Ordering::Release);
             srv.join().unwrap();
             let DirectSignedOutcome::Resolved { stream, .. } = out else {
@@ -2094,7 +2206,20 @@ for line in sys.stdin:
             assert_eq!(stream.chapters[0].title.as_deref(), Some("Opening"));
             assert_eq!(stream.chapters[1].start, 95.0);
             assert_eq!(stream.chapters[1].title.as_deref(), Some("Main Topic"));
-            assert_eq!(next_hits.load(Ordering::Acquire), 1);
+            let DirectSignedOutcome::Resolved {
+                stream: reopened, ..
+            } = reopened
+            else {
+                panic!("expected Resolved on reopen, got {reopened:?}");
+            };
+            assert_eq!(reopened.title.as_deref(), Some("Real YouTube Title"));
+            assert_eq!(reopened.chapters, stream.chapters);
+            assert_eq!(next_after_reopen, 1, "a reopen must not fetch /next again");
+            let DirectSignedOutcome::Resolved { stream: other, .. } = other else {
+                panic!("expected Resolved for another video, got {other:?}");
+            };
+            assert_eq!(other.title.as_deref(), Some("Real YouTube Title"));
+            assert_eq!(next_hits.load(Ordering::Acquire), 2);
             assert!(
                 stream.storyboard.is_none(),
                 "negative control: no storyboard spec in player reply must yield None"

@@ -186,6 +186,7 @@ enum State {
 
 #[derive(Clone)]
 struct Ticket {
+    profile: String,
     pin: Pin,
     artwork: Option<Arc<Value>>,
     music: bool,
@@ -210,13 +211,20 @@ pub fn is_saved_playlist_stream(location: &str) -> bool {
 
 /// Only a live, unresolved occurrence may be skipped by automatic advance.
 pub fn is_unavailable_playlist_stream(location: &str) -> bool {
-    is_direct_play(location) && ticket(location).is_some_and(|t| t.state == State::Unavailable)
+    is_direct_play(location)
+        && (ticket(location).is_some_and(|t| t.state == State::Unavailable)
+            || super::is_resume_placeholder(location))
 }
 
 pub(super) fn title(location: &str) -> Option<String> {
     ticket(location)
         .filter(|entry| entry.state != State::Unavailable)
         .map(|entry| entry.pin.title)
+}
+
+pub(super) fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
+    let entry = ticket(location)?;
+    Some((entry.profile, entry.pin.item, entry.pin.edition))
 }
 
 pub(super) fn is_music(location: &str) -> bool {
@@ -349,6 +357,7 @@ impl Playlists {
             };
             let location = format!("{PREFIX}{}/{suffix}", Uuid::new_v4().simple());
             let ticket = Ticket {
+                profile: profile.to_owned(),
                 pin: Pin::new(item, edition, title),
                 artwork: if state == State::Ready && !music {
                     artwork

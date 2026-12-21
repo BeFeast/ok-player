@@ -94,6 +94,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             if model.menu == .subtitles, let playerTarget {
                 menu.addItem(.separator())
                 for (title, action) in [("Get Subtitles…", TrackMenuAction.openSubtitleServices),
+                                        ("Transcribe with Scribe…", .openTranscription),
                                         ("Find a Scene…", .openScenes),
                                         ("Search Current Subtitle…", .openSearch)] {
                     let item = NSMenuItem(title: title, action: #selector(PlayerApp.openSubtitleTool(_:)),

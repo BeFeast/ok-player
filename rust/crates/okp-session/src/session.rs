@@ -2,6 +2,7 @@
 
 mod dialogue;
 mod relaunch;
+pub use relaunch::JellyfinAuthorizer;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1582,6 +1583,17 @@ impl Session {
         result
     }
 
+    /// The extractor this session would use now, for a transcription audio fetch.
+    /// Like the replay cache, it carries no cookies or sign-in.
+    #[must_use]
+    pub fn transcription_audio_tools(&self) -> crate::transcription_audio::TranscriptionAudioTools {
+        let state = lock(&self.shared.state);
+        crate::transcription_audio::TranscriptionAudioTools {
+            yt_dlp: state.url_resolver.discover(),
+            js_runtime: state.url_resolver.js_runtime_args(),
+        }
+    }
+
     /// Dispatch the first release immediately. Return whether the shell should
     /// toggle fullscreen. Zero cancels the gesture after a drag or view change.
     pub fn video_click(&self, count: i32) -> bool {
@@ -3094,6 +3106,8 @@ impl State {
                 && !replacing_resume
             {
                 self.relaunch.discard();
+            } else if matches!(command, Command::Open { .. }) {
+                self.relaunch.supersede();
             } else {
                 self.relaunch.cancel();
             }
@@ -7548,7 +7562,7 @@ impl State {
             let mut forward = |resolved: &PlayerCommand, request_id| match &*command {
                 Command::Open {
                     source:
-                        MediaSource {
+                        source @ MediaSource {
                             kind: SourceKind::Url,
                             location,
                             path_bytes: None,
@@ -7642,9 +7656,15 @@ impl State {
                         Err(message)
                     } else {
                         url_resolver.cancel();
-                        engine
-                            .forward(&command, request_id)
-                            .map(|entry| load = entry)
+                        if paused && let Some(seconds) = *resume_from {
+                            engine
+                                .open_paused(source, seconds)
+                                .map(|entry| load = entry)
+                        } else {
+                            engine
+                                .forward(&command, request_id)
+                                .map(|entry| load = entry)
+                        }
                     }
                 }
                 Command::Open {
