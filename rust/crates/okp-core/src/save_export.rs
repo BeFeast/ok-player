@@ -10,13 +10,19 @@ use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 pub const SAVED_VIDEO_INDEX_VERSION: u32 = 1;
+pub const SAVE_STAGING_MANIFEST_VERSION: u32 = 1;
+pub const SAVE_STAGING_MANIFEST_FILENAME: &str = "save-staging.json";
+pub const SAVE_DOWNLOAD_STAGING_PREFIX: &str = ".ok-player-save-download-";
+pub const MAX_SAVE_STAGING_RECORDS: usize = 64;
+pub const UNKNOWN_LIVENESS_STALE_SECS: i64 = 24 * 60 * 60;
 const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Media available when the native destination chooser opens. A cache hit
@@ -412,6 +418,18 @@ impl Error for SaveExportError {
 pub fn export_saved_video(
     request: SaveExportRequest,
     cancellation: &SaveExportCancellation,
+    report_progress: impl FnMut(SaveExportProgress),
+) -> Result<SavedVideo, SaveExportError> {
+    export_saved_video_with_journal(request, cancellation, None, report_progress)
+}
+
+/// Variant of [`export_saved_video`] that records the owned sibling `.partial`
+/// staging file in `staging_journal` while the copy is active (non-Private
+/// sessions only) so an interrupted exit can recover it on the next startup.
+pub fn export_saved_video_with_journal(
+    request: SaveExportRequest,
+    cancellation: &SaveExportCancellation,
+    staging_journal: Option<&SaveStagingJournal>,
     mut report_progress: impl FnMut(SaveExportProgress),
 ) -> Result<SavedVideo, SaveExportError> {
     validate_request(&request)?;
@@ -432,8 +450,20 @@ pub fn export_saved_video(
         &mut source,
         metadata.len(),
         cancellation,
+        staging_journal,
         &mut report_progress,
     )
+}
+
+struct CopyStagingUnregisterGuard<'a> {
+    journal: &'a SaveStagingJournal,
+    staging_path: PathBuf,
+}
+
+impl Drop for CopyStagingUnregisterGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.journal.unregister(&self.staging_path);
+    }
 }
 
 fn export_from_reader(
@@ -441,16 +471,28 @@ fn export_from_reader(
     source: &mut impl Read,
     total_bytes: u64,
     cancellation: &SaveExportCancellation,
+    staging_journal: Option<&SaveStagingJournal>,
     report_progress: &mut impl FnMut(SaveExportProgress),
 ) -> Result<SavedVideo, SaveExportError> {
     reject_existing_destination(&request.target)?;
     let parent = destination_parent(&request.target);
     let prefix = staging_prefix(&request.target);
+    // Declared before `staging` so `staging` is dropped (unlinking the partial)
+    // before this guard unregisters the path from the staging journal.
+    let mut _staging_guard: Option<CopyStagingUnregisterGuard<'_>> = None;
     let mut staging = tempfile::Builder::new()
         .prefix(&prefix)
         .suffix(".partial")
         .tempfile_in(parent)
         .map_err(SaveExportError::StagingCreate)?;
+    if let Some(journal) = staging_journal {
+        let staging_path = staging.path().to_path_buf();
+        let _ = journal.register_copy_partial(&staging_path, &request.target);
+        _staging_guard = Some(CopyStagingUnregisterGuard {
+            journal,
+            staging_path,
+        });
+    }
 
     let mut copied_bytes = 0_u64;
     report_progress(SaveExportProgress {
@@ -674,6 +716,378 @@ impl SavedVideoStore {
     }
 }
 
+/// Kind of Save-owned staging artifact tracked for post-crash recovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveStagingKind {
+    /// Sibling `.partial` file created by [`export_saved_video_with_journal`].
+    CopyPartialFile,
+    /// Sibling `.ok-player-save-download-*` temp directory created for explicit Save downloads.
+    DownloadTempDir,
+}
+
+/// Ownership and liveness record for one active explicit Save staging artifact.
+///
+/// Only non-Private sessions persist records; Private Session paths are never
+/// written to disk.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SaveStagingRecord {
+    pub staging_path: PathBuf,
+    pub kind: SaveStagingKind,
+    pub target_file_name: String,
+    pub owner_pid: u32,
+    pub created_at_unix: i64,
+}
+
+/// Bounded versioned manifest of active explicit Save staging artifacts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SaveStagingManifest {
+    pub version: u32,
+    #[serde(default)]
+    pub entries: Vec<SaveStagingRecord>,
+}
+
+impl Default for SaveStagingManifest {
+    fn default() -> Self {
+        Self {
+            version: SAVE_STAGING_MANIFEST_VERSION,
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl SaveStagingManifest {
+    #[must_use]
+    pub fn load(raw: &str) -> Option<Self> {
+        let manifest: Self = serde_json::from_str(raw).ok()?;
+        (manifest.version == SAVE_STAGING_MANIFEST_VERSION).then_some(manifest)
+    }
+}
+
+/// Result of checking whether a recorded owner PID is still running.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessLiveness {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+/// Summary of one bounded startup recovery pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SaveStagingRecoveryReport {
+    pub removed: Vec<PathBuf>,
+    pub kept_active: Vec<PathBuf>,
+    pub skipped_invalid: Vec<PathBuf>,
+    pub already_missing: Vec<PathBuf>,
+}
+
+/// Default OS liveness probe for a recorded `owner_pid`.
+///
+/// Conservative on uncertainty: returns `Alive` on `EPERM` and `Unknown` when
+/// the platform cannot probe or the PID is out of range.
+#[must_use]
+pub fn default_process_liveness(pid: u32) -> ProcessLiveness {
+    if pid == 0 {
+        return ProcessLiveness::Unknown;
+    }
+    if pid == std::process::id() {
+        return ProcessLiveness::Alive;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return ProcessLiveness::Unknown;
+        };
+        if raw_pid <= 0 {
+            return ProcessLiveness::Unknown;
+        }
+        // SAFETY: `raw_pid > 0` and signal 0 only checks process existence.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        if rc == 0 {
+            return ProcessLiveness::Alive;
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => ProcessLiveness::Dead,
+            Some(libc::EPERM) => ProcessLiveness::Alive,
+            _ => ProcessLiveness::Unknown,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ProcessLiveness::Unknown
+    }
+}
+
+fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+/// Verify that `record` names a strictly Save-owned staging artifact path,
+/// never a final user file, relative path, or parent-directory traversal.
+#[must_use]
+pub fn is_valid_staging_record(record: &SaveStagingRecord) -> bool {
+    if !record.staging_path.is_absolute() {
+        return false;
+    }
+    if record
+        .staging_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(file_name) = record.staging_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    match record.kind {
+        SaveStagingKind::CopyPartialFile => {
+            if !is_plain_file_name(&record.target_file_name) {
+                return false;
+            }
+            let expected_prefix = format!(".{}.ok-player-", record.target_file_name);
+            file_name.starts_with(&expected_prefix)
+                && file_name.ends_with(".partial")
+                && file_name.len() > expected_prefix.len() + ".partial".len()
+        }
+        SaveStagingKind::DownloadTempDir => {
+            file_name.starts_with(SAVE_DOWNLOAD_STAGING_PREFIX)
+                && file_name.len() > SAVE_DOWNLOAD_STAGING_PREFIX.len()
+        }
+    }
+}
+
+/// Thread-safe, file-backed journal of active explicit Save staging artifacts.
+///
+/// Only non-Private sessions register entries here. Startup recovery inspects
+/// only exact paths recorded in this manifest — never scanning user folders.
+#[derive(Debug)]
+pub struct SaveStagingJournal {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl SaveStagingJournal {
+    /// Open a journal at `path` without creating any directories or files.
+    #[must_use]
+    pub fn open_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            lock: Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn register_copy_partial(&self, staging_path: &Path, target: &Path) -> io::Result<()> {
+        let target_file_name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_owned();
+        self.register_record(SaveStagingRecord {
+            staging_path: staging_path.to_path_buf(),
+            kind: SaveStagingKind::CopyPartialFile,
+            target_file_name,
+            owner_pid: std::process::id(),
+            created_at_unix: unix_now_i64(),
+        })
+    }
+
+    pub fn register_download_dir(&self, staging_path: &Path, target: &Path) -> io::Result<()> {
+        let target_file_name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_owned();
+        self.register_record(SaveStagingRecord {
+            staging_path: staging_path.to_path_buf(),
+            kind: SaveStagingKind::DownloadTempDir,
+            target_file_name,
+            owner_pid: std::process::id(),
+            created_at_unix: unix_now_i64(),
+        })
+    }
+
+    pub fn register_record(&self, record: SaveStagingRecord) -> io::Result<()> {
+        if !is_valid_staging_record(&record) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid save staging record",
+            ));
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut manifest = self.load_manifest_unlocked().unwrap_or_default();
+        manifest
+            .entries
+            .retain(|entry| entry.staging_path != record.staging_path);
+        if manifest.entries.len() >= MAX_SAVE_STAGING_RECORDS {
+            let excess = manifest.entries.len() + 1 - MAX_SAVE_STAGING_RECORDS;
+            manifest.entries.drain(0..excess);
+        }
+        manifest.entries.push(record);
+        self.save_manifest_unlocked(&manifest)
+    }
+
+    pub fn unregister(&self, staging_path: &Path) -> io::Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut manifest) = self.load_manifest_unlocked() else {
+            return Ok(());
+        };
+        let before = manifest.entries.len();
+        manifest
+            .entries
+            .retain(|entry| entry.staging_path != staging_path);
+        if manifest.entries.len() == before {
+            return Ok(());
+        }
+        if manifest.entries.is_empty() {
+            match fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+        } else {
+            self.save_manifest_unlocked(&manifest)
+        }
+    }
+
+    /// Run bounded startup recovery using the current wall clock and OS PID probe.
+    pub fn recover_orphaned(&self) -> SaveStagingRecoveryReport {
+        self.recover_orphaned_with(unix_now_i64(), default_process_liveness)
+    }
+
+    /// Run bounded recovery with explicit clock and PID liveness probe.
+    pub fn recover_orphaned_with(
+        &self,
+        now_unix: i64,
+        liveness: impl Fn(u32) -> ProcessLiveness,
+    ) -> SaveStagingRecoveryReport {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut report = SaveStagingRecoveryReport::default();
+        let Some(manifest) = self.load_manifest_unlocked() else {
+            return report;
+        };
+        if manifest.entries.is_empty() {
+            let _ = fs::remove_file(&self.path);
+            return report;
+        }
+
+        let mut remaining = Vec::new();
+        for (idx, record) in manifest.entries.into_iter().enumerate() {
+            if idx >= MAX_SAVE_STAGING_RECORDS {
+                remaining.push(record);
+                continue;
+            }
+            if !is_valid_staging_record(&record) {
+                report.skipped_invalid.push(record.staging_path);
+                continue;
+            }
+
+            let meta = match fs::symlink_metadata(&record.staging_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    report.already_missing.push(record.staging_path);
+                    continue;
+                }
+                Err(_) => {
+                    report.skipped_invalid.push(record.staging_path);
+                    continue;
+                }
+            };
+
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                report.skipped_invalid.push(record.staging_path);
+                continue;
+            }
+            let type_matches = match record.kind {
+                SaveStagingKind::CopyPartialFile => file_type.is_file(),
+                SaveStagingKind::DownloadTempDir => file_type.is_dir(),
+            };
+            if !type_matches {
+                report.skipped_invalid.push(record.staging_path);
+                continue;
+            }
+
+            let is_orphan = match liveness(record.owner_pid) {
+                ProcessLiveness::Alive => false,
+                ProcessLiveness::Dead => true,
+                ProcessLiveness::Unknown => {
+                    now_unix.saturating_sub(record.created_at_unix) >= UNKNOWN_LIVENESS_STALE_SECS
+                }
+            };
+            if !is_orphan {
+                report.kept_active.push(record.staging_path.clone());
+                remaining.push(record);
+                continue;
+            }
+
+            let remove_result = match record.kind {
+                SaveStagingKind::CopyPartialFile => fs::remove_file(&record.staging_path),
+                SaveStagingKind::DownloadTempDir => fs::remove_dir_all(&record.staging_path),
+            };
+            match remove_result {
+                Ok(()) => report.removed.push(record.staging_path),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    report.already_missing.push(record.staging_path);
+                }
+                Err(_) => {
+                    report.skipped_invalid.push(record.staging_path);
+                }
+            }
+        }
+
+        if remaining.is_empty() {
+            let _ = fs::remove_file(&self.path);
+        } else {
+            let _ = self.save_manifest_unlocked(&SaveStagingManifest {
+                version: SAVE_STAGING_MANIFEST_VERSION,
+                entries: remaining,
+            });
+        }
+        report
+    }
+
+    fn load_manifest_unlocked(&self) -> Option<SaveStagingManifest> {
+        let raw = fs::read_to_string(&self.path).ok()?;
+        SaveStagingManifest::load(&raw)
+    }
+
+    fn save_manifest_unlocked(&self, manifest: &SaveStagingManifest) -> io::Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let json = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".save-staging-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        temp.as_file_mut().write_all(&json)?;
+        temp.as_file_mut().flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(&self.path).map_err(|err| err.error)?;
+        Ok(())
+    }
+}
+
+fn unix_now_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,6 +1263,7 @@ mod tests {
             &mut reader,
             8,
             &SaveExportCancellation::default(),
+            None,
             &mut ignore_progress,
         );
 
@@ -1083,5 +1498,353 @@ mod tests {
         let mut failing = SavedVideoStore::open_path(blocked.join("saved-videos.json"));
         assert!(failing.record_completed(&saved, 1, false, false).is_err());
         assert_eq!(failing.saved_path(url), None);
+    }
+
+    #[cfg(unix)]
+    fn dead_os_pid() -> u32 {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawning `true` to obtain a reaped dead PID");
+        let pid = child.id();
+        let _ = child.wait();
+        assert_eq!(default_process_liveness(pid), ProcessLiveness::Dead);
+        pid
+    }
+
+    #[test]
+    fn staging_journal_recovers_only_orphaned_copy_and_download_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let dest_dir = root.path().join("videos");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let orphan_copy = dest_dir.join(".movie.mkv.ok-player-orphan1.partial");
+        fs::write(&orphan_copy, b"partial copy bytes").unwrap();
+
+        let orphan_download_dir = dest_dir.join(".ok-player-save-download-orphan2");
+        fs::create_dir_all(&orphan_download_dir).unwrap();
+        fs::write(orphan_download_dir.join("media.mkv.part"), b"partial dl").unwrap();
+
+        // User-owned final files and unrelated siblings that must NEVER be touched.
+        let final_file = dest_dir.join("movie.mkv");
+        fs::write(&final_file, b"user final video").unwrap();
+        let sibling_note = dest_dir.join("notes.txt");
+        fs::write(&sibling_note, b"user notes").unwrap();
+        let unrelated_partial = dest_dir.join(".movie.mkv.other.partial");
+        fs::write(&unrelated_partial, b"other tool partial").unwrap();
+        let untracked_okp_partial = dest_dir.join(".other.mkv.ok-player-untracked.partial");
+        fs::write(&untracked_okp_partial, b"not in manifest").unwrap();
+
+        // Wrong-type entries with staging-like names.
+        let dir_named_like_partial = dest_dir.join(".movie.mkv.ok-player-isdir.partial");
+        fs::create_dir_all(&dir_named_like_partial).unwrap();
+        let file_named_like_dl_dir = dest_dir.join(".ok-player-save-download-isfile");
+        fs::write(&file_named_like_dl_dir, b"not a dir").unwrap();
+
+        // Symlinks masquerading as Save-owned staging artifacts.
+        let symlink_target_file = dest_dir.join("important.mkv");
+        fs::write(&symlink_target_file, b"keep important").unwrap();
+        let symlink_target_dir = dest_dir.join("user-folder");
+        fs::create_dir_all(&symlink_target_dir).unwrap();
+        fs::write(symlink_target_dir.join("keep.txt"), b"keep folder").unwrap();
+
+        #[cfg(unix)]
+        let (symlink_copy, symlink_dl) = {
+            let sym_copy = dest_dir.join(".movie.mkv.ok-player-sym1.partial");
+            std::os::unix::fs::symlink(&symlink_target_file, &sym_copy).unwrap();
+            let sym_dl = dest_dir.join(".ok-player-save-download-sym2");
+            std::os::unix::fs::symlink(&symlink_target_dir, &sym_dl).unwrap();
+            (sym_copy, sym_dl)
+        };
+
+        #[cfg(unix)]
+        let dead_pid = dead_os_pid();
+        #[cfg(not(unix))]
+        let dead_pid = 999_999_u32;
+
+        let mut entries = vec![
+            SaveStagingRecord {
+                staging_path: orphan_copy.clone(),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "movie.mkv".to_owned(),
+                owner_pid: dead_pid,
+                created_at_unix: 1_700_000_000,
+            },
+            SaveStagingRecord {
+                staging_path: orphan_download_dir.clone(),
+                kind: SaveStagingKind::DownloadTempDir,
+                target_file_name: "movie.mkv".to_owned(),
+                owner_pid: dead_pid,
+                created_at_unix: 1_700_000_000,
+            },
+            // Tampered record pointing directly at user-owned final file.
+            SaveStagingRecord {
+                staging_path: final_file.clone(),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "movie.mkv".to_owned(),
+                owner_pid: dead_pid,
+                created_at_unix: 1_700_000_000,
+            },
+            // Tampered wrong-type records.
+            SaveStagingRecord {
+                staging_path: dir_named_like_partial.clone(),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "movie.mkv".to_owned(),
+                owner_pid: dead_pid,
+                created_at_unix: 1_700_000_000,
+            },
+            SaveStagingRecord {
+                staging_path: file_named_like_dl_dir.clone(),
+                kind: SaveStagingKind::DownloadTempDir,
+                target_file_name: "movie.mkv".to_owned(),
+                owner_pid: dead_pid,
+                created_at_unix: 1_700_000_000,
+            },
+            // Tampered parent-traversal path.
+            SaveStagingRecord {
+                staging_path: dest_dir
+                    .join("sub")
+                    .join("..")
+                    .join(".movie.mkv.ok-player-trav.partial"),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "movie.mkv".to_owned(),
+                owner_pid: dead_pid,
+                created_at_unix: 1_700_000_000,
+            },
+        ];
+
+        #[cfg(unix)]
+        {
+            entries.push(SaveStagingRecord {
+                staging_path: symlink_copy.clone(),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "movie.mkv".to_owned(),
+                owner_pid: dead_pid,
+                created_at_unix: 1_700_000_000,
+            });
+            entries.push(SaveStagingRecord {
+                staging_path: symlink_dl.clone(),
+                kind: SaveStagingKind::DownloadTempDir,
+                target_file_name: "movie.mkv".to_owned(),
+                owner_pid: dead_pid,
+                created_at_unix: 1_700_000_000,
+            });
+        }
+
+        let journal_path = state_dir.join(SAVE_STAGING_MANIFEST_FILENAME);
+        fs::create_dir_all(&state_dir).unwrap();
+        let manifest = SaveStagingManifest {
+            version: SAVE_STAGING_MANIFEST_VERSION,
+            entries,
+        };
+        fs::write(&journal_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+        let journal = SaveStagingJournal::open_path(journal_path.clone());
+        #[cfg(unix)]
+        let report = journal.recover_orphaned();
+        #[cfg(not(unix))]
+        let report = journal.recover_orphaned_with(1_700_000_100, |_| ProcessLiveness::Dead);
+
+        assert_eq!(
+            report.removed,
+            vec![orphan_copy.clone(), orphan_download_dir.clone()]
+        );
+        assert!(!orphan_copy.exists());
+        assert!(!orphan_download_dir.exists());
+
+        // All user-owned files, siblings, wrong-type entries, and symlinks must be preserved.
+        assert_eq!(fs::read(&final_file).unwrap(), b"user final video");
+        assert_eq!(fs::read(&sibling_note).unwrap(), b"user notes");
+        assert_eq!(fs::read(&unrelated_partial).unwrap(), b"other tool partial");
+        assert_eq!(
+            fs::read(&untracked_okp_partial).unwrap(),
+            b"not in manifest"
+        );
+        assert!(dir_named_like_partial.is_dir());
+        assert_eq!(fs::read(&file_named_like_dl_dir).unwrap(), b"not a dir");
+        assert_eq!(fs::read(&symlink_target_file).unwrap(), b"keep important");
+        assert_eq!(
+            fs::read(symlink_target_dir.join("keep.txt")).unwrap(),
+            b"keep folder"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                fs::symlink_metadata(&symlink_copy)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(
+                fs::symlink_metadata(&symlink_dl)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        // Manifest is removed once all entries are resolved.
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn staging_journal_preserves_live_pid_and_uses_age_fallback_when_liveness_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let dest_dir = root.path().join("videos");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let journal_path = root
+            .path()
+            .join("state")
+            .join(SAVE_STAGING_MANIFEST_FILENAME);
+        let journal = SaveStagingJournal::open_path(journal_path.clone());
+
+        let live_staging = dest_dir.join(".live.mkv.ok-player-abc123.partial");
+        fs::write(&live_staging, b"in progress").unwrap();
+        journal
+            .register_copy_partial(&live_staging, &dest_dir.join("live.mkv"))
+            .unwrap();
+
+        let report = journal.recover_orphaned();
+        assert!(report.removed.is_empty());
+        assert_eq!(report.kept_active, vec![live_staging.clone()]);
+        assert_eq!(fs::read(&live_staging).unwrap(), b"in progress");
+        assert!(journal_path.exists());
+
+        // Unknown liveness: recent artifact is preserved, stale (>= 24h) artifact is removed.
+        let young_unknown = dest_dir.join(".young.mkv.ok-player-u1.partial");
+        let stale_unknown = dest_dir.join(".stale.mkv.ok-player-u2.partial");
+        fs::write(&young_unknown, b"young").unwrap();
+        fs::write(&stale_unknown, b"stale").unwrap();
+        let now = 1_700_100_000_i64;
+        journal
+            .register_record(SaveStagingRecord {
+                staging_path: young_unknown.clone(),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "young.mkv".to_owned(),
+                owner_pid: 4242,
+                created_at_unix: now - 60,
+            })
+            .unwrap();
+        journal
+            .register_record(SaveStagingRecord {
+                staging_path: stale_unknown.clone(),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "stale.mkv".to_owned(),
+                owner_pid: 4243,
+                created_at_unix: now - UNKNOWN_LIVENESS_STALE_SECS - 1,
+            })
+            .unwrap();
+
+        let report2 = journal.recover_orphaned_with(now, |pid| {
+            if pid == std::process::id() {
+                ProcessLiveness::Alive
+            } else {
+                ProcessLiveness::Unknown
+            }
+        });
+        assert_eq!(report2.removed, vec![stale_unknown.clone()]);
+        assert!(!stale_unknown.exists());
+        assert!(live_staging.exists());
+        assert!(young_unknown.exists());
+    }
+
+    #[test]
+    fn export_with_journal_tracks_active_staging_and_cleans_manifest_on_finish_and_cancel() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mkv");
+        let target = root.path().join("saved.mkv");
+        let journal_path = root
+            .path()
+            .join("state")
+            .join(SAVE_STAGING_MANIFEST_FILENAME);
+        fs::write(&source, vec![0x33; COPY_CHUNK_BYTES * 2]).unwrap();
+
+        let journal = SaveStagingJournal::open_path(journal_path.clone());
+        let saw_manifest_during_copy = Arc::new(AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_manifest_during_copy);
+        let check_path = journal_path.clone();
+
+        let saved = export_saved_video_with_journal(
+            SaveExportRequest::new("https://example.test/watch/820", &source, &target),
+            &SaveExportCancellation::default(),
+            Some(&journal),
+            move |progress| {
+                if progress.copied_bytes > 0 && check_path.exists() {
+                    saw_flag.store(true, Ordering::Release);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.path, target);
+        assert!(saw_manifest_during_copy.load(Ordering::Acquire));
+        assert!(
+            !journal_path.exists(),
+            "manifest must be cleared after normal save completion"
+        );
+
+        // Cancellation also removes both the partial file and the manifest entry.
+        let target2 = root.path().join("cancelled.mkv");
+        let cancellation = SaveExportCancellation::default();
+        let cancel_trigger = cancellation.clone();
+        let err = export_saved_video_with_journal(
+            SaveExportRequest::new("https://example.test/watch/820b", &source, &target2),
+            &cancellation,
+            Some(&journal),
+            move |progress| {
+                if progress.copied_bytes > 0 {
+                    cancel_trigger.cancel();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, SaveExportError::Cancelled));
+        assert!(!target2.exists());
+        assert!(partials(root.path()).is_empty());
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn staging_journal_ignores_corrupt_manifest_and_bounds_recovery_work() {
+        let root = tempfile::tempdir().unwrap();
+        let journal_path = root
+            .path()
+            .join("state")
+            .join(SAVE_STAGING_MANIFEST_FILENAME);
+        fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+        fs::write(&journal_path, b"{not valid json").unwrap();
+
+        let journal = SaveStagingJournal::open_path(journal_path.clone());
+        let report = journal.recover_orphaned();
+        assert_eq!(report, SaveStagingRecoveryReport::default());
+
+        // Bounded recovery: when more than MAX_SAVE_STAGING_RECORDS exist, one pass
+        // processes at most MAX_SAVE_STAGING_RECORDS and retains the remainder.
+        let dest_dir = root.path().join("many");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let mut entries = Vec::new();
+        for i in 0..(MAX_SAVE_STAGING_RECORDS + 3) {
+            let p = dest_dir.join(format!(".clip.mkv.ok-player-{i:04}.partial"));
+            fs::write(&p, b"x").unwrap();
+            entries.push(SaveStagingRecord {
+                staging_path: p,
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "clip.mkv".to_owned(),
+                owner_pid: 999_999,
+                created_at_unix: 1_700_000_000,
+            });
+        }
+        let manifest = SaveStagingManifest {
+            version: SAVE_STAGING_MANIFEST_VERSION,
+            entries,
+        };
+        fs::write(&journal_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+        let pass1 = journal.recover_orphaned_with(1_700_000_100, |_| ProcessLiveness::Dead);
+        assert_eq!(pass1.removed.len(), MAX_SAVE_STAGING_RECORDS);
+        assert!(journal_path.exists());
+
+        let pass2 = journal.recover_orphaned_with(1_700_000_100, |_| ProcessLiveness::Dead);
+        assert_eq!(pass2.removed.len(), 3);
+        assert!(!journal_path.exists());
     }
 }
