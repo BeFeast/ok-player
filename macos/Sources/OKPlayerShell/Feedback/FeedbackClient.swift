@@ -1,6 +1,14 @@
 import COKPCore
 import Foundation
 
+struct FeedbackVideo: Codable, Sendable {
+    var kind: String
+    var size: UInt64
+    var digest: [UInt8]
+    // Only the picker supplies a path. The core does not persist or return it.
+    var source: String? = nil
+}
+
 struct FeedbackReport: Codable {
     enum Kind: String, Codable { case bug, feature }
 
@@ -28,6 +36,7 @@ struct FeedbackReport: Codable {
     var diagnostics: Diagnostics?
     var screenshot: Data?
     var extraScreenshots: [Data]? = nil
+    var video: FeedbackVideo? = nil
 }
 
 struct FeedbackProgress: Codable, Equatable, Sendable {
@@ -85,6 +94,8 @@ struct FeedbackIssue: Decodable {
 
 protocol FeedbackService: Sendable {
     func form() throws -> FeedbackForm
+    func selectVideo(_ url: URL) throws -> FeedbackVideo
+    func detachVideo(_ token: String) throws -> String
     func discard(_ token: String) throws
     func submit(_ report: FeedbackReport, token: String?) throws -> FeedbackIssue
     func refresh(issue: UInt64) throws -> FeedbackProgress
@@ -115,6 +126,19 @@ struct FeedbackClient: FeedbackService, Sendable {
 
     func form() throws -> FeedbackForm {
         try decode(okp_feedback_form(directory, testPort))
+    }
+
+    func selectVideo(_ url: URL) throws -> FeedbackVideo {
+        guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else {
+            throw Failure(message: "Choose a local recording.")
+        }
+        var video: FeedbackVideo = try decode(okp_feedback_select_video(url.path))
+        video.source = url.path
+        return video
+    }
+
+    func detachVideo(_ token: String) throws -> String {
+        try decode(okp_feedback_detach_video(directory, testPort, token))
     }
 
     func discard(_ token: String) throws {

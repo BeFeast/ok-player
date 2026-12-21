@@ -1,5 +1,5 @@
 //! JSON bridge for the shared feedback outbox.
-use okp_core::feedback::{Outbox, Progress, SendFailure, Submission};
+use okp_core::feedback::{Outbox, Progress, SendFailure, Submission, Video};
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, c_char},
@@ -20,6 +20,20 @@ pub unsafe extern "C" fn okp_feedback_form(
         .and_then(|dir| outbox(dir, test_port).form())
         .map(|form| json!(form));
     output(result)
+}
+
+/// Inspect an explicitly selected recording off the UI thread. The returned
+/// description contains no source path. Submit it with the picker path as source.
+///
+/// # Safety
+/// Pass a NUL-terminated UTF-8 path. Release the result with okp_feedback_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_feedback_select_video(path: *const c_char) -> *mut c_char {
+    output(
+        unsafe { input(path) }
+            .and_then(|s| Video::select(Path::new(s)))
+            .map(|v| json!(v)),
+    )
 }
 
 /// Submit a JSON-encoded report. Blocks during the network request.
@@ -105,6 +119,28 @@ pub unsafe extern "C" fn okp_feedback_forget(
             .and_then(|dir| outbox(dir, test_port).forget_receipt(issue))
             .map(|()| json!(true)),
     )
+}
+
+/// Detach only the private recording and return the current draft token.
+///
+/// # Safety
+/// Both inputs are valid NUL-terminated UTF-8 strings. Release the result with okp_feedback_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_feedback_detach_video(
+    directory: *const c_char,
+    test_port: u16,
+    token: *const c_char,
+) -> *mut c_char {
+    let result = (|| {
+        let directory = unsafe { input(directory) }?;
+        let token = unsafe { input(token) }?
+            .parse()
+            .map_err(|_| "Invalid draft token.")?;
+        outbox(directory, test_port)
+            .detach_video(token)
+            .map(|next| json!(next))
+    })();
+    output(result)
 }
 
 /// Discard the pending report identified by the form's token.

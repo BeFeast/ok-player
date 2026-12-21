@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 @MainActor
 extension PlayerApp {
@@ -99,6 +100,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
                          styleMask: [.titled], backing: .buffered, defer: false)
     let descriptionView = FeedbackDescriptionView()
     let captureButton = NSButton(title: "Capture Player Window", target: nil, action: nil)
+    let videoButton = NSButton(title: "Attach private video…", target: nil, action: nil)
+    private(set) var video: FeedbackVideo?
     let sendButton = NSButton(title: "Send", target: nil, action: nil)
     private(set) var screenshots: [Data] = []
     private var selected = 0
@@ -223,6 +226,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         nextScreenshot.setAccessibilityLabel("Next screenshot")
         addCapture.toolTip = "Add another player capture, or paste an image with ⌘V"
         addCapture.setAccessibilityLabel("Add another player capture")
+        video = form.draft?.report.video
+        updateVideoButton()
         updatePreview()
         captureButton.image = NSImage(systemSymbolName: "camera", accessibilityDescription: nil)
         captureButton.imagePosition = .imageLeading
@@ -248,6 +253,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             addCapture.isEnabled = false
             remove.isEnabled = false
             descriptionView.attach = nil
+            videoButton.isEnabled = false
         }
         status.font = .systemFont(ofSize: 12, weight: .medium)
         status.textColor = .secondaryLabelColor
@@ -272,11 +278,12 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
 
         let header = horizontal([heading, NSView(), reportKind])
         let buttons = horizontal([discard, NSView(), cancel, sendButton])
-        let body = NSStackView(views: [header, editor, name, includeDiagnostics, privacy, status, historySection])
+        let privateAttachments = horizontal([includeDiagnostics, NSView(), videoButton])
+        let body = NSStackView(views: [header, editor, name, privateAttachments, privacy, status, historySection])
         body.orientation = .vertical
         body.alignment = .leading
         body.spacing = 12
-        body.setCustomSpacing(5, after: includeDiagnostics)
+        body.setCustomSpacing(5, after: privateAttachments)
         body.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(body)
         buttons.translatesAutoresizingMaskIntoConstraints = false
@@ -300,6 +307,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             editor.widthAnchor.constraint(equalTo: body.widthAnchor),
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 64),
             name.widthAnchor.constraint(equalTo: body.widthAnchor),
+            privateAttachments.widthAnchor.constraint(equalTo: body.widthAnchor),
             privacy.widthAnchor.constraint(equalTo: body.widthAnchor),
             status.widthAnchor.constraint(equalTo: body.widthAnchor),
             historySection.widthAnchor.constraint(equalTo: body.widthAnchor),
@@ -307,6 +315,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             historyList.widthAnchor.constraint(equalTo: historySection.widthAnchor),
         ])
         for (button, action) in [
+            (videoButton, #selector(toggleVideo)),
             (nextScreenshot, #selector(showNextScreenshot)), (addCapture, #selector(captureAdditional)),
             (captureButton, #selector(capture)), (remove, #selector(removeScreenshot)),
             (cancel, #selector(close)), (discard, #selector(discardDraft)), (sendButton, #selector(send)),
@@ -484,6 +493,67 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         remove.isHidden = screenshots.isEmpty
     }
 
+    private func updateVideoButton() {
+        if let video {
+            let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: video.size), countStyle: .file)
+            videoButton.title = "Remove video · \(video.kind.uppercased()) · \(size)"
+            videoButton.toolTip = "Remove the private video from this report and its saved draft"
+        } else {
+            videoButton.title = "Attach private video…"
+            videoButton.toolTip = "One MP4, MOV or WebM recording up to 90 MB"
+        }
+        videoButton.setAccessibilityLabel(videoButton.title)
+    }
+
+    @objc private func toggleVideo() {
+        guard !sending, issue == nil else { return }
+        if video != nil {
+            changeVideo(nil)
+            return
+        }
+        let picker = NSOpenPanel()
+        picker.title = "Attach a private video (up to 90 MB)"
+        picker.allowedContentTypes = ["mp4", "mov", "webm"].compactMap { UTType(filenameExtension: $0) }
+        picker.allowsMultipleSelection = false
+        picker.canChooseDirectories = false
+        picker.resolvesAliases = false
+        picker.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = picker.url else { return }
+            self?.changeVideo(url)
+        }
+    }
+
+    func changeVideo(_ url: URL?) {
+        guard !closed, !sending, issue == nil, sendButton.isEnabled else { return }
+        let previous = token
+        let service = self.service
+        sending = true
+        setControls(enabled: false)
+        status.stringValue = url == nil ? "Removing private video…" : "Checking private video…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result<(FeedbackVideo?, String?), Error> {
+                if let url { return (try service.selectVideo(url), previous) }
+                return (nil, try previous.map { try service.detachVideo($0) })
+            }
+            DispatchQueue.main.async {
+                guard let self, !self.closed else { return }
+                self.sending = false
+                self.setControls(enabled: true)
+                switch result {
+                case .success(let (item, token)):
+                    self.video = item
+                    self.token = token
+                    self.updateVideoButton()
+                    self.status.stringValue = item == nil
+                        ? "Video removed from the draft. Your original is unchanged."
+                        : "Private video attached. A local copy is kept while delivery is pending."
+                case .failure(let error):
+                    self.status.stringValue = error.localizedDescription
+                }
+            }
+        }
+    }
+
     @objc private func showNextScreenshot() {
         guard !screenshots.isEmpty else { return }
         selected = (selected + 1) % screenshots.count
@@ -564,7 +634,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
                                     reporterName: name.stringValue, meta: metadata,
                                     diagnostics: includeDiagnostics.state == .on ? diagnostics : nil,
                                     screenshot: screenshots.first,
-                                    extraScreenshots: screenshots.count > 1 ? Array(screenshots.dropFirst()) : nil)
+                                    extraScreenshots: screenshots.count > 1 ? Array(screenshots.dropFirst()) : nil,
+                                    video: video)
         let service = self.service
         let previous = token
         sending = true
@@ -613,7 +684,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     private func setControls(enabled: Bool) {
         descriptionView.isEditable = enabled
         let controls: [NSControl] = [reportKind, name, includeDiagnostics, captureButton, addCapture,
-                                     nextScreenshot, remove, discard, cancel, sendButton]
+                                     nextScreenshot, remove, videoButton, discard, cancel, sendButton]
         for control in controls { control.isEnabled = enabled }
     }
 }

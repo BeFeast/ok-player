@@ -202,6 +202,16 @@ final class FeedbackPanelTests: XCTestCase {
         let lock = NSLock()
         var submittedIssue: FeedbackIssue?
         var formFailure: FeedbackClient.Failure?
+        var videoFailure: FeedbackClient.Failure?
+        private(set) var submittedToken: String?
+        func selectVideo(_ url: URL) throws -> FeedbackVideo {
+            if let videoFailure { throw videoFailure }
+            return FeedbackVideo(kind: "mov", size: 128, digest: Array(repeating: 1, count: 32), source: url.path)
+        }
+        func detachVideo(_ token: String) throws -> String {
+            if let videoFailure { throw videoFailure }
+            return token + "-updated"
+        }
         private var latest: FeedbackReport?
         var lastReport: FeedbackReport? {
             lock.lock()
@@ -233,6 +243,7 @@ final class FeedbackPanelTests: XCTestCase {
             defer { lock.unlock() }
             submissions += 1
             latest = report
+            submittedToken = token
             guard let submittedIssue else { throw FeedbackClient.Failure(message: "Unexpected submit.") }
             return submittedIssue
         }
@@ -312,6 +323,55 @@ final class FeedbackPanelTests: XCTestCase {
         XCTAssertEqual(sent.screenshot, frames[0])
         XCTAssertEqual(sent.extraScreenshots, [frames[2], frames[3]])
         XCTAssertNil(sent.diagnostics)
+    }
+
+    @MainActor
+    func testPrivateVideoRemovalRotatesDraftTokenAndPreservesTextAndDiagnosticsOptOut() throws {
+        let app = PlayerApp()
+        _ = NSApplication.shared
+        app.window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        defer { app.window.orderOut(nil) }
+        let video = FeedbackVideo(kind: "mov", size: 128, digest: Array(repeating: 1, count: 32))
+        let report = FeedbackReport(text: "Existing", kind: .bug, reporterName: "",
+                                    meta: .init(version: "1", build: "1", source: "test", os: "macOS",
+                                                osVersion: "14", arch: "arm64", channel: "preview"),
+                                    diagnostics: nil, screenshot: nil, video: video)
+        let form = FeedbackForm(privacy: "Video is private.", reporterName: "",
+                                draft: .init(token: "draft", report: report, message: "Retry"))
+        let service = MockFeedbackService()
+        let url = try XCTUnwrap(URL(string: "https://example.org/issues/17"))
+        service.submittedIssue = FeedbackIssue(issueNumber: 17, issueUrl: url)
+        let panel = FeedbackPanel(app: app, service: service, form: form)
+        defer { panel.window.orderOut(nil) }
+        func waitForControls() {
+            let deadline = Date().addingTimeInterval(5)
+            while !panel.sendButton.isEnabled && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertTrue(panel.sendButton.isEnabled)
+        }
+        XCTAssertTrue(panel.videoButton.title.contains("MOV"))
+        service.videoFailure = FeedbackClient.Failure(message: "Stale draft")
+        panel.videoButton.performClick(nil)
+        waitForControls()
+        XCTAssertNotNil(panel.video)
+        service.videoFailure = nil
+        panel.videoButton.performClick(nil)
+        waitForControls()
+        XCTAssertNil(panel.video)
+        panel.changeVideo(URL(fileURLWithPath: "private-title.mov"))
+        waitForControls()
+        XCTAssertEqual(panel.video?.kind, "mov")
+        XCTAssertFalse(panel.videoButton.title.contains("private-title"))
+        panel.videoButton.performClick(nil)
+        waitForControls()
+        panel.sendButton.performClick(nil)
+        waitForControls()
+        XCTAssertEqual(service.submittedToken, "draft-updated-updated")
+        XCTAssertNil(service.lastReport?.video)
+        XCTAssertNil(service.lastReport?.diagnostics)
+        XCTAssertEqual(service.lastReport?.text, "Existing")
     }
 
     @MainActor

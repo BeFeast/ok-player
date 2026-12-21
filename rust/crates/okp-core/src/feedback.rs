@@ -1,6 +1,7 @@
 //! Anonymous tester feedback using pomoi's app-scoped multipart API.
 pub mod gallery;
 mod history;
+mod video;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use history::{Grant, WireReceipt};
 pub use history::{Progress, Stage};
@@ -12,6 +13,7 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+pub use video::Video;
 
 const ENDPOINT: &str = "https://pomoi.co/api/feedback/ok-player";
 const ISSUE_BASE: &str = "https://git.oklabs.uk/BeFeast/ok-player/issues/";
@@ -20,7 +22,7 @@ const MAX_SCREENSHOT: usize = 8 * 1024 * 1024;
 const MAX_STATE: u64 = 56 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-pub const PRIVACY: &str = "Your description, app and OS details are public in the issue tracker. All screenshots appear in one public PNG. Name, installation ID and diagnostics stay private.";
+pub const PRIVACY: &str = "Your description, app and OS details are public in the issue tracker. All screenshots appear in one public PNG. Name, installation ID, diagnostics and video stay private. Video may contain audio and metadata. Attaching it does not authorize analysis.";
 const UNCERTAIN: &str =
     "Delivery could not be confirmed. Check the OK Player issue tracker before retrying.";
 const LOCAL_ERROR: &str = "Could not save or read feedback on this device.";
@@ -78,6 +80,8 @@ pub struct Report {
     pub screenshot: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_screenshots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<Video>,
 }
 
 impl Report {
@@ -131,6 +135,8 @@ struct State {
     // The PNG encoder can change between an offline attempt and the next app version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upload_png: Option<gallery::Upload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    video_id: Option<Uuid>,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -219,7 +225,10 @@ impl Outbox {
         state.report_id = None;
         state.upload_png = None;
         state.draft = None;
-        self.save(&state)
+        let video_id = state.video_id.take();
+        self.save(&state)?;
+        self.remove_video(video_id);
+        Ok(())
     }
 
     pub fn submit(&self, token: Option<Uuid>, report: Report) -> Result<Receipt, SendFailure> {
@@ -289,20 +298,31 @@ impl Outbox {
             install_id,
             report_id,
         );
+        self.recover_videos(&state)?;
+        let previous = state.video_id;
+        let video = self.stage_video(&state, &report)?;
+        state.video_id = video.as_ref().map(|(id, _)| *id);
         let token = Uuid::new_v4();
         state.draft = Some(Draft {
             token,
             report,
             message: UNCERTAIN.into(),
         });
-        self.save(&state)?;
-        match self.post(&boundary, &body) {
+        if let Err(e) = self.save(&state) {
+            drop(video);
+            self.remove_video(state.video_id);
+            return Err(e.into());
+        }
+        self.remove_video(previous);
+        match self.post(&boundary, &body, video.map(|(_, file)| file)) {
             Ok(response) => {
                 let receipt = state.remember(response, report_id);
                 state.report_id = None;
                 state.upload_png = None;
                 state.draft = None;
+                let video_id = state.video_id.take();
                 self.save(&state).map_err(|_| "The issue was created. Local cleanup failed. Check the issue tracker before retrying.")?;
+                self.remove_video(video_id);
                 Ok(receipt)
             }
             Err(message) => {
@@ -330,6 +350,9 @@ impl Outbox {
                     return Err(LOCAL_ERROR);
                 }
                 let mut state: State = serde_json::from_slice(&bytes).map_err(|_| LOCAL_ERROR)?;
+                if let Some(video) = state.draft.as_mut().and_then(|d| d.report.video.as_mut()) {
+                    video.source = None;
+                }
                 state.prune_history();
                 Ok(state)
             }
@@ -375,16 +398,31 @@ impl Outbox {
         ureq::Agent::new_with_config(config.build())
     }
 
-    fn post(&self, boundary: &str, body: &[u8]) -> Result<WireReceipt, &'static str> {
-        let response = self
-            .agent(Duration::from_secs(45))
+    fn post(
+        &self,
+        boundary: &str,
+        body: &[u8],
+        video: Option<File>,
+    ) -> Result<WireReceipt, &'static str> {
+        let request = self
+            .agent(Duration::from_secs(if video.is_some() { 240 } else { 45 }))
             .post(&self.endpoint)
             .header(
                 "Content-Type",
                 format!("multipart/form-data; boundary={boundary}"),
-            )
-            .send(body)
-            .map_err(|_| UNCERTAIN)?;
+            );
+        let response = if let Some(file) = video {
+            let end = format!("\r\n--{boundary}--\r\n");
+            let len =
+                (body.len() + end.len()) as u64 + file.metadata().map_err(|_| LOCAL_ERROR)?.len();
+            let mut reader = body.chain(file).chain(end.as_bytes());
+            request
+                .header("Content-Length", len.to_string())
+                .send(ureq::SendBody::from_reader(&mut reader))
+        } else {
+            request.send(body)
+        }
+        .map_err(|_| UNCERTAIN)?;
         match response.status().as_u16() {
             201 => {
                 let mut bytes = Vec::new();
@@ -480,7 +518,12 @@ fn multipart(
     if let Some(log) = log {
         part("log", Some(("log.txt", "text/plain")), log);
     }
-    write!(bytes, "--{boundary}--\r\n").expect("Vec write");
+    if let Some(video) = &report.video {
+        let (name, mime) = video.part();
+        write!(bytes, "--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n").expect("Vec write");
+    } else {
+        write!(bytes, "--{boundary}--\r\n").expect("Vec write");
+    }
     (boundary, bytes)
 }
 
@@ -515,6 +558,7 @@ mod tests {
                 height: 580,
             }),
             extra_screenshots: vec![],
+            video: None,
             screenshot: Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ0sAAAAASUVORK5CYII=".into()),
         }
     }
@@ -633,6 +677,144 @@ mod tests {
             .set_len(MAX_SCREENSHOT as u64 + 1)
             .unwrap();
         assert!(gallery::import_screenshot(&path).is_err());
+    }
+
+    #[test]
+    fn video_retries_the_selected_recording_without_exposing_its_path() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-meeting.mp4");
+        let bytes = b"\0\0\0\x14ftypisom\0\0\0\x01mp42recording";
+        fs::write(&path, bytes).unwrap();
+        let mut input = serde_json::to_value(report()).unwrap();
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        input["video"] =
+            serde_json::json!({"kind":"mp4","source":path,"size":bytes.len(),"digest":digest});
+        let (port, requests, worker) = fixture(vec![
+            ("503 Service Unavailable", "{}"),
+            ("201 Created", PRIVATE_RECEIPT),
+        ]);
+        let outbox = Outbox::loopback(dir.path(), port);
+        let error = outbox
+            .submit(None, serde_json::from_value(input).unwrap())
+            .err()
+            .unwrap();
+        let (headers, body) = requests.recv().unwrap();
+        assert_eq!(field(&headers, &body, "video"), bytes);
+        let raw = String::from_utf8_lossy(&body);
+        assert!(raw.contains("filename=\"video.mp4\"\r\nContent-Type: video/mp4"));
+        assert!(!raw.contains("private-meeting") && !raw.contains("digest"));
+        let form = serde_json::to_string(&outbox.form().unwrap()).unwrap();
+        let state = fs::read_to_string(&outbox.path).unwrap();
+        for data in [&form, &state] {
+            assert!(!data.contains("private-meeting") && !data.contains("recording"));
+        }
+        fs::remove_file(&path).unwrap();
+        let reopened = Outbox::loopback(dir.path(), port);
+        let draft = reopened.form().unwrap().draft.unwrap();
+        reopened.submit(error.token, draft.report).unwrap();
+        let (headers2, body2) = requests.recv().unwrap();
+        assert_eq!(field(&headers2, &body2, "video"), bytes);
+        assert_eq!(
+            field(&headers2, &body2, "report_id"),
+            field(&headers, &body, "report_id")
+        );
+        assert!(reopened.form().unwrap().draft.is_none());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn video_checks_selection_and_durable_copy_before_posting() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("private.mov");
+        let original = b"\0\0\0\x14ftypqt  \0\0\0\x01qt  first";
+        fs::write(&source, original).unwrap();
+        let video = Video::select(&source).unwrap();
+        assert_eq!(video.part(), ("video.mov", "video/quicktime"));
+        let mut report = report();
+        report.video = Some(video);
+        let outbox = Outbox::loopback(dir.path(), 0);
+        fs::write(&source, b"\0\0\0\x14ftypqt  \0\0\0\x01qt  other").unwrap();
+        assert!(
+            outbox
+                .submit(None, report.clone())
+                .err()
+                .unwrap()
+                .token
+                .is_none()
+        );
+        assert!(outbox.form().unwrap().draft.is_none());
+        fs::write(&source, original).unwrap();
+        let orphan = outbox.recording(Uuid::new_v4());
+        fs::write(&orphan, original).unwrap();
+        let token = outbox
+            .submit(None, report.clone())
+            .err()
+            .unwrap()
+            .token
+            .unwrap();
+        assert!(!orphan.exists());
+        let state = outbox.read().unwrap();
+        let saved = outbox.recording(state.video_id.unwrap());
+        assert_eq!(fs::read(&saved).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(saved.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        fs::write(&saved, b"\0\0\0\x14ftypqt  \0\0\0\x01qt  other").unwrap();
+        assert!(
+            outbox
+                .submit(Some(token), report)
+                .err()
+                .unwrap()
+                .token
+                .is_none()
+        );
+        assert!(outbox.detach_video(Uuid::new_v4()).is_err());
+        assert!(saved.exists());
+        let next = outbox.detach_video(token).unwrap();
+        assert_ne!(token, next);
+        assert!(!saved.exists());
+        assert_eq!(outbox.read().unwrap().report_id, state.report_id);
+        let draft = outbox.form().unwrap().draft.unwrap();
+        assert!(draft.report.video.is_none());
+        assert!(draft.report.screenshot.is_some());
+        assert!(outbox.discard(token).is_err());
+        outbox.discard(next).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+
+    #[test]
+    fn video_rejects_wrong_type_size_and_links_and_cleans_up_on_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.WEBM");
+        fs::write(&path, b"some text, not a recording").unwrap();
+        assert!(Video::select(&path).is_err());
+        fs::write(&path, b"\x1a\x45\xdf\xa3current-video").unwrap();
+        let video = Video::select(&path).unwrap();
+        assert_eq!(video.part(), ("video.webm", "video/webm"));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.webm");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(Video::select(&link).is_err());
+        }
+        let outbox = Outbox::loopback(dir.path(), 0);
+        let mut report = report();
+        report.video = Some(video);
+        let token = outbox.submit(None, report).err().unwrap().token.unwrap();
+        let saved = outbox.recording(outbox.read().unwrap().video_id.unwrap());
+        outbox.discard(token).unwrap();
+        assert!(!saved.exists());
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(90_000_001)
+            .unwrap();
+        assert!(Video::select(&path).is_err());
     }
 
     type Request = (String, Vec<u8>);
@@ -1023,6 +1205,7 @@ mod tests {
         outbox
             .save(&State {
                 upload_png: None,
+                video_id: None,
                 history: Vec::new(),
                 install_id: Some(id),
                 report_id: Some(id),

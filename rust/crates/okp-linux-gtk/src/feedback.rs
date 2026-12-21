@@ -1,4 +1,5 @@
 mod gallery;
+mod video;
 use super::*;
 use okp_core::feedback::{
     Diagnostics, Kind, Metadata, Outbox, Playback, Progress, Report, SendFailure, Stage,
@@ -418,6 +419,8 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
     attachment.append(&gallery.choose);
     controls.append(&attachment);
     controls.append(&gallery.row);
+    let video = video::VideoButton::new(form.draft.as_ref().and_then(|d| d.report.video.clone()));
+    controls.append(&video.button);
     controls.append(&label(form.privacy));
 
     let status = label("");
@@ -468,9 +471,23 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
     let owner = parent.downgrade();
     if !invalid_gallery {
         gallery.connect_picker(&window, &status, &send);
+        let (token, outbox) = (token.clone(), outbox.clone());
+        video.connect(&window, &controls, &status, &send, &discard, move || {
+            let (token, outbox) = (token.clone(), outbox.clone());
+            async move {
+                if let Some(id) = token.get() {
+                    let next = gtk::gio::spawn_blocking(move || outbox.detach_video(id))
+                        .await
+                        .map_err(|_| "Could not update the draft.")??;
+                    token.set(Some(next));
+                }
+                Ok(())
+            }
+        });
     } else {
         attachment.set_sensitive(false);
         gallery.row.set_sensitive(false);
+        video.button.set_sensitive(false);
     }
     gallery.capture.connect_clicked({
         let status = status.clone();
@@ -560,6 +577,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
                 }),
                 screenshot,
                 extra_screenshots,
+                video: video.selection(),
             };
             let (outbox, reload_outbox, previous) = (outbox.clone(), outbox.clone(), token.get());
             let (busy, status, link, token, controls, my_feedback) = (
