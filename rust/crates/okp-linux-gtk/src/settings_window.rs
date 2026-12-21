@@ -1761,7 +1761,7 @@ fn settings_geometry_snapshot(
     }
 
     let root = window.clone().upcast::<gtk::Widget>();
-    let planes = SETTINGS_GEOMETRY_PROBES
+    let mut planes: Vec<geometry::Plane> = SETTINGS_GEOMETRY_PROBES
         .iter()
         .filter_map(|(name, css_class)| {
             let widget = descendant_with_css_class(&root, css_class)?;
@@ -1778,6 +1778,7 @@ fn settings_geometry_snapshot(
             ))
         })
         .collect();
+    planes.extend(settings_rail_search_planes(&root, window));
 
     Some(settings_geometry::SettingsGeometry {
         page: stack
@@ -1789,6 +1790,63 @@ fn settings_geometry_snapshot(
         content_overflow: settings_content_overflow(stack),
         planes,
     })
+}
+
+/// The rail search entry and the two nodes inside it whose spacing #751 set (#753): the
+/// leading magnifier and where the query begins. The query plane starts at the text's
+/// cursor position 0 rather than at the GtkText border box, because the 2 px that close the
+/// gap to the Windows 8 are the text node's own padding and live inside that box.
+fn settings_rail_search_planes(root: &gtk::Widget, window: &gtk::Window) -> Vec<geometry::Plane> {
+    let Some(entry) = descendant_with_css_class(root, "okp-settings-search") else {
+        return Vec::new();
+    };
+    let plane = |name: &'static str, widget: &gtk::Widget, left: Option<f32>| {
+        let bounds = widget.compute_bounds(window)?;
+        let x = left.unwrap_or(bounds.x());
+        let right = bounds.x() + bounds.width();
+        Some(geometry::Plane::new(
+            name,
+            geometry::Rect::new(
+                x.into(),
+                bounds.y().into(),
+                f64::from((right - x).max(0.0)),
+                bounds.height().into(),
+            ),
+            widget.can_target(),
+        ))
+    };
+    let mut planes: Vec<geometry::Plane> =
+        plane(settings_geometry::RAIL_SEARCH_PLANE, entry.upcast_ref(), None)
+            .into_iter()
+            .collect();
+    let mut icon_seen = false;
+    let mut child = entry.first_child();
+    while let Some(current) = child {
+        child = current.next_sibling();
+        if !icon_seen && current.is_visible() && current.css_name() == "image" {
+            icon_seen = true;
+            planes.extend(plane(
+                settings_geometry::RAIL_SEARCH_ICON_PLANE,
+                &current,
+                None,
+            ));
+        } else if let Some(text) = current.downcast_ref::<gtk::Text>() {
+            // Cursor extents are in the text's own coordinates, which start at its content
+            // box, so the point is mapped rather than added to the border box's origin.
+            let (cursor, _) = text.compute_cursor_extents(0);
+            let start = text
+                .compute_point(window, &gtk::graphene::Point::new(cursor.x(), cursor.y()))
+                .map(|point| point.x());
+            if start.is_some() {
+                planes.extend(plane(
+                    settings_geometry::RAIL_SEARCH_QUERY_PLANE,
+                    &current,
+                    start,
+                ));
+            }
+        }
+    }
+    planes
 }
 
 /// How much of the visible page is out of view. Zero is the whole promise of #711: the

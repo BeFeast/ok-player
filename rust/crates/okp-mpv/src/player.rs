@@ -2131,6 +2131,26 @@ impl Mpv {
         self.loadfile_command_entry(&args)
     }
 
+    /// Queue a local `loadfile` without waiting for libmpv's core thread.
+    /// Used on the UI thread during startup and interactive opens so a busy
+    /// core cannot block the GTK main loop or delay MPRIS status updates (#1162).
+    ///
+    /// Returns the lowest playlist entry id the queued entry can receive (libmpv
+    /// allocates ids in increasing order), so [`EntryEvent::playlist_entry_id`]
+    /// values below it belong to superseded sources (#769). `None` without an
+    /// event pump.
+    pub fn load_file_async(&self, path: &Path) -> Result<Option<i64>, MpvError> {
+        if let Some(pump) = self.pump.as_ref() {
+            pump.begin_media_load();
+        }
+        let command = CString::new("loadfile")?;
+        let path = path_to_cstring(path)?;
+        let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
+
+        check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), 0, args.as_ptr()) })?;
+        Ok(self.pump.as_ref().map(EventPump::reserve_next_entry))
+    }
+
     pub fn load_url(&self, url: &str) -> Result<(), MpvError> {
         self.load_url_with_ytdl_format(url, None)
     }
@@ -2181,13 +2201,17 @@ impl Mpv {
         // only in that case.
         let entry = unsafe { node_map_int64(&result, "playlist_entry_id") };
         unsafe { ffi::mpv_free_node_contents(&mut result) };
-        Ok(entry.filter(|id| *id > 0).or_else(|| {
+        let entry = entry.filter(|id| *id > 0).or_else(|| {
             self.reader()
                 .get_i64("playlist/0/id")
                 .ok()
                 .flatten()
                 .filter(|id| *id > 0)
-        }))
+        });
+        if let (Some(pump), Some(id)) = (self.pump.as_ref(), entry) {
+            pump.note_entry(id);
+        }
+        Ok(entry)
     }
 
     pub fn add_subtitle_file(&self, path: &Path) -> Result<(), MpvError> {
@@ -2623,7 +2647,9 @@ impl Mpv {
         )
     }
 
-    /// Move subtitles without waiting for the core while the host lays out its controls.
+    /// Move subtitles without waiting for libmpv's core thread.
+    /// Used on the UI thread (including in the state poll before MPRIS updates)
+    /// so a busy core cannot stall the window or delay MPRIS status updates (#1162).
     pub fn set_subtitle_position_async(&self, position: f64) -> Result<(), MpvError> {
         self.set_double_async("sub-pos", position.clamp(0.0, 100.0))
     }
@@ -6090,6 +6116,130 @@ mod tests {
             clamped.is_some_and(|pos| (pos - 100.0).abs() < 0.01),
             "expected out-of-range subtitle position to clamp to 100.0, got {clamped:?}"
         );
+    }
+
+    #[test]
+    fn load_file_async_loads_local_fixture_and_rejects_nul_path() {
+        let root = unique_temp_dir("okp-mpv-load-file-async");
+        let media = root.path().join("movie.ppm");
+        write_codec_neutral_media_fixture(&media);
+
+        let options = [
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options)
+            .expect("libmpv must be loadable for async load test");
+        mpv.start_event_pump_without_audio_devices();
+
+        // Negative control: a path containing an interior NUL is rejected synchronously.
+        assert!(
+            mpv.load_file_async(Path::new("bad\0clip.mkv")).is_err(),
+            "interior NUL path must fail validation"
+        );
+
+        mpv.load_file_async(&media)
+            .expect("async loadfile should queue for a valid local path");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_file_loaded = false;
+        while Instant::now() < deadline {
+            for event in mpv.take_lifecycle_events() {
+                if matches!(event, MpvEvent::FileLoaded { .. }) {
+                    saw_file_loaded = true;
+                }
+            }
+            if saw_file_loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_file_loaded,
+            "expected FileLoaded event after load_file_async"
+        );
+    }
+
+    #[test]
+    fn load_file_async_reserves_entry_ids_below_the_ids_libmpv_assigns() {
+        let root = unique_temp_dir("okp-mpv-load-file-async-entry");
+        let clip_a = root.path().join("a.avi");
+        let clip_b = root.path().join("b.avi");
+        write_codec_neutral_media_fixture(&clip_a);
+        write_codec_neutral_media_fixture(&clip_b);
+
+        let options = [
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options)
+            .expect("libmpv must be loadable for async entry test");
+        mpv.start_event_pump_without_audio_devices();
+
+        let wait_for = |mpv: &Mpv, what: &str, mut done: Box<dyn FnMut(&EntryEvent) -> bool>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if mpv
+                    .take_lifecycle_events_with_entries()
+                    .iter()
+                    .any(&mut done)
+                {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let entry_a = mpv
+            .load_file_entry(&clip_a)
+            .expect("load_file_entry for clip A should succeed")
+            .expect("libmpv should assign a playlist_entry_id for clip A");
+        wait_for(
+            &mpv,
+            "clip A to load",
+            Box::new(move |e| {
+                matches!(e.event, MpvEvent::FileLoaded { .. })
+                    && e.playlist_entry_id == Some(entry_a)
+            }),
+        );
+
+        // The queued load never waits for libmpv, and its reservation is above
+        // every earlier entry, so A's events compare as superseded (#769, #1162).
+        let reserved_b = mpv
+            .load_file_async(&clip_b)
+            .expect("async load should queue")
+            .expect("a pumped engine reserves an entry id");
+        assert!(entry_a < reserved_b, "{entry_a} < {reserved_b}");
+        let loaded_b = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&loaded_b);
+        wait_for(
+            &mpv,
+            "clip B to load",
+            Box::new(move |e| {
+                if matches!(e.event, MpvEvent::FileLoaded { .. })
+                    && e.playlist_entry_id != Some(entry_a)
+                {
+                    seen.set(e.playlist_entry_id);
+                    return true;
+                }
+                false
+            }),
+        );
+        let loaded_b = loaded_b.get().expect("libmpv reports B's entry id");
+        assert!(
+            loaded_b >= reserved_b,
+            "reservation {reserved_b} must not exceed the id libmpv assigned ({loaded_b})"
+        );
+
+        // The pump learned B's id from StartFile: the next reservation is above it.
+        let reserved_c = mpv
+            .load_file_async(&clip_a)
+            .expect("async load should queue")
+            .expect("a pumped engine reserves an entry id");
+        assert!(loaded_b < reserved_c, "{loaded_b} < {reserved_c}");
     }
 
     #[test]

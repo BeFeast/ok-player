@@ -12375,6 +12375,128 @@ fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
     });
 }
 
+#[test]
+fn startup_launch_transitions_mpris_from_stopped_to_playing_and_paused() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv");
+    assert!(
+        fixture.is_file(),
+        "integration media fixture must exist at {}",
+        fixture.display()
+    );
+
+    let options = [
+        ("vo".to_owned(), "null".to_owned()),
+        ("ao".to_owned(), "null".to_owned()),
+    ];
+    let mut mpv = Mpv::new_with_options("no", &options)
+        .expect("libmpv must be loadable for startup MPRIS test");
+    mpv.start_event_pump_without_audio_devices();
+
+    let state = Rc::new(RefCell::new(PlayerState {
+        mpv: Some(mpv),
+        ..PlayerState::default()
+    }));
+    let (mpris_controller, _commands, _signals) = create_mpris_controller();
+
+    // Negative control: before startup launch is released, MPRIS must report Stopped.
+    {
+        let state_ref = state.borrow();
+        let playback = state_ref.mpv.as_ref().map(Mpv::observed_playback_state);
+        update_mpris_snapshot(
+            &mpris_controller.snapshot,
+            &mpris_controller.signals,
+            &state_ref,
+            playback,
+        );
+    }
+    assert_eq!(
+        mpris_controller.snapshot.lock().unwrap().playback_status(),
+        "Stopped"
+    );
+
+    // Release a single-item startup launch through LaunchDelivery (window map + player ready).
+    let startup = LaunchRequest::Args(LaunchArgs {
+        items: vec![PlaylistItem::Local(fixture)],
+        ..LaunchArgs::default()
+    });
+    let delivery: LaunchDeliveryGate = Rc::new(RefCell::new(
+        launch_args::LaunchDelivery::with_startup(startup),
+    ));
+    mark_startup_window_mapped(&delivery, &state);
+    // Still Stopped before player readiness releases the launch.
+    assert!(!has_loaded_media(&state));
+
+    mark_startup_player_ready(&delivery, &state);
+    assert!(
+        has_loaded_media(&state),
+        "startup launch must populate current_file asynchronously without blocking"
+    );
+
+    // Wait for libmpv FileLoaded and verify MPRIS transitions to Playing.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_file_loaded = false;
+    while Instant::now() < deadline {
+        {
+            let state_ref = state.borrow();
+            let mpv = state_ref.mpv.as_ref().expect("mpv active");
+            for event in mpv.take_lifecycle_events() {
+                if matches!(event, okp_mpv::MpvEvent::FileLoaded { .. }) {
+                    saw_file_loaded = true;
+                }
+            }
+            let playback = Some(mpv.observed_playback_state());
+            update_mpris_snapshot(
+                &mpris_controller.snapshot,
+                &mpris_controller.signals,
+                &state_ref,
+                playback,
+            );
+        }
+        if saw_file_loaded
+            && mpris_controller.snapshot.lock().unwrap().playback_status() == "Playing"
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_file_loaded,
+        "startup launch must emit FileLoaded from libmpv"
+    );
+    assert_eq!(
+        mpris_controller.snapshot.lock().unwrap().playback_status(),
+        "Playing"
+    );
+
+    // Pause playback and verify MPRIS transitions to Paused.
+    set_playback_paused(&state, true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        {
+            let state_ref = state.borrow();
+            let playback = state_ref
+                .mpv
+                .as_ref()
+                .map(|mpv| mpv.observed_playback_state());
+            update_mpris_snapshot(
+                &mpris_controller.snapshot,
+                &mpris_controller.signals,
+                &state_ref,
+                playback,
+            );
+        }
+        if mpris_controller.snapshot.lock().unwrap().playback_status() == "Paused" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        mpris_controller.snapshot.lock().unwrap().playback_status(),
+        "Paused"
+    );
+}
+
 fn write_test_silence_wav(path: &Path) {
     let sample_rate: u32 = 8_000;
     let num_samples: u32 = sample_rate; // 1.0 second

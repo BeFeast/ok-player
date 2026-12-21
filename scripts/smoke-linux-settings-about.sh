@@ -91,7 +91,8 @@ if [[ "${1:-}" == "--inner" ]]; then
     echo "--- Settings geometry as last reported ---" >&2
     echo "window: $(field window w "$log")x$(field window h "$log") \
 work-area-h=$(field window work-area-h "$log") overflow=$(field window overflow "$log")" >&2
-    for part in rail-rule content-rule footer-action footer-links content-column; do
+    for part in rail-rule content-rule footer-action footer-links content-column \
+      rail-search rail-search-icon rail-search-query; do
       echo "$part: at $(field "$part" x "$log"),$(field "$part" y "$log") \
 size $(field "$part" w "$log")x$(field "$part" h "$log") center-y=$(field "$part" center-y "$log")" >&2
     done
@@ -243,7 +244,44 @@ size $(field "$part" w "$log")x$(field "$part" h "$log") center-y=$(field "$part
     exit 1
   }
 
-  # 4. The rules are painted where the record says they are. A rectangle can be reported
+  # 4. The rail's search entry keeps the Windows gap without growing (#751, #753). The gap is
+  #    the magnifier's right edge to where the query begins - the Windows 8px, not GTK's 6 -
+  #    and the entry stays its padding plus one content row. Both are checked together on
+  #    purpose: a horizontal margin on the icon also widens the gap, but GtkImage keeps its
+  #    request square, so the same margin is charged to the entry's height (34px with 2px).
+  #    Measured unrounded: the claim is 8 against 6, and a whole-pixel round would blur 7.
+  raw_field() {
+    awk -v part="$1" -v key="$2" '
+      index($0, "interaction: settings-geometry part=" part " ") == 1 {
+        for (i = 1; i <= NF; i++) { split($i, pair, "="); if (pair[1] == key) { value = pair[2] } }
+      }
+      END { print value }
+    ' "$3"
+  }
+  search_h="$(raw_field rail-search h "$OUT_DIR/app.log")"
+  icon_x="$(raw_field rail-search-icon x "$OUT_DIR/app.log")"
+  icon_w="$(raw_field rail-search-icon w "$OUT_DIR/app.log")"
+  query_x="$(raw_field rail-search-query x "$OUT_DIR/app.log")"
+  for value in search_h icon_x icon_w query_x; do
+    [[ -n "${!value}" ]] || {
+      echo "the Settings window published no $value for the rail search" >&2
+      dump_settings_state "$OUT_DIR/app.log"
+      exit 1
+    }
+  done
+  search_gap="$(awk -v q="$query_x" -v x="$icon_x" -v w="$icon_w" 'BEGIN { printf "%.1f", q - (x + w) }')"
+  awk -v gap="$search_gap" 'BEGIN { exit !(gap >= 7.5 && gap <= 8.5) }' || {
+    echo "the rail search query starts ${search_gap}px after its magnifier, not 8px" >&2
+    dump_settings_state "$OUT_DIR/app.log"
+    exit 1
+  }
+  awk -v h="$search_h" 'BEGIN { exit !(h >= 31.5 && h <= 32.5) }' || {
+    echo "the rail search entry is ${search_h}px tall, not its 32px padding-plus-row" >&2
+    dump_settings_state "$OUT_DIR/app.log"
+    exit 1
+  }
+
+  # 5. The rules are painted where the record says they are. A rectangle can be reported
   #    for a widget that draws nothing, so read the captured window back.
   info="$(xwininfo -id "$settings_id")"
   win_x="$(awk '/Absolute upper-left X:/ { print $4; exit }' <<<"$info")"
@@ -277,7 +315,7 @@ size $(field "$part" w "$log")x$(field "$part" h "$log") center-y=$(field "$part
   assert_painted_rule content_rule "$content_rule_x" \
     "$(field content-rule w "$OUT_DIR/app.log")" "$content_rule_y" || exit 1
 
-  # 5. A size the reader chose outranks a size a page wants. Resize the window by hand and
+  # 6. A size the reader chose outranks a size a page wants. Resize the window by hand and
   #    then page to a surface long enough to want the whole work area: the height must not
   #    move, because automatic sizing ends for the session the moment someone else sizes it.
   #    This is checked while the window is still shorter than that page wants, since a window
@@ -336,6 +374,8 @@ size $(field "$part" w "$log")x$(field "$part" h "$log") center-y=$(field "$part
     "rule_baseline_offset=${rule_offset}" \
     "footer_center_offset=${center_offset}" \
     "footer_left_offset=${left_offset}" \
+    "rail_search_gap=${search_gap}" \
+    "rail_search_height=${search_h}" \
     "hand_resize=${RESIZE}" \
     "hand_sized_height_kept=${paged_h}" \
     "hand_sized_page=${paged_page}" \

@@ -433,7 +433,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         }
         load_new_source(&state, |mpv| match path.to_str() {
             Some(target) => mpv.load_with_file_options(target, &options),
-            None => mpv.load_file_entry(&path),
+            None => mpv.load_file_async(&path),
         })
     };
     let entry = match result {
@@ -488,7 +488,7 @@ pub(crate) fn load_media_path_internal(
 
     let result = {
         let state = state.borrow();
-        load_new_source(&state, |mpv| mpv.load_file_entry(&path))
+        load_new_source(&state, |mpv| mpv.load_file_async(&path))
     };
 
     match result {
@@ -695,7 +695,7 @@ fn load_media_path_source(
             (Some(seconds), Some(target)) => {
                 mpv.load_with_file_options(target, &[("start", format!("{seconds:.3}"))])
             }
-            _ => mpv.load_file_entry(&path),
+            _ => mpv.load_file_async(&path),
         })
     };
 
@@ -1638,7 +1638,7 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         let Some(mpv) = state.mpv.as_ref() else {
             return false;
         };
-        let entry = match mpv.load_file_entry(&path) {
+        let entry = match mpv.load_file_async(&path) {
             Ok(entry) => entry,
             Err(error) => {
                 eprintln!("Failed to repeat '{}': {error}", path.display());

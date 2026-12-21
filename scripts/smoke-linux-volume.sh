@@ -58,13 +58,19 @@ STATE="$5"
 SHOT="$6"
 
 export GDK_BACKEND=x11
+export GDK_DEBUG=no-portals
 export GSK_RENDERER=cairo
+export GIO_USE_PORTALS=0
+export GIO_USE_VFS=local
 export GTK_USE_PORTAL=0
+export GTK_A11Y=none
 export NO_AT_BRIDGE=1
 export XDG_SESSION_TYPE=x11
 export XDG_CURRENT_DESKTOP=XFCE
 export XDG_CONFIG_HOME="$OUT_DIR/config"
 export XDG_STATE_HOME="$OUT_DIR/state"
+export XDG_RUNTIME_DIR="$OUT_DIR/runtime"
+mkdir -m 0700 -p "$XDG_RUNTIME_DIR"
 export OKP_PLAYBACK_FRAME_PREVIEW="$BACKGROUND"
 export OKP_VOLUME_PREVIEW="$STATE"
 export OKP_FIXED_VIEWPORT_SMOKE=1
@@ -88,6 +94,8 @@ stop_process() {
 
 xfwm4 --sm-client-disable >/dev/null 2>&1 &
 wm_pid=$!
+# Let xfwm4 take ownership of the display before GTK maps the player.
+sleep 1
 "$BINARY" "$FIXTURE" &
 app_pid=$!
 
@@ -103,9 +111,28 @@ if [[ -z "$window_id" ]]; then
 fi
 
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
-sleep 1
-xdotool key --window "$window_id" --clearmodifiers space
-sleep 1
+# The window is mapped before the movie and its controls are ready. In a
+# busy Xvfb session sending Space at map time can leave the fixture running.
+wait_for_playback() {
+  local status="$1" observed=""
+  for _ in {1..150}; do
+    observed="$(gdbus call --session \
+      --dest org.mpris.MediaPlayer2.okplayer \
+      --object-path /org/mpris/MediaPlayer2 \
+      --method org.freedesktop.DBus.Properties.Get \
+      org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null || true)"
+    if [[ "$observed" == "(<'$status'>,)" ]]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "Expected $status from MPRIS, got $observed" >&2
+  return 1
+}
+wait_for_playback Playing
+xdotool windowfocus "$window_id" >/dev/null 2>&1 || true
+xdotool key --clearmodifiers space
+wait_for_playback Paused
 
 geometry="$(xwininfo -id "$window_id")"
 width="$(awk '/Width:/ { print $2; exit }' <<<"$geometry")"
@@ -161,13 +188,19 @@ SETTINGS="$OUT_DIR/config/ok-player/settings.json"
 REPORT="$OUT_DIR/interaction-results.txt"
 
 export GDK_BACKEND=x11
+export GDK_DEBUG=no-portals
 export GSK_RENDERER=cairo
+export GIO_USE_PORTALS=0
+export GIO_USE_VFS=local
 export GTK_USE_PORTAL=0
+export GTK_A11Y=none
 export NO_AT_BRIDGE=1
 export XDG_SESSION_TYPE=x11
 export XDG_CURRENT_DESKTOP=XFCE
 export XDG_CONFIG_HOME="$OUT_DIR/config"
 export XDG_STATE_HOME="$OUT_DIR/state"
+export XDG_RUNTIME_DIR="$OUT_DIR/runtime"
+mkdir -m 0700 -p "$XDG_RUNTIME_DIR"
 export OKP_PLAYBACK_FRAME_PREVIEW=light
 export OKP_DEBUG_INTERACTIONS=1
 export OKP_FIXED_VIEWPORT_SMOKE=1
@@ -197,6 +230,8 @@ stop_process() {
 
 xfwm4 --sm-client-disable >/dev/null 2>&1 &
 wm_pid=$!
+# Let xfwm4 take ownership of the display before GTK maps the player.
+sleep 1
 "$BINARY" "$FIXTURE" &
 app_pid=$!
 
@@ -212,9 +247,28 @@ if [[ -z "$window_id" ]]; then
 fi
 
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
-sleep 1
-xdotool key --window "$window_id" --clearmodifiers space
-sleep 1
+# The window is mapped before the movie and its controls are ready. In a
+# busy Xvfb session sending Space at map time can leave the fixture running.
+wait_for_playback() {
+  local status="$1" observed=""
+  for _ in {1..150}; do
+    observed="$(gdbus call --session \
+      --dest org.mpris.MediaPlayer2.okplayer \
+      --object-path /org/mpris/MediaPlayer2 \
+      --method org.freedesktop.DBus.Properties.Get \
+      org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null || true)"
+    if [[ "$observed" == "(<'$status'>,)" ]]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "Expected $status from MPRIS, got $observed" >&2
+  return 1
+}
+wait_for_playback Playing
+xdotool windowfocus "$window_id" >/dev/null 2>&1 || true
+xdotool key --clearmodifiers space
+wait_for_playback Paused
 
 geometry="$(xwininfo -id "$window_id")"
 width="$(awk '/Width:/ { print $2; exit }' <<<"$geometry")"

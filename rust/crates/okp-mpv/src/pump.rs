@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -183,6 +183,10 @@ struct PumpShared {
     decoder_warning_reported: AtomicBool,
     auto_load_external_subtitles: Arc<AtomicBool>,
     software_rotation: Arc<SoftwareRotation>,
+    /// The highest playlist entry id known or reserved for this engine. libmpv
+    /// allocates entry ids in increasing order, so the next queued load gets at
+    /// least `entry_floor + 1` (#769, #1162).
+    entry_floor: AtomicI64,
 }
 
 pub(crate) struct EventPump {
@@ -245,6 +249,7 @@ impl EventPump {
             decoder_warning_reported: AtomicBool::new(false),
             auto_load_external_subtitles,
             software_rotation,
+            entry_floor: AtomicI64::new(0),
         });
 
         for (name, format) in OBSERVED_PROPERTIES {
@@ -360,6 +365,19 @@ impl EventPump {
         }
         let snapshot = lock(&self.shared.snapshot);
         snapshot.media_info_entry.zip(snapshot.media_info.clone())
+    }
+
+    /// Record a playlist entry id libmpv reported for this engine.
+    pub(crate) fn note_entry(&self, id: i64) {
+        self.shared.entry_floor.fetch_max(id, Ordering::AcqRel);
+    }
+
+    /// Reserve the lowest entry id a load queued now can receive: one above
+    /// every id known or reserved so far. libmpv only ever hands out larger ids,
+    /// so events of earlier entries compare below it (#769) while the queued
+    /// load never waits for libmpv's core thread (#1162).
+    pub(crate) fn reserve_next_entry(&self) -> i64 {
+        self.shared.entry_floor.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub(crate) fn begin_media_load(&self) {
@@ -615,6 +633,9 @@ fn drain_events(
                     unsafe { event.data.cast::<ffi::mpv_event_start_file>().as_ref() }
                 {
                     lifecycle.started = entry_id(start_file.playlist_entry_id);
+                    if let Some(id) = lifecycle.started {
+                        shared.entry_floor.fetch_max(id, Ordering::AcqRel);
+                    }
                 }
             }
             ffi::MPV_EVENT_FILE_LOADED => {
@@ -667,6 +688,9 @@ fn drain_events(
                 });
                 let ended_entry =
                     end_file.and_then(|end_file| entry_id(end_file.playlist_entry_id));
+                if let Some(id) = ended_entry {
+                    shared.entry_floor.fetch_max(id, Ordering::AcqRel);
+                }
                 if lifecycle.loaded == ended_entry {
                     lifecycle.loaded = None;
                     lock(&shared.snapshot).media_info_entry = None;

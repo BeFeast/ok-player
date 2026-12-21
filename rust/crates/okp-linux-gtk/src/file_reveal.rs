@@ -383,7 +383,7 @@ struct InFlightSlot(Arc<AtomicUsize>);
 impl InFlightSlot {
     fn acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
         counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
                 (live < MAX_IN_FLIGHT_REVEALS).then_some(live + 1)
             })
             .ok()
@@ -513,6 +513,18 @@ pub(crate) mod test_bus {
 
         /// A bus that can activate `name` by running `exec`.
         pub(crate) fn with_activatable(services: &[(&str, &str)]) -> Self {
+            // dbus-daemon resolves each client's uid to a user and drops the connection when the
+            // uid has no passwd entry, which zbus reports only as a BrokenPipe while connecting.
+            // That happens in a container run as a host uid (`docker run -u`) without the host's
+            // /etc/passwd and /etc/group mounted; say so instead of failing every bus test opaquely.
+            // SAFETY: getpwuid only reads the user database; the result is just checked for null.
+            let uid = unsafe { libc::getuid() };
+            assert!(
+                !unsafe { libc::getpwuid(uid) }.is_null(),
+                "uid {uid} has no passwd entry, so dbus-daemon will refuse the connection; \
+                 run the D-Bus tests as a known user (in a container, mount /etc/passwd and \
+                 /etc/group read-only)"
+            );
             let config = tempfile::tempdir().expect("private bus configuration directory");
             let services_dir = config.path().join("services");
             std::fs::create_dir(&services_dir).expect("private bus service directory");
