@@ -461,6 +461,9 @@ impl Jellyfin {
                         if let Some(profile) = self.viewing.playlist_profile(&policy) {
                             reply["playlistProfile"] = profile.into();
                         }
+                        if let Some(profile) = self.viewing.preference_profile() {
+                            reply["preferenceProfile"] = profile.into();
+                        }
                         if libraries {
                             reply["libraries"] = self.libraries.load(&policy);
                         }

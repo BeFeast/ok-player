@@ -89,27 +89,40 @@ private struct MusicGrid: View {
                                                  alignment: .top), count: layout.columns)
         let filtering = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let items = filtering ? page.entries.filter { $0.matchesMusicSearch(search) } : page.entries
+        // The title, search and order stay in place while the albums scroll.
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(page.node.title).font(.system(size: layout.split ? 26 : 32, weight: .bold))
+                    .tracking(-0.8).lineLimit(1).help(page.node.title)
+                if layout.gridWidth >= 380 {
+                    JellyfinFavoriteButton(navigator: library.navigator, item: page.node)
+                }
+                Spacer(minLength: 0)
+                if library.musicLoading {
+                    ProgressView().controlSize(.small).accessibilityLabel("Opening music")
+                }
+                Label("Albums", systemImage: "square.grid.2x2.fill")
+                    .font(.system(size: 14, weight: .medium)).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                    .fixedSize()
+                JellyfinLibrarySortPicker(library: library, page: page, compact: layout.gridWidth < 600)
+                if layout.gridWidth >= 520 { searchField.frame(width: 235) }
+            }
+            .padding(.top, 8).padding(.bottom, 12).padding(.horizontal, layout.inset)
+            if layout.gridWidth < 520 {
+                searchField.padding(.bottom, 12).padding(.horizontal, layout.inset)
+            }
+            albums(items: items, columns: columns, filtering: filtering)
+        }
+        .background(WindowDragBackground())
+        .background(layout.split ? PaletteRole.surface.swiftUI : PaletteRole.canvas.swiftUI)
+        .overlay(alignment: .trailing) {
+            if layout.split { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(width: 1) }
+        }
+    }
+
+    private func albums(items: [JellyfinNode], columns: [GridItem], filtering: Bool) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
-                HStack(spacing: 10) {
-                    Text(page.node.title).font(.system(size: layout.split ? 26 : 32, weight: .bold))
-                        .tracking(-0.8).lineLimit(1).help(page.node.title)
-                    if layout.gridWidth >= 380 {
-                        JellyfinFavoriteButton(navigator: library.navigator, item: page.node)
-                    }
-                    Spacer(minLength: 0)
-                    if library.musicLoading {
-                        ProgressView().controlSize(.small).accessibilityLabel("Opening music")
-                    }
-                    Label("Albums", systemImage: "square.grid.2x2.fill")
-                        .font(.system(size: 14, weight: .medium)).foregroundStyle(PaletteRole.textMuted.swiftUI)
-                        .fixedSize()
-                    if layout.gridWidth >= 520 { searchField.frame(width: 235) }
-                }
-                .padding(.top, 8).padding(.bottom, 12).padding(.horizontal, layout.inset)
-                if layout.gridWidth < 520 {
-                    searchField.padding(.bottom, 12).padding(.horizontal, layout.inset)
-                }
                 LazyVGrid(columns: columns, spacing: layout.split ? 16 : 20) {
                     ForEach(items) { node in
                         MusicTile(library: library, album: node, selected: selection == node.id,
@@ -142,11 +155,6 @@ private struct MusicGrid: View {
             .onChange(of: layout.columns) { _, _ in
                 if let selection { proxy.scrollTo(selection) }
             }
-        }
-        .background(WindowDragBackground())
-        .background(layout.split ? PaletteRole.surface.swiftUI : PaletteRole.canvas.swiftUI)
-        .overlay(alignment: .trailing) {
-            if layout.split { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(width: 1) }
         }
     }
 }
