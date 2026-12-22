@@ -3403,7 +3403,6 @@ mod folder_up_next_tests {
             open_selection_while_held(&state, &reader, vec![folder.path().to_path_buf()]);
         }
         wait_until_entered(&reader, 1);
-        // Time for a second read to show up, if there is one.
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
             reader.entered(),
