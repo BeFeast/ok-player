@@ -4661,7 +4661,7 @@ fn compact_mode_keeps_the_render_surface_and_restores_standard_chrome() {
         "COMPACT_DEFAULT_SHORT_EDGE",
         "COMPACT_MIN_SHORT_EDGE",
         "set_window_always_on_top(&self.window, true)",
-        ".set_visible(!compact && !self.window.is_fullscreen())",
+        "self.standard_chrome.set_visible(!compact)",
         "self.chrome.set_surface_suppressed(compact)",
         "close_current_media(&close_state, &close_toast)",
         "restore_compact_mode",
