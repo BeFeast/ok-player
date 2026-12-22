@@ -2,7 +2,8 @@
 //!
 //! This reuses the explicit-save downloader: the same isolated `yt-dlp` policy
 //! (`--no-cookies`, no browser profile, no configuration files) and the same
-//! public-on-demand checks. Only an M4A audio stream is requested, so nothing
+//! public-on-demand checks. A shell may add the YouTube cookies the user chose in
+//! Settings as a last step, as the replay cache does. Only an M4A audio stream is requested, so nothing
 //! has to be transcoded and the video frames never reach the disk.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,9 +15,9 @@ use okp_core::media_download::{
     DownloadContainer, DownloadJobId, DownloadPurpose, DownloadTarget, MediaDownloadEvent,
     MediaDownloadOutcome, MediaDownloadRequest,
 };
-use okp_core::youtube_access::YoutubeVideo;
+use okp_core::youtube_access::{ExternalCookies, YoutubeVideo};
 
-use crate::media_download::MediaDownloadJob;
+use crate::media_download::{MediaDownloadJob, youtube_cookie_args};
 
 /// The selector asks for an M4A audio stream only. A video without one is refused
 /// rather than transcoded.
@@ -36,6 +37,9 @@ const NO_M4A: &str = "This video has no M4A audio stream to send for transcripti
 pub struct TranscriptionAudioTools {
     pub yt_dlp: Option<PathBuf>,
     pub js_runtime: Vec<String>,
+    /// The user's YouTube cookies, used only when YouTube refuses the video without
+    /// them. `None` keeps the fetch cookie-free.
+    pub youtube_cookies: Option<ExternalCookies>,
 }
 
 impl TranscriptionAudioTools {
@@ -64,11 +68,12 @@ impl TranscriptionAudioTools {
         if cancel.load(Ordering::Acquire) {
             return Err(AUDIO_CANCELED);
         }
-        let job = MediaDownloadJob::start_with_js_runtime(
+        let job = MediaDownloadJob::start_with_access(
             DownloadJobId(1),
             request,
             executable,
             self.js_runtime.clone(),
+            youtube_cookie_args(self.youtube_cookies.as_ref()),
             Arc::new(|| {}),
         )
         .map_err(|_| FAILED)?;
@@ -143,6 +148,7 @@ done
 printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.m4a""#,
             )),
             js_runtime: Vec::new(),
+            youtube_cookies: None,
         };
         let audio = tools
             .fetch(PAGE, &staging, &AtomicBool::new(false))
@@ -173,6 +179,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.m4a""#,
 printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
             )),
             js_runtime: Vec::new(),
+            youtube_cookies: None,
         };
         assert_eq!(
             webm.fetch(PAGE, &staging, &AtomicBool::new(false)),
@@ -201,6 +208,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
         let tools = TranscriptionAudioTools {
             yt_dlp: Some(fake_yt_dlp(root.path(), "sleep 600")),
             js_runtime: Vec::new(),
+            youtube_cookies: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
