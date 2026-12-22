@@ -536,20 +536,17 @@ impl RawReader {
         })
     }
 
-    /// The display size of the video. A song's cover art is a video track to libmpv, but it is
-    /// no film: it neither sizes the window nor gives the song a resolution. `left_on_screen`
-    /// is what [`Self::size_on_screen`] last said about the file before this one.
+    /// The display size of the video. `left_on_screen` is what [`Self::size_on_screen`] last
+    /// said about the file before this one.
     pub(crate) fn video_dimensions(
         &self,
         left_on_screen: Option<VideoDimensions>,
     ) -> Result<Option<VideoDimensions>, MpvError> {
-        if self
-            .get_flag("current-tracks/video/albumart")?
-            .unwrap_or(false)
-        {
-            return Ok(None);
-        }
-        display_dimensions(|name| self.get_i64(name), left_on_screen)
+        video_track_dimensions(
+            self.get_flag("current-tracks/video/albumart")?,
+            |name| self.get_i64(name),
+            left_on_screen,
+        )
     }
 
     /// The size of the picture the renderer holds right now, whichever file it came from.
@@ -3470,6 +3467,25 @@ fn video_adjustment(value: f64) -> f64 {
     }
 }
 
+/// The display size of the current video track, where `album_art` says whether it is a song's
+/// cover, or nothing when no video track is current.
+///
+/// A cover is a video track to libmpv, but it is no film: it neither sizes the window nor gives
+/// the song a resolution. A file that ends at once can be gone before its events are read. Its
+/// track is no longer current then, but the renderer still holds its picture, and whether that
+/// was a cover can no longer be told: only a picture entering the filters counts.
+fn video_track_dimensions<E>(
+    album_art: Option<bool>,
+    read: impl Fn(&str) -> Result<Option<i64>, E>,
+    left_on_screen: Option<VideoDimensions>,
+) -> Result<Option<VideoDimensions>, E> {
+    match album_art {
+        Some(true) => Ok(None),
+        Some(false) => display_dimensions(read, left_on_screen),
+        None => rotated_size(&read, FILTER_INPUT_SIZE),
+    }
+}
+
 /// The display size of the image delivered to the renderer, from mpv's
 /// properties as `read` reports them.
 ///
@@ -4002,6 +4018,47 @@ mod tests {
             );
         }
         assert_eq!(display_dimensions(read_properties(&[]), None), Ok(None));
+    }
+
+    #[test]
+    fn a_cover_left_on_screen_by_an_ended_song_is_not_reported_as_video() {
+        let film = Some(VideoDimensions {
+            width: 1280,
+            height: 720,
+        });
+        // The song failed at once: its track is gone, its cover is still on the renderer.
+        let cover_left = [
+            ("dwidth", 600),
+            ("dheight", 600),
+            ("video-out-params/rotate", 0),
+        ];
+        assert_eq!(
+            video_track_dimensions(None, read_properties(&cover_left), film),
+            Ok(None)
+        );
+
+        let mut playing = cover_left.to_vec();
+        playing.extend([
+            ("video-params/dw", 600),
+            ("video-params/dh", 600),
+            ("video-params/rotate", 0),
+        ]);
+        let square = Some(VideoDimensions {
+            width: 600,
+            height: 600,
+        });
+        for (album_art, expected) in [
+            (Some(true), None),
+            (Some(false), square),
+            // A picture still being decoded is the open file's own.
+            (None, square),
+        ] {
+            assert_eq!(
+                video_track_dimensions(album_art, read_properties(&playing), film),
+                Ok(expected),
+                "{album_art:?}"
+            );
+        }
     }
 
     #[test]
@@ -5387,6 +5444,15 @@ mod tests {
             end_without_audio_output(&song, &[]),
             EndFileReason::Error(okp_core::playback_failure::MPV_ERROR_AO_INIT_FAILED)
         );
+        // A cover is not a watched picture, however late the song's events are read.
+        let cover = root.path().join("cover.ppm");
+        write_picture(&cover, 600, 600);
+        for _ in 0..12 {
+            assert_eq!(
+                end_without_audio_output(&song, &[("cover-art-files", &cover)]),
+                EndFileReason::Error(okp_core::playback_failure::MPV_ERROR_AO_INIT_FAILED)
+            );
+        }
     }
 
     /// Recording a source is local snapshot projection, not a reason to repeat
