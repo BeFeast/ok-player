@@ -5,6 +5,7 @@ use super::{Failure, Server, Visibility, field};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use uuid::Uuid;
 
@@ -27,15 +28,20 @@ impl FocusLease {
         item: Uuid,
         item_chapters: bool,
         verified_scenes: bool,
+        version: Option<Uuid>,
     ) -> Self {
         let source = Source {
             server,
             item,
+            version,
+            scenes: OnceLock::new(),
+            offline: AtomicBool::new(false),
             item_chapters,
             verified_scenes,
             cache: Mutex::default(),
         };
         sources().insert(location.to_owned(), Arc::new(source));
+        super::scout::wake();
         Self(location.to_owned())
     }
 }
@@ -43,12 +49,19 @@ impl FocusLease {
 impl Drop for FocusLease {
     fn drop(&mut self) {
         sources().remove(&self.0);
+        super::scout::wake();
     }
 }
 
 struct Source {
     server: Weak<Server>,
     item: Uuid,
+    // Present only for a stream. A page has nothing on screen yet.
+    version: Option<Uuid>,
+    // Filled once by the background worker. Empty when nothing can be known.
+    scenes: OnceLock<Option<Arc<super::scout::Scenes>>>,
+    // The recognizer could not be downloaded yet.
+    offline: AtomicBool,
     item_chapters: bool,
     verified_scenes: bool,
     cache: Mutex<Option<Arc<Details>>>,
@@ -73,6 +86,74 @@ struct Actor {
     movies: OnceLock<Vec<Value>>,
     #[serde(skip)]
     portrait: OnceLock<String>,
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+/// An open film whose people are not known yet.
+pub(super) struct Wanted {
+    pub(super) item: Uuid,
+    pub(super) version: Uuid,
+    source: Arc<Source>,
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+pub(super) fn wanted(server: &Arc<Server>) -> Option<Wanted> {
+    sources().values().find_map(|source| {
+        let version = source.version?;
+        (source.scenes.get().is_none() && source.server.ptr_eq(&Arc::downgrade(server))).then(
+            || Wanted {
+                item: source.item,
+                version,
+                source: source.clone(),
+            },
+        )
+    })
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+pub(super) fn prepared(wanted: &Wanted, scenes: Option<Arc<super::scout::Scenes>>) {
+    let _ = wanted.source.scenes.set(scenes);
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+pub(super) fn offline(wanted: &Wanted) {
+    wanted.source.offline.store(true, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+pub(super) fn watching() -> bool {
+    sources().values().any(|source| source.version.is_some())
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+pub(super) enum OnScreen {
+    Cast(Vec<usize>),
+    Preparing,
+    Offline,
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+/// Positions in the displayed cast, or why they are not known yet.
+pub(super) fn on_screen(location: &str, seconds: f64) -> Option<OnScreen> {
+    let source = sources().get(location)?.clone();
+    source.version?;
+    let Some(scenes) = source.scenes.get() else {
+        return Some(if source.offline.load(Ordering::Relaxed) {
+            OnScreen::Offline
+        } else {
+            OnScreen::Preparing
+        });
+    };
+    let details = source.cache.lock().ok()?.clone()?;
+    let people = scenes.as_ref()?.at(seconds);
+    let visible = details
+        .cast
+        .iter()
+        .enumerate()
+        .filter(|(_, actor)| actor.id.is_some_and(|id| people.contains(&id)))
+        .map(|(index, _)| index)
+        .collect();
+    Some(OnScreen::Cast(visible))
 }
 
 /// Worker only. `actor` indexes the displayed cast after filtering. Other
@@ -176,7 +257,7 @@ fn with_movie<T>(
     }
 }
 
-fn id(row: &Value) -> Option<Uuid> {
+pub(super) fn id(row: &Value) -> Option<Uuid> {
     Uuid::parse_str(row["Id"].as_str()?)
         .ok()
         .filter(|id| !id.is_nil())
@@ -195,7 +276,7 @@ impl Source {
                 ("ids", &self.item.simple().to_string()),
                 (
                     "fields",
-                    "People,Chapters,Tags,Genres,CustomRating,ProviderIds",
+                    "People,Chapters,Tags,Genres,CustomRating,ProviderIds,RemoteTrailers,Studios",
                 ),
                 ("enableImages", "false"),
                 ("enableUserData", "false"),
@@ -210,22 +291,7 @@ impl Source {
         if !policy.permits(row) {
             return Err(Failure::InvalidReply);
         }
-        let cast = row["People"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|person| person["Type"] == "Actor")
-            .filter_map(|person| {
-                Some(Actor {
-                    name: label(person, "Name")?,
-                    role: label(person, "Role"),
-                    id: id(person),
-                    movies: OnceLock::new(),
-                    portrait: OnceLock::new(),
-                })
-            })
-            .take(MAX_CAST)
-            .collect();
+        let cast = cast(row);
         Ok(Details {
             policy: Arc::downgrade(policy),
             title: label(row, "Name").ok_or(Failure::InvalidReply)?,
@@ -281,6 +347,31 @@ impl Source {
     }
 }
 
+fn cast(row: &Value) -> Vec<Actor> {
+    row["People"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|person| person["Type"] == "Actor")
+        .filter_map(|person| {
+            Some(Actor {
+                name: label(person, "Name")?,
+                role: label(person, "Role"),
+                id: id(person),
+                movies: OnceLock::new(),
+                portrait: OnceLock::new(),
+            })
+        })
+        .take(MAX_CAST)
+        .collect()
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+/// The displayed cast members whose portraits can be compared.
+pub(super) fn actors(row: &Value) -> Vec<Uuid> {
+    cast(row).into_iter().filter_map(|actor| actor.id).collect()
+}
+
 fn chapters(row: &Value) -> Vec<Value> {
     let mut markers: Vec<_> = row["Chapters"]
         .as_array()
@@ -326,8 +417,34 @@ fn summary(row: &Value) -> Value {
         }
     }
     let score = |key: &str, max: f64| row[key].as_f64().filter(|v| (0.0..=max).contains(v));
-    json!({"links":links,"certificate":label(row,"OfficialRating"),
+    let studios: Vec<_> = row["Studios"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|studio| label(studio, "Name"))
+        .take(3)
+        .collect();
+    json!({"links":links,"studios":studios,"trailers":trailers(row),"certificate":label(row,"OfficialRating"),
         "community":score("CommunityRating",10.),"critic":score("CriticRating",100.)})
+}
+
+/// Only plain YouTube videos, which the player opens itself. The address is
+/// rebuilt from the video ID, so nothing else in the metadata can be opened.
+fn trailers(row: &Value) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    row["RemoteTrailers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|trailer| {
+            let video = crate::youtube_access::youtube_video_id(trailer["Url"].as_str()?)?;
+            seen.insert(video.clone()).then(|| {
+                json!({"video":video,"name":label(trailer, "Name"),
+                    "url":format!("https://www.youtube.com/watch?v={video}")})
+            })
+        })
+        .take(8)
+        .collect()
 }
 
 fn crew(row: &Value) -> Vec<Actor> {
@@ -360,7 +477,7 @@ pub(super) fn page(
     chapters: bool,
 ) -> Result<(FocusLease, Value), Failure> {
     let key = format!("page:{}", Uuid::new_v4());
-    let lease = FocusLease::register(&key, Arc::downgrade(server), item, chapters, false);
+    let lease = FocusLease::register(&key, Arc::downgrade(server), item, chapters, false, None);
     let source = sources().get(&key).cloned().ok_or(Failure::Unavailable)?;
     let policy = server.visibility()?;
     let details = Arc::new(source.details(server, &policy)?);
