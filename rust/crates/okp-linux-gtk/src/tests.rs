@@ -11363,7 +11363,7 @@ fn row_labels(row: &gtk::Widget) -> Vec<String> {
     labels
 }
 
-fn find_descendant<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
+pub(crate) fn find_descendant<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
     if let Some(found) = widget.downcast_ref::<T>() {
         return Some(found.clone());
     }
@@ -12397,7 +12397,11 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
 }
 
 /// A store with one file per `(name, position)`, the first one watched last.
-fn history_of(root: &Path, revision: &str, files: &[(&str, f64)]) -> history::HistoryStore {
+pub(crate) fn history_of(
+    root: &Path,
+    revision: &str,
+    files: &[(&str, f64)],
+) -> history::HistoryStore {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")

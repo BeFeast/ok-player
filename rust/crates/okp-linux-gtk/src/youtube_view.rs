@@ -1087,6 +1087,58 @@ mod tests {
 
     #[test]
     #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn history_and_youtube_are_built_before_their_first_visit() {
+        on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let files = [("One", 900.0), ("Two", 900.0), ("Three", 900.0)];
+            let state = Rc::new(RefCell::new(PlayerState {
+                history: crate::tests::history_of(root.path(), "a", &files),
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(1050)
+                .default_height(640)
+                .build();
+            let surface = build_empty_surface(&window, state.clone(), toast.clone());
+            let view = &surface.youtube;
+            {
+                let mut data = view.data.borrow_mut();
+                let page = feed(20, 50);
+                data.page(Some(&FeedKey::Subscriptions), &page, true);
+                data.page(None, &page, true);
+            }
+            window.set_child(Some(surface.widget()));
+            window.present();
+            settle_main_loop(20);
+            let rows = || {
+                crate::tests::descendants_with_class(
+                    surface.history_host.upcast_ref(),
+                    "okp-history-row",
+                )
+            };
+            surface.prepare_pages(&window, &state, toast.clone());
+            assert!(rows().is_empty(), "the rows come one at a time");
+            settle_main_loop(80);
+
+            assert_eq!(surface.page.get(), IdlePage::Welcome);
+            assert!(!view.started.get(), "nothing is requested ahead of a visit");
+            let (history, cards, channels) = (rows(), tiles(view), channel_buttons(view));
+            assert_eq!((history.len(), cards.len(), channels.len()), (3, 20, 50));
+
+            surface.show_history(&window, state.clone(), toast.clone());
+            settle_main_loop(15);
+            assert_eq!(rows(), history, "the first visit shows the prepared rows");
+            surface.show_youtube();
+            settle_main_loop(20);
+            assert_eq!(tiles(view), cards, "and the prepared cards");
+            assert_eq!(channel_buttons(view), channels);
+            window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
     fn youtube_video_eof_marks_watched_and_refreshes_youtube_tab() {
         on_gtk_thread(|| {
             let state = Rc::new(RefCell::new(PlayerState::default()));
