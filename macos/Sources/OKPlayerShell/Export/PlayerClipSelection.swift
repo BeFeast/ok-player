@@ -4,8 +4,13 @@ extension PlayerApp {
     @MainActor var canMarkClip: Bool {
         guard let window, window.isKeyWindow, window.attachedSheet == nil, !isBrowsingLibrary,
               !PlayerInputRouter.isTextInput(window.firstResponder), !commandPopover.isShown,
-              let snapshot = client?.store.snapshot, snapshot.video != nil,
-              snapshot.source != nil,
+              let snapshot = client?.store.snapshot else { return false }
+        return Self.canMarkClip(in: snapshot)
+    }
+
+    /// Any playing video, local or online. The session explains a refusal.
+    nonisolated static func canMarkClip(in snapshot: SessionSnapshot) -> Bool {
+        guard snapshot.video != nil, snapshot.source != nil,
               let duration = snapshot.duration, duration.isFinite, duration > 0 else { return false }
         return snapshot.status == .playing || snapshot.status == .paused
     }

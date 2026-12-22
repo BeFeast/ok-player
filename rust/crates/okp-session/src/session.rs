@@ -4018,7 +4018,8 @@ impl State {
             source.local_path = Some(path.clone());
         }
         source.stream = self.clip_stream.clone().or_else(|| {
-            (!source.live && !url_resolver::needs_yt_dlp(url))
+            // Nothing was resolved: the player opened the address itself.
+            (!source.live && self.resolved_engine_url.is_none())
                 .then(|| ClipStream::direct(url))
                 .flatten()
         });
@@ -12194,6 +12195,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
             assert!(calls.trim_end().ends_with("?v=fixture0001"));
         }
 
+        mod clip_export;
         mod media_information;
         mod playlist;
         mod seek_preview_storyboard;
