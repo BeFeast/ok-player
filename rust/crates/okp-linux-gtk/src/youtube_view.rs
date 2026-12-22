@@ -1090,7 +1090,7 @@ mod tests {
     fn history_and_youtube_are_built_before_their_first_visit() {
         on_gtk_thread(|| {
             let root = tempfile::tempdir().unwrap();
-            let files = [("One", 900.0), ("Two", 900.0), ("Three", 900.0)];
+            let files = [("One", 900.0, 3), ("Two", 900.0, 2), ("Three", 900.0, 1)];
             let state = Rc::new(RefCell::new(PlayerState {
                 history: crate::tests::history_of(root.path(), "a", &files),
                 ..PlayerState::default()

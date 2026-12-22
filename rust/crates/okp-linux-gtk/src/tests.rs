@@ -12396,18 +12396,17 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
     });
 }
 
-/// A store with one file per `(name, position)`, the first one watched last.
+/// A store with one file per `(name, position, minute)`, the highest minute watched last. The
+/// minutes count from a fixed day long past: rows differ only where a test makes them differ,
+/// and all of them are in the same date group.
 pub(crate) fn history_of(
     root: &Path,
     revision: &str,
-    files: &[(&str, f64)],
+    files: &[(&str, f64, i64)],
 ) -> history::HistoryStore {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs() as i64;
+    const DAY: i64 = 1_700_000_000;
     let mut document = okp_core::history::History::default();
-    for (index, (name, position)) in files.iter().enumerate() {
+    for (name, position, minute) in files {
         let path = root.join(format!("{name}.mkv"));
         fs::write(&path, b"media").expect("media");
         document.files.insert(
@@ -12415,8 +12414,7 @@ pub(crate) fn history_of(
             okp_core::history::FileEntry {
                 position: *position,
                 duration: 3600.0,
-                // Long past, so that every row is in the same date group at any hour.
-                updated_at_unix: now - 40 * 86_400 - index as i64 * 60,
+                updated_at_unix: DAY + minute * 60,
                 title: Some((*name).to_owned()),
                 ..Default::default()
             },
@@ -12437,9 +12435,12 @@ fn a_newer_history_replaces_only_the_rows_that_changed() {
     on_gtk_thread(|| {
         let root = tempfile::tempdir().expect("temporary history directory");
         let store =
-            |revision: &str, files: &[(&str, f64)]| history_of(root.path(), revision, files);
+            |revision: &str, files: &[(&str, f64, i64)]| history_of(root.path(), revision, files);
         let state = Rc::new(RefCell::new(PlayerState {
-            history: store("a", &[("One", 900.0), ("Two", 900.0), ("Three", 900.0)]),
+            history: store(
+                "a",
+                &[("One", 900.0, 3), ("Two", 900.0, 2), ("Three", 900.0, 1)],
+            ),
             ..PlayerState::default()
         }));
         let toast = Rc::new(StatusToast::new());
@@ -12461,8 +12462,10 @@ fn a_newer_history_replaces_only_the_rows_that_changed() {
         assert_eq!(titles(&first), ["One", "Two", "Three"]);
 
         // The playing video moves on: its row changes, the others keep their widgets.
-        state.borrow_mut().history =
-            store("b", &[("One", 1800.0), ("Two", 900.0), ("Three", 900.0)]);
+        state.borrow_mut().history = store(
+            "b",
+            &[("One", 1800.0, 3), ("Two", 900.0, 2), ("Three", 900.0, 1)],
+        );
         surface.mark_stale();
         surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
         settle_main_loop(10);
@@ -12472,12 +12475,16 @@ fn a_newer_history_replaces_only_the_rows_that_changed() {
         assert_eq!(second[1..], first[1..], "unchanged rows are not rebuilt");
 
         // Another file was opened and one was removed: the rest stays.
-        state.borrow_mut().history =
-            store("c", &[("New", 900.0), ("One", 1800.0), ("Three", 900.0)]);
+        state.borrow_mut().history = store(
+            "c",
+            &[("New", 900.0, 4), ("One", 1800.0, 3), ("Three", 900.0, 1)],
+        );
         surface.mark_stale();
         surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
         settle_main_loop(10);
-        assert_eq!(titles(&rows()), ["New", "One", "Three"]);
+        let third = rows();
+        assert_eq!(titles(&third), ["New", "One", "Three"]);
+        assert_eq!([&third[1], &third[2]], [&second[0], &second[2]]);
         window.close();
     });
 }
