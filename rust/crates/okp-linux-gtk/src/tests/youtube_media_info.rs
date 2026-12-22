@@ -315,5 +315,25 @@ fn open_window_shows_the_details_when_they_arrive() {
             state.borrow().resolved_youtube,
             fetched_page(WATCH_CANONICAL)
         );
+
+        // The extractor finished while the window was loading.
+        let extracted = okp_core::youtube_access::YoutubeVideo::from_page(
+            WATCH_CANONICAL,
+            None,
+            Some("Extracted text"),
+        )
+        .unwrap()
+        .with_details(okp_core::youtube_access::YoutubeVideoDetails {
+            categories: vec!["Music".to_owned()],
+            ..Default::default()
+        });
+        state.borrow_mut().resolved_youtube = Some(extracted);
+        assert_eq!(
+            load(fetched_page, "okp-media-info-about-description"),
+            ["Extracted text"]
+        );
+        let kept = state.borrow().resolved_youtube.clone().unwrap();
+        assert_eq!(kept.details.categories, ["Music"]);
+        assert_eq!(kept.details.channel.as_deref(), Some("Fetched Channel"));
     });
 }

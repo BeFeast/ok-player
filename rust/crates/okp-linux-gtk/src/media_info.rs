@@ -676,6 +676,10 @@ pub(crate) fn load_youtube_page(
                     okp_core::youtube_access::YoutubeVideo::from_page(url, None, None)
                 });
                 if playing.is_some_and(|playing| playing.page_url == page.page_url) {
+                    // The extractor may have finished meanwhile and knows more.
+                    if let Some(current) = state.resolved_youtube.take() {
+                        page.update_details(current);
+                    }
                     state.resolved_youtube = Some(page.clone());
                 }
             }

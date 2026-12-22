@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 use crate::media_formats::percent_decode_lenient;
-use crate::youtube_access::{YoutubeVideo, YoutubeVideoDetails};
+use crate::youtube_access::{YoutubeVideo, YoutubeVideoDetails, contains_private_locator};
 
 /// The page `page_url` with everything `next` tells about it.
 pub(crate) fn from_next_reply(
@@ -110,7 +110,9 @@ fn full_text(description: &Value) -> Option<String> {
             let end = start.checked_add(usize::try_from(run.get("length")?.as_u64()?).ok()?)?;
             let shown = String::from_utf16_lossy(units.get(start..end)?);
             let command = run.pointer("/onTap/innertubeCommand")?;
-            let target = link_target(command, &shown)?;
+            // One such address would withhold the whole description.
+            let target =
+                link_target(command, &shown).filter(|url| !contains_private_locator(url))?;
             let lead = &shown[..shown.len() - shown.trim_start().len()];
             let tail = &shown[shown.trim_end().len()..];
             Some((start, end, format!("{lead}{target}{tail}")))
@@ -143,8 +145,16 @@ fn link_target(command: &Value, shown: &str) -> Option<String> {
     }
     let video = command.pointer("/watchEndpoint/videoId")?.as_str()?;
     let shown = shown.trim_start();
-    (shown.starts_with('•') || shown.starts_with("http"))
-        .then(|| format!("https://www.youtube.com/watch?v={video}"))
+    if !shown.starts_with('•') && !shown.starts_with("http") {
+        return None;
+    }
+    let start = command
+        .pointer("/watchEndpoint/startTimeSeconds")
+        .and_then(Value::as_u64)
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| format!("&t={seconds}s"))
+        .unwrap_or_default();
+    Some(format!("https://www.youtube.com/watch?v={video}{start}"))
 }
 
 #[cfg(test)]
@@ -247,5 +257,36 @@ mod tests {
                 "urlEndpoint": { "url": "https://example.org" } } } }
         ] });
         assert_eq!(full_text(&broken).as_deref(), Some("Short"));
+    }
+
+    #[test]
+    fn a_link_with_a_private_parameter_does_not_hide_the_description() {
+        let shown = "https://example.org/join...";
+        let next = reply(
+            json!({}),
+            json!({ "attributedDescription": { "content": shown, "commandRuns": [{
+                "startIndex": 0, "length": shown.len(),
+                "onTap": { "innertubeCommand": { "urlEndpoint": {
+                    "url": "https://example.org/join?token=fixture"
+                } } }
+            }] } }),
+        );
+        let video = from_next_reply(PAGE, "fixture1407", &next).unwrap();
+        assert_eq!(video.description.as_deref(), Some(shown));
+    }
+
+    #[test]
+    fn a_link_to_another_video_keeps_its_start_time() {
+        let link = |start: u64| {
+            let command = json!({ "watchEndpoint": {
+                "videoId": "fixture1408", "startTimeSeconds": start
+            } });
+            link_target(&command, "https://youtu.be/fixtu...").unwrap()
+        };
+        assert_eq!(
+            link(95),
+            "https://www.youtube.com/watch?v=fixture1408&t=95s"
+        );
+        assert_eq!(link(0), "https://www.youtube.com/watch?v=fixture1408");
     }
 }
