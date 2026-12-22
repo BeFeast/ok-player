@@ -624,9 +624,9 @@ mod tests {
 
     #[test]
     fn the_frame_is_fitted_and_centred_in_the_window() {
-        let area = fit_frame((1000.0, 1000.0), (1920.0, 1080.0));
-        assert_eq!((area.x(), area.width()), (0.0, 1000.0));
-        assert_eq!((area.y(), area.height()), (218.75, 562.5));
+        let area = fit_frame((960.0, 1000.0), (1920.0, 1080.0));
+        assert_eq!((area.x(), area.width()), (0.0, 960.0));
+        assert_eq!((area.y(), area.height()), (230.0, 540.0));
     }
 
     #[test]
