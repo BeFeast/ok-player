@@ -3,8 +3,8 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::protocol::{
-    AbLoopView, Command, DispatchResult, Event, MediaSource, Query, QueryResult, SeekDetailsAction,
-    SeekDetailsActionResult, SeekMode, SeekPrecision, SourceKind,
+    AbLoopView, Command, DispatchResult, Event, LyricsAction, MediaSource, Query, QueryResult,
+    SeekDetailsAction, SeekDetailsActionResult, SeekMode, SeekPrecision, SourceKind,
 };
 use crate::seek_details::PREVIEW_FRAME_BYTES;
 use okp_core::ab_loop::AbLoopMarkKind;
@@ -411,7 +411,7 @@ fn cleared_ab_loop_is_not_resurrected_by_a_stale_pump_report() {
     assert_eq!(points(), (None, None));
     // Once the pump catches up with the clear, later engine-side changes
     // are adopted again.
-    publish_and_settle(&fake, |obs| obs.ab_loop = okp_mpv::AbLoopState::default());
+    report_ab_loop(&fake, (None, None), 2);
     publish_and_settle(&fake, |obs| {
         obs.ab_loop = okp_mpv::AbLoopState {
             a: Some(2.0),
@@ -419,6 +419,173 @@ fn cleared_ab_loop_is_not_resurrected_by_a_stale_pump_report() {
         }
     });
     assert_eq!(points(), (Some(2.0), Some(6.0)));
+}
+
+type Points = (Option<f64>, Option<f64>);
+
+fn ab_points(session: &Session) -> Points {
+    let QueryResult::SeekDetails { view } = session.query(&Query::SeekDetails {}) else {
+        panic!("expected SeekDetails");
+    };
+    (view.ab_loop.a, view.ab_loop.b)
+}
+
+fn ab_action(session: &Session, action: SeekDetailsAction) -> Points {
+    let result = session.dispatch(&Command::SeekDetails { action });
+    let DispatchResult::SeekDetails {
+        result: SeekDetailsActionResult::AbLoopUpdated { ab_loop, .. },
+    } = result
+    else {
+        panic!("expected AbLoopUpdated, got {result:?}");
+    };
+    (ab_loop.a, ab_loop.b)
+}
+
+/// Publish a pump report that was read after `writes` A-B writes.
+fn report_ab_loop(fake: &FakeState, (a, b): Points, writes: u64) {
+    publish_and_settle(fake, |obs| {
+        obs.ab_loop = okp_mpv::AbLoopState { a, b };
+        obs.ab_loop_writes = writes;
+    });
+}
+
+/// From now on A-B writes reach the engine but not its reports: the pump lags
+/// until the test publishes what it read.
+fn lag_ab_reports(fake: &FakeState) {
+    *lock(&fake.lagging_ab_loop) = Some(okp_mpv::AbLoopState::default());
+}
+
+fn open_ab_clip(session: &Session, fake: &Arc<FakeState>) {
+    open_loaded(
+        session,
+        fake,
+        MediaSource::local(Path::new("/media/clip.mkv")),
+        4.0,
+        Some(20.0),
+        Some(24.0),
+        Vec::new(),
+    );
+}
+
+#[test]
+fn late_pump_reports_of_quick_ab_changes_never_undo_the_latest_one() {
+    const NONE: Points = (None, None);
+    const A: Points = (Some(4.0), None);
+    let fake = Arc::new(FakeState::default());
+    let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
+    open_ab_clip(&session, &fake);
+    lag_ab_reports(&fake);
+
+    // Set and clear before the pump runs once. Its report from before the set
+    // equals the cleared state; the report of the set comes after it.
+    assert_eq!(ab_action(&session, SeekDetailsAction::ToggleAbLoop {}), A);
+    ab_action(&session, SeekDetailsAction::ClearAbLoop {});
+    report_ab_loop(&fake, NONE, 0);
+    assert_eq!(ab_points(&session), NONE);
+    report_ab_loop(&fake, A, 1);
+    assert_eq!(ab_points(&session), NONE, "a late report restored the loop");
+    report_ab_loop(&fake, NONE, 2);
+    assert_eq!(ab_points(&session), NONE);
+
+    // The reverse: set, clear and set again. The report of the first set equals
+    // the final state; the report of the clear comes after it.
+    assert_eq!(ab_action(&session, SeekDetailsAction::ToggleAbLoop {}), A);
+    ab_action(&session, SeekDetailsAction::ClearAbLoop {});
+    assert_eq!(ab_action(&session, SeekDetailsAction::ToggleAbLoop {}), A);
+    report_ab_loop(&fake, A, 3);
+    assert_eq!(ab_points(&session), A);
+    report_ab_loop(&fake, NONE, 4);
+    assert_eq!(ab_points(&session), A, "a late report erased the loop");
+    report_ab_loop(&fake, A, 5);
+    assert_eq!(ab_points(&session), A);
+
+    // A change made outside the session is still adopted.
+    report_ab_loop(&fake, (Some(2.0), Some(6.0)), 5);
+    assert_eq!(ab_points(&session), (Some(2.0), Some(6.0)));
+}
+
+#[test]
+fn ab_change_made_outside_before_the_pump_saw_the_session_write_is_adopted() {
+    let fake = Arc::new(FakeState::default());
+    let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
+    open_ab_clip(&session, &fake);
+    lag_ab_reports(&fake);
+    ab_action(&session, SeekDetailsAction::ToggleAbLoop {});
+    // The pump never saw the session's A alone: a key binding removed it first,
+    // so the new report equals the last one the session adopted.
+    report_ab_loop(&fake, (None, None), 1);
+    assert_eq!(ab_points(&session), (None, None));
+}
+
+#[test]
+fn rehearsal_loop_survives_late_reports_of_the_marker_cleared_before_it() {
+    const LOOP: Points = (Some(1.0), Some(5.0));
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("song.flac");
+    std::fs::write(&audio, b"").unwrap();
+    std::fs::write(
+        audio.with_extension("lrc"),
+        "[00:01.00]Sing again\n[00:05.00]Answer\n",
+    )
+    .unwrap();
+    let fake = Arc::new(FakeState::default());
+    let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
+    lock(&fake.observation).audio_metadata = Some(okp_mpv::AudioMetadata {
+        title: None,
+        artist: None,
+        album: None,
+    });
+    open_loaded(
+        &session,
+        &fake,
+        MediaSource::local(&audio),
+        4.0,
+        Some(20.0),
+        None,
+        Vec::new(),
+    );
+    let stage = || match session.query(&Query::LyricsStage { at: None }) {
+        QueryResult::LyricsStage { lyrics } => lyrics,
+        other => panic!("unexpected stage response: {other:?}"),
+    };
+    assert!(wait_for(|| stage().lines.len() == 2));
+    let generation = stage().generation;
+    let act = |action| session.dispatch(&Command::Lyrics { action });
+    assert_eq!(
+        act(LyricsAction::Practice {
+            generation,
+            role: okp_core::lrc::practice::Role::A,
+            hints: okp_core::lrc::practice::Hints::Fade,
+        }),
+        DispatchResult::Applied {}
+    );
+    lag_ab_reports(&fake);
+    ab_action(&session, SeekDetailsAction::ToggleAbLoop {});
+    ab_action(&session, SeekDetailsAction::ClearAbLoop {});
+    assert_eq!(
+        act(LyricsAction::LoopPhrase {
+            generation,
+            first_line: 0,
+            line_count: 1,
+            guide: false,
+        }),
+        DispatchResult::Applied {}
+    );
+    let pass = || stage().practice.and_then(|practice| practice.pass);
+    for (points, writes) in [
+        ((None, None), 0),
+        ((Some(4.0), None), 1),
+        ((None, None), 2),
+        (LOOP, 3),
+    ] {
+        report_ab_loop(&fake, points, writes);
+        assert_eq!(ab_points(&session), LOOP, "after report {writes}");
+        assert_eq!(pass(), Some(1), "after report {writes}");
+    }
+    // Clearing the loop outside the session ends the rehearsal.
+    report_ab_loop(&fake, (None, None), 3);
+    assert_eq!(ab_points(&session), (None, None));
+    assert_eq!(pass(), None);
 }
 
 #[test]
