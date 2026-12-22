@@ -366,6 +366,9 @@ pub(crate) fn complete_raw_screenshot(
     request_id: u64,
     frame: okp_mpv::RawScreenshot,
 ) {
+    let Some(frame) = crate::feedback::take_frame(state, request_id, Some(frame)) else {
+        return;
+    };
     let context = current_screenshot_context(state);
     let outcome = state
         .borrow_mut()
@@ -430,6 +433,9 @@ pub(crate) fn complete_screenshot_capture(
     request_id: u64,
     error: i32,
 ) {
+    if crate::feedback::fail_frame(state, request_id) {
+        return;
+    }
     let context = current_screenshot_context(state);
     let session = state
         .borrow_mut()
@@ -1044,6 +1050,7 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     state.private_session = enabled;
     if enabled {
+        state.scribe_send.stop();
         if let Some(cancel) = state.storyboard_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }

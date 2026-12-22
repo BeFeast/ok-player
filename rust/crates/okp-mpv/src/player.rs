@@ -1856,6 +1856,30 @@ impl Mpv {
             .unwrap_or_default()
     }
 
+    /// The endpoints the pump last reported and how many of this client's A-B loop
+    /// writes they include. Compare with [`Self::ab_loop_writes`].
+    pub fn observed_ab_loop_with_writes(&self) -> (AbLoopState, u64) {
+        self.pump
+            .as_ref()
+            .map(EventPump::ab_loop_with_writes)
+            .unwrap_or_default()
+    }
+
+    /// How many A-B loop writes this client has finished. A pump report that
+    /// includes fewer of them was read before the latest one.
+    pub fn ab_loop_writes(&self) -> u64 {
+        self.pump
+            .as_ref()
+            .map(EventPump::ab_loop_writes)
+            .unwrap_or_default()
+    }
+
+    fn note_ab_loop_write(&self) {
+        if let Some(pump) = &self.pump {
+            pump.note_ab_loop_write();
+        }
+    }
+
     pub fn observed_subtitle_delay(&self) -> f64 {
         self.pump
             .as_ref()
@@ -2360,7 +2384,9 @@ impl Mpv {
     }
 
     pub fn toggle_ab_loop(&self) -> Result<(), MpvError> {
-        self.command(&["ab-loop"])
+        self.command(&["ab-loop"])?;
+        self.note_ab_loop_write();
+        Ok(())
     }
 
     pub fn set_ab_loop_points(&self, a: f64, b: f64) -> Result<(), MpvError> {
@@ -2375,12 +2401,15 @@ impl Mpv {
             let _ = self.clear_ab_loop();
             return Err(error);
         }
+        self.note_ab_loop_write();
         Ok(())
     }
 
     pub fn clear_ab_loop(&self) -> Result<(), MpvError> {
         self.set_string_property("ab-loop-a", "no")?;
-        self.set_string_property("ab-loop-b", "no")
+        self.set_string_property("ab-loop-b", "no")?;
+        self.note_ab_loop_write();
+        Ok(())
     }
 
     pub fn screenshot_to_file_async(

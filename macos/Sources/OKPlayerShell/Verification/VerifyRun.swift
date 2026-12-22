@@ -87,7 +87,7 @@ struct VerificationOptions {
         case "settings-integration": "replay_cache_limit_persistence_disabled"
         case "integration-replay-cache": "replay_cache_cleared_before_reopen"
         case "capture-clean-and-subtitled": "screenshot_subtitles_omitted"
-        case "capture-export-clip": "clip_export_stream_guard_disabled"
+        case "capture-export-clip": "clip_export_stream_blocked"
         case "save-online-video": "save_video_prepared_exposed_as_completed"
         default: "unsupported_control"
         }
@@ -306,7 +306,7 @@ struct VerificationScenario: Decodable {
         case clipExportOpenEligible = "clip_export_open_eligible"
         case clipExportRunAndVerify = "clip_export_run_and_verify"
         case clipExportCancelAndFail = "clip_export_cancel_and_fail"
-        case clipExportIneligibleStream = "clip_export_ineligible_stream"
+        case clipExportOnlineStream = "clip_export_online_stream"
         case subtitleExtendedNoSubs = "subtitle_extended_no_subs"
         case subtitleExtendedDualAndNav = "subtitle_extended_dual_and_nav"
         case subtitleExtendedSearchAndUnsupported = "subtitle_extended_search_and_unsupported"

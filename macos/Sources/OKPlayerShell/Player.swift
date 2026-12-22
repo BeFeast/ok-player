@@ -857,7 +857,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         )
         if let selection { panel.selectRange(selection.lowerBound, selection.upperBound) }
-        panel.ignoreStreamGuardForVerification = verification?.control == "clip_export_stream_guard_disabled"
+        panel.blockSourceForVerification = verification?.control == "clip_export_stream_blocked" &&
+            client.store.snapshot.source?.kind == .url
         clipExportPanel = panel
         panel.present(on: window) { [weak self] in
             if self?.clipExportPanel === panel { self?.clipExportPanel = nil }

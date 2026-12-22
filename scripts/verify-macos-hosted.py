@@ -79,7 +79,7 @@ CONTROLS = {
     "settings-integration": "replay_cache_limit_persistence_disabled",
     "integration-replay-cache": "replay_cache_cleared_before_reopen",
     "osc-seek-and-ab": "ab_loop_disabled",
-    "capture-export-clip": "clip_export_stream_guard_disabled",
+    "capture-export-clip": "clip_export_stream_blocked",
 }
 
 

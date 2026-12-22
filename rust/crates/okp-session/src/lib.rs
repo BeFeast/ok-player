@@ -26,6 +26,7 @@ pub mod audio_settings;
 mod chapter_frames;
 pub mod chapters;
 pub mod clip_export;
+pub mod clip_stream;
 mod coalesce;
 pub mod commands;
 mod engine;

@@ -130,6 +130,7 @@ mod presentation;
 mod replay_cache;
 mod save_video;
 mod screenshots;
+mod scribe_send;
 mod settings;
 mod settings_pages;
 mod settings_switch;
@@ -177,6 +178,7 @@ pub(crate) use playlist_ops::*;
 pub(crate) use presentation::*;
 pub(crate) use replay_cache::*;
 pub(crate) use save_video::*;
+pub(crate) use scribe_send::*;
 pub(crate) use settings_pages::*;
 pub(crate) use settings_switch::*;
 pub(crate) use settings_window::*;
@@ -438,6 +440,7 @@ struct PlayerState {
     screenshots: ShellScreenshots,
     /// Export Clip: okp-session's clip export coordinator owns the job; this shell presents it.
     clip_export: ClipExportRuntime,
+    scribe_send: ScribeSendRuntime,
     url_resolver: ShellUrlResolver,
     resolved_playback: okp_session::url_resolve::ResolvedPlayback,
     /// Resolved stream identity for matching engine events. History keeps the page URL.
@@ -448,6 +451,8 @@ struct PlayerState {
     /// A frame is ready but page thumbnail fetching has first claim on the poster.
     deferred_url_poster: bool,
     feedback_window: glib::WeakRef<gtk::Window>,
+    /// The video frame a feedback screenshot is waiting for.
+    feedback_frame: Option<feedback::PendingFrame>,
     linux_update: LinuxUpdateSession,
     signed_appimage: Option<Rc<signed_appimage::AppImageUpdates>>,
     linux_update_views: Vec<LinuxUpdateView>,
@@ -1333,6 +1338,12 @@ struct EmptySurface {
     history_scrolled: Rc<Cell<bool>>,
     model: Rc<RefCell<Option<okp_core::recents_shelf::WelcomeShelf>>>,
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
+    /// Shows a newer list on the History page as it is, with its filter, search and scroll.
+    history_update: Rc<RefCell<Option<HistoryUpdate>>>,
+    /// Builds the next rows of a page that is prepared ahead; true once it has them all.
+    history_fill: Rc<RefCell<Option<HistoryFill>>>,
+    /// The History page is being built ahead of its first visit, without rows.
+    preparing: Rc<Cell<bool>>,
     is_preview_substrate: Rc<Cell<bool>>,
     /// Shown across the whole window while a file is dragged over it.
     drop_target: gtk::Box,
@@ -1374,6 +1385,11 @@ struct HistorySurfaceModel {
     cleared: bool,
     no_match: bool,
 }
+
+/// Takes the rows a built History page now lists.
+type HistoryUpdate = Rc<dyn Fn(Vec<okp_session::history::HistoryPageRow>)>;
+
+type HistoryFill = Rc<dyn Fn(usize) -> bool>;
 
 impl EmptySurface {
     fn widget(&self) -> &gtk::Revealer {
