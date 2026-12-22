@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
+use tract_onnx::prelude::TractResult;
 use uuid::Uuid;
 
 /// Raise when the matching changes, so old answers are prepared again.
@@ -197,7 +198,13 @@ impl Job {
                 }
                 if !self.done.contains(&(item, version)) {
                     if self.saved(item, version).is_none() {
-                        let _ = self.scan(server, row, item, version)?;
+                        match self.scan(server, row, item, version) {
+                            Err(Failure::Expired) => return Err(Failure::Expired),
+                            // Without the models no other film can succeed either.
+                            Err(error) if self.engine.is_none() => return Err(error),
+                            // Try this film again in the next session.
+                            _ => {}
+                        }
                     }
                     self.done.insert((item, version));
                 }
@@ -252,7 +259,7 @@ impl Job {
         }
         if self.engine.is_none() {
             let bytes = model(&self.directory).ok_or(Failure::Unavailable)?;
-            self.engine = Engine::new(&bytes).ok();
+            self.engine = Some(Engine::new(&bytes).map_err(broken)?);
         }
         let stop = self.stop.clone();
         let stopped = || server.stopped() || stop.load(Ordering::Acquire);
@@ -263,7 +270,7 @@ impl Job {
                 return Err(Failure::Expired);
             }
             cast.push(match portrait(server, *person) {
-                Ok(image) => signature(engine, &image),
+                Ok(image) => signature(engine, &image).map_err(broken)?,
                 Err(Failure::Expired) => return Err(Failure::Expired),
                 Err(_) => None,
             });
@@ -279,7 +286,7 @@ impl Job {
                     if stopped() {
                         return Err(Failure::Expired);
                     }
-                    let mut seen = recognize(engine, &image, &cast);
+                    let mut seen = recognize(engine, &image, &cast).map_err(broken)?;
                     seen.sort_unstable();
                     seen.dedup();
                     if !seen.is_empty() {
@@ -325,10 +332,18 @@ fn portrait(server: &Server, person: Uuid) -> Result<image::RgbImage, Failure> {
         .map_err(|_| Failure::InvalidReply)
 }
 
-fn signature(engine: &mut Engine, image: &image::RgbImage) -> Option<Signature> {
-    let faces = engine.faces(image, 0.6).ok()?;
-    let face = faces.iter().max_by(|a, b| a.area().total_cmp(&b.area()))?;
-    engine.signature(image, face).ok()?
+fn signature(engine: &mut Engine, image: &image::RgbImage) -> TractResult<Option<Signature>> {
+    let faces = engine.faces(image, 0.6)?;
+    match faces.iter().max_by(|a, b| a.area().total_cmp(&b.area())) {
+        Some(face) => engine.signature(image, face),
+        None => Ok(None),
+    }
+}
+
+/// A model that cannot run knows nothing about the film. Never store that as
+/// an empty answer.
+fn broken<E>(_: E) -> Failure {
+    Failure::Unavailable
 }
 
 /// The previews are small. Enlarging them first lets the detector see faces
@@ -337,7 +352,7 @@ fn recognize(
     engine: &mut Engine,
     frame: &image::RgbImage,
     cast: &[Option<Signature>],
-) -> Vec<usize> {
+) -> TractResult<Vec<usize>> {
     let zoom = (960 / frame.width().max(1)).clamp(1, 3);
     let image = image::imageops::resize(
         frame,
@@ -345,11 +360,15 @@ fn recognize(
         frame.height() * zoom,
         image::imageops::FilterType::CatmullRom,
     );
-    let faces = engine.faces(&image, 0.7).unwrap_or_default();
-    faces
-        .iter()
-        .filter_map(|face| closest(&engine.signature(&image, face).ok()??, cast))
-        .collect()
+    let mut seen = Vec::new();
+    for face in engine.faces(&image, 0.7)? {
+        if let Some(face) = engine.signature(&image, &face)?
+            && let Some(person) = closest(&face, cast)
+        {
+            seen.push(person);
+        }
+    }
+    Ok(seen)
 }
 
 fn model(directory: &Path) -> Option<Vec<u8>> {
@@ -444,7 +463,7 @@ mod tests {
         let mut engine = Engine::new(&std::fs::read(folder.join("sface.onnx")).unwrap()).unwrap();
         let cast: Vec<_> = (0..)
             .map_while(|n| open(folder.join(format!("portraits/{n}.jpg"))).ok())
-            .map(|image| signature(&mut engine, &image))
+            .map(|image| signature(&mut engine, &image).unwrap())
             .collect();
         assert!(cast.iter().all(Option::is_some));
         let started = std::time::Instant::now();
@@ -455,7 +474,10 @@ mod tests {
             };
             for (frame, image) in grid.cells(&sheet, index) {
                 count += 1;
-                println!("frame {frame} {:?}", recognize(&mut engine, &image, &cast));
+                println!(
+                    "frame {frame} {:?}",
+                    recognize(&mut engine, &image, &cast).unwrap()
+                );
             }
         }
         println!("{count} frames in {:.1} s", started.elapsed().as_secs_f32());

@@ -124,7 +124,11 @@ impl Engine {
 
 fn plan(bytes: &[u8], width: usize, height: usize) -> TractResult<Plan> {
     let mut bytes = bytes;
+    // The detector file also records the sizes of its inner layers for a square
+    // picture. Film frames are wide, so let those follow from the input.
     tract_onnx::onnx()
+        .with_ignore_value_info(true)
+        .with_ignore_output_shapes(true)
         .model_for_read(&mut bytes)?
         .with_input_fact(0, f32::fact([1, 3, height, width]).into())?
         .into_optimized()?
@@ -226,4 +230,34 @@ pub(super) fn closest(face: &Signature, cast: &[Option<Signature>]) -> Option<us
     let (best, index) = *scores.first()?;
     let next = scores.get(1).map_or(0., |score| score.0);
     (best >= 0.42 && best - next >= 0.08).then_some(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The detector file describes a square picture. Frames and portraits are
+    /// not square, and an error there once left every scene without names.
+    #[test]
+    fn the_detector_accepts_wide_frames_and_tall_portraits() {
+        for (width, height) in [(960, 416), (384, 576)] {
+            let detector = plan(DETECTOR, width, height).unwrap();
+            let blank = tract_ndarray::Array4::<f32>::zeros((1, 3, height, width));
+            let output = detector.run(tvec!(blank.into_tensor().into())).unwrap();
+            assert_eq!(output.len(), 12);
+            assert_eq!(output[0].shape(), [1, width / 8 * (height / 8), 1]);
+        }
+    }
+
+    #[test]
+    fn a_near_tie_stays_unnamed() {
+        let face = vec![0.6, 0.8];
+        let near = Some(vec![0.62, 0.78]);
+        assert_eq!(
+            closest(&face, &[Some(vec![1., 0.]), None, near.clone()]),
+            Some(2)
+        );
+        assert_eq!(closest(&face, &[near.clone(), near]), None);
+        assert_eq!(closest(&face, &[Some(vec![0.6, -0.8])]), None);
+    }
 }
