@@ -29,11 +29,12 @@ struct BrowserToolbar: View {
             let wide = space.size.width >= Self.tabsWidth
             let tabs = wide && !model.nowPlaying
             HStack(spacing: 10) {
-                if showsBack { icon("Back", "chevron.left", model.back) }
+                if showsBack { icon("Back", "chevron.left", model.back).padding(.leading, model.fullscreen ? 0 : 8) }
                 if tabs {
                     destinations(width: space.size.width).padding(.leading, showsBack ? 6 : 18)
                 } else {
                     BrowserSourceMenu(chrome: model, selection: model.destination,
+                                      collections: BrowserShortcut.allCases.flatMap(model.shortcutRoots),
                                       hasPlaylist: hasPlaylist, nowPlaying: model.nowPlaying)
                         .frame(width: model.nowPlaying || model.destination == .local ? 132 : 114, height: 30)
                         .historyBounds("browser.source")
@@ -82,7 +83,7 @@ struct BrowserToolbar: View {
             }
         } else if model.destination == .home && themed && model.heroShown && !model.nowPlaying {
             if model.heroScrolled {
-                PaletteRole.surface.swiftUI.opacity(solid ? 1 : 0.96)
+                PaletteRole.surface.swiftUI
                     .overlay(alignment: .bottom) { PaletteRole.borderSubtle.swiftUI.frame(height: 1) }
             }
         } else {

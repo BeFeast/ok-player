@@ -215,12 +215,14 @@ struct WelcomeView: View {
         }
     }
 
-    private func heroTitle(_ title: String, width: CGFloat, height: CGFloat) -> Text {
+    private func heroTitle(_ title: String, width: CGFloat, height: CGFloat, room: CGFloat) -> Text {
         if !themed {
             let size = min(56, max(30, width * 0.044))
             return Text(title).font(.system(size: size, weight: .bold)).tracking(-size * 0.035)
         }
-        let long = title.count > 16
+        // A short title that would still wrap takes the smaller size too.
+        let large = max(28, min(88, width * (riviera ? 0.085 : 0.055), height * 0.195))
+        let long = title.count > 16 || large * 0.5 * CGFloat(title.count) > room
         let scale: CGFloat = riviera ? (long ? 0.056 : 0.085) : 0.055
         let size = max(28, min(88, width * scale, height * (long ? 0.15 : 0.195)))
         if !riviera {
@@ -241,6 +243,10 @@ struct WelcomeView: View {
         let panelWidth = max(0, width - 2 * edge)
         let lightWidth: CGFloat = width < 620 ? 0.71 : (azure ? 0.31 : 0.42)
         let textWidth = panelWidth * (riviera ? lightWidth : (width < 620 ? 0.87 : 0.7))
+        // The top row covers the upper edge of the themed artwork.
+        let row = themed ? BrowserToolbar.height : 0
+        let open = height - row
+        let bottom = min(riviera ? 56 : 40, open * (riviera ? 0.13 : 0.085))
         let metadataInk = Color(nsColor: .fromSRGB(azure ? 0x27496D : 0x274D56))
         return ZStack(alignment: .bottomLeading) {
             HistoryButton("featured-preview", action: { model.resume(entry) }) {
@@ -255,9 +261,9 @@ struct WelcomeView: View {
             .accessibilityHidden(true)
             .contextMenu { menu(for: entry) }
 
-            VStack(alignment: .leading, spacing: height < 250 ? 5 : 9) {
+            VStack(alignment: .leading, spacing: open < 250 ? 5 : 9) {
                 heading(compact: false, overArtwork: true)
-                heroTitle(entry.title, width: width, height: height)
+                heroTitle(entry.title, width: width, height: open, room: textWidth)
                     .lineLimit(2)
                     .minimumScaleFactor(0.68)
                     .frame(maxWidth: textWidth, alignment: .leading)
@@ -276,11 +282,12 @@ struct WelcomeView: View {
                 }
                 .frame(maxWidth: themed ? textWidth : nil, alignment: .leading)
                 .allowsHitTesting(false)
-                heroActions(entry, remote: remote, width: width, height: height)
-                    .padding(.top, height < 250 ? 6 : 12)
+                heroActions(entry, remote: remote, width: width, height: open)
+                    .padding(.top, open < 250 ? 6 : 12)
             }
             .padding(.horizontal, max(16, inset - edge))
-            .padding(.bottom, min(riviera ? 56 : 40, height * (riviera ? 0.13 : 0.085)))
+            .frame(maxHeight: themed ? open - bottom - 4 : nil, alignment: .bottomLeading)
+            .padding(.bottom, bottom)
         }
         .foregroundStyle(themed ? Riviera.ink : .white)
         .environment(\.colorScheme, riviera ? .light : .dark)

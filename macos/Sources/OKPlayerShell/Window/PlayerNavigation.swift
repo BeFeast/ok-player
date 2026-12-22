@@ -265,7 +265,7 @@ final class BrowserSourceButton: NSPopUpButton {
         menu?.addItem(item)
     }
 
-    func update(selection: BrowserDestination?, hasPlaylist: Bool, nowPlaying: Bool = false) {
+    func update(selection: BrowserDestination?, collections: [JellyfinNode] = [], hasPlaylist: Bool, nowPlaying: Bool = false) {
         let header = item(at: 0)
         header?.title = nowPlaying ? "Now Playing" : selection?.rawValue ?? "Browse"
         header?.image = NSImage(systemSymbolName: nowPlaying ? "waveform" : selection?.symbol ?? "sidebar.left", accessibilityDescription: nil)
@@ -274,12 +274,29 @@ final class BrowserSourceButton: NSPopUpButton {
             item.state = destination == selection ? .on : .off
         }
         currentPlaylist.isEnabled = hasPlaylist
+        let shown = itemArray.compactMap { $0.representedObject as? JellyfinNode }
+        if shown.map(ObjectIdentifier.init) != collections.map(ObjectIdentifier.init) {
+            for item in itemArray where item.representedObject is JellyfinNode { menu?.removeItem(item) }
+            // Movies, Music and Photos follow Home, before History.
+            for (offset, root) in collections.enumerated() {
+                let item = NSMenuItem(title: root.title, action: #selector(openCollection(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = root
+                item.image = NSImage(systemSymbolName: root.symbol, accessibilityDescription: nil)
+                menu?.insertItem(item, at: 2 + offset)
+            }
+        }
         synchronizeTitleAndSelectedItem()
     }
 
     @objc private func choose(_ item: NSMenuItem) {
         guard let destination = item.representedObject as? BrowserDestination else { return }
         chrome.navigate(to: destination)
+    }
+
+    @objc private func openCollection(_ item: NSMenuItem) {
+        guard let root = item.representedObject as? JellyfinNode else { return }
+        chrome.openLibrary(root)
     }
 
     @objc private func showPlaylist() { chrome.fullQueue() }
@@ -290,13 +307,14 @@ final class BrowserSourceButton: NSPopUpButton {
 struct BrowserSourceMenu: NSViewRepresentable {
     let chrome: BrowserChrome
     let selection: BrowserDestination?
+    let collections: [JellyfinNode]
     let hasPlaylist: Bool
     let nowPlaying: Bool
 
     func makeNSView(context: Context) -> BrowserSourceButton { BrowserSourceButton(chrome: chrome) }
 
     func updateNSView(_ button: BrowserSourceButton, context: Context) {
-        button.update(selection: selection, hasPlaylist: hasPlaylist, nowPlaying: nowPlaying)
+        button.update(selection: selection, collections: collections, hasPlaylist: hasPlaylist, nowPlaying: nowPlaying)
     }
 }
 

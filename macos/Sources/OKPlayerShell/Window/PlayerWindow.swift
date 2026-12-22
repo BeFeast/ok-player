@@ -318,6 +318,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     /// background, and one that started on a control stays with that control.
     func isDraggableBackground(at point: NSPoint) -> Bool {
         guard let root = dragRoot, let host = root.superview,
+              !isOnTrafficLight(point),
               root.bounds.insetBy(dx: WindowEdges.grab, dy: WindowEdges.grab).contains(root.convert(point, from: nil)),
               let hit = root.hitTest(host.convert(point, from: nil)) else { return false }
         // The top row reaches into AppKit's title bar. Its free space drags the
@@ -328,14 +329,19 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         return WelcomeFirstRun.isPassiveBackground(hit)
     }
 
+    private func isOnTrafficLight(_ point: NSPoint) -> Bool {
+        trafficLights.contains { button in
+            !button.isHiddenOrHasHiddenAncestor && button.window === window
+                && button.bounds.contains(button.convert(point, from: nil))
+        }
+    }
+
     private func resizeEdges(at point: CGPoint) -> WindowEdges {
         guard isStandardWindow, window.styleMask.contains(.resizable), !window.inLiveResize,
               let root = dragRoot, let host = root.superview else { return [] }
         let edges = WindowEdges.at(point, in: CGRect(origin: .zero, size: window.frame.size))
         guard !edges.isEmpty else { return [] }
-        for button in trafficLights where !button.isHiddenOrHasHiddenAncestor {
-            if button.window === window && button.bounds.contains(button.convert(point, from: nil)) { return [] }
-        }
+        if isOnTrafficLight(point) { return [] }
         var hit = root.hitTest(host.convert(point, from: nil))
         while let view = hit, view !== root {
             if view is NSControl { return [] }

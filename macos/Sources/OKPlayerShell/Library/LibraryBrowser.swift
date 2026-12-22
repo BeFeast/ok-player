@@ -243,6 +243,13 @@ struct LibrarySearch: View {
             chrome.focusSearch()
             if !catalog.loaded { catalog.refresh() }
         }
+        .task {
+            // The field joins the popover's window after the first appearance.
+            try? await Task.sleep(for: .milliseconds(60))
+            guard chrome.searchField?.currentEditor() == nil else { return }
+            chrome.searchField?.window?.makeKey()
+            chrome.focusSearch()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard let window = note.object as? NSWindow, window === chrome.searchField?.window,
                   chrome.searchField?.currentEditor() == nil else { return }
