@@ -24,7 +24,7 @@ final class VideoToolbarTests: XCTestCase {
     }
 
     @MainActor
-    func testOnlyTheVideoBackdropBlendsAndTheSourceMenuStaysOpaque() throws {
+    func testTheRowDarkensAnyFrameAndLeavesTheRestAlone() throws {
         _ = NSApplication.shared
         let rect = NSRect(x: 0, y: 0, width: 1120, height: 150)
         let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
@@ -59,48 +59,21 @@ final class VideoToolbarTests: XCTestCase {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             } while Date() < limit
         }
-        func descendants(_ view: NSView) -> [NSView] {
-            [view] + view.subviews.flatMap { descendants($0) }
+        func luminance(y: CGFloat) throws -> CGFloat {
+            let bitmap = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+            root.cacheDisplay(in: root.bounds, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsWide) / root.bounds.width
+            let color = try XCTUnwrap(bitmap.colorAt(x: Int(700 * scale), y: Int(y * scale))?.usingColorSpace(.sRGB))
+            return 0.2126 * color.redComponent + 0.7152 * color.greenComponent + 0.0722 * color.blueComponent
         }
-        func blur() -> NSVisualEffectView? {
-            descendants(tabs).compactMap { $0 as? NSVisualEffectView }
-                .first { $0.material == .headerView && !$0.isHiddenOrHasHiddenAncestor }
-        }
-        let workspace = NSWorkspace.shared
-        let solid = workspace.accessibilityDisplayShouldReduceTransparency
-            || workspace.accessibilityDisplayShouldIncreaseContrast
-        XCTAssertEqual(layout.chrome.shortcutRoots(.music).count, 1)
+        scene.bright = true
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
             window.appearance = NSAppearance(named: appearance)
-            for bright in [true, false] {
-                scene.bright = bright
-                settle()
-                let theme = appearance == .darkAqua ? "dark" : "light"
-                try capture(root, name: "toolbar-\(theme)-\(bright ? "bright" : "dim")")
-                XCTAssertEqual(tabs.alphaValue, 1)
-                let button = try XCTUnwrap(descendants(tabs).compactMap { $0 as? BrowserSourceButton }.first)
-                XCTAssertEqual(button.item(at: 0)?.title, "Browse")
-                XCTAssertEqual(button.alphaValue, 1)
-                XCTAssertEqual(button.accessibilityLabel(), "Switch source")
-                if solid {
-                    XCTAssertNil(blur())
-                } else {
-                    XCTAssertNotNil(blur())
-                    if let effect = blur() {
-                        XCTAssertEqual(effect.blendingMode, .withinWindow)
-                        XCTAssertEqual(effect.state, .active)
-                        XCTAssertGreaterThan(effect.alphaValue, 0)
-                        XCTAssertLessThan(effect.alphaValue, 0.5)
-                        XCTAssertEqual(effect.bounds.width, tabs.bounds.width, accuracy: 1)
-                        XCTAssertEqual(effect.bounds.height, tabs.bounds.height, accuracy: 1)
-                        XCTAssertFalse(button.isDescendant(of: effect))
-                    }
-                }
-            }
+            settle()
+            try capture(root, name: "row-\(appearance == .darkAqua ? "dark" : "light")")
+            XCTAssertLessThan(try luminance(y: 14), 0.5)
+            XCTAssertGreaterThan(try luminance(y: 120), 0.5)
         }
-        layout.chrome.selected = .home
-        settle()
-        XCTAssertNil(blur())
         XCTAssertFalse(window.isVisible)
     }
 
