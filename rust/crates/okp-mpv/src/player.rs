@@ -4135,7 +4135,9 @@ mod tests {
     }
 
     const REAL_MPV_CASE_ENV: &str = "OKP_REAL_MPV_TEST_CASE";
-    const REAL_MPV_CASE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Only a hang may reach this: one case starts a dozen engines, and a loaded build host
+    /// is slow to start their threads.
+    const REAL_MPV_CASE_TIMEOUT: Duration = Duration::from_secs(60);
 
     #[test]
     fn url_load_command_keeps_site_format_file_local() {
