@@ -31,7 +31,7 @@ use okp_core::jellyfin::{self, ClipSource};
 use serde::{Deserialize, Serialize};
 use tempfile::TempPath;
 
-use crate::clip_stream::ClipStream;
+use crate::clip_stream::{self, ClipStream};
 use crate::protocol::{SessionSnapshot, SourceKind, Status};
 
 /// Called from the export worker whenever it has news for [`SessionClipExport::poll`].
@@ -224,8 +224,8 @@ pub struct ClipExportSource {
     pub url: Option<String>,
     /// Where the player reads an online video from, when a clip can be cut from it.
     pub stream: Option<ClipStream>,
-    /// The online source is live, so it has no fixed range to cut.
-    pub live: bool,
+    /// Why a clip cannot be cut from this online source, when that is known.
+    pub refusal: Option<&'static str>,
     /// The media has loaded (playing, paused or ended), so its duration is known.
     pub loaded: bool,
     pub duration: Option<f64>,
@@ -254,7 +254,7 @@ impl ClipExportSource {
             local_path,
             url,
             stream: None,
-            live: false,
+            refusal: None,
             loaded,
             duration: snapshot.duration,
             position: snapshot.time_pos,
@@ -504,8 +504,8 @@ impl SessionClipExport {
                     .url
                     .as_deref()
                     .map(|url| ClipSource::unavailable_reason(url).into())
-            } else if source.live {
-                Some("A live stream cannot be exported as a clip.".to_owned())
+            } else if let Some(refusal) = source.refusal.filter(|_| source.local_path.is_none()) {
+                Some(refusal.to_owned())
             } else {
                 source_eligibility.reason()
             },
@@ -979,7 +979,7 @@ fn source_kind_for(source: &ClipExportSource) -> ClipExportSourceKind {
             .as_deref()
             .and_then(ClipSource::current)
             .is_some()
-        || (source.stream.is_some() && !source.live)
+        || source.stream.is_some()
     {
         let duration_seconds = if source.loaded {
             source
@@ -1240,20 +1240,15 @@ impl ExportPlan {
             self.selection.end_seconds
         };
         let failed = || WorkerError::Failed(FAILED.into());
-        let packets = tempfile::Builder::new()
-            .prefix("clip-packets-")
-            .tempfile()
-            .map_err(|_| failed())?;
         let (args, readers) = stream
-            .stage_args(start, end, &self.source, packets.path())
+            .stage_args(start, end, &self.source)
             .map_err(|_| failed())?;
         // FFmpeg names the signed stream address in its errors: keep them out.
         let (_, warnings) = run_probe(ffmpeg, &args, control).map_err(|error| match error {
             WorkerError::Cancelled => WorkerError::Cancelled,
             WorkerError::Failed(_) => failed(),
         })?;
-        let listing = fs::read_to_string(packets.path()).map_err(|_| failed())?;
-        if stream.is_complete(start, end, &warnings, &listing, &readers) {
+        if clip_stream::is_complete(&warnings, &readers) {
             Ok(())
         } else {
             Err(failed())

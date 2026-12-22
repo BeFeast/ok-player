@@ -373,58 +373,40 @@ fn assert_refused_as_lost(job: &ClipExportJobView, clip: &Path, case: &str) {
     assert!(!clip.exists(), "{case}: a clip with a hole was published");
 }
 
-fn playlist(ffmpeg: &Path, dir: &Path, name: &str, size: &str, fragmented: bool) {
-    let (kind, ext) = if fragmented {
-        ("fmp4", "m4s")
-    } else {
-        ("mpegts", "ts")
-    };
-    let video = format!("testsrc2=s={size}:r=24:d=12");
-    let segments = dir.join(format!("{name}-%d.{ext}"));
-    let init = format!("{name}-init.mp4");
-    let index = dir.join(format!("{name}.m3u8"));
-    run(
-        ffmpeg,
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            &video,
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000:duration=12",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            "-g",
-            "48",
-            "-keyint_min",
-            "48",
-            "-sc_threshold",
-            "0",
-            "-c:a",
-            "aac",
-            "-f",
-            "hls",
-            "-hls_time",
-            "2",
-            "-hls_list_size",
-            "0",
-            "-hls_playlist_type",
-            "vod",
-            "-hls_segment_type",
-            kind,
-            "-hls_fmp4_init_filename",
-            &init,
-            "-hls_segment_filename",
-            segments.to_str().unwrap(),
-            index.to_str().unwrap(),
-        ],
-    );
+/// A page the resolver answers with YouTube's playlist of one quality.
+fn playlist_page(base: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "title": "Parts", "duration": 12, "is_live": false, "url": format!("{base}/{name}.m3u8"),
+    })
+}
+
+fn encode(ffmpeg: &Path, video: &str, output: &[&str]) {
+    let mut args = vec![
+        "-f",
+        "lavfi",
+        "-i",
+        video,
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=12",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "48",
+        "-keyint_min",
+        "48",
+        "-sc_threshold",
+        "0",
+        "-c:a",
+        "aac",
+    ];
+    args.extend(output);
+    run(ffmpeg, &args);
 }
 
 /// FFmpeg skips a playlist segment it cannot read and still exits with 0.
@@ -433,38 +415,114 @@ fn a_clip_with_a_lost_segment_is_not_published() {
     let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
         return;
     };
-    for (name, fragmented, ext) in [("ts", false, "ts"), ("fragments", true, "m4s")] {
+    for (kind, ext) in [("mpegts", "ts"), ("fmp4", "m4s")] {
         let tmp = TestDir::new();
-        playlist(&ffmpeg, tmp.path(), name, "320x176", fragmented);
+        let name = "hls_playlist";
+        let segments = tmp.path().join(format!("{name}-%d.{ext}"));
+        encode(
+            &ffmpeg,
+            "testsrc2=s=320x176:r=24:d=12",
+            &[
+                "-f",
+                "hls",
+                "-hls_time",
+                "2",
+                "-hls_list_size",
+                "0",
+                "-hls_playlist_type",
+                "vod",
+                "-hls_segment_type",
+                kind,
+                "-hls_segment_filename",
+                segments.to_str().unwrap(),
+                tmp.path().join(format!("{name}.m3u8")).to_str().unwrap(),
+            ],
+        );
         let (base, _) = serve(tmp.path(), None);
-        let (session, _engine) = play_address(&format!("{base}/{name}.m3u8"), 12.0);
+        let (session, _engine) = play_page(&tmp, &playlist_page(&base, name));
         let whole = tmp.path().join("whole.mp4");
         let job = export(&session, 3.0, 10.0, &whole);
-        assert_eq!(job.state, ClipExportJobState::Completed, "{name}: {job:?}");
+        assert_eq!(job.state, ClipExportJobState::Completed, "{kind}: {job:?}");
 
         // Seconds 6 to 8.
         fs::remove_file(tmp.path().join(format!("{name}-3.{ext}"))).unwrap();
         let holed = tmp.path().join("holed.mp4");
         let job = export(&session, 3.0, 10.0, &holed);
-        assert_refused_as_lost(&job, &holed, name);
+        assert_refused_as_lost(&job, &holed, kind);
     }
 }
 
+/// Each part of a playlist may be packed on its own, with counters from zero.
+/// FFmpeg calls the joins corrupt, although every byte arrived.
 #[test]
-fn a_clip_whose_sound_breaks_off_is_not_published() {
+fn a_whole_playlist_of_independent_segments_can_be_cut() {
     let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
         return;
     };
     let tmp = TestDir::new();
-    let video = tmp.path().join("video.mp4");
-    let audio = tmp.path().join("audio.m4a");
+    encode(
+        &ffmpeg,
+        "testsrc2=s=320x176:r=24:d=12",
+        &[
+            "-f",
+            "segment",
+            "-segment_format",
+            "mpegts",
+            "-segment_time",
+            "2",
+            "-segment_list",
+            tmp.path().join("hls_playlist.m3u8").to_str().unwrap(),
+            tmp.path().join("part-%d.ts").to_str().unwrap(),
+        ],
+    );
+    let (base, _) = serve(tmp.path(), None);
+    let (session, _engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));
+    let clip = tmp.path().join("clip.mp4");
+    let job = export(&session, 3.0, 10.0, &clip);
+    assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
+}
+
+/// A playlist of several qualities: FFmpeg would not take the one on screen.
+#[test]
+fn any_other_playlist_is_refused_before_a_download() {
+    let tmp = TestDir::new();
+    fs::write(tmp.path().join("master.m3u8"), "#EXTM3U\n").unwrap();
+    let (base, ranges) = serve(tmp.path(), None);
+    let direct = play_address(&format!("{base}/master.m3u8"), 12.0);
+    let page = play_page(&tmp, &playlist_page(&base, "master"));
+    for (session, _engine) in [direct, page] {
+        let refused = view(&session);
+        assert!(!refused.source_eligible);
+        assert_eq!(
+            refused.source_reason.as_deref(),
+            Some(crate::clip_stream::PLAYLIST)
+        );
+        let started = start(&session, 3.0, 6.0, &tmp.path().join("clip.mp4"));
+        assert!(matches!(started, ClipExportActionResult::Rejected { .. }));
+    }
+    assert!(ranges.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_clip_whose_download_breaks_off_is_not_published() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let tmp = TestDir::new();
+    // Noise, so the files are far larger than one read.
+    let noise = "anoisesrc=r=48000:d=120";
+    let (video, audio) = (tmp.path().join("video.mp4"), tmp.path().join("audio.m4a"));
     run(
         &ffmpeg,
         &[
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=s=320x176:r=24:d=40",
+            "testsrc2=s=320x176:r=24:d=120",
+            "-f",
+            "lavfi",
+            "-i",
+            noise,
             "-c:v",
             "libx264",
             "-preset",
@@ -473,19 +531,6 @@ fn a_clip_whose_sound_breaks_off_is_not_published() {
             "yuv420p",
             "-g",
             "48",
-            "-movflags",
-            "+faststart",
-            video.to_str().unwrap(),
-        ],
-    );
-    // Noise, so the track is far larger than one read.
-    run(
-        &ffmpeg,
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "anoisesrc=r=48000:d=40",
             "-ac",
             "2",
             "-c:a",
@@ -494,75 +539,106 @@ fn a_clip_whose_sound_breaks_off_is_not_published() {
             "320k",
             "-movflags",
             "+faststart",
+            video.to_str().unwrap(),
+        ],
+    );
+    run(
+        &ffmpeg,
+        &[
+            "-i",
+            video.to_str().unwrap(),
+            "-map",
+            "0:a",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
             audio.to_str().unwrap(),
         ],
     );
-    let length = fs::metadata(&audio).unwrap().len();
-    // About second 33 of 40.
-    let cut = usize::try_from(length * 33 / 40).unwrap();
-    let (base, _) = serve(tmp.path(), Some(("audio.m4a", cut)));
-    let (session, engine) = play_page(
-        &tmp,
-        &serde_json::json!({
-            "title": "Cut", "duration": 40, "is_live": false,
+    let page = |base: &str| {
+        serde_json::json!({
+            "title": "Cut", "duration": 120, "is_live": false,
             "requested_formats": [
                 { "url": format!("{base}/video.mp4"), "vcodec": "avc1", "acodec": "none" },
                 { "url": format!("{base}/audio.m4a"), "vcodec": "none", "acodec": "mp4a" },
             ],
-        }),
-    );
-    engine.publish(|obs| obs.playback.duration = Some(40.0), vec![]);
-    assert!(wait_for(|| view(&session).source_duration == Some(40.0)));
+        })
+    };
+    let length = |file: &Path| usize::try_from(fs::metadata(file).unwrap().len()).unwrap();
     let clip = tmp.path().join("clip.mp4");
-    let job = export(&session, 29.0, 36.0, &clip);
-    assert_refused_as_lost(&job, &clip, "sound");
+
+    // About second 104 of 120, inside the clip.
+    let (base, _) = serve(tmp.path(), Some(("audio.m4a", length(&audio) / 120 * 104)));
+    let (session, engine) = play_page(&tmp, &page(&base));
+    engine.publish(|obs| obs.playback.duration = Some(120.0), vec![]);
+    assert!(wait_for(|| view(&session).source_duration == Some(120.0)));
+    let job = export(&session, 100.0, 107.0, &clip);
+    assert_refused_as_lost(&job, &clip, "separate sound");
+
+    let (base, _) = serve(tmp.path(), Some(("video.mp4", length(&video) / 120 * 104)));
+    let (session, _engine) = play_address(&format!("{base}/video.mp4"), 120.0);
+    let job = export(&session, 100.0, 107.0, &clip);
+    assert_refused_as_lost(&job, &clip, "one file");
+    // What did arrive can still be cut.
+    let job = export(&session, 20.0, 23.0, &clip);
+    assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
 }
 
-/// The player shows the best variant; a playlist often lists the smallest first.
+/// A long still picture, a pause in the sound or cover art is not a lost part.
 #[test]
-fn a_clip_of_a_playlist_has_the_best_picture() {
+fn whole_files_of_every_shape_can_be_cut() {
     let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
         return;
     };
     let tmp = TestDir::new();
-    playlist(&ffmpeg, tmp.path(), "low", "320x176", false);
-    playlist(&ffmpeg, tmp.path(), "high", "1280x720", false);
-    fs::write(
-        tmp.path().join("master.m3u8"),
-        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=320x176\nlow.m3u8\n\
-         #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720\nhigh.m3u8\n",
-    )
-    .unwrap();
-    let (base, _) = serve(tmp.path(), None);
-    let (session, _engine) = play_address(&format!("{base}/master.m3u8"), 12.0);
-    let clip = tmp.path().join("clip.mp4");
-    let job = export(&session, 3.0, 6.0, &clip);
-    assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
-    let listing = run(
+    let path = |name: &str| tmp.path().join(name).to_str().unwrap().to_owned();
+    let picture = "testsrc2=s=320x176:r=24:d=12";
+    encode(
         &ffmpeg,
+        picture,
         &[
-            "-i",
-            clip.to_str().unwrap(),
-            "-map",
-            "0:v",
-            "-c",
-            "copy",
-            "-f",
-            "framecrc",
-            "-",
+            "-vf",
+            "select='not(between(t,5,8))'",
+            "-fps_mode",
+            "vfr",
+            &path("still.mkv"),
         ],
     );
-    let listing = String::from_utf8(listing).unwrap();
-    assert!(listing.contains("#dimensions 0: 1280x720"), "{listing}");
-}
-
-#[test]
-fn an_online_sound_can_be_cut_like_a_local_one() {
-    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
-        return;
-    };
-    let tmp = TestDir::new();
-    let audio = tmp.path().join("audio.m4a");
+    encode(
+        &ffmpeg,
+        picture,
+        &["-af", "aselect='not(between(t,5,8))'", &path("pause.mkv")],
+    );
+    encode(&ffmpeg, picture, &["-f", "mpegts", &path("transport.ts")]);
+    run(
+        &ffmpeg,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:d=1",
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-frames:v",
+            "1",
+            "-c:a",
+            "aac",
+            "-c:v",
+            "mjpeg",
+            "-pix_fmt",
+            "yuvj420p",
+            "-disposition:v:0",
+            "attached_pic",
+            &path("cover.m4a"),
+        ],
+    );
     run(
         &ffmpeg,
         &[
@@ -572,14 +648,100 @@ fn an_online_sound_can_be_cut_like_a_local_one() {
             "sine=frequency=440:sample_rate=48000:duration=12",
             "-c:a",
             "aac",
-            "-movflags",
-            "+faststart",
-            audio.to_str().unwrap(),
+            &path("sound.m4a"),
         ],
     );
     let (base, _) = serve(tmp.path(), None);
-    let (session, _engine) = play_address(&format!("{base}/audio.m4a"), 12.0);
+    for name in [
+        "still.mkv",
+        "pause.mkv",
+        "transport.ts",
+        "cover.m4a",
+        "sound.m4a",
+    ] {
+        let (session, _engine) = play_address(&format!("{base}/{name}"), 12.0);
+        let clip = tmp.path().join(format!("{name}.mp4"));
+        let job = export(&session, 3.0, 10.0, &clip);
+        assert_eq!(job.state, ClipExportJobState::Completed, "{name}: {job:?}");
+    }
+}
+
+/// FFmpeg on its own prefers the track with more channels.
+#[test]
+fn a_clip_keeps_the_first_language() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let tmp = TestDir::new();
+    let film = tmp.path().join("film.mkv");
+    run(
+        &ffmpeg,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x176:r=24:d=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=500:sample_rate=48000:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1500:sample_rate=48000:duration=12",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac:a:0",
+            "2",
+            "-ac:a:1",
+            "6",
+            "-disposition:a:0",
+            "0",
+            film.to_str().unwrap(),
+        ],
+    );
+    let (base, _) = serve(tmp.path(), None);
+    let (session, _engine) = play_address(&format!("{base}/film.mkv"), 12.0);
     let clip = tmp.path().join("clip.mp4");
     let job = export(&session, 3.0, 6.0, &clip);
     assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
+    // One second, away from the cut.
+    let sound = run(
+        &ffmpeg,
+        &[
+            "-i",
+            clip.to_str().unwrap(),
+            "-map",
+            "0:a:0",
+            "-ss",
+            "1",
+            "-t",
+            "1",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "s16le",
+            "-",
+        ],
+    );
+    let samples: Vec<_> = sound
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let cycles = samples.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+    assert!((480..=520).contains(&cycles), "{cycles} Hz");
 }

@@ -336,8 +336,9 @@ struct State {
     screenshots: SessionScreenshots,
     /// Portable interval clip/GIF export worker and job state.
     clip_export: SessionClipExport,
-    /// The addresses the current resolved page plays from, for clip export.
-    clip_stream: Option<ClipStream>,
+    /// The addresses the current resolved page plays from, for clip export, or why
+    /// they cannot be cut.
+    clip_stream: Option<Result<ClipStream, &'static str>>,
     /// Global default subtitle scale from settings.json, restored when opening a fresh file.
     default_subtitle_scale: Option<f64>,
     /// Asynchronous Save Video coordinator (download, staging, copy, privacy-aware store).
@@ -4013,16 +4014,22 @@ impl State {
         let Some(url) = source.url.as_deref() else {
             return source;
         };
-        source.live = self.resolved_is_live;
         if let Some(path) = &self.replay_engine_path {
             source.local_path = Some(path.clone());
+            return source;
         }
-        source.stream = self.clip_stream.clone().or_else(|| {
-            // Nothing was resolved: the player opened the address itself.
-            (!source.live && self.resolved_engine_url.is_none())
-                .then(|| ClipStream::direct(url))
-                .flatten()
-        });
+        // Nothing was resolved: the player opened the address itself.
+        let stream = match &self.clip_stream {
+            _ if self.resolved_is_live => Some(Err(crate::clip_stream::LIVE)),
+            Some(stream) => Some(stream.clone()),
+            None if self.resolved_engine_url.is_none() => ClipStream::direct(url),
+            None => None,
+        };
+        match stream {
+            Some(Ok(stream)) => source.stream = Some(stream),
+            Some(Err(refusal)) => source.refusal = Some(refusal),
+            None => {}
+        }
         source
     }
 
@@ -4837,7 +4844,7 @@ impl State {
                             preparing: false,
                         });
                         self.resolved_engine_url = Some(target);
-                        self.clip_stream = ClipStream::resolved(&resolved);
+                        self.clip_stream = Some(ClipStream::resolved(&resolved));
                         okp_core::open_trace::mark(&format!("loadfile accepted entry={entry:?}"));
                         self.load = entry;
                         if resolved.is_live {
