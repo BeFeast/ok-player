@@ -211,11 +211,91 @@ fn a_partial_scan_identifies_just_the_affected_folder() {
     let other = root.path().join("ordinary");
     fs::create_dir_all(deep.join("x/".repeat(65))).unwrap();
     fs::create_dir(&other).unwrap();
-    let rows = Scan::snapshot(&[
-        Folder::create(&deep, false).unwrap(),
-        Folder::create(&other, false).unwrap(),
-    ]);
+    let folders = [&deep, &other].map(|path| Folder::create(path, false).unwrap());
+    let rows = Scan::snapshot(&folders, &Probe::default(), &mut HashMap::new());
     assert_eq!(rows["partial"], true);
     assert_eq!(rows["folders"][0]["partial"], true);
     assert_eq!(rows["folders"][1]["partial"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_reported_but_never_listed_until_their_target_is_added() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (root, nas) = (base.join("Downloads"), base.join("nas"));
+    fs::create_dir_all(root.join("inside")).unwrap();
+    fs::create_dir_all(nas.join("Season 10")).unwrap();
+    fs::create_dir_all(nas.join("Season 9")).unwrap();
+    fs::write(nas.join("Film.2020.mkv"), []).unwrap();
+    symlink(&nas, root.join("Server")).unwrap();
+    symlink("inside", root.join("Local shortcut")).unwrap();
+    symlink("/nowhere/at/all", root.join("Away")).unwrap();
+    let catalog = LocalCatalog::new(&base.join("config")).unwrap();
+    catalog.set_private(false);
+    let add = |path: &Path| json!({"action":"add","path":path,"online":false});
+    let rows = send(&catalog, add(&root));
+    assert_eq!(rows["items"], json!([]));
+    assert_eq!(rows["partial"], false);
+    let names: Vec<_> = rows["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| &l["name"])
+        .collect();
+    assert_eq!(names, ["Away", "Server"]);
+    assert_eq!(rows["links"][1]["target"], json!(nas));
+
+    let level = send(
+        &catalog,
+        json!({"action":"browse","path":root.join("Server")}),
+    );
+    assert_eq!(level["target"], json!(nas));
+    assert_eq!(level["subfolders"][0]["name"], "Season 9");
+    assert_eq!(level["items"][0]["path"], json!(nas.join("Film.2020.mkv")));
+    assert!(
+        send(
+            &catalog,
+            json!({"action":"browse","path":"/nowhere/at/all"})
+        )["error"]
+            .is_string()
+    );
+    assert_eq!(send(&catalog, json!({"action":"scan"}))["items"], json!([]));
+
+    assert_eq!(
+        send(&catalog, add(&nas))["items"][0]["filename"],
+        "Film.2020.mkv"
+    );
+    fs::rename(&nas, base.join("unplugged")).unwrap();
+    let away = send(&catalog, json!({"action":"scan"}));
+    assert_eq!(away["items"][0]["available"], false);
+    fs::rename(base.join("unplugged"), &nas).unwrap();
+    assert_eq!(
+        send(&catalog, json!({"action":"scan"}))["items"][0]["available"],
+        true
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_keeps_its_grant_when_the_system_renumbers_its_volume() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut folder = Folder::create(temp.path(), false).unwrap();
+    folder.device ^= 1;
+    assert!(folder.available());
+    folder.inode ^= 1;
+    assert!(!folder.available());
+}
+
+#[test]
+fn a_silent_server_costs_one_wait_and_never_a_second_thread() {
+    let probe = Probe::default();
+    let (release, held) = mpsc::channel::<()>();
+    assert!(!probe.answer(Path::new("/server"), move || held.recv().is_err()));
+    let start = std::time::Instant::now();
+    assert!(!probe.answer(Path::new("/server"), || panic!("asked twice")));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(probe.answer(Path::new("/local"), || true));
+    drop(release);
 }

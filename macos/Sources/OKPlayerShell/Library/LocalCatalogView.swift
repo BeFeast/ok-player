@@ -81,6 +81,8 @@ struct LocalCatalogView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxHeight: 86)
+                    // Take the height of the text, not all of the allowance.
+                    .fixedSize(horizontal: false, vertical: true)
                     .scrollBounceBehavior(.basedOnSize)
                     if !catalog.privateSession {
                         Button("Review Folders", action: catalog.manageFolders).buttonStyle(.link)
@@ -88,10 +90,25 @@ struct LocalCatalogView: View {
                     Button("Refresh", action: catalog.refresh).disabled(catalog.busy)
                 }
             }
-            if rows.isEmpty {
+            if catalog.browsingLink {
+                LinkedFolderView(links: catalog.links, catalog: catalog, play: { play($0, nil) }, enqueue: enqueue)
+            } else if rows.isEmpty && !catalog.showsLinks {
                 empty
             } else {
                 ScrollView {
+                    if catalog.showsLinks {
+                        LinkedFoldersRow(links: catalog.links, catalog: catalog, play: { play($0, nil) })
+                            .padding(.bottom, 14)
+                        if let problem = catalog.links.problem {
+                            Label(problem, systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if !rows.isEmpty {
+                            Text("Videos").font(.headline).accessibilityAddTraits(.isHeader)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 154, maximum: 240), spacing: 16)],
                               alignment: .leading, spacing: 22) {
                         ForEach(rows) { item in
@@ -142,7 +159,7 @@ struct LocalCatalogView: View {
                     Text(item.filename).font(.caption).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(.secondary)
                 }
-                Text([item.year.map { String($0) }, catalog.mark(for: item)?.label ?? "On this Mac"]
+                Text([item.year.map { String($0) }, item.isOffline ? "Unavailable" : catalog.mark(for: item)?.label ?? "On this Mac"]
                     .compactMap { $0 }.joined(separator: " · "))
                     .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
             }.contentShape(Rectangle())
@@ -253,16 +270,18 @@ struct LocalCatalogView: View {
     }
 }
 
-private struct LocalCover: View {
+struct LocalCover: View {
     let item: LocalCatalogItem
     let catalog: LocalCatalog
+    /// Frames are never read from a server, so a film there has no preview to miss.
+    var iconWithoutFrame = false
 
     var body: some View {
         Rectangle().fill(PaletteRole.surfaceRaised.swiftUI)
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .overlay {
                 let preview = catalog.previews[item.path]
-                if catalog.privateSession {
+                if catalog.privateSession || (iconWithoutFrame && preview?.failed == true) {
                     Image(systemName: item.kind == .episode ? "tv" : "film")
                         .font(.title).foregroundStyle(.secondary)
                 } else if let frame = preview?.image {
