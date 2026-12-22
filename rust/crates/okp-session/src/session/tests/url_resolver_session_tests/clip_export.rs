@@ -816,8 +816,11 @@ fn a_clip_keeps_the_first_language() {
         ],
     );
     let samples: Vec<_> = sound
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
         .collect();
     let cycles = samples.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
     assert!((480..=520).contains(&cycles), "{cycles} Hz");
