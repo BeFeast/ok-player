@@ -527,7 +527,7 @@ destructive prompts, errors that require acknowledgement, and file pickers remai
 | **Idle (playing)** | Pure video. No OSC, cursor hidden after the ~2.5 s idle timeout. |
 | **Active (hover/move)** | Titlebar + OSC fade in (~150–200 ms ease); cursor shown. |
 | **Playing / Paused** | Play/pause glyph reflects state; paused pins chrome with a subtle cue (no heavy overlay). |
-| **Fullscreen** | Titlebar fully hidden; OSC is the only chrome; Esc / dbl-click exits. |
+| **Fullscreen** | No window buttons. The top strip (title, way back, X-Ray, Feedback) fades in and out with the OSC; zero chrome at rest; Esc / dbl-click exits. |
 | **Loading / buffering** | Centered indeterminate Fluent ring over a dimmed frame; timeline shows a buffering shimmer on the unbuffered region (network/YT). |
 | **Error** | Centered card: icon + human message + **Retry** / **Open another** / **Copy details** (mpv error behind "Details"). Non-modal — user can still open a new file. |
 | **No-subs** | Subtitle button shows "off" glyph; switcher presents **Off** + **Generate subtitles…** + **Add subtitle file…**. |

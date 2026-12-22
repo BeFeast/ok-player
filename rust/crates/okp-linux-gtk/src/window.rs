@@ -550,6 +550,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         });
         window.add_controller(xray_keys);
     }
+    xray_overlay.close_when_shown(empty_surface.widget());
     {
         let xray_weak = Rc::downgrade(&xray_overlay);
         let btn_weak = window_chrome.xray_button.downgrade();
@@ -628,6 +629,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     overlay.add_overlay(&xray_overlay.revealer);
     overlay.add_overlay(chrome.widget());
     overlay.add_overlay(&controls.up_next_revealer);
+    attach_seek_preview(&overlay, &controls);
     controls
         .volume
         .attach_readout_overlay(&overlay, &controls.osc_bar);

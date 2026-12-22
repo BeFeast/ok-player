@@ -134,6 +134,18 @@ impl XRayOverlay {
         overlay
     }
 
+    /// The panel belongs to the film: once the browse pages own the window it closes.
+    pub(crate) fn close_when_shown(self: &Rc<Self>, browse: &gtk::Revealer) {
+        let weak = Rc::downgrade(self);
+        browse.connect_notify_local(Some("can-target"), move |revealer, _| {
+            if revealer.can_target()
+                && let Some(me) = weak.upgrade()
+            {
+                me.hide();
+            }
+        });
+    }
+
     pub(crate) fn is_visible(&self) -> bool {
         self.visible.get()
     }
@@ -486,5 +498,33 @@ impl XRayOverlay {
 fn clear_box(container: &gtk::Box) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn leaving_the_film_for_the_browse_pages_closes_the_panel() {
+        crate::tests::on_gtk_thread(|| {
+            let xray = XRayOverlay::new(
+                Rc::new(RefCell::new(PlayerState::default())),
+                Rc::new(ChromeVisibility::new()),
+                Rc::new(StatusToast::new()),
+            );
+            let browse = gtk::Revealer::new();
+            browse.set_can_target(false);
+            xray.close_when_shown(&browse);
+
+            xray.show_for("http://127.0.0.1:9/Items/film/stream");
+            assert!(xray.is_visible() && xray.revealer.reveals_child());
+
+            browse.set_can_target(true);
+            assert!(!xray.is_visible());
+            assert!(!xray.revealer.reveals_child());
+            assert_eq!(xray.chrome.pin_count.get(), 0, "the chrome may hide again");
+        });
     }
 }
