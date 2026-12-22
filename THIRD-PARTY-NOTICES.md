@@ -28,6 +28,15 @@ authoritative, per-file licensing is in each upstream project. Flatpak installs
 the upstream mpv copyright and GPL/LGPL license texts in the application license
 directory.
 
+## Face models for In Focus
+
+- **YuNet** (`rust/crates/okp-core/src/jellyfin/models/yunet_2023mar.onnx`), a face detector from
+  OpenCV Zoo — <https://github.com/opencv/opencv_zoo>. **License:** MIT.
+  **Copyright:** © 2020 Shiqi Yu.
+- **SFace** (`face_recognition_sface_2021dec.onnx`), a face recognizer from the same project. It is
+  not bundled: the player downloads it once and verifies its SHA-256. **License:** Apache-2.0.
+- **tract** — <https://github.com/sonos/tract>, runs both models. **License:** MIT OR Apache-2.0.
+
 ## FFmpeg
 
 - **Project:** FFmpeg — <https://ffmpeg.org> · <https://github.com/FFmpeg/FFmpeg>

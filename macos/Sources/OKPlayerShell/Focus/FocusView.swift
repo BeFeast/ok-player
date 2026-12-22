@@ -104,38 +104,51 @@ struct FocusView: View {
             }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10)).padding(.bottom, 8)
         }
-        heading("Film cast")
+        let visible = (overlay.onScreen?.visible ?? []).filter(movie.cast.indices.contains)
+        if !visible.isEmpty {
+            heading("In this scene")
+            ForEach(visible, id: \.self) { castRow(movie, $0) }
+        } else if overlay.onScreen?.preparing == true {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Finding who is in each scene…").font(.system(size: 12)).foregroundStyle(secondary)
+            }.padding(8)
+        }
+        heading(visible.isEmpty ? "Film cast" : "Also in this film")
         if movie.cast.isEmpty {
             empty("No cast credits for this title.")
         } else {
-            ForEach(Array(movie.cast.enumerated()), id: \.offset) { index, person in
-                Button {
-                    hoveredActor = nil
-                    overlay.selectActor(index)
-                } label: {
-                    HStack(spacing: 8) {
-                        portrait(person, at: index)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(person.name).font(.system(size: 14, weight: .medium))
-                            if let role = person.role {
-                                Text(role).font(.system(size: 12)).foregroundStyle(secondary)
-                            }
-                        }
-                        .lineLimit(2)
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right").opacity(movie.local == true ? 0 : 1).font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(hoveredActor == index ? accent : secondary)
-                    }
-                    .padding(.horizontal, 8).padding(.vertical, 6)
-                    .frame(minHeight: 38).contentShape(Rectangle())
-                    .background(.white.opacity(hoveredActor == index ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 9))
-                }
-                .disabled(movie.local == true)
-                .onHover { hoveredActor = $0 ? index : nil }
-                .help("Other movies with \(person.name) in your library")
-                .accessibilityHint("Show other movies in your library")
-            }
+            ForEach(movie.cast.indices.filter { !visible.contains($0) }, id: \.self) { castRow(movie, $0) }
         }
+    }
+
+    private func castRow(_ movie: FocusMovie, _ index: Int) -> some View {
+        let person = movie.cast[index]
+        return Button {
+            hoveredActor = nil
+            overlay.selectActor(index)
+        } label: {
+            HStack(spacing: 8) {
+                portrait(person, at: index)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(person.name).font(.system(size: 14, weight: .medium))
+                    if let role = person.role {
+                        Text(role).font(.system(size: 12)).foregroundStyle(secondary)
+                    }
+                }
+                .lineLimit(2)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").opacity(movie.local == true ? 0 : 1).font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(hoveredActor == index ? accent : secondary)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .frame(minHeight: 38).contentShape(Rectangle())
+            .background(.white.opacity(hoveredActor == index ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 9))
+        }
+        .disabled(movie.local == true)
+        .onHover { hoveredActor = $0 ? index : nil }
+        .help("Other movies with \(person.name) in your library")
+        .accessibilityHint("Show other movies in your library")
     }
 
     private func portrait(_ person: FocusMovie.Person, at index: Int) -> some View {
