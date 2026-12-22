@@ -282,8 +282,9 @@ impl Job {
                             // Try this film again in the next session.
                             _ => {}
                         }
-                        // Rest as long as the film took, half of one core at most.
-                        self.pause(started.elapsed().min(Duration::from_secs(120)));
+                        // There is no hurry: an open film is answered within
+                        // seconds anyway. Work a fifth of the time.
+                        self.pause((started.elapsed() * 4).min(Duration::from_secs(600)));
                     }
                     self.done.insert((item, version));
                 }
