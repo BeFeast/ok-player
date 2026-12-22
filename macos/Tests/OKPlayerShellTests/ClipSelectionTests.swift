@@ -4,6 +4,21 @@ import XCTest
 
 @MainActor
 final class ClipSelectionTests: XCTestCase {
+    func testClipEdgesCanBeMarkedOnAnOnlineVideoLikeOnALocalOne() {
+        let sources = [
+            MediaSource(kind: .local, location: "/media/movie.mkv"),
+            MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=fixture1240"),
+        ]
+        for source in sources {
+            var snapshot = SessionSnapshot(status: .playing, source: source, duration: 120)
+            XCTAssertFalse(PlayerApp.canMarkClip(in: snapshot), "a sound has no picture to cut")
+            snapshot.video = VideoGeometry(width: 1920, height: 1080, displayAspect: 16.0 / 9)
+            XCTAssertTrue(PlayerApp.canMarkClip(in: snapshot), source.location)
+            snapshot.duration = nil
+            XCTAssertFalse(PlayerApp.canMarkClip(in: snapshot), "nothing to cut before the length is known")
+        }
+    }
+
     func testMarkSurvivesPreviewCacheChangeButNotReopeningTheSameMovie() {
         _ = NSApplication.shared
         let app = PlayerApp()
