@@ -5,6 +5,7 @@ use super::{Failure, Server, Visibility, field};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use uuid::Uuid;
 
@@ -34,6 +35,7 @@ impl FocusLease {
             item,
             version,
             scenes: OnceLock::new(),
+            offline: AtomicBool::new(false),
             item_chapters,
             verified_scenes,
             cache: Mutex::default(),
@@ -47,6 +49,7 @@ impl FocusLease {
 impl Drop for FocusLease {
     fn drop(&mut self) {
         sources().remove(&self.0);
+        super::scout::wake();
     }
 }
 
@@ -57,6 +60,8 @@ struct Source {
     version: Option<Uuid>,
     // Filled once by the background worker. Empty when nothing can be known.
     scenes: OnceLock<Option<Arc<super::scout::Scenes>>>,
+    // The recognizer could not be downloaded yet.
+    offline: AtomicBool,
     item_chapters: bool,
     verified_scenes: bool,
     cache: Mutex<Option<Arc<Details>>>,
@@ -83,6 +88,7 @@ struct Actor {
     portrait: OnceLock<String>,
 }
 
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
 /// An open film whose people are not known yet.
 pub(super) struct Wanted {
     pub(super) item: Uuid,
@@ -90,6 +96,7 @@ pub(super) struct Wanted {
     source: Arc<Source>,
 }
 
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
 pub(super) fn wanted(server: &Arc<Server>) -> Option<Wanted> {
     sources().values().find_map(|source| {
         let version = source.version?;
@@ -103,20 +110,39 @@ pub(super) fn wanted(server: &Arc<Server>) -> Option<Wanted> {
     })
 }
 
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
 pub(super) fn prepared(wanted: &Wanted, scenes: Option<Arc<super::scout::Scenes>>) {
     let _ = wanted.source.scenes.set(scenes);
 }
 
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+pub(super) fn offline(wanted: &Wanted) {
+    wanted.source.offline.store(true, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
 pub(super) fn watching() -> bool {
     sources().values().any(|source| source.version.is_some())
 }
 
-/// Positions in the displayed cast, and whether the answer is still coming.
-pub(super) fn on_screen(location: &str, seconds: f64) -> Option<(Vec<usize>, bool)> {
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+pub(super) enum OnScreen {
+    Cast(Vec<usize>),
+    Preparing,
+    Offline,
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+/// Positions in the displayed cast, or why they are not known yet.
+pub(super) fn on_screen(location: &str, seconds: f64) -> Option<OnScreen> {
     let source = sources().get(location)?.clone();
     source.version?;
     let Some(scenes) = source.scenes.get() else {
-        return Some((Vec::new(), true));
+        return Some(if source.offline.load(Ordering::Relaxed) {
+            OnScreen::Offline
+        } else {
+            OnScreen::Preparing
+        });
     };
     let details = source.cache.lock().ok()?.clone()?;
     let people = scenes.as_ref()?.at(seconds);
@@ -127,7 +153,7 @@ pub(super) fn on_screen(location: &str, seconds: f64) -> Option<(Vec<usize>, boo
         .filter(|(_, actor)| actor.id.is_some_and(|id| people.contains(&id)))
         .map(|(index, _)| index)
         .collect();
-    Some((visible, false))
+    Some(OnScreen::Cast(visible))
 }
 
 /// Worker only. `actor` indexes the displayed cast after filtering. Other
@@ -340,6 +366,7 @@ fn cast(row: &Value) -> Vec<Actor> {
         .collect()
 }
 
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
 /// The displayed cast members whose portraits can be compared.
 pub(super) fn actors(row: &Value) -> Vec<Uuid> {
     cast(row).into_iter().filter_map(|actor| actor.id).collect()

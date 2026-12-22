@@ -217,6 +217,7 @@ impl Grid {
         }))
     }
 
+    #[cfg_attr(not(feature = "faces"), allow(dead_code))]
     pub(super) fn versions(row: &Value) -> Vec<Uuid> {
         row["Trickplay"]
             .as_object()
@@ -226,15 +227,18 @@ impl Grid {
             .collect()
     }
 
+    #[cfg_attr(not(feature = "faces"), allow(dead_code))]
     /// The sharpest previews of this exact version.
     pub(super) fn of(row: &Value, version: Uuid) -> Option<Self> {
         Self::candidates(row, version)?.max_by_key(|grid| grid.width)
     }
 
+    #[cfg_attr(not(feature = "faces"), allow(dead_code))]
     pub(super) fn seconds(&self) -> f64 {
         f64::from(self.interval) / 1000.0
     }
 
+    #[cfg_attr(not(feature = "faces"), allow(dead_code))]
     pub(super) fn sheets(&self) -> u32 {
         self.thumbnail_count
             .div_ceil(self.tile_width * self.tile_height)
@@ -257,6 +261,7 @@ impl Grid {
         self.decode(bytes).ok_or(Failure::InvalidReply)
     }
 
+    #[cfg_attr(not(feature = "faces"), allow(dead_code))]
     /// Every frame on one sheet with its position in the film.
     pub(super) fn cells<'a>(
         &'a self,

@@ -108,7 +108,11 @@ struct FocusView: View {
         if !visible.isEmpty {
             heading("In this scene")
             ForEach(visible, id: \.self) { castRow(movie, $0) }
-        } else if overlay.onScreen?.preparing == true {
+        } else if overlay.onScreen?.state == .offline {
+            Label("Connect to the internet once to see who is in each scene.", systemImage: "wifi.slash")
+                .font(.system(size: 12)).foregroundStyle(secondary)
+                .fixedSize(horizontal: false, vertical: true).padding(8)
+        } else if overlay.onScreen?.state == .preparing {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Finding who is in each scene…").font(.system(size: 12)).foregroundStyle(secondary)

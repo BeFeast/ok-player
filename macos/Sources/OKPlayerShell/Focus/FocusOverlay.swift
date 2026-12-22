@@ -60,8 +60,9 @@ final class FocusOverlay {
 
     /// Positions in the film's cast. The core prepares these ahead of time.
     struct OnScreen: Decodable, Equatable {
+        enum State: String, Decodable { case ready, preparing, offline }
         let visible: [Int]
-        let preparing: Bool
+        let state: State
     }
 
     @ObservationIgnored private var people: People?

@@ -5,7 +5,7 @@
 //! the film itself is never opened.
 
 use super::faces::{Engine, Signature, closest};
-use super::focus;
+use super::focus::{self, OnScreen};
 use super::server::{Failure, Server};
 use super::trickplay::Grid;
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,7 @@ fn sleep(seen: u64, time: Duration) {
 
 pub(super) struct Scout {
     stop: Arc<AtomicBool>,
+    library: Arc<AtomicBool>,
 }
 
 impl Drop for Scout {
@@ -98,6 +99,7 @@ impl Scout {
         // Owns the flag first: a failed second start then stops the first.
         let scout = Self {
             stop: Arc::new(AtomicBool::new(false)),
+            library: Arc::new(AtomicBool::new(false)),
         };
         // A film on screen must never wait for its turn behind the library.
         for (name, library) in [("open-film", false), ("film-scenes", true)] {
@@ -108,30 +110,44 @@ impl Scout {
                 stop: scout.stop.clone(),
                 engine: None,
                 done: HashSet::new(),
-                library,
+                library: library.then(|| scout.library.clone()),
             };
             std::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || {
-                    yield_to_playback();
+                    yield_to_playback(library);
                     if library { job.walk() } else { job.follow() }
                 })
                 .ok()?;
         }
         Some(scout)
     }
+
+    /// Off by default and on battery power. An open film is always answered.
+    pub(super) fn prepare_library(&self, allowed: bool) {
+        if self.library.swap(allowed, Ordering::AcqRel) != allowed {
+            wake();
+        }
+    }
 }
 
-/// Playback and the interface always win over these workers.
-fn yield_to_playback() {
+/// Playback and the interface always win over these workers. The library has
+/// all day, so macOS keeps it on the efficient cores.
+fn yield_to_playback(library: bool) {
     #[cfg(target_os = "macos")]
     // SAFETY: changes only the calling thread, which this module just started.
     unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+        let class = if library {
+            libc::qos_class_t::QOS_CLASS_BACKGROUND
+        } else {
+            libc::qos_class_t::QOS_CLASS_UTILITY
+        };
+        libc::pthread_set_qos_class_self_np(class, 0);
     }
     #[cfg(target_os = "linux")]
     // SAFETY: on Linux a zero id means the calling thread only.
     unsafe {
+        let _ = library;
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 19);
     }
 }
@@ -144,8 +160,8 @@ struct Job {
     engine: Option<Engine>,
     /// Looked at in this session, including films without previews.
     done: HashSet<(Uuid, Uuid)>,
-    /// Walks the library, so it makes way for a film that is playing.
-    library: bool,
+    /// Set for the library walk: whether it may work now.
+    library: Option<Arc<AtomicBool>>,
 }
 
 impl Job {
@@ -155,8 +171,15 @@ impl Job {
             let seen = wakes();
             let Some(server) = self.server() else { return };
             if let Some(wanted) = focus::wanted(&server) {
-                let ready = self.film(&server, wanted.item, wanted.version);
-                focus::prepared(&wanted, ready.unwrap_or(None).map(Arc::new));
+                match self.film(&server, wanted.item, wanted.version) {
+                    // Try again while the film is open: the network may return.
+                    Err(Failure::Unavailable) if self.engine.is_none() => {
+                        focus::offline(&wanted);
+                        drop((wanted, server));
+                        sleep(seen, Duration::from_secs(30));
+                    }
+                    ready => focus::prepared(&wanted, ready.unwrap_or(None).map(Arc::new)),
+                }
                 continue;
             }
             // Do not keep the models in memory between films.
@@ -168,7 +191,9 @@ impl Job {
 
     fn walk(&mut self) {
         let mut next = 0;
-        while let Some(server) = self.server() {
+        loop {
+            self.make_way();
+            let Some(server) = self.server() else { return };
             let time = match self.sweep(&server, next) {
                 Ok(Some(offset)) => {
                     next = offset;
@@ -200,10 +225,17 @@ impl Job {
         }
     }
 
-    /// Leave the network and the processor to a film that is playing.
+    /// Leave the network and the processor to a film that is playing, and the
+    /// battery to its owner.
     fn make_way(&self) {
-        while self.library && focus::watching() && self.server().is_some() {
-            self.pause(Duration::from_secs(5));
+        let Some(allowed) = &self.library else { return };
+        loop {
+            let seen = wakes();
+            let free = allowed.load(Ordering::Acquire) && !focus::watching();
+            if free || self.server().is_none() {
+                return;
+            }
+            sleep(seen, Duration::from_secs(600));
         }
     }
 
@@ -427,8 +459,12 @@ fn recognize(
         image::imageops::FilterType::CatmullRom,
     );
     let mut seen = Vec::new();
-    for face in engine.faces(&image, 0.7)? {
-        if let Some(face) = engine.signature(&image, &face)?
+    // Below 24 pixels in the preview almost no face can be named, and a crowd
+    // has many of them. Each comparison costs as much as finding all faces.
+    let smallest = (24 * zoom) as f32;
+    let faces = engine.faces(&image, 0.7)?;
+    for face in faces.iter().filter(|face| face.height() >= smallest) {
+        if let Some(face) = engine.signature(&image, face)?
             && let Some(person) = closest(&face, cast)
         {
             seen.push(person);
@@ -445,6 +481,7 @@ fn model(directory: &Path) -> Option<Vec<u8>> {
     }
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(600)))
             .build(),
     );
@@ -487,8 +524,12 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Memory only, so a shell may ask on every tick. The people are positions in
 /// the cast that `focus` returned for the same stream.
 pub fn people_on_screen(location: &str, seconds: f64) -> Option<Value> {
-    let (visible, preparing) = focus::on_screen(location, seconds)?;
-    Some(json!({"visible": visible, "preparing": preparing}))
+    let (visible, state) = match focus::on_screen(location, seconds)? {
+        OnScreen::Cast(visible) => (visible, "ready"),
+        OnScreen::Preparing => (Vec::new(), "preparing"),
+        OnScreen::Offline => (Vec::new(), "offline"),
+    };
+    Some(json!({"visible": visible, "state": state}))
 }
 
 #[cfg(test)]

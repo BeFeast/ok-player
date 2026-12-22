@@ -311,13 +311,15 @@ final class JellyfinLibrary {
     /// A trailer is part of reading about the film. Leaving it returns here.
     func keepPageOnce() { keepsPage = selection != nil }
 
-    @ObservationIgnored private var scouted: Int?
+    @ObservationIgnored private var scouted: (account: Int, ahead: Bool)?
 
-    /// Let the core work out who is on screen in each film, once per sign-in.
-    func prepareScenes() {
-        guard user != nil, !applyingVisibility, !privateSession, !previewing, scouted != account else { return }
-        scouted = account
-        send(["action": "scout"]) { _ in }
+    /// Let the core work out who is on screen in an open film and, while power
+    /// is plentiful, in the rest of the library ahead of time.
+    func prepareScenes(ahead: Bool) {
+        guard user != nil, !applyingVisibility, !privateSession, !previewing,
+              scouted?.account != account || scouted?.ahead != ahead else { return }
+        scouted = (account, ahead)
+        send(["action": "scout", "library": ahead]) { _ in }
     }
 
     private(set) var details: MovieDetails?

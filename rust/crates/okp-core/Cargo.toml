@@ -7,6 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+# Names the people in a scene. Only a player that shows them should carry the
+# inference code, never the updater.
+faces = ["dep:tract-onnx"]
 loopback-fixtures = []
 signed-updates = ["dep:sequoia-openpgp"]
 
@@ -21,7 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tract-onnx = "0.23.12"
+tract-onnx = { version = "0.23.12", default-features = false, optional = true }
 tungstenite.workspace = true
 ureq.workspace = true
 uuid = { version = "1.23.4", features = ["serde", "v4"] }

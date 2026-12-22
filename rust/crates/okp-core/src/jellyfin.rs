@@ -6,6 +6,7 @@ mod credential;
 mod direct;
 mod discover;
 mod excerpt;
+#[cfg(feature = "faces")]
 mod faces;
 mod focus;
 mod identity;
@@ -17,6 +18,10 @@ mod posters;
 mod queue;
 mod scenes;
 pub use scenes::{local_scene_movie, scene_at};
+#[cfg(feature = "faces")]
+mod scout;
+#[cfg(not(feature = "faces"))]
+#[path = "jellyfin/no_scout.rs"]
 mod scout;
 pub use scout::people_on_screen;
 mod server;
@@ -195,8 +200,12 @@ enum Action {
     Similar {
         id: String,
     },
-    /// Start preparing who is on screen. A shell asks once per sign-in.
-    Scout,
+    /// Name the people in an open film. `library` also prepares the other
+    /// films ahead of time. A shell clears it on battery power.
+    Scout {
+        #[serde(default)]
+        library: bool,
+    },
     Play {
         #[serde(default)]
         allow_copy: bool,
@@ -799,12 +808,15 @@ impl Jellyfin {
                         let found = similar(server, visibility, &id, self.viewing.private)?;
                         return self.catalogue.relate(&id, found, &self.viewing);
                     }
-                    Action::Scout => {
+                    Action::Scout { library } => {
                         if self.scout.is_none()
                             && let Some(cache) = &self.viewing.posters
                         {
                             let (root, account) = cache.location();
                             self.scout = scout::Scout::start(server, root, account);
+                        }
+                        if let Some(scout) = &self.scout {
+                            scout.prepare_library(library);
                         }
                         return Ok(json!({}));
                     }

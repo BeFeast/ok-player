@@ -92,6 +92,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @MainActor var focusLocation: String?
     @MainActor var focusButton: NSButton?
     @MainActor var focusDwell: HoverDwell?
+    var powerWatch: PowerWatch?
     @MainActor var focusHovered: Date?
     @MainActor var checkedFocusSource: MediaSource?
     @MainActor var localFocusMovie: Data?

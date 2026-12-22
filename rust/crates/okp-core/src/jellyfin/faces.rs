@@ -140,6 +140,10 @@ impl Face {
         self.bounds[2] * self.bounds[3]
     }
 
+    pub(super) fn height(&self) -> f32 {
+        self.bounds[3]
+    }
+
     fn overlap(&self, other: &Self) -> f32 {
         let span = |axis: usize| {
             let end = (self.bounds[axis] + self.bounds[axis + 2])
