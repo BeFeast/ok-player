@@ -12367,6 +12367,7 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
             actions.is_sensitive(),
             "the actions of a missing row stay usable"
         );
+        actions.popup();
         let popover = actions.popover().expect("actions popover");
         let remove = descendants_with_class(popover.upcast_ref(), "okp-history-menu-action")
             .into_iter()

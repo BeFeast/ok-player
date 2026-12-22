@@ -38,6 +38,26 @@ fn name<T: PartialEq>(items: &[(&'static str, T)], selected: T) -> &'static str 
         .find(|(_, v)| *v == selected)
         .map_or("", |(s, _)| s)
 }
+
+/// Channels built at once: more than a tall window shows.
+const FIRST_CHANNELS: usize = 40;
+/// Channels added in one turn of the main loop after that.
+const CHANNEL_STEP: usize = 20;
+
+struct ChannelLook {
+    id: String,
+    name: String,
+    count: usize,
+    current: bool,
+}
+/// The channel list of the rail. `buttons` is the part of `looks` that has widgets.
+#[derive(Default)]
+pub(super) struct ChannelRows {
+    looks: Vec<ChannelLook>,
+    buttons: Vec<gtk::Button>,
+    serial: u64,
+}
+
 impl YoutubeView {
     fn choices<T: Copy + PartialEq + 'static>(
         self: &Rc<Self>,
@@ -338,26 +358,88 @@ impl YoutubeView {
         )));
         self.channels();
     }
+    /// The channel list. An account follows hundreds of channels: rows that stay are updated
+    /// in place, and a new list is filled in after the first screen of it.
     pub(super) fn channels(self: &Rc<Self>) {
-        clear(&self.channel_list);
-        let m = self.data.borrow();
-        let counts = channel_counts(&m.cache, m.manager.state());
-        let q = self.channel_filter.text().to_lowercase();
-        for c in &m.cache.channels {
-            if !c.name.to_lowercase().contains(&q)
-                && !c
-                    .handle
-                    .as_ref()
-                    .is_some_and(|h| h.to_lowercase().contains(&q))
-            {
-                continue;
+        let looks: Vec<ChannelLook> = {
+            let m = self.data.borrow();
+            let counts = channel_counts(&m.cache, m.manager.state());
+            let q = self.channel_filter.text().to_lowercase();
+            m.cache
+                .channels
+                .iter()
+                .filter(|c| {
+                    c.name.to_lowercase().contains(&q)
+                        || c.handle
+                            .as_ref()
+                            .is_some_and(|h| h.to_lowercase().contains(&q))
+                })
+                .map(|c| ChannelLook {
+                    id: c.channel_id.clone(),
+                    name: c.name.clone(),
+                    count: *counts.get(&c.channel_id).unwrap_or(&0),
+                    current: matches!(&m.feed, FeedKind::Channel(id) if *id == c.channel_id),
+                })
+                .collect()
+        };
+        let mut rows = self.channel_rows.borrow_mut();
+        if rows.looks.len() == looks.len()
+            && rows
+                .looks
+                .iter()
+                .zip(&looks)
+                .all(|(old, new)| old.id == new.id && old.name == new.name)
+        {
+            for ((button, old), new) in rows.buttons.iter().zip(&rows.looks).zip(&looks) {
+                if old.count != new.count
+                    && let Some(count) = button
+                        .child()
+                        .and_then(|line| line.last_child())
+                        .and_downcast::<gtk::Label>()
+                {
+                    count.set_text(&new.count.to_string());
+                }
+                if old.current != new.current {
+                    selected(button, new.current);
+                }
             }
-            self.channel_list.append(&self.nav(
-                &c.name,
-                FeedKind::Channel(c.channel_id.clone()),
-                *counts.get(&c.channel_id).unwrap_or(&0),
-            ));
+            rows.looks = looks;
+            return;
         }
+        clear(&self.channel_list);
+        rows.buttons.clear();
+        rows.looks = looks;
+        rows.serial += 1;
+        let serial = rows.serial;
+        drop(rows);
+        if self.add_channels(FIRST_CHANNELS) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(FILL_DELAY, move || {
+            glib::idle_add_local(move || match weak.upgrade() {
+                Some(v)
+                    if v.channel_rows.borrow().serial == serial
+                        && !v.add_channels(CHANNEL_STEP) =>
+                {
+                    glib::ControlFlow::Continue
+                }
+                _ => glib::ControlFlow::Break,
+            });
+        });
+    }
+    /// The next `count` channels; whether the list is complete.
+    fn add_channels(self: &Rc<Self>, count: usize) -> bool {
+        let mut rows = self.channel_rows.borrow_mut();
+        let start = rows.buttons.len();
+        let end = (start + count).min(rows.looks.len());
+        for index in start..end {
+            let look = &rows.looks[index];
+            let button = self.nav(&look.name, FeedKind::Channel(look.id.clone()), look.count);
+            self.channel_list.append(&button);
+            rows.buttons.push(button);
+        }
+        end == rows.looks.len()
     }
     fn dialog(&self, title: &str) -> gtk::Dialog {
         let dialog = gtk::Dialog::builder()

@@ -69,6 +69,18 @@ fn menu(text: &str, tip: &str) -> (gtk::MenuButton, gtk::Box) {
     b.add_css_class("yt-menu");
     b.set_tooltip_text(Some(tip));
     b.set_valign(gtk::Align::Center);
+    let body = menu_body(&b);
+    (b, body)
+}
+/// The body of a menu button's popover, which is made the first time it is asked for.
+fn menu_body(b: &gtk::MenuButton) -> gtk::Box {
+    if let Some(body) = b
+        .popover()
+        .and_then(|pop| pop.child())
+        .and_downcast::<gtk::Box>()
+    {
+        return body;
+    }
     let pop = gtk::Popover::new();
     pop.set_has_arrow(false);
     pop.add_css_class("okp-browse-popover");
@@ -76,7 +88,7 @@ fn menu(text: &str, tip: &str) -> (gtk::MenuButton, gtk::Box) {
     body.add_css_class("yt-pop");
     pop.set_child(Some(&body));
     b.set_popover(Some(&pop));
-    (b, body)
+    body
 }
 #[derive(Default)]
 struct Cursor {
@@ -122,15 +134,19 @@ pub(crate) struct YoutubeView {
     footer: gtk::Label,
     cursor: RefCell<Cursor>,
     cards: RefCell<Vec<(gtk::Box, FeedVideo)>>,
+    built: RefCell<Option<cards::BuiltFeed>>,
     limit: Cell<usize>,
     thumbnails: Rc<thumbnails::Thumbnails>,
     restore_id: Cell<u64>,
     progress_changed: Cell<bool>,
     channel_filter: gtk::Entry,
     channel_list: gtk::Box,
+    channel_rows: RefCell<controls::ChannelRows>,
 }
 
 const BATCH: usize = 60;
+/// What is off screen is built after the page switch, so that it cannot slow it down.
+const FILL_DELAY: Duration = Duration::from_millis(120);
 impl YoutubeView {
     pub fn new(
         window: &gtk::ApplicationWindow,
@@ -220,12 +236,14 @@ impl YoutubeView {
             footer,
             cursor: RefCell::default(),
             cards: RefCell::default(),
+            built: RefCell::default(),
             limit: Cell::new(BATCH),
             thumbnails: Rc::default(),
             restore_id: Cell::default(),
             progress_changed: Cell::default(),
             channel_filter,
             channel_list,
+            channel_rows: RefCell::default(),
         });
         for entry in [&view.search, &view.channel_filter] {
             let weak = Rc::downgrade(&view);
@@ -370,7 +388,9 @@ impl YoutubeView {
     }
     pub fn refresh_if_changed(self: &Rc<Self>) {
         if self.started.get() && self.progress_changed.replace(false) {
-            self.render();
+            // Only what a watched video changes: its card and the unwatched counts.
+            self.render_rail();
+            self.render_feed();
         }
     }
     pub fn shown(self: &Rc<Self>) {
@@ -654,6 +674,7 @@ impl YoutubeView {
                 return;
             }
             Next | Previous => {
+                self.complete_feed();
                 let len = self.cards.borrow().len();
                 if action == Next
                     && self.cursor.borrow().index + 1 == len

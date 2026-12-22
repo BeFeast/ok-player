@@ -3531,6 +3531,10 @@ pub(crate) fn connect_player_window_resize(
     widget.add_controller(gesture);
 }
 
+/// A page switch is complete, fade included, within 300 ms of the click: the fade may take
+/// only a small part of that, the rest belongs to building and drawing the page.
+const PAGE_FADE_MS: u32 = 90;
+
 pub(crate) fn build_empty_surface(
     window: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
@@ -3562,7 +3566,7 @@ pub(crate) fn build_empty_surface(
     } else {
         gtk::StackTransitionType::None
     });
-    stack.set_transition_duration(if animations_enabled { 180 } else { 0 });
+    stack.set_transition_duration(if animations_enabled { PAGE_FADE_MS } else { 0 });
 
     let welcome_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
     welcome_host.set_hexpand(true);
@@ -3685,6 +3689,7 @@ pub(crate) fn build_empty_surface(
         history_scrolled: Rc::new(Cell::new(false)),
         model: Rc::new(RefCell::new(None)),
         history_model: Rc::new(RefCell::new(None)),
+        history_update: Rc::new(RefCell::new(None)),
         is_preview_substrate: Rc::new(Cell::new(false)),
         drop_target,
         stale: Rc::new(Cell::new(true)),

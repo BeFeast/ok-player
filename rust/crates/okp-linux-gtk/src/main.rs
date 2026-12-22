@@ -1333,6 +1333,8 @@ struct EmptySurface {
     history_scrolled: Rc<Cell<bool>>,
     model: Rc<RefCell<Option<okp_core::recents_shelf::WelcomeShelf>>>,
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
+    /// Shows a newer list on the History page as it is, with its filter, search and scroll.
+    history_update: Rc<RefCell<Option<HistoryUpdate>>>,
     is_preview_substrate: Rc<Cell<bool>>,
     /// Shown across the whole window while a file is dragged over it.
     drop_target: gtk::Box,
@@ -1374,6 +1376,9 @@ struct HistorySurfaceModel {
     cleared: bool,
     no_match: bool,
 }
+
+/// Takes the rows a built History page now lists.
+type HistoryUpdate = Rc<dyn Fn(Vec<okp_session::history::HistoryPageRow>)>;
 
 impl EmptySurface {
     fn widget(&self) -> &gtk::Revealer {
