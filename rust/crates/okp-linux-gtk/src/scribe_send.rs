@@ -746,6 +746,8 @@ mod tests {
         let dialog = build(parent, page, "A talk", 19.0, services, None);
         show(&dialog, state, &Rc::new(StatusToast::new()));
         dialog.server.set_text(server);
+        // A token skips the name lookup; preparing an upload is offline.
+        dialog.token.set_text("fixture");
         dialog
     }
 
@@ -804,11 +806,10 @@ mod tests {
             let state = playing("https://youtu.be/dQw4w9WgXcQ");
             let fetched = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&fetched);
-            // A literal private address: no name lookup, and preparing is offline.
             let dialog = open_window(
                 &parent,
                 &state,
-                "https://10.1.2.3",
+                "https://scribe.invalid",
                 Box::new(move |_, _, _| {
                     seen.store(true, Ordering::Release);
                     Err("fetched")
@@ -828,14 +829,26 @@ mod tests {
                 assert_eq!(dialog.banner_title.text(), "Not sent");
             }
 
+            // A cancel that arrives while the core prepares, just before it clears its flag.
+            dialog.canceled.set(false);
+            let mut sending = Box::pin(send(&dialog, &state));
+            let held = dialog.services.lock().unwrap();
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(sending.as_mut().poll(&mut context).is_pending());
+            dialog.cancel_sending();
+            drop(held);
+            let result = glib::MainContext::default().block_on(sending);
+            assert_eq!(result, Err(CANCELED.to_owned()));
+            assert!(!fetched.load(Ordering::Acquire));
+
             // The next attempt starts clean: its own error, not the old cancel.
-            dialog.server.set_text("http://10.1.2.3");
+            dialog.server.set_text("http://scribe.invalid");
             dialog.send.emit_clicked();
             run_until(|| !dialog.sending.get());
             assert_eq!(dialog.banner_title.text(), "This video was not sent");
             assert!(dialog.banner_detail.text().contains("HTTPS origin"));
 
-            dialog.server.set_text("https://10.1.2.3");
+            dialog.server.set_text("https://scribe.invalid");
             dialog.send.emit_clicked();
             run_until(|| !dialog.sending.get());
             assert!(fetched.load(Ordering::Acquire));
@@ -856,7 +869,7 @@ mod tests {
             let dialog = open_window(
                 &parent,
                 &state,
-                "https://10.1.2.3",
+                "https://scribe.invalid",
                 Box::new(move |_, staging, cancel| {
                     let audio = staging.join("audio.m4a");
                     std::fs::write(&audio, b"aac").map_err(|_| "write")?;
