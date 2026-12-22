@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "command": {
+    "history": {
+      "action": {
+        "remove_missing": {
+          "sources": [
+            {
+              "kind": "local",
+              "location": "/Users/example/Downloads/film.mkv"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -670,6 +670,114 @@ final class HistoryModelTests: XCTestCase {
         XCTAssertNil(model.notice)
     }
 
+    /// A session that remembers `files` as local entries and finds them all missing.
+    private func rememberMissing(_ names: [String]) throws
+        -> (HistoryEntry, remembered: () -> [String], add: (String) -> Void) {
+        var entry = try HistoryFixtures.localEntry()
+        entry.available = false
+        var remembered = names.map { "/Users/example/Downloads/\($0)" }
+        session.answer = { query in
+            switch query {
+            case .missing: return .history(result: .missing(count: UInt64(remembered.count)))
+            case .timeline:
+                let rows = remembered.map { path in
+                    var row = entry
+                    row.source.location = path
+                    return row
+                }
+                return HistoryFixtures.page(sections: rows.isEmpty
+                                                ? [] : [HistorySection(bucket: .earlier, header: "EARLIER", entries: rows)])
+            default: return nil
+            }
+        }
+        session.reply = { action in
+            switch action {
+            case .removeMissing(let sources): remembered.removeAll { path in sources.contains { $0.location == path } }
+            case .relocate(let source, _): remembered.removeAll { $0 == source.location }
+            default: return .history(result: .unchanged)
+            }
+            return .history(result: .done)
+        }
+        entry.source.location = remembered[0]
+        return (entry, { remembered }, { remembered.append($0) })
+    }
+
+    private var lastTimelineIsMissing: Bool? {
+        for case .timeline(_, _, _, _, _, let missing) in session.queries.reversed() { return missing }
+        return nil
+    }
+
+    func testTheMissingFilterListsOnlyMissingFilesAndRemovesThemAfterConfirmation() throws {
+        let (_, remembered, forgetLater) = try rememberMissing(["one.mkv", "two.mkv"])
+        let model = pageModel()
+        var toasts: [String] = []
+        var confirm: (() -> Void)?
+        var counts: [Int] = []
+        model.onToast = { toasts.append($0) }
+        model.confirmRemoveMissing = { count, confirmed in
+            counts.append(count)
+            confirm = confirmed
+        }
+        model.refresh()
+        model.refreshMissing()
+        XCTAssertEqual(model.missingCount, 2)
+        XCTAssertEqual(lastTimelineIsMissing, false)
+
+        model.showMissing()
+        XCTAssertTrue(model.showsMissing)
+        XCTAssertEqual(lastTimelineIsMissing, true)
+        model.setCategory(nil)
+        XCTAssertFalse(model.showsMissing, "All leaves the filter although no category was set")
+        XCTAssertEqual(lastTimelineIsMissing, false)
+
+        model.showMissing()
+        model.requestRemoveMissing()
+        XCTAssertEqual(session.actions, [], "nothing is removed before the answer")
+        XCTAssertEqual(remembered().count, 2)
+        // Another file goes missing while the question is on screen: it was not asked about.
+        let asked = remembered().map { MediaSource(kind: .local, location: $0) }
+        forgetLater("/Users/example/Downloads/three.mkv")
+        try XCTUnwrap(confirm)()
+        XCTAssertEqual(session.actions, [.removeMissing(sources: asked)])
+        XCTAssertEqual(remembered(), ["/Users/example/Downloads/three.mkv"])
+        XCTAssertTrue(model.showsMissing)
+        XCTAssertEqual(model.missingCount, 1)
+        model.requestRemoveMissing()
+        try XCTUnwrap(confirm)()
+        XCTAssertEqual(counts, [2, 1])
+        XCTAssertFalse(model.showsMissing, "an empty filter gives way to All")
+        XCTAssertEqual(lastTimelineIsMissing, false)
+        XCTAssertEqual(toasts, Array(repeating: "Missing files removed from history", count: 2))
+    }
+
+    func testFindPointsAMissingEntryAtTheChosenFileAndIsNotOfferedForAnOfflineOne() throws {
+        let (entry, remembered, _) = try rememberMissing(["one.mkv", "two.mkv"])
+        let model = pageModel()
+        var asked = 0
+        model.chooseFile = { _, chosen in
+            asked += 1
+            chosen(URL(fileURLWithPath: "/Users/example/Movies/one.mkv"))
+        }
+        var offline = entry
+        offline.offline = true
+        XCTAssertFalse(offline.isMissing)
+        XCTAssertEqual(offline.unavailableLabel, "Offline")
+        model.requestFind(offline)
+        XCTAssertEqual(asked, 0)
+
+        XCTAssertEqual(entry.unavailableLabel, "Missing")
+        model.requestFind(entry)
+        XCTAssertEqual(session.actions, [.relocate(
+            source: entry.source, to: MediaSource(kind: .local, location: "/Users/example/Movies/one.mkv"))])
+        XCTAssertEqual(remembered(), ["/Users/example/Downloads/two.mkv"])
+        XCTAssertEqual(model.missingCount, 1)
+        XCTAssertNil(model.notice)
+
+        session.reply = { _ in .history(result: .failed(message: "the history could not be saved")) }
+        model.requestFind(entry)
+        XCTAssertEqual(model.notice?.contains("the history could not be saved"), true)
+    }
+
     func testARemovalTheSessionCouldNotSaveSaysSoAndKeepsTheRow() throws {
         let page = try HistoryFixtures.pageReply()
         session.answer = { _ in page }
@@ -767,6 +875,7 @@ final class HistoryModelTests: XCTestCase {
             case .welcomeShelf, .continueWatching: return shelf
             case .page, .pageWindow, .timeline: return page
             case .libraryMarks: return .history(result: .libraryMarks(privateSession: false, marks: []))
+            case .missing: return .history(result: .missing(count: 0))
             case .privacy:
                 return .history(result: .privacy(privateSession: false, retention: .forever,
                                                  retentionOptions: HistoryRetention.defaultOptions,
