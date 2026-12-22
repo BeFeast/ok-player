@@ -1,5 +1,10 @@
 name: Rust
 
+# Two jobs. "Rust workspace (Linux)" is the check branch protection requires: repository
+# gates, rustfmt, Clippy and the workspace tests, and nothing slower. "Linux smokes" runs
+# everything that needs a virtual display, a packaging tool or minutes of real playback;
+# it runs on main, and on a pull request that touches what it covers.
+#
 # Native workspace gate; Debian container provisioning and Windows stay in
 # GitHub CI until their isolated Forgejo runner surfaces are available.
 
@@ -20,31 +25,37 @@ on:
   # event, so nothing is lost: the declaration is re-read live from the API.
 
 # A title or body edit gets its own group (#837): it must not cancel a source run
-# of the same head, which is the evidence the edit run may reuse.
+# of the same head, which is the evidence the edit run may reuse. Each main commit is
+# its own group: Forgejo queues a whole run behind its group, so a shared one would keep
+# the next commit's required check waiting for this commit's smokes.
 concurrency:
-  group: rust-${{ github.ref }}-${{ github.event.action == 'edited' && 'edit' || 'source' }}
+  group: rust-${{ github.event_name == 'push' && github.sha || github.ref }}-${{ github.event.action == 'edited' && 'edit' || 'source' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
   pull-requests: read
 
+env:
+  CARGO_BUILD_JOBS: 4
+  CARGO_INCREMENTAL: 0
+  # The smokes launch the player many times with fresh profiles: keep it
+  # from downloading its own yt-dlp and Deno on each launch. The Open URL
+  # smoke turns the copy on with a local release for its own case (#1230).
+  OKP_MANAGED_TOOLS: "off"
+
 jobs:
   rust:
     name: Rust workspace (Linux)
-    runs-on: ubuntu-latest
+    # The repository variable can point this job at runners fast enough for it.
+    runs-on: ${{ vars.RUST_CHECK_RUNNER || 'ubuntu-latest' }}
     # Not every runner behind ubuntu-latest honours this: a runner's own job
     # timeout wins when it is shorter, and one of them stops a job at 60
     # minutes, post steps included (#1235). Keep a cold-cache pull request
     # well inside 60 minutes rather than relying on this value.
     timeout-minutes: 90
-    env:
-      CARGO_BUILD_JOBS: 4
-      CARGO_INCREMENTAL: 0
-      # The smokes launch the player many times with fresh profiles: keep it
-      # from downloading its own yt-dlp and Deno on each launch. The Open URL
-      # smoke turns the copy on with a local release for its own case (#1230).
-      OKP_MANAGED_TOOLS: "off"
+    outputs:
+      smokes: ${{ steps.smoke-scope.outputs.smokes }}
     steps:
       # Full history: the source-text-only test check compares the allowlist
       # against its state on the base commit to prove the allowlist only shrank.
@@ -75,45 +86,97 @@ jobs:
         if: github.event_name != 'pull_request'
         run: python3 scripts/check-unfinished-work.py --root .
 
-      # A title or body edit re-runs the declaration gates above; the build and
-      # tests below are evidence about the head commit, not the description. When
-      # this check's newest finished status on the same head is a success, the edit
-      # run reuses it (#837). A source push, a reopen, a failed or cancelled earlier
-      # run, or any API problem builds as before.
-      - name: Reuse source evidence for a description edit
-        id: source-evidence
-        if: github.event_name == 'pull_request' && github.event.action == 'edited'
-        env:
-          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FORGEJO_API_URL: ${{ github.api_url }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: >-
-          ./scripts/ci-head-already-passed.py "$HEAD_SHA"
-          "Rust / Rust workspace (Linux) (pull_request)" >>"$GITHUB_OUTPUT"
-          && cat "$GITHUB_OUTPUT"
-
       # --require-base-ref on pull requests: the allowlist growth guard is the
       # only rule that catches a new offender added together with its allowlist
       # entry, so an empty BASE_REF must fail the job rather than quietly skip
       # the comparison.
       - name: Tests assert behaviour, not source text
-        if: steps.source-evidence.outputs.reused != 'true'
         env:
           BASE_REF: ${{ github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || 'origin/main' }}
         run: >-
           python3 scripts/check-source-grep-tests.py --root .
           ${{ github.event_name == 'pull_request' && '--require-base-ref' || '' }}
 
+      # Main writes the Cargo cache, one entry per runner and lock file. A main run on a
+      # runner without the entry must build in full to write it, whatever else is known.
+      - name: Does this runner have the Cargo cache for this lock file?
+        id: cargo-entry
+        if: github.event_name == 'push'
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-deps-${{ hashFiles('rust/Cargo.lock') }}
+          lookup-only: true
+
+      # The build and tests below are evidence about the source tree. They run once per
+      # tree: a title or body edit reuses this check's result on the same head (#837), and
+      # a merge that gives main exactly the tree of the pull request it merged, workflow
+      # file included, reuses the pull request's result. A source push, a reopen, a merge
+      # of an outdated branch, a check that failed, was cancelled or never finished, or any
+      # API problem builds in full. The gates above run every time.
+      - name: Reuse source evidence for the same tree
+        id: source-evidence
+        if: github.event.action == 'edited' || steps.cargo-entry.outputs.cache-hit == 'true'
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORGEJO_API_URL: ${{ github.api_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: >-
+          ./scripts/ci-head-already-passed.py ${{ github.event_name == 'push' && '--merged' || '' }} "$HEAD_SHA"
+          "Rust / Rust workspace (Linux) (pull_request)" >>"$GITHUB_OUTPUT"
+          && cat "$GITHUB_OUTPUT"
+
+      # The whole rule for "Linux smokes" on a pull request: scripts and packaging, the
+      # signed updater, and the player's window, OSC, idle canvas and settings layout.
+      # Other changes get their smokes on main.
+      - name: Does the change touch what the smokes cover?
+        id: smoke-scope
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed="$(git diff --name-only "$BASE_SHA...HEAD")"
+          if grep -E \
+            -e '^(\.forgejo/workflows/rust\.yml$|scripts/|installer/|rust/packaging/)' \
+            -e '^rust/crates/okp-core/src/(bin/|signed_update)' \
+            -e '^rust/crates/okp-linux-gtk/(icons/|src/(window|compact_mode|top_bar|osc_bar|controls|home_view|settings_window|css|shell_css|chrome_icons))' \
+            <<<"$changed"; then
+            echo "smokes=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "No covered path; the smokes run on main."
+          fi
+
+      # Formatting needs only the toolchain, so it is judged before anything slow is
+      # installed or restored.
+      - name: Install Rust toolchain
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1 -c clippy -c rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Format
+        if: steps.source-evidence.outputs.reused != 'true'
+        working-directory: rust
+        run: cargo fmt --all -- --check
+
       - name: Source-grep detector tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: python3 -B scripts/tests/check-source-grep-tests.Tests.py
+
       - name: Source-grep detector runtime-read and C# tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: python3 -B scripts/tests/check-source-grep-tests.runtime-reads.Tests.py
 
-      - name: AppImage publication and managed install policy
+      - name: Source evidence reuse decision tests
         if: steps.source-evidence.outputs.reused != 'true'
-        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/linux-appimage.Tests.py
+        run: python3 -B scripts/tests/ci-head-already-passed.Tests.py
+
+      - name: Forgejo declaration reader tests
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: python3 scripts/tests/read-forgejo-pr-declaration.Tests.py
 
       - name: Browser extension and native host tests
         if: steps.source-evidence.outputs.reused != 'true'
@@ -123,88 +186,12 @@ jobs:
           node --test browser-extension/tests/bridge.test.mjs
           python3 -m unittest discover -s browser-extension/tests -p 'test_*.py' -v
 
-      - name: Install policy test dependencies
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-yaml
-          # act images may put a separate Python before the distro interpreter.
-          echo "/usr/bin" >> "$GITHUB_PATH"
-
-      - name: Check workflow script dependencies and path filters
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: |
-          /usr/bin/python3 -B scripts/tests/check-workflow-paths.Tests.py
-          /usr/bin/python3 -B scripts/check-workflow-paths.py --root .
-
       - name: Install Linux dependencies
         if: steps.source-evidence.outputs.reused != 'true'
-        shell: bash
         run: |
-          sudo apt-get update
-          # The job container is thrown away afterwards, so the large Docker
-          # install skips durability syncs (#1235, #1268). The image already
-          # sets dpkg's force-unsafe-io, yet the install still makes ~26k
-          # fsync calls (dpkg database journal, triggers, maintainer scripts);
-          # on a runner with a slow disk they turned 78 s into 13-28 min.
-          # eatmydata turns them into no-ops for this one process tree only.
-          # Hosts without /.dockerenv keep the defaults, nothing persistent is
-          # written, and a failed eatmydata install falls back to plain apt.
-          apt_prefix=()
-          if [[ -f /.dockerenv ]] && sudo apt-get install -y --no-install-recommends eatmydata; then
-            apt_prefix=(eatmydata)
-          fi
-          # dbus backs the mock-portal file-reveal tests; xvfb, xfwm4 and xdotool back the
-          # display-backed toast and window-geometry smokes.
-          sudo "${apt_prefix[@]}" apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick gnupg
-
-      # Named one by one rather than globbed: a suite CI never reaches looks exactly like
-      # a suite with nothing to say (#720). It runs after the dependency step because it
-      # resolves connection ownership on a real session bus rather than faking the answer.
-      - name: GNOME/Wayland acceptance harness judges rows the way the contract says
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: ./scripts/tests/gnome-wayland-acceptance.Tests.sh
-
-      - uses: https://github.com/actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        if: steps.source-evidence.outputs.reused != 'true'
-        with:
-          dotnet-version: '9.0.x'
-
-      - name: Install Velopack CLI
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: |
-          dotnet tool install -g vpk --version 1.2.0
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-
-      - name: Install Rust toolchain
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1 -c clippy -c rustfmt
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      # One cache entry per toolchain and lock file, written only by main. Keying on
-      # the ref gave every pull request its own 2-3 GB entry, and compressing it after
-      # the last smoke took over three minutes, long enough to push a green pull
-      # request past the runner's deadline (#1235). Use a fixed main- prefix
-      # so fallback across lock files cannot restore old refs/pull/... entries.
-      - name: Restore Cargo dependencies and build outputs
-        if: steps.source-evidence.outputs.reused != 'true'
-        id: cargo-cache
-        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/db/
-            rust/target/
-          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
-
-      - name: Source evidence reuse decision tests
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: python3 -B scripts/tests/ci-head-already-passed.Tests.py
-      - name: Forgejo declaration reader tests
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: python3 scripts/tests/read-forgejo-pr-declaration.Tests.py
+          ./scripts/ci-linux-deps.sh
+          # act images may put a separate Python before the distro interpreter.
+          echo "/usr/bin" >> "$GITHUB_PATH"
 
       - name: macOS shell palette generation tests
         if: steps.source-evidence.outputs.reused != 'true'
@@ -244,25 +231,142 @@ jobs:
           PYTHONDONTWRITEBYTECODE: 1
         run: python3 scripts/tests/verify-macos-shards.Tests.py
 
-      - name: Signed AppImage updater transaction tests
+      - name: Check workflow script dependencies and path filters
         if: steps.source-evidence.outputs.reused != 'true'
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
-          cargo test --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
-          python3 -B scripts/tests/signed-updater.Tests.py rust/target/debug/okp-updater
+          /usr/bin/python3 -B scripts/tests/check-workflow-paths.Tests.py
+          /usr/bin/python3 -B scripts/check-workflow-paths.py --root .
+
+      - name: Lane split policy tests
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: ./scripts/tests/lane-split.Tests.sh
+
+      - name: Feeds workflow keeps the signed-archive handoff intact
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: ./scripts/tests/feeds-workflow.Tests.sh
+
+      # One cache entry per toolchain and lock file, written only by main. Keying on
+      # the ref gave every pull request its own 2-3 GB entry, and compressing it after
+      # the last smoke took over three minutes, long enough to push a green pull
+      # request past the runner's deadline (#1235). Use a fixed main- prefix
+      # so fallback across lock files cannot restore old refs/pull/... entries.
+      # An entry without "deps" in its key is older and also holds the workspace crates;
+      # it serves as a fallback until main writes a smaller one on that runner.
+      - name: Restore Cargo dependencies and build outputs
+        if: steps.source-evidence.outputs.reused != 'true'
+        id: cargo-cache
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-deps-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
+
+      - name: Clippy
+        if: steps.source-evidence.outputs.reused != 'true'
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Everything except real_mpv_local_handoff: that one binary plays real files for a
+      # third of the test time and runs in "Linux smokes". The list comes from Cargo, so a
+      # new test target is included without an edit here.
+      - name: Test
+        if: steps.source-evidence.outputs.reused != 'true'
+        working-directory: rust
+        shell: bash
+        run: |
+          targets="$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[].targets[] | select(.kind == ["test"]) | .name')"
+          grep -qx real_mpv_local_handoff <<<"$targets"
+          mapfile -t tests < <(grep -vx real_mpv_local_handoff <<<"$targets")
+          cargo test --workspace --lib --bins "${tests[@]/#/--test=}"
+          cargo test --workspace --doc
+
+      # A fresh checkout rebuilds every workspace crate whatever the cache holds, and their
+      # outputs were two thirds of it: 6 of 9.4 GB unpacked by each run. Only main runs this
+      # step and Cargo refuses an unknown name, so a fixed list would turn main red after a
+      # green pull request that removes or renames a crate.
+      - name: Keep only dependencies in the cache
+        if: ${{ success() && steps.source-evidence.outputs.reused != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        working-directory: rust
+        shell: bash
+        run: |
+          members="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].name')"
+          mapfile -t crates <<<"$members"
+          cargo clean "${crates[@]/#/--package=}"
+
+      # Last, so a pull request never pays for it and a failing main run saves nothing.
+      - name: Save Cargo dependencies and build outputs
+        if: ${{ success() && steps.source-evidence.outputs.reused != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: https://code.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  smokes:
+    name: Linux smokes
+    needs: rust
+    # Not a required check. On main it says whether the merged player still works on a
+    # display, so a red run there needs an owner.
+    if: github.event_name == 'push' || needs.rust.outputs.smokes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # The file dialog smoke defaults to this compiler and the others to none; a different
+      # value makes Cargo rebuild ring and everything above it between two smokes.
+      CC: /usr/bin/cc
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      # The same rule as in the job above, for this job's own check.
+      - name: Reuse source evidence for the same tree
+        id: source-evidence
+        if: github.event.action == 'edited' || github.event_name == 'push'
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORGEJO_API_URL: ${{ github.api_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: >-
+          ./scripts/ci-head-already-passed.py ${{ github.event_name == 'push' && '--merged' || '' }} "$HEAD_SHA"
+          "Rust / Linux smokes (pull_request)" >>"$GITHUB_OUTPUT"
+          && cat "$GITHUB_OUTPUT"
+
+      - name: Install Linux dependencies
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: |
+          ./scripts/ci-linux-deps.sh
+          # act images may put a separate Python before the distro interpreter.
+          echo "/usr/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: AppImage publication and managed install policy
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/linux-appimage.Tests.py
 
       - name: Candidate gate split tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/candidate-gate-split.Tests.sh
+
       - name: Narrow-width seam aiming tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/narrow-width-seam.Tests.sh
+
       - name: OSC contrast guard tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/osc-contrast-guard.Tests.sh
-      - name: Lane split policy tests
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: ./scripts/tests/lane-split.Tests.sh
+
       - name: Night GUI QA driver policy tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/ok-player-night-gui-qa.Tests.sh
@@ -306,10 +410,6 @@ jobs:
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/candidate-packaging-mode.Tests.sh
 
-      - name: Feeds workflow keeps the signed-archive handoff intact
-        if: steps.source-evidence.outputs.reused != 'true'
-        run: ./scripts/tests/feeds-workflow.Tests.sh
-
       # container-fixup-ownership.Tests.sh exercises real user namespaces;
       # it stays mandatory on the matching-head GitHub Rust runner too.
 
@@ -334,22 +434,48 @@ jobs:
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/packaging-licenses.Tests.sh
 
-      - name: Format
+      # Named one by one rather than globbed: a suite CI never reaches looks exactly like
+      # a suite with nothing to say (#720). It runs after the dependency step because it
+      # resolves connection ownership on a real session bus rather than faking the answer.
+      - name: GNOME/Wayland acceptance harness judges rows the way the contract says
         if: steps.source-evidence.outputs.reused != 'true'
-        working-directory: rust
-        run: cargo fmt --all -- --check
+        run: ./scripts/tests/gnome-wayland-acceptance.Tests.sh
 
-      - name: Clippy
+      - uses: https://github.com/actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         if: steps.source-evidence.outputs.reused != 'true'
-        working-directory: rust
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        with:
+          dotnet-version: '9.0.x'
 
-      - name: Test
+      - name: Install Velopack CLI
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: |
+          dotnet tool install -g vpk --version 1.2.0
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Restore Cargo dependencies and build outputs
+        if: steps.source-evidence.outputs.reused != 'true'
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-deps-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
+
+      - name: Signed AppImage updater transaction tests
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
+          cargo test --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
+          python3 -B scripts/tests/signed-updater.Tests.py rust/target/debug/okp-updater
+
+      - name: Velopack pack resolves the candidate channel artifacts
         if: steps.source-evidence.outputs.reused != 'true'
         working-directory: rust
         env:
           OKP_RUN_VELOPACK_PACK_TEST: 1
-        run: cargo test --workspace
+        run: cargo test -p okp-linux-gtk real_velopack_pack_resolves_candidate_channel_artifact_identities
 
       - name: AppStream MetaInfo validation smoke
         if: steps.source-evidence.outputs.reused != 'true'
@@ -390,18 +516,23 @@ jobs:
       - name: Settings opens About whole and on one grid under a virtual display
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-settings-about.sh
+
       - name: Idle canvas survives a narrow window and gives its geometry back
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-idle-narrow-canvas.sh
+
       - name: Playback OSC reflows instead of clipping at a narrow window
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-osc-narrow-bar.sh
+
       - name: Volume thumb follows the pointer under a virtual display
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-volume-pointer.sh "$PWD/rust/target/debug/okp-linux-gtk"
+
       - name: Chrome icons come out of the binary, not the host icon theme
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-chrome-icons.sh
+
       # Named on its own rather than folded into another playback smoke: a file watched
       # to the end reopening near the end (#766) shipped because nothing ever played a
       # file to its end and opened it again.
@@ -410,67 +541,81 @@ jobs:
         run: |
           cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
           ./scripts/smoke-linux-resume-after-eof.sh
+
       # Linux plays Up Next through the session playlist (#895): three files of one folder,
       # opened from the command line, must play in natural order through the real engine and
       # return to idle after the last.
       - name: Auto-advance plays a folder in order and returns to idle
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-auto-advance.sh
+
       - name: Save playlist writes the current Up Next order as M3U
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-save-m3u-session.sh
+
       # The Chapters panel renders the session's chapters view (#993): a chaptered file lists
       # its chapters with cached frames, a chapterless one the Linux empty state and Detect
       # chapters, which resolves to the honest no-engine status.
       - name: Chapters panel renders the session view for real media
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-chapters-panel.sh
+
       - name: A–B loop cycles through the session engine action
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-ab-loop-session.sh
+
       # Lyrics come from the session's lyrics coordinator (#993): a synced sidecar renders and
       # its highlight walks the lines as the real engine plays; plain and missing sheets say so.
       - name: Lyrics render the session view for real audio
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-lyrics-session.sh
+
       # The online lyrics lookup (#993): against a loopback fake LRCLIB, the surface's own
       # Look up online / Try again / Cancel buttons fetch, cache, miss and cancel through the
       # session's lyrics coordinator, and nothing is fetched without a press.
       - name: Lyrics online lookup goes through the session against a fake LRCLIB
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-lyrics-lookup.sh
+
       # Screenshots go through the session's screenshot coordinator (#993): C saves the paused
       # frame twice without overwriting, Shift+C copies it and leaves no staging file behind.
       - name: Screenshots save and copy through the session coordinator
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-screenshots-session.sh
+
       # Media Information renders the session's sheet (#993): the real engine's streams,
       # counted track groups, grouped Stats and the Copy all text of a real file.
       - name: Media Information renders the session sheet for real media
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-media-info-session.sh
+
       # Open URL asks the session's URL resolver (#993): without yt-dlp the dialog says so and
       # a YouTube link gets the notice; with it the link is planned for resolution.
       - name: Open URL follows the session resolver's plan
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-open-url-session.sh
+
       - name: Integration links open media and queue through the session policy
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-integration-links.sh
+
       # The replay cache is the session's coordinator (#993): without yt-dlp Settings says so
       # and nothing is saved; with it a direct loopback video is saved while the engine plays.
       - name: Replay cache saves through the session coordinator
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-replay-cache-session.sh
+
       - name: Seek hover updates a stationary GTK card with a decoded session frame
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-seek-preview.sh "$PWD/rust/target/debug/okp-linux-gtk"
+
       # Export Clip goes through the session's clip export coordinator (#993): a typed range
       # of a real file is encoded by FFmpeg and verified; Escape cancels a running export and
       # its partial file is removed.
       - name: Export Clip encodes and cancels through the session coordinator
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-clip-export-session.sh
+
       # Save video downloads through the session's yt-dlp worker (#993): a loopback video
       # is fetched by a stand-in yt-dlp and copied under the suggested name; Escape on the
       # progress window cancels a hanging download and leaves nothing behind.
@@ -478,13 +623,7 @@ jobs:
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/smoke-linux-save-video-session.sh
 
-      # Last, so a pull request never pays for it and a failing main run saves nothing.
-      - name: Save Cargo dependencies and build outputs
-        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
-        uses: https://code.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/db/
-            rust/target/
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Real playback hands off from the stream to the saved file
+        if: steps.source-evidence.outputs.reused != 'true'
+        working-directory: rust
+        run: cargo test --workspace --test real_mpv_local_handoff

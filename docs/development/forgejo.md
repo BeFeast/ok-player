@@ -3,9 +3,13 @@
 The canonical repository and issue tracker are [Forgejo](https://git.oklabs.uk/BeFeast/ok-player).
 [GitHub](https://github.com/BeFeast/ok-player) remains the public downstream and existing distribution surface.
 
-`.forgejo/workflows/rust.yml` runs the existing Rust workspace gate,
-including formatting, Clippy, workspace tests, packaging policy tests and virtual
-display smoke tests. Pull request declarations are read live from Forgejo so
+`.forgejo/workflows/rust.yml` has two jobs. "Rust workspace (Linux)" is the required
+check: repository gates, formatting, Clippy and the workspace tests. "Linux smokes" runs
+the packaging policy tests, the virtual display smokes and the longest playback test on
+`main`, and on pull requests that touch what they cover. The repository variable
+`RUST_CHECK_RUNNER` names the runner label of the required job; without it the job runs on
+`ubuntu-latest`. A push to `main` reuses the green check of the pull request it merged when
+both have the same git tree. Pull request declarations are read live from Forgejo so
 reruns cannot approve a stale title or acceptance block. The initial bootstrap branch
 push exercised Actions before the workflow reached `main`; its push trigger
 was removed once the canonical PR existed. Only PR runs exercise declarations.
