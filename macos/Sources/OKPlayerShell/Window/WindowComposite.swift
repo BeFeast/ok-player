@@ -35,7 +35,7 @@ extension PlayerApp {
         if let bar = browser.nowPlaying.host { planes.append(bar) }
         if !music.isActive { planes.append(upNext.panel) }
         planes += [osc.abLoopBadge, osc.seekPreview, tracks.panel, statusLayer.toastView]
-            + controller.trafficLights + [controller.pinButton]
+            + controller.trafficLights
         if let dropTarget = dropTarget { planes.append(dropTarget.highlight) }
         if commandPopover.isShown { planes.append(commandPopover) }
         for view in planes where view.window === root.window && !view.isHiddenOrHasHiddenAncestor
