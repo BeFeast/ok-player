@@ -32,6 +32,8 @@ class PlayerWindow: NSWindow {
     var onPlayerInput: ((NSEvent) -> Bool)?
     var onBackgroundInput: ((NSEvent) -> Bool)?
     var onPasteURL: (() -> Void)?
+    /// Whether a drag on a picture or the video may move the window now.
+    var canDragByContent: () -> Bool = { false }
     var inputRouter: PlayerInputRouter?
     private var dispatchingWindowEvent: NSEvent?
 
@@ -256,6 +258,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         updatePin()
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.onCommand = { [weak self] command in self?.perform(command) ?? false }
+        window.canDragByContent = { [weak self] in self?.canDragWindow ?? false }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(lightVariantChanged),
                            name: .okPlayerLightVariantChanged, object: nil)

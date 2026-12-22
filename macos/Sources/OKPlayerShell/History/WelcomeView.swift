@@ -28,15 +28,6 @@ func historyStateText(_ entry: HistoryEntry) -> String {
     entry.state == .finished ? "✓ Finished" : entry.stateLabel
 }
 
-/// The part of Home's artwork that opens it: everything below the top row.
-struct HeroClickArea: Shape {
-    let row: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        Path(CGRect(x: rect.minX, y: rect.minY + row, width: rect.width, height: max(0, rect.height - row)))
-    }
-}
-
 struct WelcomeView: View {
     let model: ContinueWatchingModel
     let posters: HistoryPosters
@@ -258,19 +249,16 @@ struct WelcomeView: View {
         let bottom = min(riviera ? 56 : 40, open * (riviera ? 0.13 : 0.085))
         let metadataInk = Color(nsColor: .fromSRGB(azure ? 0x27496D : 0x274D56))
         return ZStack(alignment: .bottomLeading) {
-            HistoryButton("featured-preview", action: { model.resume(entry) }) {
-                HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
-                              width: panelWidth, height: height, spotlight: true, showsProgress: false)
-                    .overlay { backdrop(width: width) }
-                    .clipShape(mask)
-                    // The artwork continues behind the top row, its click does not:
-                    // a press there belongs to the row and moves the window.
-                    .contentShape(HeroClickArea(row: row))
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .accessibilityHidden(true)
-            .contextMenu { menu(for: entry) }
+            HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
+                          width: panelWidth, height: height, spotlight: true, showsProgress: false)
+                .overlay { backdrop(width: width) }
+                .clipShape(mask)
+                // A click opens the entry and a drag moves the window. The artwork
+                // continues behind the top row, whose presses belong to the row.
+                .overlay { WindowDragArea { model.resume(entry) }.padding(.top, row) }
+                .historyBounds("featured-preview", action: { model.resume(entry) })
+                .accessibilityHidden(true)
+                .contextMenu { menu(for: entry) }
 
             VStack(alignment: .leading, spacing: open < 250 ? 5 : 9) {
                 heading(compact: false, overArtwork: true)

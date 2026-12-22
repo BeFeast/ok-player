@@ -135,6 +135,7 @@ final class BrowserChrome {
     var searchText = ""
     var searchView: AnyView?
     @ObservationIgnored weak var searchField: NSTextField?
+    @ObservationIgnored var searchReturn: (() -> Void)?
     var queueShown = false
     var playlist = PlaylistState()
     var library: JellyfinLibrary?
@@ -142,6 +143,7 @@ final class BrowserChrome {
     @ObservationIgnored var playQueued: () -> Void = {}
     @ObservationIgnored var fullQueue: () -> Void = {}
     func dismissSearch() {
+        searchReturn = nil
         searchField = nil
         searchView = nil
         searching = false

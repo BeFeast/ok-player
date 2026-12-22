@@ -454,6 +454,37 @@ final class PlayerWindowControllerTests: XCTestCase {
         try checkBackgroundDrag(bar, x: bar.bounds.midX)
     }
 
+    func testDraggingThePictureMovesTheWindowAndOnlyAClickOpensIt() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let picture = WindowDragArea.Surface(frame: root.bounds)
+        var opened = 0
+        picture.click = { opened += 1 }
+        root.addSubview(picture)
+        controller.setLibraryVisible(true)
+        window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        let before = window.frame
+        let middle = picture.convert(NSPoint(x: picture.bounds.midX, y: picture.bounds.midY), to: nil)
+        try drag(from: middle, through: [CGVector(dx: 10, dy: -8), CGVector(dx: 30, dy: -20)], dispatchThroughWindow: true)
+        XCTAssertEqual(window.frame, before.offsetBy(dx: 30, dy: -20))
+        XCTAssertEqual(opened, 0)
+        try drag(from: middle, through: [CGVector(dx: 2, dy: 1)], dispatchThroughWindow: true)
+        XCTAssertEqual(opened, 1)
+    }
+
+    func testOneEscapeLeavesAnEmptySearchOpenedOverAFilm() {
+        let chrome = BrowserChrome()
+        var returns = 0
+        chrome.searching = true
+        XCTAssertFalse(chrome.cancelEmptySearch(), "a search opened from a page only closes")
+        chrome.searchReturn = { returns += 1 }
+        chrome.searchText = "alien"
+        XCTAssertFalse(chrome.cancelEmptySearch())
+        chrome.searchText = ""
+        XCTAssertTrue(chrome.cancelEmptySearch())
+        XCTAssertFalse(chrome.searching)
+        XCTAssertEqual(returns, 1)
+    }
+
     func testTrafficLightsSitInTheTopRowAndKeepTheirClicks() throws {
         let browser = BrowserLayout()
         browser.install(in: try XCTUnwrap(window.contentView), video: video, full: [])

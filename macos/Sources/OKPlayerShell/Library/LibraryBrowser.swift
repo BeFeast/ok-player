@@ -163,6 +163,15 @@ extension BrowserChrome {
         searching = true
     }
 
+    /// Opened over a film, an untouched search takes one Escape back to it.
+    /// With text in the field, Escape only closes the search.
+    func cancelEmptySearch() -> Bool {
+        guard searching, searchText.isEmpty, let back = searchReturn else { return false }
+        dismissSearch()
+        back()
+        return true
+    }
+
     @MainActor func focusSearch() {
         guard searching, let searchField, let window = searchField.window,
               window.attachedSheet == nil, !searchField.isHiddenOrHasHiddenAncestor else { return }
@@ -202,7 +211,7 @@ struct LibrarySearch: View {
                     .accessibilityLabel("Focus search")
                 HistorySearchField(text: Binding(get: { chrome.searchText }, set: { chrome.searchText = $0 }),
                                    placeholder: chrome.isPrivate ? "Search Library or paste a link" : "Search History and Library, or paste a link",
-                                   onCreate: { chrome.searchField = $0 })
+                                   onCreate: { chrome.searchField = $0 }, onCancel: chrome.cancelEmptySearch)
                     .frame(maxWidth: .infinity).frame(height: 18)
                 Button(action: chrome.dismissSearch) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
             }
@@ -337,8 +346,12 @@ struct LibrarySearch: View {
 extension PlayerApp {
     @MainActor func showUnifiedSearch() {
         guard window?.attachedSheet == nil, let localCatalog, let client else { return }
+        let overMedia = navigation.section == nil && navigation.hasPlayback
         if navigation.section == nil { browse(.home) }
         browser.chrome.presentSearch { makeLibrarySearch(client: client, localCatalog: localCatalog) }
+        if overMedia {
+            browser.chrome.searchReturn = { [weak self] in self?.closeJellyfinLibrary(keepingSelection: true) }
+        }
     }
 
     @MainActor private func makeLibrarySearch(client: SessionClient, localCatalog: LocalCatalog) -> AnyView {
