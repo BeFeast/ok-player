@@ -398,11 +398,15 @@ impl Session {
 
     /// Replace `QUIT_SAVE_TIMEOUT` for a test that quits and expects its queue
     /// back: a disk busy with other work can take longer than the real bound to
-    /// sync the document. Absent from application builds.
+    /// sync the document. Returns the bound it replaced. Absent from application
+    /// builds.
     #[cfg(any(test, feature = "loopback-fixtures"))]
     #[doc(hidden)]
-    pub fn set_quit_save_timeout(&self, timeout: Duration) {
-        lock(&self.shared.state).relaunch.quit_save_timeout = timeout;
+    pub fn set_quit_save_timeout(&self, timeout: Duration) -> Duration {
+        std::mem::replace(
+            &mut lock(&self.shared.state).relaunch.quit_save_timeout,
+            timeout,
+        )
     }
 
     pub(super) fn close_for_quit(&self) -> DispatchResult {

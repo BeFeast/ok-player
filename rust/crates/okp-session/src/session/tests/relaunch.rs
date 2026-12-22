@@ -1,5 +1,6 @@
 use super::*;
 use crate::protocol::{PlaylistState, RepeatMode};
+use crate::session::relaunch::QUIT_SAVE_TIMEOUT;
 use okp_core::queue_resume::{self, ResumeQueue};
 use std::fs;
 
@@ -10,8 +11,10 @@ fn session_at(root: &Path) -> (Session, Arc<FakeState>) {
         SessionHistory::open(&root.join("data")),
         Some(SettingsStore::open_at(root.join("settings.json"))),
     );
-    // These tests check what a quit saves, not how fast the disk syncs it.
-    session.set_quit_save_timeout(WAIT_LIMIT);
+    // These tests check what a quit saves, not how fast the disk syncs it. They
+    // lift the bound, so make sure that an application session starts with it.
+    let bound = session.set_quit_save_timeout(WAIT_LIMIT);
+    assert_eq!(bound, QUIT_SAVE_TIMEOUT);
     (session, engine)
 }
 
@@ -463,7 +466,6 @@ fn relaunch_timeout_cannot_publish_a_late_save() {
 }
 
 fn check_late_save(has_previous: bool) {
-    use crate::session::relaunch::QUIT_SAVE_TIMEOUT;
     // A quit gives up on a hung volume within seconds.
     const _: () = assert!(QUIT_SAVE_TIMEOUT.as_millis() < 3_000);
     let dir = tempfile::tempdir().unwrap();
@@ -478,7 +480,9 @@ fn check_late_save(has_previous: bool) {
     });
     let (release, wait) = std::sync::mpsc::channel();
     let (finished, done) = std::sync::mpsc::channel();
+    let (reached, held_since) = std::sync::mpsc::channel();
     let result = session.close_preparing(move |profile, snapshot| {
+        reached.send(Instant::now()).unwrap();
         // A simulated slow media volume, held until the test releases it after
         // the quit. Never leave a runaway test thread.
         wait.recv_timeout(WAIT_LIMIT).unwrap();
@@ -486,6 +490,7 @@ fn check_late_save(has_previous: bool) {
         finished.send(staged.is_ok()).unwrap();
         staged
     });
+    let returned = Instant::now();
     assert!(matches!(
         result,
         DispatchResult::Rejected {
@@ -493,6 +498,12 @@ fn check_late_save(has_previous: bool) {
             ..
         }
     ));
+    // Timed from the moment the volume stalls, so no disk sync is in it.
+    let waited = returned - held_since.recv_timeout(WAIT_LIMIT).unwrap();
+    assert!(
+        waited < Duration::from_secs(10),
+        "the quit waited {waited:?} for a hung volume"
+    );
     // The volume is still held, so the quit returned without waiting for it.
     assert_eq!(
         done.try_recv(),
