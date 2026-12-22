@@ -28,6 +28,15 @@ func historyStateText(_ entry: HistoryEntry) -> String {
     entry.state == .finished ? "✓ Finished" : entry.stateLabel
 }
 
+/// The part of Home's artwork that opens it: everything below the top row.
+struct HeroClickArea: Shape {
+    let row: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX, y: rect.minY + row, width: rect.width, height: max(0, rect.height - row)))
+    }
+}
+
 struct WelcomeView: View {
     let model: ContinueWatchingModel
     let posters: HistoryPosters
@@ -254,7 +263,9 @@ struct WelcomeView: View {
                               width: panelWidth, height: height, spotlight: true, showsProgress: false)
                     .overlay { backdrop(width: width) }
                     .clipShape(mask)
-                    .contentShape(mask)
+                    // The artwork continues behind the top row, its click does not:
+                    // a press there belongs to the row and moves the window.
+                    .contentShape(HeroClickArea(row: row))
             }
             .buttonStyle(.plain)
             .focusable(false)
