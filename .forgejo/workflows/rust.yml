@@ -140,7 +140,7 @@ jobs:
         run: |
           changed="$(git diff --name-only "$BASE_SHA...HEAD")"
           if grep -E \
-            -e '^(\.forgejo/workflows/rust\.yml$|scripts/|rust/packaging/)' \
+            -e '^(\.forgejo/workflows/rust\.yml$|scripts/|installer/|rust/packaging/)' \
             -e '^rust/crates/okp-core/src/(bin/|signed_update)' \
             -e '^rust/crates/okp-linux-gtk/(icons/|src/(window|compact_mode|top_bar|osc_bar|controls|home_view|settings_window|css|shell_css|chrome_icons))' \
             <<<"$changed"; then
@@ -285,11 +285,17 @@ jobs:
           cargo test --workspace --doc
 
       # A fresh checkout rebuilds every workspace crate whatever the cache holds, and their
-      # outputs were two thirds of it: 6 of 9.4 GB unpacked by each run.
+      # outputs were two thirds of it: 6 of 9.4 GB unpacked by each run. Only main runs this
+      # step and Cargo refuses an unknown name, so a fixed list would turn main red after a
+      # green pull request that removes or renames a crate.
       - name: Keep only dependencies in the cache
         if: ${{ success() && steps.source-evidence.outputs.reused != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
         working-directory: rust
-        run: cargo clean -p okp-core -p okp-ffi -p okp-linux-gtk -p okp-mpv -p okp-session -p okp-test-fixtures
+        shell: bash
+        run: |
+          members="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].name')"
+          mapfile -t crates <<<"$members"
+          cargo clean "${crates[@]/#/--package=}"
 
       # Last, so a pull request never pays for it and a failing main run saves nothing.
       - name: Save Cargo dependencies and build outputs
