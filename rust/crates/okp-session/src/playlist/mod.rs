@@ -1174,7 +1174,7 @@ impl SessionPlaylist {
         history: &crate::history::SessionHistory,
     ) {
         self.closed();
-        queue.restore_with_jellyfin(&mut self.list, jellyfin_streams);
+        queue.restore_rows(&mut self.list, jellyfin_streams);
         // The handoff only carries public IDs. Build the profile's title
         // index once, and only for a queue containing videos.
         let mut titles = std::cell::LazyCell::new(|| history.visible_youtube_titles());
@@ -1185,6 +1185,13 @@ impl SessionPlaylist {
             {
                 self.url_titles.insert(url.clone(), title);
             }
+        }
+    }
+
+    /// A restored row that was unavailable is authorized now.
+    pub(crate) fn authorized_row(&mut self, row: &PlaylistItem, stream: PlaylistItem) {
+        if self.list.replace_item(row, stream) {
+            self.touch();
         }
     }
 

@@ -169,6 +169,11 @@ private final class JellyfinConnection {
         }
     }
 
+    /// The session asks this client on its own worker, never on the caller.
+    func authorizeQueue(of session: OpaquePointer) {
+        if let handle { okp_session_set_jellyfin(session, handle) }
+    }
+
     func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void) {
         let sample = request["action"] as? String == "observe"
         let epoch = lock.withLock { viewingEpoch }
@@ -413,6 +418,10 @@ final class JellyfinLibrary {
     @ObservationIgnored var hasPlaylistStreams: () -> Bool = { false }
     @ObservationIgnored var visibilityChanged: (() -> Void)?
     @ObservationIgnored var viewingChanged: (() -> Void)?
+    /// The regular profile is ready, or there is no sign-in to wait for.
+    @ObservationIgnored var signInSettled: (() -> Void)?
+    /// Lets a session authorize the Jellyfin rows of its restored queue.
+    @ObservationIgnored private(set) var authorizeQueue: (OpaquePointer) -> Void = { _ in }
     @ObservationIgnored var editViewingHistory: ((HistoryAction) -> DispatchResult)?
     @ObservationIgnored var libraryVisible: () -> Bool = { false }
     @ObservationIgnored private var viewingDirectory: URL?
@@ -563,6 +572,7 @@ final class JellyfinLibrary {
         let connection = JellyfinConnection()
         self.init(send: connection.send)
         cancelPendingObservations = connection.cancelPendingObservations
+        authorizeQueue = connection.authorizeQueue
         sortStore = JellyfinSortStore(defaults: .standard)
     }
     init(send: @escaping Send) { self.send = send }
@@ -608,6 +618,7 @@ final class JellyfinLibrary {
             case .success(nil):
                 busy = false
                 restoring = false
+                signInSettled?()
             case .success(let saved?):
                 guard saved.valid else { expireSignIn(); return }
                 server = saved.server
@@ -648,6 +659,7 @@ final class JellyfinLibrary {
         if discard {
             forgetSignIn()
             sessionNotice = "Your saved Jellyfin sign-in has expired. Sign in again."
+            signInSettled?()
         }
     }
 
@@ -857,7 +869,10 @@ final class JellyfinLibrary {
                 finishSignIn(remember: remember)
             }
             visibilityChanged?()
-            if playlistProfile != nil { viewingChanged?() }
+            if playlistProfile != nil {
+                viewingChanged?()
+                signInSettled?()
+            }
             search()
             refreshViewingHistory()
         }

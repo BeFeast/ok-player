@@ -796,6 +796,19 @@ handoff. They use the existing command envelope and playlist events.
   rejects the file before sending an open command. New opens, handoffs,
   Close Media and privacy changes also cancel a pending read.
 
+Jellyfin rows are saved as references without a grant, so they need a client
+that is signed in to the same profile. Call `okp_session_set_jellyfin(session,
+client)` when that client is ready, and also when it is known to be signed out.
+The call may come before or after `restore_queue`:
+
+- A queue whose current row is a Jellyfin item waits, saved, until the call.
+  It then opens paused like any other queue.
+- Any other queue restores at once with its Jellyfin rows unavailable. The call
+  makes them playable in place and does not touch playback.
+- If the client refuses the current row (signed out, another profile, item
+  gone), nothing opens. The other rows appear in Up Next, and the saved queue
+  stays for a later launch until something else plays.
+
 The bounded `queue-resume.json` document lives in the configuration directory.
 Local-only queues keep the v1 format. A v2 queue can also contain public
 YouTube video pages before or after the current **local file**. In the

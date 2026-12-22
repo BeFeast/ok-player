@@ -146,6 +146,31 @@ final class JellyfinSessionTests: XCTestCase {
         XCTAssertEqual(store.saves, 1)
     }
 
+    func testRestoredQueueIsAuthorizedOnlyOnceTheSignInIsSettled() {
+        func launch(_ store: MemorySignIn, restore: JellyfinReply, profile: String? = nil) -> Int {
+            var settled = 0
+            let library = JellyfinLibrary { request, reply in
+                switch request["action"] as? String {
+                case "restore": reply(restore)
+                case "visibility": reply(JellyfinReply(viewing: true, playlistProfile: profile))
+                default: reply(JellyfinReply(items: []))
+                }
+            }
+            library.signInSettled = { settled += 1 }
+            library.configureSignInStore(store)
+            return settled
+        }
+        let user = JellyfinReply(user: "Viewer")
+        XCTAssertEqual(launch(MemorySignIn(saved), restore: user, profile: "profile"), 1)
+        XCTAssertEqual(launch(MemorySignIn(), restore: user), 1, "Nothing to wait for")
+        XCTAssertEqual(launch(MemorySignIn(saved), restore: JellyfinReply(error: "Expired", expired: true)), 1)
+        // The saved queue keeps waiting for a server that is only unreachable.
+        XCTAssertEqual(launch(MemorySignIn(saved), restore: JellyfinReply(error: "Unavailable")), 0)
+        let locked = MemorySignIn(saved)
+        locked.locked = true
+        XCTAssertEqual(launch(locked, restore: user), 0)
+    }
+
     func testLockedStoreAndOfflineServerRetainGrantButRevocationForgetsIt() {
         let store = MemorySignIn(saved)
         store.locked = true

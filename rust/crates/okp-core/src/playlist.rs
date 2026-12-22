@@ -539,6 +539,16 @@ impl Playlist {
         true
     }
 
+    /// Put `replacement` where `item` is, without moving the cursor or
+    /// changing the play order.
+    pub fn replace_item(&mut self, item: &PlaylistItem, replacement: PlaylistItem) -> bool {
+        let Some(row) = self.items.iter_mut().find(|row| *row == item) else {
+            return false;
+        };
+        *row = replacement;
+        true
+    }
+
     /// Drop all items (media closed). Play modes and the RNG state survive.
     pub fn clear(&mut self) {
         self.items.clear();

@@ -491,20 +491,29 @@ fn profile_change_between_quit_and_relaunch_does_not_reuse_old_jellyfin_authoriz
         session.dispatch(&Command::RestoreQueue {}),
         DispatchResult::Applied {}
     );
-    assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
-    assert_eq!(session.snapshot().status, Status::Idle);
-    assert!(playlist(&session).items.is_empty());
-    assert!(
-        !engine
-            .forwarded()
-            .iter()
-            .any(|cmd| matches!(cmd, Command::Open { .. }))
-    );
-    assert!(!pending(root).exists());
+    assert!(wait_for(|| !playlist(&session).items.is_empty()));
+    assert_refused_with_local_row(&session, &engine, &local);
+    // The whole queue stays saved for a launch signed in as profile A.
+    assert_eq!(saved_jellyfin_items(root), vec![ITEM_A.to_owned()]);
 
     drop(session);
     drop(jf_b);
     server_thread.join().unwrap();
+}
+
+/// Nothing opened, the Jellyfin row is current but unavailable, and the local
+/// row after it is in Up Next.
+fn assert_refused_with_local_row(session: &Session, engine: &FakeState, local: &Path) {
+    assert_eq!(session.snapshot().status, Status::Idle);
+    assert!(session.snapshot().source.is_none());
+    assert!(no_open_forwarded(engine));
+    let list = playlist(session);
+    assert_eq!(list.items.len(), 2);
+    assert_eq!(list.current_index, Some(0));
+    assert!(okp_core::jellyfin::is_unavailable_playlist_stream(
+        &list.items[0].source.location
+    ));
+    assert_eq!(list.items[1].source, MediaSource::local(local));
 }
 
 #[test]
@@ -552,15 +561,8 @@ fn unavailable_jellyfin_current_row_never_starts_replacement_while_other_unavail
             session.dispatch(&Command::RestoreQueue {}),
             DispatchResult::Applied {}
         );
-        assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
-        assert_eq!(session.snapshot().status, Status::Idle);
-        assert!(playlist(&session).items.is_empty());
-        assert!(
-            !engine
-                .forwarded()
-                .iter()
-                .any(|cmd| matches!(cmd, Command::Open { .. }))
-        );
+        assert!(wait_for(|| !playlist(&session).items.is_empty()));
+        assert_refused_with_local_row(&session, &engine, &local);
         drop(session);
         drop(jf2);
         server_thread.join().unwrap();
@@ -786,7 +788,7 @@ fn a_shell_without_an_authorizer_restores_a_mixed_queue_and_saves_its_jellyfin_r
     drop(jf);
     server_thread.join().unwrap();
 
-    // Like every shell today: no authorizer is installed.
+    // This shell has no Jellyfin client.
     let (session, engine) = session_at(root);
     assert_eq!(
         session.dispatch(&Command::RestoreQueue {}),
@@ -853,7 +855,7 @@ fn a_jellyfin_current_row_waits_for_a_late_authorizer_across_quits_and_then_resu
         !state.relaunch.reading() && state.relaunch.holding()
     }));
     assert!(no_open_forwarded(&engine));
-    assert!(pending(root).exists());
+    assert!(wait_for(|| pending(root).exists()));
     session.dispatch(&Command::CloseForQuit {});
     drop(session);
     assert_eq!(saved_jellyfin_items(root), vec![ITEM_A.to_owned()]);
@@ -1021,4 +1023,372 @@ fn a_new_open_during_jellyfin_authorization_leaves_no_stale_queue_behind() {
     session.snapshot();
     assert!(!pending(root).exists());
     assert_eq!(session.snapshot().source, Some(explicit));
+}
+
+/// A queue saved with one Jellyfin row, current, and then one local row.
+struct SavedJellyfinQueue {
+    dir: tempfile::TempDir,
+    local: PathBuf,
+    /// Another file, outside the queue.
+    other: PathBuf,
+}
+
+impl SavedJellyfinQueue {
+    /// `replies` answer the relaunch, after the sign-in and the rows that
+    /// built the queue.
+    fn new(replies: Vec<Value>) -> (Self, String, std::thread::JoinHandle<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let viewing = root.join("jf-view");
+        fs::create_dir_all(&viewing).unwrap();
+        let mut answers = vec![
+            login_reply(USER_A, "ViewerA", "tok-1"),
+            json!({ "Items": [jellyfin_item_row(ITEM_A, "Feature", EDITION_A)] }),
+        ];
+        answers.extend(replies);
+        let (address, server) = spawn_mock_jellyfin(answers);
+        let (mut jf, profile) = sign_in_jellyfin(&address, &viewing, USER_A, "ViewerA", "pw");
+        let streams = prepare_and_activate(&mut jf, &profile, &[(ITEM_A, EDITION_A)]);
+        let local = root.join("after.flac");
+        fs::write(&local, b"local").unwrap();
+        fs::create_dir_all(root.join("elsewhere")).unwrap();
+        let other = root.join("elsewhere/other.flac");
+        fs::write(&other, b"other").unwrap();
+        quit_on(
+            root,
+            vec![url_source(&streams[0]), MediaSource::local(&local)],
+            0,
+        );
+        (Self { dir, local, other }, address, server)
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn signed_in(&self, address: &str) -> JellyfinAuthorizer {
+        let viewing = self.root().join("jf-view");
+        let (jf, _) = sign_in_jellyfin(address, &viewing, USER_A, "ViewerA", "pw");
+        authorizer_for(Arc::new(Mutex::new(jf)))
+    }
+
+    /// Launch without an authorizer until the queue waits for one and its
+    /// document is back on disk.
+    fn waiting(&self) -> (Session, Arc<FakeState>) {
+        let (session, engine) = session_at(self.root());
+        assert_eq!(
+            session.dispatch(&Command::RestoreQueue {}),
+            DispatchResult::Applied {}
+        );
+        assert!(wait_for(|| lock(&session.shared.state).relaunch.holding()));
+        assert!(wait_for(|| pending(self.root()).exists()));
+        (session, engine)
+    }
+
+    /// Launch with a client that is signed out, until its refusal arrives.
+    fn refused(&self) -> (Session, Arc<FakeState>) {
+        let (session, engine) = session_at(self.root());
+        session.set_jellyfin_authorizer(Some(Arc::new(|_| None)));
+        session.dispatch(&Command::RestoreQueue {});
+        assert!(wait_for(|| !playlist(&session).items.is_empty()));
+        assert_refused_with_local_row(&session, &engine, &self.local);
+        assert!(pending(self.root()).exists());
+        (session, engine)
+    }
+}
+
+#[test]
+fn every_way_to_open_something_else_drops_the_queue_that_waits_for_jellyfin() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let document = fs::read(pending(saved.root())).unwrap();
+    let other = saved.other.to_str().unwrap().to_owned();
+    let source = MediaSource::local(&saved.other);
+    let link = "ok-player://open?url=https%3A%2F%2Fmedia.example.org%2Fexplicit.mp4".to_owned();
+    let opens = [
+        Command::Playlist {
+            action: PlaylistAction::Open {
+                sources: vec![source.clone()],
+                subtitles: Vec::new(),
+            },
+        },
+        Command::Playlist {
+            action: PlaylistAction::OpenTitle {
+                source: source.clone(),
+                resume_from: None,
+            },
+        },
+        Command::Playlist {
+            action: PlaylistAction::OpenSaved {
+                sources: vec![source],
+                index: 0,
+                youtube_titles: Vec::new(),
+            },
+        },
+        Command::HandleLink {
+            uri: link,
+            origin: crate::integration::LinkOrigin::LaunchServices,
+        },
+        Command::HandleLaunchArgs {
+            args: vec![other],
+            origin: crate::integration::LinkOrigin::CommandLine,
+        },
+    ];
+    for open in opens {
+        fs::write(pending(saved.root()), &document).unwrap();
+        let (session, _) = saved.waiting();
+        let result = session.dispatch(&open);
+        assert!(
+            matches!(
+                result,
+                DispatchResult::Accepted { .. } | DispatchResult::Applied {}
+            ),
+            "{open:?}: {result:?}"
+        );
+        // A crash from here on must not bring the old queue back.
+        assert!(!pending(saved.root()).exists(), "{open:?}");
+        // Neither must a quit in private mode, which saves nothing itself.
+        session.dispatch(&private(true));
+        session.dispatch(&Command::CloseForQuit {});
+        drop(session);
+        assert!(!pending(saved.root()).exists(), "{open:?}");
+    }
+}
+
+#[test]
+fn a_step_that_plays_nothing_keeps_the_queue_that_waits_for_jellyfin() {
+    let (saved, address, server) = SavedJellyfinQueue::new(vec![
+        login_reply(USER_A, "ViewerA", "tok-2"),
+        json!({ "Items": [jellyfin_item_row(ITEM_A, "Feature", EDITION_A)] }),
+    ]);
+    let (session, engine) = saved.waiting();
+    for action in [
+        PlaylistAction::Next {},
+        PlaylistAction::Previous {},
+        PlaylistAction::Jump { index: 1 },
+    ] {
+        assert_eq!(
+            session.dispatch(&Command::Playlist { action }),
+            DispatchResult::NoOp {}
+        );
+    }
+    assert!(pending(saved.root()).exists());
+    session.set_jellyfin_authorizer(Some(saved.signed_in(&address)));
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    loaded(&engine, 180.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Paused));
+    assert_eq!(session.snapshot().time_pos, Some(77.0));
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_refused_queue_offers_its_other_rows_and_resumes_on_a_launch_that_can_authorize_it() {
+    let (saved, address, server) = SavedJellyfinQueue::new(vec![
+        login_reply(USER_A, "ViewerA", "tok-2"),
+        json!({ "Items": [jellyfin_item_row(ITEM_A, "Feature", EDITION_A)] }),
+    ]);
+    // Quitting without playing anything keeps the queue, launch after launch.
+    for _ in 0..2 {
+        let (session, engine) = saved.refused();
+        session.dispatch(&Command::CloseForQuit {});
+        assert!(no_open_forwarded(&engine));
+        drop(session);
+        assert_eq!(saved_jellyfin_items(saved.root()), vec![ITEM_A.to_owned()]);
+    }
+    let (session, engine) = session_at(saved.root());
+    session.set_jellyfin_authorizer(Some(saved.signed_in(&address)));
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    loaded(&engine, 180.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Paused));
+    assert_eq!(session.snapshot().time_pos, Some(77.0));
+    assert!(!pending(saved.root()).exists());
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn playing_another_row_of_a_refused_queue_takes_over_from_the_saved_one() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let (session, engine) = saved.refused();
+    // The unavailable row itself only fails, so the saved queue stays.
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Jump { index: 0 },
+    });
+    assert!(pending(saved.root()).exists());
+    assert!(matches!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    assert!(!pending(saved.root()).exists());
+    report_loaded(&session, &engine);
+    assert_eq!(
+        session.snapshot().source,
+        Some(MediaSource::local(&saved.local))
+    );
+    // The next quit saves the queue as it plays now, with both rows.
+    session.dispatch(&Command::CloseForQuit {});
+    let doc: Value =
+        serde_json::from_str(&fs::read_to_string(pending(saved.root())).unwrap()).unwrap();
+    assert_eq!(doc["index"], 1);
+    assert_eq!(saved_jellyfin_items(saved.root()), vec![ITEM_A.to_owned()]);
+}
+
+#[test]
+fn a_late_authorizer_makes_restored_rows_playable_without_touching_what_plays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let viewing = root.join("jf-view");
+    fs::create_dir_all(&viewing).unwrap();
+    let (address, server) = spawn_mock_jellyfin(vec![
+        login_reply(USER_A, "ViewerA", "tok-1"),
+        json!({ "Items": [
+            jellyfin_item_row(ITEM_A, "Feature", EDITION_A),
+            jellyfin_item_row(ITEM_B, "Encore", EDITION_B),
+        ] }),
+        login_reply(USER_A, "ViewerA", "tok-2"),
+        // The second item is gone from the server by now.
+        json!({ "Items": [jellyfin_item_row(ITEM_A, "Feature", EDITION_A)] }),
+    ]);
+    let (mut jf, profile) = sign_in_jellyfin(&address, &viewing, USER_A, "ViewerA", "pw");
+    let streams = prepare_and_activate(
+        &mut jf,
+        &profile,
+        &[(ITEM_A, EDITION_A), (ITEM_B, EDITION_B)],
+    );
+    let local = root.join("current.flac");
+    fs::write(&local, b"local").unwrap();
+    quit_on(
+        root,
+        vec![
+            url_source(&streams[0]),
+            MediaSource::local(&local),
+            url_source(&streams[1]),
+        ],
+        1,
+    );
+    drop(jf);
+
+    let (session, engine) = session_at(root);
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    loaded(&engine, 180.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Paused));
+    let unavailable = |session: &Session| -> Vec<bool> {
+        playlist(session)
+            .items
+            .iter()
+            .map(|row| okp_core::jellyfin::is_unavailable_playlist_stream(&row.source.location))
+            .collect()
+    };
+    assert_eq!(unavailable(&session), [true, false, true]);
+    // A client that is signed out changes nothing, and does not use up the
+    // chance of a later sign-in.
+    session.set_jellyfin_authorizer(Some(Arc::new(|_| None)));
+    let opens = engine.forwarded().len();
+
+    let (jf2, _) = sign_in_jellyfin(&address, &viewing, USER_A, "ViewerA", "pw");
+    let jf2 = Arc::new(Mutex::new(jf2));
+    session.set_jellyfin_authorizer(Some(authorizer_for(Arc::clone(&jf2))));
+    assert!(wait_for(|| unavailable(&session) == [false, false, true]));
+    let list = playlist(&session);
+    assert_eq!(list.current_index, Some(1));
+    assert_eq!(list.items[0].title, "Feature");
+    assert_eq!(session.snapshot().source, Some(MediaSource::local(&local)));
+    assert_eq!(session.snapshot().status, Status::Paused);
+    assert_eq!(engine.forwarded().len(), opens);
+    // Installing it again asks the server for nothing: a second grant would
+    // revoke the streams in the queue.
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let again = Arc::clone(&asked);
+    session.set_jellyfin_authorizer(Some(Arc::new(move |_| {
+        again.store(true, std::sync::atomic::Ordering::SeqCst);
+        None
+    })));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(playlist(&session), list);
+
+    // The authorized row opens, and the queue is saved whole on quit.
+    assert!(matches!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Previous {},
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    assert_eq!(
+        session.snapshot().source,
+        Some(list.items[0].source.clone())
+    );
+    report_loaded(&session, &engine);
+    session.dispatch(&Command::CloseForQuit {});
+    assert_eq!(
+        saved_jellyfin_items(root),
+        vec![ITEM_A.to_owned(), ITEM_B.to_owned()]
+    );
+    drop(session);
+    drop(jf2);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_quit_saves_the_waiting_queue_even_if_its_document_never_got_back_on_disk() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let (session, _) = saved.waiting();
+    // As after a failed write, or a quit before the worker wrote it.
+    fs::remove_file(pending(saved.root())).unwrap();
+    session.dispatch(&Command::CloseForQuit {});
+    drop(session);
+    assert_eq!(saved_jellyfin_items(saved.root()), vec![ITEM_A.to_owned()]);
+}
+
+#[test]
+fn a_discarded_queue_does_not_come_back_from_a_write_that_was_still_running() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let document = fs::read(pending(saved.root())).unwrap();
+    for _ in 0..20 {
+        fs::write(pending(saved.root()), &document).unwrap();
+        // The worker asks the authorizer only after it has put the document back.
+        let (written, written_rx) = std::sync::mpsc::channel();
+        let (session, _) = session_at(saved.root());
+        session.set_jellyfin_authorizer(Some(Arc::new(move |_| {
+            let _ = written.send(());
+            None
+        })));
+        session.dispatch(&Command::RestoreQueue {});
+        assert!(wait_for(|| lock(&session.shared.state).relaunch.waits()));
+        session.dispatch(&Command::DiscardQueueResume {});
+        written_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!pending(saved.root()).exists());
+    }
+}
+
+#[test]
+fn an_authorizer_is_asked_whenever_it_arrives_during_the_relaunch() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let document = fs::read(pending(saved.root())).unwrap();
+    // Cover the read, the write-back and the wait that follows them.
+    for step in 0..40 {
+        fs::write(pending(saved.root()), &document).unwrap();
+        let (session, _) = session_at(saved.root());
+        session.dispatch(&Command::RestoreQueue {});
+        std::thread::sleep(Duration::from_micros(step * 250));
+        let (asked, asked_rx) = std::sync::mpsc::channel();
+        session.set_jellyfin_authorizer(Some(Arc::new(move |_| {
+            let _ = asked.send(());
+            None
+        })));
+        assert!(
+            asked_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "never asked when installed after {} us",
+            step * 250
+        );
+    }
 }
