@@ -1,4 +1,4 @@
-//! Prepare who is on screen in each film ahead of time. One quiet worker walks
+//! Prepare who is on screen in each film ahead of time. A quiet worker walks
 //! the signed-in library, compares cast portraits with the seek previews that
 //! Jellyfin already made, and keeps the answer as a small file on this
 //! computer. Playback only reads that answer. Nothing is sent anywhere, and
@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tract_onnx::prelude::TractResult;
 use uuid::Uuid;
 
@@ -62,11 +62,24 @@ impl Scenes {
     }
 }
 
-static WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Counts opened films and sign-outs, so none is missed between a look at the
+/// open films and the wait that follows it.
+static WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
-/// A film has been opened. It goes ahead of the rest of the library.
+/// A film has been opened or a session has ended.
 pub(super) fn wake() {
+    *WAKE.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
     WAKE.1.notify_all();
+}
+
+fn wakes() -> u64 {
+    *WAKE.0.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sleep until something happens after `seen`, or for the given time.
+fn sleep(seen: u64, time: Duration) {
+    let guard = WAKE.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = WAKE.1.wait_timeout_while(guard, time, |now| *now == seen);
 }
 
 pub(super) struct Scout {
@@ -82,48 +95,47 @@ impl Drop for Scout {
 
 impl Scout {
     pub(super) fn start(server: &Arc<Server>, root: &Path, account: &str) -> Option<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut job = Job {
-            server: Arc::downgrade(server),
-            directory: root.join("jellyfin-scenes-v1"),
-            account: account.to_owned(),
-            stop: stop.clone(),
-            engine: None,
-            done: HashSet::new(),
+        // Owns the flag first: a failed second start then stops the first.
+        let scout = Self {
+            stop: Arc::new(AtomicBool::new(false)),
         };
-        std::thread::Builder::new()
-            .name("film-scenes".into())
-            .spawn(move || {
-                job.run();
-            })
-            .ok()?;
-        Some(Self { stop })
+        // A film on screen must never wait for its turn behind the library.
+        let work: [(&str, fn(&mut Job)); 2] =
+            [("open-film", Job::follow), ("film-scenes", Job::walk)];
+        for (name, run) in work {
+            let mut job = Job {
+                server: Arc::downgrade(server),
+                directory: root.join("jellyfin-scenes-v1"),
+                account: account.to_owned(),
+                stop: scout.stop.clone(),
+                engine: None,
+                done: HashSet::new(),
+                library: name == "film-scenes",
+            };
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    yield_to_playback();
+                    run(&mut job);
+                })
+                .ok()?;
+        }
+        Some(scout)
     }
 }
 
-/// Playback and the interface always win over this worker. The library can
-/// take hours, so it stays in the background and off the fast cores. A film
-/// that someone has just opened is worth more.
-fn yield_to_playback(opened: bool) {
+/// Playback and the interface always win over these workers.
+fn yield_to_playback() {
     #[cfg(target_os = "macos")]
     // SAFETY: changes only the calling thread, which this module just started.
     unsafe {
-        let class = if opened {
-            libc::qos_class_t::QOS_CLASS_UTILITY
-        } else {
-            libc::qos_class_t::QOS_CLASS_BACKGROUND
-        };
-        libc::pthread_set_qos_class_self_np(class, 0);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
     #[cfg(target_os = "linux")]
-    // SAFETY: on Linux a zero id means the calling thread only. An ordinary
-    // process may not raise its priority again, so both cases share one.
+    // SAFETY: on Linux a zero id means the calling thread only.
     unsafe {
-        let _ = opened;
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 19);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let _ = opened;
 }
 
 struct Job {
@@ -134,33 +146,66 @@ struct Job {
     engine: Option<Engine>,
     /// Looked at in this session, including films without previews.
     done: HashSet<(Uuid, Uuid)>,
+    /// Walks the library, so it makes way for a film that is playing.
+    library: bool,
 }
 
 impl Job {
-    fn run(&mut self) {
-        let mut next = 0;
-        while let Some(server) = self.server() {
+    /// Answer for each film as it opens.
+    fn follow(&mut self) {
+        loop {
+            let seen = wakes();
+            let Some(server) = self.server() else { return };
             if let Some(wanted) = focus::wanted(&server) {
-                yield_to_playback(true);
                 let ready = self.film(&server, wanted.item, wanted.version);
                 focus::prepared(&wanted, ready.unwrap_or(None).map(Arc::new));
                 continue;
             }
-            // Leave the network and the processor to a film that is playing.
-            if focus::watching() {
-                self.rest(server, Duration::from_secs(30));
-                continue;
-            }
-            yield_to_playback(false);
-            match self.sweep(&server, next) {
-                Ok(Some(offset)) => next = offset,
+            // Do not keep the models in memory between films.
+            self.engine = None;
+            drop(server);
+            sleep(seen, Duration::from_secs(3600));
+        }
+    }
+
+    fn walk(&mut self) {
+        let mut next = 0;
+        while let Some(server) = self.server() {
+            let time = match self.sweep(&server, next) {
+                Ok(Some(offset)) => {
+                    next = offset;
+                    continue;
+                }
                 Ok(None) => {
                     next = 0;
-                    self.rest(server, Duration::from_secs(3600));
+                    Duration::from_secs(3600)
                 }
                 Err(Failure::Expired) => return,
-                Err(_) => self.rest(server, Duration::from_secs(300)),
+                Err(_) => Duration::from_secs(300),
+            };
+            self.engine = None;
+            drop(server);
+            self.pause(time);
+        }
+    }
+
+    /// Wait the full time, unless the session ends.
+    fn pause(&self, time: Duration) {
+        let end = Instant::now() + time;
+        loop {
+            let seen = wakes();
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.server().is_none() {
+                return;
             }
+            sleep(seen, left);
+        }
+    }
+
+    /// Leave the network and the processor to a film that is playing.
+    fn make_way(&self) {
+        while self.library && focus::watching() && self.server().is_some() {
+            self.pause(Duration::from_secs(5));
         }
     }
 
@@ -168,15 +213,6 @@ impl Job {
         self.server
             .upgrade()
             .filter(|server| !server.stopped() && !self.stop.load(Ordering::Acquire))
-    }
-
-    /// Wait without keeping a signed-out session alive.
-    fn rest(&self, server: Arc<Server>, time: Duration) {
-        drop(server);
-        let guard = WAKE.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.stop.load(Ordering::Acquire) {
-            let _ = WAKE.1.wait_timeout(guard, time);
-        }
     }
 
     /// Prepare one page of films, the recently watched first.
@@ -205,11 +241,10 @@ impl Job {
                 if self.server().is_none() {
                     return Err(Failure::Expired);
                 }
-                if focus::watching() {
-                    return Ok(Some(offset));
-                }
+                self.make_way();
                 if !self.done.contains(&(item, version)) {
                     if self.saved(item, version).is_none() {
+                        let started = Instant::now();
                         match self.scan(server, row, item, version) {
                             Err(Failure::Expired) => return Err(Failure::Expired),
                             // Without the models no other film can succeed either.
@@ -217,6 +252,8 @@ impl Job {
                             // Try this film again in the next session.
                             _ => {}
                         }
+                        // Rest as long as the film took, half of one core at most.
+                        self.pause(started.elapsed().min(Duration::from_secs(120)));
                     }
                     self.done.insert((item, version));
                 }
@@ -273,9 +310,25 @@ impl Job {
             let bytes = model(&self.directory).ok_or(Failure::Unavailable)?;
             self.engine = Some(Engine::new(&bytes).map_err(broken)?);
         }
-        let stop = self.stop.clone();
-        let stopped = || server.stopped() || stop.load(Ordering::Acquire);
-        let engine = self.engine.as_mut().ok_or(Failure::Unavailable)?;
+        let mut engine = self.engine.take().ok_or(Failure::Unavailable)?;
+        let scenes = self.compare(server, item, version, &grid, people, &mut engine);
+        self.engine = Some(engine);
+        let scenes = scenes?;
+        // A full disk only means the same film is prepared again later.
+        let _ = serde_json::to_vec(&scenes).map(|bytes| save(&self.path(item, version), &bytes));
+        Ok(Some(scenes))
+    }
+
+    fn compare(
+        &self,
+        server: &Server,
+        item: Uuid,
+        version: Uuid,
+        grid: &Grid,
+        people: Vec<Uuid>,
+        engine: &mut Engine,
+    ) -> Result<Scenes, Failure> {
+        let stopped = || server.stopped() || self.stop.load(Ordering::Acquire);
         let mut cast: Vec<Option<Signature>> = Vec::new();
         for person in &people {
             if stopped() {
@@ -293,8 +346,14 @@ impl Job {
                 if stopped() {
                     return Err(Failure::Expired);
                 }
-                let sheet = grid.sheet(server, item, version, index)?;
+                // One slow reply must not cost the whole film.
+                let sheet = match grid.sheet(server, item, version, index) {
+                    Err(Failure::Expired) => return Err(Failure::Expired),
+                    Err(_) => grid.sheet(server, item, version, index)?,
+                    Ok(sheet) => sheet,
+                };
                 for (frame, image) in grid.cells(&sheet, index) {
+                    self.make_way();
                     if stopped() {
                         return Err(Failure::Expired);
                     }
@@ -307,15 +366,12 @@ impl Job {
                 }
             }
         }
-        let scenes = Scenes {
+        Ok(Scenes {
             schema: SCHEMA,
             interval: grid.seconds(),
             people,
             frames,
-        };
-        // A full disk only means the same film is prepared again later.
-        let _ = serde_json::to_vec(&scenes).map(|bytes| save(&self.path(item, version), &bytes));
-        Ok(Some(scenes))
+        })
     }
 
     fn path(&self, item: Uuid, version: Uuid) -> PathBuf {
@@ -442,6 +498,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_film_opened_before_the_wait_still_ends_it() {
+        let seen = wakes();
+        wake();
+        let started = Instant::now();
+        sleep(seen, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn people_stay_for_a_moment_and_never_arrive_early() {
         let (ada, ben) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let scenes = Scenes {
@@ -478,7 +543,7 @@ mod tests {
             .map(|image| signature(&mut engine, &image).unwrap())
             .collect();
         assert!(cast.iter().all(Option::is_some));
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut count = 0;
         for index in 0..grid.sheets() {
             let Ok(sheet) = image::open(folder.join(format!("sheets/{index}.jpg"))) else {
