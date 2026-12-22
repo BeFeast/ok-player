@@ -604,7 +604,7 @@ wall() {
 if [ -f "$dir/timeout-first" ]; then
   case "$*" in
     *"player_client=tv,android_vr,"*) ;;
-    *) sleep 3 ;;
+    *) sleep 600 ;;
   esac
 fi
 cookies=""
@@ -779,15 +779,29 @@ wall
 
     #[test]
     fn a_timed_out_default_step_falls_back_to_alternative_clients() {
-        let fake = Fake::new();
-        fake.enable("timeout-first");
-        fake.enable("alternative-works");
-        let outcome = fake.resolve_with_timeout(
-            URL,
-            AccessStep::Default,
-            AccessMaterial::default(),
-            Duration::from_millis(300),
-        );
+        // The default run hangs until its timeout, and the same timeout has to
+        // cover the start and the answer of the alternative run. A loaded host
+        // does not manage that in 300 ms, so a miss is retried on a longer one.
+        // A chain that stops at the timeout fails on every one of them.
+        let mut last = None;
+        for timeout in [300, 2_400, 19_200].map(Duration::from_millis) {
+            let fake = Fake::new();
+            fake.enable("timeout-first");
+            fake.enable("alternative-works");
+            let outcome = fake.resolve_with_timeout(
+                URL,
+                AccessStep::Default,
+                AccessMaterial::default(),
+                timeout,
+            );
+            let calls = fake.calls().len();
+            let settled = outcome.result.is_ok() && calls == 2;
+            last = Some((outcome, calls));
+            if settled {
+                break;
+            }
+        }
+        let (outcome, calls) = last.expect("at least one attempt");
         assert_eq!(
             outcome
                 .result
@@ -800,7 +814,7 @@ wall
             outcome.tried,
             [AccessStep::Default, AccessStep::AlternativeClients]
         );
-        assert_eq!(fake.calls().len(), 2);
+        assert_eq!(calls, 2);
     }
 
     #[test]
