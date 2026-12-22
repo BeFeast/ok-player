@@ -392,7 +392,7 @@ struct HistoryRow: View {
         Group {
             VStack(alignment: .leading, spacing: 2) {
                 if cover { coverItem } else { listItem }
-                if let preview = entry.previewFrom {
+                if let preview = entry.previewFrom, entry.isAvailable {
                     ResumeChoices(main: entry.position, preview: preview,
                                   resume: { model.open(entry, .resume) },
                                   show: { model.open(entry, .resume, preview: true) })
@@ -437,7 +437,9 @@ struct HistoryRow: View {
             .buttonStyle(.plain)
             .disabled(!entry.isAvailable)
             .accessibilityLabel("Resume \(entry.title)")
-            .overlay { if entry.isMissing { findButton } }
+            .overlay(alignment: .bottomLeading) {
+                if entry.isMissing { findButton.padding(10) }
+            }
             HStack(spacing: 5) {
                 Button { model.open(entry, .resume) } label: {
                     Text(entry.title).font(.body.weight(.semibold)).lineLimit(1)

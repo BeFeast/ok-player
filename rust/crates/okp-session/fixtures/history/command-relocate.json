@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "command": {
+    "history": {
+      "action": {
+        "relocate": {
+          "source": {
+            "kind": "local",
+            "location": "/Users/example/Downloads/film.mkv"
+          },
+          "to": {
+            "kind": "local",
+            "location": "/Users/example/Movies/film.mkv"
+          }
+        }
+      }
+    }
+  }
+}
