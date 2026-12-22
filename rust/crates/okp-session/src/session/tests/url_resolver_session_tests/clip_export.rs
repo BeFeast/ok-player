@@ -109,6 +109,9 @@ enum Fault {
     Cut,
     /// The same, and the server never said how long the file is.
     CutUnannounced,
+    /// YouTube sends the parts of a playlist chunked, without a length. The
+    /// connection breaks between two chunks; nothing breaks past the end.
+    CutChunked,
     /// The server falls silent and keeps the connection.
     Hang,
 }
@@ -192,10 +195,10 @@ fn serve(
                 } else {
                     "206 Partial Content"
                 };
-                let length = if fault == Fault::CutUnannounced {
-                    String::new()
-                } else {
-                    format!("Content-Length: {}\r\n", part.len())
+                let length = match fault {
+                    Fault::CutUnannounced => String::new(),
+                    Fault::CutChunked => "Transfer-Encoding: chunked\r\n".to_owned(),
+                    Fault::Cut | Fault::Hang => format!("Content-Length: {}\r\n", part.len()),
                 };
                 write!(
                     connection,
@@ -203,6 +206,14 @@ fn serve(
                     body.len()
                 )
                 .ok()?;
+                if fault == Fault::CutChunked {
+                    for chunk in part[..part.len().min(lost - first)].chunks(16 * 1024) {
+                        write!(connection, "{:x}\r\n", chunk.len()).ok()?;
+                        connection.write_all(chunk).ok()?;
+                        connection.write_all(b"\r\n").ok()?;
+                    }
+                    return (last < lost).then(|| connection.write_all(b"0\r\n\r\n").ok())?;
+                }
                 connection
                     .write_all(&part[..part.len().min(lost - first)])
                     .ok()?;
@@ -540,11 +551,19 @@ fn a_clip_with_a_broken_segment_is_not_published() {
     };
     let tmp = TestDir::new();
     transport_playlist(&ffmpeg, tmp.path());
-    let half = fs::metadata(tmp.path().join("part-3.ts")).unwrap().len() / 2;
-    let half = usize::try_from(half).unwrap();
+    let length = fs::metadata(tmp.path().join("part-3.ts")).unwrap().len();
+    let length = usize::try_from(length).unwrap();
+    let whole = Some(("part-3.ts", length, Fault::CutChunked));
+    let (base, _) = serve(tmp.path(), whole);
+    let (session, _engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));
+    let job = export(&session, 3.0, 10.0, &tmp.path().join("whole.mp4"));
+    assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
+
+    let half = length / 2;
     for (case, fault) in [
         ("announced", Fault::Cut),
         ("unannounced", Fault::CutUnannounced),
+        ("chunked", Fault::CutChunked),
     ] {
         let (base, _) = serve(tmp.path(), Some(("part-3.ts", half, fault)));
         let (session, _engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));
