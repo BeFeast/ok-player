@@ -3567,18 +3567,20 @@ mod tests {
                     end, total, total
                 );
                 let split = 512;
+                // Counted before they are sent: the reader can have them, and the
+                // test can check the count, before this thread runs again.
+                srv_bytes_c.fetch_add(split, Ordering::AcqRel);
                 let _ = conn.write_all(&payload_c[..split]);
                 let _ = conn.flush();
-                srv_bytes_c.fetch_add(split, Ordering::AcqRel);
                 if let Some(tx) = part_tx.take() {
                     let _ = tx.send(());
                 }
                 if let Some(rx) = rel_rx.take() {
                     let _ = rx.recv_timeout(Duration::from_secs(5));
                 }
+                srv_bytes_c.fetch_add(payload_c.len() - split, Ordering::AcqRel);
                 let _ = conn.write_all(&payload_c[split..]);
                 let _ = conn.flush();
-                srv_bytes_c.fetch_add(payload_c.len() - split, Ordering::AcqRel);
             }
         });
 
