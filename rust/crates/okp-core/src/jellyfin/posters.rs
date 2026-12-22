@@ -27,6 +27,11 @@ impl Cache {
         })
     }
 
+    /// The same private place and account also hold other derived data.
+    pub(super) fn location(&self) -> (&Path, &str) {
+        (&self.root, &self.account)
+    }
+
     fn path(&self, id: &str, version: &str) -> io::Result<PathBuf> {
         // The account is itself a digest of origin, server UUID and user UUID.
         let key =

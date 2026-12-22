@@ -176,14 +176,7 @@ impl Source {
         }
         // Retain at most one decoded sheet, including while replacing it.
         cache.sheet = None;
-        let path = format!(
-            "/Videos/{}/Trickplay/{}/{index}.jpg",
-            self.item.simple(),
-            grid.width
-        );
-        let version = self.version.simple().to_string();
-        let bytes = server.preview_bytes(&path, &[("mediaSourceId", &version)])?;
-        let sheet = grid.decode(bytes).ok_or(Failure::InvalidReply)?;
+        let sheet = grid.sheet(server, self.item, self.version, index)?;
         let pixels = grid.crop(&sheet, frame);
         cache.sheet = Some((index, sheet));
         Ok(pixels)
@@ -194,26 +187,14 @@ impl Source {
         let row = data["Items"].as_array()?.iter().find(|row| {
             row["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) == Some(self.item)
         })?;
-        // Alternate editions may have unrelated timelines. Never substitute
-        // the parent item's thumbnails or the first version in the response.
-        let (_, widths) = row["Trickplay"]
-            .as_object()?
-            .iter()
-            .find(|(key, _)| Uuid::parse_str(key).ok() == Some(self.version))?;
-        widths
-            .as_object()?
-            .iter()
-            .filter_map(|(width, value)| {
-                let grid = Grid::deserialize(value).ok()?;
-                (grid.width == width.parse::<u32>().ok()? && grid.valid()).then_some(grid)
-            })
+        Grid::candidates(row, self.version)?
             .min_by_key(|g| (g.width < WIDTH as u32, g.width.abs_diff(WIDTH as u32)))
     }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Grid {
+pub(super) struct Grid {
     width: u32,
     height: u32,
     tile_width: u32,
@@ -223,6 +204,75 @@ struct Grid {
 }
 
 impl Grid {
+    // Alternate editions may have unrelated timelines. Never substitute
+    // the parent item's thumbnails or the first version in the response.
+    fn candidates(row: &Value, version: Uuid) -> Option<impl Iterator<Item = Self>> {
+        let (_, widths) = row["Trickplay"]
+            .as_object()?
+            .iter()
+            .find(|(key, _)| Uuid::parse_str(key).ok() == Some(version))?;
+        Some(widths.as_object()?.iter().filter_map(|(width, value)| {
+            let grid = Grid::deserialize(value).ok()?;
+            (grid.width == width.parse::<u32>().ok()? && grid.valid()).then_some(grid)
+        }))
+    }
+
+    pub(super) fn versions(row: &Value) -> Vec<Uuid> {
+        row["Trickplay"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, _)| Uuid::parse_str(key).ok())
+            .collect()
+    }
+
+    /// The sharpest previews of this exact version.
+    pub(super) fn of(row: &Value, version: Uuid) -> Option<Self> {
+        Self::candidates(row, version)?.max_by_key(|grid| grid.width)
+    }
+
+    pub(super) fn seconds(&self) -> f64 {
+        f64::from(self.interval) / 1000.0
+    }
+
+    pub(super) fn sheets(&self) -> u32 {
+        self.thumbnail_count
+            .div_ceil(self.tile_width * self.tile_height)
+    }
+
+    pub(super) fn sheet(
+        &self,
+        server: &Server,
+        item: Uuid,
+        version: Uuid,
+        index: u32,
+    ) -> Result<DynamicImage, Failure> {
+        let path = format!(
+            "/Videos/{}/Trickplay/{}/{index}.jpg",
+            item.simple(),
+            self.width
+        );
+        let version = version.simple().to_string();
+        let bytes = server.preview_bytes(&path, &[("mediaSourceId", &version)])?;
+        self.decode(bytes).ok_or(Failure::InvalidReply)
+    }
+
+    /// Every frame on one sheet with its position in the film.
+    pub(super) fn cells<'a>(
+        &'a self,
+        sheet: &'a DynamicImage,
+        index: u32,
+    ) -> impl Iterator<Item = (u32, image::RgbImage)> + 'a {
+        let count = self.tile_width * self.tile_height;
+        let first = index * count;
+        (first..self.thumbnail_count.min(first + count)).map(move |frame| {
+            let left = (frame % self.tile_width) * self.width;
+            let top = (frame / self.tile_width % self.tile_height) * self.height;
+            let cell = sheet.crop_imm(left, top, self.width, self.height);
+            (frame, cell.to_rgb8())
+        })
+    }
+
     fn valid(&self) -> bool {
         // Bound both the full JPEG and a single cell before decoding, cropping
         // or multiplying untrusted dimensions. Default sheets are 3200×1800.

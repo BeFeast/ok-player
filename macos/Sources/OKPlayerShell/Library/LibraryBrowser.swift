@@ -55,6 +55,7 @@ extension PlayerApp {
         jellyfinLibrary.viewingChanged = { [weak self] in
             guard let self, !shuttingDown else { return }
             MainActor.assumeIsolated { self.browser.playlists.syncScope() }
+            if !smoke && verification == nil { jellyfinLibrary.prepareScenes() }
             if history.showsWelcome { history.refreshWelcome() }
             if history.showsHistory { history.page.refresh() }
             if jellyfinLibrary.user == nil || jellyfinLibrary.applyingVisibility { browser.chrome.dismissSearch() }

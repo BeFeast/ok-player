@@ -6,6 +6,7 @@ mod credential;
 mod direct;
 mod discover;
 mod excerpt;
+mod faces;
 mod focus;
 mod identity;
 pub(crate) mod lan;
@@ -16,6 +17,8 @@ mod posters;
 mod queue;
 mod scenes;
 pub use scenes::{local_scene_movie, scene_at};
+mod scout;
+pub use scout::people_on_screen;
 mod server;
 mod subtitle_audio;
 pub(crate) mod subtitle_lookup;
@@ -189,6 +192,11 @@ enum Action {
     Details {
         id: String,
     },
+    Similar {
+        id: String,
+    },
+    /// Start preparing who is on screen. A shell asks once per sign-in.
+    Scout,
     Play {
         #[serde(default)]
         allow_copy: bool,
@@ -284,6 +292,7 @@ pub struct Jellyfin {
     comparison: Option<identity::Comparison>,
     page_focus: Option<focus::FocusLease>,
     page_preview: Option<trickplay::PreviewLease>,
+    scout: Option<scout::Scout>,
 }
 
 impl Jellyfin {
@@ -479,6 +488,7 @@ impl Jellyfin {
                         self.libraries = libraries::Libraries::default();
                         self.page_preview = None;
                         self.page_focus = None;
+                        self.scout = None;
                         self.handoff = None;
                         self.music = direct::Music::default();
                         if !matches!(self.scope, Scope::AwaitingPolicy) {
@@ -784,6 +794,20 @@ impl Jellyfin {
                         result["multiple"] = json!(multiple);
                         return Ok(result);
                     }
+                    Action::Similar { id } => {
+                        self.catalogue.title(&id)?;
+                        let found = similar(server, visibility, &id, self.viewing.private)?;
+                        return self.catalogue.relate(&id, found, &self.viewing);
+                    }
+                    Action::Scout => {
+                        if self.scout.is_none()
+                            && let Some(cache) = &self.viewing.posters
+                        {
+                            let (root, account) = cache.location();
+                            self.scout = scout::Scout::start(server, root, account);
+                        }
+                        return Ok(json!({}));
+                    }
                     Action::Play {
                         id,
                         version,
@@ -865,6 +889,7 @@ impl Jellyfin {
         self.comparison = None;
         self.page_preview = None;
         self.page_focus = None;
+        self.scout = None;
         self.handoff = None;
         self.music = direct::Music::default();
         self.catalogue = Catalogue::default();
@@ -1070,6 +1095,32 @@ fn movies(
         }}),
         identities,
     ))
+}
+
+/// Films the server considers close to this one, from the same library.
+fn similar(
+    server: &Server,
+    visibility: &Visibility,
+    id: &str,
+    private: bool,
+) -> Result<Vec<(Value, Option<discover::MovieIdentity>)>, Failure> {
+    let item = Uuid::parse_str(id).map_err(|_| Failure::InvalidRequest)?;
+    let reply = server.get(
+        &format!("/Items/{}/Similar", item.simple()),
+        &[
+            ("limit", "16"),
+            ("fields", fields(true)),
+            ("enableUserData", if private { "false" } else { "true" }),
+        ],
+    )?;
+    let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+    let rows = &rows[..rows.len().min(16)];
+    visibility.prepare(server, rows)?;
+    Ok(rows
+        .iter()
+        .filter(|row| row["Type"] == "Movie" && visibility.permits(row))
+        .filter_map(|row| discover::project_with_identity(row, true, visibility))
+        .collect())
 }
 
 fn item(row: &Value) -> Option<Value> {

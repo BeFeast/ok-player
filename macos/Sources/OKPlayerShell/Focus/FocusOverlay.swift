@@ -35,6 +35,7 @@ struct FocusMovie: Decodable {
 final class FocusOverlay {
     typealias Load = @MainActor (Int?) async -> Data?
     typealias Portrait = @MainActor (Int) async -> Data?
+    typealias People = @MainActor (Double) -> OnScreen?
     typealias Seek = @MainActor (Double) -> Void
 
     @ObservationIgnored private(set) weak var panel: NSView?
@@ -57,6 +58,14 @@ final class FocusOverlay {
         }
     }
 
+    /// Positions in the film's cast. The core prepares these ahead of time.
+    struct OnScreen: Decodable, Equatable {
+        let visible: [Int]
+        let preparing: Bool
+    }
+
+    @ObservationIgnored private var people: People?
+    private(set) var onScreen: OnScreen?
     @ObservationIgnored var originalAudio = false
     private(set) var scene: Scene?
     private(set) var movie: FocusMovie?
@@ -76,10 +85,11 @@ final class FocusOverlay {
     }
 
     func show(in parent: NSView, positionSeconds: Double, load: @escaping Load,
-              portrait: Portrait? = nil, seek: @escaping Seek) {
+              portrait: Portrait? = nil, people: People? = nil, seek: @escaping Seek) {
         dismiss()
         self.load = load
         self.portrait = portrait
+        self.people = people
         self.seek = seek
         self.positionSeconds = positionSeconds
         request(nil)
@@ -127,6 +137,8 @@ final class FocusOverlay {
         load = nil
         portrait = nil
         seek = nil
+        people = nil
+        onScreen = nil
         scene = nil
         movie = nil
         chapter = nil
@@ -136,6 +148,8 @@ final class FocusOverlay {
         self.positionSeconds = positionSeconds
         let next = movie?.verifiedScenes == true ? Scene.read(positionSeconds, originalAudio: originalAudio) : nil
         if scene != next { scene = next }
+        let seen = movie == nil ? nil : people?(positionSeconds)
+        if onScreen != seen { onScreen = seen }
         let current = movie?.chapters.last { $0.startSeconds >= 0 && $0.startSeconds <= positionSeconds }
         // Playback ticks within a chapter should not invalidate the view.
         if current != chapter { chapter = current }

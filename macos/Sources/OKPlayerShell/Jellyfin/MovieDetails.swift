@@ -7,73 +7,15 @@ struct MovieStream: Decodable {
 
 struct MovieDetails: Decodable {
     struct Reference: Decodable { let name: String; let url: URL }
+    struct Trailer: Decodable, Equatable { let video, url: String; let name: String? }
     let key: String
+    var trailers: [Trailer]?
+    var studios: [String]?
     let director, certificate: String?
     let community, critic: Double?
     let links: [Reference]
     let cast, crew: [FocusMovie.Person]
     let chapters: [FocusMovie.Chapter]
-}
-
-struct MovieSetup: View {
-    @Bindable var library: JellyfinLibrary
-    let page: MovieDetails
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 14) { metadata }
-                VStack(alignment: .leading, spacing: 6) { metadata }
-            }
-            if library.multipleSources && !library.movieVersions.isEmpty {
-                Picker("Version", selection: $library.selectedVersion) {
-                    Text("Choose a version").tag(nil as String?)
-                    ForEach(Array(library.movieVersions.enumerated()), id: \.element.id) { i, version in
-                        Text("\(i + 1) · \(version.name ?? version.label)").tag(Optional(version.id))
-                    }
-                }
-                Text("Each cut uses its own saved position.").font(.caption)
-            }
-            if let version = library.chosen {
-                DisclosureGroup {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if let name = version.name { Text(name).textSelection(.enabled) }
-                        if let audio = version.audio, !audio.isEmpty {
-                            Picker("Audio", selection: $library.audioIndex) {
-                                Text("Automatic").tag(nil as Int?)
-                                ForEach(audio, id: \.index) { Text($0.label).tag(Optional($0.index)) }
-                            }
-                        }
-                        Picker("Subtitles", selection: $library.subtitleIndex) {
-                            Text("Automatic").tag(nil as Int?)
-                            Text("Off").tag(Optional(-1))
-                            ForEach(version.subtitles ?? [], id: \.index) { Text($0.label).tag(Optional($0.index)) }
-                        }
-                    }.padding(.top, 10)
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Label(version.label, systemImage: "slider.horizontal.3").font(.callout)
-                        Text(trackSummary(version)).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-        }.disabled(library.busy)
-    }
-
-    private func trackSummary(_ version: JellyfinVersion) -> String {
-        let audio = version.audio?.first { $0.index == library.audioIndex }?.label ?? "Auto"
-        let subtitles = library.subtitleIndex == -1 ? "Off" :
-            version.subtitles?.first { $0.index == library.subtitleIndex }?.label ?? "Auto"
-        return "Audio  \(audio)    ·    Subtitles  \(subtitles)"
-    }
-
-    @ViewBuilder private var metadata: some View {
-        if let name = page.director { Text("Directed by \(name)").fontWeight(.medium) }
-        if let certificate = page.certificate { Text(certificate) }
-        if let score = page.community { Text("Community \(score, specifier: "%.1f")/10") }
-        if let score = page.critic { Text("Critics \(score, specifier: "%.0f")%") }
-        ForEach(page.links, id: \.name) { link in Link(link.name, destination: link.url) }
-    }
 }
 
 private struct MoviePortrait: View {
@@ -83,18 +25,23 @@ private struct MoviePortrait: View {
     @State private var photo: NSImage?
 
     var body: some View {
-        VStack(spacing: 5) {
+        HStack(spacing: 10) {
             ZStack {
                 Circle().fill(.secondary.opacity(0.12))
                 if let photo {
                     Image(nsImage: photo).resizable().scaledToFill()
                 } else {
-                    Text(person.initials).font(.title2).foregroundStyle(.secondary)
+                    Text(person.initials).font(.callout).foregroundStyle(.secondary)
                 }
-            }.frame(width: 78, height: 78).clipShape(Circle())
-            Text(person.name).fontWeight(.medium).lineLimit(2)
-            Text(person.role ?? " ").font(.caption).foregroundStyle(.secondary).lineLimit(2)
-        }.multilineTextAlignment(.center).frame(width: 108)
+            }.frame(width: 46, height: 46).clipShape(Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(person.name).fontWeight(.semibold).lineLimit(1)
+                if let role = person.role {
+                    Text(role).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
+                }
+            }.font(.system(size: 13))
+            Spacer(minLength: 0)
+        }.contentShape(Rectangle())
         .task(id: key) {
             if let data = await FocusRequest.portrait(key, actor: index), !Task.isCancelled {
                 photo = NSImage(data: data)
@@ -105,49 +52,26 @@ private struct MoviePortrait: View {
 
 struct MovieCredits: View {
     let page: MovieDetails
+    let width: CGFloat
+    let offline: Bool
+    let trailer: ((MovieDetails.Trailer) -> Void)?
     let start: (Double) -> Void
     @State private var actor: Int?
+    @State private var showAll = false
     @State private var matches: [FocusMovie.OtherMovie]?
     @State private var failed = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if !page.cast.isEmpty {
-                Text("Cast").font(.title3.bold())
-                ScrollView(.horizontal) {
-                    LazyHStack(alignment: .top, spacing: 12) {
-                        ForEach(Array(page.cast.enumerated()), id: \.offset) { i, person in
-                            Button {
-                                matches = nil
-                                failed = false
-                                actor = actor == i ? nil : i
-                            } label: {
-                                MoviePortrait(key: page.key, index: i, person: person)
-                            }.buttonStyle(.plain).help("Other films in your library")
-                        }
-                    }.padding(.vertical, 4)
+        let trailers = trailer == nil ? [] : page.trailers ?? []
+        VStack(alignment: .leading, spacing: 20) {
+            if width >= 860 && !trailers.isEmpty && !page.cast.isEmpty {
+                HStack(alignment: .top, spacing: 28) {
+                    people.frame(maxWidth: .infinity, alignment: .leading)
+                    trailerList(trailers).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if let actor {
-                    Text("Also with \(page.cast[actor].name)").font(.headline)
-                    if let matches {
-                        if matches.isEmpty { Text("No other films in this library.") }
-                        ForEach(Array(matches.enumerated()), id: \.offset) { _, movie in
-                            Text([movie.title, movie.year.map { String($0) }].compactMap { $0 }.joined(separator: " · "))
-                        }
-                    } else if failed { Text("Couldn’t check the library.") }
-                    else { ProgressView().controlSize(.small) }
-                }
-            }
-            if !page.crew.isEmpty {
-                DisclosureGroup("Crew") {
-                    ScrollView(.horizontal) {
-                        LazyHStack(alignment: .top, spacing: 12) {
-                            ForEach(Array(page.crew.enumerated()), id: \.offset) { index, person in
-                                MoviePortrait(key: page.key, index: page.cast.count + index, person: person)
-                            }
-                        }.padding(.vertical, 6)
-                    }
-                }
+            } else {
+                people
+                trailerList(trailers)
             }
             if !page.chapters.isEmpty {
                 DisclosureGroup("Chapters · \(page.chapters.count)") {
@@ -172,6 +96,61 @@ struct MovieCredits: View {
             guard !Task.isCancelled else { return }
             matches = data.flatMap { try? JSONDecoder().decode(FocusMovie.self, from: $0) }?.otherMovies
             failed = matches == nil
+        }
+    }
+
+    @ViewBuilder private var people: some View {
+        let total = page.cast.count + page.crew.count
+        if total > 0 {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Cast & crew").font(.title3.bold())
+                    Spacer()
+                    if total > 8 {
+                        Button(showAll ? "Show fewer" : "All \(total)") { showAll.toggle() }.buttonStyle(.link)
+                    }
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 168), spacing: 12)], alignment: .leading, spacing: 11) {
+                    ForEach(0..<(showAll ? total : min(8, total)), id: \.self) { index in
+                        if index < page.cast.count {
+                            Button {
+                                matches = nil
+                                failed = false
+                                actor = actor == index ? nil : index
+                            } label: {
+                                MoviePortrait(key: page.key, index: index, person: page.cast[index])
+                            }.buttonStyle(.plain).help("Other films in your library")
+                        } else {
+                            MoviePortrait(key: page.key, index: index, person: page.crew[index - page.cast.count])
+                        }
+                    }
+                }
+                if let actor {
+                    Text("Also with \(page.cast[actor].name)").font(.headline)
+                    if let matches {
+                        if matches.isEmpty { Text("No other films in this library.") }
+                        ForEach(Array(matches.enumerated()), id: \.offset) { _, movie in
+                            Text([movie.title, movie.year.map { String($0) }].compactMap { $0 }.joined(separator: " · "))
+                        }
+                    } else if failed { Text("Couldn’t check the library.") }
+                    else { ProgressView().controlSize(.small) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func trailerList(_ trailers: [MovieDetails.Trailer]) -> some View {
+        if !trailers.isEmpty, let trailer {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(trailers.count == 1 ? "Trailer" : "Trailers").font(.title3.bold())
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 136, maximum: 220), spacing: 10)], alignment: .leading, spacing: 10) {
+                    ForEach(Array(trailers.enumerated()), id: \.element.video) { index, entry in
+                        Button { trailer(entry) } label: { TrailerCard(trailer: entry, offline: offline) }
+                            .buttonStyle(.plain).help(entry.name ?? "Play on YouTube")
+                            .accessibilityLabel(entry.name ?? "Trailer \(index + 1)")
+                    }
+                }
+            }
         }
     }
 }
