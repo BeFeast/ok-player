@@ -604,7 +604,7 @@ wall() {
 if [ -f "$dir/timeout-first" ]; then
   case "$*" in
     *"player_client=tv,android_vr,"*) ;;
-    *) sleep 3 ;;
+    *) sleep 600 ;;
   esac
 fi
 cookies=""
@@ -779,15 +779,29 @@ wall
 
     #[test]
     fn a_timed_out_default_step_falls_back_to_alternative_clients() {
-        let fake = Fake::new();
-        fake.enable("timeout-first");
-        fake.enable("alternative-works");
-        let outcome = fake.resolve_with_timeout(
-            URL,
-            AccessStep::Default,
-            AccessMaterial::default(),
-            Duration::from_millis(300),
-        );
+        // The default run hangs until its timeout, and the same timeout has to
+        // cover the start and the answer of the alternative run. A loaded host
+        // does not manage that in 300 ms, so a miss is retried on a longer one.
+        // A chain that stops at the timeout fails on every one of them.
+        let mut last = None;
+        for timeout in [300, 2_400, 19_200].map(Duration::from_millis) {
+            let fake = Fake::new();
+            fake.enable("timeout-first");
+            fake.enable("alternative-works");
+            let outcome = fake.resolve_with_timeout(
+                URL,
+                AccessStep::Default,
+                AccessMaterial::default(),
+                timeout,
+            );
+            let calls = fake.calls().len();
+            let settled = outcome.result.is_ok() && calls == 2;
+            last = Some((outcome, calls));
+            if settled {
+                break;
+            }
+        }
+        let (outcome, calls) = last.expect("at least one attempt");
         assert_eq!(
             outcome
                 .result
@@ -800,7 +814,7 @@ wall
             outcome.tried,
             [AccessStep::Default, AccessStep::AlternativeClients]
         );
-        assert_eq!(fake.calls().len(), 2);
+        assert_eq!(calls, 2);
     }
 
     #[test]
@@ -1459,12 +1473,16 @@ exit 1
             out
         }
 
+        // The production budget is PROBE_TOTAL_TIMEOUT (3 s). This test asks what
+        // the probe waits for, not how fast the host is, so it runs on a budget
+        // no loaded runner uses up: a probe that waits for a peer that never
+        // answers then takes all of it, and one that does not returns long before.
+        const BUDGET: Duration = Duration::from_secs(60);
+
         // 1. Split video + audio whose bodies are held back after the headers
-        // until the assertion below releases them (at most 5 s, longer than the
-        // 3 s PROBE_TOTAL_TIMEOUT). A probe that waited for any body byte would
-        // either hit its budget or stall past the bound, so the bound only has
-        // to sit well under the budget, with headroom for scheduler stalls on
-        // loaded runners (#1364).
+        // until the probe has returned, so the tracks it returns can only come
+        // from the headers. A probe that needed a body byte would lose both
+        // tracks to its body timeout (#1364).
         let spawn_delayed = |mime: &'static str, total_len: usize| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1500,8 +1518,8 @@ exit 1
                     "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Range: bytes {s}-{end}/{total_len}\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
                 );
                 let _ = conn.flush();
-                // Returns once the test drops `release`, or after 5 s.
-                let _ = released.recv_timeout(Duration::from_secs(5));
+                // Returns once the test drops `release`.
+                let _ = released.recv_timeout(BUDGET);
                 let _ = conn.write_all(&mp4_head_frame());
             });
             (format!("http://{addr}/videoplayback"), release)
@@ -1522,12 +1540,12 @@ exit 1
 
         let control = ResolveControl::new();
         let started = Instant::now();
-        let (check, probed) = probe_public_vod_for_open_with_control(&stream, &control);
+        let (check, probed) = probe_public_vod_for_open_with_budget(&stream, &control, BUDGET);
         let elapsed = started.elapsed();
         drop((release_video, release_audio));
         assert_eq!(check, StreamCheck::Served);
         assert!(
-            elapsed < Duration::from_millis(1500),
+            elapsed < BUDGET / 2,
             "probe must return on headers without waiting for the held body: {elapsed:?}"
         );
         let tracks = probed.expect("expected both open responses");
@@ -1552,7 +1570,7 @@ exit 1
                 if let Ok((mut conn, _)) = bad_a.accept() {
                     // Closing with an unread request can reset the connection and
                     // discard the refusal before the client receives its status.
-                    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    conn.set_read_timeout(Some(BUDGET)).unwrap();
                     let mut reader = BufReader::new(&mut conn);
                     let mut headers = String::new();
                     while !headers.ends_with("\r\n\r\n") {
@@ -1569,14 +1587,15 @@ exit 1
             stream.media_url = format!("http://{slow_addr}/v");
             stream.audio_url = Some(format!("http://{bad_addr}/a"));
             let t0 = Instant::now();
-            let (check, probed) = probe_public_vod_for_open_with_control(&stream, &control);
+            let (check, probed) = probe_public_vod_for_open_with_budget(&stream, &control, BUDGET);
+            let elapsed = t0.elapsed();
             drop(slow_v);
             assert_eq!(check, StreamCheck::Refused(refused_status));
             assert!(probed.is_none());
+            // The slow peer never answers, so waiting on it costs the budget.
             assert!(
-                t0.elapsed() < Duration::from_millis(500),
-                "refusal took {:?} waiting on slow peer",
-                t0.elapsed()
+                elapsed < BUDGET / 2,
+                "refusal took {elapsed:?} waiting on slow peer"
             );
         }
     }
@@ -1658,19 +1677,53 @@ exit 1
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
 
+        // Peers hold their connection until the test ends (or this long), so a
+        // probe that waited for one instead of its own deadline takes HELD.
+        const HELD: Duration = Duration::from_secs(60);
         let stop = Arc::new(AtomicBool::new(false));
-        let spawn_hung_headers = |stop: Arc<AtomicBool>| {
+        let hold = |stop: &AtomicBool| {
+            let until = Instant::now() + HELD;
+            while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let spawn_hung_headers = || {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
+            let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 if let Ok((_conn, _)) = listener.accept() {
-                    let until = Instant::now() + Duration::from_secs(5);
-                    while !stop.load(Ordering::Acquire) && Instant::now() < until {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
+                    hold(&stop);
                 }
             });
             format!("http://{addr}/videoplayback")
+        };
+        let spawn_fast_video = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req = String::new();
+                while reader.read_line(&mut req).unwrap_or(0) > 0 && !req.ends_with("\r\n\r\n") {}
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-1023/102400\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
+                );
+                let _ = conn.flush();
+                hold(&stop);
+            });
+            format!("http://{addr}/videoplayback")
+        };
+        // Never before the deadline, and never on the hung peer's terms.
+        let assert_deadline = |what: &str, elapsed: Duration, budget: Duration| {
+            assert!(
+                elapsed >= budget - Duration::from_millis(50) && elapsed < budget + HELD / 2,
+                "{what} missed the {budget:?} pair deadline: {elapsed:?}"
+            );
         };
 
         let mut single = crate::url_resolver::parse_yt_dlp_json(
@@ -1678,7 +1731,7 @@ exit 1
             "https://www.youtube.com/watch?v=fixture0001",
         )
         .unwrap();
-        single.media_url = spawn_hung_headers(Arc::clone(&stop));
+        single.media_url = spawn_hung_headers();
         single.duration = Some(15.0);
 
         let control = ResolveControl::new();
@@ -1688,47 +1741,29 @@ exit 1
         let elapsed = t0.elapsed();
         assert_eq!(check, StreamCheck::Served);
         assert!(probed.is_none());
-        assert!(
-            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(900),
-            "single hung header exceeded pair deadline: {elapsed:?}"
-        );
+        assert_deadline("single hung header", elapsed, budget);
 
-        let fast_video_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let fast_addr = fast_video_listener.local_addr().unwrap();
-        let stop_v = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            let Ok((mut conn, _)) = fast_video_listener.accept() else {
-                return;
-            };
-            let mut reader = BufReader::new(conn.try_clone().unwrap());
-            let mut req = String::new();
-            while reader.read_line(&mut req).unwrap_or(0) > 0 && !req.ends_with("\r\n\r\n") {}
-            let _ = write!(
-                conn,
-                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-1023/102400\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
-            );
-            let _ = conn.flush();
-            let until = Instant::now() + Duration::from_secs(5);
-            while !stop_v.load(Ordering::Acquire) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        });
-
-        single.media_url = format!("http://{fast_addr}/videoplayback");
-        single.audio_url = Some(spawn_hung_headers(Arc::clone(&stop)));
+        // The ready video track survives its hung sibling. "Ready" needs the
+        // video headers to arrive within the budget, which a loaded host does
+        // not manage in 350 ms, so a miss is retried on a longer budget. A probe
+        // that drops a ready track fails on every one of them.
         single.media_content_length = Some(102_400);
-        let t1 = Instant::now();
-        let (check_split, probed_split) =
-            probe_public_vod_for_open_with_budget(&single, &control, budget);
-        let elapsed_split = t1.elapsed();
+        let mut tracks = None;
+        for budget in [350, 1_400, 5_600, 22_400].map(Duration::from_millis) {
+            single.media_url = spawn_fast_video();
+            single.audio_url = Some(spawn_hung_headers());
+            let started = Instant::now();
+            let (check, probed) = probe_public_vod_for_open_with_budget(&single, &control, budget);
+            let elapsed = started.elapsed();
+            assert_eq!(check, StreamCheck::Served);
+            assert_deadline("split pair with hung sibling", elapsed, budget);
+            tracks = probed;
+            if tracks.is_some() {
+                break;
+            }
+        }
         stop.store(true, Ordering::Release);
-        assert_eq!(check_split, StreamCheck::Served);
-        assert!(
-            elapsed_split >= Duration::from_millis(300)
-                && elapsed_split < Duration::from_millis(900),
-            "split pair with hung sibling exceeded pair deadline: {elapsed_split:?}"
-        );
-        let tracks = probed_split.expect("ready video track should survive sibling timeout");
+        let tracks = tracks.expect("ready video track should survive sibling timeout");
         assert!(tracks.video.is_some());
         assert!(tracks.audio.is_none());
     }

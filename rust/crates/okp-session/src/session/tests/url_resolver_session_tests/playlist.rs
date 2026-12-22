@@ -109,7 +109,7 @@ case "$*" in
     fi ;;
 esac
 echo "$$" > "$0.pid"
-exec sleep 30"#,
+exec sleep 600"#,
         );
         if block_flat {
             fs::write(tmp.path().join("fake-yt-dlp.block"), "").unwrap();

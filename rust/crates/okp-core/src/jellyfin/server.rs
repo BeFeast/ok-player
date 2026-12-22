@@ -88,7 +88,7 @@ pub(super) enum MediaRoute {
 }
 
 /// Longest wait for headers or for the next bytes of a long range body.
-const SEQUENTIAL_IDLE: Duration = Duration::from_secs(8);
+pub(super) const SEQUENTIAL_IDLE: Duration = Duration::from_secs(8);
 
 pub(super) enum RangeBudget {
     Standard,

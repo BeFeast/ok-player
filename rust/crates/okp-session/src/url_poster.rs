@@ -126,7 +126,7 @@ mod tests {
     }
 
     fn finish(posters: &SessionUrlPosters) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         while !lock(&posters.state).in_flight.is_empty() {
             assert!(Instant::now() < deadline, "poster job did not finish");
             thread::sleep(Duration::from_millis(5));

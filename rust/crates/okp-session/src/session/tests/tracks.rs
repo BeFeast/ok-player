@@ -276,7 +276,7 @@ fn tracks_query_keeps_delay_consistent_when_engine_reports_concurrently() {
         // Poll Query::Tracks repeatedly while the background thread reports the
         // new delay: the readout must never drop back to the previous delay during
         // the handoff from asked_delay to reported subtitle_delay.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT_LIMIT;
         loop {
             let view = tracks(&session);
             assert_eq!(

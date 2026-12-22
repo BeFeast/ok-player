@@ -273,7 +273,7 @@ mod tests {
     }
 
     fn ready_within<F: Send + 'static>(worker: &SessionPreviewWorker<F>, key: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         while Instant::now() < deadline {
             if worker.drain_ready().iter().any(|(ready, _)| ready == key) {
                 return true;

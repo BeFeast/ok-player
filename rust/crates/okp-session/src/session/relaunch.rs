@@ -10,7 +10,7 @@ use std::time::Duration;
 /// survive local `sync_all()` / journal flush contention on busy disks, while
 /// still bounding shutdown if the current media file sits on a sleeping or
 /// disconnected volume.
-const QUIT_SAVE_TIMEOUT: Duration = Duration::from_millis(1_500);
+pub(super) const QUIT_SAVE_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Fresh, profile-bound authorization for persisted Jellyfin queue entries.
 /// Returns one fresh `okpjellyfin://` stream URI per requested reference (in
@@ -63,6 +63,8 @@ pub(super) struct Relaunch {
     // the count is unchanged, so a replaced queue cannot reappear on disk.
     superseded: Arc<Mutex<u64>>,
     generation: u64,
+    // `QUIT_SAVE_TIMEOUT`, unless a test lifted it.
+    quit_save_timeout: Duration,
     // Only a successful new open may release a forgotten queue.
     forgotten: bool,
     pub(super) privacy_serial: u64,
@@ -73,6 +75,7 @@ impl Relaunch {
     pub(super) fn new(settings: Option<&SettingsStore>) -> Self {
         Self {
             profile: settings.and_then(|s| s.path().parent()).map(Path::to_owned),
+            quit_save_timeout: QUIT_SAVE_TIMEOUT,
             ..Self::default()
         }
     }
@@ -393,6 +396,15 @@ impl Session {
         }
     }
 
+    /// Replace `QUIT_SAVE_TIMEOUT` for a test that quits and expects its queue
+    /// back: a disk busy with other work can take longer than the real bound to
+    /// sync the document. Absent from application builds.
+    #[cfg(any(test, feature = "loopback-fixtures"))]
+    #[doc(hidden)]
+    pub fn set_quit_save_timeout(&self, timeout: Duration) {
+        lock(&self.shared.state).relaunch.quit_save_timeout = timeout;
+    }
+
     pub(super) fn close_for_quit(&self) -> DispatchResult {
         self.close_preparing(queue_resume::prepare)
     }
@@ -404,7 +416,7 @@ impl Session {
         + 'static,
     ) -> DispatchResult {
         let engine = &*self.shared.engine;
-        let (capture, generation, result) = {
+        let (capture, generation, timeout, result) = {
             let mut state = lock(&self.shared.state);
             let waiting = state.relaunch.waits_for_jellyfin();
             state.relaunch.cancel();
@@ -419,7 +431,12 @@ impl Session {
                 &Command::Close {},
                 capture.is_some() || waiting,
             );
-            (capture, state.relaunch.generation, result)
+            (
+                capture,
+                state.relaunch.generation,
+                state.relaunch.quit_save_timeout,
+                result,
+            )
         };
         self.shared.signal.notify();
         let Some((profile, queue)) = capture else {
@@ -433,7 +450,7 @@ impl Session {
             .spawn(move || {
                 let _ = send.send(prepare(&profile, &queue));
             });
-        if let Ok(Ok(prepared)) = receive.recv_timeout(QUIT_SAVE_TIMEOUT) {
+        if let Ok(Ok(prepared)) = receive.recv_timeout(timeout) {
             let state = lock(&self.shared.state);
             if state.relaunch.generation == generation && prepared.commit().is_err() {
                 return rejected(RejectReason::Unavailable);

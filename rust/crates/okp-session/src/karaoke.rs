@@ -1219,7 +1219,8 @@ mod tests {
     }
 
     fn wait_for(karaoke: &mut SessionKaraoke, state: KaraokeState) {
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + crate::WAIT_LIMIT;
+        while std::time::Instant::now() < deadline {
             karaoke.poll();
             if karaoke.view().state == state {
                 return;

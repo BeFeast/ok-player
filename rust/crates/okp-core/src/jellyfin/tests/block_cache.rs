@@ -136,8 +136,13 @@ fn a_stalled_sequential_range_resumes_at_the_first_missing_byte() {
     // The origin keeps the socket open but stops sending. The idle limit
     // ends the wait and the reader asks for the rest under the same tag.
     const MIB: usize = 1024 * 1024;
+    const _: () = assert!(server::SEQUENTIAL_IDLE.as_secs() <= 10);
     let stalled = Arc::new(Mutex::new(None::<Instant>));
     let mark = stalled.clone();
+    // Keeps the stalled connection open while the server takes the next request
+    // at once: a server that slept through the stall left the reader only part
+    // of its time to headers, which a loaded host used up.
+    let mut held = Vec::new();
     let (address, calls) = serve_with_writer(
         sequential_replies(vec![
             (
@@ -159,8 +164,7 @@ fn a_stalled_sequential_range_resumes_at_the_first_missing_byte() {
             }
             stream.write_all(&bytes[..4 * MIB]).unwrap();
             *mark.lock().unwrap() = Some(Instant::now());
-            // Hold the connection open without progress, past the idle limit.
-            thread::sleep(Duration::from_secs(11));
+            held.push(stream.try_clone().unwrap());
         },
     );
     let mut client = signed_in(&address);
@@ -182,10 +186,7 @@ fn a_stalled_sequential_range_resumes_at_the_first_missing_byte() {
         pos += bytes.len();
     }
     let waited = resumed.unwrap() - stalled.lock().unwrap().unwrap();
-    assert!(
-        waited < Duration::from_secs(14),
-        "stall detected after {waited:?}"
-    );
+    assert!(waited < SERVER_WAIT / 2, "stall detected after {waited:?}");
     let requests = calls.join().unwrap();
     assert_eq!(requests.len(), 7);
     assert_eq!(requests[5].range, "bytes=1048576-17825791");

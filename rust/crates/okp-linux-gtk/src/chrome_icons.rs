@@ -301,6 +301,43 @@ mod tests {
         }
     }
 
+    /// The hostile theme as the display's icon theme for as long as the guard
+    /// lives. All display-backed tests share one display, so a theme left behind
+    /// would change what every later test lays out, and point it at a scratch
+    /// directory that is gone.
+    struct HostileDisplayTheme {
+        icons: gtk::IconTheme,
+        settings: gtk::Settings,
+        search_path: Vec<PathBuf>,
+        name: Option<glib::GString>,
+    }
+
+    impl HostileDisplayTheme {
+        fn select(display: &gdk::Display, themes: &Path) -> Self {
+            let icons = gtk::IconTheme::for_display(display);
+            let settings = gtk::Settings::for_display(display);
+            let guard = Self {
+                search_path: icons.search_path(),
+                name: settings.gtk_icon_theme_name(),
+                icons,
+                settings,
+            };
+            guard.icons.add_search_path(themes);
+            guard
+                .settings
+                .set_gtk_icon_theme_name(Some("OkpHostileTheme"));
+            guard
+        }
+    }
+
+    impl Drop for HostileDisplayTheme {
+        fn drop(&mut self) {
+            self.settings.set_gtk_icon_theme_name(self.name.as_deref());
+            let search_path: Vec<&Path> = self.search_path.iter().map(PathBuf::as_path).collect();
+            self.icons.set_search_path(&search_path);
+        }
+    }
+
     /// The inventory, established by resolution rather than by reading source
     /// text: every shipped file and every name the table claims is looked up
     /// through a real `GtkIconTheme` that has the hostile theme selected, and
@@ -382,16 +419,9 @@ mod tests {
 
         crate::tests::on_gtk_thread(move || {
             let display = gdk::Display::default().expect("a display");
-            gtk::IconTheme::for_display(&display).add_search_path(&search_path);
-            gtk::Settings::for_display(&display).set_gtk_icon_theme_name(Some("OkpHostileTheme"));
+            let _theme = HostileDisplayTheme::select(&display, &search_path);
             register_chrome_icons();
-            let provider = gtk::CssProvider::new();
-            provider.load_from_data(&css::stylesheet());
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
+            let _css = crate::tests::AppStylesheet::install();
 
             let app = gtk::Application::builder()
                 .flags(gio::ApplicationFlags::NON_UNIQUE)

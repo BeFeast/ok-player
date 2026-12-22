@@ -4478,6 +4478,45 @@ mod tests {
         stop.store(true, Ordering::Release);
     }
 
+    /// The requests a server may still see from `stream` after its local backing
+    /// was committed: `counter` minus what it showed right after the commit.
+    ///
+    /// A worker picks its range under the state lock and sends the request after
+    /// releasing it, so one picked just before the commit can arrive after it.
+    /// Only those are allowed. A worker that picks another range has not noticed
+    /// the local backing.
+    struct AfterCommit<'a> {
+        counter: &'a AtomicUsize,
+        on_their_way: usize,
+        seen: usize,
+    }
+
+    impl<'a> AfterCommit<'a> {
+        fn start(stream: &YoutubeStream, counter: &'a AtomicUsize) -> Self {
+            // In this order: a request that arrives in between is in both.
+            let on_their_way = stream.core.state.lock().unwrap().in_flight.len();
+            Self {
+                counter,
+                on_their_way,
+                seen: counter.load(Ordering::Acquire),
+            }
+        }
+
+        fn assert_no_new_request(&self, stream: &YoutubeStream) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !stream.core.state.lock().unwrap().in_flight.is_empty() {
+                assert!(Instant::now() < deadline, "a range request never finished");
+                thread::sleep(Duration::from_millis(2));
+            }
+            let late = self.counter.load(Ordering::Acquire) - self.seen;
+            assert!(
+                late <= self.on_their_way,
+                "{late} requests after the commit, {} were on their way",
+                self.on_their_way
+            );
+        }
+    }
+
     fn read_exact_or_eof_stream(stream: &mut YoutubeStream, out: &mut [u8]) -> io::Result<usize> {
         let mut pos = 0;
         while pos < out.len() {
@@ -5538,19 +5577,23 @@ mod tests {
                 _ => unreachable!(),
             };
 
+            // Refuse the speculative tail request alone; it always starts here.
+            // A seek below can cut off a read somewhere inside the tail, and the
+            // readahead that continues from there must be served: a refusal of
+            // that one is final, as `non_tail_http_refusal_...` checks.
             let (v_url, _, _, v_ranges, v_stop) = spawn_range_server_with_hook(
                 Arc::clone(&payload),
                 true,
                 Arc::new(AtomicUsize::new(0)),
                 None,
-                move |start| (start >= tail_start).then_some(err_reply),
+                move |start| (start == tail_start).then_some(err_reply),
             );
             let (a_url, _, _, a_ranges, a_stop) = spawn_range_server_with_hook(
                 Arc::clone(&payload),
                 true,
                 Arc::new(AtomicUsize::new(0)),
                 None,
-                move |start| (start >= tail_start).then_some(err_reply),
+                move |start| (start == tail_start).then_some(err_reply),
             );
 
             let mut v_spec = test_spec(v_url, false, false);
@@ -5623,7 +5666,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(s, _)| *s >= tail_start)
+                    .filter(|(s, _)| *s == tail_start)
                     .count(),
                 1,
                 "video tail prewarm must not retry after status {status_code}"
@@ -5633,7 +5676,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(s, _)| *s >= tail_start)
+                    .filter(|(s, _)| *s == tail_start)
                     .count(),
                 1,
                 "audio tail prewarm must not retry after status {status_code}"
@@ -5816,7 +5859,7 @@ mod tests {
         ));
 
         // Force server to 500 and record request count: reads across seeks must use 0 HTTP requests.
-        let reqs_after_attach = requests.load(Ordering::Acquire);
+        let after_attach = AfterCommit::start(&stream, &requests);
         status.store(500, Ordering::Release);
 
         let mut chunk = vec![0u8; 64 * 1024];
@@ -5850,7 +5893,7 @@ mod tests {
         );
         assert_eq!(&chunk[..4096], &payload[tail_off as usize..]);
         assert_eq!(stream.read_into(&mut probe).unwrap(), 0);
-        assert_eq!(requests.load(Ordering::Acquire), reqs_after_attach);
+        after_attach.assert_no_new_request(&stream);
 
         drop(stream);
         cancel_handoffs(std::slice::from_ref(&uri));
@@ -5934,8 +5977,8 @@ mod tests {
         assert!(v_stream.core.has_local_backing.load(Ordering::Acquire));
         assert!(a_stream.core.has_local_backing.load(Ordering::Acquire));
 
-        let v_reqs_committed = v_reqs.load(Ordering::Acquire);
-        let a_reqs_committed = a_reqs.load(Ordering::Acquire);
+        let v_after_commit = AfterCommit::start(&v_stream, &v_reqs);
+        let a_after_commit = AfterCommit::start(&a_stream, &a_reqs);
         v_status.store(500, Ordering::Release);
         a_status.store(500, Ordering::Release);
 
@@ -5978,8 +6021,8 @@ mod tests {
         assert_eq!(probe, audio_payload[audio_payload.len() - 4096..]);
         assert_eq!(a_stream.read_into(&mut probe).unwrap(), 0);
 
-        assert_eq!(v_reqs.load(Ordering::Acquire), v_reqs_committed);
-        assert_eq!(a_reqs.load(Ordering::Acquire), a_reqs_committed);
+        v_after_commit.assert_no_new_request(&v_stream);
+        a_after_commit.assert_no_new_request(&a_stream);
 
         drop(v_stream);
         drop(a_stream);
@@ -6185,8 +6228,8 @@ mod tests {
         assert!(v_stream.core.has_local_backing.load(Ordering::Acquire));
         assert!(a_stream.core.has_local_backing.load(Ordering::Acquire));
 
-        let v_reqs_committed = v_reqs.load(Ordering::Acquire);
-        let a_reqs_committed = a_reqs.load(Ordering::Acquire);
+        let v_after_commit = AfterCommit::start(&v_stream, &v_reqs);
+        let a_after_commit = AfterCommit::start(&a_stream, &a_reqs);
         v_status.store(500, Ordering::Release);
         a_status.store(500, Ordering::Release);
 
@@ -6202,8 +6245,8 @@ mod tests {
             4096
         );
         assert_eq!(probe, video_payload[1024 * 1024..1024 * 1024 + 4096]);
-        assert_eq!(v_reqs.load(Ordering::Acquire), v_reqs_committed);
-        assert_eq!(a_reqs.load(Ordering::Acquire), a_reqs_committed);
+        v_after_commit.assert_no_new_request(&v_stream);
+        a_after_commit.assert_no_new_request(&a_stream);
 
         drop(v_stream);
         drop(a_stream);
