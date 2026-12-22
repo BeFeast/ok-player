@@ -1473,6 +1473,15 @@ under the newest matching event. Each view keeps its timestamp, device and
 position. Source, device and date filters apply to the individual views.
 A page can exceed its limit to keep the last verified card together.
 
+With `missing: true` the timeline lists only local entries whose file is gone,
+one row each. `missing {}` answers `missing {count}` with how many there are. An
+unavailable entry whose drive is not connected, or whose path cannot be checked,
+carries `offline: true` and is never counted as missing. `remove_missing {}`
+checks every file again and removes the entries that are still gone in one write.
+`relocate {source, to}` moves an entry, with its position and bookmarks, to the
+local file `to`; an entry `to` already has is merged, keeping the furthest
+progress.
+
 Both queries accept an optional `remote` array from the active authenticated
 profile. Each snapshot contains `id`, `title`, `category`, `position`,
 `duration`, `finished`, `updated_at_unix` and optionally `series_id`, `device`,
