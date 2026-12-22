@@ -1708,7 +1708,7 @@ pub(crate) fn build_controls(
     media_info_button.add_css_class("okp-icon-button");
     media_info_button.add_css_class("okp-utility-button");
     media_info_button.add_css_class("okp-media-info-button");
-    media_info_button.set_tooltip_text(Some("Video Details & Media Information (Ctrl+I)"));
+    media_info_button.set_tooltip_text(Some("Video Details & Media Information (I)"));
     media_info_button.update_property(&[gtk::accessible::Property::Label(
         "Video Details & Media Information",
     )]);
