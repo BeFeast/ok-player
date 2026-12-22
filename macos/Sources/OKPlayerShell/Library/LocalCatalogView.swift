@@ -326,7 +326,7 @@ private struct CatalogFolders: View {
                 Text("On request, Cinemeta receives the suggested title only. The year is checked on this Mac. MetaHub receives the matching catalog ID for artwork. Files and paths stay on this Mac.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    Button("Cancel") { catalog.candidateFolder = nil }.keyboardShortcut(.cancelAction)
+                    Button("Cancel", action: catalog.cancelCandidate).keyboardShortcut(.cancelAction)
                     Spacer()
                     HistoryButton("catalog-local", action: { add(candidate, online: false) }) { Text("Keep Local") }
                         .keyboardShortcut(.defaultAction)

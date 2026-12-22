@@ -135,8 +135,15 @@ final class LocalCatalog {
     private(set) var details: LocalCatalogDetails?
     private(set) var loaded = false
     var managingFolders = false {
-        didSet { if !managingFolders { candidateFolder = nil } }
+        didSet {
+            if !managingFolders {
+                candidateFolder = nil
+                addingLinked = false
+            }
+        }
     }
+    /// The sheet was opened for one linked folder, so it closes with the answer.
+    @ObservationIgnored private var addingLinked = false
     var candidateFolder: URL?
     @ObservationIgnored var searchControls: (([String: HistoryControl]) -> Void)?
     @ObservationIgnored var gridControls: (([String: HistoryControl]) -> Void)?
@@ -351,7 +358,13 @@ final class LocalCatalog {
     func addLinked(_ target: String?) {
         guard !privateSession, !busy, let target else { return }
         manageFolders()
+        addingLinked = true
         candidateFolder = URL(fileURLWithPath: target, isDirectory: true)
+    }
+
+    func cancelCandidate() {
+        candidateFolder = nil
+        if addingLinked { managingFolders = false }
     }
 
     /// Links belong to Files, away from titles, search and other filters.
@@ -398,6 +411,7 @@ final class LocalCatalog {
                 }
                 return
             }
+            if addingLinked, request["action"] as? String == "add" { managingFolders = false }
             let removed = request["action"] as? String == "remove"
             if removed {
                 if roots.isEmpty {
