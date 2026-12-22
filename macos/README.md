@@ -231,14 +231,17 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   workflow files), the check passes at once.
 - Otherwise `run` pushes the head commit to `mac-ci/pr-<number>` on the GitHub mirror.
   That push starts `.github/workflows/macos-player-preview.yml`; no GitHub pull request
-  is opened. The bridge waits up to 60 minutes, prints the run link, fails unless the
+  is opened. The bridge waits up to 140 minutes (82 when started by hand), prints the
+  run link, fails unless the
   run concluded `success` and its `ok-player-macos-arm64.zip` matches
   `SHA256SUMS.txt`, prints the failing job's log tail when it did not, and deletes the
   branch. Before it looks for the ZIP, the check summary names the cause of a failed
   run: a hosted runner allocation failure (a job that GitHub never gave a runner and
   that ran no step, with or without GitHub's arm64 capacity notice), the bridge
   deadline, a failed build, test or verification step, or a failed artifact upload
-  after the build ran. Each stays red until the same commit completes the build and
+  after the build ran. When a missing runner is the only cause, the bridge has GitHub
+  run the failed jobs again, up to twice while the time allows, and keeps the jobs that
+  passed. Otherwise the check stays red until the same commit completes the build and
   every verification shard in one run. Reading GitHub's notices needs **Checks** read
   access (a classic `repo` token has it); without them, the bridge infers the
   allocation failure from the job. The GitHub run's aggregate job names the same cause

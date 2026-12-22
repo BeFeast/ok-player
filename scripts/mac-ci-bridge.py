@@ -25,13 +25,15 @@ artifact holds the app archive with a matching SHA-256. A failed, cancelled or
 timed-out run, or a run that never starts, is a failure. Before it looks for the
 artifact, the bridge names why a run failed (see `diagnose`): GitHub gave a job no
 hosted runner, the bridge deadline passed, a job that ran failed a build, test or
-verification step, or only an artifact upload failed. A missing token is a failure
-too, unless `--without-token skip` is given: then nothing is built, the log carries a
-warning and the exit code is 0, so a repository that has not configured the token yet
-gets no failing check from it.
+verification step, or only an artifact upload failed. When the only cause is that GitHub
+had no runner, the bridge first has GitHub run the failed jobs again, which keeps the
+jobs that passed. A missing token is a failure too, unless `--without-token skip` is
+given: then nothing is built, the log carries a warning and the exit code is 0, so a
+repository that has not configured the token yet gets no failing check from it.
 """
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -80,16 +82,24 @@ STATUS_CONTEXT = "macOS PR check / manual bridge"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 NO_COMMIT = "0" * 40
 BRIDGE_REF = re.compile(r"^mac-ci/[A-Za-z0-9._/-]+$")
+BUILD_JOB = "Build Apple Silicon app (GitHub-hosted)"
 AGGREGATE_JOB = "Aggregate macOS build and verification"
 # Timeout budgets for the GitHub-hosted workflow (.github/workflows/macos-player-preview.yml):
 #   build (35 min) + verify shards (30 min) + aggregate (10 min) = 75 min active budget.
 # Queue gaps while waiting for macos-26 runners do not count against the active budget,
-# but the hard wall-clock ceiling (82 min) keeps the run inside the 90-minute Forgejo
-# workflow job and runner timeout with headroom for checkout and artifact collection.
+# but the hard wall-clock ceiling (82 min) keeps the run inside the 90 minutes a standard
+# Forgejo runner allows, with headroom for checkout and artifact collection. The dedicated
+# polling runner allows more; the Forgejo workflow passes its ceiling.
 # A run with zero job/step state changes for 35 min is cancelled as stalled.
 DEFAULT_ACTIVE_TIMEOUT_MINUTES = 75
 DEFAULT_MAX_TIMEOUT_MINUTES = 82
 DEFAULT_STALL_TIMEOUT_MINUTES = 35
+# GitHub gives up on a job that waited 15 minutes for a macos-26 runner. The bridge has
+# the failed jobs run again while what they still need fits: a verify shard, or the build
+# and the shards after it.
+MAX_ALLOCATION_RERUNS = 2
+SHARD_RERUN_MINUTES = 30
+BUILD_RERUN_MINUTES = 55
 QUEUED_STATUSES = ("queued", "waiting", "pending", "requested")
 # GitHub's own words on a job it could not place on a hosted runner, and the notice
 # it adds while macOS arm64 capacity is short.
@@ -303,7 +313,9 @@ class GitHub:
             except urllib.error.HTTPError as error:
                 if error.code < 500 or attempt == 3:
                     raise BridgeError(f"GitHub {method} {url} answered {error.code}") from None
-            except (urllib.error.URLError, TimeoutError) as error:
+            except (OSError, http.client.HTTPException) as error:
+                # URLError covers a failed connect. A connection that breaks while the
+                # answer is read raises the bare socket or HTTP error instead.
                 if attempt == 3:
                     raise BridgeError(f"GitHub {method} {url} failed: {error}") from None
             time.sleep(5 * (attempt + 1))
@@ -314,15 +326,20 @@ class GitHub:
         return json.loads(raw) if raw else {}
 
     def runs(self, ref, sha):
-        found = self._json("GET", f"actions/runs?branch={ref}&event=push&head_sha={sha}&per_page=50")
+        # Filtered here, not by GitHub: its filtered lists come from an index that has
+        # missed a new run for more than five minutes. The plain list shows it at once.
+        found = self._json("GET", f"actions/workflows/{Path(WORKFLOW_PATH).name}/runs?per_page=100")
         return [run for run in found.get("workflow_runs", [])
-                if run.get("path", "").split("@")[0] == WORKFLOW_PATH]
+                if (run.get("head_branch"), run.get("head_sha"), run.get("event")) == (ref, sha, "push")]
 
     def run(self, run_id):
         return self._json("GET", f"actions/runs/{run_id}")
 
     def cancel(self, run_id):
         self._json("POST", f"actions/runs/{run_id}/cancel")
+
+    def rerun_failed(self, run_id):
+        self._json("POST", f"actions/runs/{run_id}/rerun-failed-jobs")
 
     def artifacts(self, run_id):
         return self._json("GET", f"actions/runs/{run_id}/artifacts?per_page=100").get("artifacts", [])
@@ -392,7 +409,7 @@ class Forgejo:
         try:
             with urllib.request.urlopen(request, timeout=60):
                 pass
-        except (urllib.error.URLError, TimeoutError) as error:
+        except (OSError, http.client.HTTPException) as error:
             print(f"warning: could not post the Forgejo status: {error}", file=sys.stderr)
 
 
@@ -422,6 +439,12 @@ def has_active_job(run, jobs):
     if statuses:
         return any(status == "in_progress" for status in statuses)
     return run.get("status") not in QUEUED_STATUSES
+
+
+def rerun_minutes(jobs):
+    """What a rerun of the failed jobs still needs: the shards, or the build before them."""
+    built = any(job.get("name") == BUILD_JOB and job.get("conclusion") == "success" for job in jobs)
+    return SHARD_RERUN_MINUTES if built else BUILD_RERUN_MINUTES
 
 
 def _jobs_status_summary(jobs):
@@ -464,29 +487,45 @@ class Bridge:
             self.out(f"GitHub run: {run['html_url']}")
             report.append(f"GitHub run: {run['html_url']}")
             self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
-            run, deadline_reason = self._wait_for_completion(
-                run, timeout_seconds,
-                max_timeout_seconds=max_timeout_seconds,
-                stall_timeout_seconds=stall_timeout_seconds,
-            )
-            if run.get("head_sha") and run["head_sha"] != sha:
-                raise BridgeError(
-                    f"GitHub run {run_id} built {head_label(run['head_sha'])}, "
-                    f"expected {head_label(sha)}"
+            started, reruns = self.clock(), 0
+            wall_clock = timeout_seconds if max_timeout_seconds is None else max_timeout_seconds
+            while True:
+                run, deadline_reason = self._wait_for_completion(
+                    run, timeout_seconds,
+                    max_timeout_seconds=wall_clock - (self.clock() - started),
+                    stall_timeout_seconds=stall_timeout_seconds,
                 )
-            completed = run.get("status") == "completed"
+                if run.get("head_sha") and run["head_sha"] != sha:
+                    raise BridgeError(
+                        f"GitHub run {run_id} built {head_label(run['head_sha'])}, "
+                        f"expected {head_label(sha)}"
+                    )
+                completed = run.get("status") == "completed"
+                conclusion = run.get("conclusion") if completed else "timed out (bridge deadline)"
+                passed = conclusion == "success"
+                diagnosis, jobs = None, []
+                if not passed:
+                    # Read the jobs before cancelling and before looking for the artifact:
+                    # a job that never got a runner explains a missing ZIP.
+                    jobs = self._jobs(run_id)
+                    diagnosis = diagnose(jobs, self._annotations(jobs), sha,
+                                         deadline=not completed, deadline_reason=deadline_reason)
+                left = wall_clock - (self.clock() - started)
+                if (diagnosis and diagnosis.kind == "runner_allocation"
+                        and reruns < MAX_ALLOCATION_RERUNS
+                        and left >= rerun_minutes(jobs) * 60):
+                    again = self._rerun_failed(run)
+                    if again:
+                        run, reruns = again, reruns + 1
+                        line = f"GitHub had no runner for a job; its failed jobs run again ({reruns})."
+                        report.append(line)
+                        self.out(line)
+                        continue
+                break
             finished = completed
-            conclusion = run.get("conclusion") if completed else "timed out (bridge deadline)"
             report.append(f"Conclusion: {conclusion}")
             self.out(f"GitHub run concluded: {conclusion}")
-            passed = conclusion == "success"
-            diagnosis, jobs = None, []
-            if not passed:
-                # Read the jobs before cancelling and before looking for the artifact:
-                # a job that never got a runner explains a missing ZIP.
-                jobs = self._jobs(run_id)
-                diagnosis = diagnose(jobs, self._annotations(jobs), sha,
-                                     deadline=not completed, deadline_reason=deadline_reason)
+            if diagnosis:
                 for line in diagnosis.lines:
                     self.out(f"::error::{line}" if line.startswith("Cause:") else line)
                 report += diagnosis.lines
@@ -531,6 +570,27 @@ class Bridge:
             self.out(f"Cancelled GitHub run {run_id}.")
         except BridgeError as error:
             self.out(f"warning: could not cancel GitHub run {run_id}: {error}")
+
+    def _rerun_failed(self, run):
+        """Have GitHub run the failed jobs again; the new attempt, or None if none started."""
+        try:
+            self.github.rerun_failed(run["id"])
+        except BridgeError as error:
+            # GitHub may have taken the request all the same, so look for the attempt.
+            self.out(f"warning: the request to rerun the failed jobs failed: {error}")
+        for _ in range(6):
+            self.sleep(10)
+            try:
+                fresh = self.github.run(run["id"])
+            except BridgeError as error:
+                self.out(f"warning: could not read the run: {error}")
+                continue
+            if (fresh.get("run_attempt") or 1) > (run.get("run_attempt") or 1):
+                return fresh
+        self.out("warning: saw no new attempt of the failed jobs.")
+        # One may still start unseen; nobody would read its result.
+        self._cancel(run["id"])
+        return None
 
     def _wait_for_new_run(self, ref, sha, known):
         deadline = self.clock() + self.start_timeout
@@ -645,8 +705,10 @@ class Bridge:
     def _collect(self, run_id, download_dir, diagnosis=None, expected_sha=None):
         """Download the run's artifact; return (app archive verified, report lines)."""
         lines, verified = [], False
-        artifacts = [a for a in self.github.artifacts(run_id)
-                     if a.get("name", "").startswith(ARTIFACT_PREFIX) and not a.get("expired")]
+        # A rerun of failed jobs leaves the earlier attempt's artifact under the same name.
+        newest = {a["name"]: a for a in sorted(self.github.artifacts(run_id), key=lambda a: a.get("id") or 0)
+                  if a.get("name", "").startswith(ARTIFACT_PREFIX) and not a.get("expired")}
+        artifacts = list(newest.values())
         if not artifacts:
             if diagnosis and diagnosis.kind == "runner_allocation":
                 return False, ["The run published no macOS artifact: a job never got a runner."]

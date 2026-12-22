@@ -52,10 +52,11 @@ jobs:
     # PR and main builds can use a dedicated polling runner. Manual Beta
     # publication still needs the standard image and its package manager.
     runs-on: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) || 'ubuntu-latest' }}
-    # Matches the 90-minute standard runner ceiling: mac-ci-bridge.py caps wall-clock wait
-    # at 82 minutes (75 min active + queue headroom, 35 min stall limit), leaving 8 minutes
+    # The polling runner allows 160 minutes. There mac-ci-bridge.py waits up to 140, so
+    # that a build, a verify shard GitHub refused a runner and its rerun all fit. On the
+    # standard runner, which stops a job after 90 minutes, it waits up to 82. The rest is
     # for checkout, artifact download, optional beta publish and Forgejo artifact upload.
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.beta_source || github.sha }}
       # Empty for a manual run, which builds without the path check.
@@ -94,10 +95,13 @@ jobs:
         if: steps.scope.outputs.relevant == 'true'
         env:
           MAC_CI_GITHUB_TOKEN: ${{ secrets.MAC_CI_GITHUB_TOKEN }}
+          # The same condition as runs-on: the polling runner or the standard one.
+          MAX_WAIT_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '140' || '82' }}
         run: |
           ref="mac-ci/$BRANCH"
           if [ "$EVENT_NAME" = pull_request ]; then ref="mac-ci/pr-$PR_NUMBER"; fi
           python3 scripts/mac-ci-bridge.py run --sha "$HEAD_SHA" --ref "$ref" \
+            --max-timeout-minutes "$MAX_WAIT_MINUTES" \
             --download-dir mac-ci-artifact --without-token skip
 
       - name: Publish the signed macOS Beta update

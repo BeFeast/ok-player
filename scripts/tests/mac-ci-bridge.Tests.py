@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """The Forgejo-to-GitHub macOS bridge reports green only for a passed, verified build."""
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import urllib.error
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +48,7 @@ class FakeGitHub:
         self.existing = [self._run(run_id, "completed", "success") for run_id in existing]
         self.polls = 0
         self.cancelled = []
+        self.reruns = []
 
     @staticmethod
     def _run(run_id, status, conclusion=None):
@@ -52,7 +57,7 @@ class FakeGitHub:
 
     def _current(self):
         status, conclusion = self.states[min(self.polls, len(self.states) - 1)]
-        return self._run(100, status, conclusion)
+        return {**self._run(100, status, conclusion), "run_attempt": 1 + len(self.reruns)}
 
     def runs(self, ref, sha):
         self.start_after -= 1
@@ -64,6 +69,9 @@ class FakeGitHub:
 
     def cancel(self, run_id):
         self.cancelled.append(run_id)
+
+    def rerun_failed(self, run_id):
+        self.reruns.append(run_id)
 
     def artifacts(self, run_id):
         if self.artifact is None:
@@ -372,7 +380,9 @@ class RecordedBridgeTests(unittest.TestCase):
         self.assertIn("::error::" + report[cause], lines)
         # The aggregate job only failed because the build never ran: its log is noise.
         self.assertNotIn("Last 1 log lines of 'Aggregate macOS build and verification':", lines)
-        self.assertEqual(github.annotation_reads, [151975818810])
+        # GitHub never found a runner, not even for the reruns.
+        self.assertEqual(github.reruns, [100] * bridge.MAX_ALLOCATION_RERUNS)
+        self.assertEqual(github.annotation_reads, [151975818810] * (1 + bridge.MAX_ALLOCATION_RERUNS))
         self.assertNotIn(REF, remote.refs)
 
     def test_allocation_failure_without_readable_annotations_is_reported_and_red(self):
@@ -423,6 +433,177 @@ class RecordedBridgeTests(unittest.TestCase):
         passed, _ = subject.run(SHA, REF, 3600)
         self.assertFalse(passed)
         self.assertEqual(statuses.posted[-1], ("failure", "macOS build failure: hosted runner not allocated"))
+
+
+class AllocationRerunTests(unittest.TestCase):
+    """A run that failed only for want of a runner has its failed jobs run again."""
+
+    class Recovering(RecordedGitHub):
+        """The recorded failure first, then a green attempt once the failed jobs run again."""
+
+        def __init__(self, case="allocation_without_annotation", starts=True, refuses=False):
+            super().__init__(case, artifact_zip())
+            self.starts, self.refuses = starts, refuses
+
+        def _current(self):
+            if not (self.reruns and self.starts):
+                return {**super()._current(), "run_attempt": 1}
+            return {**self._run(100, "completed", "success"), "run_attempt": 2}
+
+        def rerun_failed(self, run_id):
+            super().rerun_failed(run_id)
+            if self.refuses:
+                raise bridge.BridgeError("GitHub POST rerun-failed-jobs answered 403")
+
+    def test_failed_jobs_run_again_and_the_same_run_turns_green(self):
+        github = self.Recovering()
+        passed, report, _, remote = run_bridge(github)
+        self.assertTrue(passed, report)
+        self.assertEqual(github.reruns, [100])
+        self.assertEqual([event[0] for event in remote.events], ["push", "delete"])
+        self.assertIn("Conclusion: success", report)
+        self.assertFalse(any(line.startswith("Cause:") for line in report), report)
+
+    def test_a_rerun_that_github_took_despite_an_error_is_followed(self):
+        github = self.Recovering(refuses=True)
+        passed, report, _, _ = run_bridge(github)
+        self.assertTrue(passed, report)
+        self.assertEqual(github.reruns, [100])
+
+    def test_a_rerun_that_never_starts_leaves_the_check_red_with_its_cause(self):
+        github = self.Recovering(starts=False)
+        passed, report, _, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertEqual(github.reruns, [100])
+        self.assertEqual(github.cancelled, [100], "an attempt that starts unseen must not keep a Mac busy")
+        self.assertTrue(any(line.startswith("Cause: hosted runner allocation failure") for line in report), report)
+
+    def test_a_rerun_needs_the_time_for_what_is_missing(self):
+        # A refused shard needs a shard; a refused build needs the build and the shards.
+        shard, build = "allocation_without_annotation", "allocation_with_capacity_annotation"
+        for case, minutes, reruns in ((shard, 29, []), (shard, 31, [100]), (build, 50, []), (build, 56, [100])):
+            with self.subTest(case=case, minutes=minutes):
+                github = self.Recovering(case)
+                passed, report, _, _ = run_bridge(github, timeout=minutes * 60)
+                self.assertEqual((github.reruns, passed), (reruns, bool(reruns)))
+                self.assertEqual(any(line.startswith("Cause: hosted runner allocation") for line in report),
+                                 not reruns, report)
+
+    def test_a_shard_refused_late_in_a_slow_run_still_gets_its_rerun_on_the_polling_runner(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        workflow = yaml.safe_load((ROOT / ".forgejo/workflows/macos-pr-check.yml").read_text())
+        step = next(s for s in workflow["jobs"]["bridge"]["steps"] if "MAX_WAIT_MINUTES" in s.get("env", {}))
+        waits = [int(n) for n in re.findall(r"'(\d+)'", step["env"]["MAX_WAIT_MINUTES"])]
+        # GitHub run 50960210406 had taken 62 minutes when its last shard ended; queue,
+        # shard and aggregate come on top.
+        self.assertGreaterEqual(max(waits), 62 + 15 + bridge.SHARD_RERUN_MINUTES)
+        self.assertLess(max(waits), workflow["jobs"]["bridge"]["timeout-minutes"])
+        self.assertEqual(min(waits), bridge.DEFAULT_MAX_TIMEOUT_MINUTES)
+
+    def test_unreadable_answers_after_the_request_do_not_lose_the_rerun(self):
+        class Flaky(self.Recovering):
+            unreadable = 2
+
+            def run(self, run_id):
+                if self.reruns and self.unreadable:
+                    self.unreadable -= 1
+                    raise bridge.BridgeError("GitHub GET run answered 502")
+                return super().run(run_id)
+
+        passed, report, _, _ = run_bridge(Flaky())
+        self.assertTrue(passed, report)
+
+    def test_an_older_attempts_artifact_does_not_replace_the_new_one(self):
+        class TwoAttempts(self.Recovering):
+            def artifacts(self, run_id):
+                name = f"macos-player-{SHA}-100"
+                return [{"id": 9, "name": name, "archive_download_url": "new", "expired": False},
+                        {"id": 4, "name": name, "archive_download_url": "old", "expired": False}]
+
+            def download(self, url):
+                return artifact_zip(url.encode())
+
+        with tempfile.TemporaryDirectory() as folder:
+            passed, _, _, _ = run_bridge(TwoAttempts(), download_dir=folder)
+            self.assertTrue(passed)
+            self.assertEqual((Path(folder) / "ok-player-macos-arm64.zip").read_bytes(), b"new")
+
+    def test_a_build_or_test_failure_is_never_run_again(self):
+        for case in ("build_failure", "artifact_upload_failure_after_build_ran", "bridge_deadline_while_queued"):
+            github = RecordedGitHub(case)
+            self.assertFalse(run_bridge(github)[0])
+            self.assertEqual(github.reruns, [], case)
+
+
+class BrokenConnectionTests(unittest.TestCase):
+    """One broken connection to GitHub must not cancel an hour of Mac work."""
+
+    def get(self, outcomes):
+        class Response(io.BytesIO):
+            def read(self, *args):
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return super().read(*args)
+
+        def urlopen(request, timeout):
+            nonlocal outcome
+            outcome = remaining.pop(0)
+            if isinstance(outcome, urllib.error.URLError):
+                raise outcome
+            return Response(b'{"id": 100}')
+
+        outcome, remaining = None, list(outcomes)
+        with mock.patch.object(bridge.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(bridge.time, "sleep"):
+            return bridge.GitHub("o/r", "token").run(100), len(remaining)
+
+    def test_a_connection_that_breaks_is_retried(self):
+        for error in (ConnectionResetError(104, "Connection reset by peer"),
+                      http.client.RemoteDisconnected("closed without response"),
+                      http.client.IncompleteRead(b"{"),
+                      TimeoutError("timed out"),
+                      urllib.error.URLError("no route"),
+                      urllib.error.HTTPError("u", 502, "bad gateway", {}, None)):
+            self.assertEqual(self.get([error, error, error, None]), ({"id": 100}, 0), error)
+
+    def test_a_connection_that_stays_broken_is_a_bridge_error(self):
+        with self.assertRaisesRegex(bridge.BridgeError, "reset by peer"):
+            self.get([ConnectionResetError(104, "Connection reset by peer")] * 4)
+
+    def test_a_connection_that_breaks_while_posting_the_status_does_not_end_the_bridge(self):
+        for error in (ConnectionResetError(104, "reset"), http.client.RemoteDisconnected("closed")):
+            with mock.patch.object(bridge.urllib.request, "urlopen", side_effect=error), \
+                    mock.patch.object(bridge.sys, "stderr", io.StringIO()) as stderr:
+                bridge.Forgejo("https://git.example", "o/r", "token").status(SHA, "success", "done")
+            self.assertIn("could not post the Forgejo status", stderr.getvalue())
+
+    def test_a_refusal_is_not_retried(self):
+        refusal = urllib.error.HTTPError("u", 403, "forbidden", {}, None)
+        with self.assertRaisesRegex(bridge.BridgeError, "answered 403"):
+            self.get([refusal, None])
+
+
+class RunLookupTests(unittest.TestCase):
+    """GitHub's filtered run lists can miss a run that its plain list already shows."""
+
+    def test_a_new_run_is_found_while_the_filtered_lists_lag(self):
+        def listed(run_id, **changes):
+            return {"id": run_id, "head_branch": REF, "head_sha": SHA, "event": "push",
+                    "path": bridge.WORKFLOW_PATH, **changes}
+
+        runs = [listed(5), listed(4, head_branch="mac-ci/pr-8"), listed(3, head_sha="b" * 40),
+                listed(2, event="pull_request")]
+
+        def urlopen(request, timeout):
+            lagging = any(name in request.full_url for name in ("branch=", "event=", "head_sha="))
+            return io.BytesIO(json.dumps({"workflow_runs": [] if lagging else runs}).encode())
+
+        with mock.patch.object(bridge.urllib.request, "urlopen", urlopen):
+            found = bridge.GitHub("o/r", "token").runs(REF, SHA)
+        self.assertEqual([run["id"] for run in found], [5])
 
 
 class CommandLineTests(unittest.TestCase):
