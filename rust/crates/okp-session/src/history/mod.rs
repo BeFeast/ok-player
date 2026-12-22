@@ -1444,7 +1444,9 @@ impl SessionHistory {
                         sections: Vec::new(),
                     };
                 }
-                HistoryQuery::Privacy {} | HistoryQuery::LibraryMarks { .. } => {}
+                HistoryQuery::Privacy {}
+                | HistoryQuery::Missing {}
+                | HistoryQuery::LibraryMarks { .. } => {}
             }
         }
         let now = self.store.now_unix();
