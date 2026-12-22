@@ -3443,6 +3443,8 @@ mod folder_up_next_tests {
         for _ in 0..3 {
             open_selection_while_held(&state, &reader, vec![folder.path().to_path_buf()]);
         }
+        // The read runs on its own thread: wait for it to begin, then give a second one time to show.
+        wait_until_entered(&reader, 1);
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
             reader.entered(),
