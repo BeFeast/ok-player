@@ -387,20 +387,7 @@ impl SessionReplayCache {
         &mut self,
         cookies: Option<&okp_core::youtube_access::ExternalCookies>,
     ) {
-        self.youtube_cookie_args = match cookies {
-            Some(okp_core::youtube_access::ExternalCookies::File(path)) if path.is_file() => {
-                vec!["--cookies".to_owned(), path.to_string_lossy().into_owned()]
-            }
-            Some(okp_core::youtube_access::ExternalCookies::Browser(spec)) => {
-                let spec = spec.trim();
-                if spec.is_empty() {
-                    Vec::new()
-                } else {
-                    vec!["--cookies-from-browser".to_owned(), spec.to_owned()]
-                }
-            }
-            _ => Vec::new(),
-        };
+        self.youtube_cookie_args = crate::media_download::youtube_cookie_args(cookies);
     }
 
     /// The `yt-dlp` that saves replays, if one is installed.

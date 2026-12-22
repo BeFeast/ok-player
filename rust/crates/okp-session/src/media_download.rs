@@ -246,6 +246,22 @@ pub(crate) struct CompletedReplayDownload {
     pub(crate) companions: Option<StagedCompanionTracks>,
 }
 
+/// The `yt-dlp` options for the YouTube cookies chosen in Settings; empty without them.
+pub(crate) fn youtube_cookie_args(
+    cookies: Option<&okp_core::youtube_access::ExternalCookies>,
+) -> Vec<String> {
+    use okp_core::youtube_access::ExternalCookies;
+    match cookies {
+        Some(ExternalCookies::File(path)) if path.is_file() => {
+            vec!["--cookies".to_owned(), path.to_string_lossy().into_owned()]
+        }
+        Some(ExternalCookies::Browser(spec)) if !spec.trim().is_empty() => {
+            vec!["--cookies-from-browser".to_owned(), spec.trim().to_owned()]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The `yt-dlp` options each probe attempt adds: for YouTube with a configured
 /// JavaScript runtime (`js_runtime`), start directly with `js_runtime`, then
 /// `js_runtime` plus alternative player clients, and finally the plain run as a
@@ -364,12 +380,15 @@ fn probe_with_access_steps(
 
 /// Probe and download `request`. `js_runtime` are the `yt-dlp` options that point
 /// it at the player's own JavaScript runtime, the same the playback resolver
-/// uses; empty when there is none.
+/// uses; empty when there is none. `cookie_args` are the last access step, tried only
+/// when YouTube refuses every step without them; empty for a cookie-free download.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_yt_dlp_download(
     job_id: DownloadJobId,
     request: &MediaDownloadRequest,
     executable: &Path,
     js_runtime: &[String],
+    cookie_args: &[String],
     control: &Arc<DownloadControl>,
     events: &Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
     notify: &Notify,
@@ -379,7 +398,7 @@ pub(crate) fn run_yt_dlp_download(
         request,
         executable,
         js_runtime,
-        &[],
+        cookie_args,
         control,
         events,
         notify,
@@ -803,7 +822,11 @@ fn run_yt_dlp_download_inner(
     let disallowed_availability = if is_replay {
         !is_allowed_replay_availability(is_youtube, probe.availability.as_deref())
     } else {
+        // Without cookies whatever answers is open to anyone. With them the account may
+        // have opened a members-only video, so an unknown availability is not public.
+        let signed_in = !cookie_args.is_empty() && access.ends_with(cookie_args);
         is_disallowed_user_save_availability(probe.availability.as_deref())
+            || (signed_in && probe.availability.is_none())
     };
     if disallowed_availability {
         if is_replay {
@@ -1107,6 +1130,19 @@ impl MediaDownloadJob {
         js_runtime: Vec<String>,
         notify: Notify,
     ) -> io::Result<Self> {
+        Self::start_with_access(job_id, request, executable, js_runtime, Vec::new(), notify)
+    }
+
+    /// [`Self::start_with_js_runtime`] with the user's own YouTube cookies as the last
+    /// step, for a public video YouTube serves only to a signed-in address.
+    pub(crate) fn start_with_access(
+        job_id: DownloadJobId,
+        request: MediaDownloadRequest,
+        executable: PathBuf,
+        js_runtime: Vec<String>,
+        cookie_args: Vec<String>,
+        notify: Notify,
+    ) -> io::Result<Self> {
         let control = Arc::new(DownloadControl::default());
         let events = Arc::new(Mutex::new(VecDeque::new()));
         events
@@ -1123,6 +1159,7 @@ impl MediaDownloadJob {
                     &request,
                     &executable,
                     &js_runtime,
+                    &cookie_args,
                     &worker_control,
                     &worker_events,
                     &notify,

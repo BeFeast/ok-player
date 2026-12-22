@@ -130,6 +130,7 @@ mod presentation;
 mod replay_cache;
 mod save_video;
 mod screenshots;
+mod scribe_send;
 mod settings;
 mod settings_pages;
 mod settings_switch;
@@ -177,6 +178,7 @@ pub(crate) use playlist_ops::*;
 pub(crate) use presentation::*;
 pub(crate) use replay_cache::*;
 pub(crate) use save_video::*;
+pub(crate) use scribe_send::*;
 pub(crate) use settings_pages::*;
 pub(crate) use settings_switch::*;
 pub(crate) use settings_window::*;
@@ -438,6 +440,7 @@ struct PlayerState {
     screenshots: ShellScreenshots,
     /// Export Clip: okp-session's clip export coordinator owns the job; this shell presents it.
     clip_export: ClipExportRuntime,
+    scribe_send: ScribeSendRuntime,
     url_resolver: ShellUrlResolver,
     resolved_playback: okp_session::url_resolve::ResolvedPlayback,
     /// Resolved stream identity for matching engine events. History keeps the page URL.
