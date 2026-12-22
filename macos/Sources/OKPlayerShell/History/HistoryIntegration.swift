@@ -47,6 +47,7 @@ final class HistoryIntegration: NSObject {
             let shelf = FirstClickHostingView(rootView: WelcomeView(model: welcome, posters: posters, chrome: chrome))
             let history = FirstClickHostingView(rootView: HistoryView(model: page, posters: posters, chrome: chrome))
             shelf.sizingOptions = []
+            shelf.safeAreaRegions = []
             history.sizingOptions = []
             return (shelf, history)
         }
@@ -68,7 +69,9 @@ final class HistoryIntegration: NSObject {
             NSLayoutConstraint.activate([
                 view.leadingAnchor.constraint(equalTo: welcomeView.leadingAnchor),
                 view.trailingAnchor.constraint(equalTo: welcomeView.trailingAnchor),
-                view.topAnchor.constraint(equalTo: welcomeView.topAnchor),
+                // Home runs its artwork behind the top row and reserves the row itself.
+                view.topAnchor.constraint(equalTo: welcomeView.topAnchor,
+                                          constant: view === shelfView ? 0 : BrowserToolbar.height),
                 view.bottomAnchor.constraint(equalTo: welcomeView.bottomAnchor),
             ])
         }
@@ -120,7 +123,7 @@ final class HistoryIntegration: NSObject {
         NSLayoutConstraint.activate([
             host.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             host.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            host.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 46),
+            host.topAnchor.constraint(equalTo: root.topAnchor),
             edge,
         ])
     }

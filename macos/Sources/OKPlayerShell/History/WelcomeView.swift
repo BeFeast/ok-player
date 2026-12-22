@@ -28,6 +28,15 @@ func historyStateText(_ entry: HistoryEntry) -> String {
     entry.state == .finished ? "✓ Finished" : entry.stateLabel
 }
 
+/// The part of Home's artwork that opens it: everything below the top row.
+struct HeroClickArea: Shape {
+    let row: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX, y: rect.minY + row, width: rect.width, height: max(0, rect.height - row)))
+    }
+}
+
 struct WelcomeView: View {
     let model: ContinueWatchingModel
     let posters: HistoryPosters
@@ -47,12 +56,8 @@ struct WelcomeView: View {
     private static let compactThumbnail = CGSize(width: 128, height: 72)
     var body: some View {
         GeometryReader { area in
-            HStack(spacing: 0) {
-                if let chrome, riviera, let width = StudioSidebar.width(for: area.size.width) {
-                    StudioSidebar(chrome: chrome, azure: azure).frame(width: width)
-                }
-                welcome(inlineFooter: themed && area.size.width >= 800 && area.size.height >= 450)
-            }
+            welcome(inlineFooter: themed && area.size.width >= 800
+                    && area.size.height - BrowserToolbar.height >= 450)
         }
         .coordinateSpace(name: "history-surface")
         .onPreferenceChange(HistoryBoundsKey.self, perform: onBounds)
@@ -63,13 +68,15 @@ struct WelcomeView: View {
             GeometryReader { viewport in
                 let width = max(0, viewport.size.width - 48)
                 let narrow = width < 540
-                let compact = viewport.size.height < (narrow ? 390 : 350)
+                let height = viewport.size.height - BrowserToolbar.height
+                let compact = height < (narrow ? 390 : 350)
+                let hero = themed && !model.showAll && !compact && !model.entries.isEmpty
                 VStack(spacing: 0) {
                     if model.showAll {
                         heading(compact: compact).padding(.horizontal, 24)
                         collection.padding(.horizontal, 24).padding(.vertical, 12)
                     } else if compact {
-                        let limit = max(80, viewport.size.height - (narrow ? 130 : 104))
+                        let limit = max(80, height - (narrow ? 130 : 104))
                         VStack(spacing: 8) {
                             heading(compact: true)
                             compactShelf(width: min(width, max(432, limit * 4.5)), heightLimit: limit)
@@ -77,7 +84,7 @@ struct WelcomeView: View {
                         .frame(width: min(width, max(432, limit * 4.5)))
                         .frame(maxHeight: .infinity)
                     } else if let latest = model.entries.first {
-                        home(latest, size: viewport.size)
+                        home(latest, size: CGSize(width: viewport.size.width, height: height))
                     }
                     if !inlineFooter {
                         actions(narrow: narrow, compact: compact)
@@ -85,7 +92,9 @@ struct WelcomeView: View {
                             .padding(.vertical, compact ? 6 : 10)
                     }
                 }
+                .padding(.top, hero ? 0 : BrowserToolbar.height)
                 .frame(width: viewport.size.width, height: viewport.size.height)
+                .onChange(of: hero, initial: true) { _, shown in chrome?.heroShown = shown }
                 .historyBounds("drop-target")
                 .overlay {
                     if model.dragActive {
@@ -117,14 +126,22 @@ struct WelcomeView: View {
     private func home(_ latest: HistoryEntry, size: CGSize) -> some View {
         let inset = min(56, max(20, size.width * 0.04))
         let width = max(0, size.width - 2 * inset)
+        // The themed artwork continues behind the top row.
         let height = themed
-            ? min(500, max(226, min(size.width * 0.43, size.height * 0.56)))
+            ? BrowserToolbar.height + min(500, max(226, min(size.width * 0.43, size.height * 0.56)))
             : min(404, max(218, min(size.width * 0.34, size.height * 0.54)))
         let remote = latest.remoteId.flatMap { posters.library?.remoteViewing($0) }
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 hero(latest, remote: remote, width: size.width, height: height, inset: inset)
                     .id(latest.id)
+                    .background {
+                        GeometryReader { place in
+                            Color.clear.onChange(of: place.frame(in: .named("history-surface")).minY < -4, initial: true) {
+                                chrome?.heroScrolled = $1
+                            }
+                        }
+                    }
                 if let preview = latest.previewFrom {
                     choices(latest, preview).padding(.horizontal, inset)
                 }
@@ -181,6 +198,9 @@ struct WelcomeView: View {
             } else {
                 lightWash(width: width).overlay { fade }
             }
+            // The tabs of the top row are drawn over the artwork.
+            LinearGradient(colors: [paper.opacity(0.78), paper.opacity(0)], startPoint: .top, endPoint: .bottom)
+                .frame(height: 88).frame(maxHeight: .infinity, alignment: .top)
         } else if themed {
             LinearGradient(stops: [
                 .init(color: Riviera.canvas, location: 0),
@@ -204,12 +224,14 @@ struct WelcomeView: View {
         }
     }
 
-    private func heroTitle(_ title: String, width: CGFloat, height: CGFloat) -> Text {
+    private func heroTitle(_ title: String, width: CGFloat, height: CGFloat, room: CGFloat) -> Text {
         if !themed {
             let size = min(56, max(30, width * 0.044))
             return Text(title).font(.system(size: size, weight: .bold)).tracking(-size * 0.035)
         }
-        let long = title.count > 16
+        // A short title that would still wrap takes the smaller size too.
+        let large = max(28, min(88, width * (riviera ? 0.085 : 0.055), height * 0.195))
+        let long = title.count > 16 || large * 0.5 * CGFloat(title.count) > room
         let scale: CGFloat = riviera ? (long ? 0.056 : 0.085) : 0.055
         let size = max(28, min(88, width * scale, height * (long ? 0.15 : 0.195)))
         if !riviera {
@@ -230,6 +252,10 @@ struct WelcomeView: View {
         let panelWidth = max(0, width - 2 * edge)
         let lightWidth: CGFloat = width < 620 ? 0.71 : (azure ? 0.31 : 0.42)
         let textWidth = panelWidth * (riviera ? lightWidth : (width < 620 ? 0.87 : 0.7))
+        // The top row covers the upper edge of the themed artwork.
+        let row = themed ? BrowserToolbar.height : 0
+        let open = height - row
+        let bottom = min(riviera ? 56 : 40, open * (riviera ? 0.13 : 0.085))
         let metadataInk = Color(nsColor: .fromSRGB(azure ? 0x27496D : 0x274D56))
         return ZStack(alignment: .bottomLeading) {
             HistoryButton("featured-preview", action: { model.resume(entry) }) {
@@ -237,16 +263,18 @@ struct WelcomeView: View {
                               width: panelWidth, height: height, spotlight: true, showsProgress: false)
                     .overlay { backdrop(width: width) }
                     .clipShape(mask)
-                    .contentShape(mask)
+                    // The artwork continues behind the top row, its click does not:
+                    // a press there belongs to the row and moves the window.
+                    .contentShape(HeroClickArea(row: row))
             }
             .buttonStyle(.plain)
             .focusable(false)
             .accessibilityHidden(true)
             .contextMenu { menu(for: entry) }
 
-            VStack(alignment: .leading, spacing: height < 250 ? 5 : 9) {
+            VStack(alignment: .leading, spacing: open < 250 ? 5 : 9) {
                 heading(compact: false, overArtwork: true)
-                heroTitle(entry.title, width: width, height: height)
+                heroTitle(entry.title, width: width, height: open, room: textWidth)
                     .lineLimit(2)
                     .minimumScaleFactor(0.68)
                     .frame(maxWidth: textWidth, alignment: .leading)
@@ -265,11 +293,12 @@ struct WelcomeView: View {
                 }
                 .frame(maxWidth: themed ? textWidth : nil, alignment: .leading)
                 .allowsHitTesting(false)
-                heroActions(entry, remote: remote, width: width, height: height)
-                    .padding(.top, height < 250 ? 6 : 12)
+                heroActions(entry, remote: remote, width: width, height: open)
+                    .padding(.top, open < 250 ? 6 : 12)
             }
             .padding(.horizontal, max(16, inset - edge))
-            .padding(.bottom, min(riviera ? 56 : 40, height * (riviera ? 0.13 : 0.085)))
+            .frame(maxHeight: themed ? open - bottom - 4 : nil, alignment: .bottomLeading)
+            .padding(.bottom, bottom)
         }
         .foregroundStyle(themed ? Riviera.ink : .white)
         .environment(\.colorScheme, riviera ? .light : .dark)
