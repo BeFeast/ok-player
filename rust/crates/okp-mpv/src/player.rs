@@ -1817,6 +1817,15 @@ impl Mpv {
             .unwrap_or_default()
     }
 
+    /// [`Self::observed_playback_state`] and [`Self::observed_playback_diagnostics`] of the
+    /// same pump pass.
+    pub fn observed_playback_with_diagnostics(&self) -> (PlaybackState, PlaybackDiagnostics) {
+        self.pump
+            .as_ref()
+            .map(EventPump::playback_with_diagnostics)
+            .unwrap_or_default()
+    }
+
     pub fn take_wayland_presentation_feedback(&self) -> Vec<WaylandPresentationFeedback> {
         self.pump
             .as_ref()
@@ -6296,6 +6305,42 @@ mod tests {
             .expect("async load should queue")
             .expect("a pumped engine reserves an entry id");
         assert!(loaded_b < reserved_c, "{loaded_b} < {reserved_c}");
+    }
+
+    #[test]
+    fn the_observed_clock_and_cache_pause_come_from_the_same_pass() {
+        let mut mpv = Mpv::new_with_options("no", &[]).expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        let pump = mpv.pump.as_ref().expect("the event pump is running");
+        let publish = pump.publisher();
+        let done = &std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // The clock stands at zero while the cache fills, and runs afterwards.
+            scope.spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for filling in [true, false] {
+                        publish(
+                            PlaybackState {
+                                time_pos: Some(if filling { 0.0 } else { 1.0 }),
+                                ..Default::default()
+                            },
+                            PlaybackDiagnostics {
+                                paused_for_cache: filling,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            });
+            let torn = (0..200_000)
+                .filter(|_| {
+                    let (playback, diagnostics) = pump.playback_with_diagnostics();
+                    diagnostics.paused_for_cache && playback.time_pos == Some(1.0)
+                })
+                .count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(torn, 0, "a running clock was paired with a cache pause");
+        });
     }
 
     /// On a busy machine the engine can start a queued file before the thread that queued
