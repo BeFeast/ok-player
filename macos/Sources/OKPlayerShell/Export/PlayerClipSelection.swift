@@ -5,7 +5,7 @@ extension PlayerApp {
         guard let window, window.isKeyWindow, window.attachedSheet == nil, !isBrowsingLibrary,
               !PlayerInputRouter.isTextInput(window.firstResponder), !commandPopover.isShown,
               let snapshot = client?.store.snapshot, snapshot.video != nil,
-              let source = snapshot.source, source.kind == .local || source.isJellyfinStream,
+              snapshot.source != nil,
               let duration = snapshot.duration, duration.isFinite, duration > 0 else { return false }
         return snapshot.status == .playing || snapshot.status == .paused
     }
