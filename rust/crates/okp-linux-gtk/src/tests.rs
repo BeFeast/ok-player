@@ -12396,6 +12396,88 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
     });
 }
 
+/// A store with one file per `(name, position)`, the first one watched last.
+fn history_of(root: &Path, revision: &str, files: &[(&str, f64)]) -> history::HistoryStore {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    let mut document = okp_core::history::History::default();
+    for (index, (name, position)) in files.iter().enumerate() {
+        let path = root.join(format!("{name}.mkv"));
+        fs::write(&path, b"media").expect("media");
+        document.files.insert(
+            path.to_string_lossy().into_owned(),
+            okp_core::history::FileEntry {
+                position: *position,
+                duration: 3600.0,
+                // Long past, so that every row is in the same date group at any hour.
+                updated_at_unix: now - 40 * 86_400 - index as i64 * 60,
+                title: Some((*name).to_owned()),
+                ..Default::default()
+            },
+        );
+    }
+    let path = root.join(format!("{revision}.json"));
+    fs::write(
+        &path,
+        serde_json::to_vec(&document).expect("serialise history"),
+    )
+    .expect("history file");
+    history::HistoryStore::open_test(path)
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_newer_history_replaces_only_the_rows_that_changed() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let store =
+            |revision: &str, files: &[(&str, f64)]| history_of(root.path(), revision, files);
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: store("a", &[("One", 900.0), ("Two", 900.0), ("Three", 900.0)]),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        let window = gtk::ApplicationWindow::builder().build();
+        window.set_default_size(900, 600);
+        let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+        window.set_child(Some(surface.widget()));
+        window.present();
+        surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(20);
+        let rows = || descendants_with_class(surface.history_host.upcast_ref(), "okp-history-row");
+        let titles = |rows: &[gtk::Widget]| -> Vec<String> {
+            rows.iter()
+                .filter_map(|row| label_text_with_class(row, "okp-history-row-title"))
+                .collect()
+        };
+        let state_of = |row: &gtk::Widget| label_text_with_class(row, "okp-history-progress-label");
+        let first = rows();
+        assert_eq!(titles(&first), ["One", "Two", "Three"]);
+
+        // The playing video moves on: its row changes, the others keep their widgets.
+        state.borrow_mut().history =
+            store("b", &[("One", 1800.0), ("Two", 900.0), ("Three", 900.0)]);
+        surface.mark_stale();
+        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+        settle_main_loop(10);
+        let second = rows();
+        assert_eq!(titles(&second), ["One", "Two", "Three"]);
+        assert_ne!(state_of(&second[0]), state_of(&first[0]));
+        assert_eq!(second[1..], first[1..], "unchanged rows are not rebuilt");
+
+        // Another file was opened and one was removed: the rest stays.
+        state.borrow_mut().history =
+            store("c", &[("New", 900.0), ("One", 1800.0), ("Three", 900.0)]);
+        surface.mark_stale();
+        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+        settle_main_loop(10);
+        assert_eq!(titles(&rows()), ["New", "One", "Three"]);
+        window.close();
+    });
+}
+
 #[test]
 #[ignore = "requires GTK on Wayland or X11"]
 fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {

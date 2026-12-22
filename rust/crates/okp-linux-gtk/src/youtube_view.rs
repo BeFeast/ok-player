@@ -1011,6 +1011,80 @@ mod tests {
         });
     }
 
+    /// A feed of `videos` and `channels` in the order they were published.
+    fn feed(videos: usize, channels: usize) -> okp_core::youtube_browse::BrowsePage {
+        okp_core::youtube_browse::BrowsePage {
+            videos: (0..videos)
+                .map(|i| FeedVideo {
+                    video_id: format!("video{i:06}"),
+                    title: format!("Episode {i}"),
+                    published_unix_estimate: Some(now() - i as i64 * 3600),
+                    ..Default::default()
+                })
+                .collect(),
+            channels: (0..channels)
+                .map(|i| okp_core::youtube_browse::FeedChannel {
+                    channel_id: format!("channel{i}"),
+                    name: format!("Channel {i:03}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+    fn channel_buttons(view: &YoutubeView) -> Vec<gtk::Widget> {
+        crate::tests::descendants_with_class(view.channel_list.upcast_ref(), "yt-nav")
+    }
+    fn tiles(view: &YoutubeView) -> Vec<gtk::Box> {
+        view.cards.borrow().iter().map(|(t, _)| t.clone()).collect()
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn coming_back_to_youtube_rebuilds_only_the_video_that_was_watched() {
+        on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(1050)
+                .default_height(640)
+                .build();
+            let surface = build_empty_surface(&window, state, Rc::new(StatusToast::new()));
+            let view = &surface.youtube;
+            {
+                let mut data = view.data.borrow_mut();
+                data.prefs.sort_mode = SortMode::Newest;
+                data.prefs.status_filter = StatusFilter::All;
+                let page = feed(30, 90);
+                data.page(Some(&FeedKey::Subscriptions), &page, true);
+                data.page(None, &page, true);
+            }
+            window.set_child(Some(surface.widget()));
+            window.present();
+            surface.show_youtube();
+            settle_main_loop(60);
+            let (cards, channels) = (tiles(view), channel_buttons(view));
+            assert_eq!((cards.len(), channels.len()), (30, 90));
+
+            surface.show_welcome();
+            settle_main_loop(20);
+            let watched = view.cards.borrow()[2].1.watch_url();
+            view.progress(&PlaylistItem::Url(watched), 40., 100., false);
+            surface.show_youtube();
+            settle_main_loop(20);
+
+            let after = tiles(view);
+            assert_eq!(after.len(), 30);
+            assert_ne!(after[2], cards[2], "the watched card shows its progress");
+            assert!(
+                crate::tests::find_descendant::<gtk::ProgressBar>(after[2].upcast_ref()).is_some()
+            );
+            assert_eq!(after[..2], cards[..2]);
+            assert_eq!(after[3..], cards[3..], "the other cards are not rebuilt");
+            assert_eq!(channel_buttons(view), channels, "nor is the channel list");
+            window.close();
+        });
+    }
+
     #[test]
     #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
     fn youtube_video_eof_marks_watched_and_refreshes_youtube_tab() {
