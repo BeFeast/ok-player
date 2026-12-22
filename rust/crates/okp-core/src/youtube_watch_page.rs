@@ -146,3 +146,106 @@ fn link_target(command: &Value, shown: &str) -> Option<String> {
     (shown.starts_with('•') || shown.starts_with("http"))
         .then(|| format!("https://www.youtube.com/watch?v={video}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const PAGE: &str = "https://www.youtube.com/watch?v=fixture1407";
+
+    fn reply(primary: Value, secondary: Value) -> Value {
+        json!({ "contents": { "twoColumnWatchNextResults": { "results": { "results": {
+            "contents": [
+                { "videoPrimaryInfoRenderer": primary },
+                { "videoSecondaryInfoRenderer": secondary }
+            ]
+        } } } } })
+    }
+
+    #[test]
+    fn page_facts_come_from_the_public_reply() {
+        let next = reply(
+            json!({
+                "dateText": { "simpleText": "Premiered Oct 3, 2026" },
+                "viewCount": { "videoViewCountRenderer": {
+                    "viewCount": { "simpleText": "2,323,066 views" }
+                } },
+                "videoActions": { "buttons": [
+                    { "accessibilityText": "Dislike this video" },
+                    { "accessibilityText": "like this video along with 19,625 other people" }
+                ] }
+            }),
+            json!({
+                "owner": { "videoOwnerRenderer": { "title": { "runs": [{ "text": "Channel" }] } } },
+                "attributedDescription": { "content": "Text" }
+            }),
+        );
+        let video = from_next_reply(PAGE, "fixture1407", &next).unwrap();
+        assert_eq!(video.page_url, PAGE);
+        assert_eq!(video.description.as_deref(), Some("Text"));
+        assert_eq!(video.details.channel.as_deref(), Some("Channel"));
+        assert_eq!(video.details.published.as_deref(), Some("2026-10-03"));
+        assert_eq!(video.details.view_count, Some(2_323_066));
+        assert_eq!(video.details.like_count, Some(19_625));
+        assert!(from_next_reply(PAGE, "fixture1408", &next).is_none());
+        assert!(from_next_reply(PAGE, "fixture1407", &json!({})).is_none());
+    }
+
+    #[test]
+    fn what_the_reply_words_differently_is_left_out() {
+        let next = reply(
+            json!({
+                "dateText": { "simpleText": "Streamed live 5 hours ago" },
+                "viewCount": { "videoViewCountRenderer": {
+                    "viewCount": { "simpleText": "1,234 watching now" }
+                } }
+            }),
+            json!({ "owner": { "videoOwnerRenderer": {
+                "attributedTitle": { "content": "One and Two" }
+            } } }),
+        );
+        let video = from_next_reply(PAGE, "fixture1407", &next).unwrap();
+        assert_eq!(video.description, None);
+        assert_eq!(video.details.channel.as_deref(), Some("One and Two"));
+        assert_eq!(video.details.published, None);
+        assert_eq!(video.details.view_count, None);
+        assert_eq!(video.details.like_count, None);
+    }
+
+    #[test]
+    fn shortened_links_get_their_addresses_back() {
+        // The emoji is two UTF-16 units, which is what YouTube counts in.
+        let content = "\u{1F534} Site: https://example.org/a-lo...\n  \u{2022} Other video  \n0:42 Start #tag";
+        let run = |shown: &str, command: Value| {
+            let start = content[..content.find(shown).unwrap()]
+                .encode_utf16()
+                .count();
+            json!({
+                "startIndex": start,
+                "length": shown.encode_utf16().count(),
+                "onTap": { "innertubeCommand": command }
+            })
+        };
+        let description = json!({ "content": content, "commandRuns": [
+            run("0:42", json!({ "watchEndpoint": { "videoId": "fixture1407" } })),
+            run("  \u{2022} Other video  ", json!({ "watchEndpoint": { "videoId": "fixture1408" } })),
+            run("https://example.org/a-lo...", json!({ "urlEndpoint": { "url":
+                "https://www.youtube.com/redirect?event=video_description&redir_token=x&q=https%3A%2F%2Fexample.org%2Fa-long-name%3Fa%3D1%26b%3D2&v=fixture1407"
+            } })),
+            run("#tag", json!({ "browseEndpoint": { "browseId": "FEhashtag" } })),
+        ] });
+        assert_eq!(
+            full_text(&description).as_deref(),
+            Some(
+                "\u{1F534} Site: https://example.org/a-long-name?a=1&b=2\n  \
+                 https://www.youtube.com/watch?v=fixture1408  \n0:42 Start #tag"
+            )
+        );
+        let broken = json!({ "content": "Short", "commandRuns": [
+            { "startIndex": 3, "length": 90, "onTap": { "innertubeCommand": {
+                "urlEndpoint": { "url": "https://example.org" } } } }
+        ] });
+        assert_eq!(full_text(&broken).as_deref(), Some("Short"));
+    }
+}

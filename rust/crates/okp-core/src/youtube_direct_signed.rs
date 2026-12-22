@@ -2171,7 +2171,19 @@ for line in sys.stdin:
                                             "contents": [
                                                 {
                                                     "videoPrimaryInfoRenderer": {
-                                                        "title": { "runs": [{ "text": "Real " }, { "text": "YouTube Title" }] }
+                                                        "title": { "runs": [{ "text": "Real " }, { "text": "YouTube Title" }] },
+                                                        "dateText": { "simpleText": "Oct 31, 2026" },
+                                                        "viewCount": { "videoViewCountRenderer": {
+                                                            "viewCount": { "simpleText": "2,323,066 views" }
+                                                        } }
+                                                    }
+                                                },
+                                                {
+                                                    "videoSecondaryInfoRenderer": {
+                                                        "owner": { "videoOwnerRenderer": {
+                                                            "title": { "runs": [{ "text": "Fixture Channel" }] }
+                                                        } },
+                                                        "attributedDescription": { "content": "Fixture description" }
                                                     }
                                                 }
                                             ]
@@ -2246,6 +2258,14 @@ for line in sys.stdin:
                 panic!("expected Resolved on reopen, got {reopened:?}");
             };
             assert_eq!(reopened.title.as_deref(), Some("Real YouTube Title"));
+            // The signed player reply names none of these (#1407).
+            for stream in [&stream, &reopened] {
+                let page = stream.youtube.as_ref().unwrap();
+                assert_eq!(page.description.as_deref(), Some("Fixture description"));
+                assert_eq!(page.details.channel.as_deref(), Some("Fixture Channel"));
+                assert_eq!(page.details.published.as_deref(), Some("2026-10-31"));
+                assert_eq!(page.details.view_count, Some(2_323_066));
+            }
             assert_eq!(reopened.chapters, stream.chapters);
             assert_eq!(next_after_reopen, 1, "a reopen must not fetch /next again");
             let DirectSignedOutcome::Resolved { stream: other, .. } = other else {

@@ -397,7 +397,13 @@ pub(crate) fn show_media_info_window(
             Rc::clone(&status_toast),
         ));
         if missing {
-            load_youtube_page(&scroller, state, sheet, Rc::clone(&status_toast));
+            load_youtube_page(
+                &scroller,
+                state,
+                sheet,
+                Rc::clone(&status_toast),
+                okp_core::youtube_direct_signed::fetch_watch_page,
+            );
         }
         scroller
     });
@@ -630,18 +636,19 @@ pub(crate) fn show_media_info_window(
 
 /// Fetch what the open did not bring (the signed-in player reply and a replay
 /// from disk have no description) and show it in the window that is open.
-fn load_youtube_page(
+pub(crate) fn load_youtube_page(
     scroller: &gtk::ScrolledWindow,
     state: &Rc<RefCell<PlayerState>>,
     sheet: &MediaInfoSheet,
     status_toast: Rc<StatusToast>,
+    fetch: fn(&str) -> Option<okp_core::youtube_access::YoutubeVideo>,
 ) {
     let Some(page_url) = sheet.youtube.as_ref().map(|video| video.page_url.clone()) else {
         return;
     };
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(okp_core::youtube_direct_signed::fetch_watch_page(&page_url));
+        let _ = sender.send(fetch(&page_url));
     });
     let scroller = scroller.downgrade();
     let state = Rc::downgrade(state);
@@ -658,7 +665,9 @@ fn load_youtube_page(
         let status = fetched
             .is_none()
             .then_some("Could not load the description from YouTube.");
-        if let (Some(mut page), Some(known)) = (fetched, sheet.youtube.take()) {
+        if let Some(mut page) = fetched
+            && let Some(known) = sheet.youtube.take()
+        {
             // What the player already knew stays as it was.
             page.update_details(known);
             if let Some(state) = state.upgrade() {
