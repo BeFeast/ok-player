@@ -2025,6 +2025,7 @@ pub(crate) fn connect_state_poll(
     // Edges libmpv does not announce through its update callback (#1277).
     let mut redraw_edges = VideoRedrawEdges::default();
     let mut playback_poster_cache = PlaybackPosterCache::default();
+    let shown_open_serial = Cell::new(state.borrow().player_open_serial);
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let recorder = state.borrow().presentation_recorder.clone();
         let started_ns = recorder.as_ref().map(|recorder| {
@@ -2034,6 +2035,7 @@ pub(crate) fn connect_state_poll(
             }
             now
         });
+        bring_player_forward(&state, &empty_surface, &shown_open_serial);
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
         if let Some(message) = poll_url_resolution(&state) {
             status_toast.show(&message);
@@ -2103,6 +2105,7 @@ pub(crate) fn connect_state_poll(
         }
         enforce_hwdec_policy(&state, playback);
         run_presentation_exercise(&state, playback);
+        let playback = presented_playback(&state.borrow(), playback);
         let has_media = has_loaded_media(&state);
         // The window belongs to the idle surface again the moment the media that resized it
         // is gone, so give back the geometry that media borrowed (#716). This runs on the
@@ -2123,11 +2126,7 @@ pub(crate) fn connect_state_poll(
         let seek_preview = env::var_os("OKP_OPEN_SEEK_PREVIEW_ON_STARTUP").is_some();
         let command_preview = env::var_os("OKP_OPEN_MORE_POPOVER_ON_STARTUP").is_some();
         let volume_preview = env::var_os("OKP_VOLUME_PREVIEW").is_some();
-        let has_chapters = state
-            .borrow()
-            .mpv
-            .as_ref()
-            .is_some_and(|mpv| !mpv.observed_chapters().is_empty());
+        let transport_step = transport_step(&state.borrow());
         crate::music_lane::sync_loaded(&state, has_media);
         let (music_owns, music_parked, parked_video) = {
             let state = state.borrow();
@@ -2183,8 +2182,9 @@ pub(crate) fn connect_state_poll(
         let mut docked_poster: Option<String> = None;
         {
             let state_ref = state.borrow();
-            let playlist_len = state_ref.playlist.list().items().len();
-            controls.osc_bar.set_show_prev_next(playlist_len > 1);
+            controls
+                .osc_bar
+                .set_show_prev_next(transport_step.is_some());
             let title_display = if media_title.is_empty() {
                 "OK Player".to_owned()
             } else {
@@ -2333,11 +2333,16 @@ pub(crate) fn connect_state_poll(
         // Hide the welcome surface behind an active lyrics preview so the fixture reads cleanly;
         // in production the loaded audio already hides it (`is_preview_frozen` stays false).
         empty_surface.set_has_media(idle_surface_hidden);
-        lyrics_surface.update(&state);
-        if music_owns {
-            // An album's lyrics belong to Now Playing, not over the library.
-            lyrics_surface.widget().set_visible(false);
-        }
+        // The canvas layers stay off the pages: an album's lyrics belong to Now Playing, and a
+        // page over a song or a film must keep its content and its clicks.
+        let canvas_layers = current_canvas_layers(
+            &state,
+            &empty_surface,
+            compact_mode.is_active(),
+            has_media,
+            playback,
+        );
+        lyrics_surface.update(&state, canvas_layers.lyrics);
         // The browsing surface provides its own navigation.
         if surface_owns_window && controls.side_panel_user_visible.get() {
             set_side_panel_user_visible(
@@ -2376,8 +2381,11 @@ pub(crate) fn connect_state_poll(
             controls.subtitle_button.set_sensitive(has_media);
             controls.audio_button.set_sensitive(has_media);
             controls.speed_button.set_sensitive(has_media);
-            controls.previous_button.set_sensitive(has_chapters);
-            controls.next_button.set_sensitive(has_chapters);
+            sync_transport_buttons(
+                &controls.previous_button,
+                &controls.next_button,
+                transport_step,
+            );
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
             controls.media_info_button.set_sensitive(has_media);
@@ -2455,8 +2463,11 @@ pub(crate) fn connect_state_poll(
             controls.subtitle_button.set_sensitive(has_media);
             controls.audio_button.set_sensitive(has_media);
             controls.speed_button.set_sensitive(has_media);
-            controls.previous_button.set_sensitive(has_chapters);
-            controls.next_button.set_sensitive(has_chapters);
+            sync_transport_buttons(
+                &controls.previous_button,
+                &controls.next_button,
+                transport_step,
+            );
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
             controls.media_info_button.set_sensitive(has_media);
@@ -2478,7 +2489,7 @@ pub(crate) fn connect_state_poll(
             controls.duration_label.set_text("-00:00");
         }
 
-        update_media_state_surface(&state, playback, has_media, &media_state_overlay);
+        update_media_state_surface(&state, canvas_layers, &media_state_overlay);
         compact_mode.sync_surface_visibility();
 
         if let (Some(recorder), Some(started_ns)) = (&recorder, started_ns) {
@@ -2658,16 +2669,45 @@ fn run_presentation_exercise(state: &Rc<RefCell<PlayerState>>, playback: Option<
     }
 }
 
-/// Project the shared load state and observed pause flag onto the in-canvas
-/// paused, loading, and recovery surfaces. Raw engine detail stays behind the
-/// error card's explicit Copy details action.
+/// Leave the browse pages when something new was opened since the last poll. A file from the
+/// file manager, a drop, or Open URL used to start behind Home while another film was loaded.
+/// An album keeps its own pages: the poll puts them back while the Music lane plays.
+pub(crate) fn bring_player_forward(
+    state: &Rc<RefCell<PlayerState>>,
+    surface: &EmptySurface,
+    shown_open_serial: &Cell<u64>,
+) {
+    let serial = state.borrow().player_open_serial;
+    if shown_open_serial.replace(serial) != serial {
+        surface.close_browse();
+    }
+}
+
+/// The layers over the canvas for the surface that owns the window right now.
+pub(crate) fn current_canvas_layers(
+    state: &Rc<RefCell<PlayerState>>,
+    surface: &EmptySurface,
+    compact: bool,
+    has_media: bool,
+    playback: Option<PlaybackState>,
+) -> CanvasLayers {
+    canvas_layers::project(CanvasInputs {
+        owner: surface.canvas_owner(compact),
+        has_media,
+        song: current_audio_path(state).is_some(),
+        load_state: state.borrow().media_load_state,
+        paused: playback.is_some_and(|playback| playback.paused),
+    })
+}
+
+/// Show the paused, loading, or recovery cue over the canvas. Raw engine detail stays
+/// behind the error card's explicit Copy details action.
 fn update_media_state_surface(
     state: &Rc<RefCell<PlayerState>>,
-    playback: Option<PlaybackState>,
-    has_media: bool,
+    layers: CanvasLayers,
     overlay: &MediaStateOverlay,
 ) {
-    let (load_state, can_retry, loading_text, failure, details) = {
+    let (can_retry, loading_text, failure, details) = {
         let state = state.borrow();
         let details = (state.media_load_state == network_media::MediaLoadState::Failed)
             .then(|| super::failure_details(&state));
@@ -2676,7 +2716,6 @@ fn update_media_state_surface(
         .then(|| state.url_resolver.open_progress_label())
         .flatten();
         (
-            state.media_load_state,
             state.retry_load_source.is_some(),
             loading_text,
             state.last_load_diagnostic.clone(),
@@ -2684,9 +2723,7 @@ fn update_media_state_surface(
         )
     };
     overlay.update(
-        load_state,
-        has_media,
-        playback.is_some_and(|playback| playback.paused),
+        layers,
         can_retry,
         loading_text.as_deref(),
         failure.as_ref(),

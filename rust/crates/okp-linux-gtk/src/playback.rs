@@ -44,6 +44,19 @@ pub(crate) fn has_loaded_media_state(state: &PlayerState) -> bool {
     state.current_file.is_some() || state.current_url.is_some()
 }
 
+/// The playback state the transport, MPRIS and the now-playing chip show. After a failed open
+/// the idle engine still reports itself unpaused, which read as media playing at 0:00.
+pub(crate) fn presented_playback(
+    state: &PlayerState,
+    playback: Option<PlaybackState>,
+) -> Option<PlaybackState> {
+    let failed = state.media_load_state == network_media::MediaLoadState::Failed;
+    playback.map(|playback| PlaybackState {
+        paused: playback.paused || failed,
+        ..playback
+    })
+}
+
 pub(crate) fn set_volume_from_ui(state: &Rc<RefCell<PlayerState>>, volume: f64) {
     let volume = {
         let mut state = state.borrow_mut();
@@ -111,7 +124,10 @@ pub(crate) fn toggle_volume_mute(state: &Rc<RefCell<PlayerState>>) {
         return;
     }
 
-    save_volume_setting(state, updated_volume);
+    // Mute lasts for this launch. Saving it as level 0 would open the next one silent, with
+    // the level behind the mute lost and an unmute that jumps to full volume.
+    let kept_volume = state.borrow().volume_state.remembered_nonzero();
+    save_volume_setting(state, kept_volume);
 }
 
 pub(crate) fn save_volume_setting(state: &Rc<RefCell<PlayerState>>, volume: f64) {
@@ -541,6 +557,27 @@ pub(crate) fn jump_chapter(state: &Rc<RefCell<PlayerState>>, delta: i32) {
 
     if let Some(target) = target {
         seek_to_chapter(state, target);
+    }
+}
+
+/// What the transport's Previous and Next buttons step through for the open media.
+pub(crate) fn transport_step(state: &PlayerState) -> Option<chapter_math::TransportStep> {
+    let chapters = state
+        .mpv
+        .as_ref()
+        .map_or(0, |mpv| mpv.observed_chapters().len());
+    chapter_math::transport_step(chapters, state.playlist.list().len())
+}
+
+/// Run a press of the transport's Previous (`-1`) or Next (`1`) button.
+pub(crate) fn step_transport(state: &Rc<RefCell<PlayerState>>, direction: i32) {
+    let step = transport_step(&state.borrow());
+    match step {
+        Some(chapter_math::TransportStep::Chapter) => jump_chapter(state, direction),
+        Some(chapter_math::TransportStep::Item) => {
+            navigate_playlist(state, direction as isize);
+        }
+        None => {}
     }
 }
 

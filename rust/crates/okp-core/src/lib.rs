@@ -11,6 +11,7 @@ pub mod branding;
 pub mod candidate_build;
 pub mod candidate_channel;
 pub mod candidate_lock;
+pub mod canvas_layers;
 pub mod chapter_math;
 pub mod clip_export;
 pub mod command_field;

@@ -630,8 +630,9 @@ impl LyricsSurface {
     /// Reconcile the surface against the current media: update Karaoke & Lyrics coordinators,
     /// apply planned Karaoke engine steps, hide the surface for video / no media, reveal it for
     /// audio, (re)build the sheet when the projected view changes, and update active highlights
-    /// in both Lyrics and Stage views.
-    pub(crate) fn update(&self, state: &Rc<RefCell<PlayerState>>) {
+    /// in both Lyrics and Stage views. A song the browse pages cover keeps its sheet and its
+    /// chosen view, but shows neither until `on_canvas`.
+    pub(crate) fn update(&self, state: &Rc<RefCell<PlayerState>>, on_canvas: bool) {
         if self.state.preview_frozen.get() {
             if current_audio_path(state).is_some() {
                 self.state.preview_frozen.set(false);
@@ -696,6 +697,11 @@ impl LyricsSurface {
 
         if source.is_none() {
             self.hide();
+            return;
+        }
+        if !on_canvas {
+            self.revealer.set_can_target(false);
+            self.revealer.set_visible(false);
             return;
         }
 

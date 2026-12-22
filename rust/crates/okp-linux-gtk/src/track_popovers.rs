@@ -431,9 +431,11 @@ fn searchable_player_command_content(
     });
     shell.add_controller(keys);
 
-    let search_focus = search.clone();
-    glib::idle_add_local_once(move || {
-        search_focus.grab_focus();
+    // Take the keys as the palette opens. An idle callback runs late behind a busy video, or
+    // after the palette closed again: typed text reached the player shortcuts, and the hidden
+    // field then kept every later key.
+    search.connect_map(|entry| {
+        entry.grab_focus();
     });
 
     shell.append(&rows_host);
