@@ -94,7 +94,6 @@ impl Scout {
         std::thread::Builder::new()
             .name("film-scenes".into())
             .spawn(move || {
-                yield_to_playback();
                 job.run();
             })
             .ok()?;
@@ -102,18 +101,29 @@ impl Scout {
     }
 }
 
-/// Playback and the interface always win over this worker.
-fn yield_to_playback() {
+/// Playback and the interface always win over this worker. The library can
+/// take hours, so it stays in the background and off the fast cores. A film
+/// that someone has just opened is worth more.
+fn yield_to_playback(opened: bool) {
     #[cfg(target_os = "macos")]
     // SAFETY: changes only the calling thread, which this module just started.
     unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+        let class = if opened {
+            libc::qos_class_t::QOS_CLASS_UTILITY
+        } else {
+            libc::qos_class_t::QOS_CLASS_BACKGROUND
+        };
+        libc::pthread_set_qos_class_self_np(class, 0);
     }
     #[cfg(target_os = "linux")]
-    // SAFETY: on Linux a zero id means the calling thread only.
+    // SAFETY: on Linux a zero id means the calling thread only. An ordinary
+    // process may not raise its priority again, so both cases share one.
     unsafe {
+        let _ = opened;
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 19);
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = opened;
 }
 
 struct Job {
@@ -131,6 +141,7 @@ impl Job {
         let mut next = 0;
         while let Some(server) = self.server() {
             if let Some(wanted) = focus::wanted(&server) {
+                yield_to_playback(true);
                 let ready = self.film(&server, wanted.item, wanted.version);
                 focus::prepared(&wanted, ready.unwrap_or(None).map(Arc::new));
                 continue;
@@ -140,6 +151,7 @@ impl Job {
                 self.rest(server, Duration::from_secs(30));
                 continue;
             }
+            yield_to_playback(false);
             match self.sweep(&server, next) {
                 Ok(Some(offset)) => next = offset,
                 Ok(None) => {

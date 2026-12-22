@@ -263,6 +263,7 @@ final class JellyfinLibrary {
             failedPlay = nil
             details = nil
             similar = []
+            keepsPage = false
             if selectedTitle == nil {
                 trail = []
                 offered = []
@@ -304,6 +305,11 @@ final class JellyfinLibrary {
     func closeSelection() {
         if let previous = trail.popLast() { selectedTitle = previous } else { selection = nil }
     }
+
+    @ObservationIgnored private var keepsPage = false
+
+    /// A trailer is part of reading about the film. Leaving it returns here.
+    func keepPageOnce() { keepsPage = selection != nil }
 
     @ObservationIgnored private var scouted: Int?
 
@@ -1869,7 +1875,8 @@ final class JellyfinLibrary {
             // A pending Play must not replace the movie after returning to it.
             revision += 1
             busy = false
-            if !keepingSelection { selection = nil }
+            if !keepingSelection && !keepsPage { selection = nil }
+            keepsPage = false
         }
     }
 

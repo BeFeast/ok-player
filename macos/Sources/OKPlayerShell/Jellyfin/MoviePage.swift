@@ -52,8 +52,14 @@ extension JellyfinView {
             Text(line).font(.system(size: 14, weight: .medium)).foregroundStyle(PaletteRole.textMuted.swiftUI)
             if let page, page.community != nil || page.critic != nil || !page.links.isEmpty {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { movieScores(page) }
-                    VStack(alignment: .leading, spacing: 6) { movieScores(page) }
+                    HStack(spacing: 8) {
+                        movieScores(page)
+                        movieLinks(page)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) { movieScores(page) }
+                        HStack(spacing: 8) { movieLinks(page) }
+                    }
                 }
             }
         }
@@ -67,6 +73,9 @@ extension JellyfinView {
         if let score = page.critic {
             movieChip { Text("\(score, specifier: "%.0f")% Critics") }.help("Share of positive reviews")
         }
+    }
+
+    private func movieLinks(_ page: MovieDetails) -> some View {
         ForEach(page.links, id: \.name) { link in
             Link(destination: link.url) { Label(link.name, systemImage: "arrow.up.right").labelStyle(TrailingIcon()) }
                 .font(.system(size: 13, weight: .semibold)).foregroundStyle(PaletteRole.link.swiftUI)
@@ -82,12 +91,18 @@ extension JellyfinView {
 
     private func movieActions(_ item: JellyfinTitle) -> some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) { movieButtons(item) }
-            VStack(alignment: .leading, spacing: 8) { movieButtons(item) }
+            HStack(spacing: 8) {
+                playButtons(item)
+                moreButtons(item)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) { playButtons(item) }
+                HStack(spacing: 8) { moreButtons(item) }
+            }
         }.buttonStyle(.plain)
     }
 
-    @ViewBuilder private func movieButtons(_ item: JellyfinTitle) -> some View {
+    @ViewBuilder private func playButtons(_ item: JellyfinTitle) -> some View {
         let retry = library.failedPlay == item.id
         if library.multipleSources && library.chosen == nil && !library.movieVersions.isEmpty {
             Text("Choose a version below").font(.callout)
@@ -103,6 +118,9 @@ extension JellyfinView {
                 }.disabled(library.busy).help("Play from Beginning").accessibilityLabel("Play from Beginning")
             }
         }
+    }
+
+    @ViewBuilder private func moreButtons(_ item: JellyfinTitle) -> some View {
         if let trailer = library.details?.trailers?.first, openSeparate != nil {
             Button { openTrailer(trailer) } label: { Label("Trailer", systemImage: "film").moviePill() }
                 .help("Play the trailer from YouTube")
@@ -114,6 +132,7 @@ extension JellyfinView {
     }
 
     func openTrailer(_ trailer: MovieDetails.Trailer) {
+        library.keepPageOnce()
         openSeparate?(MediaSource(kind: .url, location: trailer.url))
     }
 
