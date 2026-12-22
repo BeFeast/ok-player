@@ -246,6 +246,10 @@ pub(crate) fn media_info_sheet_for_state(
                     {
                         page.update_details(cached.clone());
                     }
+                    // A replay is never resolved: this is what the window fetched.
+                    if let Some(fetched) = state.resolved_youtube.clone() {
+                        page.update_details(fetched);
+                    }
                     Some(page)
                 } else {
                     state
@@ -386,7 +390,22 @@ pub(crate) fn show_media_info_window(
     card.append(&tab_row);
 
     let about_scroller = about_model.as_ref().map(|about| {
-        media_info_scroller(&media_info_about_content(about, Rc::clone(&status_toast)))
+        let missing = about.description.is_none() || about.channel.is_none();
+        let scroller = media_info_scroller(&media_info_about_content(
+            about,
+            missing.then_some("Loading…"),
+            Rc::clone(&status_toast),
+        ));
+        if missing {
+            load_youtube_page(
+                &scroller,
+                state,
+                sheet,
+                Rc::clone(&status_toast),
+                okp_core::youtube_direct_signed::fetch_watch_page,
+            );
+        }
+        scroller
     });
     let streams_scroller = media_info_scroller(&media_info_streams_content(sheet));
     let stats_scroller = media_info_scroller(&media_info_stats_content(sheet));
@@ -615,6 +634,68 @@ pub(crate) fn show_media_info_window(
     }
 }
 
+/// Fetch what the open did not bring (the signed-in player reply and a replay
+/// from disk have no description) and show it in the window that is open.
+pub(crate) fn load_youtube_page(
+    scroller: &gtk::ScrolledWindow,
+    state: &Rc<RefCell<PlayerState>>,
+    sheet: &MediaInfoSheet,
+    status_toast: Rc<StatusToast>,
+    fetch: fn(&str) -> Option<okp_core::youtube_access::YoutubeVideo>,
+) {
+    let Some(page_url) = sheet.youtube.as_ref().map(|video| video.page_url.clone()) else {
+        return;
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(fetch(&page_url));
+    });
+    let scroller = scroller.downgrade();
+    let state = Rc::downgrade(state);
+    let mut sheet = sheet.clone();
+    glib::timeout_add_local(Duration::from_millis(50), move || {
+        let Some(scroller) = scroller.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let fetched = match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+            Ok(fetched) => fetched,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let status = fetched
+            .is_none()
+            .then_some("Could not load the description from YouTube.");
+        if let Some(mut page) = fetched
+            && let Some(known) = sheet.youtube.take()
+        {
+            // What the player already knew stays as it was.
+            page.update_details(known);
+            if let Some(state) = state.upgrade() {
+                let mut state = state.borrow_mut();
+                let playing = state.current_url.as_deref().and_then(|url| {
+                    okp_core::youtube_access::YoutubeVideo::from_page(url, None, None)
+                });
+                if playing.is_some_and(|playing| playing.page_url == page.page_url) {
+                    // The extractor may have finished meanwhile and knows more.
+                    if let Some(current) = state.resolved_youtube.take() {
+                        page.update_details(current);
+                    }
+                    state.resolved_youtube = Some(page.clone());
+                }
+            }
+            sheet.youtube = Some(page);
+        }
+        if let Some(about) = YoutubeAboutViewModel::from_sheet(&sheet) {
+            scroller.set_child(Some(&media_info_about_content(
+                &about,
+                status,
+                Rc::clone(&status_toast),
+            )));
+        }
+        glib::ControlFlow::Break
+    });
+}
+
 fn media_info_identity() -> gtk::DrawingArea {
     let identity = gtk::DrawingArea::new();
     identity.add_css_class("okp-media-info-identity");
@@ -722,6 +803,7 @@ fn media_info_initial_tab(has_about: bool) -> MediaInfoTab {
 
 fn media_info_about_content(
     about: &YoutubeAboutViewModel,
+    description_status: Option<&str>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
     let content = media_info_content_box();
@@ -827,7 +909,9 @@ fn media_info_about_content(
         });
         desc_card.append(&desc_label);
     } else {
-        let empty = gtk::Label::new(Some("No description available."));
+        let empty = gtk::Label::new(Some(
+            description_status.unwrap_or("No description available."),
+        ));
         empty.add_css_class("okp-media-info-empty");
         empty.set_xalign(0.0);
         desc_card.append(&empty);

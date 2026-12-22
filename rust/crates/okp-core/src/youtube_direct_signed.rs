@@ -54,6 +54,8 @@ const NEXT_METADATA_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_NEXT_METADATA_ENTRIES: usize = 64;
 /// How long a resolved stream waits for its title and chapters.
 const NEXT_METADATA_WAIT: Duration = Duration::from_secs(3);
+/// How long an open Media Information window waits for the video's page.
+const WATCH_PAGE_WAIT: Duration = Duration::from_secs(10);
 
 /// Public player metadata cache (`player_id` and `sts` only; no secrets).
 #[derive(Default)]
@@ -321,12 +323,13 @@ impl From<PlayerMaterialErr> for DirectSignedOutcome {
     }
 }
 
-/// A video's public watch-page title and chapters from `/youtubei/v1/next`.
+/// A video's public watch-page title, chapters and page facts from `/youtubei/v1/next`.
 /// They are fetched without cookies and hold no account data.
 #[derive(Clone)]
 struct NextMetadata {
     title: Option<String>,
     chapters: Vec<ResolvedChapter>,
+    page: Option<youtube_access::YoutubeVideo>,
 }
 
 /// Public `/next` metadata per video id, so reopening a video does not wait
@@ -494,8 +497,14 @@ impl DirectSignedPlayer {
         // TVHTML5 player replies often omit videoDetails.title and chapters;
         // the public `/next` endpoint supplies them. A reopened video reuses
         // them (#1316); otherwise the cookie-free fetch runs beside the
-        // challenge solve and the probe.
-        let needs_next = parsed.title.is_none() || parsed.chapters.is_empty();
+        // challenge solve and the probe. The reply omits the description, the
+        // channel and the counts too (#1407); those never hold the start back.
+        let wait_for_next = parsed.title.is_none() || parsed.chapters.is_empty();
+        let needs_next = wait_for_next
+            || parsed.description.is_none()
+            || crate::youtube_direct::page_details_from_player_reply(&reply)
+                .channel
+                .is_none();
         let mut next = if needs_next {
             NextFetch::start(&self.origin, &video_id, &self.next_metadata)
         } else {
@@ -567,7 +576,19 @@ impl DirectSignedPlayer {
         }
         match check {
             youtube_access::StreamCheck::Served => {
-                if let Some(metadata) = next.take(NEXT_METADATA_WAIT) {
+                let wait = if wait_for_next {
+                    NEXT_METADATA_WAIT
+                } else {
+                    Duration::ZERO
+                };
+                if let Some(metadata) = next.take(wait) {
+                    if let Some(mut page) = metadata.page {
+                        // The player's own facts win where it has them.
+                        if let Some(known) = stream.youtube.take() {
+                            page.update_details(known);
+                        }
+                        stream.youtube = Some(page);
+                    }
                     if stream.title.is_none() {
                         stream.title = metadata.title;
                     }
@@ -1317,7 +1338,7 @@ fn parse_hms_timestamp(token: &str) -> Option<f64> {
 /// without waiting for its timeout. A successful fetch fills the cache even
 /// when this resolve no longer waits for it.
 enum NextFetch {
-    Cached(NextMetadata),
+    Cached(Box<NextMetadata>),
     Pending(std::sync::mpsc::Receiver<NextMetadata>),
     Unavailable,
 }
@@ -1326,7 +1347,7 @@ impl NextFetch {
     fn start(origin: &str, video_id: &str, cache: &Arc<NextMetadataCache>) -> Self {
         if let Some(metadata) = cache.get(video_id) {
             crate::open_trace::mark("direct signed metadata reused");
-            return Self::Cached(metadata);
+            return Self::Cached(Box::new(metadata));
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let origin = origin.to_owned();
@@ -1335,10 +1356,10 @@ impl NextFetch {
         let spawned = std::thread::Builder::new()
             .name("okp-yt-next".to_owned())
             .spawn(move || {
-                let Some((title, chapters)) = fetch_next_metadata(&origin, &video_id) else {
+                let Some(metadata) = fetch_next_metadata(&origin, &video_id, NEXT_METADATA_WAIT)
+                else {
                     return;
                 };
-                let metadata = NextMetadata { title, chapters };
                 cache.store(&video_id, metadata.clone());
                 let _ = tx.send(metadata);
             });
@@ -1351,7 +1372,7 @@ impl NextFetch {
 
     fn take(&mut self, wait: Duration) -> Option<NextMetadata> {
         match std::mem::replace(self, Self::Unavailable) {
-            Self::Cached(metadata) => Some(metadata),
+            Self::Cached(metadata) => Some(*metadata),
             Self::Pending(rx) => {
                 let metadata = rx.recv_timeout(wait).ok();
                 crate::open_trace::mark(&format!(
@@ -1366,10 +1387,7 @@ impl NextFetch {
 }
 
 /// `None` when the request or its reply failed, so a failure is never cached.
-fn fetch_next_metadata(
-    origin: &str,
-    video_id: &str,
-) -> Option<(Option<String>, Vec<ResolvedChapter>)> {
+fn fetch_next_metadata(origin: &str, video_id: &str, timeout: Duration) -> Option<NextMetadata> {
     let payload = json!({
         "videoId": video_id,
         "context": {
@@ -1380,7 +1398,7 @@ fn fetch_next_metadata(
             }
         }
     });
-    let agent = cookie_free_agent(NEXT_METADATA_WAIT);
+    let agent = cookie_free_agent(timeout);
     let resp = agent
         .post(format!("{origin}{NEXT_PATH}"))
         .header("Content-Type", "application/json")
@@ -1393,7 +1411,22 @@ fn fetch_next_metadata(
     }
     let bytes = read_bounded(resp.into_body(), MAX_PLAYER_REPLY_BYTES)?;
     let value = serde_json::from_slice::<Value>(&bytes).ok()?;
-    Some(extract_next_metadata(&value))
+    let (title, chapters) = extract_next_metadata(&value);
+    let page_url = format!("{ORIGIN}/watch?v={video_id}");
+    Some(NextMetadata {
+        title,
+        chapters,
+        page: crate::youtube_watch_page::from_next_reply(&page_url, video_id, &value),
+    })
+}
+
+/// The public description, channel, date and counts of a YouTube page, read
+/// without cookies. Blocks for up to [`WATCH_PAGE_WAIT`]; `None` when YouTube
+/// did not answer with them.
+#[must_use]
+pub fn fetch_watch_page(page_url: &str) -> Option<youtube_access::YoutubeVideo> {
+    let video_id = youtube_video_id(page_url)?;
+    fetch_next_metadata(ORIGIN, &video_id, WATCH_PAGE_WAIT)?.page
 }
 
 fn renderer_text(value: &Value) -> Option<String> {
@@ -2138,7 +2171,19 @@ for line in sys.stdin:
                                             "contents": [
                                                 {
                                                     "videoPrimaryInfoRenderer": {
-                                                        "title": { "runs": [{ "text": "Real " }, { "text": "YouTube Title" }] }
+                                                        "title": { "runs": [{ "text": "Real " }, { "text": "YouTube Title" }] },
+                                                        "dateText": { "simpleText": "Oct 31, 2026" },
+                                                        "viewCount": { "videoViewCountRenderer": {
+                                                            "viewCount": { "simpleText": "2,323,066 views" }
+                                                        } }
+                                                    }
+                                                },
+                                                {
+                                                    "videoSecondaryInfoRenderer": {
+                                                        "owner": { "videoOwnerRenderer": {
+                                                            "title": { "runs": [{ "text": "Fixture Channel" }] }
+                                                        } },
+                                                        "attributedDescription": { "content": "Fixture description" }
                                                     }
                                                 }
                                             ]
@@ -2213,6 +2258,14 @@ for line in sys.stdin:
                 panic!("expected Resolved on reopen, got {reopened:?}");
             };
             assert_eq!(reopened.title.as_deref(), Some("Real YouTube Title"));
+            // The signed player reply names none of these (#1407).
+            for stream in [&stream, &reopened] {
+                let page = stream.youtube.as_ref().unwrap();
+                assert_eq!(page.description.as_deref(), Some("Fixture description"));
+                assert_eq!(page.details.channel.as_deref(), Some("Fixture Channel"));
+                assert_eq!(page.details.published.as_deref(), Some("2026-10-31"));
+                assert_eq!(page.details.view_count, Some(2_323_066));
+            }
             assert_eq!(reopened.chapters, stream.chapters);
             assert_eq!(next_after_reopen, 1, "a reopen must not fetch /next again");
             let DirectSignedOutcome::Resolved { stream: other, .. } = other else {

@@ -12758,8 +12758,8 @@ fn osc_media_info_button_opens_media_information_for_youtube_playback_and_stays_
             info_button
                 .tooltip_text()
                 .as_deref()
-                .is_some_and(|t| t.contains("Video Details") && t.contains("Ctrl+I")),
-            "tooltip must advertise Video Details and Ctrl+I shortcut, got {:?}",
+                .is_some_and(|t| t.contains("Video Details") && t.ends_with("(I)")),
+            "tooltip must advertise Video Details and its I shortcut, got {:?}",
             info_button.tooltip_text()
         );
 
