@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Visual smoke guard for the PRD P1-D3 / §2.1 fullscreen chrome-persistence rule
 # (issue #235): in fullscreen at rest, zero pixels of persistent UI remain over
-# the video. The titlebar (`okp-window-chrome`) is fully hidden and the OSC is
-# the only chrome — it auto-hides after the canonical idle timeout while playing
-# and pins while paused. This script loads real media, enters fullscreen, waits
+# the video. The top strip (`okp-window-chrome`, without window buttons) and the
+# OSC auto-hide together after the canonical idle timeout while playing and pin
+# while paused. This script loads real media, enters fullscreen, waits
 # past the idle timeout while playing and asserts the chrome band clears, then
 # pauses and asserts the chrome returns. Pixel-based, like the sibling
 # smoke-linux-*.sh guards.
@@ -159,16 +159,14 @@ if [[ "$width" != "1280" || "$height" != "900" || "$state" != "IsViewable" ]]; t
 fi
 
 # Wait well past the canonical idle timeout (~2.5 s) with no pointer/keyboard
-# activity so the OSC auto-hide fires. The titlebar is hidden by the fullscreen
-# notify handler, so the top band should be pure letterbox/video and the bottom
-# band should be clear too.
+# activity so the auto-hide fires. The top strip clears with the OSC, so both
+# bands should be pure letterbox/video.
 sleep 4
 import -window "$window_id" "$OUT_DIR/fullscreen-playing.png"
 
 # Top band: the custom titlebar (`okp-window-chrome`) carries bright caption
-# glyphs when visible. In fullscreen it is set invisible, so a dark maximum
-# here means the titlebar cleared (a regression that keeps it visible would
-# leave bright button glyphs in this strip).
+# glyphs when visible, so a dark maximum here means it cleared at rest (a
+# regression that keeps it visible would leave bright glyphs in this strip).
 top_max="$(
   magick "$OUT_DIR/fullscreen-playing.png" \
     -crop 1280x50+0+0 \
@@ -217,8 +215,8 @@ if ! awk -v max="$bottom_paused_max" 'BEGIN { exit !(max > 0.5) }'; then
   exit 1
 fi
 
-# The titlebar must stay hidden across the pause toggle (fullscreen is the only
-# chrome-changing state here), so the top band stays clear.
+# The top strip comes back with the OSC: it carries X-Ray, Feedback, the title
+# and the way back, which fullscreen used to take away.
 top_paused_max="$(
   magick "$OUT_DIR/fullscreen-paused.png" \
     -crop 1280x50+0+0 \
@@ -227,8 +225,8 @@ top_paused_max="$(
 )"
 top_paused_mean="$(magick "$OUT_DIR/fullscreen-paused.png" -crop 1280x50+0+0 -colorspace gray -format '%[fx:mean]' info:)"
 bottom_paused_mean="$(magick "$OUT_DIR/fullscreen-paused.png" -crop 1280x90+0+810 -colorspace gray -format '%[fx:mean]' info:)"
-if ! awk -v max="$top_paused_max" 'BEGIN { exit !(max < 0.12) }'; then
-  echo "fullscreen titlebar reappeared on pause: top maxima=${top_paused_max}" >&2
+if ! awk -v max="$top_paused_max" 'BEGIN { exit !(max > 0.5) }'; then
+  echo "fullscreen top strip did not return on pause: top maxima=${top_paused_max}" >&2
   exit 1
 fi
 

@@ -4661,7 +4661,7 @@ fn compact_mode_keeps_the_render_surface_and_restores_standard_chrome() {
         "COMPACT_DEFAULT_SHORT_EDGE",
         "COMPACT_MIN_SHORT_EDGE",
         "set_window_always_on_top(&self.window, true)",
-        ".set_visible(!compact && !self.window.is_fullscreen())",
+        "self.standard_chrome.set_visible(!compact)",
         "self.chrome.set_surface_suppressed(compact)",
         "close_current_media(&close_state, &close_toast)",
         "restore_compact_mode",
@@ -12601,6 +12601,60 @@ fn write_test_silence_wav(path: &Path) {
     bytes.extend_from_slice(&data_bytes.to_le_bytes());
     bytes.resize(44 + data_bytes as usize, 0);
     fs::write(path, bytes).expect("test wav should be written");
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn the_timeline_preview_stands_above_the_timeline() {
+    on_gtk_thread(|| {
+        register_chrome_icons();
+        let _css = AppStylesheet::install();
+        let app = test_application();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(1200)
+            .default_height(675)
+            .build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        let controls = build_controls(
+            &window,
+            Rc::new(RefCell::new(None)),
+            state,
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+            Rc::new(StatusToast::new()),
+            Rc::new(ChromeVisibility::new()),
+        );
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+        overlay.add_overlay(&controls_bar(&controls));
+        attach_seek_preview(&overlay, &controls);
+        window.set_child(Some(&overlay));
+        window.present();
+        settle_main_loop(40);
+
+        let preview = &controls.seek_hover_preview;
+        let x = f64::from(controls.seek.width()) / 2.0;
+        preview.show(&controls.seek, x, "03:02", Some("A chapter"), None);
+        // The card at its tallest: with a frame.
+        preview.thumbnail.set_visible(true);
+        preview.position_at_anchor();
+        settle_main_loop(10);
+
+        let card = preview.content.compute_bounds(&overlay).unwrap();
+        let timeline = controls.seek.compute_bounds(&overlay).unwrap();
+        assert!(card.height() > 90.0, "the frame is laid out: {card:?}");
+        assert!(
+            card.y() + card.height() <= timeline.y(),
+            "the card covers the timeline: {card:?} over {timeline:?}"
+        );
+        window.destroy();
+    });
 }
 
 #[test]
