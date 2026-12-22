@@ -9,6 +9,9 @@ struct LocalCatalogItem: Decodable, Identifiable, Equatable {
     let year: Int?
     let lookupTitle: String?
     var filmHint: String? = nil
+    /// False while the drive or server that holds the file is away.
+    var available: Bool? = nil
+    var isOffline: Bool { available == false }
     var id: String { path }
     var source: MediaSource { MediaSource(kind: .local, location: path) }
 }
@@ -17,6 +20,8 @@ struct LocalCatalogFolder: Decodable, Identifiable, Equatable {
     let path: String
     let online, available: Bool
     var partial: Bool? = nil
+    /// Subfolders that belong to another user of this Mac.
+    var skipped: Int? = nil
     var id: String { path }
     var name: String { URL(fileURLWithPath: path).lastPathComponent }
 }
@@ -33,12 +38,20 @@ struct LocalCatalogReply: Decodable {
     var items: [LocalCatalogItem]?
     var partial, available: Bool?
     var details: LocalCatalogDetails?
+    var links: [LocalLink]?
+    // One level of a linked folder.
+    var target: String?
+    var directory: Bool?
+    var subfolders: [LocalSubfolder]?
 }
 
 /// All enumeration, NFO parsing and optional metadata requests are off the UI
 /// thread. The private switch also interrupts a multi-request lookup in Rust.
 private final class LocalCatalogAccess {
     private let queue = DispatchQueue(label: "OKPlayer.LocalCatalog", qos: .utility)
+    /// A lost server can hold a listing for minutes. Those calls touch no
+    /// settings and must never queue ahead of the catalog's own.
+    private let browsing = DispatchQueue(label: "OKPlayer.LocalCatalog.browse", qos: .userInitiated, attributes: .concurrent)
     private let handle: OpaquePointer?
     private let lock = NSLock()
     private var revision = 0
@@ -63,6 +76,13 @@ private final class LocalCatalogAccess {
         queue.async { [self] in
             guard lock.withLock({ revision == start }) else { return }
             let response = execute(request)
+            DispatchQueue.main.async { reply(response) }
+        }
+    }
+
+    func browse(_ path: String, reply: @escaping (LocalCatalogReply) -> Void) {
+        browsing.async { [self] in
+            let response = execute(["action": "browse", "path": path])
             DispatchQueue.main.async { reply(response) }
         }
     }
@@ -116,17 +136,31 @@ final class LocalCatalog {
     private(set) var selection: LocalCatalogItem?
     private(set) var details: LocalCatalogDetails?
     private(set) var loaded = false
+    /// The server or disk of each folder outside this Mac, named once per scan.
+    private var places: [String: String] = [:]
     var managingFolders = false {
-        didSet { if !managingFolders { candidateFolder = nil } }
+        didSet {
+            if !managingFolders {
+                candidateFolder = nil
+                candidateName = nil
+                addingLinked = false
+            }
+        }
     }
+    /// The sheet was opened for one linked folder, so it closes with the answer.
+    @ObservationIgnored private var addingLinked = false
     var candidateFolder: URL?
+    /// The name the user clicked. A link need not be called like its target.
+    private(set) var candidateName: String?
     @ObservationIgnored var searchControls: (([String: HistoryControl]) -> Void)?
     @ObservationIgnored var gridControls: (([String: HistoryControl]) -> Void)?
     @ObservationIgnored var folderControls: (([String: HistoryControl]) -> Void)?
     @ObservationIgnored var readHistory: ([String]) -> QueryResult? = { _ in nil }
     private var marks: [String: LibraryMark] = [:]
     var query = ""
-    var shelf = Shelf.all
+    var shelf = Shelf.all {
+        didSet { if shelf != oldValue { links.close() } }
+    }
     var year: Int?
     // Library owns its poster references independently of History.
     private let posters: HistoryPosters
@@ -134,6 +168,7 @@ final class LocalCatalog {
     @ObservationIgnored var loadPreview: @MainActor (String, Double, Bool) async -> CGImage?
     var affectedFolders: [LocalCatalogFolder] { folders.filter { !$0.available || $0.partial == true } }
 
+    let links: LinkedFolders
     @ObservationIgnored private let send: Send
     @ObservationIgnored private let privacyChanged: (Bool) -> Void
     @ObservationIgnored private var revision = 0
@@ -141,19 +176,23 @@ final class LocalCatalog {
     convenience init(configDirectory: URL, cacheDirectory: URL? = nil, sharing history: HistoryPosters? = nil) {
         let access = LocalCatalogAccess(directory: configDirectory)
         let directory = cacheDirectory?.appendingPathComponent("local-posters-v1", isDirectory: true)
-        self.init(send: access.send, privacyChanged: access.setPrivate,
+        self.init(send: access.send, browse: access.browse, privacyChanged: access.setPrivate,
                   posters: HistoryPosters(directory: directory, diskLimit: 256, sharing: history))
     }
 
-    init(send: @escaping Send, privacyChanged: @escaping (Bool) -> Void = { _ in },
+    init(send: @escaping Send,
+         browse: @escaping LinkedFolders.Browse = { _, reply in reply(LocalCatalogReply(error: "Unavailable")) },
+         privacyChanged: @escaping (Bool) -> Void = { _ in },
          posters: HistoryPosters = HistoryPosters()) {
         self.posters = posters
+        links = LinkedFolders(browse: browse)
         loadPreview = { path, duration, retry in
             await posters.image(path: path, duration: duration, privateSession: false, retry: retry)
         }
         self.send = send
         self.privacyChanged = privacyChanged
         posters.setPrivate(true)
+        links.itemsChanged = { [weak self] in self?.refreshHistory() }
     }
 
     func setPrivate(_ enabled: Bool) {
@@ -170,6 +209,7 @@ final class LocalCatalog {
         query = ""
         year = nil
         shelf = .all
+        links.close()
         posters.setPrivate(enabled)
         posters.clear(removeFiles: false)
         reloadVisiblePreviews()
@@ -204,7 +244,7 @@ final class LocalCatalog {
 
     private func reloadVisiblePreviews(cacheCleared: Bool = false) {
         guard !previews.isEmpty else { return }
-        let allowed = privateSession ? Set<String>() : Set(items.map(\.path))
+        let allowed = privateSession ? Set<String>() : Set((items + links.items).map(\.path))
         for (path, preview) in previews {
             guard allowed.contains(path) else {
                 preview.reset()
@@ -220,6 +260,12 @@ final class LocalCatalog {
     }
 
     private func load(_ path: String, _ preview: LocalPreview, retry: Bool) {
+        // Asking a lost server for a frame would hold up every other preview.
+        if items.contains(where: { $0.path == path && $0.isOffline }) {
+            preview.failed = preview.image == nil
+            preview.task = nil
+            return
+        }
         let duration = marks[path]?.duration ?? 0
         preview.failed = false
         preview.task = Task { @MainActor [weak preview, posters, loadPreview] in
@@ -245,6 +291,7 @@ final class LocalCatalog {
     /// Project the current session's exact local paths. A similarly named
     /// edition, remote entry or previous profile cannot supply a position.
     func refreshHistory() {
+        let items = items + links.items.filter { !items.contains($0) }
         guard !privateSession, !items.isEmpty else {
             marks = [:]
             return
@@ -259,6 +306,11 @@ final class LocalCatalog {
             for entry in entries { current[entry.path] = entry }
         }
         if marks != current { marks = current }
+    }
+
+    func place(of item: LocalCatalogItem) -> String {
+        guard item.path.hasPrefix("/Volumes/") else { return "On this Mac" }
+        return places.first { item.path.hasPrefix($0.key + "/") }?.value ?? "On this Mac"
     }
 
     func mark(for item: LocalCatalogItem) -> LibraryMark? {
@@ -313,9 +365,32 @@ final class LocalCatalog {
         guard !privateSession, managingFolders, !busy, urls.count == 1, let selected = urls.first,
               selected.isFileURL else { return }
         candidateFolder = selected
+        candidateName = nil
     }
 
+    /// The only way a linked folder joins All and Search. The folder it leads to
+    /// now is added; a link that is changed later adds nothing by itself.
+    func addLinked(_ target: String?, name: String?) {
+        guard !privateSession, !busy, let target else { return }
+        manageFolders()
+        addingLinked = true
+        candidateName = name
+        candidateFolder = URL(fileURLWithPath: target, isDirectory: true)
+    }
+
+    func cancelCandidate() {
+        candidateFolder = nil
+        candidateName = nil
+        if addingLinked { managingFolders = false }
+    }
+
+    /// The row leads to linked folders from every tab. Their videos stay out of
+    /// the tabs, the filters and search until the folder is added.
+    var showsLinks: Bool { year == nil && query.isEmpty && !links.cards.isEmpty }
+    var browsingLink: Bool { !links.levels.isEmpty }
+
     func refresh() {
+        links.reload()
         guard !busy else { return }
         update(["action": "scan"])
     }
@@ -354,6 +429,7 @@ final class LocalCatalog {
                 }
                 return
             }
+            if addingLinked, request["action"] as? String == "add" { managingFolders = false }
             let removed = request["action"] as? String == "remove"
             if removed {
                 if roots.isEmpty {
@@ -365,6 +441,10 @@ final class LocalCatalog {
             }
             items = rows
             folders = roots
+            let mounts = LinkPlace.mounts()
+            places = Dictionary(roots.filter { $0.path.hasPrefix("/Volumes/") }
+                .map { ($0.path, LinkPlace.describe($0.path, mounts: mounts).label) }, uniquingKeysWith: { first, _ in first })
+            links.update(reply.links ?? [], grants: roots.map(\.path))
             refreshHistory()
             reloadVisiblePreviews(cacheCleared: removed)
             partial = reply.partial == true
@@ -378,7 +458,7 @@ final class LocalCatalog {
 
     /// A readable folder whose scan skipped something (#1218). This is not an
     /// access refusal for the folder itself, so it never points at Files & Folders.
-    static let partialHelp = "Some items could not be read: a subfolder OK Player cannot open, a link that leads outside the folder, or more files than one scan lists. Videos that were found are shown. Click Check Again to scan once more."
+    static let partialHelp = "Some items could not be read: a subfolder OK Player cannot open, or more files than one scan lists. Videos that were found are shown. Click Refresh to scan once more."
 
     var folderWarning: String? {
         let affected = affectedFolders

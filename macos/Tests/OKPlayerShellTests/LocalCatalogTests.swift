@@ -394,13 +394,13 @@ extension LocalCatalogTests {
         catalog.refresh()
         let warning = try XCTUnwrap(catalog.folderWarning)
         XCTAssertTrue(warning.contains("Incomplete scan: " + partial.path))
-        XCTAssertTrue(warning.contains("Check Again"))
+        XCTAssertTrue(warning.contains("Click Refresh"), "The text names the button beside it")
         XCTAssertTrue(warning.contains("subfolder OK Player cannot open"))
         XCTAssertFalse(warning.contains("Privacy & Security"),
                        "A partial scan of a readable folder must not claim a Files & Folders refusal")
         let before = scans
         catalog.refresh()
-        XCTAssertEqual(scans, before + 1, "Check Again runs one more scan")
+        XCTAssertEqual(scans, before + 1, "Refresh runs one more scan")
     }
 
     func testFolderWarningsIdentifyInaccessibleAndPartiallyScannedGrantsOnly() throws {
