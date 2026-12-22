@@ -401,9 +401,24 @@ impl YoutubeView {
         if self.started.get() {
             return;
         }
-        self.width.set(width);
-        self.prepared.set(width);
-        self.render();
+        let path = self.path();
+        let weak = Rc::downgrade(self);
+        let epoch = self.generation.get();
+        glib::spawn_future_local(async move {
+            let signed = gtk::gio::spawn_blocking(move || Account::load(path).signed())
+                .await
+                .unwrap_or_default();
+            if let Some(v) = weak
+                .upgrade()
+                .filter(|v| v.generation.get() == epoch && !v.started.get())
+            {
+                let private = v.data.borrow().private;
+                v.data.borrow_mut().signed = signed && !private;
+                v.width.set(width);
+                v.prepared.set(width);
+                v.render();
+            }
+        });
     }
     pub fn shown(self: &Rc<Self>) {
         if !self.started.replace(true) {
@@ -480,8 +495,10 @@ impl YoutubeView {
             if !initial && !changed {
                 return;
             }
-            v.data.borrow_mut().signed = signed;
-            v.render();
+            if changed {
+                v.data.borrow_mut().signed = signed;
+                v.render();
+            }
             if signed {
                 if !v
                     .data
