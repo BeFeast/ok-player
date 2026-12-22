@@ -3,12 +3,16 @@
 use crate::{media_formats, natural_compare, nfo_metadata};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
 pub(crate) mod identity;
+mod links;
 mod metadata;
 
 const MAX_FOLDERS: usize = 64;
@@ -195,7 +199,7 @@ pub(crate) fn film_hint(title: &str, year: Option<u16>) -> Option<String> {
     Some(format!("{year} {label}"))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Folder {
     path: PathBuf,
@@ -237,10 +241,59 @@ impl Folder {
             return false;
         };
         #[cfg(unix)]
-        if current.device != self.device || current.inode != self.inode {
+        if current.inode != self.inode
+            // The system renumbers volumes between restarts, so an ordinary
+            // folder keeps its grant by path and inode. Root inodes repeat on
+            // every volume, so a mount point still needs its own device.
+            || (current.device != self.device && is_mount_point(&current.path, current.device))
+        {
             return false;
         }
         current.path == self.path
+    }
+}
+
+#[cfg(unix)]
+fn is_mount_point(path: &Path, device: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.parent()
+        .and_then(|parent| parent.metadata().ok())
+        .is_none_or(|parent| parent.dev() != device)
+}
+
+/// A mounted server that went away can hold a file system call for minutes.
+/// Ask from a separate thread, and keep one unanswered question per folder.
+#[derive(Clone, Default)]
+struct Probe {
+    waiting: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl Probe {
+    const PATIENCE: Duration = Duration::from_secs(3);
+
+    fn available(&self, folder: &Folder) -> bool {
+        self.answer(&folder.path, {
+            let folder = folder.clone();
+            move || folder.available()
+        })
+    }
+
+    fn answer(&self, path: &Path, ask: impl FnOnce() -> bool + Send + 'static) -> bool {
+        let lock = |set: &Mutex<HashSet<PathBuf>>,
+                    change: &dyn Fn(&mut HashSet<PathBuf>) -> bool| {
+            change(&mut set.lock().unwrap_or_else(PoisonError::into_inner))
+        };
+        if !lock(&self.waiting, &|set| set.insert(path.into())) {
+            return false;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let (waiting, key) = (Arc::clone(&self.waiting), path.to_path_buf());
+        std::thread::spawn(move || {
+            let result = ask();
+            lock(&waiting, &|set| set.remove(&key));
+            let _ = sender.send(result);
+        });
+        receiver.recv_timeout(Self::PATIENCE).unwrap_or(false)
     }
 }
 
@@ -282,14 +335,14 @@ impl Grants {
         Ok(config)
     }
 
-    fn checked_folder(&self, path: &Path) -> Result<&Folder, &'static str> {
+    fn checked_folder(&self, path: &Path, probe: &Probe) -> Result<&Folder, &'static str> {
         let folder = self
             .folders
             .iter()
             .find(|f| path.starts_with(&f.path))
             .ok_or(NO_ACCESS)?;
         if media_formats::in_macos_package(path)
-            || !folder.available()
+            || !probe.available(folder)
             || !path.canonicalize().is_ok_and(|p| p == path)
             || !path.is_file()
             || !media_formats::is_folder_media(path)
@@ -320,7 +373,7 @@ impl Grants {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Item {
     path: PathBuf,
@@ -330,6 +383,7 @@ struct Item {
     year: Option<u16>,
     lookup_title: Option<String>,
     film_hint: Option<String>,
+    available: bool,
 }
 
 fn local_metadata(path: &Path) -> Option<(nfo_metadata::NfoMetadata, Option<VideoKind>)> {
@@ -415,6 +469,7 @@ fn item(path: &Path, online: bool) -> Option<Item> {
         year,
         lookup_title,
         film_hint,
+        available: true,
     })
 }
 
@@ -422,6 +477,7 @@ fn item(path: &Path, online: bool) -> Option<Item> {
 struct Scan {
     remaining: usize,
     items: Vec<Item>,
+    links: Vec<links::Link>,
     partial: bool,
 }
 
@@ -453,8 +509,15 @@ impl Scan {
                 self.partial = true;
                 continue;
             };
-            // Never descend into symlinks, including cycles and links out of the grant.
-            if kind.is_dir() && !media_formats::is_macos_package_dir(&path) {
+            // Never descend into links, including cycles and links out of the
+            // grant. Report where they are; following one is the user's choice.
+            if kind.is_symlink() || (kind.is_file() && links::is_alias(&path)) {
+                if self.links.len() < links::MAX_LINKS
+                    && let Some(link) = links::Link::read(&path, &folder.path, kind.is_symlink())
+                {
+                    self.links.push(link);
+                }
+            } else if kind.is_dir() && !media_formats::is_macos_package_dir(&path) {
                 self.visit(folder, &path, depth + 1);
             } else if kind.is_file()
                 && let Some(row) = item(&path, folder.online)
@@ -464,7 +527,14 @@ impl Scan {
         }
     }
 
-    fn snapshot(folders: &[Folder]) -> Value {
+    /// Videos last seen in a folder stay listed, marked unavailable, while its
+    /// drive or server is away. The listing is kept in memory only.
+    fn snapshot(
+        folders: &[Folder],
+        probe: &Probe,
+        seen: &mut HashMap<PathBuf, Vec<Item>>,
+    ) -> Value {
+        seen.retain(|path, _| folders.iter().any(|folder| &folder.path == path));
         let mut scan = Self {
             remaining: MAX_ENTRIES,
             ..Default::default()
@@ -474,9 +544,16 @@ impl Scan {
             .iter()
             .map(|folder| {
                 scan.partial = false;
-                let available = folder.available();
+                let available = probe.available(folder);
                 if available {
+                    let start = scan.items.len();
                     scan.visit(folder, &folder.path, 0);
+                    seen.insert(folder.path.clone(), scan.items[start..].to_vec());
+                } else if let Some(items) = seen.get(&folder.path) {
+                    scan.items.extend(items.iter().cloned().map(|item| Item {
+                        available: false,
+                        ..item
+                    }));
                 }
                 any_partial |= scan.partial;
                 json!({"path":folder.path, "online":folder.online,
@@ -487,7 +564,9 @@ impl Scan {
             natural_compare::compare(Some(&a.title), Some(&b.title))
                 .then_with(|| a.path.cmp(&b.path))
         });
-        json!({"folders":roots, "items":scan.items, "partial":any_partial})
+        scan.links
+            .sort_unstable_by(|a, b| natural_compare::compare(Some(&a.name), Some(&b.name)));
+        json!({"folders":roots, "items":scan.items, "links":scan.links, "partial":any_partial})
     }
 }
 
@@ -495,11 +574,27 @@ impl Scan {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Scan,
-    Add { path: PathBuf, online: bool },
-    Remove { path: PathBuf },
-    Permission { path: PathBuf, online: bool },
-    Details { path: PathBuf },
-    Check { path: PathBuf },
+    Add {
+        path: PathBuf,
+        online: bool,
+    },
+    Remove {
+        path: PathBuf,
+    },
+    Permission {
+        path: PathBuf,
+        online: bool,
+    },
+    Details {
+        path: PathBuf,
+    },
+    Check {
+        path: PathBuf,
+    },
+    /// One level of a linked folder the user can open. Grants nothing.
+    Browse {
+        path: PathBuf,
+    },
 }
 
 /// One immutable profile location per instance. Serialize requests on a
@@ -507,6 +602,8 @@ enum Request {
 pub struct LocalCatalog {
     file: PathBuf,
     epoch: AtomicU64,
+    probe: Probe,
+    seen: Mutex<HashMap<PathBuf, Vec<Item>>>,
 }
 
 impl LocalCatalog {
@@ -514,6 +611,8 @@ impl LocalCatalog {
         config_dir.is_absolute().then(|| Self {
             file: config_dir.join(SETTINGS),
             epoch: AtomicU64::new(1),
+            probe: Probe::default(),
+            seen: Mutex::default(),
         })
     }
 
@@ -529,17 +628,27 @@ impl LocalCatalog {
             .unwrap_or_else(|error| json!({"error":error}))
     }
 
+    fn snapshot(&self, folders: &[Folder]) -> Value {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        Scan::snapshot(folders, &self.probe, &mut seen)
+    }
+
     fn process(&self, bytes: &[u8]) -> Result<Value, &'static str> {
         let command: Request = serde_json::from_slice(bytes).map_err(|_| NO_ACCESS)?;
+        // Touches no settings, so it may run beside a scan.
+        if let Request::Browse { path } = &command {
+            return links::browse(path);
+        }
         let epoch = self.epoch.load(Ordering::Acquire);
         let permitted = || epoch & 1 == 0 && epoch == self.epoch.load(Ordering::Acquire);
         let mut grants = Grants::load(&self.file)?;
         match command {
-            Request::Scan => return Ok(Scan::snapshot(&grants.folders)),
+            Request::Scan => return Ok(self.snapshot(&grants.folders)),
             Request::Check { path } => {
-                grants.checked_folder(&path)?;
+                grants.checked_folder(&path, &self.probe)?;
                 return Ok(json!({"available":true}));
             }
+            Request::Browse { .. } => return Err(NO_ACCESS),
             _ if !permitted() => return Err(PRIVATE),
             Request::Add { path, online } => {
                 let folder = Folder::create(&path, online)?;
@@ -570,7 +679,7 @@ impl LocalCatalog {
                 folder.online = online;
             }
             Request::Details { path } => {
-                if !grants.checked_folder(&path)?.online {
+                if !grants.checked_folder(&path, &self.probe)?.online {
                     return Err(NO_ACCESS);
                 }
                 let row = item(&path, true).ok_or(NO_ACCESS)?;
@@ -581,7 +690,7 @@ impl LocalCatalog {
         grants
             .save(&self.file, permitted)
             .map_err(|_| "Could not save the folder settings.")?;
-        Ok(Scan::snapshot(&grants.folders))
+        Ok(self.snapshot(&grants.folders))
     }
 }
 
