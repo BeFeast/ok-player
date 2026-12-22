@@ -59,6 +59,7 @@ use crate::chapters::{
 use crate::clip_export::{
     ClipExportAction, ClipExportActionResult, ClipExportSource, SessionClipExport,
 };
+use crate::clip_stream::ClipStream;
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation, StagedSelectionPoll};
@@ -335,6 +336,9 @@ struct State {
     screenshots: SessionScreenshots,
     /// Portable interval clip/GIF export worker and job state.
     clip_export: SessionClipExport,
+    /// The addresses the current resolved page plays from, for clip export, or why
+    /// they cannot be cut.
+    clip_stream: Option<Result<ClipStream, &'static str>>,
     /// Global default subtitle scale from settings.json, restored when opening a fresh file.
     default_subtitle_scale: Option<f64>,
     /// Asynchronous Save Video coordinator (download, staging, copy, privacy-aware store).
@@ -954,6 +958,7 @@ impl Session {
                     Arc::new(move || screenshot_signal.notify()),
                     cache_dir,
                 ),
+                clip_stream: None,
                 clip_export: SessionClipExport::new(Arc::new(move || clip_export_signal.notify())),
                 default_subtitle_scale,
                 save_video: SessionSaveVideo::new_with_privacy(
@@ -1865,7 +1870,7 @@ impl Session {
                 view: state
                     .clip_export
                     .view(
-                        &ClipExportSource::from_snapshot(snapshot),
+                        &state.clip_export_source(snapshot),
                         state.ab_loop,
                         start_text.as_deref(),
                         end_text.as_deref(),
@@ -4004,6 +4009,32 @@ impl State {
         DispatchResult::Applied {}
     }
 
+    /// What the player really reads: a finished replay download is a local file,
+    /// a resolved page has its own stream addresses.
+    fn clip_export_source(&self, snapshot: &SessionSnapshot) -> ClipExportSource {
+        let mut source = ClipExportSource::from_snapshot(snapshot);
+        let Some(url) = source.url.as_deref() else {
+            return source;
+        };
+        if let Some(path) = &self.replay_engine_path {
+            source.local_path = Some(path.clone());
+            return source;
+        }
+        // Nothing was resolved: the player opened the address itself.
+        let stream = match &self.clip_stream {
+            _ if self.resolved_is_live => Some(Err(crate::clip_stream::LIVE)),
+            Some(stream) => Some(stream.clone()),
+            None if self.resolved_engine_url.is_none() => ClipStream::direct(url),
+            None => None,
+        };
+        match stream {
+            Some(Ok(stream)) => source.stream = Some(stream),
+            Some(Err(refusal)) => source.refusal = Some(refusal),
+            None => {}
+        }
+        source
+    }
+
     fn dispatch_clip_export(
         &mut self,
         engine: &dyn Engine,
@@ -4050,7 +4081,7 @@ impl State {
                     _ => crate::clip_export::ClipExportAudio::Original,
                 };
                 let res = self.clip_export.start_with_audio(
-                    &ClipExportSource::from_snapshot(&snapshot),
+                    &self.clip_export_source(&snapshot),
                     *start_seconds,
                     *end_seconds,
                     *format,
@@ -4064,7 +4095,7 @@ impl State {
             }
             ClipExportAction::Render(request) => {
                 let res = self.clip_export.render(
-                    &ClipExportSource::from_snapshot(&snapshot),
+                    &self.clip_export_source(&snapshot),
                     self.source_generation,
                     request,
                 );
@@ -4541,6 +4572,7 @@ impl State {
         self.preview_storyboard = None;
         self.public_chapter_replay = None;
         self.resolved_engine_url = None;
+        self.clip_stream = None;
         self.resolved_title = None;
         self.resolved_youtube = None;
         self.resolved_resume_from = None;
@@ -4814,6 +4846,7 @@ impl State {
                             preparing: false,
                         });
                         self.resolved_engine_url = Some(target);
+                        self.clip_stream = Some(ClipStream::resolved(&resolved));
                         okp_core::open_trace::mark(&format!("loadfile accepted entry={entry:?}"));
                         self.load = entry;
                         if resolved.is_live {
@@ -12171,6 +12204,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
             assert!(calls.trim_end().ends_with("?v=fixture0001"));
         }
 
+        mod clip_export;
         mod media_information;
         mod playlist;
         mod seek_preview_storyboard;

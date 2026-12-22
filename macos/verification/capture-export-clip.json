@@ -10,7 +10,7 @@
     { "action": "capture", "name": "export-completed", "expect": "clip_export" },
     { "action": "clip_export_cancel_and_fail" },
     { "action": "capture", "name": "export-failed", "expect": "clip_export" },
-    { "action": "clip_export_ineligible_stream" },
-    { "action": "capture", "name": "export-ineligible-stream", "expect": "clip_export" }
+    { "action": "clip_export_online_stream" },
+    { "action": "capture", "name": "export-online-stream", "expect": "clip_export" }
   ]
 }

@@ -154,8 +154,8 @@ ACTION_CONTROLS = {
         {"capture_clean_and_subtitled:subtitled_differs_from_clean"},
     ),
     "capture-export-clip": (
-        "clip_export_stream_guard_disabled",
-        {"capture_export_clip:ineligible_stream"},
+        "clip_export_stream_blocked",
+        {"capture_export_clip:online_stream"},
     ),
     "save-online-video": (
         "save_video_prepared_exposed_as_completed",
@@ -315,7 +315,7 @@ def read_scenario(path):
                "screenshot_clean_and_subtitled", "screenshot_clipboard_copy",
                "screenshot_settings_and_errors",
                "clip_export_open_eligible", "clip_export_run_and_verify",
-               "clip_export_cancel_and_fail", "clip_export_ineligible_stream",
+               "clip_export_cancel_and_fail", "clip_export_online_stream",
                "subtitle_extended_no_subs", "subtitle_extended_dual_and_nav",
                "subtitle_extended_search_and_unsupported",
                "save_video_prepare_and_progress", "save_video_cancel_fail_and_complete",
