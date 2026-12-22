@@ -3147,6 +3147,8 @@ mod folder_up_next_tests {
         for name in ["a.mkv", "b.mkv", "c.mkv"] {
             open_while_held(&state, &reader, folder.path().join(name));
         }
+        wait_until_entered(&reader, 1);
+        // Time for a second listing to show up, if there is one.
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
             reader.entered(),

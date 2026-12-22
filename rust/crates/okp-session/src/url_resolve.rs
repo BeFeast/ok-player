@@ -4172,6 +4172,8 @@ case "$*" in
     echo recovery >> calls
     printf '{"title":"Loaded","duration":12,"height":1080,"url":"http://127.0.0.1:9/item.mp4"}' ;;
   *"player_client=tv_samsung,tv"*)
+    for url; do :; done
+    until [ -e "refused-${url##*fixture}" ]; do sleep 0.01; done
     echo primary >> calls
     printf 'ERROR: [youtube] x: Requested format is not available.\n' >&2
     exit 1 ;;
@@ -4189,8 +4191,13 @@ esac
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable.clone());
         resolver.managed = vec![tool, runtime];
-        resolver.resolve_guest = Some(Arc::new(|_, _, refused| {
+        // The guest lookup runs beside the extractor, and its refusal decides which
+        // clients the second attempt asks. The first attempt fails only after it.
+        let refusals = executable.parent().unwrap().to_owned();
+        resolver.resolve_guest = Some(Arc::new(move |url, _, refused| {
             refused.store(true, Ordering::Release);
+            let id = url.rsplit("fixture").next().unwrap();
+            fs::write(refusals.join(format!("refused-{id}")), "").unwrap();
             None
         }));
         let open = |resolver: &mut SessionUrlResolver, id: u64| {
