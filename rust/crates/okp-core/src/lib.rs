@@ -81,6 +81,7 @@ pub mod resolved_stream_cache;
 pub mod save_export;
 pub mod scene_context;
 pub mod screenshot;
+pub mod scribe_route;
 pub mod scribe_subtitles;
 pub mod seek_preview;
 pub mod seek_readout;

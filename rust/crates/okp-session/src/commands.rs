@@ -28,6 +28,7 @@ use okp_core::shortcuts::{
     ShortcutChord, default_bindings_on, mac_shortcut_bindings, parse_chord, shortcut_actions_on,
 };
 use okp_core::video_geometry::{VideoGeometry, VideoGeometryAction};
+use okp_core::youtube_access::YoutubeVideo;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
@@ -725,6 +726,10 @@ fn player_context(
         has_media: source.is_some(),
         has_local_media: source.is_some_and(|source| source.kind == SourceKind::Local),
         has_online_media: source.is_some_and(|source| source.kind == SourceKind::Url),
+        has_youtube_video: source.is_some_and(|source| {
+            source.kind == SourceKind::Url
+                && YoutubeVideo::from_page(&source.location, None, None).is_some()
+        }),
         has_video_geometry: snapshot.video.is_some()
             && matches!(snapshot.status, Status::Playing | Status::Paused),
         video_geometry: geometry,
