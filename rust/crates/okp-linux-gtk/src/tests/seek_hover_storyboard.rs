@@ -126,6 +126,16 @@ fn without_a_storyboard_a_stream_hover_stays_timecode_and_chapter_only() {
 }
 
 #[test]
+fn a_replay_from_the_cache_takes_its_frames_from_the_saved_file() {
+    let saved = PathBuf::from("/cache/job-1.webm");
+    let state = PlayerState {
+        replay_engine_path: Some(saved.clone()),
+        ..youtube_stream(None)
+    };
+    assert_eq!(seek_hover_source(&state), Some(PreviewSource::Local(saved)));
+}
+
+#[test]
 fn a_local_file_keeps_its_own_frames_and_private_session_is_a_new_storyboard_source() {
     let timeline = plan();
     let mut state = youtube_stream(Some(Arc::clone(&timeline)));

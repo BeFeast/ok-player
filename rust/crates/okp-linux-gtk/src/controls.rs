@@ -2351,7 +2351,6 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     chrome.set_valign(gtk::Align::End);
     chrome.set_child(Some(&scrim));
     chrome.add_overlay(&bar);
-    chrome.add_overlay(controls.seek_hover_preview.widget());
     chrome
 }
 
@@ -2628,7 +2627,7 @@ pub(crate) fn seek_hover_projection<F: Send + 'static>(
     )
 }
 
-/// Where hover frames come from: the playing file, else the YouTube storyboard
+/// Where hover frames come from: the playing file (a cached replay included), else the YouTube storyboard
 /// of the current stream (#1441), else nowhere — a timecode-only tooltip. The
 /// Private Session flag is part of a storyboard source, so toggling it drops
 /// every cached cell.
@@ -2637,7 +2636,13 @@ pub(crate) fn seek_hover_source(
 ) -> Option<okp_core::seek_preview::PreviewSource> {
     use okp_core::seek_preview::PreviewSource;
 
-    if let Some(path) = state.current_file.as_deref() {
+    // A video replayed from the replay cache keeps its page URL but plays from disk, with no
+    // resolver run to bring a storyboard: its frames are in the saved file.
+    if let Some(path) = state
+        .current_file
+        .as_deref()
+        .or(state.replay_engine_path.as_deref())
+    {
         return Some(PreviewSource::Local(path.to_owned()));
     }
     state
