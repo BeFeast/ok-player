@@ -239,15 +239,10 @@ impl Places {
         };
         // An unmounted volume leaves an empty folder where its files were, so an empty
         // one proves nothing, be it the file's own folder or the last one still there.
-        // Finder's hidden files do not make it a folder in use.
         let Some(last) = folder.ancestors().find(|part| part.is_dir()) else {
             return false;
         };
-        fs::read_dir(last).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|entry| !okp_core::media_formats::is_hidden_file(entry.path()))
-        }) && (last == folder || self.own.iter().any(|own| path.starts_with(own)))
+        holds_files(last) && (last == folder || self.own.iter().any(|own| path.starts_with(own)))
     }
 
     fn mount_folder(&self, path: &Path) -> Option<PathBuf> {
@@ -261,6 +256,28 @@ impl Places {
             (names.len() == *depth).then(|| parent.join(names.iter().collect::<PathBuf>()))
         })
     }
+}
+
+/// Whether `folder` holds more than Finder's settings. macOS asks the user for
+/// permission when an app lists Downloads, Desktop or Documents, and opening History
+/// must not raise that question, so there it is told from the link count: on APFS and
+/// HFS+ a folder has two links and one for each item. Another file system may report
+/// fewer, which only makes a file offline.
+#[cfg(target_os = "macos")]
+fn holds_files(folder: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let settings = folder.join(".DS_Store").symlink_metadata().is_ok();
+    fs::metadata(folder).is_ok_and(|metadata| metadata.nlink() > 2 + u64::from(settings))
+}
+
+/// Whether `folder` holds more than hidden files.
+#[cfg(not(target_os = "macos"))]
+fn holds_files(folder: &Path) -> bool {
+    fs::read_dir(folder).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| !okp_core::media_formats::is_hidden_file(entry.path()))
+    })
 }
 
 /// A volume is mounted at `folder` when the folder is on another device than the one
