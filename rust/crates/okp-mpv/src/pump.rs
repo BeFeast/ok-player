@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -99,6 +99,8 @@ pub(crate) struct Snapshot {
     pub(crate) playback_diagnostics: PlaybackDiagnostics,
     avsync: Option<f64>,
     pub(crate) ab_loop: AbLoopState,
+    /// How many A-B loop writes had finished before `ab_loop` was read.
+    ab_loop_writes: u64,
     pub(crate) subtitle_delay: f64,
     pub(crate) subtitle_scale: f64,
     pub(crate) audio_delay: f64,
@@ -120,6 +122,7 @@ impl Default for Snapshot {
             playback_diagnostics: PlaybackDiagnostics::default(),
             avsync: None,
             ab_loop: AbLoopState::default(),
+            ab_loop_writes: 0,
             subtitle_delay: 0.0,
             audio_delay: 0.0,
             // Scale and speed report as 1.0 (100 % / normal) before mpv has a
@@ -189,6 +192,8 @@ struct PumpShared {
     /// allocates entry ids in increasing order, so the next queued load gets at
     /// least `entry_floor + 1` (#769, #1162).
     entry_floor: AtomicI64,
+    /// A-B loop writes this client has finished. See [`EventPump::note_ab_loop_write`].
+    ab_loop_writes: AtomicU64,
     /// Opt-in open trace only: when picture and sound start moving after the
     /// latest playback restart.
     onset: Mutex<OnsetTrace>,
@@ -255,6 +260,7 @@ impl EventPump {
             auto_load_external_subtitles,
             software_rotation,
             entry_floor: AtomicI64::new(0),
+            ab_loop_writes: AtomicU64::new(0),
             onset: Mutex::new(OnsetTrace::default()),
         });
 
@@ -327,6 +333,22 @@ impl EventPump {
 
     pub(crate) fn ab_loop_state(&self) -> AbLoopState {
         lock(&self.shared.snapshot).ab_loop
+    }
+
+    /// The reported endpoints and how many A-B loop writes they include.
+    pub(crate) fn ab_loop_with_writes(&self) -> (AbLoopState, u64) {
+        let snapshot = lock(&self.shared.snapshot);
+        (snapshot.ab_loop, snapshot.ab_loop_writes)
+    }
+
+    /// Count an A-B loop write. Call it only after libmpv has carried the write
+    /// out: a pass that sees the new count then also reads the new endpoints.
+    pub(crate) fn note_ab_loop_write(&self) {
+        self.shared.ab_loop_writes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn ab_loop_writes(&self) -> u64 {
+        self.shared.ab_loop_writes.load(Ordering::Acquire)
     }
 
     pub(crate) fn subtitle_delay(&self) -> f64 {
@@ -1086,6 +1108,9 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
     // libmpv unloads the demuxer and only then restores those options, so if
     // the file ends between these reads the report shows either untouched
     // options or no loaded file, never cleared options beside a live position.
+    // Count the finished A-B loop writes before reading the endpoints. A write that
+    // lands in between makes the report look older than it is, never newer.
+    let ab_loop_writes = shared.ab_loop_writes.load(Ordering::Acquire);
     let ab_loop = reader.ab_loop_state().unwrap_or_default();
     let subtitle_delay = reader.subtitle_delay().unwrap_or(0.0);
     let audio_delay = reader.audio_delay().unwrap_or(0.0);
@@ -1124,6 +1149,7 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
         snapshot.playback_diagnostics = playback_diagnostics;
         snapshot.avsync = avsync;
         snapshot.ab_loop = ab_loop;
+        snapshot.ab_loop_writes = ab_loop_writes;
         snapshot.subtitle_delay = subtitle_delay;
         snapshot.audio_delay = audio_delay;
         snapshot.subtitle_scale = subtitle_scale;

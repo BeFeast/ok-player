@@ -300,12 +300,13 @@ struct State {
     /// Last A–B loop endpoints observed from the engine's async event pump.
     /// Updated optimistically on dispatch; only a change in the pump's report overrides it.
     observed_ab_loop: AbLoopPoints,
-    /// A–B endpoints this session has just written to the engine itself and
-    /// read back synchronously, while the async pump may still publish the
-    /// previous endpoints. Pump reports are ignored until one matches this
-    /// value, so a stale report cannot resurrect a loop the session cleared
-    /// (or erase one it set). Cleared on source change / unload.
-    pending_ab_loop: Option<AbLoopPoints>,
+    /// The engine's A–B write count after this session's own latest write.
+    /// Pump reports that include fewer writes are ignored, so a stale report
+    /// cannot resurrect a loop the session cleared (or erase one it set).
+    /// Endpoints alone cannot tell: after a quick set and clear, the report
+    /// from before the set looks like the clear. Cleared on source change /
+    /// unload.
+    pending_ab_loop: Option<u64>,
     /// Grace window preserving a restored A–B loop while the engine's async
     /// `reset-on-next-file` clear settles ahead of the restore command.
     pending_ab_loop_restore: Option<(AbLoopPoints, Instant)>,
@@ -3348,6 +3349,9 @@ impl State {
         } else {
             AbLoopPoints::default()
         };
+        let stale_ab_report = self
+            .pending_ab_loop
+            .is_some_and(|writes| observation.ab_loop_writes < writes);
         if self.is_handoff_switching() {
             // Keep active A-B loop state steady during brief cutover reload.
         } else if !is_loaded(self.machine.machine().status()) || self.end_failed {
@@ -3358,15 +3362,9 @@ impl State {
                 self.ab_loop = AbLoopPoints::default();
                 seek_details_changed = true;
             }
-        } else if let Some(pending) = self.pending_ab_loop {
-            // The pump has not caught up with this session's own synchronous
-            // write yet: its report still shows the previous endpoints. Only
-            // a matching report ends the wait; anything else is stale and
-            // must not overwrite the endpoints the session just set.
-            if observed_ab == pending {
-                self.pending_ab_loop = None;
-                self.observed_ab_loop = observed_ab;
-            }
+        } else if stale_ab_report {
+            // The pump read these endpoints before this session's own latest
+            // write. They must not overwrite the endpoints it just set.
         } else if engine_media_unloading(&observation) {
             // libmpv is tearing the file down: reset-on-next-file has already
             // cleared `ab-loop-a`/`b` but the session has not seen `EndFile`
@@ -3378,7 +3376,10 @@ impl State {
                 (None, None) => true,
                 _ => false,
             };
-            let mut force_ab_reconcile = false;
+            // The first report that includes the session's own write is the
+            // engine's truth, even when it equals the last one adopted: someone
+            // else may have undone the write before the pump saw it.
+            let mut force_ab_reconcile = self.pending_ab_loop.take().is_some();
             let ignore_stale_ab_clear =
                 if let Some((expected, deadline)) = self.pending_ab_loop_restore {
                     if Instant::now() >= deadline {
@@ -3420,7 +3421,7 @@ impl State {
                 }
             }
         }
-        if let Some(phrase) = &mut self.lyrics.practice.phrase {
+        if !stale_ab_report && let Some(phrase) = &mut self.lyrics.practice.phrase {
             let previous = phrase.pass;
             if !phrase.observe(
                 observed_ab,
@@ -3842,7 +3843,7 @@ impl State {
                         match engine.toggle_ab_loop() {
                             Ok(updated) => {
                                 self.ab_loop = AbLoopPoints::new(updated.a, updated.b);
-                                self.pending_ab_loop = Some(self.ab_loop);
+                                self.pending_ab_loop = Some(engine.ab_loop_writes());
                                 self.pending_ab_loop_restore = None;
                                 if let Some(cached) = &mut self.cached_playback_state {
                                     cached.ab_loop = self.ab_loop;
@@ -3886,7 +3887,7 @@ impl State {
                         let _ = engine.clear_ab_loop();
                     }
                     self.ab_loop = AbLoopPoints::default();
-                    self.pending_ab_loop = Some(self.ab_loop);
+                    self.pending_ab_loop = Some(engine.ab_loop_writes());
                     self.pending_ab_loop_restore = None;
                 }
                 if let Some(cached) = &mut self.cached_playback_state {
@@ -3956,9 +3957,11 @@ impl State {
             DispatchResult::Accepted { .. } | DispatchResult::NoOp {}
         ) {
             let _ = engine.clear_ab_loop();
+            self.pending_ab_loop = Some(engine.ab_loop_writes());
             return result;
         }
         self.ab_loop = AbLoopPoints::new(Some(phrase.start), Some(phrase.end));
+        self.pending_ab_loop = Some(engine.ab_loop_writes());
         self.pending_ab_loop_restore = None;
         self.lyrics.practice.phrase = Some(phrase);
         self.queue.push_once(Event::SeekDetailsChanged {});
@@ -3996,7 +3999,7 @@ impl State {
             };
         }
         self.ab_loop = AbLoopPoints::default();
-        self.pending_ab_loop = Some(self.ab_loop);
+        self.pending_ab_loop = Some(engine.ab_loop_writes());
         self.pending_ab_loop_restore = None;
         self.release_phrase(engine);
         self.queue.push_once(Event::SeekDetailsChanged {});
@@ -9613,7 +9616,7 @@ mod tests {
     use crate::engine::ChangeListener;
     use crate::protocol::{EndReason, SnapshotChange, SourceKind, Status};
     use okp_mpv::{Chapter, VideoDimensions};
-    use std::sync::atomic::{AtomicI64, AtomicUsize};
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
     use std::time::Duration;
 
     /// A scripted engine. The test keeps the `Arc<FakeState>` and plays the part
@@ -9627,6 +9630,11 @@ mod tests {
         stopped_for_resolution: AtomicUsize,
         on_resolution_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         observation: Mutex<Observation>,
+        /// A–B writes carried out, which the published report may not include yet.
+        ab_loop_writes: AtomicU64,
+        /// The endpoints in the engine while its reports lag behind the writes:
+        /// a write then changes only this, until the test publishes a report.
+        lagging_ab_loop: Mutex<Option<okp_mpv::AbLoopState>>,
         events: Mutex<Vec<EntryEvent>>,
         /// Give each open a load id, as libmpv 0.33 and later do.
         report_loads: AtomicBool,
@@ -9669,6 +9677,18 @@ mod tests {
     impl FakeState {
         /// Change what the engine reports, queue lifecycle events without a load
         /// id, and notify the session the way the pump does after each pass.
+        fn write_ab_loop(&self, points: okp_mpv::AbLoopState) {
+            let mut obs = lock(&self.observation);
+            let writes = self.ab_loop_writes.fetch_add(1, Ordering::SeqCst) + 1;
+            match &mut *lock(&self.lagging_ab_loop) {
+                Some(engine) => *engine = points,
+                None => {
+                    obs.ab_loop = points;
+                    obs.ab_loop_writes = writes;
+                }
+            }
+        }
+
         fn publish(&self, change: impl FnOnce(&mut Observation), events: Vec<MpvEvent>) {
             self.publish_for_loads(
                 change,
@@ -9784,22 +9804,26 @@ mod tests {
             if let Some(message) = lock(&self.0.refuse_with).take() {
                 return Err(message);
             }
-            let mut obs = lock(&self.0.observation);
-            let current = AbLoopPoints::new(obs.ab_loop.a, obs.ab_loop.b);
-            let pos = obs.playback.time_pos.unwrap_or(0.0);
-            let next = ab_loop::next_cycle_state(current, pos, obs.playback.duration);
-            obs.ab_loop = okp_mpv::AbLoopState {
+            let next = {
+                let obs = lock(&self.0.observation);
+                let current = lock(&self.0.lagging_ab_loop).unwrap_or(obs.ab_loop);
+                let current = AbLoopPoints::new(current.a, current.b);
+                let pos = obs.playback.time_pos.unwrap_or(0.0);
+                ab_loop::next_cycle_state(current, pos, obs.playback.duration)
+            };
+            let next = okp_mpv::AbLoopState {
                 a: next.a,
                 b: next.b,
             };
-            Ok(obs.ab_loop)
+            self.0.write_ab_loop(next);
+            Ok(next)
         }
 
         fn set_ab_loop(&self, start: f64, end: f64) -> Result<(), String> {
-            lock(&self.0.observation).ab_loop = okp_mpv::AbLoopState {
+            self.0.write_ab_loop(okp_mpv::AbLoopState {
                 a: Some(start),
                 b: Some(end),
-            };
+            });
             Ok(())
         }
 
@@ -9808,9 +9832,17 @@ mod tests {
             Ok(())
         }
 
+        fn ab_loop_writes(&self) -> u64 {
+            self.0.ab_loop_writes.load(Ordering::SeqCst)
+        }
+
         fn clear_ab_loop(&self) -> Result<okp_mpv::AbLoopState, String> {
             // Synchronous readback only: the pump's cached report keeps
             // showing the previous endpoints until it publishes again.
+            self.0.ab_loop_writes.fetch_add(1, Ordering::SeqCst);
+            if let Some(engine) = &mut *lock(&self.0.lagging_ab_loop) {
+                *engine = okp_mpv::AbLoopState::default();
+            }
             Ok(okp_mpv::AbLoopState::default())
         }
 

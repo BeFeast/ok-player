@@ -56,6 +56,8 @@ pub(crate) struct Observation {
     pub(crate) audio_output: okp_mpv::AudioOutput,
     pub(crate) audio_delay: f64,
     pub(crate) ab_loop: AbLoopState,
+    /// How many A-B loop writes `ab_loop` includes. See [`Engine::ab_loop_writes`].
+    pub(crate) ab_loop_writes: u64,
 }
 
 /// Snapshot of an isolated headless staging engine loading a candidate local target.
@@ -278,6 +280,12 @@ pub(crate) trait Engine: Send + Sync {
             (None, None) => self.clear_ab_loop().map(|_| ()),
             _ => Err("partial A-B loop is unavailable on this engine".to_owned()),
         }
+    }
+
+    /// How many A–B loop writes the engine has finished. An observation that
+    /// includes fewer of them was read before the latest one and is stale.
+    fn ab_loop_writes(&self) -> u64 {
+        0
     }
 
     /// Clear both A–B loop endpoints and return the cleared state.
@@ -2003,6 +2011,10 @@ impl Engine for MpvEngine {
         }
     }
 
+    fn ab_loop_writes(&self) -> u64 {
+        self.mpv.ab_loop_writes()
+    }
+
     fn clear_ab_loop(&self) -> Result<AbLoopState, String> {
         self.mpv
             .clear_ab_loop()
@@ -2102,6 +2114,7 @@ impl Engine for MpvEngine {
             audio_output.normalization = audio_output.replaygain;
         }
         let media = engine.observed_media_info();
+        let (ab_loop, ab_loop_writes) = engine.observed_ab_loop_with_writes();
         let video_codec = crate::local_handoff::extract_video_codec(media.as_ref());
         let video_transfer = media
             .as_ref()
@@ -2131,7 +2144,8 @@ impl Engine for MpvEngine {
             audio_metadata: engine.observed_audio_metadata(),
             audio_output,
             audio_delay: engine.observed_audio_delay(),
-            ab_loop: engine.observed_ab_loop_state(),
+            ab_loop,
+            ab_loop_writes,
         }
     }
 
