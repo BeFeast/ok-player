@@ -211,7 +211,7 @@ printf '%s ' "$@" >> '{log}'
 printf '\n' >> '{log}'
 case " $* " in *' --cookies '*) ;; *) exit 1 ;; esac
 case " $* " in *' --dump-single-json '*)
-  printf '%s\n' '{{"_type":"video","id":"dQw4w9WgXcQ","availability":"{availability}","is_live":false}}'
+  printf '%s\n' '{{"_type":"video","id":"dQw4w9WgXcQ","availability":{availability},"is_live":false}}'
   exit 0 ;;
 esac
 stage=''
@@ -238,7 +238,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.m4a"
         let cookies = root.path().join("cookies.txt");
         fs::write(&cookies, "# Netscape HTTP Cookie File\n").unwrap();
         let mut tools = TranscriptionAudioTools {
-            yt_dlp: Some(bot_check_yt_dlp(root.path(), "public")),
+            yt_dlp: Some(bot_check_yt_dlp(root.path(), r#""public""#)),
             js_runtime: Vec::new(),
             youtube_cookies: None,
         };
@@ -258,21 +258,27 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.m4a"
     }
 
     #[test]
-    fn cookies_do_not_open_a_private_video_for_upload() {
+    fn cookies_do_not_open_a_private_or_unknown_video_for_upload() {
+        for availability in [r#""private""#, r#""subscriber_only""#, "null"] {
+            cookies_refuse(availability);
+        }
+    }
+
+    fn cookies_refuse(availability: &str) {
         let root = TempDir::new().unwrap();
         let staging = root.path().join("staging");
         fs::create_dir(&staging).unwrap();
         let cookies = root.path().join("cookies.txt");
         fs::write(&cookies, "# Netscape HTTP Cookie File\n").unwrap();
         let tools = TranscriptionAudioTools {
-            yt_dlp: Some(bot_check_yt_dlp(root.path(), "private")),
+            yt_dlp: Some(bot_check_yt_dlp(root.path(), availability)),
             js_runtime: Vec::new(),
             youtube_cookies: Some(ExternalCookies::File(cookies)),
         };
-        assert!(
-            tools
-                .fetch(PAGE, &staging, &AtomicBool::new(false))
-                .is_err()
+        assert_eq!(
+            tools.fetch(PAGE, &staging, &AtomicBool::new(false)),
+            Err(FAILED),
+            "{availability}"
         );
         assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
     }

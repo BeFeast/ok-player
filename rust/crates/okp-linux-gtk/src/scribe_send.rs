@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use okp_core::scribe_route::{ScribeRoute, server_origin};
-use okp_core::subtitle_services::SubtitleServices;
+use okp_core::subtitle_services::{CANCELED, SubtitleServices};
 use okp_core::youtube_access::YoutubeVideo;
 use okp_session::transcription_audio::TranscriptionAudioTools;
 use serde_json::{Value, json};
@@ -35,9 +35,31 @@ impl ScribeSendRuntime {
     /// A private session sends nothing: stop a fetch or an unfinished upload.
     pub(crate) fn stop(&self) {
         if let Some(dialog) = &self.dialog {
-            dialog.cancel.store(true, Ordering::Release);
+            dialog.cancel_sending();
         }
     }
+}
+
+/// On window close: stop the fetch or upload and remove the temporary files. The worker
+/// comes back once the running request has let go of the audio.
+pub(crate) fn shutdown_scribe_send(
+    state: &Rc<RefCell<PlayerState>>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let runtime = std::mem::take(&mut state.borrow_mut().scribe_send);
+    drop(runtime.subtitles);
+    let dialog = runtime.dialog?;
+    dialog.cancel_sending();
+    let services = Arc::clone(&dialog.services);
+    std::thread::Builder::new()
+        .name("okp-scribe-shutdown".to_owned())
+        .spawn(move || {
+            // The lock is free only after the running request ended.
+            services
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .request(br#"{"action":"discard","youtube":true,"private":true}"#);
+        })
+        .ok()
 }
 
 /// The page of the playing video, if it is one public YouTube video.
@@ -51,7 +73,10 @@ struct ScribeSendDialog {
     page: String,
     duration: f64,
     services: Arc<Mutex<SubtitleServices>>,
+    /// Stops the request that runs now. The core clears it when it prepares an upload.
     cancel: Arc<AtomicBool>,
+    /// This attempt was canceled; only the next Send clears it.
+    canceled: Cell<bool>,
     config_dir: Option<PathBuf>,
     connection: gtk::Box,
     server: gtk::Entry,
@@ -82,6 +107,18 @@ struct Access {
 }
 
 impl ScribeSendDialog {
+    fn cancel_sending(&self) {
+        self.canceled.set(true);
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    fn check_canceled(&self) -> Result<(), String> {
+        if self.canceled.get() {
+            return Err(CANCELED.to_owned());
+        }
+        Ok(())
+    }
+
     fn busy(&self) -> bool {
         self.sending.get() || self.watching.get()
     }
@@ -213,14 +250,19 @@ pub(crate) fn open_scribe_send(
         return;
     }
 
-    let (title, duration, tools, config_dir) = {
+    let duration = state
+        .borrow()
+        .mpv
+        .as_ref()
+        .and_then(|mpv| mpv.observed_playback_state().duration)
+        .filter(|duration| duration.is_finite() && *duration > 0.0);
+    let Some(duration) = duration else {
+        status_toast.show("This video is still opening. Try again in a moment.");
+        return;
+    };
+
+    let (title, tools, config_dir) = {
         let player = state.borrow();
-        let duration = player
-            .mpv
-            .as_ref()
-            .and_then(|mpv| mpv.observed_playback_state().duration)
-            .filter(|duration| duration.is_finite())
-            .unwrap_or_default();
         let tools = TranscriptionAudioTools {
             yt_dlp: player
                 .url_resolver
@@ -235,7 +277,7 @@ pub(crate) fn open_scribe_send(
             .parent()
             .filter(|directory| !directory.as_os_str().is_empty())
             .map(Path::to_path_buf);
-        (current_media_title(&player), duration, tools, config_dir)
+        (current_media_title(&player), tools, config_dir)
     };
     let audio = Box::new(move |page: &str, staging: &Path, cancel: &AtomicBool| {
         tools.fetch(page, staging, cancel)
@@ -246,8 +288,16 @@ pub(crate) fn open_scribe_send(
     };
 
     let dialog = build(parent, page, &title, duration, services, config_dir);
-    state.borrow_mut().scribe_send.dialog = Some(Rc::clone(&dialog));
-    connect(&dialog, state, status_toast);
+    show(&dialog, state, status_toast);
+}
+
+fn show(
+    dialog: &Rc<ScribeSendDialog>,
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &Rc<StatusToast>,
+) {
+    state.borrow_mut().scribe_send.dialog = Some(Rc::clone(dialog));
+    connect(dialog, state, status_toast);
     dialog.sync();
     dialog.window.present();
     if dialog.server.text().is_empty() {
@@ -293,11 +343,10 @@ fn build(
     window.set_child(Some(&content));
 
     content.append(&command_dialog_title("Send to Scribe"));
-    let video = gtk::Label::new(Some(&if duration > 0.0 {
-        format!("{title} · {}", time_code::format_clock(duration))
-    } else {
-        title.to_owned()
-    }));
+    let video = gtk::Label::new(Some(&format!(
+        "{title} · {}",
+        time_code::format_clock(duration)
+    )));
     video.set_xalign(0.0);
     video.set_ellipsize(pango::EllipsizeMode::End);
     video.set_max_width_chars(58);
@@ -377,6 +426,7 @@ fn build(
         duration,
         services: Arc::new(Mutex::new(services)),
         cancel,
+        canceled: Cell::new(false),
         config_dir,
         connection,
         server,
@@ -419,13 +469,14 @@ fn connect(
         if dialog.busy() {
             return;
         }
+        dialog.canceled.set(false);
         dialog.sending.set(true);
         dialog.banner.set_visible(false);
         dialog.step("Checking the video…");
         let toast = Rc::clone(&send_toast);
         glib::spawn_future_local(async move {
             let result = send(&dialog, &state).await;
-            let canceled = dialog.cancel.load(Ordering::Acquire);
+            let canceled = dialog.canceled.get();
             dialog.sending.set(false);
             dialog.watching.set(false);
             if let Err(message) = result {
@@ -449,7 +500,7 @@ fn connect(
     let stopping = Rc::downgrade(dialog);
     dialog.stop.connect_clicked(move |_| {
         if let Some(dialog) = stopping.upgrade() {
-            dialog.cancel.store(true, Ordering::Release);
+            dialog.cancel_sending();
             dialog.step("Canceling…");
         }
     });
@@ -495,9 +546,11 @@ fn connect(
         glib::Propagation::Stop
     });
 
-    let destroyed = Arc::clone(&dialog.cancel);
+    let destroyed = Rc::downgrade(dialog);
     dialog.window.connect_destroy(move |_| {
-        destroyed.store(true, Ordering::Release);
+        if let Some(dialog) = destroyed.upgrade() {
+            dialog.cancel_sending();
+        }
     });
 
     let keys = gtk::EventControllerKey::new();
@@ -522,7 +575,7 @@ fn close(state: &Rc<RefCell<PlayerState>>, dialog: &Rc<ScribeSendDialog>) {
 /// Fetch the audio, upload it and follow the job until Scribe has the transcript.
 async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Result<(), String> {
     let access = dialog.access().await;
-    // Preparing also clears the cancel flag of an earlier attempt.
+    dialog.check_canceled()?;
     let ready = dialog
         .request(
             is_private(state),
@@ -532,6 +585,8 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
             ),
         )
         .await?;
+    // Preparing clears the core's cancel flag, so a Cancel up to here counts only now.
+    dialog.check_canceled()?;
     let origin = ready["origin"].as_str().unwrap_or_default().to_owned();
 
     dialog.step("Fetching the audio of this video…");
@@ -578,7 +633,7 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
         }
         dialog.step(&format!("Scribe job {id}: {status}…"));
         glib::timeout_future(JOB_POLL).await;
-        if dialog.cancel.load(Ordering::Acquire) || is_private(state) {
+        if dialog.canceled.get() || is_private(state) {
             return Ok(());
         }
         // A dropped connection does not end the job; ask again on the next turn.
@@ -629,6 +684,11 @@ async fn load_subtitles(
         return Err(CHANGED.to_owned());
     }
     if !load_subtitle_path(state, path.to_path_buf()) {
+        // The player keeps a refused file for later, and this one is about to go.
+        state
+            .borrow_mut()
+            .pending_subtitles
+            .retain(|pending| pending != path.as_os_str());
         return Err("The player could not add the subtitles. Try again.".to_owned());
     }
     state.borrow_mut().scribe_send.subtitles.push(path);
@@ -674,6 +734,30 @@ mod tests {
             .expect("the Scribe row")
     }
 
+    /// A window for the playing video whose audio comes from `audio`, not from YouTube.
+    fn open_window(
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        server: &str,
+        audio: okp_core::subtitle_services::TranscriptionAudio,
+    ) -> Rc<ScribeSendDialog> {
+        let page = current_youtube_page(&state.borrow()).unwrap();
+        let services = SubtitleServices::for_youtube(&page, "A talk", audio).unwrap();
+        let dialog = build(parent, page, "A talk", 19.0, services, None);
+        show(&dialog, state, &Rc::new(StatusToast::new()));
+        dialog.server.set_text(server);
+        dialog
+    }
+
+    fn run_until(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "the send did not settle");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
     fn the_subtitles_row_opens_one_window_and_a_private_session_stops_it() {
@@ -685,7 +769,11 @@ mod tests {
             let row = scribe_row(&parent, &state);
             assert!(row.is_sensitive());
             row.emit_clicked();
-            let dialog = state.borrow().scribe_send.dialog.clone().expect("window");
+            assert!(
+                state.borrow().scribe_send.dialog.is_none(),
+                "the length of the video is not known yet"
+            );
+            let dialog = open_window(&parent, &state, "", Box::new(|_, _, _| Err("unused")));
             row.emit_clicked();
             let again = state.borrow().scribe_send.dialog.clone().expect("window");
             assert!(Rc::ptr_eq(&dialog, &again));
@@ -703,6 +791,97 @@ mod tests {
             dialog.sending.set(false);
             dialog.window.close();
             assert!(state.borrow().scribe_send.dialog.is_none());
+            parent.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_cancel_while_the_video_is_checked_never_reaches_the_audio() {
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let fetched = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&fetched);
+            // A literal private address: no name lookup, and preparing is offline.
+            let dialog = open_window(
+                &parent,
+                &state,
+                "https://10.1.2.3",
+                Box::new(move |_, _, _| {
+                    seen.store(true, Ordering::Release);
+                    Err("fetched")
+                }),
+            );
+
+            let stops: [&dyn Fn(); 2] = [&|| dialog.stop.emit_clicked(), &|| {
+                set_private_session(&mut state.borrow_mut(), true);
+                set_private_session(&mut state.borrow_mut(), false);
+            }];
+            for stop in stops {
+                dialog.send.emit_clicked();
+                assert!(dialog.stop.is_visible());
+                stop();
+                run_until(|| !dialog.sending.get());
+                assert!(!fetched.load(Ordering::Acquire));
+                assert_eq!(dialog.banner_title.text(), "Not sent");
+            }
+
+            // The next attempt starts clean: its own error, not the old cancel.
+            dialog.server.set_text("http://10.1.2.3");
+            dialog.send.emit_clicked();
+            run_until(|| !dialog.sending.get());
+            assert_eq!(dialog.banner_title.text(), "This video was not sent");
+            assert!(dialog.banner_detail.text().contains("HTTPS origin"));
+
+            dialog.server.set_text("https://10.1.2.3");
+            dialog.send.emit_clicked();
+            run_until(|| !dialog.sending.get());
+            assert!(fetched.load(Ordering::Acquire));
+            dialog.window.close();
+            parent.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn quitting_during_the_fetch_leaves_no_audio_or_subtitle_files() {
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let staged = Arc::new(Mutex::new(None::<PathBuf>));
+            let seen = Arc::clone(&staged);
+            let dialog = open_window(
+                &parent,
+                &state,
+                "https://10.1.2.3",
+                Box::new(move |_, staging, cancel| {
+                    let audio = staging.join("audio.m4a");
+                    std::fs::write(&audio, b"aac").map_err(|_| "write")?;
+                    *seen.lock().unwrap() = Some(audio);
+                    while !cancel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(CANCELED)
+                }),
+            );
+            let subtitles = tempfile::Builder::new()
+                .suffix(".srt")
+                .tempfile()
+                .unwrap()
+                .into_temp_path();
+            let subtitle_file = subtitles.to_path_buf();
+            state.borrow_mut().scribe_send.subtitles.push(subtitles);
+            dialog.send.emit_clicked();
+            run_until(|| staged.lock().unwrap().is_some());
+
+            shutdown_scribe_send(&state).unwrap().join().unwrap();
+            let audio = staged.lock().unwrap().clone().unwrap();
+            assert!(!audio.exists());
+            assert!(!subtitle_file.exists());
+            dialog.window.destroy();
             parent.close();
         });
     }

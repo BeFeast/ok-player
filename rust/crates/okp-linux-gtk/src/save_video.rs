@@ -504,7 +504,7 @@ pub(crate) fn finish_after_save_shutdown(
         } else {
             // A blocked kernel operation cannot be cancelled safely in-process.
             // App exit stays bounded; crash/forced-exit cleanup is best effort.
-            eprintln!("Save copy did not stop within its shutdown grace period");
+            eprintln!("Background file work did not stop within its shutdown grace period");
             drop(worker.take());
         }
         if let Some(finish) = finish.take() {

@@ -822,7 +822,11 @@ fn run_yt_dlp_download_inner(
     let disallowed_availability = if is_replay {
         !is_allowed_replay_availability(is_youtube, probe.availability.as_deref())
     } else {
+        // Without cookies whatever answers is open to anyone. With them the account may
+        // have opened a members-only video, so an unknown availability is not public.
+        let signed_in = !cookie_args.is_empty() && access.ends_with(cookie_args);
         is_disallowed_user_save_availability(probe.availability.as_deref())
+            || (signed_in && probe.availability.is_none())
     };
     if disallowed_availability {
         if is_replay {
