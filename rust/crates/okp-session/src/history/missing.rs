@@ -335,7 +335,7 @@ mod tests {
     fn a_volume_is_named_by_its_mount_folder() {
         let places = Places::of_this_system();
         let mount = |path| places.mount_folder(Path::new(path));
-        assert_eq!(mount("/Volumes/Odin/a/b.mkv"), Some("/Volumes/Odin".into()));
+        assert_eq!(mount("/Volumes/Disk/a/b.mkv"), Some("/Volumes/Disk".into()));
         assert_eq!(
             mount("/run/media/me/USB/b.mkv"),
             Some("/run/media/me/USB".into())
