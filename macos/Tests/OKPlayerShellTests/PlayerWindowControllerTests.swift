@@ -454,6 +454,18 @@ final class PlayerWindowControllerTests: XCTestCase {
         try checkBackgroundDrag(bar, x: bar.bounds.midX)
     }
 
+    func testTrafficLightsSitInTheTopRowAndKeepTheirClicks() throws {
+        let browser = BrowserLayout()
+        browser.install(in: try XCTUnwrap(window.contentView), video: video, full: [])
+        controller.setLibraryVisible(true)
+        browser.tabs.superview?.layoutSubtreeIfNeeded()
+        for light in controller.trafficLights {
+            let center = light.convert(NSPoint(x: light.bounds.midX, y: light.bounds.midY), to: nil)
+            XCTAssertEqual(window.frame.height - center.y, BrowserToolbar.height / 2, accuracy: 1)
+            XCTAssertFalse(controller.isDraggableBackground(at: center))
+        }
+    }
+
     @MainActor func testJellyfinMarginInsideScrollViewMovesTheWindowWhileBrowsing() throws {
         let root = try XCTUnwrap(window.contentView)
         let page = FirstClickHostingView(rootView: JellyfinView(library: JellyfinLibrary(), close: {},
