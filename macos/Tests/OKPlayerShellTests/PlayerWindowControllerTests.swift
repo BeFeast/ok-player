@@ -374,7 +374,7 @@ final class PlayerWindowControllerTests: XCTestCase {
 
     /// Press at `start`, drag through `path` (screen offsets in points) and release.
     private func drag(from start: NSPoint, through path: [CGVector], dispatchThroughWindow: Bool = false,
-                      clickCount: Int = 1) throws {
+                      to target: NSView? = nil, clickCount: Int = 1) throws {
         let screenStart = window.convertPoint(toScreen: start)
         func event(_ type: NSEvent.EventType, _ offset: CGVector) throws -> NSEvent {
             let screen = CGPoint(x: screenStart.x + offset.dx, y: screenStart.y + offset.dy)
@@ -389,9 +389,10 @@ final class PlayerWindowControllerTests: XCTestCase {
             for offset in path { window.sendEvent(try event(.leftMouseDragged, offset)) }
             window.sendEvent(try event(.leftMouseUp, path.last ?? .zero))
         } else {
-            video.mouseDown(with: down)
-            for offset in path { video.mouseDragged(with: try event(.leftMouseDragged, offset)) }
-            video.mouseUp(with: try event(.leftMouseUp, path.last ?? .zero))
+            let view: NSView = target ?? video
+            view.mouseDown(with: down)
+            for offset in path { view.mouseDragged(with: try event(.leftMouseDragged, offset)) }
+            view.mouseUp(with: try event(.leftMouseUp, path.last ?? .zero))
         }
     }
 
@@ -464,10 +465,13 @@ final class PlayerWindowControllerTests: XCTestCase {
         window.setFrameOrigin(NSPoint(x: 100, y: 100))
         let before = window.frame
         let middle = picture.convert(NSPoint(x: picture.bounds.midX, y: picture.bounds.midY), to: nil)
-        try drag(from: middle, through: [CGVector(dx: 10, dy: -8), CGVector(dx: 30, dy: -20)], dispatchThroughWindow: true)
+        // AppKit routes no mouse events to the views of a window that was never shown.
+        XCTAssertFalse(controller.isDraggableBackground(at: middle))
+        XCTAssertTrue(root.hitTest(try XCTUnwrap(root.superview).convert(middle, from: nil)) === picture)
+        try drag(from: middle, through: [CGVector(dx: 10, dy: -8), CGVector(dx: 30, dy: -20)], to: picture)
         XCTAssertEqual(window.frame, before.offsetBy(dx: 30, dy: -20))
         XCTAssertEqual(opened, 0)
-        try drag(from: middle, through: [CGVector(dx: 2, dy: 1)], dispatchThroughWindow: true)
+        try drag(from: middle, through: [CGVector(dx: 2, dy: 1)], to: picture)
         XCTAssertEqual(opened, 1)
     }
 
