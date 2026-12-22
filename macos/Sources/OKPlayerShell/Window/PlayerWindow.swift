@@ -172,8 +172,6 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     let window: PlayerWindow
     let titleChrome = TitleChrome()
     private let resizeHighlight = WindowResizeHighlight()
-    let pinButton = NSButton()
-    private let pinAccessory = NSTitlebarAccessoryViewController()
     private(set) var isPinned = false
     private var idleFrame: CGRect?
     private var normalFrame: CGRect?
@@ -189,7 +187,11 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     var canChangePresentation: Bool {
         !fullscreenTransition && !window.isInFullscreen && !window.isBrowsingLibrary && window.attachedSheet == nil
     }
-    /// The menu and header expose the same player window preference.
+    /// The window has entered or left fullscreen, where the system owns the lights.
+    var onLightsMoved: ((_ fullscreen: Bool) -> Void)?
+    private var nativeLights: (origins: [CGFloat], height: CGFloat)?
+    private var placingLights = false
+    /// The menu bar and the top row expose the same player window preference.
     var onPinChanged: ((Bool) -> Void)?
     var dismissTransient: (() -> Bool)?
     /// Optional work area supplied by hosted verification.
@@ -250,24 +252,21 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.titlebarSeparatorStyle = .none
-        let accessoryView = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: 24))
-        pinButton.frame = accessoryView.bounds.insetBy(dx: 5, dy: 1)
-        pinButton.isBordered = false
-        pinButton.setButtonType(.onOff)
-        pinButton.target = self
-        pinButton.action = #selector(togglePin)
-        accessoryView.addSubview(pinButton)
-        titleChrome.pinButton = pinButton
         titleChrome.trafficLights = { [weak self] in self?.trafficLights ?? [] }
-        pinAccessory.view = accessoryView
-        pinAccessory.layoutAttribute = .right
-        window.addTitlebarAccessoryViewController(pinAccessory)
         updatePin()
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.onCommand = { [weak self] command in self?.perform(command) ?? false }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(lightVariantChanged),
                            name: .okPlayerLightVariantChanged, object: nil)
+        if let close = window.standardWindowButton(.closeButton) {
+            close.postsFrameChangedNotifications = true
+            center.addObserver(self, selector: #selector(placeTrafficLights),
+                               name: NSView.frameDidChangeNotification, object: close)
+        }
+        for name in [NSWindow.didResizeNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            center.addObserver(self, selector: #selector(placeTrafficLights), name: name, object: window)
+        }
         center.addObserver(self, selector: #selector(willEnterFullScreen(_:)),
                            name: NSWindow.willEnterFullScreenNotification, object: window)
         center.addObserver(self, selector: #selector(didEnterFullScreen(_:)),
@@ -319,11 +318,14 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     /// background, and one that started on a control stays with that control.
     func isDraggableBackground(at point: NSPoint) -> Bool {
         guard let root = dragRoot, let host = root.superview,
-              window.contentLayoutRect.contains(point),
               root.bounds.insetBy(dx: WindowEdges.grab, dy: WindowEdges.grab).contains(root.convert(point, from: nil)),
               let hit = root.hitTest(host.convert(point, from: nil)) else { return false }
+        // The top row reaches into AppKit's title bar. Its free space drags the
+        // window; every other view there leaves the press to AppKit.
+        if hit is WindowDragBackground.Surface { return true }
+        guard window.contentLayoutRect.contains(point) else { return false }
         if hit === root || (hit === videoArea && !(hit is VideoView)) { return true }
-        return hit is WindowDragBackground.Surface || WelcomeFirstRun.isPassiveBackground(hit)
+        return WelcomeFirstRun.isPassiveBackground(hit)
     }
 
     private func resizeEdges(at point: CGPoint) -> WindowEdges {
@@ -331,7 +333,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
               let root = dragRoot, let host = root.superview else { return [] }
         let edges = WindowEdges.at(point, in: CGRect(origin: .zero, size: window.frame.size))
         guard !edges.isEmpty else { return [] }
-        for button in trafficLights + [pinButton] where !button.isHiddenOrHasHiddenAncestor {
+        for button in trafficLights where !button.isHiddenOrHasHiddenAncestor {
             if button.window === window && button.bounds.contains(button.convert(point, from: nil)) { return [] }
         }
         var hit = root.hitTest(host.convert(point, from: nil))
@@ -365,6 +367,10 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
                 return true
             }
             guard canDragWindow, isDraggableBackground(at: point) else { return false }
+            if event.clickCount == 2, point.y > window.frame.height - BrowserToolbar.height {
+                titleBarDoubleClick()
+                return true
+            }
             window.makeKey()
             backgroundDrag = WindowDrag(start: start, frame: window.frame)
         case .leftMouseDragged:
@@ -497,7 +503,6 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         let overVideo = snapshot.video != nil
         if titleChrome.overVideo != overVideo {
             titleChrome.overVideo = overVideo
-            updatePin()
         }
         let hasMedia = snapshot.source != nil
         if chrome.hasMedia != hasMedia {
@@ -562,15 +567,6 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     private func updatePin() {
         let level: NSWindow.Level = window.isMiniPlayer || (isPinned && canTogglePin) ? .floating : .normal
         if applyFloatingLevel, window.level != level { window.level = level }
-        pinButton.state = isPinned ? .on : .off
-        let label = isPinned ? "Disable Always on Top" : "Always on Top"
-        pinButton.toolTip = label
-        pinButton.setAccessibilityLabel(label)
-        pinButton.image = NSImage(systemSymbolName: isPinned ? "pin.fill" : "pin", accessibilityDescription: label)
-        let overVideo = titleChrome.overVideo && !window.isBrowsingLibrary
-        pinButton.contentTintColor = isPinned
-            ? (overVideo ? PaletteRole.link.overVideo : PaletteRole.link.color)
-            : (overVideo ? PaletteRole.onAccent.overVideo : NSColor.labelColor)
     }
 
     /// The frame size a resize towards `frameSize` settles on: while video
@@ -725,9 +721,46 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             .compactMap { window.standardWindowButton($0) }
     }
 
+    /// Centre the lights in the top row. AppKit lays them out for its own
+    /// 28-point title bar and does so again on a resize, a title change or a
+    /// new key window, so this also runs whenever the close button moves.
+    @objc private func placeTrafficLights() {
+        let lights = trafficLights
+        guard !placingLights, lights.count == 3, let bar = lights[0].superview, let container = bar.superview,
+              let frame = container.superview else { return }
+        placingLights = true
+        defer { placingLights = false }
+        let standard = !chrome.fullscreen && !fullscreenTransition && !window.isInFullscreen
+            && !window.isMiniPlayer && !window.isCompactMusic
+        if nativeLights == nil {
+            guard standard else { return }
+            nativeLights = (lights.map(\.frame.minX), container.frame.height)
+        }
+        guard let native = nativeLights, !chrome.fullscreen, !fullscreenTransition, !window.isInFullscreen else { return }
+        let height = standard ? BrowserToolbar.height : native.height
+        let target = NSRect(x: 0, y: frame.isFlipped ? 0 : frame.bounds.height - height, width: frame.bounds.width, height: height)
+        if container.frame != target { container.frame = target }
+        if bar.frame != container.bounds { bar.frame = container.bounds }
+        for (button, x) in zip(lights, native.origins) {
+            let origin = NSPoint(x: x + (standard ? 20 - native.origins[0] : 0),
+                                 y: ((bar.bounds.height - button.frame.height) / 2).rounded())
+            if button.frame.origin != origin { button.setFrameOrigin(origin) }
+        }
+        titleChrome.needsLayout = true
+    }
+
+    /// The free space of the top row stands in for the title bar.
+    private func titleBarDoubleClick() {
+        switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+        case "Minimize": window.performMiniaturize(nil)
+        case "None": break
+        default: window.performZoom(nil)
+        }
+    }
+
     /// The full-width band occupied by the floating title row, in video coordinates.
     func titleBand(in video: NSView) -> CGRect {
-        let controls = trafficLights.map { $0 as NSView } + [pinButton, titleChrome.label]
+        let controls = trafficLights
         let bottom = controls.filter { !$0.bounds.isEmpty }
             .map { $0.convert($0.bounds, to: video).minY }.min() ?? video.bounds.maxY
         let nativeBottom = video.convert(window.contentLayoutRect, from: nil).maxY
@@ -751,7 +784,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         updateSecondarySubtitleClearance()
     }
 
-    /// Show or hide the traffic lights, title and pin. Hidden ones are
+    /// Show or hide the traffic lights and title. Hidden ones are
     /// `isHidden`, not only transparent: a transparent button still takes clicks.
     private func applyChrome(animated: Bool) {
         chromeChanges += 1
@@ -759,16 +792,14 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         let hideChrome = chrome.fullscreen || window.isMiniPlayer || window.isCompactMusic
         if hideChrome { resizeHighlight.clear() }
         updatePin()
-        pinAccessory.isHidden = hideChrome
-        titleChrome.label.isHidden = window.isBrowsingLibrary || chrome.hasMedia
         let showLights = window.isBrowsingLibrary || window.isCompactMusic || chrome.trafficLightsVisible
         let showTitle = !hideChrome && (window.isBrowsingLibrary || chrome.titleChromeVisible)
         let lights = trafficLights
         titleChrome.needsLayout = true
         let views: [(NSView, Bool)] = lights.map { ($0 as NSView, showLights) }
-            + [(pinButton, showTitle), (titleChrome, showTitle)]
-        if !showTitle, window.firstResponder === pinButton { window.makeFirstResponder(videoArea) }
-        pinButton.isEnabled = showTitle && canTogglePin
+            + [(titleChrome, showTitle)]
+        placeTrafficLights()
+        onLightsMoved?(chrome.fullscreen)
         for (view, show) in views where show { view.isHidden = false }
         guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             for (view, show) in views {

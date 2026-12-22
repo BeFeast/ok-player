@@ -47,12 +47,8 @@ struct WelcomeView: View {
     private static let compactThumbnail = CGSize(width: 128, height: 72)
     var body: some View {
         GeometryReader { area in
-            HStack(spacing: 0) {
-                if let chrome, riviera, let width = StudioSidebar.width(for: area.size.width) {
-                    StudioSidebar(chrome: chrome, azure: azure).frame(width: width)
-                }
-                welcome(inlineFooter: themed && area.size.width >= 800 && area.size.height >= 450)
-            }
+            welcome(inlineFooter: themed && area.size.width >= 800
+                    && area.size.height - BrowserToolbar.height >= 450)
         }
         .coordinateSpace(name: "history-surface")
         .onPreferenceChange(HistoryBoundsKey.self, perform: onBounds)
@@ -63,13 +59,15 @@ struct WelcomeView: View {
             GeometryReader { viewport in
                 let width = max(0, viewport.size.width - 48)
                 let narrow = width < 540
-                let compact = viewport.size.height < (narrow ? 390 : 350)
+                let height = viewport.size.height - BrowserToolbar.height
+                let compact = height < (narrow ? 390 : 350)
+                let hero = themed && !model.showAll && !compact && !model.entries.isEmpty
                 VStack(spacing: 0) {
                     if model.showAll {
                         heading(compact: compact).padding(.horizontal, 24)
                         collection.padding(.horizontal, 24).padding(.vertical, 12)
                     } else if compact {
-                        let limit = max(80, viewport.size.height - (narrow ? 130 : 104))
+                        let limit = max(80, height - (narrow ? 130 : 104))
                         VStack(spacing: 8) {
                             heading(compact: true)
                             compactShelf(width: min(width, max(432, limit * 4.5)), heightLimit: limit)
@@ -77,7 +75,7 @@ struct WelcomeView: View {
                         .frame(width: min(width, max(432, limit * 4.5)))
                         .frame(maxHeight: .infinity)
                     } else if let latest = model.entries.first {
-                        home(latest, size: viewport.size)
+                        home(latest, size: CGSize(width: viewport.size.width, height: height))
                     }
                     if !inlineFooter {
                         actions(narrow: narrow, compact: compact)
@@ -85,7 +83,9 @@ struct WelcomeView: View {
                             .padding(.vertical, compact ? 6 : 10)
                     }
                 }
+                .padding(.top, hero ? 0 : BrowserToolbar.height)
                 .frame(width: viewport.size.width, height: viewport.size.height)
+                .onChange(of: hero, initial: true) { _, shown in chrome?.heroShown = shown }
                 .historyBounds("drop-target")
                 .overlay {
                     if model.dragActive {
@@ -117,14 +117,22 @@ struct WelcomeView: View {
     private func home(_ latest: HistoryEntry, size: CGSize) -> some View {
         let inset = min(56, max(20, size.width * 0.04))
         let width = max(0, size.width - 2 * inset)
+        // The themed artwork continues behind the top row.
         let height = themed
-            ? min(500, max(226, min(size.width * 0.43, size.height * 0.56)))
+            ? BrowserToolbar.height + min(500, max(226, min(size.width * 0.43, size.height * 0.56)))
             : min(404, max(218, min(size.width * 0.34, size.height * 0.54)))
         let remote = latest.remoteId.flatMap { posters.library?.remoteViewing($0) }
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 hero(latest, remote: remote, width: size.width, height: height, inset: inset)
                     .id(latest.id)
+                    .background {
+                        GeometryReader { place in
+                            Color.clear.onChange(of: place.frame(in: .named("history-surface")).minY < -4, initial: true) {
+                                chrome?.heroScrolled = $1
+                            }
+                        }
+                    }
                 if let preview = latest.previewFrom {
                     choices(latest, preview).padding(.horizontal, inset)
                 }
@@ -181,6 +189,9 @@ struct WelcomeView: View {
             } else {
                 lightWash(width: width).overlay { fade }
             }
+            // The tabs of the top row are drawn over the artwork.
+            LinearGradient(colors: [paper.opacity(0.78), paper.opacity(0)], startPoint: .top, endPoint: .bottom)
+                .frame(height: 88).frame(maxHeight: .infinity, alignment: .top)
         } else if themed {
             LinearGradient(stops: [
                 .init(color: Riviera.canvas, location: 0),

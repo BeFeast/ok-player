@@ -256,7 +256,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.upNext.hide()
             return true
         }
-        behaviour.onPinChanged = { [weak self] pinned in self?.pinItem.state = pinned ? .on : .off }
+        behaviour.onPinChanged = { [weak self] pinned in
+            self?.pinItem.state = pinned ? .on : .off
+            self?.browser.chrome.pinned = pinned
+        }
+        behaviour.onLightsMoved = { [weak self] fullscreen in
+            guard let chrome = self?.browser.chrome, chrome.fullscreen != fullscreen else { return }
+            chrome.fullscreen = fullscreen
+        }
         tracks.install(in: osc, over: root)
         osc.onChapters = { [weak self] in self?.upNext.toggle(.chapters) }
         osc.onQueue = { [weak self] in self?.upNext.toggle(.upNext) }

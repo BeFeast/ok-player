@@ -97,24 +97,13 @@ extension VerifyRun {
     }
 
     private func chooseSource(_ destination: BrowserDestination, window: NSWindow) async throws {
-        func findButton(in view: NSView?) -> BrowserSourceButton? {
-            guard let view, !view.isHidden else { return nil }
-            if let button = view as? BrowserSourceButton { return button }
-            for child in view.subviews {
-                if let button = findButton(in: child) { return button }
-            }
-            return nil
+        guard app.browser.tabs?.window === window, app.browser.tabs?.isHidden == false,
+              app.browser.chrome.librarySources.contains(destination) || [.home, .history].contains(destination) else {
+            throw VerifyError("Missing source " + destination.rawValue)
         }
-        try await wait("mounted source menu") {
-            findButton(in: self.app.browser.tabs)?.window === window
-        }
-        guard let button = findButton(in: app.browser.tabs), !button.visibleRect.isEmpty,
-              let menu = button.menu,
-              let item = menu.items.first(where: { $0.representedObject as? BrowserDestination == destination }),
-              item.isEnabled else { throw VerifyError("Missing source menu item " + destination.rawValue) }
-        menu.performActionForItem(at: menu.index(of: item))
-        try await wait("menu opened " + destination.rawValue) {
-            self.app.browser.chrome.destination == destination && button.item(at: 0)?.title == destination.rawValue
+        app.browser.chrome.navigate(to: destination)
+        try await wait("row opened " + destination.rawValue) {
+            self.app.browser.chrome.destination == destination
         }
     }
 }

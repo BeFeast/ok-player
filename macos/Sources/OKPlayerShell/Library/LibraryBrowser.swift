@@ -179,6 +179,8 @@ struct LibrarySearch: View {
     let posters: HistoryPosters
     let select: (JellyfinTitle) -> Void
     let local: (LocalCatalogItem) -> Void
+    var opensLink: (String) -> Bool = { _ in false }
+    var openLink: (String) -> Void = { _ in }
 
     @State private var results: [JellyfinTitle] = []
     private var cards: [LibrarySearchCard] {
@@ -199,13 +201,18 @@ struct LibrarySearch: View {
                     .buttonStyle(.plain).keyboardShortcut("f", modifiers: .command)
                     .accessibilityLabel("Focus search")
                 HistorySearchField(text: Binding(get: { chrome.searchText }, set: { chrome.searchText = $0 }),
-                                   placeholder: chrome.isPrivate ? "Search Library" : "Search History and Library",
+                                   placeholder: chrome.isPrivate ? "Search Library or paste a link" : "Search History and Library, or paste a link",
                                    onCreate: { chrome.searchField = $0 })
                     .frame(maxWidth: .infinity).frame(height: 18)
                 Button(action: chrome.dismissSearch) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
             }
             Divider()
-            if !chrome.searchText.isEmpty {
+            let link = chrome.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if link.contains("://"), opensLink(link) {
+                result("Open link", link, "link") { openLink(link) }
+                    .keyboardShortcut(.defaultAction)
+                Spacer()
+            } else if !chrome.searchText.isEmpty {
                 let matches = cards
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
@@ -223,7 +230,7 @@ struct LibrarySearch: View {
                 }
             } else {
                 Text(chrome.isPrivate ? "Private session · Only library titles are visible." :
-                     "Search by title, source or day. Try “yesterday” or “YouTube”.")
+                     "Search by title, source or day, or paste a link. Try “yesterday” or “YouTube”.")
                     .font(.callout).foregroundStyle(.secondary)
                 Spacer()
             }
@@ -351,6 +358,15 @@ extension PlayerApp {
                 browser.chrome.local = true
                 browse(.library)
                 localCatalog.select(item)
+            }, opensLink: { [weak self] text in
+                switch self?.planOpenURL(text) {
+                case .playDirect, .playResolved, .toolingMissing: true
+                default: false
+                }
+            }, openLink: { [weak self] text in
+                guard let self else { return }
+                browser.chrome.dismissSearch()
+                openURLText(text)
             }))
     }
 }
