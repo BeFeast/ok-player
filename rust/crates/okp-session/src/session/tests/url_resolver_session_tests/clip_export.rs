@@ -242,7 +242,7 @@ fn run(ffmpeg: &Path, args: &[&str]) -> Vec<u8> {
 }
 
 /// One small grey picture of `file` at `seconds`.
-fn picture(ffmpeg: &Path, file: &Path, seconds: &str) -> Vec<u8> {
+fn picture_at(ffmpeg: &Path, file: &Path, seconds: &str) -> Vec<u8> {
     let frame = run(
         ffmpeg,
         &[
@@ -336,10 +336,10 @@ fn a_clip_of_a_page_with_separate_audio_starts_at_the_chosen_frame() {
     assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
     assert!((job.actual_duration_seconds.unwrap() - 3.0).abs() < 0.2);
 
-    let first = picture(&ffmpeg, &clip, "0");
-    let chosen = difference(&first, &picture(&ffmpeg, &video, "6.5"));
+    let first = picture_at(&ffmpeg, &clip, "0");
+    let chosen = difference(&first, &picture_at(&ffmpeg, &video, "6.5"));
     for other in ["4", "6", "7"] {
-        let other_frame = difference(&first, &picture(&ffmpeg, &video, other));
+        let other_frame = difference(&first, &picture_at(&ffmpeg, &video, other));
         assert!(
             chosen * 2.0 < other_frame,
             "the clip starts nearer {other} s: {chosen} vs {other_frame}"
@@ -431,10 +431,10 @@ fn assert_starts_at(ffmpeg: &Path, clip: &Path, second: &str) {
         "testsrc2=s=320x176:r=24:d=12",
         &[original.to_str().unwrap()],
     );
-    let first = picture(ffmpeg, clip, "0");
-    let chosen = difference(&first, &picture(ffmpeg, &original, second));
+    let first = picture_at(ffmpeg, clip, "0");
+    let chosen = difference(&first, &picture_at(ffmpeg, &original, second));
     for other in ["2", "4", "6"] {
-        let other_frame = difference(&first, &picture(ffmpeg, &original, other));
+        let other_frame = difference(&first, &picture_at(ffmpeg, &original, other));
         assert!(
             chosen * 2.0 < other_frame,
             "the clip starts nearer {other} s: {chosen} vs {other_frame}"
@@ -998,4 +998,79 @@ fn a_clip_keeps_the_first_language() {
         .collect();
     let cycles = samples.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
     assert!((480..=520).contains(&cycles), "{cycles} Hz");
+}
+
+/// The first part of a playlist and the clip can be hours apart. A GIF must not fill
+/// the time between them with frames: here that would take over 7 GB.
+#[test]
+fn a_gif_from_deep_inside_a_playlist_stays_small() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let tmp = TestDir::new();
+    transport_playlist(&ffmpeg, tmp.path());
+    let picture = "testsrc2=s=320x176:r=24:d=24";
+    encode(
+        &ffmpeg,
+        picture,
+        &[
+            "-an",
+            "-output_ts_offset",
+            "7200",
+            "-f",
+            "segment",
+            "-segment_format",
+            "mpegts",
+            "-segment_time",
+            "2",
+            tmp.path().join("far-%d.ts").to_str().unwrap(),
+        ],
+    );
+    let mut playlist = "#EXTM3U\n#EXTINF:2,\npart-0.ts\n#EXTINF:7198,\nnot-needed.ts\n".to_owned();
+    for part in 0..12 {
+        playlist.push_str(&format!("#EXTINF:2,\nfar-{part}.ts\n"));
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+    fs::write(tmp.path().join("hls_playlist.m3u8"), playlist).unwrap();
+    // macOS has no such limit; there the test only checks the result.
+    let limited = tmp.path().join("limited-ffmpeg");
+    fs::write(
+        &limited,
+        format!(
+            "#!/bin/sh\nulimit -v 3000000 2>/dev/null\nMALLOC_ARENA_MAX=2 exec '{}' \"$@\"\n",
+            ffmpeg.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&limited, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (base, _) = serve(tmp.path(), None);
+    let (session, engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));
+    engine.publish(|obs| obs.playback.duration = Some(7224.0), vec![]);
+    assert!(wait_for(|| view(&session).source_duration == Some(7224.0)));
+    session.dispatch(&Command::ClipExport {
+        action: ClipExportAction::Configure {
+            mode: okp_core::clip_export::ClipExporterMode::Executable,
+            executable: Some(limited.to_string_lossy().into_owned()),
+        },
+    });
+    let gif = tmp.path().join("clip.gif");
+    session.dispatch(&Command::ClipExport {
+        action: ClipExportAction::Start {
+            start_seconds: 7212.0,
+            end_seconds: 7214.0,
+            format: ClipExportFormat::AnimatedGif,
+            destination: gif.to_string_lossy().into_owned(),
+        },
+    });
+    assert!(wait_for(|| !view(&session).job.state.is_active()));
+    let job = view(&session).job;
+    assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
+
+    let original = tmp.path().join("original.mkv");
+    encode(&ffmpeg, picture, &["-an", original.to_str().unwrap()]);
+    let first = picture_at(&ffmpeg, &gif, "0");
+    let chosen = difference(&first, &picture_at(&ffmpeg, &original, "12"));
+    let other = difference(&first, &picture_at(&ffmpeg, &original, "14"));
+    assert!(chosen * 2.0 < other, "{chosen} vs {other}");
 }

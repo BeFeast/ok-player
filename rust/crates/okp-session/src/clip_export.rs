@@ -1103,6 +1103,14 @@ impl ExportPlan {
                 let after = args.iter().position(|s| s == "-i").expect("clip input") + 2;
                 let start = origin + self.selection.start_seconds;
                 args.splice(after..after, ["-ss".to_owned(), format!("{start:.6}")]);
+                // The joined parts of an online video start at its beginning and
+                // then jump to the clip. A GIF's constant frame rate would fill
+                // that jump with thousands of frames, all held for the palette.
+                if matches!(movie, RemoteSource::Stream(_))
+                    && let Some(filter) = args.iter_mut().find(|arg| arg.starts_with("fps="))
+                {
+                    filter.insert_str(0, &format!("trim=start={start:.6},"));
+                }
             }
             // Pin the demuxer so an untrusted playlist disguised as a video
             // cannot reach other files or the network.
