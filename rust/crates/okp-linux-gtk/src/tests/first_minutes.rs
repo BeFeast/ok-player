@@ -507,6 +507,32 @@ fn media_picked_while_another_is_paused_plays_and_a_step_keeps_the_pause() {
 }
 
 #[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_url_that_is_refused_at_once_shows_its_failure_over_home() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let state = player(root.path());
+        load_media_path(&state, root.path().join("film.mkv"));
+        let stage = Stage::new(Rc::clone(&state));
+        let shown = Cell::new(state.borrow().player_open_serial);
+        stage.poll(paused_at_start());
+        stage.open_home();
+
+        // A library stream with no server behind it never reaches the engine.
+        load_media_url(&state, "okpjellyfin://example/film.video".to_owned());
+        bring_player_forward(&state, &stage.surface, &shown);
+
+        let layers = stage.poll(paused_at_start());
+        assert_eq!(
+            layers.cue,
+            Some(CanvasCue::Failed),
+            "the open failed silently behind Home"
+        );
+        stage.window.destroy();
+    });
+}
+
+#[test]
 fn a_remembered_rotation_is_restored_before_the_first_frame_is_drawn() {
     let film = PathBuf::from("/films/phone.mp4");
     let rotated = VideoGeometry {

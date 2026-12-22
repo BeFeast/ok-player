@@ -367,6 +367,9 @@ fn open_url_with_intent(
         if arm_replay {
             arm_replay_cache_candidate(state, url.url);
         }
+    } else if is_playable_playlist_url(&url.url) {
+        // Refused at once: the failure card belongs to the player, so a browse page would hide it.
+        bring_player_forward_at_next_poll(state);
     }
 }
 
@@ -576,11 +579,13 @@ fn follow_open(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem) {
 
 /// Something new was opened: play it, on the player rather than behind a browse page.
 fn present_new_media(state: &Rc<RefCell<PlayerState>>) {
-    {
-        let mut state = state.borrow_mut();
-        state.player_open_serial = state.player_open_serial.wrapping_add(1);
-    }
+    bring_player_forward_at_next_poll(state);
     play_chosen_media(state);
+}
+
+fn bring_player_forward_at_next_poll(state: &Rc<RefCell<PlayerState>>) {
+    let mut state = state.borrow_mut();
+    state.player_open_serial = state.player_open_serial.wrapping_add(1);
 }
 
 /// The engine keeps `pause` from one file to the next, so media picked while another was
