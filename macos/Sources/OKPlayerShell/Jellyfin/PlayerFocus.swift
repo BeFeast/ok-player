@@ -15,6 +15,13 @@ enum FocusRequest {
         }.value
     }
 
+    /// Memory only, safe on every playback tick.
+    static func onScreen(_ location: String, _ seconds: Double) -> FocusOverlay.OnScreen? {
+        guard !location.utf8.contains(0), let raw = location.withCString({ okp_jellyfin_people($0, seconds) }) else { return nil }
+        defer { okp_string_free(raw) }
+        return try? JSONDecoder().decode(FocusOverlay.OnScreen.self, from: Data(bytes: raw, count: strlen(raw)))
+    }
+
     static func read(_ location: String, actor: Int?) async -> Data? {
         guard !location.utf8.contains(0), let index = Int32(exactly: actor ?? -1),
               index >= -1, !Task.isCancelled else { return nil }
@@ -42,7 +49,21 @@ extension PlayerApp {
         return item
     }
 
+    /// Resting the pointer on the button opens the panel. A click that lands
+    /// right after must not close it again.
+    @MainActor func hoverFocus() {
+        guard !focus.isVisible else { return }
+        toggleFocus()
+        focusHovered = focus.isVisible ? Date() : nil
+    }
+
     @MainActor @objc func toggleFocus() {
+        if focus.isVisible, let opened = focusHovered, Date().timeIntervalSince(opened) < 1.2 {
+            focusHovered = nil
+            syncFocusButton()
+            return
+        }
+        focusHovered = nil
         if dismissFocus() { return }
         guard canShowFocus, let root = dropTarget?.content, let snapshot = client?.store.snapshot,
               let source = snapshot.source else { return }
@@ -68,6 +89,8 @@ extension PlayerApp {
             guard !Task.isCancelled, self?.focusLocation == source.location,
                   self?.client?.store.snapshot.source == source else { return nil }
             return image
+        }, people: { seconds in
+            source.isJellyfinStream ? FocusRequest.onScreen(source.location, seconds) : nil
         }, seek: { [weak self] seconds in
             guard let self, focusLocation == source.location, client?.store.snapshot.source == source,
                   seconds.isFinite, seconds >= 0 else { return }
@@ -99,6 +122,10 @@ extension PlayerApp {
             button.action = #selector(toggleFocus)
             button.toolTip = "In Focus · ⇧⌘J"
             button.isHidden = true
+            let dwell = HoverDwell { [weak self] in self?.hoverFocus() }
+            button.addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                                  owner: dwell, userInfo: nil))
+            focusDwell = dwell
             osc.addTrailingControl(button, id: "in_focus") { [weak self] in
                 guard let self else { return NSMenuItem() }
                 let item = makeFocusItem()
@@ -149,4 +176,27 @@ extension PlayerApp {
         focus.originalAudio = snapshot.tracks.contains { $0.kind == .audio && $0.selected && !$0.external }
         focus.update(positionSeconds: snapshot.timePos ?? -1)
     }
+}
+
+/// Calls back when the pointer has rested on a control, not when it passes by.
+final class HoverDwell: NSResponder {
+    private let action: @MainActor () -> Void
+    private var pending: Task<Void, Never>?
+
+    init(_ action: @escaping @MainActor () -> Void) {
+        self.action = action
+        super.init()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func mouseEntered(with event: NSEvent) {
+        pending?.cancel()
+        pending = Task { @MainActor [action] in
+            try? await Task.sleep(for: .milliseconds(400))
+            if !Task.isCancelled { action() }
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) { pending?.cancel() }
 }
