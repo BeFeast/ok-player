@@ -675,9 +675,9 @@ enum HistoryAction: Codable, Equatable {
     case remove(source: MediaSource)
     /// The missing media is now at `to`: its entry and saved position move there.
     case relocate(source: MediaSource, to: MediaSource)
-    /// Remove every local entry whose file is gone; files on a drive that is not
-    /// connected keep theirs.
-    case removeMissing
+    /// Remove those of the confirmed `sources` whose files are still gone; files on a
+    /// drive that is not connected keep their entries.
+    case removeMissing(sources: [MediaSource])
     /// Remove all persisted history rows without deleting user media.
     case clear
     /// Persist retention to settings and prune older history rows.
@@ -721,10 +721,11 @@ struct HistoryCandidate: Codable, Equatable {
 enum HistoryQuery: Codable, Equatable {
     case libraryMarks(paths: [String])
     case continueWatching(limit: UInt32, utcOffsetSeconds: Int32, remote: [HistoryCandidate] = [])
-    /// `missing` keeps only the entries `removeMissing` would remove.
+    /// `missing` keeps only the entries whose files were last found gone.
     case timeline(search: String, utcOffsetSeconds: Int32, limit: UInt32, category: HistoryCategory? = nil,
                   remote: [HistoryCandidate] = [], missing: Bool = false)
-    /// How many entries `removeMissing` would remove.
+    /// How many files are gone, as last found; `changed` follows when a check in the
+    /// background finds another number.
     case missing
     /// The newest entries for the welcome screen's Continue watching shelf.
     /// `utcOffsetSeconds` is the shell's current offset from UTC, for the labels.

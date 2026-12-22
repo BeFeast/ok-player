@@ -100,7 +100,7 @@ struct HistoryView: View {
                 }
             }
             if model.showsMissing {
-                if model.search.isEmpty { missingBar }
+                if model.listsAllMissing { missingBar }
             } else if (canSwitch || !model.search.isEmpty) && !model.summary.isEmpty {
                 Text(model.summary)
                     .font(.callout)

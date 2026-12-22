@@ -224,7 +224,7 @@ final class HistoryIntegration: NSObject {
         presentConfirmation(alert, preferredWindow: nil, confirmed: confirmed)
     }
 
-    private func confirmRemoveMissing(count: UInt64, confirmed: @escaping () -> Void) {
+    private func confirmRemoveMissing(count: Int, confirmed: @escaping () -> Void) {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = count == 1 ? "Remove 1 missing file from history?"

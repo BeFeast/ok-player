@@ -42,7 +42,7 @@ pub use wire::{
 };
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -61,6 +61,7 @@ use okp_core::watch_activity::{Edit, HistoryCandidate, PreviewGuard, WatchFeed, 
 use crate::coalesce::Coalescer;
 use crate::engine::Engine;
 use crate::protocol::{Command, ErrorKind, Event, MediaSource, TrackKind};
+use missing::{MissingFiles, Verdict};
 pub(crate) use writer::Waker;
 use writer::Writer;
 
@@ -86,6 +87,8 @@ pub(crate) struct SessionHistory {
     save_failing: bool,
     /// When the oldest change still waiting for a save was recorded.
     unsaved_since: Option<Instant>,
+    /// Which remembered files are gone, found out in the background.
+    missing: MissingFiles,
 }
 
 /// What the engine's latest report means for the media the history follows.
@@ -201,6 +204,7 @@ impl SessionHistory {
             prepared_resume: None,
             save_failing,
             unsaved_since,
+            missing: MissingFiles::new(),
         }
     }
 
@@ -238,7 +242,13 @@ impl SessionHistory {
         if let Some(writer) = &self.writer {
             writer.set_waker(Waker::clone(&waker));
         }
+        self.missing.set_waker(Waker::clone(&waker));
         self.waker = Some(waker);
+    }
+
+    /// True once after a background check found a file gone or back.
+    pub(crate) fn take_missing_changed(&self) -> bool {
+        self.missing.take_changed()
     }
 
     /// Only check this profile's saved copies when History itself couldn't
@@ -1205,6 +1215,11 @@ impl SessionHistory {
                         message: "The chosen file is not there.".to_owned(),
                     };
                 }
+                if !okp_core::media_formats::is_media(to.history_key()) {
+                    return HistoryActionResult::Failed {
+                        message: "The chosen file is not a video or audio file.".to_owned(),
+                    };
+                }
                 self.collect(queue);
                 let active = self.current.as_ref().is_some_and(|c| c.source == from);
                 let writer = self.writer.as_ref();
@@ -1213,16 +1228,30 @@ impl SessionHistory {
                 });
                 self.saved_edit(moved, queue)
             }
-            HistoryAction::RemoveMissing {} => {
+            HistoryAction::RemoveMissing { sources } => {
                 if self.private_session {
                     return HistoryActionResult::Unchanged {};
                 }
+                // Only what the user was shown and confirmed, and only if still gone.
+                let mut keys = self.store.local_keys();
+                let confirmed: BTreeSet<_> = sources
+                    .iter()
+                    .map(|source| source.to_item().history_key())
+                    .collect();
+                keys.retain(|key| confirmed.contains(key));
+                let Some(gone) = self.missing.confirm(keys) else {
+                    return HistoryActionResult::Failed {
+                        message: "the disk did not answer in time; nothing was removed".to_owned(),
+                    };
+                };
                 self.collect(queue);
                 let active = self.current.as_ref().map(|current| current.source.clone());
                 let writer = self.writer.as_ref();
-                let removed = self.store.remove_missing_with(active.as_ref(), |document| {
-                    writer.map_or(Ok(()), |writer| writer.write_now(document))
-                });
+                let removed = self
+                    .store
+                    .remove_keys_with(&gone, active.as_ref(), |document| {
+                        writer.map_or(Ok(()), |writer| writer.write_now(document))
+                    });
                 self.saved_edit(removed.map(|count| count > 0), queue)
             }
             HistoryAction::Clear {} => self.clear(queue),
@@ -1491,16 +1520,28 @@ impl SessionHistory {
                 let feed = self.feed(remote, now, *offset);
                 let limit = (*limit).max(1) as usize;
                 let timeline = if *missing {
-                    feed.missing_timeline(search, *category, limit, &missing::is_gone)
+                    feed.missing_timeline(search, *category, limit, &|key| {
+                        self.missing.is_gone(key)
+                    })
                 } else {
                     feed.timeline(search, *category, limit)
                 };
                 let now_local = local_datetime(now, *offset);
-                let entries = timeline.rows.into_iter().map(|row| {
-                    let available =
-                        row.remote_id.is_some() || store::is_history_path_listable(&row.item.path);
-                    self.activity_entry(row, now_local, *offset, available)
-                });
+                let mut unavailable = Vec::new();
+                let mut entries = Vec::with_capacity(timeline.rows.len());
+                for row in timeline.rows {
+                    let available = !*missing
+                        && (row.remote_id.is_some()
+                            || store::is_history_path_listable(&row.item.path));
+                    if !available {
+                        unavailable.push(row.item.path.clone());
+                    }
+                    entries.push(self.activity_entry(row, now_local, *offset, available));
+                }
+                if !*missing {
+                    self.missing.request(unavailable);
+                }
+                let entries = entries.into_iter();
                 self.page(entries, now_local, *offset, timeline.more, timeline.filters)
             }
             HistoryQuery::WelcomeShelf {
@@ -1564,7 +1605,12 @@ impl SessionHistory {
                 count: if self.private_session {
                     0
                 } else {
-                    self.store.missing_keys().len() as u64
+                    {
+                        let mut keys = self.store.local_keys();
+                        self.missing.request(keys.clone());
+                        keys.retain(|key| self.missing.is_gone(key));
+                        keys.len() as u64
+                    }
                 },
             },
             HistoryQuery::Privacy {} => HistoryQueryResult::Privacy {
@@ -1612,7 +1658,8 @@ impl SessionHistory {
         entry.hidden_from_continue = row.hidden_from_continue.then_some(true);
         entry.recent = row.recent.then_some(true);
         entry.available = (!available).then_some(false);
-        entry.offline = (!available && !missing::is_gone(&item_path)).then_some(true);
+        entry.offline =
+            (!available && self.missing.last(&item_path) == Some(Verdict::Offline)).then_some(true);
         entry.resume_from = if self.resume_enabled && available {
             row.resume_from
         } else {

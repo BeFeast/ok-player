@@ -39,6 +39,7 @@ const CHECKED: &[&str] = &[
     "query-reply-library-marks.json",
     "query-privacy.json",
     "command-relocate.json",
+    "command-remove-missing.json",
     "query-reply-welcome-shelf.json",
     "query-reply-welcome-shelf-karaoke.json",
     "query-reply-page.json",
@@ -120,6 +121,12 @@ fn every_history_command_and_reply_matches_its_fixture() {
         command(HistoryAction::Relocate {
             source: local("/Users/example/Downloads/film.mkv"),
             to: local("/Users/example/Movies/film.mkv"),
+        }),
+    );
+    golden(
+        "command-remove-missing.json",
+        command(HistoryAction::RemoveMissing {
+            sources: vec![local("/Users/example/Downloads/film.mkv")],
         }),
     );
     golden("command-clear.json", command(HistoryAction::Clear {}));

@@ -65,6 +65,8 @@ final class SessionProtocolTests: XCTestCase {
         "command-set-volume.json": .setVolume(volume: 85),
         "command-toggle-pause.json": .togglePause,
         "history/command-remove.json": .history(action: .remove(source: MediaSource(kind: .local, location: "/Users/example/Movies/film.mkv"))),
+        "history/command-remove-missing.json": .history(action: .removeMissing(
+            sources: [MediaSource(kind: .local, location: "/Users/example/Downloads/film.mkv")])),
         "history/command-relocate.json": .history(action: .relocate(
             source: MediaSource(kind: .local, location: "/Users/example/Downloads/film.mkv"),
             to: MediaSource(kind: .local, location: "/Users/example/Movies/film.mkv"))),

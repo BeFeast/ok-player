@@ -53,9 +53,12 @@ pub enum HistoryAction {
         source: MediaSource,
         to: MediaSource,
     },
-    /// Remove every listed local entry whose file is gone. An entry on a drive that
-    /// is not connected stays. Nothing on disk is touched.
-    RemoveMissing {},
+    /// Remove those of `sources`, the entries the user confirmed, whose files are
+    /// still gone. An entry on a drive that is not connected stays. Nothing on disk
+    /// is touched.
+    RemoveMissing {
+        sources: Vec<MediaSource>,
+    },
     /// Clear every persisted history entry without deleting any media files.
     /// Suppresses incidental saves for currently playing media until an
     /// explicit reopen.
@@ -114,11 +117,12 @@ pub enum HistoryQuery {
         category: Option<HistoryCategory>,
         #[serde(default)]
         remote: Vec<HistoryCandidate>,
-        /// Only the local entries `remove_missing` would remove.
+        /// Only the local entries whose files were last found gone.
         #[serde(default)]
         missing: bool,
     },
-    /// How many entries `remove_missing` would remove. Checks every local file.
+    /// How many listed local files are gone, as last found. Has every one checked
+    /// again in the background; `changed` follows if that changes the answer.
     Missing {},
     /// The newest entries for the welcome screen's Continue watching shelf.
     WelcomeShelf {
