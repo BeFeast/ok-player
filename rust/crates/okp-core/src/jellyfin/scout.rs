@@ -100,9 +100,7 @@ impl Scout {
             stop: Arc::new(AtomicBool::new(false)),
         };
         // A film on screen must never wait for its turn behind the library.
-        let work: [(&str, fn(&mut Job)); 2] =
-            [("open-film", Job::follow), ("film-scenes", Job::walk)];
-        for (name, run) in work {
+        for (name, library) in [("open-film", false), ("film-scenes", true)] {
             let mut job = Job {
                 server: Arc::downgrade(server),
                 directory: root.join("jellyfin-scenes-v1"),
@@ -110,13 +108,13 @@ impl Scout {
                 stop: scout.stop.clone(),
                 engine: None,
                 done: HashSet::new(),
-                library: name == "film-scenes",
+                library,
             };
             std::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || {
                     yield_to_playback();
-                    run(&mut job);
+                    if library { job.walk() } else { job.follow() }
                 })
                 .ok()?;
         }
