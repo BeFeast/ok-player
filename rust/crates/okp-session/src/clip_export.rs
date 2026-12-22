@@ -1048,6 +1048,14 @@ impl RemoteSource {
         }
     }
 
+    /// A single online stream may be sound only.
+    fn has_video(&self) -> bool {
+        match self {
+            Self::Jellyfin(_) => true,
+            Self::Stream(stream) => stream.has_separate_audio(),
+        }
+    }
+
     fn has_audio(&self) -> bool {
         match self {
             Self::Jellyfin(movie) => movie.has_embedded_audio(),
@@ -1081,7 +1089,9 @@ impl ExportPlan {
                 // A truncated transport excerpt must not silently export an
                 // audio-only movie or lose audio known to exist on the server.
                 for arg in &mut args {
-                    if arg == "0:v:0?" || (arg == "0:a:0?" && movie.has_audio()) {
+                    if (arg == "0:v:0?" && movie.has_video())
+                        || (arg == "0:a:0?" && movie.has_audio())
+                    {
                         arg.pop();
                     }
                 }
@@ -1229,16 +1239,25 @@ impl ExportPlan {
         } else {
             self.selection.end_seconds
         };
-        let (args, _readers) = stream
-            .stage_args(start, end, &self.source)
-            .map_err(|_| WorkerError::Failed(FAILED.into()))?;
+        let failed = || WorkerError::Failed(FAILED.into());
+        let packets = tempfile::Builder::new()
+            .prefix("clip-packets-")
+            .tempfile()
+            .map_err(|_| failed())?;
+        let (args, readers) = stream
+            .stage_args(start, end, &self.source, packets.path())
+            .map_err(|_| failed())?;
         // FFmpeg names the signed stream address in its errors: keep them out.
-        run_probe(ffmpeg, &args, control)
-            .map(|_| ())
-            .map_err(|error| match error {
-                WorkerError::Cancelled => WorkerError::Cancelled,
-                WorkerError::Failed(_) => WorkerError::Failed(FAILED.into()),
-            })
+        let (_, warnings) = run_probe(ffmpeg, &args, control).map_err(|error| match error {
+            WorkerError::Cancelled => WorkerError::Cancelled,
+            WorkerError::Failed(_) => failed(),
+        })?;
+        let listing = fs::read_to_string(packets.path()).map_err(|_| failed())?;
+        if stream.is_complete(start, end, &warnings, &listing, &readers) {
+            Ok(())
+        } else {
+            Err(failed())
+        }
     }
 
     fn encode(
