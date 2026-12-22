@@ -69,6 +69,18 @@ fn menu(text: &str, tip: &str) -> (gtk::MenuButton, gtk::Box) {
     b.add_css_class("yt-menu");
     b.set_tooltip_text(Some(tip));
     b.set_valign(gtk::Align::Center);
+    let body = menu_body(&b);
+    (b, body)
+}
+/// The body of a menu button's popover, which is made the first time it is asked for.
+fn menu_body(b: &gtk::MenuButton) -> gtk::Box {
+    if let Some(body) = b
+        .popover()
+        .and_then(|pop| pop.child())
+        .and_downcast::<gtk::Box>()
+    {
+        return body;
+    }
     let pop = gtk::Popover::new();
     pop.set_has_arrow(false);
     pop.add_css_class("okp-browse-popover");
@@ -76,7 +88,7 @@ fn menu(text: &str, tip: &str) -> (gtk::MenuButton, gtk::Box) {
     body.add_css_class("yt-pop");
     pop.set_child(Some(&body));
     b.set_popover(Some(&pop));
-    (b, body)
+    body
 }
 #[derive(Default)]
 struct Cursor {
@@ -108,6 +120,8 @@ pub(crate) struct YoutubeView {
     generation: Cell<u64>,
     busy: Cell<bool>,
     started: Cell<bool>,
+    /// The window width the page was built for ahead of its first visit.
+    prepared: Cell<i32>,
     width: Cell<i32>,
     drawer: Cell<bool>,
     rail: gtk::ScrolledWindow,
@@ -122,15 +136,19 @@ pub(crate) struct YoutubeView {
     footer: gtk::Label,
     cursor: RefCell<Cursor>,
     cards: RefCell<Vec<(gtk::Box, FeedVideo)>>,
+    built: RefCell<Option<cards::BuiltFeed>>,
     limit: Cell<usize>,
     thumbnails: Rc<thumbnails::Thumbnails>,
     restore_id: Cell<u64>,
     progress_changed: Cell<bool>,
     channel_filter: gtk::Entry,
     channel_list: gtk::Box,
+    channel_rows: RefCell<controls::ChannelRows>,
 }
 
 const BATCH: usize = 60;
+/// What is off screen is built after the page switch, so that it cannot slow it down.
+const FILL_DELAY: Duration = Duration::from_millis(120);
 impl YoutubeView {
     pub fn new(
         window: &gtk::ApplicationWindow,
@@ -204,6 +222,7 @@ impl YoutubeView {
             data: RefCell::new(Model::open(store, player.borrow().private_session)),
             writer: Arc::default(),
             started: Cell::new(false),
+            prepared: Cell::new(-1),
             busy: Cell::default(),
             generation: Cell::default(),
             width: Cell::new(0),
@@ -220,12 +239,14 @@ impl YoutubeView {
             footer,
             cursor: RefCell::default(),
             cards: RefCell::default(),
+            built: RefCell::default(),
             limit: Cell::new(BATCH),
             thumbnails: Rc::default(),
             restore_id: Cell::default(),
             progress_changed: Cell::default(),
             channel_filter,
             channel_list,
+            channel_rows: RefCell::default(),
         });
         for entry in [&view.search, &view.channel_filter] {
             let weak = Rc::downgrade(&view);
@@ -370,14 +391,52 @@ impl YoutubeView {
     }
     pub fn refresh_if_changed(self: &Rc<Self>) {
         if self.started.get() && self.progress_changed.replace(false) {
-            self.render();
+            // Only what a watched video changes: its card and the unwatched counts.
+            self.render_rail();
+            self.render_feed();
         }
+    }
+    /// Build the page before its first visit, from the saved feed: no request is made.
+    pub fn prepare(self: &Rc<Self>, width: i32) {
+        if self.started.get() {
+            return;
+        }
+        let path = self.path();
+        let weak = Rc::downgrade(self);
+        let epoch = self.generation.get();
+        glib::spawn_future_local(async move {
+            let signed = gtk::gio::spawn_blocking(move || Account::load(path).signed())
+                .await
+                .unwrap_or_default();
+            if let Some(v) = weak
+                .upgrade()
+                .filter(|v| v.generation.get() == epoch && !v.started.get())
+            {
+                let private = v.data.borrow().private;
+                v.data.borrow_mut().signed = signed && !private;
+                v.width.set(width);
+                v.prepared.set(width);
+                v.render();
+            }
+        });
     }
     pub fn shown(self: &Rc<Self>) {
         if !self.started.replace(true) {
             self.progress_changed.set(false);
-            self.render();
-            self.identify(true);
+            if self.prepared.get() == self.width.get() {
+                self.render_rail();
+                self.render_feed();
+                self.complete_first_screen();
+            } else {
+                self.render();
+            }
+            // Who is signed in changes the page: not in the middle of the switch to it.
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(FILL_DELAY, move || {
+                if let Some(v) = weak.upgrade() {
+                    v.identify(true);
+                }
+            });
         } else {
             self.refresh_if_changed();
             if !self.busy.get() {
@@ -405,6 +464,7 @@ impl YoutubeView {
         self.writer.invalidate();
         self.thumbnails.clear();
         self.data.borrow_mut().change_session(private);
+        self.prepared.set(-1);
         self.reset();
         self.search.set_text("");
         self.channel_filter.set_text("");
@@ -435,8 +495,10 @@ impl YoutubeView {
             if !initial && !changed {
                 return;
             }
-            v.data.borrow_mut().signed = signed;
-            v.render();
+            if changed {
+                v.data.borrow_mut().signed = signed;
+                v.render();
+            }
             if signed {
                 if !v
                     .data
@@ -654,6 +716,7 @@ impl YoutubeView {
                 return;
             }
             Next | Previous => {
+                self.complete_feed();
                 let len = self.cards.borrow().len();
                 if action == Next
                     && self.cursor.borrow().index + 1 == len
