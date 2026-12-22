@@ -2066,4 +2066,52 @@ mod tests {
         assert_eq!(history.named_bookmarks(key), vec![(5.0, None)]);
         assert!(history.files[key].bookmark_labels.is_empty());
     }
+
+    /// A moved file keeps the furthest progress and every bookmark, also when it was
+    /// already opened once from its new place.
+    #[test]
+    fn a_relocated_record_merges_with_the_one_at_its_new_place() {
+        let mut history = History::default();
+        let record = |position, updated_at_unix, bookmark, title: &str| FileEntry {
+            position,
+            duration: 100.0,
+            updated_at_unix,
+            bookmarks: vec![bookmark],
+            bookmark_labels: vec![crate::bookmarks::BookmarkLabel {
+                time: bookmark,
+                title: title.to_owned(),
+            }],
+            ..FileEntry::default()
+        };
+        history
+            .files
+            .insert("/old.mkv".to_owned(), record(57.0, 10, 5.0, "Old"));
+        history
+            .files
+            .insert("/new.mkv".to_owned(), record(2.0, 20, 50.0, "New"));
+
+        assert!(!history.relocate("/unknown.mkv", "/new.mkv"));
+        assert!(!history.relocate("/old.mkv", "/old.mkv"));
+        assert!(history.relocate("/old.mkv", "/new.mkv"));
+        assert_eq!(history.files.len(), 1);
+        let merged = &history.files["/new.mkv"];
+        assert_eq!((merged.position, merged.updated_at_unix), (57.0, 20));
+        assert_eq!(
+            history.named_bookmarks("/new.mkv"),
+            vec![
+                (5.0, Some("Old".to_owned())),
+                (50.0, Some("New".to_owned()))
+            ]
+        );
+
+        history.files.insert(
+            "/end.mkv".to_owned(),
+            FileEntry {
+                finished: true,
+                ..record(0.0, 5, 70.0, "End")
+            },
+        );
+        assert!(history.relocate("/new.mkv", "/end.mkv"));
+        assert!(history.files["/end.mkv"].finished, "finished is furthest");
+    }
 }
