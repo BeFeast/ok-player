@@ -199,6 +199,19 @@ impl IdleInputs {
     }
 }
 
+/// Give a page that is not on screen the sizes and places it will have at `width`, so that
+/// its first frame only has to be drawn.
+pub(crate) fn lay_out_ahead(page: &gtk::Box, width: i32) {
+    let height = page.root().map_or(0, |window| window.height());
+    if page.is_mapped() || width <= 0 || height <= 0 {
+        return;
+    }
+    let (least_width, ..) = page.measure(gtk::Orientation::Horizontal, -1);
+    let width = width.max(least_width);
+    let (least_height, ..) = page.measure(gtk::Orientation::Vertical, width);
+    page.allocate(width, height.max(least_height), -1, None);
+}
+
 impl EmptySurface {
     /// The session history changed what Welcome and History list (its `changed` event), or
     /// they were hidden: rebuild them the next time they own the window.
@@ -381,14 +394,7 @@ impl EmptySurface {
                 return glib::ControlFlow::Continue;
             }
             let width = surface.window_width();
-            if !surface.history_host.is_mapped() {
-                surface
-                    .history_host
-                    .measure(gtk::Orientation::Horizontal, -1);
-                surface
-                    .history_host
-                    .measure(gtk::Orientation::Vertical, width);
-            }
+            lay_out_ahead(&surface.history_host, width);
             surface.youtube.prepare(width);
             glib::ControlFlow::Break
         });

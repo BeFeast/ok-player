@@ -203,6 +203,9 @@ impl YoutubeView {
                     v.add_cards(step, &v.data.borrow());
                     if v.feed_is_complete() {
                         v.thumbnails.pump(&v.scroller);
+                        if !v.started.get() {
+                            crate::history_view::lay_out_ahead(&v.page, v.width.get());
+                        }
                     }
                     glib::ControlFlow::Continue
                 });
