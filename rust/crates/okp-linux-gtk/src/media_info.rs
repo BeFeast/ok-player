@@ -188,7 +188,7 @@ pub(crate) fn description_to_pango_markup(text: &str) -> String {
     out
 }
 
-fn open_external_http_url(url: &str) {
+pub(crate) fn open_external_http_url(url: &str) {
     if !is_safe_external_http_url(url) {
         return;
     }
