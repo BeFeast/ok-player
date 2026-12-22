@@ -498,6 +498,8 @@ impl YoutubeView {
             if changed {
                 v.data.borrow_mut().signed = signed;
                 v.render();
+            } else {
+                v.render_feed();
             }
             if signed {
                 if !v
@@ -1117,8 +1119,30 @@ mod tests {
                     "okp-history-row",
                 )
             };
-            surface.prepare_pages(&window, &state, toast.clone());
-            assert!(rows().is_empty(), "the rows come one at a time");
+            // The history can be on a sleeping network disk: its check is held here, and the
+            // window must not wait for it.
+            let window_thread = std::thread::current().id();
+            let (release, held) = std::sync::mpsc::channel();
+            let checked_on = Arc::new(std::sync::Mutex::new(None));
+            let thread = checked_on.clone();
+            view.prepare(1050);
+            surface.prepare_history(&window, &state, toast.clone(), move |items| {
+                *thread.lock().unwrap() = Some(std::thread::current().id());
+                let _ = held.recv_timeout(Duration::from_secs(10));
+                items
+                    .into_iter()
+                    .map(okp_session::history::HistoryPageRow::check)
+                    .collect()
+            });
+            settle_main_loop(20);
+            assert!(
+                checked_on
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|id| id != window_thread)
+            );
+            assert!(rows().is_empty(), "no rows before the check is over");
+            release.send(()).unwrap();
             settle_main_loop(80);
 
             assert_eq!(surface.page.get(), IdlePage::Welcome);
@@ -1129,6 +1153,7 @@ mod tests {
             surface.show_history(&window, state.clone(), toast.clone());
             settle_main_loop(15);
             assert_eq!(rows(), history, "the first visit shows the prepared rows");
+            assert!(!surface.history_scrolled.get());
             surface.show_youtube();
             settle_main_loop(20);
             assert_eq!(tiles(view), cards, "and the prepared cards");

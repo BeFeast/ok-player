@@ -307,8 +307,11 @@ impl YoutubeView {
         if self.cards.borrow().len() == built.ranked.len() {
             self.feed_end(built, m);
         }
+        self.thumbnails.retry_failed();
         if changed {
             self.restore();
+        } else {
+            self.thumbnails.pump(&self.scroller);
         }
         true
     }

@@ -287,7 +287,7 @@ impl EmptySurface {
         if self.page.get() == IdlePage::History
             && env::var("OKP_HISTORY_STATE").ok().as_deref() != Some("loading")
         {
-            let history_model = history_surface_model(state, true);
+            let history_model = history_surface_model(state);
             let same_visible = self.history_model.borrow().as_ref().is_some_and(|prev| {
                 history_models_match_visible(prev, &history_model, HISTORY_PAGE_SIZE)
             });
@@ -317,7 +317,13 @@ impl EmptySurface {
             return;
         }
         self.leave_music_pages();
-        self.history_scrolled.set(false);
+        // The page keeps its place between visits, and the bar shows it.
+        self.history_scrolled.set(
+            self.history_host
+                .first_child()
+                .and_downcast::<gtk::ScrolledWindow>()
+                .is_some_and(|page| page.vadjustment().value() > 0.5),
+        );
         self.sync_shell_chrome();
         self.stack.set_visible_child_name("history");
         if env::var("OKP_HISTORY_STATE").ok().as_deref() == Some("loading") {
@@ -326,7 +332,7 @@ impl EmptySurface {
         }
 
         self.fill_history(usize::MAX);
-        let model = history_surface_model(&state, true);
+        let model = history_surface_model(&state);
         let unchanged = self
             .history_model
             .borrow()
@@ -365,6 +371,7 @@ impl EmptySurface {
             &self.history_host,
             &history_page(self.clone(), parent, state, status_toast, model),
         );
+        self.set_page_scrolled(IdlePage::History, false);
     }
 
     /// Give the next `count` rows of a prepared History page their widgets; whether the page
@@ -382,21 +389,48 @@ impl EmptySurface {
         state: &Rc<RefCell<PlayerState>>,
         status_toast: Rc<StatusToast>,
     ) {
-        if self.history_host.first_child().is_none() && env::var_os("OKP_HISTORY_STATE").is_none() {
-            let model = history_surface_model(state, false);
-            self.preparing.set(true);
-            self.set_history(parent, Rc::clone(state), status_toast, model);
-            self.preparing.set(false);
+        self.youtube.prepare(self.window_width());
+        self.prepare_history(parent, state, status_toast, |items| {
+            let mut rows: Vec<_> = items.into_iter().map(HistoryPageRow::check).collect();
+            project_available_posters(&mut rows, true);
+            rows
+        });
+    }
+
+    /// `check` looks for the media, posters and title tags of the whole history. Those can be
+    /// on a sleeping or unreachable network disk, so it never runs on the window's thread.
+    pub(crate) fn prepare_history(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+        check: impl FnOnce(Vec<HistoryItem>) -> Vec<HistoryPageRow> + Send + 'static,
+    ) {
+        if self.history_host.first_child().is_some() || env::var_os("OKP_HISTORY_STATE").is_some() {
+            return;
         }
+        let items = state.borrow().history.search_including_missing("");
         let surface = self.clone();
-        glib::timeout_add_local(PREPARE_STEP, move || {
-            if !surface.fill_history(1) {
-                return glib::ControlFlow::Continue;
+        let parent = parent.clone();
+        let state = Rc::clone(state);
+        glib::spawn_future_local(async move {
+            let Ok(rows) = gtk::gio::spawn_blocking(move || check(items)).await else {
+                return;
+            };
+            if surface.history_host.first_child().is_some() {
+                return; // opened meanwhile, with a newer list
             }
-            let width = surface.window_width();
-            lay_out_ahead(&surface.history_host, width);
-            surface.youtube.prepare(width);
-            glib::ControlFlow::Break
+            let model = history_model_of(&state.borrow(), rows);
+            surface.preparing.set(true);
+            surface.set_history(&parent, state, status_toast, model);
+            surface.preparing.set(false);
+            glib::timeout_add_local(PREPARE_STEP, move || {
+                if !surface.fill_history(1) {
+                    return glib::ControlFlow::Continue;
+                }
+                lay_out_ahead(&surface.history_host, surface.window_width());
+                glib::ControlFlow::Break
+            });
         });
     }
 
@@ -1338,14 +1372,20 @@ fn history_page_shape(
     )
 }
 
-fn history_surface_model(
-    state: &Rc<RefCell<PlayerState>>,
-    make_posters: bool,
-) -> HistorySurfaceModel {
+fn history_surface_model(state: &Rc<RefCell<PlayerState>>) -> HistorySurfaceModel {
     let state = state.borrow();
-    let preview = env::var("OKP_HISTORY_STATE").ok();
     // The session store lists the page, media that is gone included (shown as Missing).
     let (mut items, _) = state.history.page_rows("", None);
+    // Share the same cached posters and generation queue as the welcome shelf. Private
+    // sessions expose cached posters but enqueue no new generation work. Missing media has
+    // no frame to show or generate.
+    project_available_posters(&mut items, state.private_session);
+    history_model_of(&state, items)
+}
+
+/// The History page over `items`, which are checked and have their posters.
+fn history_model_of(state: &PlayerState, mut items: Vec<HistoryPageRow>) -> HistorySurfaceModel {
+    let preview = env::var("OKP_HISTORY_STATE").ok();
     let read_failed = preview.as_deref() == Some("error") || state.history.read_failed();
     let cleared = preview.as_deref() == Some("cleared") || state.history.was_cleared();
     let no_match = preview.as_deref() == Some("no-match");
@@ -1355,10 +1395,6 @@ fn history_surface_model(
     ) {
         items.clear();
     }
-    // Share the same cached posters and generation queue as the welcome shelf. Private
-    // sessions expose cached posters but enqueue no new generation work. Missing media has
-    // no frame to show or generate.
-    project_available_posters(&mut items, state.private_session || !make_posters);
     HistorySurfaceModel {
         items,
         private_session: state.private_session,

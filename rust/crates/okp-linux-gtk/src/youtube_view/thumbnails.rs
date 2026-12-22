@@ -76,16 +76,26 @@ fn scaled(img: image::DynamicImage) -> image::RgbImage {
 pub(super) struct Thumbnails {
     cache: RefCell<Lru<gdk::Texture>>,
     pending: RefCell<Vec<(String, glib::WeakRef<gtk::Picture>)>>,
+    /// Asked for once and not loaded; asked for again with the next render.
+    failed: RefCell<Vec<(String, glib::WeakRef<gtk::Picture>)>>,
     loading: RefCell<HashSet<String>>,
     epoch: Cell<u64>,
 }
 impl Thumbnails {
     pub fn reset_targets(&self) {
         self.pending.borrow_mut().clear();
+        self.failed.borrow_mut().clear();
+    }
+    /// A failed picture gets one more try with every render, never in a tight loop.
+    pub fn retry_failed(&self) {
+        let failed = self.failed.take();
+        self.pending
+            .borrow_mut()
+            .extend(failed.into_iter().filter(|(_, p)| p.upgrade().is_some()));
     }
     pub fn clear(&self) {
         self.epoch.set(self.epoch.get() + 1);
-        self.pending.borrow_mut().clear();
+        self.reset_targets();
         self.cache.replace(Lru::default());
     }
     pub fn request(self: &Rc<Self>, picture: &gtk::Picture, url: &str) {
@@ -149,8 +159,13 @@ impl Thumbnails {
                     if let Some(t) = texture {
                         pool.cache.borrow_mut().put(url, t);
                     } else {
-                        // A failed URL retries on the next render, never in a tight loop.
-                        pool.pending.borrow_mut().retain(|(key, _)| key != &url);
+                        let (failed, pending) = pool
+                            .pending
+                            .take()
+                            .into_iter()
+                            .partition(|(key, _)| key == &url);
+                        pool.pending.replace(pending);
+                        pool.failed.borrow_mut().extend::<Vec<_>>(failed);
                     }
                 }
                 if let Some(scroller) = scroller.upgrade() {
@@ -163,6 +178,50 @@ impl Thumbnails {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{on_gtk_thread, settle_main_loop};
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_picture_that_did_not_load_is_asked_for_again_with_the_next_render() {
+        on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(1050)
+                .default_height(640)
+                .build();
+            let surface = build_empty_surface(&window, state, Rc::new(StatusToast::new()));
+            let view = &surface.youtube;
+            // Refused before any request is made, which is a failure like any other.
+            let url = "http://i.ytimg.com/refused.jpg";
+            let page = okp_core::youtube_browse::BrowsePage {
+                videos: vec![FeedVideo {
+                    video_id: "video000000".into(),
+                    title: "Episode".into(),
+                    thumbnail_url: Some(url.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            view.data
+                .borrow_mut()
+                .page(Some(&FeedKey::Subscriptions), &page, true);
+            window.set_child(Some(surface.widget()));
+            window.present();
+            surface.show_youtube();
+            settle_main_loop(40);
+            let pool = &view.thumbnails;
+            let card = view.cards.borrow()[0].0.clone();
+            assert!(pool.loading.borrow().is_empty() && pool.pending.borrow().is_empty());
+            assert_eq!(pool.failed.borrow().len(), 1);
+
+            view.render_feed();
+            assert_eq!(view.cards.borrow()[0].0, card, "the card itself is kept");
+            assert!(pool.loading.borrow().contains(url), "one new try");
+            settle_main_loop(20);
+            assert!(pool.loading.borrow().is_empty(), "and no loop");
+            window.close();
+        });
+    }
     #[test]
     fn youtube_thumbnail_limits() {
         assert_eq!(

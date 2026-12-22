@@ -12490,6 +12490,55 @@ fn a_newer_history_replaces_only_the_rows_that_changed() {
 }
 
 #[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn history_comes_back_scrolled_with_the_bar_that_belongs_to_it() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let names: Vec<String> = (0..20).map(|i| format!("Film {i:02}")).collect();
+        let store = |revision: &str, position: f64| {
+            let files: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let position = if i == 0 { position } else { 900.0 };
+                    (name.as_str(), position, 100 - i as i64)
+                })
+                .collect();
+            history_of(root.path(), revision, &files)
+        };
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: store("a", 900.0),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        let window = gtk::ApplicationWindow::builder().build();
+        window.set_default_size(700, 400);
+        let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+        window.set_child(Some(surface.widget()));
+        window.present();
+        surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(40);
+        assert!(!surface.history_scrolled.get());
+        let page = surface
+            .history_host
+            .first_child()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .expect("the page scrolls");
+        page.vadjustment().set_value(200.0);
+        assert!(surface.history_scrolled.get());
+
+        surface.show_welcome();
+        settle_main_loop(20);
+        state.borrow_mut().history = store("b", 1800.0);
+        surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(20);
+        assert_eq!(page.vadjustment().value(), 200.0, "the place is kept");
+        assert!(surface.history_scrolled.get(), "and the bar knows it");
+        window.close();
+    });
+}
+
+#[test]
 #[ignore = "requires GTK on Wayland or X11"]
 fn top_bar_drag_guard_ignores_interactive_controls_and_allows_empty_spacer() {
     on_gtk_thread(|| {
