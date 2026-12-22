@@ -1479,7 +1479,8 @@ answer from the last check without touching the disk; `missing {}` has every loc
 file checked again on a background thread, and `changed` follows if an answer
 differs, so the first count can be 0. An
 unavailable entry whose drive is not connected, or whose path cannot be checked,
-carries `offline: true` and is never counted as missing. In doubt a file is offline.
+carries `offline: true` and is never counted as missing. In doubt a file is offline, also
+when its folder is empty but for hidden files, as an unmounted volume leaves it.
 `remove_missing {sources}` takes the entries the user confirmed, checks them again
 for one second at most, and removes those still gone in one write; when the disk
 does not answer it fails and removes nothing.

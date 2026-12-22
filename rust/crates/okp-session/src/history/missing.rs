@@ -221,18 +221,17 @@ impl Places {
         let Some(folder) = path.parent() else {
             return false;
         };
-        if folder.is_dir() {
-            return true;
-        }
-        // An empty folder in place of the whole branch is what an unmounted volume
-        // leaves behind.
-        self.own.iter().any(|own| path.starts_with(own))
-            && folder
-                .ancestors()
-                .find(|part| part.is_dir())
-                .is_some_and(|part| {
-                    fs::read_dir(part).is_ok_and(|mut entries| entries.next().is_some())
-                })
+        // An unmounted volume leaves an empty folder where its files were, so an empty
+        // one proves nothing, be it the file's own folder or the last one still there.
+        // Finder's hidden files do not make it a folder in use.
+        let Some(last) = folder.ancestors().find(|part| part.is_dir()) else {
+            return false;
+        };
+        fs::read_dir(last).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| !okp_core::media_formats::is_hidden_file(entry.path()))
+        }) && (last == folder || self.own.iter().any(|own| path.starts_with(own)))
     }
 
     fn mount_folder(&self, path: &Path) -> Option<PathBuf> {
@@ -357,6 +356,7 @@ mod tests {
             fs::create_dir_all(dir.join(folder)).unwrap();
         }
         fs::write(dir.join("home/Downloads/here.mkv"), b"x").unwrap();
+        fs::write(dir.join("srv/films/other.mkv"), b"x").unwrap();
         std::os::unix::fs::symlink(dir.join("away"), dir.join("home/share")).unwrap();
 
         assert!(gone("home/Downloads/deleted.mkv"));
@@ -365,6 +365,12 @@ mod tests {
         assert!(!gone("home/Downloads/here.mkv"));
         assert!(!gone("home/share/film.mkv"), "behind a dead link");
         assert!(!gone("home/nas/films/film.mkv"), "an empty mount point");
+        assert!(
+            !gone("home/nas/film.mkv"),
+            "directly in an empty mount point"
+        );
+        fs::write(dir.join("home/nas/.DS_Store"), b"x").unwrap();
+        assert!(!gone("home/nas/film.mkv"), "only Finder's file is left");
         assert!(!gone("srv/nas/film.mkv"), "a volume mounted elsewhere");
         assert!(!gone("Volumes/Other/film.mkv"));
         // Finder leaves its settings in the folder of a disk that was pulled out.
