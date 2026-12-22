@@ -155,12 +155,12 @@ fn ineligible_sources_and_missing_tooling_explain_why_and_refuse_start() {
     assert!(!idle.range_ready);
     assert!(idle.source_reason.unwrap().contains("local media"));
 
-    // 2. Network stream explains why export is unavailable.
+    // 2. A source that is not plain HTTP explains why export is unavailable.
     assert!(matches!(
         session.dispatch(&Command::Open {
             source: MediaSource {
                 kind: SourceKind::Url,
-                location: "https://example.test/stream.mp4".to_owned(),
+                location: "rtsp://example.test/stream.mp4".to_owned(),
                 path_bytes: None
             },
             resume_from: None,
