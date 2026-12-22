@@ -2351,7 +2351,6 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     chrome.set_valign(gtk::Align::End);
     chrome.set_child(Some(&scrim));
     chrome.add_overlay(&bar);
-    chrome.add_overlay(controls.seek_hover_preview.widget());
     chrome
 }
 
