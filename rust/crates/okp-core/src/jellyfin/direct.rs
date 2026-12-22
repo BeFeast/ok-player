@@ -684,6 +684,7 @@ impl DirectStream {
             entry.source.item,
             entry.source.item_chapters,
             entry.verified_scenes,
+            Uuid::parse_str(&entry.source.version).ok(),
         );
         let subtitles = SubtitleLease::register(
             location,
