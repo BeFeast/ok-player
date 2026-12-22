@@ -551,6 +551,19 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         window.add_controller(xray_keys);
     }
     {
+        // The panel belongs to the film: leaving for the browse pages closes it.
+        let xray = Rc::downgrade(&xray_overlay);
+        empty_surface
+            .widget()
+            .connect_notify_local(Some("can-target"), move |revealer, _| {
+                if revealer.can_target()
+                    && let Some(xray) = xray.upgrade()
+                {
+                    xray.hide();
+                }
+            });
+    }
+    {
         let xray_weak = Rc::downgrade(&xray_overlay);
         let btn_weak = window_chrome.xray_button.downgrade();
         let state_ref = Rc::clone(&state);
@@ -628,6 +641,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     overlay.add_overlay(&xray_overlay.revealer);
     overlay.add_overlay(chrome.widget());
     overlay.add_overlay(&controls.up_next_revealer);
+    // On the window, not in the bottom chrome: that strip is shorter than the card with a
+    // frame, which was pushed down over the timeline it describes.
+    overlay.add_overlay(controls.seek_hover_preview.widget());
     controls
         .volume
         .attach_readout_overlay(&overlay, &controls.osc_bar);
