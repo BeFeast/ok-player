@@ -1952,9 +1952,18 @@ fn directory_bytes(root: &Path, max_file_bytes: u64, stop_after: u64) -> io::Res
     let mut total = 0_u64;
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(directory)? {
+        // The extractor renames and removes its part files while they are measured. What is
+        // gone by now takes no space; only the staging directory itself has to be there.
+        let entries = match fs::read_dir(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => continue,
+            entries => entries?,
+        };
+        for entry in entries {
             let entry = entry?;
-            let metadata = fs::symlink_metadata(entry.path())?;
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                metadata => metadata?,
+            };
             if metadata.file_type().is_symlink() {
                 // Never traverse or inspect symlink targets while measuring staged size.
                 continue;
@@ -2457,6 +2466,35 @@ while :; do sleep 1; done
             !process_exists(pid),
             "ffmpeg-like descendant survived cancel"
         );
+    }
+
+    #[test]
+    fn files_that_vanish_while_they_are_measured_do_not_fail_the_download() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("media.mp4"), b"12345").unwrap();
+        let measured = AtomicBool::new(false);
+        let failure = thread::scope(|scope| {
+            scope.spawn(|| {
+                // As an extractor joins fragments: write, rename, remove, and the folder too.
+                let parts = root.path().join("parts");
+                let joined = root.path().join("joined");
+                while !measured.load(Ordering::Acquire) {
+                    fs::create_dir(&parts).unwrap();
+                    fs::write(parts.join("1.part"), b"").unwrap();
+                    fs::rename(parts.join("1.part"), &joined).unwrap();
+                    fs::remove_file(&joined).unwrap();
+                    fs::remove_dir(&parts).unwrap();
+                }
+            });
+            let failure = (0..20_000).find_map(|_| match directory_bytes(root.path(), 10, 10) {
+                Ok(5) => None,
+                other => Some(format!("{other:?}")),
+            });
+            measured.store(true, Ordering::Release);
+            failure
+        });
+        assert_eq!(failure, None);
+        assert!(directory_bytes(&root.path().join("missing"), 10, 10).is_err());
     }
 
     #[test]
