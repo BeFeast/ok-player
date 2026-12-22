@@ -69,6 +69,18 @@ fn menu(text: &str, tip: &str) -> (gtk::MenuButton, gtk::Box) {
     b.add_css_class("yt-menu");
     b.set_tooltip_text(Some(tip));
     b.set_valign(gtk::Align::Center);
+    let body = menu_body(&b);
+    (b, body)
+}
+/// The body of a menu button's popover, which is made the first time it is asked for.
+fn menu_body(b: &gtk::MenuButton) -> gtk::Box {
+    if let Some(body) = b
+        .popover()
+        .and_then(|pop| pop.child())
+        .and_downcast::<gtk::Box>()
+    {
+        return body;
+    }
     let pop = gtk::Popover::new();
     pop.set_has_arrow(false);
     pop.add_css_class("okp-browse-popover");
@@ -76,7 +88,7 @@ fn menu(text: &str, tip: &str) -> (gtk::MenuButton, gtk::Box) {
     body.add_css_class("yt-pop");
     pop.set_child(Some(&body));
     b.set_popover(Some(&pop));
-    (b, body)
+    body
 }
 #[derive(Default)]
 struct Cursor {
@@ -108,6 +120,8 @@ pub(crate) struct YoutubeView {
     generation: Cell<u64>,
     busy: Cell<bool>,
     started: Cell<bool>,
+    /// The window width the page was built for ahead of its first visit.
+    prepared: Cell<i32>,
     width: Cell<i32>,
     drawer: Cell<bool>,
     rail: gtk::ScrolledWindow,
@@ -122,15 +136,19 @@ pub(crate) struct YoutubeView {
     footer: gtk::Label,
     cursor: RefCell<Cursor>,
     cards: RefCell<Vec<(gtk::Box, FeedVideo)>>,
+    built: RefCell<Option<cards::BuiltFeed>>,
     limit: Cell<usize>,
     thumbnails: Rc<thumbnails::Thumbnails>,
     restore_id: Cell<u64>,
     progress_changed: Cell<bool>,
     channel_filter: gtk::Entry,
     channel_list: gtk::Box,
+    channel_rows: RefCell<controls::ChannelRows>,
 }
 
 const BATCH: usize = 60;
+/// What is off screen is built after the page switch, so that it cannot slow it down.
+const FILL_DELAY: Duration = Duration::from_millis(120);
 impl YoutubeView {
     pub fn new(
         window: &gtk::ApplicationWindow,
@@ -204,6 +222,7 @@ impl YoutubeView {
             data: RefCell::new(Model::open(store, player.borrow().private_session)),
             writer: Arc::default(),
             started: Cell::new(false),
+            prepared: Cell::new(-1),
             busy: Cell::default(),
             generation: Cell::default(),
             width: Cell::new(0),
@@ -220,12 +239,14 @@ impl YoutubeView {
             footer,
             cursor: RefCell::default(),
             cards: RefCell::default(),
+            built: RefCell::default(),
             limit: Cell::new(BATCH),
             thumbnails: Rc::default(),
             restore_id: Cell::default(),
             progress_changed: Cell::default(),
             channel_filter,
             channel_list,
+            channel_rows: RefCell::default(),
         });
         for entry in [&view.search, &view.channel_filter] {
             let weak = Rc::downgrade(&view);
@@ -370,14 +391,52 @@ impl YoutubeView {
     }
     pub fn refresh_if_changed(self: &Rc<Self>) {
         if self.started.get() && self.progress_changed.replace(false) {
-            self.render();
+            // Only what a watched video changes: its card and the unwatched counts.
+            self.render_rail();
+            self.render_feed();
         }
+    }
+    /// Build the page before its first visit, from the saved feed: no request is made.
+    pub fn prepare(self: &Rc<Self>, width: i32) {
+        if self.started.get() {
+            return;
+        }
+        let path = self.path();
+        let weak = Rc::downgrade(self);
+        let epoch = self.generation.get();
+        glib::spawn_future_local(async move {
+            let signed = gtk::gio::spawn_blocking(move || Account::load(path).signed())
+                .await
+                .unwrap_or_default();
+            if let Some(v) = weak
+                .upgrade()
+                .filter(|v| v.generation.get() == epoch && !v.started.get())
+            {
+                let private = v.data.borrow().private;
+                v.data.borrow_mut().signed = signed && !private;
+                v.width.set(width);
+                v.prepared.set(width);
+                v.render();
+            }
+        });
     }
     pub fn shown(self: &Rc<Self>) {
         if !self.started.replace(true) {
             self.progress_changed.set(false);
-            self.render();
-            self.identify(true);
+            if self.prepared.get() == self.width.get() {
+                self.render_rail();
+                self.render_feed();
+                self.complete_first_screen();
+            } else {
+                self.render();
+            }
+            // Who is signed in changes the page: not in the middle of the switch to it.
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(FILL_DELAY, move || {
+                if let Some(v) = weak.upgrade() {
+                    v.identify(true);
+                }
+            });
         } else {
             self.refresh_if_changed();
             if !self.busy.get() {
@@ -405,6 +464,7 @@ impl YoutubeView {
         self.writer.invalidate();
         self.thumbnails.clear();
         self.data.borrow_mut().change_session(private);
+        self.prepared.set(-1);
         self.reset();
         self.search.set_text("");
         self.channel_filter.set_text("");
@@ -435,8 +495,12 @@ impl YoutubeView {
             if !initial && !changed {
                 return;
             }
-            v.data.borrow_mut().signed = signed;
-            v.render();
+            if changed {
+                v.data.borrow_mut().signed = signed;
+                v.render();
+            } else {
+                v.render_feed();
+            }
             if signed {
                 if !v
                     .data
@@ -654,6 +718,7 @@ impl YoutubeView {
                 return;
             }
             Next | Previous => {
+                self.complete_feed();
                 let len = self.cards.borrow().len();
                 if action == Next
                     && self.cursor.borrow().index + 1 == len
@@ -944,6 +1009,155 @@ mod tests {
             view.key(gdk::Key::s, None);
             assert_eq!(store.load_user_state().unwrap(), saved);
             assert!(view.cards.borrow().is_empty());
+            window.close();
+        });
+    }
+
+    /// A feed of `videos` and `channels` in the order they were published.
+    fn feed(videos: usize, channels: usize) -> okp_core::youtube_browse::BrowsePage {
+        okp_core::youtube_browse::BrowsePage {
+            videos: (0..videos)
+                .map(|i| FeedVideo {
+                    video_id: format!("video{i:06}"),
+                    title: format!("Episode {i}"),
+                    published_unix_estimate: Some(now() - i as i64 * 3600),
+                    ..Default::default()
+                })
+                .collect(),
+            channels: (0..channels)
+                .map(|i| okp_core::youtube_browse::FeedChannel {
+                    channel_id: format!("channel{i}"),
+                    name: format!("Channel {i:03}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+    fn channel_buttons(view: &YoutubeView) -> Vec<gtk::Widget> {
+        crate::tests::descendants_with_class(view.channel_list.upcast_ref(), "yt-nav")
+    }
+    fn tiles(view: &YoutubeView) -> Vec<gtk::Box> {
+        view.cards.borrow().iter().map(|(t, _)| t.clone()).collect()
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn coming_back_to_youtube_rebuilds_only_the_video_that_was_watched() {
+        on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(1050)
+                .default_height(640)
+                .build();
+            let surface = build_empty_surface(&window, state, Rc::new(StatusToast::new()));
+            let view = &surface.youtube;
+            {
+                let mut data = view.data.borrow_mut();
+                data.prefs.sort_mode = SortMode::Newest;
+                data.prefs.status_filter = StatusFilter::All;
+                let page = feed(30, 90);
+                data.page(Some(&FeedKey::Subscriptions), &page, true);
+                data.page(None, &page, true);
+            }
+            window.set_child(Some(surface.widget()));
+            window.present();
+            surface.show_youtube();
+            settle_main_loop(60);
+            let (cards, channels) = (tiles(view), channel_buttons(view));
+            assert_eq!((cards.len(), channels.len()), (30, 90));
+
+            surface.show_welcome();
+            settle_main_loop(20);
+            let watched = view.cards.borrow()[2].1.watch_url();
+            view.progress(&PlaylistItem::Url(watched), 40., 100., false);
+            surface.show_youtube();
+            settle_main_loop(20);
+
+            let after = tiles(view);
+            assert_eq!(after.len(), 30);
+            assert_ne!(after[2], cards[2], "the watched card shows its progress");
+            assert!(
+                crate::tests::find_descendant::<gtk::ProgressBar>(after[2].upcast_ref()).is_some()
+            );
+            assert_eq!(after[..2], cards[..2]);
+            assert_eq!(after[3..], cards[3..], "the other cards are not rebuilt");
+            assert_eq!(channel_buttons(view), channels, "nor is the channel list");
+            window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn history_and_youtube_are_built_before_their_first_visit() {
+        on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let files = [("One", 900.0, 3), ("Two", 900.0, 2), ("Three", 900.0, 1)];
+            let state = Rc::new(RefCell::new(PlayerState {
+                history: crate::tests::history_of(root.path(), "a", &files),
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(1050)
+                .default_height(640)
+                .build();
+            let surface = build_empty_surface(&window, state.clone(), toast.clone());
+            let view = &surface.youtube;
+            {
+                let mut data = view.data.borrow_mut();
+                let page = feed(20, 50);
+                data.page(Some(&FeedKey::Subscriptions), &page, true);
+                data.page(None, &page, true);
+            }
+            window.set_child(Some(surface.widget()));
+            window.present();
+            settle_main_loop(20);
+            let rows = || {
+                crate::tests::descendants_with_class(
+                    surface.history_host.upcast_ref(),
+                    "okp-history-row",
+                )
+            };
+            // The history can be on a sleeping network disk: its check is held here, and the
+            // window must not wait for it.
+            let window_thread = std::thread::current().id();
+            let (release, held) = std::sync::mpsc::channel();
+            let checked_on = Arc::new(std::sync::Mutex::new(None));
+            let thread = checked_on.clone();
+            view.prepare(1050);
+            surface.prepare_history(&window, &state, toast.clone(), move |items| {
+                *thread.lock().unwrap() = Some(std::thread::current().id());
+                let _ = held.recv_timeout(Duration::from_secs(10));
+                items
+                    .into_iter()
+                    .map(okp_session::history::HistoryPageRow::check)
+                    .collect()
+            });
+            settle_main_loop(20);
+            assert!(
+                checked_on
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|id| id != window_thread)
+            );
+            assert!(rows().is_empty(), "no rows before the check is over");
+            release.send(()).unwrap();
+            settle_main_loop(80);
+
+            assert_eq!(surface.page.get(), IdlePage::Welcome);
+            assert!(!view.started.get(), "nothing is requested ahead of a visit");
+            let (history, cards, channels) = (rows(), tiles(view), channel_buttons(view));
+            assert_eq!((history.len(), cards.len(), channels.len()), (3, 20, 50));
+
+            surface.show_history(&window, state.clone(), toast.clone());
+            settle_main_loop(15);
+            assert_eq!(rows(), history, "the first visit shows the prepared rows");
+            assert!(!surface.history_scrolled.get());
+            surface.show_youtube();
+            settle_main_loop(20);
+            assert_eq!(tiles(view), cards, "and the prepared cards");
+            assert_eq!(channel_buttons(view), channels);
             window.close();
         });
     }

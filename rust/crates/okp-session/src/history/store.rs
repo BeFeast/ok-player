@@ -571,13 +571,7 @@ impl HistoryStore {
         if let Some(limit) = limit {
             items.truncate(limit);
         }
-        let rows = items
-            .into_iter()
-            .map(|item| HistoryPageRow {
-                available: is_history_path_listable(&item.path),
-                item,
-            })
-            .collect();
+        let rows = items.into_iter().map(HistoryPageRow::check).collect();
         (rows, has_more)
     }
 
@@ -867,6 +861,18 @@ pub struct HistoryPageRow {
     /// The media can be opened: a URL, a network location, or a local file
     /// that is still there. A local file that is gone stays listed as missing.
     pub available: bool,
+}
+
+impl HistoryPageRow {
+    /// The row of `item`. Looks for its file, which can take long on a network disk: a shell
+    /// that is not answering the user yet calls it off its window thread.
+    #[must_use]
+    pub fn check(item: HistoryItem) -> Self {
+        Self {
+            available: is_history_path_listable(&item.path),
+            item,
+        }
+    }
 }
 
 struct HistoryStoreSnapshot {

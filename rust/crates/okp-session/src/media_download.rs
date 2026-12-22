@@ -246,6 +246,22 @@ pub(crate) struct CompletedReplayDownload {
     pub(crate) companions: Option<StagedCompanionTracks>,
 }
 
+/// The `yt-dlp` options for the YouTube cookies chosen in Settings; empty without them.
+pub(crate) fn youtube_cookie_args(
+    cookies: Option<&okp_core::youtube_access::ExternalCookies>,
+) -> Vec<String> {
+    use okp_core::youtube_access::ExternalCookies;
+    match cookies {
+        Some(ExternalCookies::File(path)) if path.is_file() => {
+            vec!["--cookies".to_owned(), path.to_string_lossy().into_owned()]
+        }
+        Some(ExternalCookies::Browser(spec)) if !spec.trim().is_empty() => {
+            vec!["--cookies-from-browser".to_owned(), spec.trim().to_owned()]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The `yt-dlp` options each probe attempt adds: for YouTube with a configured
 /// JavaScript runtime (`js_runtime`), start directly with `js_runtime`, then
 /// `js_runtime` plus alternative player clients, and finally the plain run as a
@@ -364,12 +380,15 @@ fn probe_with_access_steps(
 
 /// Probe and download `request`. `js_runtime` are the `yt-dlp` options that point
 /// it at the player's own JavaScript runtime, the same the playback resolver
-/// uses; empty when there is none.
+/// uses; empty when there is none. `cookie_args` are the last access step, tried only
+/// when YouTube refuses every step without them; empty for a cookie-free download.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_yt_dlp_download(
     job_id: DownloadJobId,
     request: &MediaDownloadRequest,
     executable: &Path,
     js_runtime: &[String],
+    cookie_args: &[String],
     control: &Arc<DownloadControl>,
     events: &Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
     notify: &Notify,
@@ -379,7 +398,7 @@ pub(crate) fn run_yt_dlp_download(
         request,
         executable,
         js_runtime,
-        &[],
+        cookie_args,
         control,
         events,
         notify,
@@ -803,7 +822,11 @@ fn run_yt_dlp_download_inner(
     let disallowed_availability = if is_replay {
         !is_allowed_replay_availability(is_youtube, probe.availability.as_deref())
     } else {
+        // Without cookies whatever answers is open to anyone. With them the account may
+        // have opened a members-only video, so an unknown availability is not public.
+        let signed_in = !cookie_args.is_empty() && access.ends_with(cookie_args);
         is_disallowed_user_save_availability(probe.availability.as_deref())
+            || (signed_in && probe.availability.is_none())
     };
     if disallowed_availability {
         if is_replay {
@@ -1107,6 +1130,19 @@ impl MediaDownloadJob {
         js_runtime: Vec<String>,
         notify: Notify,
     ) -> io::Result<Self> {
+        Self::start_with_access(job_id, request, executable, js_runtime, Vec::new(), notify)
+    }
+
+    /// [`Self::start_with_js_runtime`] with the user's own YouTube cookies as the last
+    /// step, for a public video YouTube serves only to a signed-in address.
+    pub(crate) fn start_with_access(
+        job_id: DownloadJobId,
+        request: MediaDownloadRequest,
+        executable: PathBuf,
+        js_runtime: Vec<String>,
+        cookie_args: Vec<String>,
+        notify: Notify,
+    ) -> io::Result<Self> {
         let control = Arc::new(DownloadControl::default());
         let events = Arc::new(Mutex::new(VecDeque::new()));
         events
@@ -1123,6 +1159,7 @@ impl MediaDownloadJob {
                     &request,
                     &executable,
                     &js_runtime,
+                    &cookie_args,
                     &worker_control,
                     &worker_events,
                     &notify,
@@ -1952,9 +1989,22 @@ fn directory_bytes(root: &Path, max_file_bytes: u64, stop_after: u64) -> io::Res
     let mut total = 0_u64;
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let metadata = fs::symlink_metadata(entry.path())?;
+        // The extractor renames and removes its part files while they are measured. What is
+        // gone by now takes no space; only the staging directory itself has to be there.
+        let entries = match fs::read_dir(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = match entry {
+                // macOS tells only here that the folder was removed after it was opened.
+                Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => break,
+                entry => entry?,
+            };
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                metadata => metadata?,
+            };
             if metadata.file_type().is_symlink() {
                 // Never traverse or inspect symlink targets while measuring staged size.
                 continue;
@@ -2457,6 +2507,35 @@ while :; do sleep 1; done
             !process_exists(pid),
             "ffmpeg-like descendant survived cancel"
         );
+    }
+
+    #[test]
+    fn files_that_vanish_while_they_are_measured_do_not_fail_the_download() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("media.mp4"), b"12345").unwrap();
+        let measured = AtomicBool::new(false);
+        let failure = thread::scope(|scope| {
+            scope.spawn(|| {
+                // As an extractor joins fragments: write, rename, remove, and the folder too.
+                let parts = root.path().join("parts");
+                let joined = root.path().join("joined");
+                while !measured.load(Ordering::Acquire) {
+                    fs::create_dir(&parts).unwrap();
+                    fs::write(parts.join("1.part"), b"").unwrap();
+                    fs::rename(parts.join("1.part"), &joined).unwrap();
+                    fs::remove_file(&joined).unwrap();
+                    fs::remove_dir(&parts).unwrap();
+                }
+            });
+            let failure = (0..20_000).find_map(|_| match directory_bytes(root.path(), 10, 10) {
+                Ok(5) => None,
+                other => Some(format!("{other:?}")),
+            });
+            measured.store(true, Ordering::Release);
+            failure
+        });
+        assert_eq!(failure, None);
+        assert!(directory_bytes(&root.path().join("missing"), 10, 10).is_err());
     }
 
     #[test]

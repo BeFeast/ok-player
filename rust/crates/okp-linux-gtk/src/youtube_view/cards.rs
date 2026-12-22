@@ -11,56 +11,140 @@ fn reason(card: &RankedVideo) -> String {
     card.label()
 }
 
+/// Cards built at once, when nothing says how many are needed: more than a tall window shows.
+const FIRST_CARDS: usize = 12;
+/// Cards added in one turn of the main loop while the rest of the feed is filled in.
+const CARD_STEP: usize = 2;
+/// Everything one card draws. A card whose look did not change keeps its widgets.
+#[derive(Clone, PartialEq)]
+pub(super) struct CardLook {
+    item: FeedVideo,
+    status: WatchStatus,
+    reason: Option<String>,
+    later: bool,
+    starred: bool,
+    taste: Option<TastePolarity>,
+    channel: Option<(String, bool, bool)>,
+}
+impl CardLook {
+    fn of(card: &RankedVideo, m: &Model) -> Self {
+        let v = &card.item;
+        let state = m.manager.state();
+        Self {
+            item: v.clone(),
+            status: card.status,
+            reason: show_reason(m).then(|| reason(card)),
+            later: state.is_watch_later(&v.video_id),
+            starred: state.is_favorite(&v.video_id),
+            taste: state
+                .taste(&TasteTarget::Video(v.video_id.clone()))
+                .map(|s| s.polarity),
+            channel: v.channel_id.as_ref().map(|id| {
+                let name = v.channel_name.clone().unwrap_or_else(|| m.channel_name(id));
+                let pinned = state.channel(id).is_some_and(|p| p.pinned_favorite);
+                (name, pinned, state.is_muted(id))
+            }),
+        }
+    }
+}
+
+/// What decides the shape of the feed around its cards.
+#[derive(Clone, PartialEq)]
+pub(super) struct FeedShape {
+    feed: FeedKind,
+    pane_width: i32,
+    grid: bool,
+    writable: bool,
+    total: usize,
+    /// Cards of the main list and of «Live & Premieres» that this page shows.
+    shown: (usize, usize),
+}
+
+/// A feed page: what it shows, and how much of it has widgets already.
+pub(super) struct BuiltFeed {
+    shape: FeedShape,
+    looks: Vec<CardLook>,
+    ranked: Vec<RankedVideo>,
+    layouts: [Option<gtk::Grid>; 2],
+    /// «Show more» or «Load more».
+    end: RefCell<Option<gtk::Button>>,
+    serial: u64,
+}
+
+impl BuiltFeed {
+    /// The grid, column and row of the card at `index`.
+    fn place(&self, index: usize) -> Option<(gtk::Grid, i32, i32)> {
+        let cols = self.shape.columns();
+        let (layout, i) = if index < self.shape.shown.0 {
+            (&self.layouts[0], index)
+        } else {
+            (&self.layouts[1], index - self.shape.shown.0)
+        };
+        Some((layout.clone()?, i as i32 % cols, i as i32 / cols))
+    }
+}
+impl FeedShape {
+    fn columns(&self) -> i32 {
+        if self.grid {
+            grid_columns(self.pane_width)
+        } else {
+            1
+        }
+    }
+}
+
 impl YoutubeView {
     pub(super) fn render_feed(self: &Rc<Self>) {
         let m = self.data.borrow();
-        let p = &m.prefs;
         let text = self.search.text();
         let result = m.query(m.feed.clone(), (!text.is_empty()).then(|| text.into()));
-        let grid = p.view_mode == ViewMode::Grid;
-        let cols = if grid {
-            grid_columns(self.pane_width())
-        } else {
-            1
-        };
         let total = result.items.len() + result.live.len();
+        let limit = self.limit.get();
+        let main = result.items.len().min(limit);
+        let shape = FeedShape {
+            feed: m.feed.clone(),
+            pane_width: self.pane_width(),
+            grid: m.prefs.view_mode == ViewMode::Grid,
+            writable: m.writable(),
+            total,
+            shown: (main, result.live.len().min(limit - main)),
+        };
+        let ranked: Vec<RankedVideo> = result
+            .items
+            .into_iter()
+            .take(shape.shown.0)
+            .chain(result.live.into_iter().take(shape.shown.1))
+            .collect();
+        let looks: Vec<CardLook> = ranked.iter().map(|card| CardLook::of(card, &m)).collect();
+        if self.update_cards(&shape, &looks, &ranked, &m) {
+            return;
+        }
         let anchor = self
             .cards
             .borrow()
             .get(self.cursor.borrow().index)
             .map(|(_, v)| v.video_id.clone());
+        // Everything down to the bottom of the viewport is there at once, the rest follows.
+        let adj = self.scroller.vadjustment();
+        let built = self.cards.borrow().len();
+        let reach = if self.cursor.borrow().scroll > 0. && adj.upper() > 0. {
+            let bottom = (self.cursor.borrow().scroll + adj.page_size()) / adj.upper();
+            (built as f64 * bottom).ceil() as usize + 2 * shape.columns() as usize
+        } else {
+            0
+        };
         self.thumbnails.reset_targets();
         self.cards.borrow_mut().clear();
         clear(&self.feed);
         if total == 0 {
-            let empty = column(6);
-            empty.add_css_class("yt-empty");
-            let (title, hint) = if self.busy.get() {
-                ("Loading videos…", "")
-            } else if !m.signed && matches!(m.feed, FeedKind::ForMe | FeedKind::AllSubscriptions) {
-                ("Discover videos", "Enter a topic above to search YouTube.")
-            } else if matches!(m.feed, FeedKind::Group(_)) {
-                (
-                    "No matching videos",
-                    "Assign channels from a video’s ⋯ menu.",
-                )
-            } else {
-                (
-                    "No matching videos",
-                    "Try another filter or refresh the feed.",
-                )
-            };
-            for (s, class) in [(title, "yt-title"), (hint, "yt-note")] {
-                let l = label(s, class);
-                l.set_halign(gtk::Align::Center);
-                l.set_wrap(true);
-                empty.append(&l);
-            }
-            self.feed.append(&empty);
+            self.feed.append(&self.empty_feed(&m));
         }
-        let mut remaining = self.limit.get();
-        for (section, cards) in [("", &result.items), ("Live & Premieres", &result.live)] {
-            if remaining == 0 || cards.is_empty() {
+        let mut layouts = [None, None];
+        for (slot, (section, count)) in layouts
+            .iter_mut()
+            .zip([("", shape.shown.0), ("Live & Premieres", shape.shown.1)])
+        {
+            if count == 0 {
                 continue;
             }
             if !section.is_empty() {
@@ -73,23 +157,201 @@ impl YoutubeView {
                 .hexpand(true)
                 .build();
             self.feed.append(&layout);
-            if grid && cards.len() < cols as usize {
+            let cols = shape.columns();
+            if shape.grid && count < cols as usize {
                 layout.attach(&row(0), cols - 1, 0, 1, 1);
             }
-            for (i, card) in cards.iter().take(remaining).enumerate() {
-                let index = self.cards.borrow().len();
-                let tile = self.card(card, index, &m, grid);
-                layout.attach(&tile, i as i32 % cols, i as i32 / cols, 1, 1);
-                self.cards.borrow_mut().push((tile, card.item.clone()));
-            }
-            remaining = remaining.saturating_sub(cards.len());
+            *slot = Some(layout);
         }
-        let shown = self.cards.borrow().len();
-        if total > shown {
-            self.feed.append(&self.action("Show more", "", |v| {
+        let index = anchor
+            .and_then(|id| ranked.iter().position(|card| card.item.video_id == id))
+            .unwrap_or(self.cursor.borrow().index);
+        {
+            let mut cursor = self.cursor.borrow_mut();
+            cursor.index = index;
+            cursor.step(0, ranked.len());
+        }
+        let first = if self.started.get() {
+            FIRST_CARDS.max(reach).max(self.cursor.borrow().index + 1)
+        } else {
+            1
+        };
+        let serial = self.built.borrow().as_ref().map_or(0, |b| b.serial) + 1;
+        self.built.replace(Some(BuiltFeed {
+            shape,
+            looks,
+            ranked,
+            layouts,
+            end: RefCell::default(),
+            serial,
+        }));
+        self.add_cards(first, &m);
+        self.restore();
+        if !self.feed_is_complete() {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(FILL_DELAY, move || {
+                glib::idle_add_local(move || {
+                    let Some(v) = weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    if v.built.borrow().as_ref().map(|b| b.serial) != Some(serial)
+                        || v.feed_is_complete()
+                    {
+                        return glib::ControlFlow::Break;
+                    }
+                    let step = if v.page.is_mapped() { CARD_STEP } else { 1 };
+                    v.add_cards(step, &v.data.borrow());
+                    if v.feed_is_complete() {
+                        v.thumbnails.pump(&v.scroller);
+                        if !v.started.get() {
+                            crate::history_view::lay_out_ahead(&v.page, v.width.get());
+                        }
+                    }
+                    glib::ControlFlow::Continue
+                });
+            });
+        }
+    }
+    fn feed_is_complete(&self) -> bool {
+        self.built
+            .borrow()
+            .as_ref()
+            .is_none_or(|b| self.cards.borrow().len() >= b.ranked.len())
+    }
+    /// Give every card its widgets now: a key may move past the cards built so far.
+    pub(super) fn complete_feed(self: &Rc<Self>) {
+        if !self.feed_is_complete() {
+            self.add_cards(usize::MAX, &self.data.borrow());
+        }
+    }
+    /// The page is opened while it is still being prepared: what the window shows comes first.
+    pub(super) fn complete_first_screen(self: &Rc<Self>) {
+        let cards = self.cards.borrow().len();
+        if cards < FIRST_CARDS && !self.feed_is_complete() {
+            self.add_cards(FIRST_CARDS - cards, &self.data.borrow());
+        }
+        self.complete_first_channels();
+    }
+    /// The next `count` cards, and what follows the last one.
+    fn add_cards(self: &Rc<Self>, count: usize, m: &Model) {
+        let built = self.built.borrow();
+        let Some(built) = built.as_ref() else {
+            return;
+        };
+        let start = self.cards.borrow().len();
+        let end = start.saturating_add(count).min(built.ranked.len());
+        let cursor = self.cursor.borrow().index;
+        for index in start..end {
+            let card = &built.ranked[index];
+            let tile = self.card(card, index, m, built.shape.grid);
+            selected(&tile, index == cursor);
+            if let Some((layout, column, line)) = built.place(index) {
+                layout.attach(&tile, column, line, 1, 1);
+                if !self.page.is_mapped() {
+                    // Off screen: styles and sizes are ready before the page is shown.
+                    tile.measure(gtk::Orientation::Horizontal, -1);
+                }
+            }
+            self.cards.borrow_mut().push((tile, card.item.clone()));
+        }
+        if end == built.ranked.len() {
+            self.feed_end(built, m);
+        }
+    }
+    /// The same videos in the same places: only the cards that look different are replaced.
+    /// The time watched changes every few seconds of a playing video, the feed does not.
+    fn update_cards(
+        self: &Rc<Self>,
+        shape: &FeedShape,
+        looks: &[CardLook],
+        ranked: &[RankedVideo],
+        m: &Model,
+    ) -> bool {
+        let mut built = self.built.borrow_mut();
+        let Some(built) = built.as_mut() else {
+            return false;
+        };
+        // `reset` drops the cards of a page it is about to replace.
+        if built.shape != *shape
+            || shape.total == 0
+            || self.cards.borrow().is_empty()
+            || !built
+                .looks
+                .iter()
+                .map(|look| &look.item.video_id)
+                .eq(looks.iter().map(|look| &look.item.video_id))
+        {
+            return false;
+        }
+        let cursor = self.cursor.borrow().index;
+        let mut changed = false;
+        for (index, look) in looks.iter().enumerate() {
+            if built.looks[index] == *look {
+                continue;
+            }
+            let Some(old) = self.cards.borrow().get(index).map(|(tile, _)| tile.clone()) else {
+                continue; // built later, from the new look
+            };
+            let Some((layout, column, line)) = built.place(index) else {
+                continue;
+            };
+            let tile = self.card(&ranked[index], index, m, shape.grid);
+            selected(&tile, index == cursor);
+            layout.remove(&old);
+            layout.attach(&tile, column, line, 1, 1);
+            self.cards.borrow_mut()[index] = (tile, look.item.clone());
+            changed = true;
+        }
+        built.looks = looks.to_vec();
+        built.ranked = ranked.to_vec();
+        if self.cards.borrow().len() == built.ranked.len() {
+            self.feed_end(built, m);
+        }
+        self.thumbnails.retry_failed();
+        if changed {
+            self.restore();
+        } else {
+            self.thumbnails.pump(&self.scroller);
+        }
+        true
+    }
+    fn empty_feed(&self, m: &Model) -> gtk::Box {
+        let empty = column(6);
+        empty.add_css_class("yt-empty");
+        let (title, hint) = if self.busy.get() {
+            ("Loading videos…", "")
+        } else if !m.signed && matches!(m.feed, FeedKind::ForMe | FeedKind::AllSubscriptions) {
+            ("Discover videos", "Enter a topic above to search YouTube.")
+        } else if matches!(m.feed, FeedKind::Group(_)) {
+            (
+                "No matching videos",
+                "Assign channels from a video’s ⋯ menu.",
+            )
+        } else {
+            (
+                "No matching videos",
+                "Try another filter or refresh the feed.",
+            )
+        };
+        for (s, class) in [(title, "yt-title"), (hint, "yt-note")] {
+            let l = label(s, class);
+            l.set_halign(gtk::Align::Center);
+            l.set_wrap(true);
+            empty.append(&l);
+        }
+        empty
+    }
+    /// «Show more» or «Load more» under the last card.
+    fn feed_end(self: &Rc<Self>, built: &BuiltFeed, m: &Model) {
+        if let Some(old) = built.end.take() {
+            self.feed.remove(&old);
+        }
+        let shape = &built.shape;
+        let button = if shape.total > shape.shown.0 + shape.shown.1 {
+            self.action("Show more", "", |v| {
                 v.limit.set(v.limit.get() + BATCH);
                 v.render_feed();
-            }));
+            })
         } else if let Some(key) = m.key()
             && let Some(token) = m
                 .cache
@@ -101,20 +363,12 @@ impl YoutubeView {
                 v.fetch(Some(key.clone()), Some(token.clone()));
             });
             b.set_sensitive(!self.busy.get());
-            self.feed.append(&b);
-        }
-        if let Some(id) = anchor
-            && let Some(i) = self
-                .cards
-                .borrow()
-                .iter()
-                .position(|(_, v)| v.video_id == id)
-        {
-            self.cursor.borrow_mut().index = i;
-        }
-        self.cursor.borrow_mut().step(0, shown);
-        self.highlight(false);
-        self.restore();
+            b
+        } else {
+            return;
+        };
+        self.feed.append(&button);
+        built.end.replace(Some(button));
     }
     pub(super) fn highlight(&self, reveal: bool) {
         let index = self.cursor.borrow().index;
@@ -377,7 +631,29 @@ impl YoutubeView {
             selected(&b, active);
             actions.append(&b);
         }
-        let (more, body) = menu("⋯", "Video and channel options");
+        // Its popover is built when it opens: a feed page has dozens of these buttons.
+        let more = gtk::MenuButton::new();
+        more.set_has_frame(false);
+        more.set_child(Some(&gtk::Image::from_icon_name("okp-view-more-symbolic")));
+        more.set_always_show_arrow(false);
+        more.add_css_class("yt-menu");
+        more.set_tooltip_text(Some("Video and channel options"));
+        more.set_valign(gtk::Align::Center);
+        let weak = Rc::downgrade(self);
+        let video = v.clone();
+        more.set_create_popup_func(move |more| {
+            if let Some(view) = weak.upgrade() {
+                let body = menu_body(more);
+                clear(&body);
+                view.card_menu(&body, &video, index);
+            }
+        });
+        actions.append(&more);
+        tile
+    }
+    fn card_menu(self: &Rc<Self>, body: &gtk::Box, v: &FeedVideo, index: usize) {
+        let m = self.data.borrow();
+        let state = m.manager.state();
         if let Some(id) = v.channel_id.clone() {
             let name = v
                 .channel_name
@@ -440,8 +716,6 @@ impl YoutubeView {
             v.page.clipboard().set_text(&url);
             v.toast.show("Link copied");
         }));
-        actions.append(&more);
-        tile
     }
 }
 

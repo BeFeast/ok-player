@@ -9,6 +9,9 @@ const WELCOME_ITEM_LIMIT: usize = 12;
 /// Maximum rows rendered per History page step so opening or switching to History stays
 /// well under 300ms even with hundreds of items and cached posters.
 pub(crate) const HISTORY_PAGE_SIZE: usize = 30;
+/// The pause between two rows of a page that is prepared ahead: a frame, so that the window
+/// keeps drawing.
+const PREPARE_STEP: std::time::Duration = std::time::Duration::from_millis(16);
 const HOME_CARD_WIDTH: i32 = 216;
 const HOME_CARD_HEIGHT: i32 = 122;
 const HOME_MOVIE_WIDTH: i32 = 150;
@@ -196,6 +199,19 @@ impl IdleInputs {
     }
 }
 
+/// Give a page that is not on screen the sizes and places it will have at `width`, so that
+/// its first frame only has to be drawn.
+pub(crate) fn lay_out_ahead(page: &gtk::Box, width: i32) {
+    let height = page.root().map_or(0, |window| window.height());
+    if page.is_mapped() || width <= 0 || height <= 0 {
+        return;
+    }
+    let (least_width, ..) = page.measure(gtk::Orientation::Horizontal, -1);
+    let width = width.max(least_width);
+    let (least_height, ..) = page.measure(gtk::Orientation::Vertical, width);
+    page.allocate(width, height.max(least_height), -1, None);
+}
+
 impl EmptySurface {
     /// The session history changed what Welcome and History list (its `changed` event), or
     /// they were hidden: rebuild them the next time they own the window.
@@ -276,16 +292,11 @@ impl EmptySurface {
                 history_models_match_visible(prev, &history_model, HISTORY_PAGE_SIZE)
             });
             if !same_visible || self.history_host.first_child().is_none() {
-                *self.history_model.borrow_mut() = Some(history_model.clone());
-                replace_box_child(
-                    &self.history_host,
-                    &history_page(
-                        self.clone(),
-                        parent,
-                        Rc::clone(state),
-                        Rc::clone(&status_toast),
-                        history_model,
-                    ),
+                self.set_history(
+                    parent,
+                    Rc::clone(state),
+                    Rc::clone(&status_toast),
+                    history_model,
                 );
             }
         }
@@ -306,7 +317,13 @@ impl EmptySurface {
             return;
         }
         self.leave_music_pages();
-        self.history_scrolled.set(false);
+        // The page keeps its place between visits, and the bar shows it.
+        self.history_scrolled.set(
+            self.history_host
+                .first_child()
+                .and_downcast::<gtk::ScrolledWindow>()
+                .is_some_and(|page| page.vadjustment().value() > 0.5),
+        );
         self.sync_shell_chrome();
         self.stack.set_visible_child_name("history");
         if env::var("OKP_HISTORY_STATE").ok().as_deref() == Some("loading") {
@@ -314,6 +331,7 @@ impl EmptySurface {
             return;
         }
 
+        self.fill_history(usize::MAX);
         let model = history_surface_model(&state);
         let unchanged = self
             .history_model
@@ -323,11 +341,97 @@ impl EmptySurface {
         if unchanged && self.history_host.first_child().is_some() {
             return;
         }
+        self.set_history(parent, state, status_toast, model);
+    }
+
+    /// Show `model` on the History page. A page that differs only in its rows takes them; a
+    /// playing video changes its own row every few seconds, not the page around it.
+    fn set_history(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+        model: HistorySurfaceModel,
+    ) {
+        let same_page = self.history_host.first_child().is_some()
+            && self
+                .history_model
+                .borrow()
+                .as_ref()
+                .is_some_and(|prev| history_page_shape(prev) == history_page_shape(&model));
         *self.history_model.borrow_mut() = Some(model.clone());
+        let update = self.history_update.borrow().clone();
+        if let Some(update) = update.filter(|_| same_page) {
+            update(model.items);
+            return;
+        }
+        *self.history_update.borrow_mut() = None;
+        *self.history_fill.borrow_mut() = None;
         replace_box_child(
             &self.history_host,
             &history_page(self.clone(), parent, state, status_toast, model),
         );
+        self.set_page_scrolled(IdlePage::History, false);
+    }
+
+    /// Give the next `count` rows of a prepared History page their widgets; whether the page
+    /// has all of them.
+    fn fill_history(&self, count: usize) -> bool {
+        let fill = self.history_fill.borrow().clone();
+        fill.is_none_or(|fill| fill(count))
+    }
+
+    /// Build History and YouTube before they are asked for, a row at a time so that nothing
+    /// on screen waits for it: the first visit is then as quick as every other one.
+    pub(crate) fn prepare_pages(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+    ) {
+        self.youtube.prepare(self.window_width());
+        self.prepare_history(parent, state, status_toast, |items| {
+            let mut rows: Vec<_> = items.into_iter().map(HistoryPageRow::check).collect();
+            project_available_posters(&mut rows, true);
+            rows
+        });
+    }
+
+    /// `check` looks for the media, posters and title tags of the whole history. Those can be
+    /// on a sleeping or unreachable network disk, so it never runs on the window's thread.
+    pub(crate) fn prepare_history(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+        check: impl FnOnce(Vec<HistoryItem>) -> Vec<HistoryPageRow> + Send + 'static,
+    ) {
+        if self.history_host.first_child().is_some() || env::var_os("OKP_HISTORY_STATE").is_some() {
+            return;
+        }
+        let items = state.borrow().history.search_including_missing("");
+        let surface = self.clone();
+        let parent = parent.clone();
+        let state = Rc::clone(state);
+        glib::spawn_future_local(async move {
+            let Ok(rows) = gtk::gio::spawn_blocking(move || check(items)).await else {
+                return;
+            };
+            if surface.history_host.first_child().is_some() {
+                return; // opened meanwhile, with a newer list
+            }
+            let model = history_model_of(&state.borrow(), rows);
+            surface.preparing.set(true);
+            surface.set_history(&parent, state, status_toast, model);
+            surface.preparing.set(false);
+            glib::timeout_add_local(PREPARE_STEP, move || {
+                if !surface.fill_history(1) {
+                    return glib::ControlFlow::Continue;
+                }
+                lay_out_ahead(&surface.history_host, surface.window_width());
+                glib::ControlFlow::Break
+            });
+        });
     }
 
     pub(crate) fn show_welcome(&self) {
@@ -1247,11 +1351,41 @@ pub(crate) fn history_models_match_visible(
     true
 }
 
+/// What a History page is built around, apart from its rows.
+fn history_page_shape(
+    model: &HistorySurfaceModel,
+) -> (
+    bool,
+    okp_core::settings::HistoryRetention,
+    bool,
+    bool,
+    bool,
+    bool,
+) {
+    (
+        model.private_session,
+        model.retention,
+        model.read_failed,
+        model.cleared,
+        model.no_match,
+        model.items.is_empty(),
+    )
+}
+
 fn history_surface_model(state: &Rc<RefCell<PlayerState>>) -> HistorySurfaceModel {
     let state = state.borrow();
-    let preview = env::var("OKP_HISTORY_STATE").ok();
     // The session store lists the page, media that is gone included (shown as Missing).
     let (mut items, _) = state.history.page_rows("", None);
+    // Share the same cached posters and generation queue as the welcome shelf. Private
+    // sessions expose cached posters but enqueue no new generation work. Missing media has
+    // no frame to show or generate.
+    project_available_posters(&mut items, state.private_session);
+    history_model_of(&state, items)
+}
+
+/// The History page over `items`, which are checked and have their posters.
+fn history_model_of(state: &PlayerState, mut items: Vec<HistoryPageRow>) -> HistorySurfaceModel {
+    let preview = env::var("OKP_HISTORY_STATE").ok();
     let read_failed = preview.as_deref() == Some("error") || state.history.read_failed();
     let cleared = preview.as_deref() == Some("cleared") || state.history.was_cleared();
     let no_match = preview.as_deref() == Some("no-match");
@@ -1261,10 +1395,6 @@ fn history_surface_model(state: &Rc<RefCell<PlayerState>>) -> HistorySurfaceMode
     ) {
         items.clear();
     }
-    // Share the same cached posters and generation queue as the welcome shelf. Private
-    // sessions expose cached posters but enqueue no new generation work. Missing media has
-    // no frame to show or generate.
-    project_available_posters(&mut items, state.private_session);
     HistorySurfaceModel {
         items,
         private_session: state.private_session,
@@ -1468,7 +1598,31 @@ fn history_page(
 
     type RenderRowsFn = Box<dyn Fn(&str)>;
     let rows_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let all_items = Rc::new(model.items);
+    let all_items = Rc::new(RefCell::new(model.items));
+    let drawn = Rc::new(RefCell::new(DrawnRows::default()));
+    let page_surface = surface.clone();
+    let build_row: BuildHistoryRow = {
+        let surface = surface.clone();
+        let state = Rc::clone(&state);
+        let parent = parent.clone();
+        let status_toast = Rc::clone(&status_toast);
+        Rc::new(move |row| {
+            history_row(
+                row,
+                surface.clone(),
+                Rc::clone(&state),
+                &parent,
+                Rc::clone(&status_toast),
+            )
+        })
+    };
+    {
+        let drawn = Rc::clone(&drawn);
+        let build_row = Rc::clone(&build_row);
+        *surface.history_fill.borrow_mut() = Some(Rc::new(move |count| {
+            drawn.borrow_mut().fill(count, &build_row)
+        }));
+    }
     let visible_limit = Rc::new(Cell::new(HISTORY_PAGE_SIZE));
     let render_rows: Rc<RefCell<Option<RenderRowsFn>>> = Rc::new(RefCell::new(None));
     {
@@ -1496,12 +1650,14 @@ fn history_page(
             });
             render_history_rows(
                 &rows_host,
-                &all_items,
+                &drawn,
+                &all_items.borrow(),
                 query,
                 filter_kind.get(),
                 view_mode.get(),
                 visible_limit.get(),
                 load_more,
+                &build_row,
                 surface.clone(),
                 Rc::clone(&state),
                 &parent,
@@ -1577,6 +1733,15 @@ fn history_page(
     });
     trigger_render("");
     content.append(&rows_host);
+    {
+        let search = search.downgrade();
+        *page_surface.history_update.borrow_mut() = Some(Rc::new(move |items| {
+            *all_items.borrow_mut() = items;
+            if let Some(search) = search.upgrade() {
+                trigger_render(search.text().as_str());
+            }
+        }));
+    }
     page
 }
 
@@ -1616,21 +1781,103 @@ enum HistoryFilterKind {
     Finished,
 }
 
+type BuildHistoryRow = Rc<dyn Fn(&HistoryPageRow) -> gtk::Overlay>;
+
+/// The List view as it was drawn, so that a newer history changes only its own rows.
+#[derive(Default)]
+struct DrawnRows {
+    /// Search, filter and narrow layout; nothing for the Covers view, which is always redrawn.
+    view: Option<(String, HistoryFilterKind, bool)>,
+    groups: Vec<DrawnGroup>,
+    end: Option<(usize, gtk::Widget)>,
+}
+
+/// One date group. The first `built` of its rows have widgets.
+struct DrawnGroup {
+    bucket: Option<HistoryBucket>,
+    list: gtk::FlowBox,
+    rows: Vec<HistoryPageRow>,
+    built: usize,
+}
+
+impl DrawnRows {
+    /// Give the next `count` rows their widgets; whether every row has them now.
+    fn fill(&mut self, mut count: usize, build: &BuildHistoryRow) -> bool {
+        for group in &mut self.groups {
+            while let Some(row) = group.rows.get(group.built) {
+                if count == 0 {
+                    return false;
+                }
+                group.insert_widget(group.built, &build(row));
+                group.built += 1;
+                count -= 1;
+            }
+        }
+        true
+    }
+}
+
+impl DrawnGroup {
+    fn insert_widget(&self, index: usize, widget: &gtk::Overlay) {
+        self.list.insert(widget, index as i32);
+        if let Some(slot) = widget.parent() {
+            slot.set_focusable(false);
+            if !slot.is_mapped() {
+                // A page that is prepared ahead has its styles and sizes ready as well.
+                slot.measure(gtk::Orientation::Horizontal, -1);
+            }
+        }
+    }
+    fn remove_widget(&self, index: usize) {
+        if let Some(slot) = self.list.child_at_index(index as i32) {
+            self.list.remove(&slot);
+        }
+    }
+    /// Turn the rows into `rows`. Rows that stay where they were are not touched.
+    fn update(&mut self, rows: Vec<HistoryPageRow>, build: &BuildHistoryRow) {
+        for index in (0..self.rows.len()).rev() {
+            let path = &self.rows[index].item.path;
+            if !rows.iter().any(|row| row.item.path == *path) {
+                self.remove_widget(index);
+                self.rows.remove(index);
+            }
+        }
+        for (index, row) in rows.into_iter().enumerate() {
+            if self.rows.get(index) == Some(&row) {
+                continue;
+            }
+            // It changed, moved here, or is new.
+            if let Some(old) = self
+                .rows
+                .iter()
+                .position(|old| old.item.path == row.item.path)
+            {
+                self.remove_widget(old);
+                self.rows.remove(old);
+            }
+            self.insert_widget(index, &build(&row));
+            self.rows.insert(index, row);
+        }
+        self.built = self.rows.len();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_history_rows(
     host: &gtk::Box,
+    drawn: &RefCell<DrawnRows>,
     items: &[HistoryPageRow],
     query: &str,
     filter_kind: HistoryFilterKind,
     covers_grid: bool,
     visible_limit: usize,
     on_load_more: Rc<dyn Fn()>,
+    build_row: &BuildHistoryRow,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     parent: &gtk::ApplicationWindow,
     status_toast: Rc<StatusToast>,
 ) {
-    clear_box(host);
     let query = query.trim().to_lowercase();
     let filtered = items
         .iter()
@@ -1661,10 +1908,94 @@ fn render_history_rows(
         })
         .collect::<Vec<_>>();
     if filtered.is_empty() {
+        *drawn.borrow_mut() = DrawnRows::default();
+        clear_box(host);
         host.append(&history_no_matches_state());
         return;
     }
-    let append_group = |target: &gtk::Box, group: &[&HistoryPageRow]| {
+    let (shown_count, remaining_count) = history_visible_window(filtered.len(), visible_limit);
+    let visible = &filtered[..shown_count];
+    let grouped = query.is_empty() && filter_kind == HistoryFilterKind::All;
+    let now = local_datetime(unix_now()).unwrap_or_else(fallback_local_datetime);
+    let bucket_of = |row: &HistoryPageRow| {
+        local_datetime(row.item.updated_at_unix)
+            .filter(|_| grouped)
+            .map(|when| history_format::bucket_for(when, now))
+    };
+    let narrow = history_is_narrow(if parent.width() > 0 {
+        parent.width()
+    } else {
+        parent.default_width()
+    });
+    let view = (query.clone(), filter_kind, narrow);
+    let groups: Vec<(Option<HistoryBucket>, Vec<&HistoryPageRow>)> = if grouped {
+        [
+            HistoryBucket::Today,
+            HistoryBucket::Yesterday,
+            HistoryBucket::EarlierThisWeek,
+            HistoryBucket::Earlier,
+        ]
+        .into_iter()
+        .map(|bucket| {
+            let rows = visible
+                .iter()
+                .copied()
+                .filter(|row| bucket_of(row) == Some(bucket))
+                .collect::<Vec<_>>();
+            (Some(bucket), rows)
+        })
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect()
+    } else {
+        vec![(None, visible.to_vec())]
+    };
+    let end_of_list = || -> gtk::Widget {
+        if remaining_count > 0 {
+            let more = gtk::Button::with_label(&format!("Show more ({remaining_count} remaining)"));
+            more.add_css_class("okp-history-load-more");
+            more.set_halign(gtk::Align::Center);
+            more.set_margin_top(14);
+            more.set_margin_bottom(12);
+            let cb = Rc::clone(&on_load_more);
+            more.connect_clicked(move |_| cb());
+            more.upcast()
+        } else {
+            let end = gtk::Label::new(Some("End of history"));
+            end.add_css_class("okp-history-end-cap");
+            end.upcast()
+        }
+    };
+    let mut before = drawn.take();
+    if !covers_grid
+        && grouped
+        && before.view.as_ref() == Some(&view)
+        && before
+            .groups
+            .iter()
+            .map(|group| group.bucket)
+            .eq(groups.iter().map(|(bucket, _)| *bucket))
+    {
+        before.fill(usize::MAX, build_row);
+        for (old, (_, rows)) in before.groups.iter_mut().zip(groups) {
+            old.update(rows.into_iter().cloned().collect(), build_row);
+        }
+        if before.end.as_ref().map(|(left, _)| *left) != Some(remaining_count) {
+            if let Some((_, old)) = before.end.take() {
+                host.remove(&old);
+            }
+            let end = end_of_list();
+            host.append(&end);
+            before.end = Some((remaining_count, end));
+        }
+        drawn.replace(before);
+        return;
+    }
+    let mut next = DrawnRows {
+        view: (!covers_grid).then_some(view),
+        ..DrawnRows::default()
+    };
+    clear_box(host);
+    let mut append_group = |target: &gtk::Box, bucket, group: Vec<&HistoryPageRow>| {
         if covers_grid {
             let win_w = if parent.width() > 0 {
                 parent.width()
@@ -1728,84 +2059,42 @@ fn render_history_rows(
                         }
                     });
             });
-            for row in group {
-                rows.append(&history_row(
-                    row,
-                    surface.clone(),
-                    Rc::clone(&state),
-                    parent,
-                    Rc::clone(&status_toast),
-                ));
-            }
-            let mut child = rows.first_child();
-            while let Some(widget) = child {
-                child = widget.next_sibling();
-                widget.set_focusable(false);
-            }
             target.append(&rows);
+            next.groups.push(DrawnGroup {
+                bucket,
+                list: rows,
+                rows: group.into_iter().cloned().collect(),
+                built: 0,
+            });
         }
     };
-    let (shown_count, remaining_count) = history_visible_window(filtered.len(), visible_limit);
-    let visible = &filtered[..shown_count];
-    let append_load_more = |target: &gtk::Box| {
-        if remaining_count > 0 {
-            let more = gtk::Button::with_label(&format!("Show more ({remaining_count} remaining)"));
-            more.add_css_class("okp-history-load-more");
-            more.set_halign(gtk::Align::Center);
-            more.set_margin_top(14);
-            more.set_margin_bottom(12);
-            let cb = Rc::clone(&on_load_more);
-            more.connect_clicked(move |_| cb());
-            target.append(&more);
+    for (bucket, rows) in groups {
+        let heading = gtk::Label::new(None);
+        heading.set_xalign(0.0);
+        if let Some(bucket) = bucket {
+            heading.set_text(&okp_core::shell_layout::sentence_case(
+                history_format::bucket_header(bucket),
+            ));
+            heading.add_css_class("okp-history-bucket");
         } else {
-            let end = gtk::Label::new(Some("End of history"));
-            end.add_css_class("okp-history-end-cap");
-            target.append(&end);
+            heading.set_text(&format!(
+                "{} result{}",
+                filtered.len(),
+                if filtered.len() == 1 { "" } else { "s" }
+            ));
+            heading.add_css_class("okp-history-result-caption");
         }
-    };
-
-    if !query.is_empty() || filter_kind != HistoryFilterKind::All {
-        let caption = gtk::Label::new(Some(&format!(
-            "{} result{}",
-            filtered.len(),
-            if filtered.len() == 1 { "" } else { "s" }
-        )));
-        caption.add_css_class("okp-history-result-caption");
-        caption.set_xalign(0.0);
-        host.append(&caption);
-        append_group(host, visible);
-        append_load_more(host);
-        return;
-    }
-
-    let now = local_datetime(unix_now()).unwrap_or_else(fallback_local_datetime);
-    for bucket in [
-        HistoryBucket::Today,
-        HistoryBucket::Yesterday,
-        HistoryBucket::EarlierThisWeek,
-        HistoryBucket::Earlier,
-    ] {
-        let bucket_items = visible
-            .iter()
-            .copied()
-            .filter(|row| {
-                local_datetime(row.item.updated_at_unix)
-                    .is_some_and(|when| history_format::bucket_for(when, now) == bucket)
-            })
-            .collect::<Vec<_>>();
-        if bucket_items.is_empty() {
-            continue;
-        }
-        let header = gtk::Label::new(Some(&okp_core::shell_layout::sentence_case(
-            history_format::bucket_header(bucket),
-        )));
-        header.add_css_class("okp-history-bucket");
-        header.set_xalign(0.0);
-        host.append(&header);
-        append_group(host, &bucket_items);
+        host.append(&heading);
+        append_group(host, bucket, rows);
     }
     // How long history is kept is the search field's tooltip and a Settings page.
-    append_load_more(host);
+    let end = end_of_list();
+    host.append(&end);
+    next.end = Some((remaining_count, end));
+    if !surface.preparing.get() {
+        next.fill(usize::MAX, build_row);
+    }
+    drawn.replace(next);
 }
 
 fn history_row(
@@ -1977,6 +2266,45 @@ fn history_row(
     actions.set_has_frame(false);
     actions.set_tooltip_text(Some("History actions"));
 
+    // The popover is made when it opens: a page has dozens of rows.
+    {
+        let item = item.clone();
+        let parent = parent.clone();
+        actions.set_create_popup_func(move |actions| {
+            if actions.popover().is_none() {
+                actions.set_popover(Some(&history_row_popover(
+                    &item,
+                    &surface,
+                    &state,
+                    &parent,
+                    &status_toast,
+                )));
+            }
+        });
+    }
+    actions_box.append(&actions);
+    overlay.add_overlay(&actions_box);
+
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(3);
+    {
+        let actions_for_ctx = actions.clone();
+        right_click.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            actions_for_ctx.popup();
+        });
+    }
+    overlay.add_controller(right_click);
+    overlay
+}
+
+fn history_row_popover(
+    item: &HistoryItem,
+    surface: &EmptySurface,
+    state: &Rc<RefCell<PlayerState>>,
+    parent: &gtk::ApplicationWindow,
+    status_toast: &Rc<StatusToast>,
+) -> gtk::Popover {
     let action_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     action_list.add_css_class("okp-history-actions-popover");
     let popover = gtk::Popover::new();
@@ -1988,8 +2316,8 @@ fn history_row(
     if commands.contains(&okp_core::history::HistoryRowCommand::SaveVideo) {
         let save = history_action_button("okp-go-down-symbolic", "Save video…");
         let save_parent = parent.clone();
-        let save_state = Rc::clone(&state);
-        let save_toast = Rc::clone(&status_toast);
+        let save_state = Rc::clone(state);
+        let save_toast = Rc::clone(status_toast);
         let save_source = item.source();
         let save_title = item.title.clone();
         let save_popover = popover.clone();
@@ -2010,8 +2338,8 @@ fn history_row(
     if commands.contains(&okp_core::history::HistoryRowCommand::RemoveFromHistory) {
         let remove = history_action_button("okp-list-remove-symbolic", "Remove from history");
         let remove_surface = surface.clone();
-        let remove_state = Rc::clone(&state);
-        let remove_toast = Rc::clone(&status_toast);
+        let remove_state = Rc::clone(state);
+        let remove_toast = Rc::clone(status_toast);
         let remove_source = item.source();
         let remove_popover = popover.clone();
         remove.connect_clicked(move |_| {
@@ -2027,10 +2355,10 @@ fn history_row(
     }
     if commands.contains(&okp_core::history::HistoryRowCommand::MoveToTrash) {
         let trash = history_action_button("okp-edit-clear-symbolic", "Move to Trash…");
-        let trash_surface = surface;
+        let trash_surface = surface.clone();
         let trash_parent = parent.clone();
-        let trash_state = Rc::clone(&state);
-        let trash_toast = Rc::clone(&status_toast);
+        let trash_state = Rc::clone(state);
+        let trash_toast = Rc::clone(status_toast);
         let trash_source = item.source();
         let trash_popover = popover.clone();
         trash.connect_clicked(move |_| {
@@ -2045,21 +2373,7 @@ fn history_row(
         });
         action_list.append(&trash);
     }
-    actions.set_popover(Some(&popover));
-    actions_box.append(&actions);
-    overlay.add_overlay(&actions_box);
-
-    let right_click = gtk::GestureClick::new();
-    right_click.set_button(3);
-    {
-        let actions_for_ctx = actions.clone();
-        right_click.connect_pressed(move |gesture, _, _, _| {
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            actions_for_ctx.popup();
-        });
-    }
-    overlay.add_controller(right_click);
-    overlay
+    popover
 }
 
 pub(crate) fn history_action_button(icon_name: &str, label: &str) -> gtk::Button {
