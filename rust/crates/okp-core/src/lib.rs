@@ -135,5 +135,6 @@ pub mod youtube_signing;
 pub mod youtube_storyboard;
 pub mod youtube_storyboard_timeline;
 pub mod youtube_stream;
+mod youtube_watch_page;
 
 pub use app::{AppIdentity, Platform};
