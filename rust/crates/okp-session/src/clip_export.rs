@@ -1148,9 +1148,11 @@ impl ExportPlan {
             RemoteSource::Stream(stream) => {
                 progress("Downloading the selection…".into(), None);
                 self.stage_stream(stream, ffmpeg, preview, control)?;
+                // Probe before the origin is known: the probe has no seek to move.
+                let color = self.input_color(ffmpeg, control)?;
                 // The staged packets keep the player's timeline.
                 self.transport_origin = Some(0.0);
-                return self.input_color(ffmpeg, control);
+                return Ok(color);
             }
         };
         let mut out = file.reopen().map_err(|_| {
