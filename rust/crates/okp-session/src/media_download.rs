@@ -1996,7 +1996,11 @@ fn directory_bytes(root: &Path, max_file_bytes: u64, stop_after: u64) -> io::Res
             entries => entries?,
         };
         for entry in entries {
-            let entry = entry?;
+            let entry = match entry {
+                // macOS tells only here that the folder was removed after it was opened.
+                Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => break,
+                entry => entry?,
+            };
             let metadata = match fs::symlink_metadata(entry.path()) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 metadata => metadata?,
