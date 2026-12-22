@@ -673,6 +673,11 @@ enum HistoryAction: Codable, Equatable {
     case setRemoteHidden(id: String, updatedAtUnix: Int64, fromHistory: Bool, hidden: Bool)
     /// Forget one entry; the media itself is untouched.
     case remove(source: MediaSource)
+    /// The missing media is now at `to`: its entry and saved position move there.
+    case relocate(source: MediaSource, to: MediaSource)
+    /// Remove every local entry whose file is gone; files on a drive that is not
+    /// connected keep theirs.
+    case removeMissing
     /// Remove all persisted history rows without deleting user media.
     case clear
     /// Persist retention to settings and prune older history rows.
@@ -716,8 +721,11 @@ struct HistoryCandidate: Codable, Equatable {
 enum HistoryQuery: Codable, Equatable {
     case libraryMarks(paths: [String])
     case continueWatching(limit: UInt32, utcOffsetSeconds: Int32, remote: [HistoryCandidate] = [])
+    /// `missing` keeps only the entries `removeMissing` would remove.
     case timeline(search: String, utcOffsetSeconds: Int32, limit: UInt32, category: HistoryCategory? = nil,
-                  remote: [HistoryCandidate] = [])
+                  remote: [HistoryCandidate] = [], missing: Bool = false)
+    /// How many entries `removeMissing` would remove.
+    case missing
     /// The newest entries for the welcome screen's Continue watching shelf.
     /// `utcOffsetSeconds` is the shell's current offset from UTC, for the labels.
     case welcomeShelf(limit: UInt32, utcOffsetSeconds: Int32)
@@ -770,6 +778,8 @@ struct HistoryEntry: Codable, Equatable {
     var resumeFrom: Double?
     /// Replies omit this flag when the source is available.
     var available: Bool? = nil
+    /// `true` when the unavailable file may only be on a drive that is not connected.
+    var offline: Bool? = nil
     /// `true` when a ready karaoke result is cached for the local file as it is now;
     /// omitted otherwise.
     var karaoke: Bool? = nil
@@ -798,6 +808,7 @@ enum HistoryQueryResult: Codable, Equatable {
     /// recorded since is listed; `unreadableCopy` is where that file was moved.
     case page(privateSession: Bool, readFailed: Bool, unreadableCopy: String?, summary: String, endCap: String,
               sections: [HistorySection])
+    case missing(count: UInt64)
     case privacy(privateSession: Bool, retention: HistoryRetention, retentionOptions: [HistoryRetentionOption],
                  cleared: Bool, entryCount: UInt64)
 }

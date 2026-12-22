@@ -24,6 +24,7 @@
 //! is held only to serialise the document.
 
 mod karaoke_badges;
+mod missing;
 mod shell;
 mod store;
 #[cfg(test)]
@@ -1194,6 +1195,36 @@ impl SessionHistory {
                     }
                 }
             }
+            HistoryAction::Relocate { source, to } => {
+                if self.private_session {
+                    return HistoryActionResult::Unchanged {};
+                }
+                let (from, to) = (source.to_item(), to.to_item());
+                if !matches!(&to, PlaylistItem::Local(path) if path.is_file()) {
+                    return HistoryActionResult::Failed {
+                        message: "The chosen file is not there.".to_owned(),
+                    };
+                }
+                self.collect(queue);
+                let active = self.current.as_ref().is_some_and(|c| c.source == from);
+                let writer = self.writer.as_ref();
+                let moved = self.store.relocate_with(&from, &to, active, |document| {
+                    writer.map_or(Ok(()), |writer| writer.write_now(document))
+                });
+                self.saved_edit(moved, queue)
+            }
+            HistoryAction::RemoveMissing {} => {
+                if self.private_session {
+                    return HistoryActionResult::Unchanged {};
+                }
+                self.collect(queue);
+                let active = self.current.as_ref().map(|current| current.source.clone());
+                let writer = self.writer.as_ref();
+                let removed = self.store.remove_missing_with(active.as_ref(), |document| {
+                    writer.map_or(Ok(()), |writer| writer.write_now(document))
+                });
+                self.saved_edit(removed.map(|count| count > 0), queue)
+            }
             HistoryAction::Clear {} => self.clear(queue),
             HistoryAction::SetRetention { retention } => {
                 self.apply_retention(*retention, false, queue)
@@ -1215,6 +1246,33 @@ impl SessionHistory {
             HistoryAction::Open { .. } => HistoryActionResult::Failed {
                 message: "History Open is handled by the session".to_owned(),
             },
+        }
+    }
+
+    /// Report an edit that was written at once, or rolled back when it could not be.
+    fn saved_edit(
+        &mut self,
+        result: io::Result<bool>,
+        queue: &mut Coalescer,
+    ) -> HistoryActionResult {
+        match result {
+            Ok(true) => {
+                self.save_failing = false;
+                self.unsaved_since = None;
+                queue.push_once(Event::History {
+                    event: HistoryEvent::Changed {},
+                });
+                HistoryActionResult::Done {}
+            }
+            Ok(false) => HistoryActionResult::Unchanged {},
+            Err(error) => {
+                // Changes made before this edit may not be on disk.
+                self.store.mark_unsaved();
+                self.unsaved_since.get_or_insert_with(Instant::now);
+                HistoryActionResult::Failed {
+                    message: format!("the history could not be saved: {error}"),
+                }
+            }
         }
     }
 
@@ -1386,7 +1444,9 @@ impl SessionHistory {
                         sections: Vec::new(),
                     };
                 }
-                HistoryQuery::Privacy {} | HistoryQuery::LibraryMarks { .. } => {}
+                HistoryQuery::Privacy {}
+                | HistoryQuery::Missing {}
+                | HistoryQuery::LibraryMarks { .. } => {}
             }
         }
         let now = self.store.now_unix();
@@ -1426,12 +1486,15 @@ impl SessionHistory {
                 limit,
                 category,
                 remote,
+                missing,
             } => {
-                let timeline = self.feed(remote, now, *offset).timeline(
-                    search,
-                    *category,
-                    (*limit).max(1) as usize,
-                );
+                let feed = self.feed(remote, now, *offset);
+                let limit = (*limit).max(1) as usize;
+                let timeline = if *missing {
+                    feed.missing_timeline(search, *category, limit, &missing::is_gone)
+                } else {
+                    feed.timeline(search, *category, limit)
+                };
                 let now_local = local_datetime(now, *offset);
                 let entries = timeline.rows.into_iter().map(|row| {
                     let available =
@@ -1497,6 +1560,13 @@ impl SessionHistory {
                     String::new(),
                 )
             }
+            HistoryQuery::Missing {} => HistoryQueryResult::Missing {
+                count: if self.private_session {
+                    0
+                } else {
+                    self.store.missing_keys().len() as u64
+                },
+            },
             HistoryQuery::Privacy {} => HistoryQueryResult::Privacy {
                 private_session: self.private_session,
                 retention: self.retention,
@@ -1529,6 +1599,7 @@ impl SessionHistory {
         available: bool,
     ) -> HistoryEntry {
         let mut entry = self.entry(&row.item, now, offset);
+        let item_path = row.item.path.clone();
         if row.remote_id.is_some() {
             entry.source = MediaSource::url(row.item.path);
         }
@@ -1541,6 +1612,7 @@ impl SessionHistory {
         entry.hidden_from_continue = row.hidden_from_continue.then_some(true);
         entry.recent = row.recent.then_some(true);
         entry.available = (!available).then_some(false);
+        entry.offline = (!available && !missing::is_gone(&item_path)).then_some(true);
         entry.resume_from = if self.resume_enabled && available {
             row.resume_from
         } else {
@@ -1628,6 +1700,7 @@ impl SessionHistory {
                 self.store.resume_position_for_source(&source)
             },
             available: None,
+            offline: None,
             karaoke: None,
             category: None,
             preview_from: None,
