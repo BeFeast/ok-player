@@ -543,7 +543,7 @@ fn transport_playlist(ffmpeg: &Path, dir: &Path) {
     );
 }
 
-/// Half of one part arrives, whether or not the server said how long it is.
+/// Only the start of one part arrives, whether or not the server said how long it is.
 #[test]
 fn a_clip_with_a_broken_segment_is_not_published() {
     let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
@@ -559,13 +559,14 @@ fn a_clip_with_a_broken_segment_is_not_published() {
     let job = export(&session, 3.0, 10.0, &tmp.path().join("whole.mp4"));
     assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
 
-    let half = length / 2;
+    // A twentieth, in whole transport packets: FFmpeg finds nothing wrong with it.
+    let start = length / 20 / 188 * 188;
     for (case, fault) in [
         ("announced", Fault::Cut),
         ("unannounced", Fault::CutUnannounced),
         ("chunked", Fault::CutChunked),
     ] {
-        let (base, _) = serve(tmp.path(), Some(("part-3.ts", half, fault)));
+        let (base, _) = serve(tmp.path(), Some(("part-3.ts", start, fault)));
         let (session, _engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));
         let clip = tmp.path().join("clip.mp4");
         let job = export(&session, 3.0, 10.0, &clip);
