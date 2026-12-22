@@ -6322,14 +6322,16 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
         );
         let shim_env = mat.extra_env.clone();
         let handle = thread::spawn(move || {
-            let mut child = std::process::Command::new(&shim)
-                .args(["run", "--no-prompt", "-"])
-                .envs(shim_env)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
+            // The shim was just written: another test thread's fork can still hold it open.
+            let mut child = okp_core::process_spawn::spawn(
+                std::process::Command::new(&shim)
+                    .args(["run", "--no-prompt", "-"])
+                    .envs(shim_env)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped()),
+            )
+            .unwrap();
             child
                 .stdin
                 .take()

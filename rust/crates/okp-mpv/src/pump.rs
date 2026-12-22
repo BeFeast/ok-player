@@ -303,6 +303,24 @@ impl EventPump {
         lock(&self.shared.snapshot).playback_diagnostics.clone()
     }
 
+    /// The clock and the diagnostics of one pass. Read one after the other, they can come
+    /// from two passes and pair a finished cache pause with a clock that already runs.
+    pub(crate) fn playback_with_diagnostics(&self) -> (PlaybackState, PlaybackDiagnostics) {
+        let snapshot = lock(&self.shared.snapshot);
+        (snapshot.playback, snapshot.playback_diagnostics.clone())
+    }
+
+    /// Publishes a pass the way the pump thread does, from any thread.
+    #[cfg(test)]
+    pub(crate) fn publisher(&self) -> impl Fn(PlaybackState, PlaybackDiagnostics) + Send + use<> {
+        let shared = Arc::clone(&self.shared);
+        move |playback, diagnostics| {
+            let mut snapshot = lock(&shared.snapshot);
+            snapshot.playback = playback;
+            snapshot.playback_diagnostics = diagnostics;
+        }
+    }
+
     pub(crate) fn take_wayland_presentation_feedback(&self) -> Vec<WaylandPresentationFeedback> {
         std::mem::take(&mut *lock(&self.shared.wayland_presentation_feedback))
     }

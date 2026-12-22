@@ -2095,7 +2095,7 @@ impl Engine for MpvEngine {
 
     fn observe(&self) -> Observation {
         let engine = &self.mpv;
-        let diagnostics = engine.observed_playback_diagnostics();
+        let (playback, diagnostics) = engine.observed_playback_with_diagnostics();
         let (tracks, secondary_subtitle_id) = engine.observed_tracks_and_secondary_subtitle();
         let mut audio_output = engine.observed_audio_output();
         if self.normalization_requires_tags {
@@ -2113,7 +2113,7 @@ impl Engine for MpvEngine {
             .and_then(|section| section.rows.iter().find(|row| row.label == "Transfer"))
             .map(|row| row.value.clone());
         Observation {
-            playback: engine.observed_playback_state(),
+            playback,
             subtitle_delay: engine.observed_subtitle_delay(),
             subtitle_scale: Some(engine.observed_subtitle_scale()),
             secondary_subtitle_id,

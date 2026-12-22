@@ -2410,15 +2410,16 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN"
             // and temp files live strictly inside OKP_EJS_TMP (not $TMPDIR).
             let ext_tmp = root.path().join("caller-tmp");
             fs::create_dir_all(&ext_tmp).unwrap();
-            let mut child = Command::new(broker.shim_path())
-                .args(["run", "--no-prompt", "-"])
-                .envs(broker.env_vars(false, true))
-                .env("TMPDIR", &ext_tmp)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
+            let mut child = crate::process_spawn::spawn(
+                Command::new(broker.shim_path())
+                    .args(["run", "--no-prompt", "-"])
+                    .envs(broker.env_vars(false, true))
+                    .env("TMPDIR", &ext_tmp)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )
+            .unwrap();
             child
                 .stdin
                 .take()
@@ -2637,11 +2638,15 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN"
             }
 
             // Verify `--version` fast path reads OKP_EJS_VER_FILE while keeping env immutable.
-            let ver_out = Command::new(broker.shim_path())
-                .arg("--version")
-                .envs(broker.env_vars(false, true))
-                .output()
-                .unwrap();
+            let ver_out = crate::process_spawn::spawn(
+                Command::new(broker.shim_path())
+                    .arg("--version")
+                    .envs(broker.env_vars(false, true))
+                    .stdout(Stdio::piped()),
+            )
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
             assert!(ver_out.status.success());
             assert_eq!(
                 String::from_utf8_lossy(&ver_out.stdout).trim(),
@@ -2717,14 +2722,15 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN"
 
             // 1. Cold solve over real shim (curl -> UDS -> real Deno 2.9.9 Web Worker) -> HTTP 200.
             let run_shim = |input: &str, allow_write: bool| -> String {
-                let mut child = Command::new(broker.shim_path())
-                    .args(["run", "--no-prompt", "--no-remote", "--no-config", "-"])
-                    .envs(broker.env_vars(allow_write, true))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap();
+                let mut child = crate::process_spawn::spawn(
+                    Command::new(broker.shim_path())
+                        .args(["run", "--no-prompt", "--no-remote", "--no-config", "-"])
+                        .envs(broker.env_vars(allow_write, true))
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped()),
+                )
+                .unwrap();
                 child
                     .stdin
                     .take()
@@ -2804,14 +2810,15 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN"
                 .solve_script_for_test(&mutated_script, false, WorkerPriority::Foreground)
                 .unwrap_err();
             assert_eq!(err_409.0, 409, "{err_409:?}");
-            let mut fb_child = Command::new(broker2.shim_path())
-                .args(["run", "--no-prompt", "--no-remote", "--no-config", "-"])
-                .envs(broker2.env_vars(false, true))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
+            let mut fb_child = crate::process_spawn::spawn(
+                Command::new(broker2.shim_path())
+                    .args(["run", "--no-prompt", "--no-remote", "--no-config", "-"])
+                    .envs(broker2.env_vars(false, true))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )
+            .unwrap();
             fb_child
                 .stdin
                 .take()

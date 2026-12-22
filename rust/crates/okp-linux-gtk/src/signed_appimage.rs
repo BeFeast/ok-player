@@ -591,10 +591,13 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         // Symlink instead of copy so no write descriptor is open while other test threads fork.
         std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
         let mut command = Command::new(helper);
-        command.args(["-c", r#"read -r message; printf '%s' "$message""#]);
+        // The helper names its own executable. Seen from here, `/proc/<pid>/exe` can still be
+        // this test binary for a moment after spawn returns.
+        command.args([
+            "-c",
+            r#"read -r message; exe="$(readlink "/proc/$$/exe")"; printf '%s %s' "$message" "$exe""#,
+        ]);
         let mut child = spawn_detached(&command, managed.path()).unwrap();
-        let executable = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
-        assert!(executable.starts_with(managed.path()), "{executable:?}");
         original.close().unwrap();
         child
             .stdin
@@ -604,6 +607,13 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        assert_eq!(output.stdout, b"verified");
+        let output = String::from_utf8(output.stdout).unwrap();
+        let executable = output
+            .strip_prefix("verified ")
+            .expect("the message came back");
+        assert!(
+            Path::new(executable).starts_with(managed.path()),
+            "{executable:?}"
+        );
     }
 }
