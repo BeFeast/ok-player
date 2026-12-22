@@ -846,3 +846,73 @@ extension JellyfinLibraryTests {
         XCTAssertEqual(start, 14.5)
     }
 }
+
+extension JellyfinLibraryTests {
+    private func film(_ id: String) -> JellyfinTitle {
+        JellyfinTitle(id: id, title: id, kind: "Movie", series: nil, overview: nil, year: nil, season: nil,
+                      episode: nil, duration: 180, position: 0, progress: 0, artwork: false)
+    }
+
+    private func library(_ films: [JellyfinTitle], similar: [String: [JellyfinTitle]],
+                         sent: @escaping ([String: Any]) -> Void = { _ in }) -> JellyfinLibrary {
+        let library = JellyfinLibrary { request, reply in
+            sent(request)
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Reader"))
+            case "visibility": reply(JellyfinReply())
+            case "resume": reply(JellyfinReply(items: films))
+            case "similar": reply(JellyfinReply(items: similar[request["id"] as? String ?? ""] ?? []))
+            default: break
+            }
+        }
+        library.connect(password: "fictional")
+        return library
+    }
+
+    func testBackWalksThroughSimilarFilmsBeforeTheShelf() {
+        let sea = film("sea"), sky = film("sky"), ground = film("ground")
+        let library = library([sea], similar: ["sea": [sky], "sky": [ground]])
+        library.selection = sky
+        XCTAssertNil(library.selection, "Not offered yet")
+        library.selection = sea
+        library.loadSimilar(sea)
+        library.openSimilar(sky)
+        XCTAssertEqual(library.selection, sky)
+        XCTAssertTrue(library.similar.isEmpty)
+        library.loadSimilar(sky)
+        library.openSimilar(ground)
+        library.closeSelection()
+        XCTAssertEqual(library.selection, sky)
+        library.closeSelection()
+        XCTAssertEqual(library.selection, sea)
+        library.closeSelection()
+        XCTAssertNil(library.selection)
+        library.selection = sky
+        XCTAssertNil(library.selection, "The offer ends with the shelf")
+    }
+
+    func testOnlyATrailerKeepsTheFilmPageOpen() {
+        let sea = film("sea")
+        let library = library([sea], similar: [:])
+        library.selection = sea
+        library.keepPageOnce()
+        library.dismiss()
+        XCTAssertEqual(library.selection, sea)
+        library.dismiss()
+        XCTAssertNil(library.selection)
+    }
+
+    func testScenesFollowThePowerAndAreNotAskedTwice() {
+        var asked: [Bool] = []
+        let library = library([], similar: [:]) { request in
+            if request["action"] as? String == "scout" { asked.append(request["library"] as? Bool ?? false) }
+        }
+        library.prepareScenes(ahead: true)
+        library.prepareScenes(ahead: true)
+        library.prepareScenes(ahead: false)
+        XCTAssertEqual(asked, [true, false])
+        library.signOut()
+        library.prepareScenes(ahead: true)
+        XCTAssertEqual(asked, [true, false])
+    }
+}
