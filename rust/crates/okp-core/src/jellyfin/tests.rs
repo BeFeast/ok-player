@@ -25,6 +25,12 @@ const ID: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
 const LOGIN: &str = r#"{"User":{"Name":"Ada"},"AccessToken":"private-token","SessionInfo":{"Path":"private-path"}}"#;
 const CODE: &str = r#"{"Authenticated":false,"Secret":"private-secret","Code":"123456"}"#;
 
+/// Upper bound on one step of the fake server, so that a missing request fails
+/// the test instead of hanging it. Between two requests the client writes and
+/// syncs its viewing state and compares whole media blocks in a debug build,
+/// which takes seconds on a busy disk or CPU, so this stays far above that.
+const SERVER_WAIT: Duration = Duration::from_secs(60);
+
 struct Request {
     line: String,
     auth: String,
@@ -34,9 +40,7 @@ struct Request {
 }
 
 fn read_request(mut stream: &TcpStream) -> Request {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    stream.set_read_timeout(Some(SERVER_WAIT)).unwrap();
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -110,7 +114,7 @@ fn serve_with_writer(
     let handle = thread::spawn(move || {
         let mut requests = Vec::new();
         for (status, body, headers) in replies {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + SERVER_WAIT;
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,

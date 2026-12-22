@@ -639,7 +639,8 @@ pub(crate) struct PlaylistPoll {
 /// toast the last poll asked for.
 #[cfg(test)]
 pub(crate) fn settle_playlist(state: &Rc<RefCell<PlayerState>>) -> Option<&'static str> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Only a read that never lands uses this up, see `READ_LIMIT` in the tests below.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut toast = None;
     while state.borrow().playlist.is_reading() && std::time::Instant::now() < deadline {
         toast = poll_playlist(state).toast.or(toast);
@@ -2972,9 +2973,14 @@ mod folder_up_next_tests {
         folder
     }
 
+    /// When a test gives up on a background folder read. A wait ends as soon as
+    /// the read is in, so this only has to be far above what a loaded build host
+    /// needs for one: sorting 5,000 names in a debug build took over 10 s there.
+    const READ_LIMIT: Duration = Duration::from_secs(60);
+
     /// Runs the shell's poll step until Up Next holds `len` items or the deadline passes.
     fn poll_until_len(state: &Rc<RefCell<PlayerState>>, len: usize) -> Vec<PlaylistItem> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + READ_LIMIT;
         loop {
             poll_playlist(state);
             let items = state.borrow().playlist.list().items().to_vec();
@@ -3034,7 +3040,7 @@ mod folder_up_next_tests {
             );
             assert_eq!(state.playlist.list().current_index(), Some(0));
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + READ_LIMIT;
         while reader.entered() == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -3224,7 +3230,7 @@ mod folder_up_next_tests {
     }
 
     fn wait_until_entered(reader: &HeldReader, count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + READ_LIMIT;
         while reader.entered() < count && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }

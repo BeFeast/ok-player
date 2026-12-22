@@ -199,7 +199,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
         let staging = root.path().join("staging");
         fs::create_dir(&staging).unwrap();
         let tools = TranscriptionAudioTools {
-            yt_dlp: Some(fake_yt_dlp(root.path(), "sleep 30")),
+            yt_dlp: Some(fake_yt_dlp(root.path(), "sleep 600")),
             js_runtime: Vec::new(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -210,7 +210,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
         });
         let started = std::time::Instant::now();
         assert_eq!(tools.fetch(PAGE, &staging, &cancel), Err(AUDIO_CANCELED));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < crate::WAIT_LIMIT);
         canceller.join().unwrap();
     }
 }

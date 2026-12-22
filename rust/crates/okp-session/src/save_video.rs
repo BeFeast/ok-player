@@ -1481,7 +1481,7 @@ mod tests {
     }
 
     fn wait_terminal_events(save: &mut SessionSaveVideo) -> Vec<SaveVideoEvent> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         let mut collected = Vec::new();
         while Instant::now() < deadline {
             let batch = save.poll(false);

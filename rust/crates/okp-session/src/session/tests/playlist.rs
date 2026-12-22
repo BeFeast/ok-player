@@ -17,7 +17,8 @@ struct Gate {
 
 impl Gate {
     fn wait(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Longer than any wait for what must happen while the gate is closed.
+        let deadline = Instant::now() + 2 * WAIT_LIMIT;
         let mut open = lock(&self.open);
         while !*open {
             let now = Instant::now();
@@ -240,13 +241,11 @@ fn a_local_open_plays_at_once_while_a_slow_folder_scan_runs_and_fills_up_next_af
     let (sender, receiver) = mpsc::channel();
     let reply = thread::scope(|scope| {
         scope.spawn(|| sender.send(session.dispatch(&open("/media/Episode 2.mkv"))));
-        receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| {
-                // Let the blocked open finish so the scope can end.
-                gate.release();
-                panic!("the open did not return while the folder read was held")
-            })
+        receiver.recv_timeout(WAIT_LIMIT).unwrap_or_else(|_| {
+            // Let the blocked open finish so the scope can end.
+            gate.release();
+            panic!("the open did not return while the folder read was held")
+        })
     });
     assert!(
         matches!(reply, DispatchResult::Accepted { .. }),

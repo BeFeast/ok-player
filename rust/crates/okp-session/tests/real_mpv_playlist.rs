@@ -278,6 +278,8 @@ fn edited_queue_relaunch(mixed: bool) {
     let at_77 = |s: &SessionSnapshot| s.time_pos.is_some_and(|t| (t - 77.0).abs() < 0.1);
     let before = {
         let session = Session::new(&config).unwrap();
+        // This checks what a quit saves, not how fast the disk syncs it.
+        session.set_quit_save_timeout(common::WAIT_LIMIT);
         assert!(matches!(
             session.dispatch(&Command::Playlist {
                 action: PlaylistAction::OpenSaved {
@@ -384,6 +386,7 @@ fn relaunch_captures_playing_time_without_leaking_pause_or_start_into_the_next_o
     };
     let last = {
         let session = Session::new(&config).unwrap();
+        session.set_quit_save_timeout(common::WAIT_LIMIT);
         session.dispatch(&title(&first, Some(77.0)));
         assert!(wait_for(|| {
             let snapshot = session.snapshot();

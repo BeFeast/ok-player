@@ -844,7 +844,7 @@ mod tests {
         snapshot: &SessionSnapshot,
         fraction: f64,
     ) -> SeekPreviewView {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         loop {
             let view = SeekPreviewView::project(snapshot, fraction, worker);
             if view.thumbnail_ready || Instant::now() > deadline {
@@ -939,7 +939,7 @@ mod tests {
         worker.set_stream_preview_source(PAGE, storyboard_source());
         let failed = SeekPreviewView::project(&snapshot, 0.3, &worker);
         let key = failed.thumbnail_key.clone().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         while fetches.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
@@ -957,17 +957,14 @@ mod tests {
         let (started_tx, release_rx) = (Mutex::new(started_tx), Mutex::new(release_rx));
         let worker = storyboard_worker(move |_| {
             let _ = started_tx.lock().unwrap().send(());
-            let _ = release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5));
+            let _ = release_rx.lock().unwrap().recv_timeout(crate::WAIT_LIMIT);
             Some(sheet([0, 0, 255], [255, 255, 255]))
         });
         worker.set_stream_preview_source(PAGE, storyboard_source());
         let pending = SeekPreviewView::project(&snapshot, 0.6, &worker);
         let stale_key = pending.thumbnail_key.unwrap();
         started_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::WAIT_LIMIT)
             .expect("the worker starts the download");
         let (generation, changed) = worker.set_preview_source(None);
         assert!(changed);
@@ -998,7 +995,7 @@ mod tests {
         let snapshot = stream_snapshot(PAGE);
         let replay = Path::new("/cache/replay/files/0123.webm");
         worker.set_stream_preview_source(PAGE, PreviewSource::Replay(replay.to_owned()));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
         let view = loop {
             let view = SeekPreviewView::project(&snapshot, 0.5, &worker);
             if view.thumbnail_ready || Instant::now() > deadline {
@@ -1058,7 +1055,7 @@ mod tests {
         let key = key.expect("a local source has preview keys");
         assert!(!ready);
         assert!(
-            ready_within(&worker, &key, Duration::from_secs(5)),
+            ready_within(&worker, &key, crate::WAIT_LIMIT),
             "the frame of the latest hover arrives"
         );
     }
