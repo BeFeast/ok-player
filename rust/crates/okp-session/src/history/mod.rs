@@ -61,7 +61,7 @@ use okp_core::watch_activity::{Edit, HistoryCandidate, PreviewGuard, WatchFeed, 
 use crate::coalesce::Coalescer;
 use crate::engine::Engine;
 use crate::protocol::{Command, ErrorKind, Event, MediaSource, TrackKind};
-use missing::{MissingFiles, Verdict};
+use missing::MissingFiles;
 pub(crate) use writer::Waker;
 use writer::Writer;
 
@@ -1658,8 +1658,7 @@ impl SessionHistory {
         entry.hidden_from_continue = row.hidden_from_continue.then_some(true);
         entry.recent = row.recent.then_some(true);
         entry.available = (!available).then_some(false);
-        entry.offline =
-            (!available && self.missing.last(&item_path) == Some(Verdict::Offline)).then_some(true);
+        entry.offline = (!available && !self.missing.is_gone(&item_path)).then_some(true);
         entry.resume_from = if self.resume_enabled && available {
             row.resume_from
         } else {

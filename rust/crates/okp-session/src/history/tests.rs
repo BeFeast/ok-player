@@ -2280,13 +2280,13 @@ fn missing_files_can_be_found_or_removed_together_and_offline_ones_stay() {
 fn a_late_answer_from_the_disk_removes_nothing() {
     static RELEASED: AtomicBool = AtomicBool::new(false);
     static ANSWERED: AtomicBool = AtomicBool::new(false);
-    fn sleeping_disk(_: &str) -> Verdict {
+    fn sleeping_disk(_: &str) -> missing::Verdict {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
         ANSWERED.store(true, Ordering::Release);
-        Verdict::Gone
+        missing::Verdict::Gone
     }
 
     let root = unique_temp_dir("okp-session-history-late-disk");
@@ -2295,6 +2295,25 @@ fn a_late_answer_from_the_disk_removes_nothing() {
     let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
     history.missing = MissingFiles::with_check(sleeping_disk);
     let harness = Harness::with_history(history, root.path());
+
+    // Until the disk answers the file is not called missing.
+    let crate::protocol::QueryResult::History {
+        result: HistoryQueryResult::Page { sections, .. },
+    } = harness.session.query(&crate::protocol::Query::History {
+        query: HistoryQuery::Timeline {
+            search: String::new(),
+            utc_offset_seconds: 0,
+            limit: 20,
+            category: None,
+            remote: Vec::new(),
+            missing: false,
+        },
+    })
+    else {
+        panic!("unexpected timeline")
+    };
+    let row = &sections[0].entries[0];
+    assert_eq!((row.available, row.offline), (Some(false), Some(true)));
 
     let asked = Instant::now();
     let reply = harness.act(HistoryAction::RemoveMissing {

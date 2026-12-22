@@ -779,7 +779,8 @@ struct HistoryEntry: Codable, Equatable {
     var resumeFrom: Double?
     /// Replies omit this flag when the source is available.
     var available: Bool? = nil
-    /// `true` when the unavailable file may only be on a drive that is not connected.
+    /// `true` when the unavailable file may only be on a drive that is not connected,
+    /// also while the disk has not answered yet.
     var offline: Bool? = nil
     /// `true` when a ready karaoke result is cached for the local file as it is now;
     /// omitted otherwise.

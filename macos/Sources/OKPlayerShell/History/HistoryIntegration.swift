@@ -242,14 +242,22 @@ final class HistoryIntegration: NSObject {
         presentConfirmation(alert, preferredWindow: nil, confirmed: confirmed)
     }
 
-    /// The Find panel opens in the closest folder that is still there.
+    /// The Find panel opens in the closest folder that is still there. A network disk
+    /// can take its time to tell, so the window does not wait for it.
     private func chooseFile(for entry: HistoryEntry, chosen: @escaping (URL) -> Void) {
-        guard let window = confirmationWindow(preferred: nil), window.attachedSheet == nil else { return }
         let old = URL(fileURLWithPath: entry.source.location)
-        var folder = old.deletingLastPathComponent()
-        while folder.path != "/" && !FileManager.default.fileExists(atPath: folder.path) {
-            folder.deleteLastPathComponent()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var folder = old.deletingLastPathComponent()
+            while folder.path != "/" && !FileManager.default.fileExists(atPath: folder.path) {
+                folder.deleteLastPathComponent()
+            }
+            let closest = folder
+            DispatchQueue.main.async { self?.chooseFile(replacing: old, in: closest, chosen: chosen) }
         }
+    }
+
+    private func chooseFile(replacing old: URL, in folder: URL, chosen: @escaping (URL) -> Void) {
+        guard showsHistory, let window = confirmationWindow(preferred: nil), window.attachedSheet == nil else { return }
         let panel = NSOpenPanel()
         panel.message = "Where is “\(old.lastPathComponent)” now?"
         panel.prompt = "Choose"

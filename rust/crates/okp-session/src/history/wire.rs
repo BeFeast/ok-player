@@ -251,7 +251,8 @@ pub struct HistoryEntry {
     /// Omitted in older replies and for available media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available: Option<bool>,
-    /// `true` when the unavailable file may only be on a drive that is not connected.
+    /// `true` when the unavailable file may only be on a drive that is not connected,
+    /// also while the disk has not answered yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline: Option<bool>,
     /// `true` when a ready karaoke result is cached for the local file as it is now

@@ -7,12 +7,12 @@
 //! from what a background thread last found, and the query only hands that thread the
 //! files to check again. A changed answer is reported as `history_changed`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -38,13 +38,18 @@ type Check = fn(&str) -> Verdict;
 /// The last verdicts and the thread that renews them, started by the first request.
 pub(super) struct MissingFiles {
     shared: Arc<Shared>,
-    requests: OnceLock<Option<Sender<Vec<String>>>>,
+    /// Wakes the thread for what is `pending`; one wake-up waits at most.
+    wake: OnceLock<Option<SyncSender<()>>>,
     check: Check,
 }
 
 #[derive(Default)]
 struct Shared {
     known: Mutex<HashMap<String, Verdict>>,
+    /// The files to check next, each once however often they are asked for.
+    pending: Mutex<BTreeSet<String>>,
+    /// A last look before a clean-up is still out, on a disk that may be hanging.
+    confirming: AtomicBool,
     changed: AtomicBool,
     waker: Mutex<Option<Waker>>,
 }
@@ -57,7 +62,7 @@ impl MissingFiles {
     pub(super) fn with_check(check: Check) -> Self {
         Self {
             shared: Arc::default(),
-            requests: OnceLock::new(),
+            wake: OnceLock::new(),
             check,
         }
     }
@@ -72,17 +77,19 @@ impl MissingFiles {
         if keys.is_empty() {
             return;
         }
-        let requests = self.requests.get_or_init(|| {
-            let (requests, inbox) = mpsc::channel();
+        lock(&self.shared.pending).extend(keys);
+        let wake = self.wake.get_or_init(|| {
+            let (wake, inbox) = mpsc::sync_channel(1);
             let (shared, check) = (Arc::clone(&self.shared), self.check);
             thread::Builder::new()
                 .name("okp-session-missing-files".to_owned())
                 .spawn(move || run(&inbox, &shared, check))
                 .ok()
-                .map(|_| requests)
+                .map(|_| wake)
         });
-        if let Some(requests) = requests {
-            let _ = requests.send(keys);
+        if let Some(wake) = wake {
+            // A wake-up that already waits takes these files along.
+            let _ = wake.try_send(());
         }
     }
 
@@ -96,10 +103,14 @@ impl MissingFiles {
 
     /// Look at `keys` once more, on a thread of its own, and return those still gone.
     /// `None` when the disk does not answer in time; that thread only answers, so what
-    /// it finds afterwards goes nowhere and changes nothing.
+    /// it finds afterwards goes nowhere and changes nothing. While it is still out, a
+    /// further look is refused at once.
     pub(super) fn confirm(&self, keys: Vec<String>) -> Option<Vec<String>> {
+        if self.shared.confirming.swap(true, Ordering::AcqRel) {
+            return None;
+        }
         let (answer, wait) = mpsc::channel();
-        let check = self.check;
+        let (looking, check) = (Looking(Arc::clone(&self.shared)), self.check);
         thread::Builder::new()
             .name("okp-session-missing-confirm".to_owned())
             .spawn(move || {
@@ -107,6 +118,7 @@ impl MissingFiles {
                     .into_iter()
                     .filter(|key| check(key) == Verdict::Gone)
                     .collect();
+                drop(looking);
                 let _ = answer.send(gone);
             })
             .ok()?;
@@ -119,14 +131,18 @@ impl MissingFiles {
     }
 }
 
-fn run(inbox: &Receiver<Vec<String>>, shared: &Shared, check: Check) {
-    while let Ok(mut keys) = inbox.recv() {
-        // Queries that arrived meanwhile ask for the same files; check each once.
-        while let Ok(more) = inbox.try_recv() {
-            keys.extend(more);
-        }
-        keys.sort();
-        keys.dedup();
+/// Allows the next last look when this one ends, however it ends.
+struct Looking(Arc<Shared>);
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        self.0.confirming.store(false, Ordering::Release);
+    }
+}
+
+fn run(inbox: &Receiver<()>, shared: &Shared, check: Check) {
+    while inbox.recv().is_ok() {
+        let keys = std::mem::take(&mut *lock(&shared.pending));
         let mut any = false;
         for key in keys {
             let found = check(&key);
@@ -292,14 +308,17 @@ fn is_system_link(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
     use super::*;
 
     static RELEASED: AtomicBool = AtomicBool::new(false);
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
 
     /// A disk that does not answer until it is released.
     fn sleeping_disk(_: &str) -> Verdict {
+        LOOKS.fetch_add(1, Ordering::AcqRel);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(2));
@@ -320,13 +339,28 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_millis(500));
         assert_eq!(files.confirm(vec![key.clone()]), None);
 
+        // Asking again and again piles up neither lists nor threads.
+        let again = Instant::now();
+        for _ in 0..200 {
+            files.request(vec![key.clone(), "/other.mkv".to_owned()]);
+            assert_eq!(files.confirm(vec![key.clone()]), None);
+        }
+        assert!(again.elapsed() < Duration::from_millis(500));
+        assert_eq!(lock(&files.shared.pending).len(), 2);
+        assert_eq!(LOOKS.load(Ordering::Acquire), 2, "one check, one last look");
+
         RELEASED.store(true, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !files.take_changed() {
+        while !files.is_gone("/other.mkv") || files.shared.confirming.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "the check never finished");
             thread::sleep(Duration::from_millis(2));
         }
         assert!(files.is_gone(&key));
+        assert_eq!(
+            LOOKS.load(Ordering::Acquire),
+            4,
+            "the waiting list ran once"
+        );
         assert_eq!(files.confirm(vec![key.clone()]), Some(vec![key]));
     }
 
@@ -371,6 +405,10 @@ mod tests {
         );
         fs::write(dir.join("home/nas/.DS_Store"), b"x").unwrap();
         assert!(!gone("home/nas/film.mkv"), "only Finder's file is left");
+        assert!(
+            !gone("home/nas/films/film.mkv"),
+            "the same for its branches"
+        );
         assert!(!gone("srv/nas/film.mkv"), "a volume mounted elsewhere");
         assert!(!gone("Volumes/Other/film.mkv"));
         // Finder leaves its settings in the folder of a disk that was pulled out.
