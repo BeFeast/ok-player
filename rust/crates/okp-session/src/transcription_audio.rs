@@ -200,6 +200,83 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
         );
     }
 
+    /// YouTube's bot check: nothing answers without the cookies.
+    fn bot_check_yt_dlp(root: &Path, availability: &str) -> PathBuf {
+        let path = root.join("yt-dlp");
+        let log = root.join("arguments.txt");
+        let body = format!(
+            r#"#!/usr/bin/env bash
+set -eu
+printf '%s ' "$@" >> '{log}'
+printf '\n' >> '{log}'
+case " $* " in *' --cookies '*) ;; *) exit 1 ;; esac
+case " $* " in *' --dump-single-json '*)
+  printf '%s\n' '{{"_type":"video","id":"dQw4w9WgXcQ","availability":"{availability}","is_live":false}}'
+  exit 0 ;;
+esac
+stage=''
+previous=''
+for argument in "$@"; do
+  if [ "$previous" = "--paths" ]; then stage="$argument"; fi
+  previous="$argument"
+done
+printf 'aac-bytes' > "$stage/audio.m4a"
+printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.m4a"
+"#,
+            log = log.display()
+        );
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn chosen_cookies_are_the_last_step_when_youtube_refuses_the_video_without_them() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let cookies = root.path().join("cookies.txt");
+        fs::write(&cookies, "# Netscape HTTP Cookie File\n").unwrap();
+        let mut tools = TranscriptionAudioTools {
+            yt_dlp: Some(bot_check_yt_dlp(root.path(), "public")),
+            js_runtime: Vec::new(),
+            youtube_cookies: None,
+        };
+        let cancel = AtomicBool::new(false);
+        assert_eq!(tools.fetch(PAGE, &staging, &cancel), Err(FAILED));
+
+        let log = root.path().join("arguments.txt");
+        fs::remove_file(&log).unwrap();
+        tools.youtube_cookies = Some(ExternalCookies::File(cookies));
+        let audio = tools.fetch(PAGE, &staging, &cancel).unwrap();
+        assert_eq!(fs::read(audio).unwrap(), b"aac-bytes");
+        let runs = fs::read_to_string(log).unwrap();
+        assert!(
+            !runs.lines().next().unwrap().contains("--cookies "),
+            "the first attempt goes without the cookies"
+        );
+    }
+
+    #[test]
+    fn cookies_do_not_open_a_private_video_for_upload() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let cookies = root.path().join("cookies.txt");
+        fs::write(&cookies, "# Netscape HTTP Cookie File\n").unwrap();
+        let tools = TranscriptionAudioTools {
+            yt_dlp: Some(bot_check_yt_dlp(root.path(), "private")),
+            js_runtime: Vec::new(),
+            youtube_cookies: Some(ExternalCookies::File(cookies)),
+        };
+        assert!(
+            tools
+                .fetch(PAGE, &staging, &AtomicBool::new(false))
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
     #[test]
     fn cancel_stops_a_running_download() {
         let root = TempDir::new().unwrap();

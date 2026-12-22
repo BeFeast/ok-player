@@ -1128,6 +1128,33 @@ mod tests {
     }
 
     #[test]
+    fn send_to_scribe_is_found_by_name_and_enabled_only_for_a_youtube_video() {
+        let resolve = |context| {
+            let commands =
+                resolve_player_commands(PlayerCommandSurface::ContextMenu, context, |_| None);
+            let found = filter_player_commands(&commands, "scribe");
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].id, PlayerCommandId::SendToScribe);
+            found[0].enabled
+        };
+        let youtube = PlayerCommandContext {
+            has_media: true,
+            has_online_media: true,
+            has_youtube_video: true,
+            ..PlayerCommandContext::default()
+        };
+        assert!(resolve(youtube));
+        assert!(!resolve(PlayerCommandContext {
+            private_session: true,
+            ..youtube
+        }));
+        assert!(!resolve(PlayerCommandContext {
+            has_youtube_video: false,
+            ..youtube
+        }));
+    }
+
+    #[test]
     fn filtering_keeps_registry_order_and_group_context() {
         let commands = resolve_player_commands(
             PlayerCommandSurface::ContextMenu,

@@ -86,3 +86,67 @@ pub fn server_origin(typed: &str) -> String {
         _ => typed.to_owned(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_host_or_a_pasted_page_names_the_https_origin() {
+        for typed in [
+            "scribe.example.org",
+            " https://scribe.example.org/ ",
+            "https://scribe.example.org/#/transcript/41",
+        ] {
+            assert_eq!(server_origin(typed), "https://scribe.example.org");
+        }
+        assert_eq!(
+            server_origin("scribe.example.org:8443"),
+            "https://scribe.example.org:8443"
+        );
+        // Never upgraded or repaired: the client refuses it with its own message.
+        assert_eq!(
+            server_origin("http://scribe.example.org"),
+            "http://scribe.example.org"
+        );
+    }
+
+    #[test]
+    fn the_accepted_server_is_remembered_and_unusable_files_are_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("config");
+        assert_eq!(ScribeRoute::load(&directory), None);
+        let route = ScribeRoute {
+            server: "https://scribe.example.org".to_owned(),
+            ip: "192.168.7.20".to_owned(),
+        };
+        route.save(&directory).unwrap();
+        assert_eq!(ScribeRoute::load(&directory), Some(route));
+        for unusable in [
+            r#"{"server":"http://scribe.example.org","ip":""}"#.to_owned(),
+            "not json".to_owned(),
+            format!(
+                r#"{{"server":"https://scribe.example.org","ip":"{}"}}"#,
+                "1".repeat(4096)
+            ),
+        ] {
+            std::fs::write(directory.join(FILE), unusable).unwrap();
+            assert_eq!(ScribeRoute::load(&directory), None);
+        }
+    }
+
+    #[test]
+    fn only_a_private_address_goes_without_a_token() {
+        let route = |server: &str| ScribeRoute {
+            server: server.to_owned(),
+            ip: "192.168.7.20".to_owned(),
+        };
+        assert_eq!(
+            route("https://10.1.2.3").trusted_ip(),
+            Some(Ipv4Addr::new(10, 1, 2, 3))
+        );
+        // The remembered address does not stand in for a server that is public now.
+        assert_eq!(route("https://203.0.113.9").trusted_ip(), None);
+        assert_eq!(route("https://127.0.0.1").trusted_ip(), None);
+    }
+}

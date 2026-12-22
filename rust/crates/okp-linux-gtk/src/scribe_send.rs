@@ -634,3 +634,76 @@ async fn load_subtitles(
     state.borrow_mut().scribe_send.subtitles.push(path);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{on_gtk_thread, test_application};
+
+    fn playing(url: &str) -> Rc<RefCell<PlayerState>> {
+        Rc::new(RefCell::new(PlayerState {
+            current_url: Some(url.to_owned()),
+            ..PlayerState::default()
+        }))
+    }
+
+    #[test]
+    fn only_a_single_youtube_video_has_a_page_to_send() {
+        let page = |url: &str| current_youtube_page(&playing(url).borrow());
+        assert_eq!(
+            page("https://youtu.be/dQw4w9WgXcQ?si=shared").as_deref(),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
+        assert_eq!(page("https://www.youtube.com/playlist?list=PL0123"), None);
+        assert_eq!(page("https://example.org/film.mp4"), None);
+        assert_eq!(current_youtube_page(&PlayerState::default()), None);
+    }
+
+    /// The Subtitles rows for `state`, as the popover appends them.
+    fn scribe_row(
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+    ) -> gtk::Button {
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let popover = gtk::Popover::new();
+        let toast = Rc::new(StatusToast::new());
+        append_scribe_subtitle_rows(&content, &popover, parent, state, &toast);
+        content
+            .first_child()
+            .and_downcast::<gtk::Button>()
+            .expect("the Scribe row")
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_subtitles_row_opens_one_window_and_a_private_session_stops_it() {
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+
+            let row = scribe_row(&parent, &state);
+            assert!(row.is_sensitive());
+            row.emit_clicked();
+            let dialog = state.borrow().scribe_send.dialog.clone().expect("window");
+            row.emit_clicked();
+            let again = state.borrow().scribe_send.dialog.clone().expect("window");
+            assert!(Rc::ptr_eq(&dialog, &again));
+
+            // Closing the window while the audio is on the way keeps the work.
+            dialog.sending.set(true);
+            dialog.window.close();
+            assert!(state.borrow().scribe_send.dialog.is_some());
+            assert!(!dialog.cancel.load(Ordering::Acquire));
+
+            set_private_session(&mut state.borrow_mut(), true);
+            assert!(dialog.cancel.load(Ordering::Acquire));
+            assert!(!scribe_row(&parent, &state).is_sensitive());
+
+            dialog.sending.set(false);
+            dialog.window.close();
+            assert!(state.borrow().scribe_send.dialog.is_none());
+            parent.close();
+        });
+    }
+}
