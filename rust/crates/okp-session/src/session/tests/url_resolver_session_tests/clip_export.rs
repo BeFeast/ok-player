@@ -552,17 +552,23 @@ fn any_other_playlist_is_refused_before_a_download() {
     let (base, ranges) = serve(tmp.path(), None);
     let direct = play_address(&format!("{base}/master.m3u8"), 12.0);
     let page = play_page(&tmp, &playlist_page(&base, "master"));
-    for (session, _engine) in [direct, page] {
+    for (kind, (session, _engine)) in [("direct", direct), ("page", page)] {
+        // The resolver may look at the address of a page before it plays.
+        let before = ranges.lock().unwrap().len();
         let refused = view(&session);
-        assert!(!refused.source_eligible);
+        assert!(!refused.source_eligible, "{kind}");
         assert_eq!(
             refused.source_reason.as_deref(),
-            Some(crate::clip_stream::PLAYLIST)
+            Some(crate::clip_stream::PLAYLIST),
+            "{kind}"
         );
         let started = start(&session, 3.0, 6.0, &tmp.path().join("clip.mp4"));
-        assert!(matches!(started, ClipExportActionResult::Rejected { .. }));
+        assert!(
+            matches!(started, ClipExportActionResult::Rejected { .. }),
+            "{kind}"
+        );
+        assert_eq!(ranges.lock().unwrap().len(), before, "{kind}");
     }
-    assert!(ranges.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -679,23 +685,29 @@ fn whole_files_of_every_shape_can_be_cut() {
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:sample_rate=48000:duration=12",
+            "color=c=red:s=64x64",
+            "-frames:v",
+            "1",
+            &path("cover.jpg"),
+        ],
+    );
+    run(
+        &ffmpeg,
+        &[
             "-f",
             "lavfi",
             "-i",
-            "color=c=red:s=64x64:d=1",
+            "sine=frequency=440:sample_rate=48000:duration=12",
+            "-i",
+            &path("cover.jpg"),
             "-map",
             "0:a",
             "-map",
             "1:v",
-            "-frames:v",
-            "1",
             "-c:a",
             "aac",
             "-c:v",
-            "mjpeg",
-            "-pix_fmt",
-            "yuvj420p",
+            "copy",
             "-disposition:v:0",
             "attached_pic",
             &path("cover.m4a"),
