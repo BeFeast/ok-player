@@ -1055,16 +1055,7 @@ fn a_gif_from_deep_inside_a_playlist_stays_small() {
         },
     });
     let gif = tmp.path().join("clip.gif");
-    session.dispatch(&Command::ClipExport {
-        action: ClipExportAction::Start {
-            start_seconds: 7212.0,
-            end_seconds: 7214.0,
-            format: ClipExportFormat::AnimatedGif,
-            destination: gif.to_string_lossy().into_owned(),
-        },
-    });
-    assert!(wait_for(|| !view(&session).job.state.is_active()));
-    let job = view(&session).job;
+    let job = export_gif(&session, 7212.0, 7214.0, &gif);
     assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
 
     let original = tmp.path().join("original.mkv");
@@ -1073,4 +1064,118 @@ fn a_gif_from_deep_inside_a_playlist_stays_small() {
     let chosen = difference(&first, &picture_at(&ffmpeg, &original, "12"));
     let other = difference(&first, &picture_at(&ffmpeg, &original, "14"));
     assert!(chosen * 2.0 < other, "{chosen} vs {other}");
+}
+
+fn export_gif(session: &Session, from: f64, to: f64, gif: &Path) -> ClipExportJobView {
+    session.dispatch(&Command::ClipExport {
+        action: ClipExportAction::Start {
+            start_seconds: from,
+            end_seconds: to,
+            format: ClipExportFormat::AnimatedGif,
+            destination: gif.to_string_lossy().into_owned(),
+        },
+    });
+    assert!(wait_for(|| !view(session).job.state.is_active()));
+    view(session).job
+}
+
+fn frame_count(ffmpeg: &Path, file: &Path) -> usize {
+    let listing = run(
+        ffmpeg,
+        &[
+            "-i",
+            file.to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-c",
+            "copy",
+            "-f",
+            "framecrc",
+            "-",
+        ],
+    );
+    String::from_utf8(listing)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .count()
+}
+
+/// An online file gives the same GIF as the same file on disk, also when its own
+/// clock does not start at zero.
+#[test]
+fn a_gif_of_an_online_file_matches_the_local_one() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let tmp = TestDir::new();
+    let picture = "testsrc2=s=320x176:r=24:d=12";
+    let film = tmp.path().join("film.mp4");
+    let shifted = tmp.path().join("shifted.ts");
+    encode(
+        &ffmpeg,
+        picture,
+        &["-movflags", "+faststart", film.to_str().unwrap()],
+    );
+    encode(
+        &ffmpeg,
+        picture,
+        &[
+            "-output_ts_offset",
+            "100",
+            "-f",
+            "mpegts",
+            shifted.to_str().unwrap(),
+        ],
+    );
+
+    let (session, engine) = fake_session();
+    session.dispatch(&Command::Open {
+        source: MediaSource::local(&film),
+        resume_from: None,
+        audio_track: None,
+        subtitle_track: None,
+    });
+    engine.publish(
+        |obs| {
+            obs.playback.duration = Some(12.0);
+            obs.playback.time_pos = Some(4.0);
+        },
+        vec![MpvEvent::FileLoaded {
+            video_dimensions: None,
+        }],
+    );
+    let local = tmp.path().join("local.gif");
+    let expected = export_gif(&session, 5.0, 8.0, &local);
+    assert_eq!(
+        expected.state,
+        ClipExportJobState::Completed,
+        "{expected:?}"
+    );
+
+    let (base, _) = serve(tmp.path(), None);
+    for name in ["film.mp4", "shifted.ts"] {
+        let (session, _engine) = play_address(&format!("{base}/{name}"), 12.0);
+        let online = tmp.path().join(format!("{name}.gif"));
+        let job = export_gif(&session, 5.0, 8.0, &online);
+        assert_eq!(job.state, ClipExportJobState::Completed, "{name}: {job:?}");
+        assert_eq!(
+            frame_count(&ffmpeg, &online),
+            frame_count(&ffmpeg, &local),
+            "{name}"
+        );
+        assert_eq!(
+            job.actual_duration_seconds, expected.actual_duration_seconds,
+            "{name}"
+        );
+        let same = difference(
+            &picture_at(&ffmpeg, &online, "0"),
+            &picture_at(&ffmpeg, &local, "0"),
+        );
+        let next = difference(
+            &picture_at(&ffmpeg, &online, "0"),
+            &picture_at(&ffmpeg, &local, "0.5"),
+        );
+        assert!(same * 2.0 < next, "{name}: {same} vs {next}");
+    }
 }
