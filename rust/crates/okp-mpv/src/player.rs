@@ -536,8 +536,24 @@ impl RawReader {
         })
     }
 
-    pub(crate) fn video_dimensions(&self) -> Result<Option<VideoDimensions>, MpvError> {
-        display_dimensions(|name| self.get_i64(name))
+    /// The display size of the video. `left_on_screen` is what [`Self::size_on_screen`] last
+    /// said about the file before this one.
+    pub(crate) fn video_dimensions(
+        &self,
+        left_on_screen: Option<VideoDimensions>,
+    ) -> Result<Option<VideoDimensions>, MpvError> {
+        video_track_dimensions(
+            self.get_flag("current-tracks/video/albumart")?,
+            |name| self.get_i64(name),
+            left_on_screen,
+        )
+    }
+
+    /// The size of the picture the renderer holds right now, whichever file it came from.
+    pub(crate) fn size_on_screen(&self) -> Option<VideoDimensions> {
+        rotated_size(&|name| self.get_i64(name), RENDERER_SIZE)
+            .ok()
+            .flatten()
     }
 
     pub fn ab_loop_state(&self) -> Result<AbLoopState, MpvError> {
@@ -1814,6 +1830,15 @@ impl Mpv {
         self.pump
             .as_ref()
             .map(EventPump::playback_diagnostics)
+            .unwrap_or_default()
+    }
+
+    /// [`Self::observed_playback_state`] and [`Self::observed_playback_diagnostics`] of the
+    /// same pump pass.
+    pub fn observed_playback_with_diagnostics(&self) -> (PlaybackState, PlaybackDiagnostics) {
+        self.pump
+            .as_ref()
+            .map(EventPump::playback_with_diagnostics)
             .unwrap_or_default()
     }
 
@@ -3469,6 +3494,25 @@ fn video_adjustment(value: f64) -> f64 {
     }
 }
 
+/// The display size of the current video track, where `album_art` says whether it is a song's
+/// cover, or nothing when no video track is current.
+///
+/// A cover is a video track to libmpv, but it is no film: it neither sizes the window nor gives
+/// the song a resolution. A file that ends at once can be gone before its events are read. Its
+/// track is no longer current then, but the renderer still holds its picture, and whether that
+/// was a cover can no longer be told: only a picture entering the filters counts.
+fn video_track_dimensions<E>(
+    album_art: Option<bool>,
+    read: impl Fn(&str) -> Result<Option<i64>, E>,
+    left_on_screen: Option<VideoDimensions>,
+) -> Result<Option<VideoDimensions>, E> {
+    match album_art {
+        Some(true) => Ok(None),
+        Some(false) => display_dimensions(read, left_on_screen),
+        None => rotated_size(&read, FILTER_INPUT_SIZE),
+    }
+}
+
 /// The display size of the image delivered to the renderer, from mpv's
 /// properties as `read` reports them.
 ///
@@ -3477,28 +3521,43 @@ fn video_adjustment(value: f64) -> f64 {
 /// `width` and `height` can be stored dimensions and `video-dec-params/rotate`
 /// can already be zero before mpv applies rotation and pixel aspect corrections.
 /// Taking that size would spend the window's one initial fit too early (#1179).
+///
+/// The renderer also keeps the last file's picture until this file's first frame. The size
+/// `left_on_screen` by that file says nothing about this one; taking it fitted a film to the
+/// portrait clip played before it.
 fn display_dimensions<E>(
     read: impl Fn(&str) -> Result<Option<i64>, E>,
+    left_on_screen: Option<VideoDimensions>,
 ) -> Result<Option<VideoDimensions>, E> {
-    for (width, height, rotation) in [
-        ("dwidth", "dheight", "video-out-params/rotate"),
-        ("video-params/dw", "video-params/dh", "video-params/rotate"),
-    ] {
-        if let (Some(width), Some(height)) = (read(width)?, read(height)?)
-            && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
-            && width > 0
-            && height > 0
-            && let Some(degrees) = read(rotation)?
-        {
-            return Ok(Some(if degrees.rem_euclid(180) == 90 {
-                VideoDimensions {
-                    width: height,
-                    height: width,
-                }
-            } else {
-                VideoDimensions { width, height }
-            }));
-        }
+    match rotated_size(&read, RENDERER_SIZE)? {
+        Some(size) if Some(size) != left_on_screen => Ok(Some(size)),
+        _ => rotated_size(&read, FILTER_INPUT_SIZE),
+    }
+}
+
+/// Width, height and rotation of the picture the renderer holds.
+const RENDERER_SIZE: [&str; 3] = ["dwidth", "dheight", "video-out-params/rotate"];
+/// Width, height and rotation of the open file's picture as it enters the filters.
+const FILTER_INPUT_SIZE: [&str; 3] = ["video-params/dw", "video-params/dh", "video-params/rotate"];
+
+fn rotated_size<E>(
+    read: &impl Fn(&str) -> Result<Option<i64>, E>,
+    [width, height, rotation]: [&str; 3],
+) -> Result<Option<VideoDimensions>, E> {
+    if let (Some(width), Some(height)) = (read(width)?, read(height)?)
+        && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
+        && width > 0
+        && height > 0
+        && let Some(degrees) = read(rotation)?
+    {
+        return Ok(Some(if degrees.rem_euclid(180) == 90 {
+            VideoDimensions {
+                width: height,
+                height: width,
+            }
+        } else {
+            VideoDimensions { width, height }
+        }));
     }
     Ok(None)
 }
@@ -3733,6 +3792,20 @@ fn optional_option_result(code: c_int) -> Result<bool, MpvError> {
     }
 }
 
+/// How a source whose picture played ended. Without an audio device libmpv plays the picture
+/// to its end and only then reports that the audio output never opened. The film was watched,
+/// so that is an end of file; a song with no output has nothing else to play and stays an error.
+pub(crate) fn played_end_reason(reason: EndFileReason, picture_played: bool) -> EndFileReason {
+    match reason {
+        EndFileReason::Error(okp_core::playback_failure::MPV_ERROR_AO_INIT_FAILED)
+            if picture_played =>
+        {
+            EndFileReason::Eof
+        }
+        reason => reason,
+    }
+}
+
 pub(crate) fn end_file_reason(reason: c_int, error: c_int) -> EndFileReason {
     match reason {
         ffi::MPV_END_FILE_REASON_EOF => EndFileReason::Eof,
@@ -3881,7 +3954,7 @@ mod tests {
         // container's codec parameters, without a rotation (#1179).
         let before_first_frame = [("width", 3840), ("height", 2160)];
         assert_eq!(
-            display_dimensions(read_properties(&before_first_frame)),
+            display_dimensions(read_properties(&before_first_frame), None),
             Ok(None),
             "a size whose rotation is unknown is not known yet"
         );
@@ -3892,7 +3965,7 @@ mod tests {
             ("video-params/rotate", 270),
         ];
         assert_eq!(
-            display_dimensions(read_properties(&decoded)),
+            display_dimensions(read_properties(&decoded), None),
             Ok(Some(VideoDimensions {
                 width: 2160,
                 height: 3840,
@@ -3909,7 +3982,7 @@ mod tests {
             ("video-params/rotate", 270),
         ];
         assert_eq!(
-            display_dimensions(read_properties(&filtered)),
+            display_dimensions(read_properties(&filtered), None),
             Ok(Some(VideoDimensions {
                 width: 1080,
                 height: 1920,
@@ -3926,14 +3999,20 @@ mod tests {
             ("height", 360),
             ("video-dec-params/rotate", 0),
         ];
-        assert_eq!(display_dimensions(read_properties(&properties)), Ok(None));
+        assert_eq!(
+            display_dimensions(read_properties(&properties), None),
+            Ok(None)
+        );
 
         properties.extend([("video-params/dw", 1280), ("video-params/dh", 360)]);
-        assert_eq!(display_dimensions(read_properties(&properties)), Ok(None));
+        assert_eq!(
+            display_dimensions(read_properties(&properties), None),
+            Ok(None)
+        );
 
         properties.push(("video-params/rotate", 90));
         assert_eq!(
-            display_dimensions(read_properties(&properties)),
+            display_dimensions(read_properties(&properties), None),
             Ok(Some(VideoDimensions {
                 width: 360,
                 height: 1280,
@@ -3957,7 +4036,7 @@ mod tests {
             ],
         ] {
             assert_eq!(
-                display_dimensions(read_properties(&properties)),
+                display_dimensions(read_properties(&properties), None),
                 Ok(Some(VideoDimensions {
                     width: 1920,
                     height: 1080,
@@ -3965,7 +4044,94 @@ mod tests {
                 "{properties:?}"
             );
         }
-        assert_eq!(display_dimensions(read_properties(&[])), Ok(None));
+        assert_eq!(display_dimensions(read_properties(&[]), None), Ok(None));
+    }
+
+    #[test]
+    fn a_cover_left_on_screen_by_an_ended_song_is_not_reported_as_video() {
+        let film = Some(VideoDimensions {
+            width: 1280,
+            height: 720,
+        });
+        // The song failed at once: its track is gone, its cover is still on the renderer.
+        let cover_left = [
+            ("dwidth", 600),
+            ("dheight", 600),
+            ("video-out-params/rotate", 0),
+        ];
+        assert_eq!(
+            video_track_dimensions(None, read_properties(&cover_left), film),
+            Ok(None)
+        );
+
+        let mut playing = cover_left.to_vec();
+        playing.extend([
+            ("video-params/dw", 600),
+            ("video-params/dh", 600),
+            ("video-params/rotate", 0),
+        ]);
+        let square = Some(VideoDimensions {
+            width: 600,
+            height: 600,
+        });
+        for (album_art, expected) in [
+            (Some(true), None),
+            (Some(false), square),
+            // A picture still being decoded is the open file's own.
+            (None, square),
+        ] {
+            assert_eq!(
+                video_track_dimensions(album_art, read_properties(&playing), film),
+                Ok(expected),
+                "{album_art:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_files_picture_does_not_size_the_file_that_follows_it() {
+        let portrait_clip = Some(VideoDimensions {
+            width: 720,
+            height: 1280,
+        });
+        // The renderer still shows the clip while the film is only being opened.
+        let mut properties = vec![
+            ("dwidth", 720),
+            ("dheight", 1280),
+            ("video-out-params/rotate", 0),
+        ];
+        assert_eq!(
+            display_dimensions(read_properties(&properties), portrait_clip),
+            Ok(None)
+        );
+
+        // The film's first frame reached the filters, not the renderer yet.
+        properties.extend([
+            ("video-params/dw", 1920),
+            ("video-params/dh", 1080),
+            ("video-params/rotate", 0),
+        ]);
+        assert_eq!(
+            display_dimensions(read_properties(&properties), portrait_clip),
+            Ok(Some(VideoDimensions {
+                width: 1920,
+                height: 1080,
+            }))
+        );
+
+        // A second clip of the same shape is still sized, from its own frame.
+        let same_shape = [
+            ("dwidth", 720),
+            ("dheight", 1280),
+            ("video-out-params/rotate", 0),
+            ("video-params/dw", 720),
+            ("video-params/dh", 1280),
+            ("video-params/rotate", 0),
+        ];
+        assert_eq!(
+            display_dimensions(read_properties(&same_shape), portrait_clip),
+            Ok(portrait_clip)
+        );
     }
 
     const REAL_MPV_CASE_ENV: &str = "OKP_REAL_MPV_TEST_CASE";
@@ -4560,10 +4726,11 @@ mod tests {
     }
 
     fn write_codec_neutral_media_fixture(path: &Path) -> VideoDimensions {
-        let dimensions = VideoDimensions {
-            width: 16,
-            height: 9,
-        };
+        write_picture(path, 16, 9)
+    }
+
+    fn write_picture(path: &Path, width: i32, height: i32) -> VideoDimensions {
+        let dimensions = VideoDimensions { width, height };
         let mut ppm = format!("P6\n{} {}\n255\n", dimensions.width, dimensions.height).into_bytes();
         ppm.resize(
             ppm.len() + (dimensions.width * dimensions.height * 3) as usize,
@@ -5126,6 +5293,193 @@ mod tests {
         drop(mpv);
         root.close()
             .expect("dimension fixture directory should be removed");
+    }
+
+    #[test]
+    fn every_file_in_a_row_reports_its_own_size() {
+        if !enter_real_mpv_case(
+            "own-size",
+            "player::tests::every_file_in_a_row_reports_its_own_size",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-own-size");
+        let files = [(64, 36), (36, 64), (32, 18)].map(|(width, height)| {
+            let path = root.path().join(format!("{width}x{height}.ppm"));
+            let size = write_picture(&path, width, height);
+            (path, size)
+        });
+        let options = [
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("image-display-duration".to_owned(), "inf".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options).expect("libmpv");
+        mpv.start_event_pump_without_audio_devices();
+
+        for (path, expected) in files.iter().cycle().take(12) {
+            mpv.load_file(path).expect("picture fixture should load");
+            // The first size after the load is the one the window is fitted to.
+            let (mut loaded, mut first) = (false, None);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while first.is_none() && Instant::now() < deadline {
+                for event in mpv.take_lifecycle_events() {
+                    match event {
+                        MpvEvent::FileLoaded { video_dimensions } => {
+                            loaded = true;
+                            first = first.or(video_dimensions);
+                        }
+                        MpvEvent::VideoReconfig { video_dimensions } if loaded => {
+                            first = first.or(video_dimensions);
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(first, Some(*expected), "{}", path.display());
+        }
+    }
+
+    /// Half a second of 16-bit mono silence.
+    fn write_silent_wav(path: &Path) {
+        const RATE: u32 = 8_000;
+        let samples = vec![0u8; RATE as usize];
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        for value in [1u16, 1] {
+            wav.extend(value.to_le_bytes());
+        }
+        wav.extend(RATE.to_le_bytes());
+        wav.extend((RATE * 2).to_le_bytes());
+        for value in [2u16, 16] {
+            wav.extend(value.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        fs::write(path, wav).expect("wav fixture should be written");
+    }
+
+    #[test]
+    fn a_songs_cover_art_is_not_reported_as_video() {
+        if !enter_real_mpv_case(
+            "cover-art-dimensions",
+            "player::tests::a_songs_cover_art_is_not_reported_as_video",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-cover-art");
+        let song = root.path().join("song.wav");
+        let cover = root.path().join("cover.ppm");
+        write_silent_wav(&song);
+        write_codec_neutral_media_fixture(&cover);
+        let options = [
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+            (
+                "cover-art-files".to_owned(),
+                cover.to_string_lossy().into_owned(),
+            ),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options).expect("libmpv");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&song).expect("song fixture should load");
+
+        let mut dimensions = Vec::new();
+        let mut cover_shown = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !cover_shown {
+            std::thread::sleep(Duration::from_millis(20));
+            cover_shown = mpv.reader().get_i64("dwidth").unwrap() == Some(16);
+        }
+        // Let the pump deliver the reconfigure that announced the cover.
+        std::thread::sleep(Duration::from_millis(200));
+        for event in mpv.take_lifecycle_events() {
+            if let MpvEvent::FileLoaded { video_dimensions }
+            | MpvEvent::VideoReconfig { video_dimensions } = event
+            {
+                dimensions.push(video_dimensions);
+            }
+        }
+
+        assert!(cover_shown, "libmpv must be showing the cover");
+        assert!(!dimensions.is_empty(), "the song must have loaded");
+        assert!(
+            dimensions.iter().all(Option::is_none),
+            "a cover must not size the window: {dimensions:?}"
+        );
+        assert_eq!(mpv.observed_video_dimensions(), None);
+    }
+
+    /// The reason libmpv ends `media` for when no audio output can be opened.
+    fn end_without_audio_output(media: &Path, options: &[(&str, &Path)]) -> EndFileReason {
+        let root = unique_temp_dir("okp-mpv-no-audio-output");
+        // Writing below a directory that does not exist is an audio output that cannot open.
+        let unwritable = root.path().join("missing").join("out.wav");
+        let mut settings = vec![
+            ("vo".to_owned(), "null".to_owned()),
+            ("ao".to_owned(), "pcm".to_owned()),
+            (
+                "ao-pcm-file".to_owned(),
+                unwritable.to_string_lossy().into_owned(),
+            ),
+            ("image-display-duration".to_owned(), "0.3".to_owned()),
+        ];
+        settings.extend(
+            options
+                .iter()
+                .map(|(name, path)| ((*name).to_owned(), path.to_string_lossy().into_owned())),
+        );
+        let mut mpv = Mpv::new_with_options("no", &settings).expect("libmpv");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(media).expect("fixture should load");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            for event in mpv.take_lifecycle_events() {
+                if let MpvEvent::EndFile { reason, .. } = event {
+                    return reason;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the fixture never ended");
+    }
+
+    #[test]
+    fn without_an_audio_output_a_watched_picture_ends_normally_and_a_song_fails() {
+        if !enter_real_mpv_case(
+            "no-audio-output",
+            "player::tests::without_an_audio_output_a_watched_picture_ends_normally_and_a_song_fails",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-no-audio-media");
+        let picture = root.path().join("picture.ppm");
+        let song = root.path().join("song.wav");
+        write_codec_neutral_media_fixture(&picture);
+        write_silent_wav(&song);
+
+        assert_eq!(
+            end_without_audio_output(&picture, &[("audio-files", &song)]),
+            EndFileReason::Eof
+        );
+        assert_eq!(
+            end_without_audio_output(&song, &[]),
+            EndFileReason::Error(okp_core::playback_failure::MPV_ERROR_AO_INIT_FAILED)
+        );
+        // A cover is not a watched picture, however late the song's events are read.
+        let cover = root.path().join("cover.ppm");
+        write_picture(&cover, 600, 600);
+        for _ in 0..12 {
+            assert_eq!(
+                end_without_audio_output(&song, &[("cover-art-files", &cover)]),
+                EndFileReason::Error(okp_core::playback_failure::MPV_ERROR_AO_INIT_FAILED)
+            );
+        }
     }
 
     /// Recording a source is local snapshot projection, not a reason to repeat
@@ -6361,6 +6715,42 @@ mod tests {
             .expect("the next load should queue")
             .expect("a pumped engine reserves an entry id");
         assert_eq!(next, loaded + 1);
+    }
+
+    #[test]
+    fn the_observed_clock_and_cache_pause_come_from_the_same_pass() {
+        let mut mpv = Mpv::new_with_options("no", &[]).expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        let pump = mpv.pump.as_ref().expect("the event pump is running");
+        let publish = pump.publisher();
+        let done = &std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // The clock stands at zero while the cache fills, and runs afterwards.
+            scope.spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for filling in [true, false] {
+                        publish(
+                            PlaybackState {
+                                time_pos: Some(if filling { 0.0 } else { 1.0 }),
+                                ..Default::default()
+                            },
+                            PlaybackDiagnostics {
+                                paused_for_cache: filling,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            });
+            let torn = (0..200_000)
+                .filter(|_| {
+                    let (playback, diagnostics) = pump.playback_with_diagnostics();
+                    diagnostics.paused_for_cache && playback.time_pos == Some(1.0)
+                })
+                .count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(torn, 0, "a running clock was paired with a cache pause");
+        });
     }
 
     #[test]

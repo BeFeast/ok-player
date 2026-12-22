@@ -41,7 +41,7 @@ pub use direct::{
     discard_music_stream, initial_tracks, is_direct_play, is_sidecar_choice, queued_music_album,
     queued_music_track, resume_pin,
 };
-pub(crate) use direct::{resume_placeholder, valid_media_source_id};
+pub(crate) use direct::{is_resume_placeholder, resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
 pub use focus::{focus, focus_portrait};
 use server::{Failure, Server};

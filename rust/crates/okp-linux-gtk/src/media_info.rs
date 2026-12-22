@@ -513,18 +513,21 @@ pub(crate) fn show_media_info_window(
     let key_about = about_button.clone();
     let key_streams = streams_button.clone();
     let key_stats = stats_button.clone();
-    key_controller.connect_key_pressed(move |_, key, _, modifiers| {
+    track_key_release(&key_controller);
+    key_controller.connect_key_pressed(move |controller, key, keycode, modifiers| {
+        let repeats = key_repeats(controller, keycode);
         if key == gdk::Key::Escape
-            || (key
-                .to_unicode()
-                .is_some_and(|value| matches!(value, 'i' | 'I'))
+            || (key_press(controller, key, keycode, modifiers).key() == Some("i")
                 && !modifiers.intersects(
                     gdk::ModifierType::CONTROL_MASK
                         | gdk::ModifierType::ALT_MASK
                         | gdk::ModifierType::SUPER_MASK,
                 ))
         {
-            close_from_key.close();
+            // The key that opened this window still repeats while it is held.
+            if !repeats {
+                close_from_key.close();
+            }
             return glib::Propagation::Stop;
         }
         if key == gdk::Key::Left || key == gdk::Key::Right {

@@ -4,6 +4,7 @@ use okp_core::recents_shelf::HistoryItem;
 use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
+mod first_minutes;
 mod karaoke;
 mod seek_hover_storyboard;
 mod stream_refusal;
@@ -430,6 +431,10 @@ fn bare_space_is_the_canonical_player_command_with_lock_masks_ignored() {
 fn bare_x_closes_media_with_lock_masks_ignored() {
     let root = unique_temp_dir("okp-close-media-key");
     let settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+    let bindings = active_shortcut_bindings(&settings);
+    let action = |key, modifiers| {
+        key_press_in_layout(key, 53, modifiers, |_, _| Some(gdk::Key::x)).action(&bindings)
+    };
     for (key, modifiers) in [
         (gdk::Key::x, gdk::ModifierType::empty()),
         (gdk::Key::x, gdk::ModifierType::LOCK_MASK),
@@ -437,14 +442,14 @@ fn bare_x_closes_media_with_lock_masks_ignored() {
         (gdk::Key::X, gdk::ModifierType::LOCK_MASK),
     ] {
         assert_eq!(
-            keyboard_action_for_event(&settings, key, modifiers),
+            action(key, modifiers),
             Some(ShortcutAction::CloseMedia),
             "{key:?} with {modifiers:?}"
         );
     }
     for modifiers in [gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK] {
         assert_ne!(
-            keyboard_action_for_event(&settings, gdk::Key::x, modifiers),
+            action(gdk::Key::x, modifiers),
             Some(ShortcutAction::CloseMedia),
             "x with {modifiers:?} is not Close Media"
         );
@@ -504,10 +509,7 @@ fn player_space_capture_precedes_button_activation_and_preserves_editors() {
 fn settings_initial_focus_allows_held_space_and_preserves_search_typing() {
     on_gtk_thread(|| {
         let _css = AppStylesheet::install();
-        let app = gtk::Application::builder()
-            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let app = test_application();
         let parent = gtk::ApplicationWindow::builder().application(&app).build();
         let root = tempfile::tempdir().unwrap();
         let state = Rc::new(RefCell::new(PlayerState {
@@ -1960,10 +1962,7 @@ fn media_info_command_uses_the_companion_window_entry_point() {
 #[ignore = "requires GTK on Wayland or X11"]
 fn long_lived_surfaces_share_non_modal_single_instance_window_semantics() {
     on_gtk_thread(|| {
-        let app = gtk::Application::builder()
-            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let app = test_application();
         let parent = gtk::ApplicationWindow::builder().application(&app).build();
         let state = Rc::new(RefCell::new(PlayerState::default()));
         for kind in [
@@ -10013,10 +10012,7 @@ pub(crate) fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send +
 fn companion_frames_leave_the_content_clickable_and_reserve_wayland_shadows() {
     on_gtk_thread(|| {
         let _css = AppStylesheet::install();
-        let app = gtk::Application::builder()
-            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let app = test_application();
         let parent = gtk::ApplicationWindow::builder().application(&app).build();
         let root = tempfile::tempdir().unwrap();
         let state = Rc::new(RefCell::new(PlayerState {
@@ -11943,6 +11939,22 @@ fn up_next_rows_keep_icon_and_title_in_one_column_whatever_the_lane_shows() {
     });
 }
 
+/// A registered application for the windows of one display-backed test. Each has its own id:
+/// two applications without one export the same object path, so with a session bus present
+/// the second could not register.
+pub(crate) fn test_application() -> gtk::Application {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let app = gtk::Application::builder()
+        .application_id(format!(
+            "{APP_APPLICATION_ID}.Test{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    app
+}
+
 /// The player stylesheet on the test display for as long as the guard lives, so a
 /// display-backed test can lay widgets out under it without leaking it into the next test.
 pub(crate) struct AppStylesheet(gtk::CssProvider);
@@ -11966,6 +11978,58 @@ impl Drop for AppStylesheet {
             gtk::style_context_remove_provider_for_display(&display, &self.0);
         }
     }
+}
+
+/// GTK drops a declaration it cannot parse and only logs a warning, so a web-only property
+/// name silently loses its rule.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn gtk_accepts_every_declaration_of_the_app_stylesheet() {
+    on_gtk_thread(|| {
+        let provider = gtk::CssProvider::new();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&errors);
+        provider.connect_parsing_error(move |_, section, error| {
+            seen.borrow_mut().push(format!("{section}: {error}"));
+        });
+        provider.load_from_data(&css::stylesheet());
+        assert!(errors.borrow().is_empty(), "{:#?}", errors.borrow());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_top_bar_pills_keep_a_gap_from_each_other_and_from_the_window_buttons() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let window = gtk::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(200)
+            .build();
+        let chrome = build_player_window_chrome(&window, Rc::new(StatusToast::new()));
+        chrome.xray_button.set_visible(true);
+        window.set_child(Some(chrome.widget()));
+        window.present();
+        settle_main_loop(20);
+        let edges = |widget: &gtk::Widget| {
+            let bounds = widget.compute_bounds(&chrome.bar).expect("laid out");
+            (bounds.x(), bounds.x() + bounds.width())
+        };
+        let xray = edges(chrome.xray_button.upcast_ref());
+        let feedback = edges(chrome.feedback_button.upcast_ref());
+        let controls = edges(chrome.controls.upcast_ref());
+        assert_eq!(
+            feedback.0 - xray.1,
+            6.0,
+            "xray {xray:?} feedback {feedback:?}"
+        );
+        assert_eq!(
+            controls.0 - feedback.1,
+            6.0,
+            "feedback {feedback:?} window buttons {controls:?}"
+        );
+        window.close();
+    });
 }
 
 /// The icon and text a flat menu action shows: (icon name, label text, icon drawn).
@@ -12545,10 +12609,7 @@ fn osc_media_info_button_opens_media_information_for_youtube_playback_and_stays_
     on_gtk_thread(|| {
         register_chrome_icons();
         let _css = AppStylesheet::install();
-        let app = gtk::Application::builder()
-            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let app = test_application();
         let window = gtk::ApplicationWindow::builder()
             .application(&app)
             .default_width(1000)

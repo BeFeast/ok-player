@@ -82,83 +82,80 @@ pub(crate) fn shortcut_hint_in(bindings: &[ShortcutBinding], action: ShortcutAct
         .unwrap_or_default()
 }
 
-const XKB_KEYCODE_COMMA: u32 = 59;
-const XKB_KEYCODE_PERIOD: u32 = 60;
-
-pub(crate) fn keyboard_action_for_event(
-    settings: &settings::SettingsStore,
-    key: gdk::Key,
-    modifiers: gdk::ModifierType,
-) -> Option<ShortcutAction> {
-    keyboard_action_for_key_event(settings, key, 0, modifiers)
-}
-
-pub(crate) fn keyboard_action_for_key_event(
-    settings: &settings::SettingsStore,
+/// The key press behind a controller's current event, read through the active layout.
+pub(crate) fn key_press(
+    controller: &gtk::EventControllerKey,
     key: gdk::Key,
     keycode: u32,
     modifiers: gdk::ModifierType,
-) -> Option<ShortcutAction> {
-    let bindings = resolved_shortcut_bindings(settings).unwrap_or_else(|error| {
+) -> KeyPress {
+    let display = controller.widget().map(|widget| widget.display());
+    let layout = controller.group() as i32;
+    key_press_in_layout(key, keycode, modifiers, |keycode, modifiers| {
+        let (key, ..) = display
+            .as_ref()?
+            .translate_key(keycode, modifiers, layout)?;
+        Some(key)
+    })
+}
+
+thread_local! {
+    /// One keyboard, one held key: the window a key opens or closes gets its repeats.
+    static HELD_KEY: Cell<HeldKey> = Cell::default();
+}
+
+/// Whether a press repeats the key already held, in whichever window it went down.
+pub(crate) fn key_repeats(controller: &gtk::EventControllerKey, keycode: u32) -> bool {
+    let mut held = HELD_KEY.get();
+    let repeats = held.press(keycode, controller.current_event_time());
+    HELD_KEY.set(held);
+    repeats
+}
+
+/// Tell [`key_repeats`] about the keys let go in the controller's window.
+pub(crate) fn track_key_release(controller: &gtk::EventControllerKey) {
+    controller.connect_key_released(|_, _, keycode, _| {
+        let mut held = HELD_KEY.get();
+        held.release(keycode);
+        HELD_KEY.set(held);
+    });
+}
+
+/// [`key_press`] over a layout given as what each of its keys types with some modifiers.
+pub(crate) fn key_press_in_layout(
+    key: gdk::Key,
+    keycode: u32,
+    modifiers: gdk::ModifierType,
+    typed: impl Fn(u32, gdk::ModifierType) -> Option<gdk::Key>,
+) -> KeyPress {
+    let name = |key: gdk::Key| key.to_lower().name().map(String::from);
+    let shift = gdk::ModifierType::SHIFT_MASK;
+    let none = gdk::ModifierType::empty();
+    // AltGr picks other symbols, and GDK does not report it: only a symbol Shift alone
+    // types is a shifted form of the key.
+    let shifted = modifiers.contains(shift)
+        && typed(keycode, shift).is_some_and(|typed| typed.to_lower() == key.to_lower());
+    KeyPress {
+        symbol: name(key),
+        unshifted: typed(keycode, none).filter(|_| shifted).and_then(name),
+        us_key: us_key_for_layout(
+            typed(US_A_KEYCODE, none).and_then(|letter| letter.to_unicode()),
+            keycode,
+        ),
+        modifiers: shortcut_modifiers_from_event(modifiers),
+    }
+}
+
+/// The bindings a key press is matched against: the user's own, or the defaults when their
+/// text cannot be read.
+pub(crate) fn active_shortcut_bindings(settings: &settings::SettingsStore) -> Vec<ShortcutBinding> {
+    resolved_shortcut_bindings(settings).unwrap_or_else(|error| {
         eprintln!(
             "Ignoring custom keybindings at line {}: {}",
             error.line, error.message
         );
         shortcuts::default_bindings()
-    });
-
-    let mods = shortcut_modifiers_from_event(modifiers);
-    if let Some(key_name) = key.to_lower().name()
-        && let Some(action) = shortcuts::action_for_key(&bindings, key_name.as_str(), mods)
-    {
-        return Some(action);
-    }
-
-    if !mods.ctrl && !mods.alt && !mods.cmd {
-        let shifted = ShortcutModifiers {
-            shift: true,
-            ..mods
-        };
-        if mods.shift {
-            if matches!(
-                key,
-                gdk::Key::greater | gdk::Key::Cyrillic_yu | gdk::Key::Cyrillic_YU
-            ) || keycode == XKB_KEYCODE_PERIOD
-            {
-                return shortcuts::action_for_key(&bindings, "period", mods);
-            }
-            if matches!(
-                key,
-                gdk::Key::less | gdk::Key::Cyrillic_be | gdk::Key::Cyrillic_BE
-            ) || keycode == XKB_KEYCODE_COMMA
-            {
-                return shortcuts::action_for_key(&bindings, "comma", mods);
-            }
-        } else if key == gdk::Key::greater {
-            return shortcuts::action_for_key(&bindings, "period", shifted);
-        } else if key == gdk::Key::less {
-            return shortcuts::action_for_key(&bindings, "comma", shifted);
-        }
-    }
-
-    None
-}
-
-pub(crate) fn shortcut_chord_from_event(
-    key: gdk::Key,
-    modifiers: gdk::ModifierType,
-) -> Result<ShortcutChord, &'static str> {
-    let mods = shortcut_modifiers_from_event(modifiers);
-    let key_name = if mods.shift && !mods.ctrl && !mods.alt && !mods.cmd {
-        match key {
-            gdk::Key::greater => Some("period".to_owned()),
-            gdk::Key::less => Some("comma".to_owned()),
-            _ => key.to_lower().name().map(Into::into),
-        }
-    } else {
-        key.to_lower().name().map(Into::into)
-    };
-    shortcuts::chord_from_captured_key(key_name.as_deref(), mods)
+    })
 }
 
 pub(crate) fn is_canonical_player_space(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
@@ -167,7 +164,8 @@ pub(crate) fn is_canonical_player_space(key: gdk::Key, modifiers: gdk::ModifierT
 }
 
 fn focus_owns_text_input(window: &impl IsA<gtk::Window>) -> bool {
-    let mut current = gtk::prelude::GtkWindowExt::focus(window);
+    // A field inside a closed popover can keep the window's focus, but nobody is typing there.
+    let mut current = gtk::prelude::GtkWindowExt::focus(window).filter(|focus| focus.is_mapped());
     while let Some(widget) = current {
         if widget.has_css_class("is-capturing") {
             return true;
@@ -290,14 +288,17 @@ pub(crate) fn connect_keyboard(
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let space_latch = Rc::new(RefCell::new(KeyPressLatch::default()));
     connect_space_release(&controller, Rc::clone(&space_latch));
+    track_key_release(&controller);
     let shortcut_window = window.clone();
-    controller.connect_key_pressed(move |_, key, keycode, modifiers| {
+    controller.connect_key_pressed(move |controller, key, keycode, modifiers| {
+        let repeats = key_repeats(controller, keycode);
         if should_block_player_shortcuts(
             surface.widget().can_target() && surface.top_bar.command.is_active(),
             focus_owns_text_input(&shortcut_window),
         ) {
             return glib::Propagation::Proceed;
         }
+        let press = key_press(controller, key, keycode, modifiers);
         if surface.widget().can_target()
             && surface.page.get() == IdlePage::Youtube
             && !modifiers.intersects(
@@ -309,7 +310,7 @@ pub(crate) fn connect_keyboard(
             if youtube_control_owns_key(&shortcut_window, key) {
                 return glib::Propagation::Proceed;
             }
-            if surface.youtube.key(key) {
+            if surface.youtube.key(key, press.us_key) {
                 return glib::Propagation::Stop;
             }
         }
@@ -327,9 +328,11 @@ pub(crate) fn connect_keyboard(
         }
         chrome.show_for_activity();
 
-        let action = {
-            let state = state.borrow();
-            keyboard_action_for_key_event(&state.settings, key, keycode, modifiers)
+        let bindings = active_shortcut_bindings(&state.borrow().settings);
+        let action = match press.shortcut(&bindings, repeats) {
+            Some(ShortcutMatch::Run(action)) => Some(action),
+            Some(ShortcutMatch::HeldRepeat) => return glib::Propagation::Stop,
+            None => None,
         };
 
         match action {
@@ -755,119 +758,239 @@ mod tests {
         );
     }
 
+    /// What GDK types for each key, plain and with Shift, in the US, Russian and Hebrew
+    /// layouts: `gdk_display_translate_key` on X11 with `setxkbmap us,ru,il`.
+    const LAYOUTS: &str = "
+        10 1/exclam 1/exclam 1/exclam
+        11 2/at 2/quotedbl 2/at
+        12 3/numbersign 3/numerosign 3/numbersign
+        13 4/dollar 4/semicolon 4/dollar
+        14 5/percent 5/percent 5/percent
+        15 6/asciicircum 6/colon 6/asciicircum
+        16 7/ampersand 7/question 7/ampersand
+        17 8/asterisk 8/asterisk 8/asterisk
+        18 9/parenleft 9/parenleft 9/parenright
+        19 0/parenright 0/parenright 0/parenleft
+        20 minus/underscore minus/underscore minus/underscore
+        21 equal/plus equal/plus equal/plus
+        24 q/Q Cyrillic_shorti/Cyrillic_SHORTI slash/Q
+        25 w/W Cyrillic_tse/Cyrillic_TSE apostrophe/W
+        26 e/E Cyrillic_u/Cyrillic_U hebrew_kuf/E
+        27 r/R Cyrillic_ka/Cyrillic_KA hebrew_resh/R
+        28 t/T Cyrillic_ie/Cyrillic_IE hebrew_aleph/T
+        29 y/Y Cyrillic_en/Cyrillic_EN hebrew_tet/Y
+        30 u/U Cyrillic_ghe/Cyrillic_GHE hebrew_waw/U
+        31 i/I Cyrillic_sha/Cyrillic_SHA hebrew_finalnun/I
+        32 o/O Cyrillic_shcha/Cyrillic_SHCHA hebrew_finalmem/O
+        33 p/P Cyrillic_ze/Cyrillic_ZE hebrew_pe/P
+        34 bracketleft/braceleft Cyrillic_ha/Cyrillic_HA bracketright/braceright
+        35 bracketright/braceright Cyrillic_hardsign/Cyrillic_HARDSIGN bracketleft/braceleft
+        38 a/A Cyrillic_ef/Cyrillic_EF hebrew_shin/A
+        39 s/S Cyrillic_yeru/Cyrillic_YERU hebrew_dalet/S
+        40 d/D Cyrillic_ve/Cyrillic_VE hebrew_gimel/D
+        41 f/F Cyrillic_a/Cyrillic_A hebrew_kaph/F
+        42 g/G Cyrillic_pe/Cyrillic_PE hebrew_ayin/G
+        43 h/H Cyrillic_er/Cyrillic_ER hebrew_yod/H
+        44 j/J Cyrillic_o/Cyrillic_O hebrew_chet/J
+        45 k/K Cyrillic_el/Cyrillic_EL hebrew_lamed/K
+        46 l/L Cyrillic_de/Cyrillic_DE hebrew_finalkaph/L
+        47 semicolon/colon Cyrillic_zhe/Cyrillic_ZHE hebrew_finalpe/colon
+        48 apostrophe/quotedbl Cyrillic_e/Cyrillic_E comma/quotedbl
+        49 grave/asciitilde Cyrillic_io/Cyrillic_IO semicolon/asciitilde
+        51 backslash/bar backslash/slash backslash/bar
+        52 z/Z Cyrillic_ya/Cyrillic_YA hebrew_zain/Z
+        53 x/X Cyrillic_che/Cyrillic_CHE hebrew_samech/X
+        54 c/C Cyrillic_es/Cyrillic_ES hebrew_bet/C
+        55 v/V Cyrillic_em/Cyrillic_EM hebrew_he/V
+        56 b/B Cyrillic_i/Cyrillic_I hebrew_nun/B
+        57 n/N Cyrillic_te/Cyrillic_TE hebrew_mem/N
+        58 m/M Cyrillic_softsign/Cyrillic_SOFTSIGN hebrew_zade/M
+        59 comma/less Cyrillic_be/Cyrillic_BE hebrew_taf/greater
+        60 period/greater Cyrillic_yu/Cyrillic_YU hebrew_finalzade/less
+        61 slash/question period/comma period/question
+        9 Escape/Escape Escape/Escape Escape/Escape
+        65 space/space space/space space/space
+        111 Up/Up Up/Up Up/Up
+        112 Page_Up/Page_Up Page_Up/Page_Up Page_Up/Page_Up
+        113 Left/Left Left/Left Left/Left
+        114 Right/Right Right/Right Right/Right
+        116 Down/Down Down/Down Down/Down
+        117 Page_Down/Page_Down Page_Down/Page_Down Page_Down/Page_Down
+    ";
+    const LAYOUT_NAMES: [&str; 3] = ["us", "ru", "il"];
+
+    /// The keys of one recorded layout: key code, plain symbol and symbol with Shift.
+    fn layout_keys(layout: usize) -> Vec<(u32, gdk::Key, gdk::Key)> {
+        let key = |name| gdk::Key::from_name(name).expect("GDK knows the recorded name");
+        LAYOUTS
+            .trim()
+            .lines()
+            .map(|line| {
+                let mut columns = line.split_whitespace();
+                let keycode = columns.next().unwrap().parse().unwrap();
+                let (plain, shifted) = columns.nth(layout).unwrap().split_once('/').unwrap();
+                (keycode, key(plain), key(shifted))
+            })
+            .collect()
+    }
+
+    /// The event GDK reports for a key of a recorded layout, read the way a controller does.
+    fn pressed(layout: usize, keycode: u32, modifiers: gdk::ModifierType) -> KeyPress {
+        let keys = layout_keys(layout);
+        let typed = |keycode, modifiers: gdk::ModifierType| {
+            let (_, plain, shifted) = keys.iter().find(|(code, ..)| *code == keycode)?;
+            Some(if modifiers.contains(gdk::ModifierType::SHIFT_MASK) {
+                *shifted
+            } else {
+                *plain
+            })
+        };
+        let key = typed(keycode, modifiers).expect("the key is in the recorded layout");
+        // Caps Lock swaps the case of a letter and leaves Shift out of the event.
+        let key = match (
+            modifiers.contains(gdk::ModifierType::LOCK_MASK),
+            modifiers.contains(gdk::ModifierType::SHIFT_MASK),
+        ) {
+            (true, true) => key.to_lower(),
+            (true, false) => key.to_upper(),
+            (false, _) => key,
+        };
+        key_press_in_layout(key, keycode, modifiers, typed)
+    }
+
+    /// The key code and modifiers that press a chord on a US keyboard.
+    fn us_chord(chord: &ShortcutChord) -> (u32, gdk::ModifierType) {
+        let (keycode, ..) = layout_keys(0)
+            .into_iter()
+            .find(|(_, plain, _)| plain.name().as_deref() == Some(chord.key()))
+            .unwrap_or_else(|| panic!("no key types {} without a modifier", chord.label()));
+        let held = chord.modifiers();
+        let mut modifiers = gdk::ModifierType::empty();
+        modifiers.set(gdk::ModifierType::CONTROL_MASK, held.ctrl);
+        modifiers.set(gdk::ModifierType::ALT_MASK, held.alt);
+        modifiers.set(gdk::ModifierType::SHIFT_MASK, held.shift);
+        (keycode, modifiers)
+    }
+
+    fn settings_with(keybindings: &str) -> settings::SettingsStore {
+        let root = okp_test_fixtures::unique_temp_dir("okp-shortcuts");
+        let mut settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+        settings.set_raw_keybindings_config(keybindings);
+        settings
+    }
+
     #[test]
-    fn shift_greater_and_less_map_to_speed_shortcuts() {
-        let root = okp_test_fixtures::unique_temp_dir("okp-speed-shortcuts");
-        let settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+    fn every_default_shortcut_runs_from_its_key_in_every_layout() {
+        let defaults = active_shortcut_bindings(&settings_with(""));
+        assert_eq!(defaults.len(), shortcuts::SHORTCUT_ACTIONS.len());
+        for (layout, name) in LAYOUT_NAMES.iter().enumerate() {
+            for binding in &defaults {
+                let (keycode, modifiers) = us_chord(&binding.chord);
+                for lock in [gdk::ModifierType::empty(), gdk::ModifierType::LOCK_MASK] {
+                    assert_eq!(
+                        pressed(layout, keycode, modifiers | lock).action(&defaults),
+                        Some(binding.action),
+                        "{} ({}) in the {name} layout with {lock:?}",
+                        binding.action.id(),
+                        binding.chord.label()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shortcut_recorded_in_one_layout_runs_in_every_layout() {
+        let mut recorded = 0;
+        for (recording, recorded_in) in LAYOUT_NAMES.iter().enumerate() {
+            for (keycode, ..) in layout_keys(recording) {
+                for modifiers in [
+                    gdk::ModifierType::empty(),
+                    gdk::ModifierType::SHIFT_MASK,
+                    gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
+                ] {
+                    let chord = pressed(recording, keycode, modifiers).chord().unwrap();
+                    let settings = settings_with(&format!("mute={}", chord.label()));
+                    let Ok(bindings) = resolved_shortcut_bindings(&settings) else {
+                        // A default owns the chord, and the editor reports the conflict.
+                        continue;
+                    };
+                    recorded += 1;
+                    for (layout, pressed_in) in LAYOUT_NAMES.iter().enumerate() {
+                        assert_eq!(
+                            pressed(layout, keycode, modifiers).action(&bindings),
+                            Some(ShortcutAction::Mute),
+                            "{} recorded in {recorded_in} and pressed in {pressed_in}",
+                            chord.label()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(recorded > 300, "{recorded} chords were free to record");
+    }
+
+    #[test]
+    fn the_settings_editor_records_the_key_and_not_the_symbol_it_types() {
         let shift = gdk::ModifierType::SHIFT_MASK;
         let none = gdk::ModifierType::empty();
+        for (layout, keycode, modifiers, label) in [
+            (0, 60, shift, "Shift+."),
+            (0, 59, shift, "Shift+,"),
+            (0, 11, shift, "Shift+2"),
+            (0, 61, shift, "Shift+slash"),
+            (1, 11, shift, "Shift+2"),
+            (1, 38, none, "A"),
+            (1, 60, shift, "Shift+."),
+            (2, 60, shift, "Shift+."),
+            (2, 34, none, "["),
+        ] {
+            let chord = pressed(layout, keycode, modifiers).chord().unwrap();
+            assert_eq!(chord.label(), label, "key {keycode} in layout {layout}");
+        }
+    }
 
+    #[test]
+    fn a_latin_layout_keeps_its_own_letters_and_altgr_symbols() {
+        // German: Y and Z trade places, and AltGr+7 types a brace.
+        let german = |keycode, modifiers: gdk::ModifierType| {
+            Some(match (keycode, modifiers.is_empty()) {
+                (US_A_KEYCODE, _) => gdk::Key::a,
+                (29, _) => gdk::Key::z,
+                (52, _) => gdk::Key::y,
+                (34, _) => gdk::Key::udiaeresis,
+                (16, true) => gdk::Key::_7,
+                (16, false) => gdk::Key::slash,
+                _ => return None,
+            })
+        };
+        let none = gdk::ModifierType::empty();
+        let press = |key, keycode, modifiers| key_press_in_layout(key, keycode, modifiers, german);
+        let defaults = active_shortcut_bindings(&settings_with(""));
         assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::greater, shift),
-            Some(ShortcutAction::SpeedUp),
-            "Shift+> must map to SpeedUp"
+            press(gdk::Key::z, 29, none).action(&defaults),
+            Some(ShortcutAction::SubtitleDelayForward)
         );
+        assert_eq!(press(gdk::Key::y, 52, none).action(&defaults), None);
         assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::period, shift),
-            Some(ShortcutAction::SpeedUp),
-            "Shift+. must map to SpeedUp"
-        );
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::greater, none),
-            Some(ShortcutAction::SpeedUp),
-            "bare > must map to SpeedUp"
-        );
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::less, shift),
-            Some(ShortcutAction::SpeedDown),
-            "Shift+< must map to SpeedDown"
-        );
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::comma, shift),
-            Some(ShortcutAction::SpeedDown),
-            "Shift+, must map to SpeedDown"
-        );
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::less, none),
-            Some(ShortcutAction::SpeedDown),
-            "bare < must map to SpeedDown"
-        );
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::Cyrillic_YU, shift),
-            Some(ShortcutAction::SpeedUp),
-            "Cyrillic Shift+Ю must map to SpeedUp"
-        );
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::Cyrillic_BE, shift),
-            Some(ShortcutAction::SpeedDown),
-            "Cyrillic Shift+Б must map to SpeedDown"
-        );
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::period, none),
-            Some(ShortcutAction::FrameForward),
-            "bare . must stay FrameForward"
-        );
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::comma, none),
-            Some(ShortcutAction::FrameBack),
-            "bare , must stay FrameBack"
-        );
-        // Hardware keycode fallback for non-Latin layouts on X11/Wayland.
-        assert_eq!(
-            keyboard_action_for_key_event(
-                &settings,
-                gdk::Key::Arabic_zain,
-                XKB_KEYCODE_PERIOD,
-                shift,
-            ),
-            Some(ShortcutAction::SpeedUp),
-            "Shift + physical period keycode must map to SpeedUp"
-        );
-        assert_eq!(
-            keyboard_action_for_key_event(
-                &settings,
-                gdk::Key::Arabic_waw,
-                XKB_KEYCODE_COMMA,
-                shift,
-            ),
-            Some(ShortcutAction::SpeedDown),
-            "Shift + physical comma keycode must map to SpeedDown"
-        );
-        // Negative controls: extra modifiers do not trigger speed shortcuts.
-        let ctrl_shift = gdk::ModifierType::CONTROL_MASK | shift;
-        let alt_shift = gdk::ModifierType::ALT_MASK | shift;
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::greater, ctrl_shift),
+            press(gdk::Key::udiaeresis, 34, none).action(&defaults),
             None
         );
-        assert_eq!(
-            keyboard_action_for_event(&settings, gdk::Key::less, alt_shift),
-            None
-        );
-        // Explicit custom binding wins over the Shift+> fallback.
-        let mut custom = settings::SettingsStore::open_at(root.path().join("custom.json"));
-        custom.set_raw_keybindings_config("mute=Shift+greater");
-        assert_eq!(
-            keyboard_action_for_event(&custom, gdk::Key::greater, shift),
-            Some(ShortcutAction::Mute)
-        );
-        assert_eq!(
-            keyboard_action_for_event(&custom, gdk::Key::period, shift),
-            Some(ShortcutAction::SpeedUp)
-        );
-        // Settings shortcut capture normalizes Shift+> / Shift+< to Shift+. / Shift+,.
-        assert_eq!(
-            shortcut_chord_from_event(gdk::Key::greater, shift)
-                .unwrap()
-                .label(),
-            "Shift+."
-        );
-        assert_eq!(
-            shortcut_chord_from_event(gdk::Key::less, shift)
-                .unwrap()
-                .label(),
-            "Shift+,"
-        );
+
+        let on_seven = active_shortcut_bindings(&settings_with("mute=7\nmute=Shift+7"));
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        for (key, modifiers, action) in [
+            (gdk::Key::_7, none, Some(ShortcutAction::Mute)),
+            (gdk::Key::slash, shift, Some(ShortcutAction::Mute)),
+            (gdk::Key::braceleft, none, None),
+            (gdk::Key::braceleft, shift, None),
+        ] {
+            assert_eq!(
+                press(key, 16, modifiers).action(&on_seven),
+                action,
+                "{key:?} with {modifiers:?}"
+            );
+        }
     }
 
     #[test]
@@ -897,6 +1020,30 @@ mod tests {
         assert!(should_block_player_shortcuts(false, true));
         assert!(should_block_player_shortcuts(true, true));
         assert!(!should_block_player_shortcuts(false, false));
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_key_held_across_two_windows_repeats_until_either_sees_it_go_up() {
+        crate::tests::on_gtk_thread(|| {
+            use glib::translate::IntoGlib;
+            let i = 31_u32;
+            let [player, media_info] = [(); 2].map(|()| {
+                let controller = gtk::EventControllerKey::new();
+                track_key_release(&controller);
+                controller
+            });
+            assert!(!key_repeats(&player, i));
+            assert!(
+                key_repeats(&media_info, i),
+                "the window the key opened gets its repeats"
+            );
+            media_info.emit_by_name::<()>(
+                "key-released",
+                &[&gdk::Key::i.into_glib(), &i, &gdk::ModifierType::empty()],
+            );
+            assert!(!key_repeats(&player, i), "a new press after the release");
+        });
     }
 
     #[test]

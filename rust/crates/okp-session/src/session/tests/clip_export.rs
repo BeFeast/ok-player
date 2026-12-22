@@ -497,20 +497,15 @@ exit 1
 }
 
 /// Inspect every video and audio stream without requiring a separate ffprobe.
+///
+/// `framecrc` reads every packet and names each stream in a `#media_type` header line.
+/// `streamhash` changed its columns between FFmpeg releases, so its rows are not usable here.
 fn assert_clip_streams(ffmpeg: &Path, clip: &Path, expected_types: &[&str]) {
     let output = std::process::Command::new(ffmpeg)
         .args(["-nostdin", "-loglevel", "error", "-i"])
         .arg(clip)
         .args([
-            "-map",
-            "0:v",
-            "-map",
-            "0:a?",
-            "-c",
-            "copy",
-            "-f",
-            "streamhash",
-            "-",
+            "-map", "0:v", "-map", "0:a?", "-c", "copy", "-f", "framecrc", "-",
         ])
         .output()
         .unwrap();
@@ -522,7 +517,8 @@ fn assert_clip_streams(ffmpeg: &Path, clip: &Path, expected_types: &[&str]) {
     let report = String::from_utf8(output.stdout).unwrap();
     let types: Vec<_> = report
         .lines()
-        .map(|line| line.split(',').nth(1).unwrap())
+        .filter_map(|line| line.strip_prefix("#media_type ")?.split_once(": "))
+        .map(|(_, media_type)| media_type)
         .collect();
     assert_eq!(
         types, expected_types,
@@ -597,7 +593,7 @@ fn real_ffmpeg_exports_mp4_and_gif_with_verified_actual_duration() {
         .expect("generate fixture with ffmpeg");
     assert!(gen_status.success(), "ffmpeg fixture generation failed");
     let source_bytes_before = fs::read(&source).unwrap();
-    assert_clip_streams(&ffmpeg, &source, &["v", "a", "a"]);
+    assert_clip_streams(&ffmpeg, &source, &["video", "audio", "audio"]);
     let metadata = |file: &Path| {
         let output = std::process::Command::new(&ffmpeg)
             .args(["-nostdin", "-v", "error", "-i"])
@@ -618,8 +614,12 @@ fn real_ffmpeg_exports_mp4_and_gif_with_verified_actual_duration() {
 
     // The same interval must keep only the first track by default, or no audio when muted.
     for (name, audio, streams) in [
-        ("real-clip.mp4", ClipExportAudio::Original, &["v", "a"][..]),
-        ("muted-clip.mp4", ClipExportAudio::Muted, &["v"][..]),
+        (
+            "real-clip.mp4",
+            ClipExportAudio::Original,
+            &["video", "audio"][..],
+        ),
+        ("muted-clip.mp4", ClipExportAudio::Muted, &["video"][..]),
     ] {
         let dest = root.path().join(name);
         assert!(matches!(
@@ -717,7 +717,7 @@ fn real_ffmpeg_exports_mp4_and_gif_with_verified_actual_duration() {
         "GIF actual duration {actual_gif} differed too far from 2.0 s"
     );
     assert!(fs::metadata(&gif_dest).unwrap().len() > 0);
-    assert_clip_streams(&ffmpeg, &gif_dest, &["v"]);
+    assert_clip_streams(&ffmpeg, &gif_dest, &["video"]);
     assert!(partials_in(root.path()).is_empty());
     assert!(
         fs::read(&source).unwrap() == source_bytes_before,

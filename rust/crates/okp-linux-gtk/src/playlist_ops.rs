@@ -367,6 +367,9 @@ fn open_url_with_intent(
         if arm_replay {
             arm_replay_cache_candidate(state, url.url);
         }
+    } else if is_playable_playlist_url(&url.url) {
+        // Refused at once: the failure card belongs to the player, so a browse page would hide it.
+        bring_player_forward_at_next_poll(state);
     }
 }
 
@@ -496,6 +499,7 @@ pub(crate) fn load_media_path_internal(
             history_open_refused(state, source);
             eprintln!("Failed to load media '{}': {error}", path.display());
             set_local_load_failure(state, path, format!("libmpv error {error}"));
+            present_new_media(state);
         }
         Some(Ok(entry)) => {
             remember_opened_media_source(
@@ -564,10 +568,40 @@ fn history_open_refused(state: &Rc<RefCell<PlayerState>>, source: PlaylistItem) 
 
 /// An open the playlist did not plan (History, a link, the launch of one file) replaces Up Next.
 fn follow_open(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem) {
+    {
+        let mut state = state.borrow_mut();
+        state.playlist.followed_open(item, OpenOutcome::Opened);
+        let state = &mut *state;
+        forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
+    }
+    present_new_media(state);
+}
+
+/// Something new was opened: play it, on the player rather than behind a browse page.
+fn present_new_media(state: &Rc<RefCell<PlayerState>>) {
+    bring_player_forward_at_next_poll(state);
+    play_chosen_media(state);
+}
+
+fn bring_player_forward_at_next_poll(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
-    state.playlist.followed_open(item, OpenOutcome::Opened);
-    let state = &mut *state;
-    forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
+    state.player_open_serial = state.player_open_serial.wrapping_add(1);
+}
+
+/// The engine keeps `pause` from one file to the next, so media picked while another was
+/// paused sat on its first frame. A step to the next or previous item does keep the pause,
+/// and `pause=yes` in the user's mpv.conf still opens everything paused.
+fn play_chosen_media(state: &Rc<RefCell<PlayerState>>) {
+    let state = state.borrow();
+    let opens_paused = configured_raw_mpv_options(&state.settings)
+        .iter()
+        .any(|(name, value)| name == "pause" && value != "no");
+    if !opens_paused
+        && let Some(mpv) = state.mpv.as_ref()
+        && let Err(error) = mpv.set_paused(false)
+    {
+        eprintln!("Failed to start the opened media: {error}");
+    }
 }
 
 /// Fold finished reads into Up Next and play what they, or an end of file, call for: the
@@ -660,6 +694,7 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         load_playlist_item(state, open.item().clone(), !open.is_automatic())
     };
     let subtitles = open.subtitles().to_vec();
+    let new_media = open.opens_new_queue();
     {
         let mut state = state.borrow_mut();
         let outcome = if loaded {
@@ -673,6 +708,9 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     }
     if loaded && !subtitles.is_empty() {
         load_selected_subtitles(state, subtitles);
+    }
+    if new_media {
+        present_new_media(state);
     }
     loaded
 }
@@ -1603,7 +1641,11 @@ pub(crate) fn navigate_playlist(state: &Rc<RefCell<PlayerState>>, direction: isi
 /// reached where it was picked.
 pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
     let open = state.borrow().playlist.jump(index);
-    open.is_some_and(|open| play_planned(state, open))
+    let played = open.is_some_and(|open| play_planned(state, open));
+    if played {
+        play_chosen_media(state);
+    }
+    played
 }
 
 /// The current file reached its end: the session playlist decides what follows. While a chooser
@@ -1800,11 +1842,12 @@ pub(crate) fn try_pending_playback_preferences(state: &Rc<RefCell<PlayerState>>)
 
     let (result, video_available) = {
         let state = state.borrow();
+        // Not the picture's size: that is known only once a frame was drawn, which can be
+        // after this one chance to restore the choices.
         let video_available = state
             .mpv
             .as_ref()
-            .and_then(Mpv::observed_video_dimensions)
-            .is_some();
+            .is_some_and(|mpv| mpv.observed_audio_metadata().is_none());
         (
             state.mpv.as_ref().map(|mpv| {
                 okp_session::history::apply_mpv_file_choices(mpv, &preferences, video_available)
@@ -3400,6 +3443,8 @@ mod folder_up_next_tests {
         for _ in 0..3 {
             open_selection_while_held(&state, &reader, vec![folder.path().to_path_buf()]);
         }
+        // The read runs on its own thread: wait for it to begin, then give a second one time to show.
+        wait_until_entered(&reader, 1);
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
             reader.entered(),

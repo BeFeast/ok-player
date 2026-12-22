@@ -718,7 +718,7 @@ impl XvfbFixture {
         fs::create_dir_all(&fake_bin).expect("fake bin should be created");
         write_executable(&fake_bin.join("Xvfb"), FAKE_XVFB);
         write_executable(&fake_bin.join("xauth"), "#!/usr/bin/env bash\nexit 0\n");
-        write_executable(&fake_bin.join("xprop"), "#!/usr/bin/env bash\nexit 0\n");
+        write_executable(&fake_bin.join("xprop"), FAKE_XPROP);
         write_executable(
             &fake_bin.join("mcookie"),
             "#!/usr/bin/env bash\nprintf '0123456789abcdef0123456789abcdef\\n'\n",
@@ -772,6 +772,13 @@ fn write_executable(path: &Path, contents: &str) {
     permissions.set_mode(0o755);
     fs::set_permissions(path, permissions).expect("fake executable should be executable");
 }
+
+/// Like the real one, it answers only once the server of this session is up. A probe that
+/// always succeeds lets the wrapper reap a server that has not yet recorded its process ID.
+const FAKE_XPROP: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+kill -0 "$(tail -n 1 "$FAKE_XVFB_PIDS")"
+"#;
 
 const FAKE_XVFB: &str = r#"#!/usr/bin/env bash
 set -euo pipefail

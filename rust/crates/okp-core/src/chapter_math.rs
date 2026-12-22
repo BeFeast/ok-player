@@ -15,6 +15,25 @@ pub struct MergedChapter {
 /// The C# default for [`current_index`]'s `epsilon`.
 pub const DEFAULT_EPSILON: f64 = 0.25;
 
+/// What one press of the transport's Previous or Next button steps through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportStep {
+    Chapter,
+    Item,
+}
+
+/// The step the transport offers: chapters when the media has them, otherwise the items of Up
+/// Next. `None` when there is nothing to step to, so the buttons have no place on the bar.
+pub fn transport_step(chapters: usize, queued_items: usize) -> Option<TransportStep> {
+    if chapters > 0 {
+        Some(TransportStep::Chapter)
+    } else if queued_items > 1 {
+        Some(TransportStep::Item)
+    } else {
+        None
+    }
+}
+
 /// Merge the file's chapters (read-only) with the user's into one time-sorted, re-indexed
 /// list. A stable sort keeps a file and user chapter at the same timestamp in file-then-user
 /// order.
@@ -216,6 +235,25 @@ impl ChapterDetection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_steps_through_chapters_first_then_the_queue() {
+        // (chapters, queued items) -> what a press steps through.
+        for (chapters, queued, step) in [
+            (3, 1, Some(TransportStep::Chapter)),
+            (3, 12, Some(TransportStep::Chapter)),
+            (0, 12, Some(TransportStep::Item)),
+            (0, 2, Some(TransportStep::Item)),
+            (0, 1, None),
+            (0, 0, None),
+        ] {
+            assert_eq!(
+                transport_step(chapters, queued),
+                step,
+                "{chapters} chapters, {queued} queued"
+            );
+        }
+    }
 
     #[test]
     fn merge_file_and_user_are_time_sorted_reindexed_and_tagged() {

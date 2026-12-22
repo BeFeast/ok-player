@@ -2109,7 +2109,7 @@ pub(crate) fn build_controls(
 
     let previous_state = Rc::clone(&state);
     previous_button.connect_clicked(move |_| {
-        jump_chapter(&previous_state, -1);
+        step_transport(&previous_state, -1);
     });
 
     let play_state = Rc::clone(&state);
@@ -2127,7 +2127,7 @@ pub(crate) fn build_controls(
 
     let next_state = Rc::clone(&state);
     next_button.connect_clicked(move |_| {
-        jump_chapter(&next_state, 1);
+        step_transport(&next_state, 1);
     });
 
     let chapters_panel = up_next_revealer.clone();
@@ -2479,6 +2479,25 @@ pub(crate) fn set_side_panel_user_visible(
         toggle.remove_css_class("is-selected");
         if pinned.replace(false) {
             chrome.unpin();
+        }
+    }
+}
+
+/// Name the Previous and Next buttons after what they step through, and disable them when
+/// there is nothing to step to.
+pub(crate) fn sync_transport_buttons(
+    previous: &gtk::Button,
+    next: &gtk::Button,
+    step: Option<chapter_math::TransportStep>,
+) {
+    let (previous_tip, next_tip) = match step {
+        Some(chapter_math::TransportStep::Item) => ("Previous item", "Next item"),
+        Some(chapter_math::TransportStep::Chapter) | None => ("Previous chapter", "Next chapter"),
+    };
+    for (button, tip) in [(previous, previous_tip), (next, next_tip)] {
+        button.set_sensitive(step.is_some());
+        if button.tooltip_text().as_deref() != Some(tip) {
+            button.set_tooltip_text(Some(tip));
         }
     }
 }

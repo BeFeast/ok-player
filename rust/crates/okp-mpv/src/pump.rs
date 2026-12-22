@@ -29,7 +29,7 @@ use crate::player::{
     AbLoopState, AudioDevice, AudioMetadata, Chapter, EndFileReason, EntryEvent, MediaInfo,
     MpvEvent, PlaybackDiagnostics, PlaybackState, RawReader, SoftwareRotation, Track,
     VideoDimensions, WaylandPresentationFeedback, audio_device_selected,
-    audio_devices_from_entries, end_file_reason, media_info_with_source,
+    audio_devices_from_entries, end_file_reason, media_info_with_source, played_end_reason,
 };
 
 /// Properties the pump observes so mpv wakes it (and refreshes the snapshot)
@@ -303,6 +303,24 @@ impl EventPump {
         lock(&self.shared.snapshot).playback_diagnostics.clone()
     }
 
+    /// The clock and the diagnostics of one pass. Read one after the other, they can come
+    /// from two passes and pair a finished cache pause with a clock that already runs.
+    pub(crate) fn playback_with_diagnostics(&self) -> (PlaybackState, PlaybackDiagnostics) {
+        let snapshot = lock(&self.shared.snapshot);
+        (snapshot.playback, snapshot.playback_diagnostics.clone())
+    }
+
+    /// Publishes a pass the way the pump thread does, from any thread.
+    #[cfg(test)]
+    pub(crate) fn publisher(&self) -> impl Fn(PlaybackState, PlaybackDiagnostics) + Send + use<> {
+        let shared = Arc::clone(&self.shared);
+        move |playback, diagnostics| {
+            let mut snapshot = lock(&shared.snapshot);
+            snapshot.playback = playback;
+            snapshot.playback_diagnostics = diagnostics;
+        }
+    }
+
     pub(crate) fn take_wayland_presentation_feedback(&self) -> Vec<WaylandPresentationFeedback> {
         std::mem::take(&mut *lock(&self.shared.wayland_presentation_feedback))
     }
@@ -490,6 +508,7 @@ fn pump_loop(shared: &Arc<PumpShared>) {
     // arrive in a later pass than its `StartFile`.
     let mut started = None;
     let mut loaded = None;
+    let mut renderer = RendererSize::default();
     while shared.running.load(Ordering::Acquire) {
         {
             let mut pending = lock(&shared.wake);
@@ -505,9 +524,10 @@ fn pump_loop(shared: &Arc<PumpShared>) {
             break;
         }
 
-        let (lifecycle, flags) = drain_events(shared, started, loaded);
+        let (lifecycle, flags) = drain_events(shared, started, loaded, renderer);
         started = lifecycle.started;
         loaded = lifecycle.loaded;
+        renderer = lifecycle.renderer;
         // Refresh the snapshot *before* the lifecycle events become visible, so
         // a shell handler that reacts to `FileLoaded` already sees fresh tracks.
         recompute(shared, flags, loaded);
@@ -528,6 +548,16 @@ struct Lifecycle {
     events: Vec<EntryEvent>,
     started: Option<i64>,
     loaded: Option<i64>,
+    renderer: RendererSize,
+}
+
+/// The size of the renderer's picture, which outlives the file it came from. It is noted at
+/// the events that change it, so a starting file needs no engine read of its own.
+#[derive(Clone, Copy, Default)]
+struct RendererSize {
+    now: Option<VideoDimensions>,
+    /// What the file before the current one left there.
+    left_on_screen: Option<VideoDimensions>,
 }
 
 impl Lifecycle {
@@ -553,11 +583,13 @@ fn drain_events(
     shared: &Arc<PumpShared>,
     started: Option<i64>,
     loaded: Option<i64>,
+    renderer: RendererSize,
 ) -> (Lifecycle, RecomputeFlags) {
     let mut lifecycle = Lifecycle {
         events: Vec::new(),
         started,
         loaded,
+        renderer,
     };
     let mut flags = RecomputeFlags::default();
     let handle = shared.reader.handle().as_ptr();
@@ -638,6 +670,7 @@ fn drain_events(
             }
             ffi::MPV_EVENT_START_FILE => {
                 lifecycle.loaded = None;
+                lifecycle.renderer.left_on_screen = lifecycle.renderer.now;
                 lock(&shared.snapshot).media_info_entry = None;
                 if let Some(start_file) =
                     unsafe { event.data.cast::<ffi::mpv_event_start_file>().as_ref() }
@@ -651,7 +684,12 @@ fn drain_events(
             ffi::MPV_EVENT_FILE_LOADED => {
                 lifecycle.loaded = lifecycle.started;
                 shared.software_rotation.refresh_source(&shared.reader);
-                let video_dimensions = shared.reader.video_dimensions().ok().flatten();
+                let video_dimensions = shared
+                    .reader
+                    .video_dimensions(lifecycle.renderer.left_on_screen)
+                    .ok()
+                    .flatten();
+                lifecycle.renderer.now = shared.reader.size_on_screen();
                 lock(&shared.snapshot).video_dimensions = video_dimensions;
                 // A successful load finalizes the previous source; discard any
                 // stale log messages so they cannot be misattributed to a later
@@ -694,7 +732,12 @@ fn drain_events(
                 // A track switch can change the display rotation; the filter's own
                 // reconfiguration finds the turn already applied.
                 shared.software_rotation.refresh_source(&shared.reader);
-                let video_dimensions = shared.reader.video_dimensions().ok().flatten();
+                let video_dimensions = shared
+                    .reader
+                    .video_dimensions(lifecycle.renderer.left_on_screen)
+                    .ok()
+                    .flatten();
+                lifecycle.renderer.now = shared.reader.size_on_screen();
                 if video_dimensions.is_some() {
                     lock(&shared.snapshot).video_dimensions = video_dimensions;
                 }
@@ -711,6 +754,10 @@ fn drain_events(
                 if let Some(id) = ended_entry {
                     shared.entry_floor.fetch_max(id, Ordering::AcqRel);
                 }
+                let picture_played = lifecycle.loaded.is_some()
+                    && lifecycle.loaded == ended_entry
+                    && lock(&shared.snapshot).video_dimensions.is_some();
+                let reason = played_end_reason(reason, picture_played);
                 if lifecycle.loaded == ended_entry {
                     lifecycle.loaded = None;
                     lock(&shared.snapshot).media_info_entry = None;

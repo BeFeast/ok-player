@@ -1308,19 +1308,29 @@ impl Session {
         let mut state = lock(&self.shared.state);
         let result = match command.route() {
             Route::Playlist(action) => {
-                if matches!(
+                let opens = matches!(
                     action,
                     PlaylistAction::Open { .. }
                         | PlaylistAction::OpenSaved { .. }
                         | PlaylistAction::OpenTitle { .. }
-                        | PlaylistAction::Next {}
+                );
+                let steps = matches!(
+                    action,
+                    PlaylistAction::Next {}
                         | PlaylistAction::Previous {}
                         | PlaylistAction::Jump { .. }
-                ) {
-                    state.relaunch.cancel();
+                );
+                if opens {
+                    state.relaunch.supersede();
+                }
+                if opens || steps {
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
                 }
-                state.dispatch_playlist(engine, action)
+                let result = state.dispatch_playlist(engine, action);
+                if steps {
+                    state.step_replaces_queue(&result);
+                }
+                result
             }
             Route::History(HistoryAction::Open {
                 source,
@@ -1474,11 +1484,11 @@ impl Session {
                     DispatchResult::Applied {}
                 }
                 Command::HandleLink { uri, origin } => {
-                    state.relaunch.cancel();
+                    state.relaunch.supersede();
                     state.handle_link(engine, uri, *origin)
                 }
                 Command::HandleLaunchArgs { args, origin } => {
-                    state.relaunch.cancel();
+                    state.relaunch.supersede();
                     state.handle_launch_args(engine, args, *origin)
                 }
                 _ => rejected(RejectReason::Malformed),
