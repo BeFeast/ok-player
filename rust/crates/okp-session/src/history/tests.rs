@@ -2137,3 +2137,106 @@ fn remembered_file_choices_keep_existing_tracks_and_filter_invalid_values() {
         None
     );
 }
+
+/// Missing files are listed on their own, moved with their position, and removed
+/// together, while an entry on a drive that is not connected stays.
+#[cfg(unix)]
+#[test]
+fn missing_files_can_be_found_or_removed_together_and_offline_ones_stay() {
+    let root = unique_temp_dir("okp-session-history-missing");
+    let data = root.path().join("data");
+    let path = |name: &str| root.path().join(name).to_str().unwrap().to_owned();
+    let (here, moved, deleted) = (path("here.mkv"), path("old/moved.mkv"), path("deleted.mkv"));
+    let found = path("moved.mkv");
+    let offline = "/Volumes/okp-not-connected/film.mkv";
+    let stream = "https://example.com/talk.mp4";
+    fs::write(&here, b"x").unwrap();
+    fs::write(&found, b"x").unwrap();
+    seed(
+        &data,
+        &[
+            (&here, 20.0, 100.0),
+            (&moved, 57.0, 100.0),
+            // Opened once from its new place: the further position must win.
+            (&found, 2.0, 100.0),
+            (&deleted, 30.0, 100.0),
+            (offline, 40.0, 100.0),
+            (stream, 50.0, 100.0),
+        ],
+    );
+    let harness = Harness::new(&data);
+    let query = |query| match harness
+        .session
+        .query(&crate::protocol::Query::History { query })
+    {
+        crate::protocol::QueryResult::History { result } => result,
+        answer => panic!("unexpected history answer: {answer:?}"),
+    };
+    let count = || match query(HistoryQuery::Missing {}) {
+        HistoryQueryResult::Missing { count } => count,
+        answer => panic!("unexpected missing answer: {answer:?}"),
+    };
+    let listed = |missing| match query(HistoryQuery::Timeline {
+        search: String::new(),
+        utc_offset_seconds: 0,
+        limit: 20,
+        category: None,
+        remote: Vec::new(),
+        missing,
+    }) {
+        HistoryQueryResult::Page { sections, .. } => sections
+            .into_iter()
+            .flat_map(|section| section.entries)
+            .collect::<Vec<_>>(),
+        answer => panic!("unexpected timeline: {answer:?}"),
+    };
+    let local = |location: &str| MediaSource {
+        kind: SourceKind::Local,
+        location: location.to_owned(),
+        path_bytes: None,
+    };
+
+    assert_eq!(count(), 2);
+    let missing = listed(true);
+    assert_eq!(missing.len(), 2);
+    assert!(missing.iter().all(|entry| {
+        entry.available == Some(false)
+            && entry.offline.is_none()
+            && entry.source.location != offline
+    }));
+    let all = listed(false);
+    let away = all.iter().find(|e| e.source.location == offline).unwrap();
+    assert_eq!((away.available, away.offline), (Some(false), Some(true)));
+
+    assert!(matches!(
+        harness.act(HistoryAction::Relocate {
+            source: local(&moved),
+            to: local(&path("nowhere.mkv")),
+        }),
+        HistoryActionResult::Failed { .. }
+    ));
+    assert_eq!(
+        harness.act(HistoryAction::Relocate {
+            source: local(&moved),
+            to: local(&found),
+        }),
+        HistoryActionResult::Done {}
+    );
+    assert_eq!(harness.saved(&moved), None);
+    assert_eq!(harness.saved(&found).map(|e| e.position), Some(57.0));
+    assert_eq!(count(), 1);
+
+    assert_eq!(
+        harness.act(HistoryAction::RemoveMissing {}),
+        HistoryActionResult::Done {}
+    );
+    assert_eq!(harness.saved(&deleted), None);
+    for kept in [here.as_str(), found.as_str(), offline, stream] {
+        assert!(harness.saved(kept).is_some(), "{kept}");
+    }
+    assert_eq!(count(), 0);
+    assert_eq!(
+        harness.act(HistoryAction::RemoveMissing {}),
+        HistoryActionResult::Unchanged {}
+    );
+}

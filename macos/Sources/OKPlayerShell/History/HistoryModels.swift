@@ -59,6 +59,9 @@ extension HistoryEntry: Identifiable {
     /// The source is the entry's identity in the history file.
     var id: String { "\(source.kind.rawValue):\(source.location)" }
     var isAvailable: Bool { available != false }
+    /// The file is gone, rather than on a drive that is not connected.
+    var isMissing: Bool { !isAvailable && offline != true && remoteId == nil && source.kind == .local }
+    var unavailableLabel: String { offline == true ? "Offline" : "Missing" }
     /// A ready karaoke result is cached for the file as it is now.
     var hasKaraoke: Bool { karaoke == true && isAvailable }
 }
@@ -217,12 +220,37 @@ final class HistoryPageModel {
     var expanded: Set<String> = []
     @ObservationIgnored var onRetentionChanged: (Int) -> Void = { _ in }
 
+    /// Only the files that are gone are listed.
+    private(set) var showsMissing = false
+    /// How many files are gone; the Missing filter is offered while there are any.
+    private(set) var missingCount: UInt64 = 0
+
     func setCategory(_ selected: HistoryCategory?) {
-        guard category != selected else { return }
+        guard category != selected || showsMissing else { return }
         category = selected
+        showsMissing = false
         anchor = nil
         limit = pageSize
         refresh()
+    }
+
+    func showMissing() {
+        guard !privateSession, !showsMissing else { return }
+        category = nil
+        filters.removeAll()
+        showMoreFilters = false
+        showsMissing = true
+        anchor = nil
+        limit = pageSize
+        refresh()
+    }
+
+    /// Count the files that are gone. This looks at every local file, so it follows
+    /// a visit or a change of the history, not each keystroke of a search.
+    func refreshMissing() {
+        guard case .success(.missing(let count)) = session.history(.missing) else { return }
+        missingCount = count
+        if count == 0 && showsMissing { setCategory(nil) }
     }
 
     func setFilter(_ facet: Facet, to value: String?) {
@@ -235,6 +263,7 @@ final class HistoryPageModel {
 
     func clearFilters() {
         category = nil
+        showsMissing = false
         filters.removeAll()
         search = ""
         anchor = nil
@@ -246,6 +275,8 @@ final class HistoryPageModel {
         search = ""
         filters.removeAll()
         showMoreFilters = false
+        showsMissing = false
+        missingCount = 0
         anchor = nil
         category = nil
         scrollTarget = nil
@@ -295,6 +326,9 @@ final class HistoryPageModel {
     /// Opens a source with that `resume_from` and starts karaoke for it.
     @ObservationIgnored var onOpenInKaraoke: (MediaSource, Double?) -> Void = { _, _ in }
     @ObservationIgnored var confirmTrash: ((HistoryEntry, @escaping () -> Void) -> Void)?
+    /// Asks where a missing file is now and hands the chosen file back.
+    @ObservationIgnored var chooseFile: ((HistoryEntry, @escaping (URL) -> Void) -> Void)?
+    @ObservationIgnored var confirmRemoveMissing: ((UInt64, @escaping () -> Void) -> Void)?
     @ObservationIgnored var confirmClear: ((@escaping () -> Void) -> Void)?
 
     /// `open` opens a source with that `resume_from`; `reveal` shows a local file in
@@ -341,7 +375,7 @@ final class HistoryPageModel {
         let search = ([self.search] + terms)
             .filter { !$0.isEmpty }.joined(separator: " ")
         let query = HistoryQuery.timeline(search: search, utcOffsetSeconds: session.utcOffsetSeconds(), limit: limit,
-                                          category: category, remote: session.candidates())
+                                          category: category, remote: session.candidates(), missing: showsMissing)
         switch session.history(query) {
         case .success(.page(let privateSession, let readFailed, let unreadableCopy, let summary, let endCap, let sections)):
             self.privateSession = privateSession
@@ -443,6 +477,54 @@ final class HistoryPageModel {
             onToast("Removed from history")
         }
         refresh()
+    }
+
+    /// Ask where a missing file is now.
+    func requestFind(_ entry: HistoryEntry) {
+        guard entry.isMissing, !privateSession else { return }
+        chooseFile?(entry) { [weak self] url in self?.relocate(entry, to: url) }
+    }
+
+    /// Point the entry at the file's new place; its saved position goes with it.
+    func relocate(_ entry: HistoryEntry, to url: URL) {
+        let target = MediaSource(kind: .local, location: url.path)
+        let reply = session.dispatch(.history(action: .relocate(source: entry.source, to: target)))
+        if let message = Self.failure(of: reply) {
+            notice = "“\(entry.title)” still points to the old place: \(message)"
+        } else {
+            notice = nil
+            onPosterEvict(entry.source.location)
+            onToast("Found “\(url.lastPathComponent)”")
+        }
+        refresh()
+        refreshMissing()
+    }
+
+    /// Ask before forgetting every missing file.
+    func requestRemoveMissing() {
+        refreshMissing()
+        guard missingCount > 0 else { return }
+        if let confirmRemoveMissing {
+            confirmRemoveMissing(missingCount) { [weak self] in self?.removeMissing() }
+        } else {
+            removeMissing()
+        }
+    }
+
+    /// Forget every missing file. The session checks each one again first.
+    func removeMissing() {
+        let before = missingCount
+        let reply = session.dispatch(.history(action: .removeMissing))
+        let failure = Self.failure(of: reply)
+        refreshMissing()
+        refresh()
+        if let failure {
+            notice = "Missing files were not removed: \(failure)"
+        } else {
+            notice = nil
+            let removed = before - min(before, missingCount)
+            onToast(removed == 1 ? "Removed 1 missing file" : "Removed \(removed) missing files")
+        }
     }
 
     /// Only local files can be moved to macOS Trash; URLs never offer Trash.
