@@ -464,11 +464,20 @@ fn media_picked_while_another_is_paused_plays_and_a_step_keeps_the_pause() {
     let mut mpv = Mpv::new().expect("libmpv is required");
     mpv.start_event_pump();
     state.borrow_mut().mpv = Some(mpv);
+    let marks = Cell::new(0);
+    // The pause once every command sent so far was carried out. libmpv takes queued commands
+    // in order, so the subtitle size queued last shows when that is.
     let paused = || {
         let state = state.borrow();
         let mpv = state.mpv.as_ref().unwrap();
-        // The replies to the queued commands arrive in order; let the pump observe them.
-        thread::sleep(Duration::from_millis(150));
+        marks.set(marks.get() + 1);
+        let mark = 1.0 + f64::from(marks.get()) / 64.0;
+        mpv.set_subtitle_scale_async(mark).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while mpv.observed_subtitle_scale() != mark {
+            assert!(Instant::now() < deadline, "the commands never ran");
+            thread::sleep(Duration::from_millis(5));
+        }
         mpv.observed_playback_state().paused
     };
     let pause = || {

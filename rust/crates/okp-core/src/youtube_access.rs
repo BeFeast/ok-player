@@ -1232,6 +1232,12 @@ pub fn probe_isolated_vod_for_open_with_control(
     )
 }
 
+/// What the loopback fixtures give a probe in place of `PROBE_TOTAL_TIMEOUT`.
+/// Their callers check the handoff of tracks that do answer, which on a loaded
+/// host can take longer than the 3 s a player waits.
+#[cfg(feature = "loopback-fixtures")]
+const FIXTURE_PROBE_BUDGET: Duration = Duration::from_secs(60);
+
 /// Exercise the actual HTTP handoff in a dependent crate's engine tests.
 /// This entry point is absent from application builds.
 #[cfg(feature = "loopback-fixtures")]
@@ -1245,13 +1251,7 @@ pub fn probe_loopback_vod_fixture(
             .chain(stream.audio_url.as_ref())
             .all(|url| youtube_stream::is_test_loopback_stream_url(url))
     );
-    probe_vod_pair(
-        stream,
-        control,
-        youtube_stream::PROBE_TOTAL_TIMEOUT,
-        true,
-        false,
-    )
+    probe_vod_pair(stream, control, FIXTURE_PROBE_BUDGET, true, false)
 }
 
 /// Exercise the isolated signed-in HTTP handoff in a dependent crate's engine
@@ -1267,13 +1267,7 @@ pub fn probe_loopback_isolated_vod_fixture(
             .chain(stream.audio_url.as_ref())
             .all(|url| youtube_stream::is_test_loopback_stream_url(url))
     );
-    probe_vod_pair(
-        stream,
-        control,
-        youtube_stream::PROBE_TOTAL_TIMEOUT,
-        true,
-        true,
-    )
+    probe_vod_pair(stream, control, FIXTURE_PROBE_BUDGET, true, true)
 }
 
 fn probe_public_vod_for_open_with_budget(
