@@ -1245,6 +1245,9 @@ impl ExportPlan {
             .map_err(|error| match error.kind() {
                 _ if control.is_cancelled() => WorkerError::Cancelled,
                 io::ErrorKind::Unsupported => WorkerError::Failed(clip_stream::PLAYLIST.into()),
+                io::ErrorKind::StorageFull => {
+                    WorkerError::Failed("Not enough space to prepare the clip.".into())
+                }
                 _ => failed(),
             })?;
         // The user gets one message for every way a download can break.

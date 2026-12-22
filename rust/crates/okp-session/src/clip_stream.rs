@@ -11,6 +11,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use okp_core::media_download::is_public_http_url;
 use okp_core::url_resolver::ResolvedUrlStream;
 use okp_core::youtube_stream::{is_manifest_url, is_youtube_variant_playlist};
 use tempfile::NamedTempFile;
+use ureq::ResponseExt as _;
 use uuid::Uuid;
 
 pub(crate) const LIVE: &str = "A live stream cannot be exported as a clip.";
@@ -31,7 +33,8 @@ const TAIL_SECONDS: f64 = 1.0;
 const TRANSPORT_LEAD_SECONDS: f64 = 10.0;
 /// One request to the site. YouTube serves ranges up to 4 MiB at full speed.
 const BLOCK_BYTES: u64 = 2 << 20;
-const BLOCK_TIMEOUT: Duration = Duration::from_secs(60);
+const REQUEST_PATIENCE: Duration = Duration::from_secs(60);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 /// A playlist or one of its parts. YouTube's are a few seconds long.
@@ -48,6 +51,8 @@ pub struct ClipStream {
     audio: Option<String>,
     user_agent: Option<String>,
     referrer: Option<String>,
+    /// How long one request may take.
+    patience: Duration,
 }
 
 // Signed addresses never reach a log.
@@ -83,7 +88,15 @@ impl ClipStream {
             audio: stream.audio_url.clone(),
             user_agent: stream.user_agent.clone(),
             referrer: stream.referrer.clone(),
+            patience: REQUEST_PATIENCE,
         })
+    }
+
+    /// Give up on a silent server sooner.
+    #[cfg(test)]
+    pub(crate) fn with_patience(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
     }
 
     /// A media address the player opened as it is, or why it cannot be cut.
@@ -98,6 +111,7 @@ impl ClipStream {
                 audio: None,
                 user_agent: None,
                 referrer: None,
+                patience: REQUEST_PATIENCE,
             })
         })
     }
@@ -132,10 +146,10 @@ impl ClipStream {
             let site = Site {
                 user_agent: self.user_agent.clone(),
                 referrer: self.referrer.clone(),
-                agent: http_agent(),
+                agent: http_agent(self.patience),
             };
             if is_chosen_playlist(url) {
-                let (demuxer, file) = join_playlist(&site, url, start, end, cancelled)?;
+                let (demuxer, file) = join_playlist(site, url, start, end, cancelled)?;
                 args.extend(
                     ["-protocol_whitelist", "file", "-f", demuxer, "-i"].map(str::to_owned),
                 );
@@ -149,9 +163,9 @@ impl ClipStream {
                 block: Mutex::default(),
             })?;
             // A file posing as a playlist may reach neither local files nor other sites.
-            args.extend(
-                ["-protocol_whitelist", "http,tcp", "-rw_timeout", "90000000"].map(str::to_owned),
-            );
+            // No timeout here: FFmpeg would take a pause of the reader for the end of
+            // the file and report success. The reader itself gives up on a silent site.
+            args.extend(["-protocol_whitelist", "http,tcp"].map(str::to_owned));
             let from = if is_transport_file(url) {
                 (start - TRANSPORT_LEAD_SECONDS).max(0.0)
             } else {
@@ -205,10 +219,10 @@ struct Site {
     agent: ureq::Agent,
 }
 
-fn http_agent() -> ureq::Agent {
+fn http_agent(patience: Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
-            .timeout_global(Some(BLOCK_TIMEOUT))
+            .timeout_global(Some(patience))
             .http_status_as_error(false)
             .build(),
     )
@@ -233,16 +247,24 @@ impl Site {
         request.call().map_err(io::Error::other)
     }
 
-    /// A whole small file, or an error if any of it is missing.
-    fn download(&self, url: &str) -> io::Result<Vec<u8>> {
+    /// A whole small file and the address it came from in the end, or an error if
+    /// any of it is missing.
+    fn download(&self, url: &str) -> io::Result<(Vec<u8>, String)> {
         let mut response = self.get(url, None)?;
         if response.status().as_u16() != 200 {
             return Err(io::ErrorKind::NotFound.into());
         }
-        let length: Option<u64> = response
-            .headers()
-            .get("Content-Length")
-            .and_then(|value| value.to_str().ok()?.trim().parse().ok());
+        let header = |name| response.headers().get(name)?.to_str().ok();
+        let length: Option<u64> =
+            header("Content-Length").and_then(|value| value.trim().parse().ok());
+        // Without either the end of the connection is the end of the file, and a
+        // broken one looks whole.
+        let chunked = header("Transfer-Encoding")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        if length.is_none() && !chunked {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let address = response.get_uri().to_string();
         let mut bytes = Vec::new();
         response
             .body_mut()
@@ -253,7 +275,41 @@ impl Site {
         if read == 0 || read > MAX_PART_BYTES || length.is_some_and(|length| length != read) {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        Ok(bytes)
+        Ok((bytes, address))
+    }
+
+    /// [`Self::download`] with one retry: a dropped connection is common, a lost
+    /// file is not. A cancelled caller does not wait for a silent server; the
+    /// request then ends on its own.
+    fn fetch(
+        self: &Arc<Self>,
+        url: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<(Vec<u8>, String)> {
+        let mut attempts = 0;
+        loop {
+            let (sender, receiver) = mpsc::channel();
+            let (site, address) = (Arc::clone(self), url.to_owned());
+            thread::Builder::new()
+                .name("okp-clip-part".into())
+                .spawn(move || sender.send(site.download(&address)))?;
+            let outcome = loop {
+                if cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                match receiver.recv_timeout(CANCEL_POLL) {
+                    Ok(outcome) => break outcome,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                }
+            };
+            attempts += 1;
+            if outcome.is_ok() || attempts == 2 {
+                return outcome;
+            }
+        }
     }
 }
 
@@ -318,28 +374,23 @@ impl Playlist {
 /// Download the parts of the playlist at `url` that hold `start..end` into one
 /// file. The first part goes in as well: the player counts time from its start.
 fn join_playlist(
-    site: &Site,
+    site: Site,
     url: &str,
     start: f64,
     end: f64,
     cancelled: &dyn Fn() -> bool,
 ) -> io::Result<(&'static str, NamedTempFile)> {
-    let fetch = |url: &str| {
-        if cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        // One retry: a dropped connection is common, a lost part is not.
-        site.download(url).or_else(|_| site.download(url))
-    };
-    let text = String::from_utf8(fetch(url)?).map_err(|_| io::ErrorKind::Unsupported)?;
-    let playlist = Playlist::parse(&text, url)?;
+    let site = Arc::new(site);
+    let (text, address) = site.fetch(url, cancelled)?;
+    let text = String::from_utf8(text).map_err(|_| io::ErrorKind::Unsupported)?;
+    let playlist = Playlist::parse(&text, &address)?;
     let mut file = tempfile::Builder::new().prefix("clip-parts-").tempfile()?;
     if let Some(header) = &playlist.header {
-        file.write_all(&fetch(header)?)?;
+        file.write_all(&site.fetch(header, cancelled)?.0)?;
     }
     for (index, (from, to, part)) in playlist.parts.iter().enumerate() {
         if index == 0 || (*to > start - PLAYLIST_LEAD_SECONDS && *from < end + TAIL_SECONDS) {
-            file.write_all(&fetch(part)?)?;
+            file.write_all(&site.fetch(part, cancelled)?.0)?;
         }
     }
     file.flush()?;

@@ -1,8 +1,10 @@
 //! #1240: a clip can be cut from an online video, not only from a local file.
 use super::*;
 use crate::clip_export::{
-    ClipExportAction, ClipExportActionResult, ClipExportJobState, ClipExportJobView, ClipExportView,
+    ClipExportAction, ClipExportActionResult, ClipExportJobState, ClipExportJobView,
+    ClipExportSource, ClipExportView, SessionClipExport,
 };
+use crate::clip_stream::ClipStream;
 use okp_core::clip_export::{ClipExportFormat, ClipExporterConfig, discover_ffmpeg};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -100,9 +102,23 @@ fn export(session: &Session, from: f64, to: f64, destination: &Path) -> ClipExpo
     view(session).job
 }
 
+/// What happens to a file from some offset on.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    /// The connection breaks, and those bytes are gone.
+    Cut,
+    /// The same, and the server never said how long the file is.
+    CutUnannounced,
+    /// The server falls silent and keeps the connection.
+    Hang,
+}
+
 /// Serves `dir` like a media host, and records every requested range. A file that is
-/// not there is a 404. `cut` names a file whose bytes from that offset on are lost.
-fn serve(dir: &Path, cut: Option<(&'static str, usize)>) -> (String, Arc<Mutex<Vec<String>>>) {
+/// not there is a 404. A playlist under `moved/` redirects to its real place.
+fn serve(
+    dir: &Path,
+    fault: Option<(&'static str, usize, Fault)>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let ranges: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -129,6 +145,15 @@ fn serve(dir: &Path, cut: Option<(&'static str, usize)>) -> (String, Arc<Mutex<V
                         value.trim().clone_into(&mut range);
                     }
                 }
+                if let Some(real) = name.strip_prefix("moved/")
+                    && real.ends_with(".m3u8")
+                {
+                    return write!(
+                        connection,
+                        "HTTP/1.1 302 Found\r\nLocation: /{real}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .ok();
+                }
                 let Ok(body) = fs::read(dir.join(name)) else {
                     return connection
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -150,13 +175,14 @@ fn serve(dir: &Path, cut: Option<(&'static str, usize)>) -> (String, Arc<Mutex<V
                     "video"
                 };
                 let part = body.get(first..=last)?;
-                let lost = cut.map_or(
-                    usize::MAX,
-                    |(file, at)| {
-                        if file == name { at } else { usize::MAX }
-                    },
-                );
+                let (lost, fault) = fault
+                    .filter(|(file, ..)| *file == name)
+                    .map_or((usize::MAX, Fault::Cut), |(_, at, fault)| (at, fault));
+                let silence = || thread::sleep(Duration::from_secs(600));
                 if first >= lost {
+                    if fault == Fault::Hang {
+                        silence();
+                    }
                     return connection
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .ok();
@@ -166,16 +192,24 @@ fn serve(dir: &Path, cut: Option<(&'static str, usize)>) -> (String, Arc<Mutex<V
                 } else {
                     "206 Partial Content"
                 };
+                let length = if fault == Fault::CutUnannounced {
+                    String::new()
+                } else {
+                    format!("Content-Length: {}\r\n", part.len())
+                };
                 write!(
                     connection,
-                    "HTTP/1.1 {status}\r\nContent-Type: {kind}/mp4\r\nContent-Range: bytes {first}-{last}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len(),
-                    part.len()
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}/mp4\r\nContent-Range: bytes {first}-{last}/{}\r\n{length}Connection: close\r\n\r\n",
+                    body.len()
                 )
                 .ok()?;
                 connection
                     .write_all(&part[..part.len().min(lost - first)])
-                    .ok()
+                    .ok()?;
+                if fault == Fault::Hang && last >= lost {
+                    silence();
+                }
+                Some(())
             });
         }
     });
@@ -477,16 +511,10 @@ fn a_clip_with_a_lost_segment_is_not_published() {
     }
 }
 
-/// Half of one part arrives.
-#[test]
-fn a_clip_with_a_broken_segment_is_not_published() {
-    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
-        return;
-    };
-    let tmp = TestDir::new();
-    let segments = tmp.path().join("part-%d.ts");
+/// Twelve seconds in parts of two, `part-0.ts` to `part-5.ts`.
+fn transport_playlist(ffmpeg: &Path, dir: &Path) {
     encode(
-        &ffmpeg,
+        ffmpeg,
         "testsrc2=s=320x176:r=24:d=12",
         &[
             "-f",
@@ -498,19 +526,131 @@ fn a_clip_with_a_broken_segment_is_not_published() {
             "-hls_playlist_type",
             "vod",
             "-hls_segment_filename",
-            segments.to_str().unwrap(),
-            tmp.path().join("hls_playlist.m3u8").to_str().unwrap(),
+            dir.join("part-%d.ts").to_str().unwrap(),
+            dir.join("hls_playlist.m3u8").to_str().unwrap(),
         ],
     );
+}
+
+/// Half of one part arrives, whether or not the server said how long it is.
+#[test]
+fn a_clip_with_a_broken_segment_is_not_published() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let tmp = TestDir::new();
+    transport_playlist(&ffmpeg, tmp.path());
     let half = fs::metadata(tmp.path().join("part-3.ts")).unwrap().len() / 2;
-    let (base, _) = serve(
-        tmp.path(),
-        Some(("part-3.ts", usize::try_from(half).unwrap())),
-    );
-    let (session, _engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));
+    let half = usize::try_from(half).unwrap();
+    for (case, fault) in [
+        ("announced", Fault::Cut),
+        ("unannounced", Fault::CutUnannounced),
+    ] {
+        let (base, _) = serve(tmp.path(), Some(("part-3.ts", half, fault)));
+        let (session, _engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));
+        let clip = tmp.path().join("clip.mp4");
+        let job = export(&session, 3.0, 10.0, &clip);
+        assert_refused_as_lost(&job, &clip, case);
+    }
+}
+
+/// The names in a playlist belong to the address it was finally read from.
+#[test]
+fn a_playlist_that_moved_can_be_cut() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let tmp = TestDir::new();
+    transport_playlist(&ffmpeg, tmp.path());
+    let (base, _) = serve(tmp.path(), None);
+    let (session, _engine) = play_page(&tmp, &playlist_page(&base, "moved/hls_playlist"));
     let clip = tmp.path().join("clip.mp4");
     let job = export(&session, 3.0, 10.0, &clip);
-    assert_refused_as_lost(&job, &clip, "half a part");
+    assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
+}
+
+/// The user, or quitting the player, must not wait for the server.
+#[test]
+fn cancelling_does_not_wait_for_a_silent_server() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let tmp = TestDir::new();
+    transport_playlist(&ffmpeg, tmp.path());
+    let (base, requests) = serve(tmp.path(), Some(("part-3.ts", 1000, Fault::Hang)));
+    let (session, _engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));
+    let before = requests.lock().unwrap().len();
+    let clip = tmp.path().join("clip.mp4");
+    let started = start(&session, 3.0, 10.0, &clip);
+    assert!(
+        matches!(started, ClipExportActionResult::Started { .. }),
+        "{started:?}"
+    );
+    // The playlist and parts 0 to 3.
+    assert!(wait_for(|| requests.lock().unwrap().len() >= before + 5));
+    let asked = Instant::now();
+    session.dispatch(&Command::ClipExport {
+        action: ClipExportAction::Cancel {},
+    });
+    assert!(wait_for(|| !view(&session).job.state.is_active()));
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(view(&session).job.state, ClipExportJobState::Cancelled);
+    assert!(!clip.exists());
+}
+
+/// FFmpeg must not give up before the reader does: it would call the part it has
+/// the whole file.
+#[test]
+fn a_clip_whose_server_falls_silent_is_not_published() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let tmp = TestDir::new();
+    let (video, audio) = split_noise(&ffmpeg, tmp.path());
+    let length = usize::try_from(fs::metadata(&video).unwrap().len()).unwrap();
+    // The last seconds of the clip.
+    let (base, _) = serve(
+        tmp.path(),
+        Some(("video.mp4", length / 120 * 106, Fault::Hang)),
+    );
+    let stream = okp_core::url_resolver::parse_yt_dlp_json(
+        &split_page(&base, &video, &audio).to_string(),
+        PAGE,
+    )
+    .unwrap();
+    let source = ClipExportSource {
+        url: Some(PAGE.into()),
+        stream: Some(
+            ClipStream::resolved(&stream)
+                .unwrap()
+                .with_patience(Duration::from_secs(2)),
+        ),
+        loaded: true,
+        duration: Some(120.0),
+        ..ClipExportSource::default()
+    };
+    let clip = tmp.path().join("clip.mp4");
+    let mut export = SessionClipExport::new(Arc::new(|| {}));
+    let started = export.start(
+        &source,
+        100.0,
+        107.0,
+        ClipExportFormat::VideoClip,
+        clip.to_str().unwrap(),
+    );
+    assert!(
+        matches!(started, ClipExportActionResult::Started { .. }),
+        "{started:?}"
+    );
+    assert!(wait_for(|| {
+        export.poll();
+        !export.job().state.is_active()
+    }));
+    assert_refused_as_lost(export.job(), &clip, "silence");
 }
 
 /// Each part of a playlist may be packed on its own, with counters from zero.
@@ -571,17 +711,13 @@ fn any_other_playlist_is_refused_before_a_download() {
     }
 }
 
-#[test]
-fn a_clip_whose_download_breaks_off_is_not_published() {
-    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
-        return;
-    };
-    let tmp = TestDir::new();
+/// Two minutes of video with sound, and its sound alone.
+fn split_noise(ffmpeg: &Path, dir: &Path) -> (PathBuf, PathBuf) {
     // Noise, so the files are far larger than one read.
     let noise = "anoisesrc=r=48000:d=120";
-    let (video, audio) = (tmp.path().join("video.mp4"), tmp.path().join("audio.m4a"));
+    let (video, audio) = (dir.join("video.mp4"), dir.join("audio.m4a"));
     run(
-        &ffmpeg,
+        ffmpeg,
         &[
             "-f",
             "lavfi",
@@ -611,7 +747,7 @@ fn a_clip_whose_download_breaks_off_is_not_published() {
         ],
     );
     run(
-        &ffmpeg,
+        ffmpeg,
         &[
             "-i",
             video.to_str().unwrap(),
@@ -624,27 +760,45 @@ fn a_clip_whose_download_breaks_off_is_not_published() {
             audio.to_str().unwrap(),
         ],
     );
-    let page = |base: &str| {
-        serde_json::json!({
-            "title": "Cut", "duration": 120, "is_live": false,
-            "requested_formats": [
-                { "url": format!("{base}/video.mp4"), "vcodec": "avc1", "acodec": "none" },
-                { "url": format!("{base}/audio.m4a"), "vcodec": "none", "acodec": "mp4a" },
-            ],
-        })
+    (video, audio)
+}
+
+fn split_page(base: &str, video: &Path, audio: &Path) -> serde_json::Value {
+    let address = |file: &Path| format!("{base}/{}", file.file_name().unwrap().to_str().unwrap());
+    serde_json::json!({
+        "title": "Cut", "duration": 120, "is_live": false,
+        "requested_formats": [
+            { "url": address(video), "vcodec": "avc1", "acodec": "none" },
+            { "url": address(audio), "vcodec": "none", "acodec": "mp4a" },
+        ],
+    })
+}
+
+#[test]
+fn a_clip_whose_download_breaks_off_is_not_published() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
     };
+    let tmp = TestDir::new();
+    let (video, audio) = split_noise(&ffmpeg, tmp.path());
     let length = |file: &Path| usize::try_from(fs::metadata(file).unwrap().len()).unwrap();
     let clip = tmp.path().join("clip.mp4");
 
     // About second 104 of 120, inside the clip.
-    let (base, _) = serve(tmp.path(), Some(("audio.m4a", length(&audio) / 120 * 104)));
-    let (session, engine) = play_page(&tmp, &page(&base));
+    let (base, _) = serve(
+        tmp.path(),
+        Some(("audio.m4a", length(&audio) / 120 * 104, Fault::Cut)),
+    );
+    let (session, engine) = play_page(&tmp, &split_page(&base, &video, &audio));
     engine.publish(|obs| obs.playback.duration = Some(120.0), vec![]);
     assert!(wait_for(|| view(&session).source_duration == Some(120.0)));
     let job = export(&session, 100.0, 107.0, &clip);
     assert_refused_as_lost(&job, &clip, "separate sound");
 
-    let (base, _) = serve(tmp.path(), Some(("video.mp4", length(&video) / 120 * 104)));
+    let (base, _) = serve(
+        tmp.path(),
+        Some(("video.mp4", length(&video) / 120 * 104, Fault::Cut)),
+    );
     let (session, _engine) = play_address(&format!("{base}/video.mp4"), 120.0);
     let job = export(&session, 100.0, 107.0, &clip);
     assert_refused_as_lost(&job, &clip, "one file");
