@@ -55,12 +55,19 @@ extension PlayerApp {
         jellyfinLibrary.viewingChanged = { [weak self] in
             guard let self, !shuttingDown else { return }
             MainActor.assumeIsolated { self.browser.playlists.syncScope() }
+            prepareScenes()
             if history.showsWelcome { history.refreshWelcome() }
             if history.showsHistory { history.page.refresh() }
             if jellyfinLibrary.user == nil || jellyfinLibrary.applyingVisibility { browser.chrome.dismissSearch() }
         }
+        powerWatch = PowerWatch { [weak self] in self?.prepareScenes() }
         history.page.refreshPrivacy()
         configureJellyfinSignIn(directory: directory)
+    }
+
+    private func prepareScenes() {
+        guard !smoke, verification == nil, !shuttingDown else { return }
+        jellyfinLibrary.prepareScenes(ahead: PowerWatch.plentiful)
     }
 
     func updateViewing(_ store: SessionStore, batch: EventBatch) {
