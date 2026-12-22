@@ -28,7 +28,7 @@ fn playing_storyboard_session(tmp: &TestDir) -> (Session, Arc<FakeState>, Decode
         session.dispatch(&Command::ConfigureUrlResolver {
             mode: UrlResolverMode::Executable,
             executable: Some(fake),
-            timeout_ms: Some(5000),
+            timeout_ms: Some(UNHURRIED_RESOLVE_MS),
         }),
         DispatchResult::Applied {}
     );

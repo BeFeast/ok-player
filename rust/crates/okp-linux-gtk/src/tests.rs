@@ -11945,10 +11945,10 @@ fn up_next_rows_keep_icon_and_title_in_one_column_whatever_the_lane_shows() {
 
 /// The player stylesheet on the test display for as long as the guard lives, so a
 /// display-backed test can lay widgets out under it without leaking it into the next test.
-struct AppStylesheet(gtk::CssProvider);
+pub(crate) struct AppStylesheet(gtk::CssProvider);
 
 impl AppStylesheet {
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         let provider = gtk::CssProvider::new();
         provider.load_from_data(&css::stylesheet());
         gtk::style_context_add_provider_for_display(

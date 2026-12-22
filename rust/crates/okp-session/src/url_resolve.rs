@@ -3676,6 +3676,7 @@ fn urls_match_for_prefetch(left: &str, right: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::WAIT_LIMIT;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -4577,7 +4578,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             "the dialog's URL is prefetched"
         );
         assert_eq!(
-            started.recv_timeout(Duration::from_secs(2)).as_deref(),
+            started.recv_timeout(WAIT_LIMIT).as_deref(),
             Ok(url),
             "dialog did not start the guest lookup"
         );
@@ -4670,18 +4671,12 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         }
         resolver.prefetch(Some(first));
         let one = Arc::clone(&resolver.prefetch.as_ref().unwrap().control);
-        assert_eq!(
-            started.recv_timeout(Duration::from_secs(2)).as_deref(),
-            Ok(first)
-        );
+        assert_eq!(started.recv_timeout(WAIT_LIMIT).as_deref(), Ok(first));
         resolver.prefetch(Some("https://youtu.be/fixture0001?t=22"));
         assert!(!one.is_cancelled());
         resolver.prefetch(Some(next));
         assert!(one.is_cancelled());
-        assert_eq!(
-            started.recv_timeout(Duration::from_secs(2)).as_deref(),
-            Ok(next)
-        );
+        assert_eq!(started.recv_timeout(WAIT_LIMIT).as_deref(), Ok(next));
         let two = Arc::clone(&resolver.prefetch.as_ref().unwrap().control);
         resolver.prefetch(None);
         assert!(two.is_cancelled());
@@ -4963,7 +4958,7 @@ printf '{"title":"Prefetched","duration":50,"url":"http://127.0.0.1:9/pre.mp4?ex
         resolver.prefetch(Some(url));
         assert!(resolver.prefetch.is_some());
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + WAIT_LIMIT;
         while resolver.cached_streams() == 0 {
             resolver.poll_prefetch();
             assert!(
@@ -5322,7 +5317,7 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
     }
 
     fn wait_for<T>(mut result: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + WAIT_LIMIT;
         loop {
             if let Some(result) = result() {
                 return result;
@@ -6229,7 +6224,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
         resolver.managed = vec![yt_tool, deno_tool];
 
         let first = resolver.resolve_ejs_broker(&exe, false).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + WAIT_LIMIT;
         while !first.is_failed() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -6405,9 +6400,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
     #[cfg(unix)]
     fn read_loopback_http(stream: &mut std::net::TcpStream) -> (String, String, String) {
         use std::io::{BufRead, BufReader, Read};
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        stream.set_read_timeout(Some(WAIT_LIMIT)).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut first = String::new();
         assert_ne!(reader.read_line(&mut first).unwrap(), 0);

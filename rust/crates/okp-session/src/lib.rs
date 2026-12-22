@@ -11,6 +11,16 @@
 //!
 //! The session decides; a shell only renders what it reports.
 
+/// When a test gives up on something that has to happen. A wait ends as soon as
+/// its condition holds, so a passing test never spends this. It is far above what
+/// a loaded build host adds to one step (3 to 5 s was not: starting a few fake
+/// extractor processes or syncing one file took longer), and below
+/// [`url_resolve::SHELL_ANSWER_TIMEOUT`], after which the resolver goes on by
+/// itself and could satisfy a wait for the wrong reason. A fixture that hangs on
+/// purpose has to outlast it.
+#[cfg(test)]
+pub(crate) const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
+
 pub mod advanced_settings;
 pub mod audio_settings;
 mod chapter_frames;

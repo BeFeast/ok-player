@@ -2657,6 +2657,62 @@ mod tests {
         );
     }
 
+    /// The CPU time `work` used on this thread.
+    fn thread_cpu(work: impl FnOnce()) -> std::time::Duration {
+        fn now() -> std::time::Duration {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `now` is a valid timespec for the call to fill in.
+            let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+            assert_eq!(status, 0, "the thread CPU clock is unavailable");
+            std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+        }
+        let before = now();
+        work();
+        now() - before
+    }
+
+    /// How many times slower than an idle build host this one is right now, at
+    /// least 1: a fixed piece of work, timed on the same clock as the budgets.
+    fn host_slowdown() -> f64 {
+        const IDLE_HOST: std::time::Duration = std::time::Duration::from_millis(9);
+        let took = thread_cpu(|| {
+            for number in 0..100_000_u32 {
+                std::hint::black_box(number.to_string());
+            }
+        });
+        (took.as_secs_f64() / IDLE_HOST.as_secs_f64()).max(1.0)
+    }
+
+    /// Runs `work` on the GTK thread and fails when it does more than `budget`
+    /// worth of work.
+    ///
+    /// The budget is CPU time on an idle host. Wall time also counts whatever
+    /// else a busy host ran: a switch that takes 45 ms on an idle host took
+    /// 460 ms on a loaded runner. CPU time still depends on the host, 71 to
+    /// 289 ms for one switch on a builder whose clock moves between 0.8 and
+    /// 5 GHz, so the budget grows with [`host_slowdown`]. The wall limit is for
+    /// a switch that waits instead of working.
+    fn assert_gtk_thread_budget(what: &str, budget: std::time::Duration, work: impl FnOnce()) {
+        let slowdown_before = host_slowdown();
+        let started = std::time::Instant::now();
+        let used = thread_cpu(work);
+        let wall = started.elapsed();
+        let slowdown = slowdown_before.max(host_slowdown());
+        println!("{what}: {used:?} of CPU in {wall:?}, host {slowdown:.1}x slower than idle");
+        assert!(
+            used < budget.mul_f64(slowdown),
+            "{what} took {used:?} of CPU (must be < {budget:?} on an idle host, this one is \
+             {slowdown:.1}x slower)"
+        );
+        assert!(
+            wall < std::time::Duration::from_secs(30),
+            "{what} blocked the GTK thread for {wall:?} ({used:?} of CPU)"
+        );
+    }
+
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
     fn history_switch_with_200_items_stays_under_300ms_and_direct_remove_works() {
@@ -2693,12 +2749,10 @@ mod tests {
             window.set_child(Some(surface.widget()));
             window.present();
 
-            let t0 = std::time::Instant::now();
-            surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
-            let cold_ms = t0.elapsed().as_millis();
-            assert!(
-                cold_ms < 300,
-                "cold History switch took {cold_ms}ms (must be < 300ms)"
+            assert_gtk_thread_budget(
+                "cold History switch, 200 items",
+                std::time::Duration::from_millis(300),
+                || surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast)),
             );
 
             let rows = crate::tests::descendants_with_class(
@@ -2758,13 +2812,10 @@ mod tests {
 
             // Warm tab switch back to History must be near-instant (< 50ms).
             surface.show_welcome();
-            let t1 = std::time::Instant::now();
-            surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
-            let warm_ms = t1.elapsed().as_millis();
-            println!("History 200-item switch: cold={cold_ms}ms warm={warm_ms}ms");
-            assert!(
-                warm_ms < 100,
-                "warm History switch took {warm_ms}ms (must be < 100ms)"
+            assert_gtk_thread_budget(
+                "warm History switch, 200 items",
+                std::time::Duration::from_millis(100),
+                || surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast)),
             );
 
             window.close();

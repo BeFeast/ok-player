@@ -482,7 +482,7 @@ fn reading(folders: Vec<(&'static str, Vec<&'static str>)>) -> SessionPlaylist {
 
 /// Poll until no read is in flight, collecting what the reads hand back.
 fn settle(playlist: &mut SessionPlaylist) -> Vec<Background> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + crate::WAIT_LIMIT;
     let mut steps = Vec::new();
     while playlist.is_reading() && std::time::Instant::now() < deadline {
         steps.extend(playlist.poll(None));

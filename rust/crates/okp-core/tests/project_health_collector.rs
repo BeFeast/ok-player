@@ -439,8 +439,11 @@ fn live_mode_uses_a_prebuilt_repo_evaluator_without_cargo_and_stays_bounded() {
     serde_json::from_slice::<ProjectHealthOutcome>(&output.stdout)
         .expect("bounded live collector should emit outcome JSON");
     assert!(!marker.exists(), "bounded live path invoked Cargo");
+    // The marker above proves that no build ran. What is left is dozens of short
+    // stub processes: about a second on an idle host, but 15.8 s was seen on a
+    // loaded CI runner, so the bound only has to catch a collector that waits.
     assert!(
-        elapsed < Duration::from_secs(15),
+        elapsed < Duration::from_secs(120),
         "bounded live collector took {elapsed:?}"
     );
 }

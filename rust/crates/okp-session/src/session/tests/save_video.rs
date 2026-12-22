@@ -18,10 +18,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Copy progress reaches 100% before the staging file is synced and published.
-// Give those filesystem operations time to finish on a busy CI runner.
-const SAVE_COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
-
 fn session_with_profile(root: &Path) -> (Session, Arc<FakeState>) {
     let state = Arc::new(FakeState::default());
     lock(&state.observation).playback.volume = Some(100.0);
@@ -133,7 +129,7 @@ if "v=cancel1" in url:
     def handle_term(_sig, _frame):
         raise SystemExit(143)
     signal.signal(signal.SIGTERM, handle_term)
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + 600.0
     while time.monotonic() < deadline and not os.path.exists(GATE):
         time.sleep(0.02)
     raise SystemExit(143)
@@ -244,7 +240,7 @@ fn stream_manifest_with_tooling_prepares_a_matroska_save() {
         session.dispatch(&Command::ConfigureUrlResolver {
             mode: UrlResolverMode::Executable,
             executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
-            timeout_ms: Some(5_000),
+            timeout_ms: Some(UNHURRIED_RESOLVE_MS),
         }),
         DispatchResult::Applied {}
     ));
@@ -276,7 +272,7 @@ fn yt_dlp_download_reports_progress_publishes_atomically_and_preserves_original_
         session.dispatch(&Command::ConfigureUrlResolver {
             mode: UrlResolverMode::Executable,
             executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
-            timeout_ms: Some(5_000),
+            timeout_ms: Some(UNHURRIED_RESOLVE_MS),
         }),
         DispatchResult::Applied {}
     ));
@@ -346,7 +342,7 @@ fn yt_dlp_download_reports_progress_publishes_atomically_and_preserves_original_
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(ev, SaveVideoEvent::Saved { .. })
         }),
         "expected Saved event, got {events:?}"
@@ -410,7 +406,7 @@ fn cancellation_and_failure_clean_only_owned_partials_and_preserve_unrelated_fil
     let _ = session.dispatch(&Command::ConfigureUrlResolver {
         mode: UrlResolverMode::Executable,
         executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
-        timeout_ms: Some(5_000),
+        timeout_ms: Some(UNHURRIED_RESOLVE_MS),
     });
 
     let dest_dir = root.join("dest");
@@ -447,7 +443,7 @@ fn cancellation_and_failure_clean_only_owned_partials_and_preserve_unrelated_fil
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(
                 ev,
                 SaveVideoEvent::Progress {
@@ -474,7 +470,7 @@ fn cancellation_and_failure_clean_only_owned_partials_and_preserve_unrelated_fil
         }
     ));
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(ev, SaveVideoEvent::Canceled { job_id: id, .. } if *id == job_id)
         }),
         "expected Canceled event, got {events:?}"
@@ -518,7 +514,7 @@ fn cancellation_and_failure_clean_only_owned_partials_and_preserve_unrelated_fil
     ));
     events.clear();
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(ev, SaveVideoEvent::Failed { job_id: id, .. } if *id == fail_job)
         }),
         "expected Failed event, got {events:?}"
@@ -543,7 +539,7 @@ fn private_session_saves_file_without_writing_url_mapping_or_touching_cache() {
     let _ = session.dispatch(&Command::ConfigureUrlResolver {
         mode: UrlResolverMode::Executable,
         executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
-        timeout_ms: Some(5_000),
+        timeout_ms: Some(UNHURRIED_RESOLVE_MS),
     });
 
     // Enable Private Session BEFORE prepare
@@ -587,7 +583,7 @@ fn private_session_saves_file_without_writing_url_mapping_or_touching_cache() {
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(
                 ev,
                 SaveVideoEvent::Saved {
@@ -689,7 +685,7 @@ fn ready_replay_cache_exports_without_re_downloading_and_preserves_extension() {
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(ev, SaveVideoEvent::Saved { extension, .. } if extension == "webm")
         }),
         "expected Saved(.webm), got {events:?}"
@@ -733,7 +729,7 @@ fn uncached_direct_url_requires_tooling_and_saves_as_matroska() {
     let _ = session.dispatch(&Command::ConfigureUrlResolver {
         mode: UrlResolverMode::Executable,
         executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
-        timeout_ms: Some(5_000),
+        timeout_ms: Some(UNHURRIED_RESOLVE_MS),
     });
     let job_id = match session.dispatch(&prepare) {
         DispatchResult::SaveVideo {
@@ -769,7 +765,7 @@ fn uncached_direct_url_requires_tooling_and_saves_as_matroska() {
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |event| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |event| {
             matches!(event, SaveVideoEvent::Saved { original_url, extension, .. }
                 if original_url == direct_url && extension == "mkv")
         }),
@@ -790,7 +786,7 @@ fn finalized_extension_mismatch_reuses_staged_media_after_picker_retry() {
     let _ = session.dispatch(&Command::ConfigureUrlResolver {
         mode: UrlResolverMode::Executable,
         executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
-        timeout_ms: Some(5_000),
+        timeout_ms: Some(UNHURRIED_RESOLVE_MS),
     });
 
     let mismatch_job = match session.dispatch(&Command::SaveVideo {
@@ -819,7 +815,7 @@ fn finalized_extension_mismatch_reuses_staged_media_after_picker_retry() {
     ));
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(ev, SaveVideoEvent::ChooseAgain { required_extension, .. } if required_extension == "webm")
         }),
         "expected ChooseAgain(.webm), got {events:?}"
@@ -840,7 +836,7 @@ fn finalized_extension_mismatch_reuses_staged_media_after_picker_retry() {
         }
     ));
     assert!(
-        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(ev, SaveVideoEvent::Saved { extension, .. } if extension == "webm")
         }),
         "expected Saved(.webm), got {events:?}"
@@ -872,7 +868,7 @@ for option in ("--merge-output-format", "--remux-video"):
         raise SystemExit("Save Video must request Matroska")
 staging = args[args.index("--paths") + 1]
 print("OKP-PROGRESS\t5000\t10000\t10000", flush=True)
-deadline = time.monotonic() + 10.0
+deadline = time.monotonic() + 600.0
 while time.monotonic() < deadline and not os.path.exists({gate:?}):
     time.sleep(0.02)
 out = os.path.join(staging, "media.mkv")
@@ -888,7 +884,7 @@ print("OKP-OUTPUT\t" + json.dumps(out), flush=True)
     let _ = session.dispatch(&Command::ConfigureUrlResolver {
         mode: UrlResolverMode::Executable,
         executable: Some(script.to_string_lossy().into_owned()),
-        timeout_ms: Some(5_000),
+        timeout_ms: Some(UNHURRIED_RESOLVE_MS),
     });
 
     let job_id = match session.dispatch(&Command::SaveVideo {
@@ -920,7 +916,7 @@ print("OKP-OUTPUT\t" + json.dumps(out), flush=True)
     assert!(wait_for_save_event(
         &session,
         &mut events,
-        Duration::from_secs(5),
+        WAIT_LIMIT,
         |ev| matches!(
             ev,
             SaveVideoEvent::Progress {
@@ -937,7 +933,7 @@ print("OKP-OUTPUT\t" + json.dumps(out), flush=True)
     fs::write(&gate_file, b"go").unwrap();
 
     assert!(
-        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(
                 ev,
                 SaveVideoEvent::Saved {
@@ -992,7 +988,7 @@ fn replay_cache_disabled_skips_cache_export_but_still_records_saved_mapping() {
         session.dispatch(&Command::ConfigureUrlResolver {
             mode: UrlResolverMode::Executable,
             executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
-            timeout_ms: Some(5_000),
+            timeout_ms: Some(UNHURRIED_RESOLVE_MS),
         }),
         DispatchResult::Applied {}
     ));
@@ -1044,7 +1040,7 @@ fn replay_cache_disabled_skips_cache_export_but_still_records_saved_mapping() {
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |ev| {
             matches!(ev, SaveVideoEvent::Saved { .. })
         }),
         "expected Saved event, got {events:?}"
