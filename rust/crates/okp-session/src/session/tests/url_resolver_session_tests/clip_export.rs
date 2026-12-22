@@ -161,9 +161,14 @@ fn serve(dir: &Path, cut: Option<(&'static str, usize)>) -> (String, Arc<Mutex<V
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .ok();
                 }
+                let status = if range.is_empty() {
+                    "200 OK"
+                } else {
+                    "206 Partial Content"
+                };
                 write!(
                     connection,
-                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {kind}/mp4\r\nContent-Range: bytes {first}-{last}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}/mp4\r\nContent-Range: bytes {first}-{last}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len(),
                     part.len()
                 )
@@ -373,6 +378,25 @@ fn assert_refused_as_lost(job: &ClipExportJobView, clip: &Path, case: &str) {
     assert!(!clip.exists(), "{case}: a clip with a hole was published");
 }
 
+/// `testsrc2` differs in every frame, so the first picture tells where the clip starts.
+fn assert_starts_at(ffmpeg: &Path, clip: &Path, second: &str) {
+    let original = clip.with_file_name("original.mkv");
+    encode(
+        ffmpeg,
+        "testsrc2=s=320x176:r=24:d=12",
+        &[original.to_str().unwrap()],
+    );
+    let first = picture(ffmpeg, clip, "0");
+    let chosen = difference(&first, &picture(ffmpeg, &original, second));
+    for other in ["2", "4", "6"] {
+        let other_frame = difference(&first, &picture(ffmpeg, &original, other));
+        assert!(
+            chosen * 2.0 < other_frame,
+            "the clip starts nearer {other} s: {chosen} vs {other_frame}"
+        );
+    }
+}
+
 /// A page the resolver answers with YouTube's playlist of one quality.
 fn playlist_page(base: &str, name: &str) -> serde_json::Value {
     serde_json::json!({
@@ -443,6 +467,7 @@ fn a_clip_with_a_lost_segment_is_not_published() {
         let whole = tmp.path().join("whole.mp4");
         let job = export(&session, 3.0, 10.0, &whole);
         assert_eq!(job.state, ClipExportJobState::Completed, "{kind}: {job:?}");
+        assert_starts_at(&ffmpeg, &whole, "3");
 
         // Seconds 6 to 8.
         fs::remove_file(tmp.path().join(format!("{name}-3.{ext}"))).unwrap();
@@ -450,6 +475,42 @@ fn a_clip_with_a_lost_segment_is_not_published() {
         let job = export(&session, 3.0, 10.0, &holed);
         assert_refused_as_lost(&job, &holed, kind);
     }
+}
+
+/// Half of one part arrives.
+#[test]
+fn a_clip_with_a_broken_segment_is_not_published() {
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    let tmp = TestDir::new();
+    let segments = tmp.path().join("part-%d.ts");
+    encode(
+        &ffmpeg,
+        "testsrc2=s=320x176:r=24:d=12",
+        &[
+            "-f",
+            "hls",
+            "-hls_time",
+            "2",
+            "-hls_list_size",
+            "0",
+            "-hls_playlist_type",
+            "vod",
+            "-hls_segment_filename",
+            segments.to_str().unwrap(),
+            tmp.path().join("hls_playlist.m3u8").to_str().unwrap(),
+        ],
+    );
+    let half = fs::metadata(tmp.path().join("part-3.ts")).unwrap().len() / 2;
+    let (base, _) = serve(
+        tmp.path(),
+        Some(("part-3.ts", usize::try_from(half).unwrap())),
+    );
+    let (session, _engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));
+    let clip = tmp.path().join("clip.mp4");
+    let job = export(&session, 3.0, 10.0, &clip);
+    assert_refused_as_lost(&job, &clip, "half a part");
 }
 
 /// Each part of a playlist may be packed on its own, with counters from zero.
@@ -480,6 +541,7 @@ fn a_whole_playlist_of_independent_segments_can_be_cut() {
     let clip = tmp.path().join("clip.mp4");
     let job = export(&session, 3.0, 10.0, &clip);
     assert_eq!(job.state, ClipExportJobState::Completed, "{job:?}");
+    assert_starts_at(&ffmpeg, &clip, "3");
 }
 
 /// A playlist of several qualities: FFmpeg would not take the one on screen.
@@ -663,6 +725,9 @@ fn whole_files_of_every_shape_can_be_cut() {
         let clip = tmp.path().join(format!("{name}.mp4"));
         let job = export(&session, 3.0, 10.0, &clip);
         assert_eq!(job.state, ClipExportJobState::Completed, "{name}: {job:?}");
+        if name == "pause.mkv" || name == "transport.ts" {
+            assert_starts_at(&ffmpeg, &clip, "3");
+        }
     }
 }
 

@@ -3,7 +3,9 @@
 //! FFmpeg cuts on packets without re-encoding, so only the selection (from the
 //! keyframe before it) is downloaded. It reads from [`LoopbackReader`], never from
 //! the site: YouTube slows down open-ended requests, FFmpeg reports success after
-//! a broken download, and its arguments are visible to other processes.
+//! a broken download, and its arguments are visible to other processes. The parts
+//! of a YouTube playlist are joined here for the same reason; FFmpeg 7.1 also loses
+//! the picture when it seeks in one made of MP4 fragments.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -16,6 +18,7 @@ use std::time::Duration;
 use okp_core::media_download::is_public_http_url;
 use okp_core::url_resolver::ResolvedUrlStream;
 use okp_core::youtube_stream::{is_manifest_url, is_youtube_variant_playlist};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 pub(crate) const LIVE: &str = "A live stream cannot be exported as a clip.";
@@ -31,13 +34,10 @@ const BLOCK_BYTES: u64 = 2 << 20;
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
-/// How FFmpeg reports a playlist segment it could not read. It skips the segment
-/// and still exits with 0.
-const LOST_SEGMENT: [&str; 3] = [
-    "Failed to open segment",
-    "failed too many times",
-    "Stream ends prematurely",
-];
+/// A playlist or one of its parts. YouTube's are a few seconds long.
+const MAX_PART_BYTES: u64 = 256 << 20;
+/// Parts taken before A, in case one does not start with a keyframe.
+const PLAYLIST_LEAD_SECONDS: f64 = 10.0;
 /// Tests stand in for YouTube with a server on this machine.
 const TEST_LOOPBACK: bool = cfg!(any(test, feature = "loopback-fixtures"));
 
@@ -107,50 +107,51 @@ impl ClipStream {
     }
 
     /// Open the inputs and build the FFmpeg arguments that copy `start..end` to
-    /// `out` as Matroska, on the player's timeline. Keep the returned readers
-    /// until FFmpeg exits, then ask [`is_complete`].
+    /// `out` as Matroska, on the player's timeline. Keep the returned inputs until
+    /// FFmpeg exits, then ask [`Inputs::are_complete`].
     pub(crate) fn stage_args(
         &self,
         start: f64,
         end: f64,
         out: &Path,
-    ) -> io::Result<(Vec<String>, Vec<LoopbackReader>)> {
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<(Vec<String>, Inputs)> {
         let mut args: Vec<String> = [
             "-nostdin",
             "-hide_banner",
             "-loglevel",
-            "warning",
+            "error",
             "-y",
             "-copyts",
             "-start_at_zero",
         ]
         .map(str::to_owned)
         .into();
-        let mut readers = Vec::new();
+        let mut inputs = Inputs::default();
         for url in std::iter::once(&self.media).chain(&self.audio) {
-            let playlist = is_chosen_playlist(url);
-            let source = if playlist {
-                Source::Playlist(url.clone())
-            } else {
-                Source::File(RemoteFile::new(
-                    url,
-                    self.user_agent.clone(),
-                    self.referrer.clone(),
-                ))
+            let site = Site {
+                user_agent: self.user_agent.clone(),
+                referrer: self.referrer.clone(),
+                agent: http_agent(),
             };
-            let reader = LoopbackReader::start(source)?;
-            // Neither a playlist nor a file posing as one may reach local files.
-            let protocols = if playlist {
-                "http,https,tcp,tls,crypto,data,httpproxy"
-            } else {
-                "http,tcp"
-            };
-            args.extend(
-                ["-protocol_whitelist", protocols, "-rw_timeout", "90000000"].map(str::to_owned),
-            );
-            if playlist && let Some(agent) = &self.user_agent {
-                args.extend(["-user_agent".to_owned(), agent.clone()]);
+            if is_chosen_playlist(url) {
+                let (demuxer, file) = join_playlist(&site, url, start, end, cancelled)?;
+                args.extend(
+                    ["-protocol_whitelist", "file", "-f", demuxer, "-i"].map(str::to_owned),
+                );
+                args.push(file.path().to_string_lossy().into_owned());
+                inputs.joined.push(file);
+                continue;
             }
+            let reader = LoopbackReader::start(RemoteFile {
+                url: url.clone(),
+                site,
+                block: Mutex::default(),
+            })?;
+            // A file posing as a playlist may reach neither local files nor other sites.
+            args.extend(
+                ["-protocol_whitelist", "http,tcp", "-rw_timeout", "90000000"].map(str::to_owned),
+            );
             let from = if is_transport_file(url) {
                 (start - TRANSPORT_LEAD_SECONDS).max(0.0)
             } else {
@@ -164,7 +165,7 @@ impl ClipStream {
                 "-i".to_owned(),
                 reader.url.clone(),
             ]);
-            readers.push(reader);
+            inputs.readers.push(reader);
         }
         // The first tracks, like a local file. A capital V leaves out cover art.
         let (video, audio) = if self.has_separate_audio() {
@@ -176,17 +177,195 @@ impl ClipStream {
             ["-map", video, "-map", audio, "-c", "copy", "-f", "matroska"].map(str::to_owned),
         );
         args.push(out.to_string_lossy().into_owned());
-        Ok((args, readers))
+        Ok((args, inputs))
     }
 }
 
-/// FFmpeg ends a broken input early with a zero exit status. The readers know
-/// what they failed to deliver; FFmpeg itself says which segments it skipped.
-pub(crate) fn is_complete(warnings: &str, readers: &[LoopbackReader]) -> bool {
-    readers
-        .iter()
-        .all(|reader| !reader.failed.load(Ordering::Acquire))
-        && !LOST_SEGMENT.iter().any(|lost| warnings.contains(lost))
+/// What FFmpeg reads while it copies the selection.
+#[derive(Default)]
+pub(crate) struct Inputs {
+    readers: Vec<LoopbackReader>,
+    joined: Vec<NamedTempFile>,
+}
+
+impl Inputs {
+    /// FFmpeg ends a broken input early with a zero exit status. The readers know
+    /// what they failed to deliver. Joined parts were all there before it started.
+    pub(crate) fn are_complete(&self) -> bool {
+        self.readers
+            .iter()
+            .all(|reader| !reader.failed.load(Ordering::Acquire))
+    }
+}
+
+/// How to ask a media host.
+struct Site {
+    user_agent: Option<String>,
+    referrer: Option<String>,
+    agent: ureq::Agent,
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(BLOCK_TIMEOUT))
+            .http_status_as_error(false)
+            .build(),
+    )
+}
+
+impl Site {
+    fn get(
+        &self,
+        url: &str,
+        range: Option<String>,
+    ) -> io::Result<ureq::http::Response<ureq::Body>> {
+        let mut request = self.agent.get(url).header("Accept-Encoding", "identity");
+        if let Some(range) = range {
+            request = request.header("Range", range);
+        }
+        if let Some(agent) = &self.user_agent {
+            request = request.header("User-Agent", agent);
+        }
+        if let Some(referrer) = &self.referrer {
+            request = request.header("Referer", referrer);
+        }
+        request.call().map_err(io::Error::other)
+    }
+
+    /// A whole small file, or an error if any of it is missing.
+    fn download(&self, url: &str) -> io::Result<Vec<u8>> {
+        let mut response = self.get(url, None)?;
+        if response.status().as_u16() != 200 {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let length: Option<u64> = response
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok()?.trim().parse().ok());
+        let mut bytes = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(MAX_PART_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        let read = bytes.len() as u64;
+        if read == 0 || read > MAX_PART_BYTES || length.is_some_and(|length| length != read) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(bytes)
+    }
+}
+
+/// The parts of one finished playlist, with their start and end times.
+struct Playlist {
+    header: Option<String>,
+    parts: Vec<(f64, f64, String)>,
+}
+
+impl Playlist {
+    /// Only what YouTube sends: one quality, finished, unencrypted, in whole files
+    /// on one timeline.
+    fn parse(text: &str, url: &str) -> io::Result<Self> {
+        let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
+        let mut lines = text.lines().map(str::trim);
+        if lines.next() != Some("#EXTM3U") {
+            return Err(unsupported());
+        }
+        let (mut header, mut parts) = (None, Vec::new());
+        let (mut at, mut duration, mut finished) = (0.0, None, false);
+        for line in lines {
+            if let Some(value) = line.strip_prefix("#EXTINF:") {
+                let seconds = value.split(',').next().unwrap_or(value).trim();
+                duration = seconds
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|d| d.is_finite() && *d >= 0.0);
+            } else if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
+                let name = value
+                    .split_once("URI=\"")
+                    .and_then(|(_, rest)| rest.split_once('"'))
+                    .map(|(name, _)| name)
+                    .filter(|_| header.is_none() && !value.contains("BYTERANGE"))
+                    .ok_or_else(unsupported)?;
+                header = Some(join_url(url, name).ok_or_else(unsupported)?);
+            } else if line == "#EXT-X-ENDLIST" {
+                finished = true;
+            } else if [
+                "#EXT-X-STREAM-INF",
+                "#EXT-X-BYTERANGE",
+                "#EXT-X-DISCONTINUITY",
+            ]
+            .iter()
+            .any(|tag| line == *tag || line.starts_with(&format!("{tag}:")))
+                || (line.starts_with("#EXT-X-KEY:") && !line.contains("METHOD=NONE"))
+            {
+                return Err(unsupported());
+            } else if !line.is_empty() && !line.starts_with('#') {
+                let length = duration.take().ok_or_else(unsupported)?;
+                let part = join_url(url, line).ok_or_else(unsupported)?;
+                parts.push((at, at + length, part));
+                at += length;
+            }
+        }
+        if !finished || parts.is_empty() {
+            return Err(unsupported());
+        }
+        Ok(Self { header, parts })
+    }
+}
+
+/// Download the parts of the playlist at `url` that hold `start..end` into one
+/// file. The first part goes in as well: the player counts time from its start.
+fn join_playlist(
+    site: &Site,
+    url: &str,
+    start: f64,
+    end: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<(&'static str, NamedTempFile)> {
+    let fetch = |url: &str| {
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        // One retry: a dropped connection is common, a lost part is not.
+        site.download(url).or_else(|_| site.download(url))
+    };
+    let text = String::from_utf8(fetch(url)?).map_err(|_| io::ErrorKind::Unsupported)?;
+    let playlist = Playlist::parse(&text, url)?;
+    let mut file = tempfile::Builder::new().prefix("clip-parts-").tempfile()?;
+    if let Some(header) = &playlist.header {
+        file.write_all(&fetch(header)?)?;
+    }
+    for (index, (from, to, part)) in playlist.parts.iter().enumerate() {
+        if index == 0 || (*to > start - PLAYLIST_LEAD_SECONDS && *from < end + TAIL_SECONDS) {
+            file.write_all(&fetch(part)?)?;
+        }
+    }
+    file.flush()?;
+    let demuxer = if playlist.header.is_some() {
+        "mov"
+    } else {
+        "mpegts"
+    };
+    Ok((demuxer, file))
+}
+
+/// Resolve a name in the playlist at `base`.
+fn join_url(base: &str, name: &str) -> Option<String> {
+    let base = base.split(['?', '#']).next()?;
+    let host_end = base.find("://")? + 3;
+    let path = base[host_end..].find('/').map(|slash| host_end + slash)?;
+    let joined = if name.starts_with("https://") || name.starts_with("http://") {
+        name.to_owned()
+    } else if name.starts_with("//") {
+        format!("{}{name}", &base[..host_end - 2])
+    } else if name.starts_with('/') {
+        format!("{}{name}", &base[..path])
+    } else {
+        format!("{}{name}", &base[..=base.rfind('/')?])
+    };
+    is_public_http_url(&joined).then_some(joined)
 }
 
 fn is_transport_file(url: &str) -> bool {
@@ -200,29 +379,12 @@ fn is_transport_file(url: &str) -> bool {
 /// A file on a media host, read in bounded ranges.
 struct RemoteFile {
     url: String,
-    user_agent: Option<String>,
-    referrer: Option<String>,
-    agent: ureq::Agent,
+    site: Site,
     /// The last block, with its offset. FFmpeg reads forward in small steps.
     block: Mutex<(u64, Vec<u8>, u64)>,
 }
 
 impl RemoteFile {
-    fn new(url: &str, user_agent: Option<String>, referrer: Option<String>) -> Self {
-        Self {
-            url: url.to_owned(),
-            user_agent,
-            referrer,
-            agent: ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
-                    .timeout_global(Some(BLOCK_TIMEOUT))
-                    .http_status_as_error(false)
-                    .build(),
-            ),
-            block: Mutex::default(),
-        }
-    }
-
     /// The bytes at `offset`, up to the end of their block, and the file size.
     fn read(&self, offset: u64) -> io::Result<(Vec<u8>, u64)> {
         let mut block = self.block.lock().unwrap_or_else(PoisonError::into_inner);
@@ -242,18 +404,9 @@ impl RemoteFile {
 
     fn fetch(&self, offset: u64) -> io::Result<(Vec<u8>, u64)> {
         let last = offset + BLOCK_BYTES - 1;
-        let mut request = self
-            .agent
-            .get(&self.url)
-            .header("Accept-Encoding", "identity")
-            .header("Range", format!("bytes={offset}-{last}"));
-        if let Some(agent) = &self.user_agent {
-            request = request.header("User-Agent", agent);
-        }
-        if let Some(referrer) = &self.referrer {
-            request = request.header("Referer", referrer);
-        }
-        let mut response = request.call().map_err(io::Error::other)?;
+        let mut response = self
+            .site
+            .get(&self.url, Some(format!("bytes={offset}-{last}")))?;
         let range = response
             .headers()
             .get("Content-Range")
@@ -304,12 +457,6 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-enum Source {
-    File(RemoteFile),
-    /// FFmpeg reads the segments itself; only the address stays out of its arguments.
-    Playlist(String),
-}
-
 /// One track served to FFmpeg on loopback, under an unguessable path. FFmpeg
 /// opens a second connection to seek before it drops the first one.
 pub(crate) struct LoopbackReader {
@@ -321,13 +468,8 @@ pub(crate) struct LoopbackReader {
 }
 
 impl LoopbackReader {
-    fn start(source: Source) -> io::Result<Self> {
-        // FFmpeg accepts a playlist only under its usual extension.
-        let name = match &source {
-            Source::File(_) => "media",
-            Source::Playlist(_) => "index.m3u8",
-        };
-        let path = format!("/{}/{name}", Uuid::new_v4());
+    fn start(file: RemoteFile) -> io::Result<Self> {
+        let path = format!("/{}", Uuid::new_v4());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
         let reader = Self {
@@ -337,7 +479,7 @@ impl LoopbackReader {
             failed: Arc::default(),
         };
         let (stopped, failed) = (Arc::clone(&reader.stopped), Arc::clone(&reader.failed));
-        let source = Arc::new(source);
+        let file = Arc::new(file);
         thread::Builder::new()
             .name("okp-clip-stream".into())
             .spawn(move || {
@@ -346,11 +488,11 @@ impl LoopbackReader {
                         break;
                     }
                     let Ok(connection) = connection else { continue };
-                    let (source, path) = (Arc::clone(&source), path.clone());
+                    let (file, path) = (Arc::clone(&file), path.clone());
                     let (stopped, failed) = (Arc::clone(&stopped), Arc::clone(&failed));
                     let _ = thread::Builder::new()
                         .name("okp-clip-stream-read".into())
-                        .spawn(move || serve(connection, &path, &source, &stopped, &failed));
+                        .spawn(move || serve(connection, &path, &file, &stopped, &failed));
                 }
             })?;
         Ok(reader)
@@ -368,7 +510,7 @@ impl Drop for LoopbackReader {
 fn serve(
     mut connection: TcpStream,
     path: &str,
-    source: &Source,
+    file: &RemoteFile,
     stopped: &AtomicBool,
     failed: &AtomicBool,
 ) -> io::Result<()> {
@@ -390,15 +532,6 @@ fn serve(
     if request.split(' ').take(2).ne(["GET", path]) {
         return connection.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
     }
-    let file = match source {
-        Source::File(file) => file,
-        Source::Playlist(url) => {
-            return write!(
-                connection,
-                "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-        }
-    };
     let read = |offset| {
         file.read(offset)
             .inspect_err(|_| failed.store(true, Ordering::Release))

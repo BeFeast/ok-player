@@ -1240,15 +1240,19 @@ impl ExportPlan {
             self.selection.end_seconds
         };
         let failed = || WorkerError::Failed(FAILED.into());
-        let (args, readers) = stream
-            .stage_args(start, end, &self.source)
-            .map_err(|_| failed())?;
-        // FFmpeg names the signed stream address in its errors: keep them out.
-        let (_, warnings) = run_probe(ffmpeg, &args, control).map_err(|error| match error {
+        let (args, inputs) = stream
+            .stage_args(start, end, &self.source, &|| control.is_cancelled())
+            .map_err(|error| match error.kind() {
+                _ if control.is_cancelled() => WorkerError::Cancelled,
+                io::ErrorKind::Unsupported => WorkerError::Failed(clip_stream::PLAYLIST.into()),
+                _ => failed(),
+            })?;
+        // The user gets one message for every way a download can break.
+        run_probe(ffmpeg, &args, control).map_err(|error| match error {
             WorkerError::Cancelled => WorkerError::Cancelled,
             WorkerError::Failed(_) => failed(),
         })?;
-        if clip_stream::is_complete(&warnings, &readers) {
+        if inputs.are_complete() {
             Ok(())
         } else {
             Err(failed())
