@@ -2,7 +2,7 @@
 //! with a sign-in that arrives after the queue was asked for, and play on with
 //! a real libmpv. The only server is a loopback fixture.
 mod common;
-use common::{engine_lock, headless_config, wait_for, write_tone};
+use common::{WAIT_LIMIT, engine_lock, headless_config, wait_for, write_tone};
 use okp_core::jellyfin::{Jellyfin, is_direct_play};
 use okp_session::{
     JellyfinAuthorizer, Session,
@@ -143,6 +143,8 @@ fn a_jellyfin_row_resumes_paused_where_it_was_once_the_late_sign_in_arrives() {
     let before = MediaSource::url(batch["playlistStreams"][0].as_str().unwrap());
     {
         let session = Session::new(&config).expect("libmpv starts");
+        // This checks what a quit saves, not how fast the disk syncs it.
+        session.set_quit_save_timeout(WAIT_LIMIT);
         let opened = session.dispatch(&Command::Playlist {
             action: PlaylistAction::OpenSaved {
                 sources: vec![before.clone(), MediaSource::local(&after)],

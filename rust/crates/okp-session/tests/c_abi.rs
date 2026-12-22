@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{
-    CHAPTER_TITLES, engine_lock, headless_config, tone_fixture, wait_for, write_media_fixture,
+    CHAPTER_TITLES, WAIT_LIMIT, engine_lock, headless_config, tone_fixture, wait_for,
+    write_media_fixture,
 };
 use okp_ffi::{
     OkpJellyfin, OkpSession, okp_jellyfin_free, okp_jellyfin_new, okp_jellyfin_request,
@@ -18,9 +19,10 @@ use okp_ffi::{
     okp_session_render_report_swap, okp_session_render_update, okp_session_set_jellyfin,
     okp_session_set_wakeup, okp_string_free,
 };
+use okp_session::Session;
 use okp_session::protocol::{
-    DispatchReply, DispatchResult, Event, EventBatch, QueryReply, QueryResult, RejectReason,
-    SessionSnapshot, TrackKind,
+    Command, DispatchReply, DispatchResult, Event, EventBatch, MediaSource, PlaylistAction,
+    QueryReply, QueryResult, RejectReason, SessionSnapshot, Status, TrackKind,
 };
 use okp_test_fixtures::unique_temp_dir;
 use serde_json::json;
@@ -331,12 +333,7 @@ fn a_shell_hands_its_jellyfin_client_to_a_session_that_already_restored_the_queu
                           "SupportsDirectPlay": true, "Size": 1024}]}]});
     let (server, worker) =
         jellyfin_server(vec![sign_in.clone(), items.clone(), sign_in.clone(), items]);
-    let config = c_json(&serde_json::to_value(headless_config(root.path())).unwrap());
-    let start = || {
-        let session = unsafe { okp_session_new(config.as_ptr(), ptr::null_mut(), 0) };
-        assert!(!session.is_null());
-        session
-    };
+    let config = headless_config(root.path());
 
     let (client, profile) = signed_in(&server, &viewing);
     let batch = jellyfin(
@@ -348,43 +345,49 @@ fn a_shell_hands_its_jellyfin_client_to_a_session_that_already_restored_the_queu
         client,
         &json!({"action": "activateplaylist", "batch": batch["playlistBatch"]}),
     );
-    let session = start();
-    let opened = dispatch(
-        session,
-        json!({"playlist": {"action": {"open_saved": {"index": 0, "sources": [
-            {"kind": "local", "location": media},
-            {"kind": "url", "location": batch["playlistStreams"][0]}]}}}}),
-    );
-    assert!(
-        matches!(opened, DispatchResult::Accepted { .. }),
-        "{opened:?}"
-    );
-    let query = c_json(&json!({"schema_version": 1, "query": {"snapshot": {}}}));
-    let paused = |session: *const OkpSession| {
-        wait_for(|| {
-            let reply = take(unsafe { okp_session_query(session, query.as_ptr()) });
-            matches!(
-                serde_json::from_str::<QueryReply>(&reply).unwrap().result,
-                QueryResult::Snapshot { snapshot }
-                    if snapshot.status == okp_session::protocol::Status::Paused
-                        && snapshot.time_pos.is_some()
-            )
-        })
-    };
-    assert!(paused(session));
-    dispatch(session, json!({"close_for_quit": {}}));
-    unsafe {
-        okp_session_free(session);
-        okp_jellyfin_free(client);
+    {
+        let session = Session::new(&config).expect("libmpv starts");
+        // The save of the quit is only a fixture here, however long the disk takes to sync it.
+        session.set_quit_save_timeout(WAIT_LIMIT);
+        let opened = session.dispatch(&Command::Playlist {
+            action: PlaylistAction::OpenSaved {
+                sources: vec![
+                    MediaSource::local(&media),
+                    MediaSource::url(batch["playlistStreams"][0].as_str().unwrap()),
+                ],
+                index: 0,
+                youtube_titles: Vec::new(),
+            },
+        });
+        assert!(
+            matches!(opened, DispatchResult::Accepted { .. }),
+            "{opened:?}"
+        );
+        assert!(wait_for(|| {
+            let snapshot = session.snapshot();
+            snapshot.status == Status::Paused && snapshot.time_pos.is_some()
+        }));
+        session.dispatch(&Command::CloseForQuit {});
     }
+    unsafe { okp_jellyfin_free(client) };
 
     // Launch: the queue restores first, the sign-in arrives later.
-    let session = start();
+    let config = c_json(&serde_json::to_value(&config).unwrap());
+    let session = unsafe { okp_session_new(config.as_ptr(), ptr::null_mut(), 0) };
+    assert!(!session.is_null());
     assert_eq!(
         dispatch(session, json!({"restore_queue": {}})),
         DispatchResult::Applied {}
     );
-    assert!(paused(session));
+    let query = c_json(&json!({"schema_version": 1, "query": {"snapshot": {}}}));
+    assert!(wait_for(|| {
+        let reply = take(unsafe { okp_session_query(session, query.as_ptr()) });
+        matches!(
+            serde_json::from_str::<QueryReply>(&reply).unwrap().result,
+            QueryResult::Snapshot { snapshot }
+                if snapshot.status == Status::Paused && snapshot.time_pos.is_some()
+        )
+    }));
     assert_eq!(row_titles(session)[1], "Jellyfin item unavailable");
     let (client, _) = signed_in(&server, &viewing);
     unsafe {

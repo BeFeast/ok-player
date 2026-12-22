@@ -1364,7 +1364,7 @@ fn a_discarded_queue_does_not_come_back_from_a_write_that_was_still_running() {
         session.dispatch(&Command::RestoreQueue {});
         assert!(wait_for(|| lock(&session.shared.state).relaunch.waits()));
         session.dispatch(&Command::DiscardQueueResume {});
-        written_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        written_rx.recv_timeout(WAIT_LIMIT).unwrap();
         assert!(!pending(saved.root()).exists());
     }
 }
@@ -1386,7 +1386,7 @@ fn an_authorizer_is_asked_whenever_it_arrives_during_the_relaunch() {
             None
         })));
         assert!(
-            asked_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            asked_rx.recv_timeout(WAIT_LIMIT).is_ok(),
             "never asked when installed after {} us",
             step * 250
         );
