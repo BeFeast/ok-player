@@ -4661,7 +4661,7 @@ fn compact_mode_keeps_the_render_surface_and_restores_standard_chrome() {
         "COMPACT_DEFAULT_SHORT_EDGE",
         "COMPACT_MIN_SHORT_EDGE",
         "set_window_always_on_top(&self.window, true)",
-        ".set_visible(!compact && !self.window.is_fullscreen())",
+        "self.standard_chrome.set_visible(!compact)",
         "self.chrome.set_surface_suppressed(compact)",
         "close_current_media(&close_state, &close_toast)",
         "restore_compact_mode",
@@ -11363,7 +11363,7 @@ fn row_labels(row: &gtk::Widget) -> Vec<String> {
     labels
 }
 
-fn find_descendant<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
+pub(crate) fn find_descendant<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
     if let Some(found) = widget.downcast_ref::<T>() {
         return Some(found.clone());
     }
@@ -12367,6 +12367,7 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
             actions.is_sensitive(),
             "the actions of a missing row stay usable"
         );
+        actions.popup();
         let popover = actions.popover().expect("actions popover");
         let remove = descendants_with_class(popover.upcast_ref(), "okp-history-menu-action")
             .into_iter()
@@ -12392,6 +12393,148 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
 
         window.close();
         drop(css);
+    });
+}
+
+/// A store with one file per `(name, position, minute)`, the highest minute watched last. The
+/// minutes count from a fixed day long past: rows differ only where a test makes them differ,
+/// and all of them are in the same date group.
+pub(crate) fn history_of(
+    root: &Path,
+    revision: &str,
+    files: &[(&str, f64, i64)],
+) -> history::HistoryStore {
+    const DAY: i64 = 1_700_000_000;
+    let mut document = okp_core::history::History::default();
+    for (name, position, minute) in files {
+        let path = root.join(format!("{name}.mkv"));
+        fs::write(&path, b"media").expect("media");
+        document.files.insert(
+            path.to_string_lossy().into_owned(),
+            okp_core::history::FileEntry {
+                position: *position,
+                duration: 3600.0,
+                updated_at_unix: DAY + minute * 60,
+                title: Some((*name).to_owned()),
+                ..Default::default()
+            },
+        );
+    }
+    let path = root.join(format!("{revision}.json"));
+    fs::write(
+        &path,
+        serde_json::to_vec(&document).expect("serialise history"),
+    )
+    .expect("history file");
+    history::HistoryStore::open_test(path)
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_newer_history_replaces_only_the_rows_that_changed() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let store =
+            |revision: &str, files: &[(&str, f64, i64)]| history_of(root.path(), revision, files);
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: store(
+                "a",
+                &[("One", 900.0, 3), ("Two", 900.0, 2), ("Three", 900.0, 1)],
+            ),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        let window = gtk::ApplicationWindow::builder().build();
+        window.set_default_size(900, 600);
+        let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+        window.set_child(Some(surface.widget()));
+        window.present();
+        surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(20);
+        let rows = || descendants_with_class(surface.history_host.upcast_ref(), "okp-history-row");
+        let titles = |rows: &[gtk::Widget]| -> Vec<String> {
+            rows.iter()
+                .filter_map(|row| label_text_with_class(row, "okp-history-row-title"))
+                .collect()
+        };
+        let state_of = |row: &gtk::Widget| label_text_with_class(row, "okp-history-progress-label");
+        let first = rows();
+        assert_eq!(titles(&first), ["One", "Two", "Three"]);
+
+        // The playing video moves on: its row changes, the others keep their widgets.
+        state.borrow_mut().history = store(
+            "b",
+            &[("One", 1800.0, 3), ("Two", 900.0, 2), ("Three", 900.0, 1)],
+        );
+        surface.mark_stale();
+        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+        settle_main_loop(10);
+        let second = rows();
+        assert_eq!(titles(&second), ["One", "Two", "Three"]);
+        assert_ne!(state_of(&second[0]), state_of(&first[0]));
+        assert_eq!(second[1..], first[1..], "unchanged rows are not rebuilt");
+
+        // Another file was opened and one was removed: the rest stays.
+        state.borrow_mut().history = store(
+            "c",
+            &[("New", 900.0, 4), ("One", 1800.0, 3), ("Three", 900.0, 1)],
+        );
+        surface.mark_stale();
+        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+        settle_main_loop(10);
+        let third = rows();
+        assert_eq!(titles(&third), ["New", "One", "Three"]);
+        assert_eq!([&third[1], &third[2]], [&second[0], &second[2]]);
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn history_comes_back_scrolled_with_the_bar_that_belongs_to_it() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let names: Vec<String> = (0..20).map(|i| format!("Film {i:02}")).collect();
+        let store = |revision: &str, position: f64| {
+            let files: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let position = if i == 0 { position } else { 900.0 };
+                    (name.as_str(), position, 100 - i as i64)
+                })
+                .collect();
+            history_of(root.path(), revision, &files)
+        };
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: store("a", 900.0),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        let window = gtk::ApplicationWindow::builder().build();
+        window.set_default_size(700, 400);
+        let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+        window.set_child(Some(surface.widget()));
+        window.present();
+        surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(40);
+        assert!(!surface.history_scrolled.get());
+        let page = surface
+            .history_host
+            .first_child()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .expect("the page scrolls");
+        page.vadjustment().set_value(200.0);
+        assert!(surface.history_scrolled.get());
+
+        surface.show_welcome();
+        settle_main_loop(20);
+        state.borrow_mut().history = store("b", 1800.0);
+        surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(20);
+        assert_eq!(page.vadjustment().value(), 200.0, "the place is kept");
+        assert!(surface.history_scrolled.get(), "and the bar knows it");
+        window.close();
     });
 }
 
@@ -12604,6 +12747,60 @@ fn write_test_silence_wav(path: &Path) {
 
 #[test]
 #[ignore = "requires GTK on Wayland or X11"]
+fn the_timeline_preview_stands_above_the_timeline() {
+    on_gtk_thread(|| {
+        register_chrome_icons();
+        let _css = AppStylesheet::install();
+        let app = test_application();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(1200)
+            .default_height(675)
+            .build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        let controls = build_controls(
+            &window,
+            Rc::new(RefCell::new(None)),
+            state,
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+            Rc::new(StatusToast::new()),
+            Rc::new(ChromeVisibility::new()),
+        );
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+        overlay.add_overlay(&controls_bar(&controls));
+        attach_seek_preview(&overlay, &controls);
+        window.set_child(Some(&overlay));
+        window.present();
+        settle_main_loop(40);
+
+        let preview = &controls.seek_hover_preview;
+        let x = f64::from(controls.seek.width()) / 2.0;
+        preview.show(&controls.seek, x, "03:02", Some("A chapter"), None);
+        // The card at its tallest: with a frame.
+        preview.thumbnail.set_visible(true);
+        preview.position_at_anchor();
+        settle_main_loop(10);
+
+        let card = preview.content.compute_bounds(&overlay).unwrap();
+        let timeline = controls.seek.compute_bounds(&overlay).unwrap();
+        assert!(card.height() > 90.0, "the frame is laid out: {card:?}");
+        assert!(
+            card.y() + card.height() <= timeline.y(),
+            "the card covers the timeline: {card:?} over {timeline:?}"
+        );
+        window.destroy();
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
 fn osc_media_info_button_opens_media_information_for_youtube_playback_and_stays_disabled_when_idle()
 {
     on_gtk_thread(|| {
@@ -12704,8 +12901,8 @@ fn osc_media_info_button_opens_media_information_for_youtube_playback_and_stays_
             info_button
                 .tooltip_text()
                 .as_deref()
-                .is_some_and(|t| t.contains("Video Details") && t.contains("Ctrl+I")),
-            "tooltip must advertise Video Details and Ctrl+I shortcut, got {:?}",
+                .is_some_and(|t| t.contains("Video Details") && t.ends_with("(I)")),
+            "tooltip must advertise Video Details and its I shortcut, got {:?}",
             info_button.tooltip_text()
         );
 

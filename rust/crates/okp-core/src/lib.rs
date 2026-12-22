@@ -81,6 +81,7 @@ pub mod resolved_stream_cache;
 pub mod save_export;
 pub mod scene_context;
 pub mod screenshot;
+pub mod scribe_route;
 pub mod scribe_subtitles;
 pub mod seek_preview;
 pub mod seek_readout;
@@ -134,5 +135,6 @@ pub mod youtube_signing;
 pub mod youtube_storyboard;
 pub mod youtube_storyboard_timeline;
 pub mod youtube_stream;
+mod youtube_watch_page;
 
 pub use app::{AppIdentity, Platform};

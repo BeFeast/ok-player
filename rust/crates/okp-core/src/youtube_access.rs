@@ -726,7 +726,7 @@ impl YoutubeVideo {
 
 /// Keep public links in the creator's text, but withhold descriptions that
 /// echo a playback endpoint or an authorization parameter.
-fn contains_private_locator(text: &str) -> bool {
+pub(crate) fn contains_private_locator(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
         "googlevideo.com/",

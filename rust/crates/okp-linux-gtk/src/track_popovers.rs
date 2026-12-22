@@ -279,6 +279,7 @@ pub(crate) fn resolved_player_commands(
                     current_history_source(&state),
                     Some(PlaylistItem::Url(_))
                 ),
+                has_youtube_video: current_youtube_page(&state).is_some(),
                 has_video_geometry: state.current_video_dimensions.is_some(),
                 playlist_count: state.playlist.list().len(),
                 repeat_mode: state.playlist.list().repeat(),
@@ -931,6 +932,10 @@ pub(crate) fn dispatch_player_command_action(
                 status_toast.show("Save video is available for online sources");
             }
         }
+        Id::SendToScribe => {
+            popover.popdown();
+            open_scribe_send(parent, state, status_toast);
+        }
         Id::SaveFrame => {
             popover.popdown();
             reach.screenshot.emit_clicked();
@@ -1027,6 +1032,10 @@ pub(crate) fn append_scribe_subtitle_rows(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &Rc<StatusToast>,
 ) {
+    if current_youtube_page(&state.borrow()).is_some() {
+        content.append(&scribe_send_button(popover, parent, state, status_toast));
+        return;
+    }
     let presentation = scribe_subtitle_presentation(&state.borrow());
     let generate_button = scribe_subtitle_button(&presentation);
     let generate_popover = popover.clone();
@@ -1067,6 +1076,42 @@ pub(crate) fn append_scribe_subtitle_rows(
         });
         content.append(&cancel_button);
     }
+}
+
+/// The Subtitles row of a YouTube video, in the place of the local-file reservation.
+fn scribe_send_button(
+    popover: &gtk::Popover,
+    parent: &gtk::ApplicationWindow,
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &Rc<StatusToast>,
+) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add_css_class("okp-track-row");
+    button.add_css_class("okp-scribe-row");
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.append(&scribe_icon());
+    let label = gtk::Label::new(Some("Send to Scribe…"));
+    label.add_css_class("okp-track-row-label");
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    row.append(&label);
+    button.set_child(Some(&row));
+    let private = state.borrow().private_session;
+    button.set_sensitive(!private);
+    button.set_tooltip_text(Some(if private {
+        "Nothing is sent to Scribe in a private session"
+    } else {
+        "Transcribe this video with your Scribe server"
+    }));
+    let popover = popover.clone();
+    let parent = parent.clone();
+    let state = Rc::clone(state);
+    let status_toast = Rc::clone(status_toast);
+    button.connect_clicked(move |_| {
+        popover.popdown();
+        open_scribe_send(&parent, &state, &status_toast);
+    });
+    button
 }
 
 pub(crate) fn scribe_subtitle_context(

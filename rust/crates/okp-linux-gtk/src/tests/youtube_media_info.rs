@@ -238,3 +238,102 @@ fn about_view_model_rejects_unverified_or_mismatched_youtube_page() {
     assert_eq!(sheet.verified_youtube(), None);
     assert_eq!(YoutubeAboutViewModel::from_sheet(&sheet), None);
 }
+
+fn fetched_page(page_url: &str) -> Option<okp_core::youtube_access::YoutubeVideo> {
+    Some(
+        okp_core::youtube_access::YoutubeVideo::from_page(page_url, None, Some("Fetched text"))?
+            .with_details(okp_core::youtube_access::YoutubeVideoDetails {
+                channel: Some("Fetched Channel".to_owned()),
+                view_count: Some(1234),
+                ..Default::default()
+            }),
+    )
+}
+
+#[test]
+fn replay_from_disk_shows_the_page_the_window_fetched() {
+    let mut state = PlayerState {
+        current_url: Some(WATCH_CANONICAL.to_owned()),
+        replay_engine_path: Some(PathBuf::from("cached.mp4")),
+        resolved_youtube: fetched_page(WATCH_CANONICAL),
+        ..PlayerState::default()
+    };
+    let about = |state: &PlayerState| {
+        YoutubeAboutViewModel::from_sheet(&media_info_sheet_for_state(
+            state,
+            observed_stream_info("cached.mp4"),
+        ))
+        .unwrap()
+    };
+    assert_eq!(about(&state).description.as_deref(), Some("Fetched text"));
+    assert_eq!(about(&state).channel.as_deref(), Some("Fetched Channel"));
+
+    state.resolved_youtube = fetched_page("https://www.youtube.com/watch?v=fixture1408");
+    assert_eq!(about(&state).description, None, "another video's page");
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn open_window_shows_the_details_when_they_arrive() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState {
+            current_url: Some(WATCH_CANONICAL.to_owned()),
+            replay_engine_path: Some(PathBuf::from("cached.mp4")),
+            ..PlayerState::default()
+        }));
+        let sheet = media_info_sheet_for_state(&state.borrow(), observed_stream_info("cached.mp4"));
+        let load = |fetch, class: &str| {
+            let scroller = gtk::ScrolledWindow::new();
+            load_youtube_page(
+                &scroller,
+                &state,
+                &sheet,
+                Rc::new(StatusToast::new()),
+                fetch,
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while scroller.child().is_none() && Instant::now() < deadline {
+                settle_main_loop(1);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            descendants_with_class(scroller.upcast_ref(), class)
+                .into_iter()
+                .map(|label| label.downcast::<gtk::Label>().unwrap().text().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            load(|_| None, "okp-media-info-empty"),
+            ["Could not load the description from YouTube."]
+        );
+        assert_eq!(state.borrow().resolved_youtube, None);
+        assert_eq!(
+            load(fetched_page, "okp-media-info-about-description"),
+            ["Fetched text"]
+        );
+        // The next opening has them at once.
+        assert_eq!(
+            state.borrow().resolved_youtube,
+            fetched_page(WATCH_CANONICAL)
+        );
+
+        // The extractor finished while the window was loading.
+        let extracted = okp_core::youtube_access::YoutubeVideo::from_page(
+            WATCH_CANONICAL,
+            None,
+            Some("Extracted text"),
+        )
+        .unwrap()
+        .with_details(okp_core::youtube_access::YoutubeVideoDetails {
+            categories: vec!["Music".to_owned()],
+            ..Default::default()
+        });
+        state.borrow_mut().resolved_youtube = Some(extracted);
+        assert_eq!(
+            load(fetched_page, "okp-media-info-about-description"),
+            ["Extracted text"]
+        );
+        let kept = state.borrow().resolved_youtube.clone().unwrap();
+        assert_eq!(kept.details.categories, ["Music"]);
+        assert_eq!(kept.details.channel.as_deref(), Some("Fetched Channel"));
+    });
+}
