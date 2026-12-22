@@ -120,6 +120,8 @@ pub(crate) struct YoutubeView {
     generation: Cell<u64>,
     busy: Cell<bool>,
     started: Cell<bool>,
+    /// The window width the page was built for ahead of its first visit.
+    prepared: Cell<i32>,
     width: Cell<i32>,
     drawer: Cell<bool>,
     rail: gtk::ScrolledWindow,
@@ -220,6 +222,7 @@ impl YoutubeView {
             data: RefCell::new(Model::open(store, player.borrow().private_session)),
             writer: Arc::default(),
             started: Cell::new(false),
+            prepared: Cell::new(-1),
             busy: Cell::default(),
             generation: Cell::default(),
             width: Cell::new(0),
@@ -393,11 +396,32 @@ impl YoutubeView {
             self.render_feed();
         }
     }
+    /// Build the page before its first visit, from the saved feed: no request is made.
+    pub fn prepare(self: &Rc<Self>, width: i32) {
+        if self.started.get() {
+            return;
+        }
+        self.width.set(width);
+        self.prepared.set(width);
+        self.render();
+    }
     pub fn shown(self: &Rc<Self>) {
         if !self.started.replace(true) {
             self.progress_changed.set(false);
-            self.render();
-            self.identify(true);
+            if self.prepared.get() == self.width.get() {
+                self.render_rail();
+                self.render_feed();
+                self.complete_first_screen();
+            } else {
+                self.render();
+            }
+            // Who is signed in changes the page: not in the middle of the switch to it.
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(FILL_DELAY, move || {
+                if let Some(v) = weak.upgrade() {
+                    v.identify(true);
+                }
+            });
         } else {
             self.refresh_if_changed();
             if !self.busy.get() {
@@ -425,6 +449,7 @@ impl YoutubeView {
         self.writer.invalidate();
         self.thumbnails.clear();
         self.data.borrow_mut().change_session(private);
+        self.prepared.set(-1);
         self.reset();
         self.search.set_text("");
         self.channel_filter.set_text("");

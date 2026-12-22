@@ -412,7 +412,12 @@ impl YoutubeView {
         rows.serial += 1;
         let serial = rows.serial;
         drop(rows);
-        if self.add_channels(FIRST_CHANNELS) {
+        let first = if self.started.get() {
+            FIRST_CHANNELS
+        } else {
+            CHANNEL_STEP
+        };
+        if self.add_channels(first) {
             return;
         }
         let weak = Rc::downgrade(self);
@@ -428,6 +433,10 @@ impl YoutubeView {
             });
         });
     }
+    pub(super) fn complete_first_channels(self: &Rc<Self>) {
+        let built = self.channel_rows.borrow().buttons.len();
+        self.add_channels(FIRST_CHANNELS.saturating_sub(built));
+    }
     /// The next `count` channels; whether the list is complete.
     fn add_channels(self: &Rc<Self>, count: usize) -> bool {
         let mut rows = self.channel_rows.borrow_mut();
@@ -437,6 +446,9 @@ impl YoutubeView {
             let look = &rows.looks[index];
             let button = self.nav(&look.name, FeedKind::Channel(look.id.clone()), look.count);
             self.channel_list.append(&button);
+            if !self.page.is_mapped() {
+                button.measure(gtk::Orientation::Horizontal, -1);
+            }
             rows.buttons.push(button);
         }
         end == rows.looks.len()

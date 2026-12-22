@@ -14,7 +14,7 @@ fn reason(card: &RankedVideo) -> String {
 /// Cards built at once, when nothing says how many are needed: more than a tall window shows.
 const FIRST_CARDS: usize = 12;
 /// Cards added in one turn of the main loop while the rest of the feed is filled in.
-const CARD_STEP: usize = 4;
+const CARD_STEP: usize = 2;
 /// Everything one card draws. A card whose look did not change keeps its widgets.
 #[derive(Clone, PartialEq)]
 pub(super) struct CardLook {
@@ -171,7 +171,11 @@ impl YoutubeView {
             cursor.index = index;
             cursor.step(0, ranked.len());
         }
-        let first = FIRST_CARDS.max(reach).max(self.cursor.borrow().index + 1);
+        let first = if self.started.get() {
+            FIRST_CARDS.max(reach).max(self.cursor.borrow().index + 1)
+        } else {
+            1
+        };
         let serial = self.built.borrow().as_ref().map_or(0, |b| b.serial) + 1;
         self.built.replace(Some(BuiltFeed {
             shape,
@@ -195,7 +199,8 @@ impl YoutubeView {
                     {
                         return glib::ControlFlow::Break;
                     }
-                    v.add_cards(CARD_STEP, &v.data.borrow());
+                    let step = if v.page.is_mapped() { CARD_STEP } else { 1 };
+                    v.add_cards(step, &v.data.borrow());
                     if v.feed_is_complete() {
                         v.thumbnails.pump(&v.scroller);
                     }
@@ -216,6 +221,14 @@ impl YoutubeView {
             self.add_cards(usize::MAX, &self.data.borrow());
         }
     }
+    /// The page is opened while it is still being prepared: what the window shows comes first.
+    pub(super) fn complete_first_screen(self: &Rc<Self>) {
+        let cards = self.cards.borrow().len();
+        if cards < FIRST_CARDS && !self.feed_is_complete() {
+            self.add_cards(FIRST_CARDS - cards, &self.data.borrow());
+        }
+        self.complete_first_channels();
+    }
     /// The next `count` cards, and what follows the last one.
     fn add_cards(self: &Rc<Self>, count: usize, m: &Model) {
         let built = self.built.borrow();
@@ -231,6 +244,10 @@ impl YoutubeView {
             selected(&tile, index == cursor);
             if let Some((layout, column, line)) = built.place(index) {
                 layout.attach(&tile, column, line, 1, 1);
+                if !self.page.is_mapped() {
+                    // Off screen: styles and sizes are ready before the page is shown.
+                    tile.measure(gtk::Orientation::Horizontal, -1);
+                }
             }
             self.cards.borrow_mut().push((tile, card.item.clone()));
         }

@@ -1335,6 +1335,10 @@ struct EmptySurface {
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
     /// Shows a newer list on the History page as it is, with its filter, search and scroll.
     history_update: Rc<RefCell<Option<HistoryUpdate>>>,
+    /// Builds the next rows of a page that is prepared ahead; true once it has them all.
+    history_fill: Rc<RefCell<Option<HistoryFill>>>,
+    /// The History page is being built ahead of its first visit, without rows.
+    preparing: Rc<Cell<bool>>,
     is_preview_substrate: Rc<Cell<bool>>,
     /// Shown across the whole window while a file is dragged over it.
     drop_target: gtk::Box,
@@ -1379,6 +1383,8 @@ struct HistorySurfaceModel {
 
 /// Takes the rows a built History page now lists.
 type HistoryUpdate = Rc<dyn Fn(Vec<okp_session::history::HistoryPageRow>)>;
+
+type HistoryFill = Rc<dyn Fn(usize) -> bool>;
 
 impl EmptySurface {
     fn widget(&self) -> &gtk::Revealer {

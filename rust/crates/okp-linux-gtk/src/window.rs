@@ -321,6 +321,24 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let window_chrome = build_player_window_chrome(&window, Rc::clone(&status_toast));
     sync_player_window_chrome_fullscreen(&window_chrome, &window);
     let empty_surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&status_toast));
+    {
+        let surface = empty_surface.clone();
+        let state = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        let prepared = Cell::new(false);
+        window.connect_map(move |window| {
+            if prepared.replace(true) {
+                return;
+            }
+            let surface = surface.clone();
+            let window = window.clone();
+            let state = Rc::clone(&state);
+            let toast = Rc::clone(&toast);
+            glib::timeout_add_local_once(PREPARE_PAGES_AFTER, move || {
+                surface.prepare_pages(&window, &state, toast);
+            });
+        });
+    }
     empty_surface.apply_theme_classes(initial_appearance.is_dark());
     watch_system_settings_theme(window.upcast_ref(), Rc::clone(&state));
     crate::music_scene::install(&empty_surface, &state);
@@ -3534,6 +3552,8 @@ pub(crate) fn connect_player_window_resize(
 /// A page switch is complete, fade included, within 300 ms of the click: the fade may take
 /// only a small part of that, the rest belongs to building and drawing the page.
 const PAGE_FADE_MS: u32 = 90;
+/// The other pages are built once the start of the player is over.
+const PREPARE_PAGES_AFTER: Duration = Duration::from_millis(1200);
 
 pub(crate) fn build_empty_surface(
     window: &gtk::ApplicationWindow,
@@ -3690,6 +3710,8 @@ pub(crate) fn build_empty_surface(
         model: Rc::new(RefCell::new(None)),
         history_model: Rc::new(RefCell::new(None)),
         history_update: Rc::new(RefCell::new(None)),
+        history_fill: Rc::new(RefCell::new(None)),
+        preparing: Rc::new(Cell::new(false)),
         is_preview_substrate: Rc::new(Cell::new(false)),
         drop_target,
         stale: Rc::new(Cell::new(true)),
