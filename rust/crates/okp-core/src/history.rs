@@ -602,6 +602,31 @@ impl History {
         self.files.remove(key).is_some()
     }
 
+    /// The media at `from` is now at `to`: move its record there. When `to` has a
+    /// record of its own, the two become one that keeps the furthest progress and
+    /// the bookmarks of both. False when `from` is not remembered.
+    pub fn relocate(&mut self, from: &str, to: &str) -> bool {
+        if from == to || to.is_empty() {
+            return false;
+        }
+        let Some(mut record) = self.files.remove(from) else {
+            return false;
+        };
+        if let Some(other) = self.files.remove(to) {
+            if other.finished || (!record.finished && other.position > record.position) {
+                record.position = other.position;
+                record.duration = other.duration;
+                record.finished = other.finished;
+                record.preview_from = other.preview_from;
+            }
+            record.fill_from(other);
+        }
+        // Found on purpose, so it is listed whatever was hidden at the new place.
+        record.view.hidden_from_history = false;
+        self.files.insert(to.to_owned(), record);
+        true
+    }
+
     /// Remove every record and return how many were present.
     pub fn clear(&mut self) -> usize {
         let removed = self.files.len();
@@ -656,6 +681,45 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
+    /// Take from `other`, a second record of the same media, what this one lacks. What
+    /// both have stays as it is here, except that every bookmark is kept.
+    fn fill_from(&mut self, other: FileEntry) {
+        self.updated_at_unix = self.updated_at_unix.max(other.updated_at_unix);
+        if self.duration <= 0.0 {
+            self.duration = other.duration;
+        }
+        for &time in &other.bookmarks {
+            crate::bookmarks::add(&mut self.bookmarks, time);
+            // A mark both have keeps its title here, or takes the other's if it has none.
+            let nearest = self
+                .bookmarks
+                .iter()
+                .copied()
+                .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()));
+            if let Some(mark) = nearest
+                && crate::bookmarks::label_for(&self.bookmark_labels, mark).is_none()
+                && let Some(label) = crate::bookmarks::label_for(&other.bookmark_labels, time)
+            {
+                crate::bookmarks::set_label(
+                    &self.bookmarks,
+                    &mut self.bookmark_labels,
+                    mark,
+                    label,
+                );
+            }
+        }
+        if self.chapters.is_empty() {
+            self.chapters = other.chapters;
+        }
+        let mine = std::mem::replace(&mut self.preferences, other.preferences);
+        self.preferences.merge(mine);
+        self.title = self.title.take().or(other.title);
+        self.poster_path = self.poster_path.take().or(other.poster_path);
+        self.view.category = self.view.category.or(other.view.category);
+        self.view.device = self.view.device.take().or(other.view.device);
+        self.view.hidden_from_continue |= other.view.hidden_from_continue;
+    }
+
     fn update_title(&mut self, key: &str, update: HistoryTitleUpdate) {
         match update {
             HistoryTitleUpdate::Preserve => {}
@@ -2024,5 +2088,74 @@ mod tests {
         assert!(history.remove_bookmark(key, 15.0));
         assert_eq!(history.named_bookmarks(key), vec![(5.0, None)]);
         assert!(history.files[key].bookmark_labels.is_empty());
+    }
+
+    /// A moved file keeps the furthest progress and every bookmark, also when it was
+    /// already opened once from its new place.
+    #[test]
+    fn a_relocated_record_merges_with_the_one_at_its_new_place() {
+        let mut history = History::default();
+        let record = |position, updated_at_unix, bookmark, title: &str| FileEntry {
+            position,
+            duration: 100.0,
+            updated_at_unix,
+            bookmarks: vec![bookmark],
+            bookmark_labels: vec![crate::bookmarks::BookmarkLabel {
+                time: bookmark,
+                title: title.to_owned(),
+            }],
+            ..FileEntry::default()
+        };
+        let mut old = record(57.0, 10, 5.0, "Old");
+        old.bookmarks.push(80.0);
+        old.preferences.speed = Some(1.5);
+        let mut new = record(2.0, 20, 50.0, "New");
+        new.bookmarks.push(80.0);
+        new.bookmark_labels.push(crate::bookmarks::BookmarkLabel {
+            time: 80.0,
+            title: "Both".to_owned(),
+        });
+        new.title = Some("Film".to_owned());
+        new.poster_path = Some("/poster.jpg".to_owned());
+        new.view.category = Some(crate::watch_activity::HistoryCategory::Movie);
+        new.view.hidden_from_history = true;
+        new.preferences.speed = Some(1.0);
+        new.preferences.volume = Some(40.0);
+        history.files.insert("/old.mkv".to_owned(), old);
+        history.files.insert("/new.mkv".to_owned(), new);
+
+        assert!(!history.relocate("/unknown.mkv", "/new.mkv"));
+        assert!(!history.relocate("/old.mkv", "/old.mkv"));
+        assert!(history.relocate("/old.mkv", "/new.mkv"));
+        assert_eq!(history.files.len(), 1);
+        let merged = &history.files["/new.mkv"];
+        assert_eq!((merged.position, merged.updated_at_unix), (57.0, 20));
+        assert_eq!(
+            history.named_bookmarks("/new.mkv"),
+            vec![
+                (5.0, Some("Old".to_owned())),
+                (50.0, Some("New".to_owned())),
+                (80.0, Some("Both".to_owned())),
+            ]
+        );
+        assert_eq!(merged.title.as_deref(), Some("Film"));
+        assert_eq!(merged.poster_path.as_deref(), Some("/poster.jpg"));
+        assert_eq!(
+            merged.view.category,
+            Some(crate::watch_activity::HistoryCategory::Movie)
+        );
+        assert!(!merged.view.hidden_from_history, "a found file is listed");
+        assert_eq!(merged.preferences.speed, Some(1.5));
+        assert_eq!(merged.preferences.volume, Some(40.0));
+
+        history.files.insert(
+            "/end.mkv".to_owned(),
+            FileEntry {
+                finished: true,
+                ..record(0.0, 5, 70.0, "End")
+            },
+        );
+        assert!(history.relocate("/new.mkv", "/end.mkv"));
+        assert!(history.files["/end.mkv"].finished, "finished is furthest");
     }
 }
