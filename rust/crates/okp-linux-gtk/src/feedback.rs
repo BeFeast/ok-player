@@ -157,7 +157,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         report_diagnostics = draft.report.diagnostics;
     }
 
-    let attach: Rc<dyn Fn(&gdk::Texture, &str)> = Rc::new({
+    let attach = Rc::new({
         let (status, screenshot, thumbnail, remove, owner) = (
             status.clone(),
             screenshot.clone(),
@@ -165,7 +165,10 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
             remove.clone(),
             parent.downgrade(),
         );
-        move |image, message| match encode_attachment(image, owner.upgrade().as_ref()) {
+        move |image: &gdk::Texture, message: &str| match encode_attachment(
+            image,
+            owner.upgrade().as_ref(),
+        ) {
             Ok(data) => {
                 screenshot.replace(Some(data));
                 thumbnail.set_paintable(Some(image));
