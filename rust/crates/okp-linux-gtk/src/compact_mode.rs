@@ -475,8 +475,10 @@ impl CompactMode {
         self.top_bar.set_visible(compact);
         self.play_button.set_visible(compact);
         self.bottom_bar.set_visible(compact);
-        self.standard_chrome
-            .set_visible(!compact && !self.window.is_fullscreen());
+        // Fullscreen keeps the strip: it carries X-Ray, Feedback and the way back, and it
+        // clears with the OSC at rest. Only the window buttons go (see
+        // `sync_player_window_chrome_fullscreen`).
+        self.standard_chrome.set_visible(!compact);
         self.side_panel.set_visible(!compact);
         self.empty_surface.set_visible(!compact);
         self.chrome.set_surface_suppressed(compact);
