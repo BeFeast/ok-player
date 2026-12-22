@@ -1313,8 +1313,10 @@ pub(crate) fn connect_settings_search_shortcut(window: &gtk::Window, search: &gt
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let search = search.clone();
-    controller.connect_key_pressed(move |_, key, _, modifiers| {
-        if modifiers.contains(gdk::ModifierType::CONTROL_MASK) && key == gdk::Key::f {
+    controller.connect_key_pressed(move |controller, key, keycode, modifiers| {
+        if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+            && key_press(controller, key, keycode, modifiers).key() == Some("f")
+        {
             search.grab_focus();
             search.select_region(0, -1);
             return glib::Propagation::Stop;

@@ -430,6 +430,10 @@ fn bare_space_is_the_canonical_player_command_with_lock_masks_ignored() {
 fn bare_x_closes_media_with_lock_masks_ignored() {
     let root = unique_temp_dir("okp-close-media-key");
     let settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+    let bindings = active_shortcut_bindings(&settings);
+    let action = |key, modifiers| {
+        key_press_in_layout(key, 53, modifiers, |_, _| Some(gdk::Key::x)).action(&bindings)
+    };
     for (key, modifiers) in [
         (gdk::Key::x, gdk::ModifierType::empty()),
         (gdk::Key::x, gdk::ModifierType::LOCK_MASK),
@@ -437,14 +441,14 @@ fn bare_x_closes_media_with_lock_masks_ignored() {
         (gdk::Key::X, gdk::ModifierType::LOCK_MASK),
     ] {
         assert_eq!(
-            keyboard_action_for_event(&settings, key, modifiers),
+            action(key, modifiers),
             Some(ShortcutAction::CloseMedia),
             "{key:?} with {modifiers:?}"
         );
     }
     for modifiers in [gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK] {
         assert_ne!(
-            keyboard_action_for_event(&settings, gdk::Key::x, modifiers),
+            action(gdk::Key::x, modifiers),
             Some(ShortcutAction::CloseMedia),
             "x with {modifiers:?} is not Close Media"
         );
