@@ -605,6 +605,66 @@ impl HistoryStore {
         Ok(true)
     }
 
+    /// The listed local files, whose presence only the disk can tell.
+    pub(crate) fn local_keys(&self) -> Vec<String> {
+        self.data
+            .files
+            .iter()
+            .filter(|(key, record)| {
+                !record.view.hidden_from_history
+                    && matches!(PlaylistItem::from_history_key(key), PlaylistItem::Local(_))
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Remove the entries of `keys` in one write and return how many went. Nothing is
+    /// removed if the write fails.
+    pub(crate) fn remove_keys_with(
+        &mut self,
+        keys: &[String],
+        active: Option<&PlaylistItem>,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let before = self.snapshot();
+        let removed = keys.iter().filter(|key| self.data.remove(key)).count();
+        if removed == 0 {
+            return Ok(0);
+        }
+        for key in keys {
+            self.listable_paths.remove(key);
+        }
+        if let Some(active) = active.filter(|active| keys.contains(&active.history_key())) {
+            self.recording_session.suppress(active);
+        }
+        self.dirty = true;
+        self.commit_with(before, write)?;
+        Ok(removed)
+    }
+
+    /// Move the entry of `from` to `to`, where its media is now.
+    pub(crate) fn relocate_with(
+        &mut self,
+        from: &PlaylistItem,
+        to: &PlaylistItem,
+        active: bool,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let before = self.snapshot();
+        let (old, new) = (from.history_key(), to.history_key());
+        if !self.data.relocate(&old, &new) {
+            return Ok(false);
+        }
+        self.listable_paths.remove(&old);
+        self.listable_paths.insert(new);
+        if active {
+            self.recording_session.suppress(from);
+        }
+        self.dirty = true;
+        self.commit_with(before, write)?;
+        Ok(true)
+    }
+
     /// Remove `source` in memory; returns the state to restore if the removal
     /// cannot be saved.
     fn remove_unsaved(
