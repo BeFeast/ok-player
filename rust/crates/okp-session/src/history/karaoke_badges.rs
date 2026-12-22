@@ -167,6 +167,7 @@ mod tests {
             updated_at_unix: 0,
             resume_from: None,
             available: None,
+            offline: None,
             karaoke: None,
             category: None,
             preview_from: None,
