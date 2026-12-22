@@ -47,6 +47,18 @@ pub enum HistoryAction {
     Remove {
         source: MediaSource,
     },
+    /// The missing media is now at `to`: its entry, with the saved position and
+    /// bookmarks, moves there. `to` must be a local file that exists.
+    Relocate {
+        source: MediaSource,
+        to: MediaSource,
+    },
+    /// Remove those of `sources`, the entries the user confirmed, whose files are
+    /// still gone. An entry on a drive that is not connected stays. Nothing on disk
+    /// is touched.
+    RemoveMissing {
+        sources: Vec<MediaSource>,
+    },
     /// Clear every persisted history entry without deleting any media files.
     /// Suppresses incidental saves for currently playing media until an
     /// explicit reopen.
@@ -105,7 +117,13 @@ pub enum HistoryQuery {
         category: Option<HistoryCategory>,
         #[serde(default)]
         remote: Vec<HistoryCandidate>,
+        /// Only the local entries whose files were last found gone.
+        #[serde(default)]
+        missing: bool,
     },
+    /// How many listed local files are gone, as last found. Has every one checked
+    /// again in the background; `changed` follows if that changes the answer.
+    Missing {},
     /// The newest entries for the welcome screen's Continue watching shelf.
     WelcomeShelf {
         limit: u32,
@@ -184,6 +202,9 @@ pub enum HistoryQueryResult {
         /// Non-empty day groups, newest first.
         sections: Vec<HistorySection>,
     },
+    Missing {
+        count: u64,
+    },
     Privacy {
         private_session: bool,
         retention: HistoryRetention,
@@ -230,6 +251,9 @@ pub struct HistoryEntry {
     /// Omitted in older replies and for available media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available: Option<bool>,
+    /// `true` when the unavailable file may only be on a drive that is not connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline: Option<bool>,
     /// `true` when a ready karaoke result is cached for the local file as it is now
     /// (same path, size and modification time); omitted otherwise. Derived from the
     /// karaoke cache, never stored in the history file.

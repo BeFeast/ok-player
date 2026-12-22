@@ -93,6 +93,10 @@ final class HistoryIntegration: NSObject {
         page.confirmTrash = { [weak self] entry, confirm in
             self?.confirmMoveToTrash(entry: entry, confirmed: confirm)
         }
+        page.confirmRemoveMissing = { [weak self] count, confirm in
+            self?.confirmRemoveMissing(count: count, confirmed: confirm)
+        }
+        page.chooseFile = { [weak self] entry, chosen in self?.chooseFile(for: entry, chosen: chosen) }
         page.confirmClear = { [weak self] confirm in
             self?.confirmClearHistory(from: nil, confirmed: confirm)
         }
@@ -192,6 +196,7 @@ final class HistoryIntegration: NSObject {
         if showsHistory {
             page.refresh()
             page.refreshPrivacy()
+            page.refreshMissing()
         }
     }
 
@@ -220,6 +225,44 @@ final class HistoryIntegration: NSObject {
         trash.keyEquivalent = ""
         trash.hasDestructiveAction = true
         presentConfirmation(alert, preferredWindow: nil, confirmed: confirmed)
+    }
+
+    private func confirmRemoveMissing(count: Int, confirmed: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = count == 1 ? "Remove 1 missing file from history?"
+            : "Remove \(count) missing files from history?"
+        alert.informativeText = """
+            Their saved positions and bookmarks are removed too. This can’t be undone.
+
+            Nothing on your disk is deleted. Files on drives that aren’t connected stay in history.
+            """
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\r"
+        let remove = alert.addButton(withTitle: "Remove")
+        remove.keyEquivalent = ""
+        remove.hasDestructiveAction = true
+        presentConfirmation(alert, preferredWindow: nil, confirmed: confirmed)
+    }
+
+    /// The Find panel opens in the closest folder that is still there.
+    private func chooseFile(for entry: HistoryEntry, chosen: @escaping (URL) -> Void) {
+        guard let window = confirmationWindow(preferred: nil), window.attachedSheet == nil else { return }
+        let old = URL(fileURLWithPath: entry.source.location)
+        var folder = old.deletingLastPathComponent()
+        while folder.path != "/" && !FileManager.default.fileExists(atPath: folder.path) {
+            folder.deleteLastPathComponent()
+        }
+        let panel = NSOpenPanel()
+        panel.message = "Where is “\(old.lastPathComponent)” now?"
+        panel.prompt = "Choose"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = folder
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let url = panel.url else { return }
+            chosen(url)
+        }
     }
 
     private func confirmClearHistory(from window: NSWindow?, confirmed: @escaping () -> Void) {
@@ -295,6 +338,7 @@ final class HistoryIntegration: NSObject {
         showsHistory = true
         page.refresh()
         page.refreshPrivacy()
+        page.refreshMissing()
     }
 
     // MARK: Smoke
