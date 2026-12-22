@@ -767,6 +767,7 @@ final class HistoryModelTests: XCTestCase {
             case .welcomeShelf, .continueWatching: return shelf
             case .page, .pageWindow, .timeline: return page
             case .libraryMarks: return .history(result: .libraryMarks(privateSession: false, marks: []))
+            case .missing: return .history(result: .missing(count: 0))
             case .privacy:
                 return .history(result: .privacy(privateSession: false, retention: .forever,
                                                  retentionOptions: HistoryRetention.defaultOptions,

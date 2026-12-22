@@ -432,7 +432,32 @@ impl WatchFeed<'_> {
         category: Option<HistoryCategory>,
         limit: usize,
     ) -> Timeline {
+        self.build_timeline(search, category, limit, None)
+    }
+
+    /// The timeline of only the local views whose media `gone` says is missing, each
+    /// on its own row.
+    pub fn missing_timeline(
+        &self,
+        search: &str,
+        category: Option<HistoryCategory>,
+        limit: usize,
+        gone: &dyn Fn(&str) -> bool,
+    ) -> Timeline {
+        self.build_timeline(search, category, limit, Some(gone))
+    }
+
+    fn build_timeline(
+        &self,
+        search: &str,
+        category: Option<HistoryCategory>,
+        limit: usize,
+        gone: Option<&dyn Fn(&str) -> bool>,
+    ) -> Timeline {
         let mut rows = self.rows(false);
+        if let Some(gone) = gone {
+            rows.retain(|row| row.remote_id.is_none() && gone(&row.item.path));
+        }
         let filter =
             super::search::Filter::parse(search, category, self.now, self.utc_offset_seconds);
         // A local filename and a library title can describe the same proven
@@ -464,7 +489,7 @@ impl WatchFeed<'_> {
         }
         let more = rows.len() > limit;
         rows.truncate(limit);
-        if filter.text.is_empty() {
+        if filter.text.is_empty() && gone.is_none() {
             group(&mut rows, self.utc_offset_seconds);
         }
         Timeline {

@@ -602,6 +602,47 @@ impl History {
         self.files.remove(key).is_some()
     }
 
+    /// The media at `from` is now at `to`: move its record there. When `to` has a
+    /// record of its own, the two become one that keeps the furthest progress and
+    /// the bookmarks of both. False when `from` is not remembered.
+    pub fn relocate(&mut self, from: &str, to: &str) -> bool {
+        if from == to || to.is_empty() {
+            return false;
+        }
+        let Some(mut record) = self.files.remove(from) else {
+            return false;
+        };
+        if let Some(other) = self.files.remove(to) {
+            if other.finished || (!record.finished && other.position > record.position) {
+                record.position = other.position;
+                record.duration = other.duration;
+                record.finished = other.finished;
+                record.preview_from = other.preview_from;
+            }
+            record.updated_at_unix = record.updated_at_unix.max(other.updated_at_unix);
+            for time in other.bookmarks {
+                if crate::bookmarks::add(&mut record.bookmarks, time)
+                    && let Some(label) = crate::bookmarks::label_for(&other.bookmark_labels, time)
+                {
+                    crate::bookmarks::set_label(
+                        &record.bookmarks,
+                        &mut record.bookmark_labels,
+                        time,
+                        label,
+                    );
+                }
+            }
+            if record.chapters.is_empty() {
+                record.chapters = other.chapters;
+            }
+            if record.preferences.is_empty() {
+                record.preferences = other.preferences;
+            }
+        }
+        self.files.insert(to.to_owned(), record);
+        true
+    }
+
     /// Remove every record and return how many were present.
     pub fn clear(&mut self) -> usize {
         let removed = self.files.len();
