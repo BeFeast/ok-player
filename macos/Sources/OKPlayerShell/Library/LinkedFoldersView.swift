@@ -83,7 +83,7 @@ struct LinkedFolderView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
                 Button(action: links.back) {
-                    Label(links.levels.dropLast().last?.name ?? "Files", systemImage: "chevron.left").lineLimit(1)
+                    Label(links.levels.dropLast().last?.name ?? catalog.shelf.rawValue, systemImage: "chevron.left").lineLimit(1)
                 }.buttonStyle(.link).accessibilityIdentifier("catalog.link-back")
                 Spacer(minLength: 0)
                 if links.loading && links.problem == nil { ProgressView().controlSize(.small) }

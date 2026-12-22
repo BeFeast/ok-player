@@ -20,6 +20,8 @@ struct LocalCatalogFolder: Decodable, Identifiable, Equatable {
     let path: String
     let online, available: Bool
     var partial: Bool? = nil
+    /// Subfolders that belong to another user of this Mac.
+    var skipped: Int? = nil
     var id: String { path }
     var name: String { URL(fileURLWithPath: path).lastPathComponent }
 }
@@ -151,7 +153,9 @@ final class LocalCatalog {
     @ObservationIgnored var readHistory: ([String]) -> QueryResult? = { _ in nil }
     private var marks: [String: LibraryMark] = [:]
     var query = ""
-    var shelf = Shelf.all
+    var shelf = Shelf.all {
+        didSet { if shelf != oldValue { links.close() } }
+    }
     var year: Int?
     // Library owns its poster references independently of History.
     private let posters: HistoryPosters
@@ -367,9 +371,10 @@ final class LocalCatalog {
         if addingLinked { managingFolders = false }
     }
 
-    /// Links belong to Files, away from titles, search and other filters.
-    var showsLinks: Bool { shelf == .files && year == nil && query.isEmpty && !links.cards.isEmpty }
-    var browsingLink: Bool { shelf == .files && !links.levels.isEmpty }
+    /// The row leads to linked folders from every tab. Their videos stay out of
+    /// the tabs, the filters and search until the folder is added.
+    var showsLinks: Bool { year == nil && query.isEmpty && !links.cards.isEmpty }
+    var browsingLink: Bool { !links.levels.isEmpty }
 
     func refresh() {
         links.reload()
@@ -437,7 +442,7 @@ final class LocalCatalog {
 
     /// A readable folder whose scan skipped something (#1218). This is not an
     /// access refusal for the folder itself, so it never points at Files & Folders.
-    static let partialHelp = "Some items could not be read: a subfolder OK Player cannot open, or more files than one scan lists. Videos that were found are shown. Click Check Again to scan once more."
+    static let partialHelp = "Some items could not be read: a subfolder OK Player cannot open, or more files than one scan lists. Videos that were found are shown. Click Refresh to scan once more."
 
     var folderWarning: String? {
         let affected = affectedFolders

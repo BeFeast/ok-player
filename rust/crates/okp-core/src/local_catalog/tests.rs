@@ -299,3 +299,36 @@ fn a_silent_server_costs_one_wait_and_never_a_second_thread() {
     assert!(probe.answer(Path::new("/local"), || true));
     drop(release);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_subfolder_of_another_user_is_counted_without_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("videos");
+    let closed = root.join("backup");
+    fs::create_dir_all(&closed).unwrap();
+    fs::write(root.join("clip.mov"), []).unwrap();
+    let mode = |path: &Path, bits| {
+        fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+    };
+    let scan = |folders: &[Folder]| Scan::snapshot(folders, &Probe::default(), &mut HashMap::new());
+    mode(&closed, 0o000);
+    // Permissions do not stop root, so such a run cannot show the difference.
+    if fs::read_dir(&closed).is_ok() {
+        return;
+    }
+    let folders = [Folder::create(&root, false).unwrap()];
+    let rows = scan(&folders);
+    assert_eq!(rows["partial"], false);
+    assert_eq!(rows["folders"][0]["skipped"], 1);
+    assert_eq!(rows["items"].as_array().unwrap().len(), 1);
+    mode(&closed, 0o700);
+    mode(&root, 0o000);
+    let refused = scan(&folders);
+    mode(&root, 0o700);
+    assert_eq!(
+        refused["partial"], true,
+        "the chosen folder itself still warns"
+    );
+}

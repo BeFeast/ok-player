@@ -107,6 +107,8 @@ struct LocalCatalogView: View {
                         if !rows.isEmpty {
                             Text("Videos").font(.headline).accessibilityAddTraits(.isHeader)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if !catalog.busy {
+                            emptyShelf
                         }
                     }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 154, maximum: 240), spacing: 16)],
@@ -122,6 +124,19 @@ struct LocalCatalogView: View {
             }
         }
         .padding(.horizontal, 20).padding(.vertical, 10)
+    }
+
+    /// Say why a tab is empty right where the way to more films is.
+    private var emptyShelf: some View {
+        VStack(spacing: 8) {
+            Text(catalog.shelf == .movies ? "No movies on this Mac" :
+                 catalog.shelf == .series ? "No series on this Mac" : "No videos on this Mac").font(.title3.bold())
+            Text("Open a linked folder to watch from it, or add it to the library to list its videos here.")
+                .foregroundStyle(PaletteRole.textMuted.swiftUI).multilineTextAlignment(.center)
+            if !catalog.items.isEmpty {
+                Button("Show All Files") { catalog.shelf = .files }.padding(.top, 4)
+            }
+        }.frame(maxWidth: .infinity).padding(.top, 48)
     }
 
     private var empty: some View {
@@ -153,7 +168,7 @@ struct LocalCatalogView: View {
     private func tile(_ item: LocalCatalogItem, showVersion: Bool) -> some View {
         Button { catalog.select(item) } label: {
             VStack(alignment: .leading, spacing: 6) {
-                LocalCover(item: item, catalog: catalog)
+                LocalCover(item: item, catalog: catalog, iconWithoutFrame: item.path.hasPrefix("/Volumes/"))
                 Text(item.title).font(.headline).lineLimit(1)
                 if showVersion {
                     Text(item.filename).font(.caption).lineLimit(1).truncationMode(.middle)
@@ -351,9 +366,15 @@ private struct CatalogFolders: View {
                                             Text(LocalCatalog.partialHelp).font(.caption)
                                                 .fixedSize(horizontal: false, vertical: true)
                                                 .foregroundStyle(.secondary)
-                                            Button("Check Again") { catalog.refresh() }
+                                            Button("Refresh") { catalog.refresh() }
                                                 .controlSize(.small).disabled(catalog.busy)
                                                 .accessibilityIdentifier("catalog.recheck")
+                                        }
+                                        if let skipped = folder.skipped, skipped > 0 {
+                                            Text(skipped == 1 ? "1 subfolder belongs to another user and is skipped."
+                                                 : "\(skipped) subfolders belong to another user and are skipped.")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
                                         }
                                         Toggle("Online descriptions", isOn: Binding(
                                             get: { folder.online },

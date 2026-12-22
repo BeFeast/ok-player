@@ -478,6 +478,8 @@ struct Scan {
     remaining: usize,
     items: Vec<Item>,
     links: Vec<links::Link>,
+    /// Subfolders of another user. There is nothing to retry or allow.
+    skipped: usize,
     partial: bool,
 }
 
@@ -487,9 +489,19 @@ impl Scan {
             self.partial = true;
             return;
         }
-        let Ok(entries) = fs::read_dir(directory) else {
-            self.partial = true;
-            return;
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            // File permissions, not a privacy setting: macOS reports a folder it
+            // guards itself as "not permitted" (EPERM), which stays a warning.
+            #[cfg(unix)]
+            Err(error) if depth > 0 && error.raw_os_error() == Some(libc::EACCES) => {
+                self.skipped += 1;
+                return;
+            }
+            Err(_) => {
+                self.partial = true;
+                return;
+            }
         };
         for entry in entries {
             if self.remaining == 0 || self.items.len() >= MAX_VIDEOS {
@@ -544,6 +556,7 @@ impl Scan {
             .iter()
             .map(|folder| {
                 scan.partial = false;
+                scan.skipped = 0;
                 let available = probe.available(folder);
                 if available {
                     let start = scan.items.len();
@@ -557,7 +570,7 @@ impl Scan {
                 }
                 any_partial |= scan.partial;
                 json!({"path":folder.path, "online":folder.online,
-                       "available":available, "partial":scan.partial})
+                       "available":available, "partial":scan.partial, "skipped":scan.skipped})
             })
             .collect();
         scan.items.sort_unstable_by(|a, b| {
