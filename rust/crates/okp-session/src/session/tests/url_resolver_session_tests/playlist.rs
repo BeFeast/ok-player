@@ -487,6 +487,13 @@ esac"#,
         "the dialog's prefetch must not evict the queue's"
     );
 
+    // The extractor is a process of its own: let it start before counting its runs.
+    let dialog_runs = || {
+        let calls = fs::read_to_string(tmp.path().join("calls")).unwrap();
+        calls.matches("dddddddddd1").count()
+    };
+    assert!(wait_for(|| dialog_runs() > 0));
+
     // Periodic observations re-sync the queue prefetch: the dialog's stays.
     for _ in 0..10 {
         let _ = session.snapshot();
@@ -515,9 +522,8 @@ esac"#,
         Some(dialog),
         "queue commands must not cancel the dialog's prefetch"
     );
-    let calls = fs::read_to_string(tmp.path().join("calls")).unwrap();
     assert_eq!(
-        calls.matches("dddddddddd1").count(),
+        dialog_runs(),
         1,
         "the dialog's resolve ran once, never restarted by queue ticks"
     );

@@ -6188,6 +6188,10 @@ mod tests {
         );
     }
 
+    /// When a test gives up on a queued load. A wait ends as soon as the file is
+    /// loaded; the first one on a loaded build host took more than 5 s.
+    const LOAD_LIMIT: Duration = Duration::from_secs(60);
+
     #[test]
     fn load_file_async_loads_local_fixture_and_rejects_nul_path() {
         let root = unique_temp_dir("okp-mpv-load-file-async");
@@ -6212,7 +6216,7 @@ mod tests {
         mpv.load_file_async(&media)
             .expect("async loadfile should queue for a valid local path");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + LOAD_LIMIT;
         let mut saw_file_loaded = false;
         while Instant::now() < deadline {
             for event in mpv.take_lifecycle_events() {
@@ -6249,7 +6253,7 @@ mod tests {
         mpv.start_event_pump_without_audio_devices();
 
         let wait_for = |mpv: &Mpv, what: &str, mut done: Box<dyn FnMut(&EntryEvent) -> bool>| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + LOAD_LIMIT;
             loop {
                 if mpv
                     .take_lifecycle_events_with_entries()
@@ -6328,7 +6332,7 @@ mod tests {
         let mut mpv = Mpv::new_with_options("no", &options)
             .expect("libmpv must be loadable for async entry test");
         mpv.start_event_pump_without_audio_devices();
-        let give_up = Instant::now() + Duration::from_secs(60);
+        let give_up = Instant::now() + LOAD_LIMIT;
 
         let mut loaded = None;
         let reserved = mpv
