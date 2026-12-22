@@ -1606,6 +1606,7 @@ impl Session {
         crate::transcription_audio::TranscriptionAudioTools {
             yt_dlp: state.url_resolver.discover(),
             js_runtime: state.url_resolver.js_runtime_args(),
+            youtube_cookies: None,
         }
     }
 

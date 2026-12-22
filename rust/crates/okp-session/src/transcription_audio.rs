@@ -2,7 +2,8 @@
 //!
 //! This reuses the explicit-save downloader: the same isolated `yt-dlp` policy
 //! (`--no-cookies`, no browser profile, no configuration files) and the same
-//! public-on-demand checks. Only an M4A audio stream is requested, so nothing
+//! public-on-demand checks. A shell may add the YouTube cookies the user chose in
+//! Settings as a last step, as the replay cache does. Only an M4A audio stream is requested, so nothing
 //! has to be transcoded and the video frames never reach the disk.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,9 +15,9 @@ use okp_core::media_download::{
     DownloadContainer, DownloadJobId, DownloadPurpose, DownloadTarget, MediaDownloadEvent,
     MediaDownloadOutcome, MediaDownloadRequest,
 };
-use okp_core::youtube_access::YoutubeVideo;
+use okp_core::youtube_access::{ExternalCookies, YoutubeVideo};
 
-use crate::media_download::MediaDownloadJob;
+use crate::media_download::{MediaDownloadJob, youtube_cookie_args};
 
 /// The selector asks for an M4A audio stream only. A video without one is refused
 /// rather than transcoded.
@@ -36,6 +37,9 @@ const NO_M4A: &str = "This video has no M4A audio stream to send for transcripti
 pub struct TranscriptionAudioTools {
     pub yt_dlp: Option<PathBuf>,
     pub js_runtime: Vec<String>,
+    /// The user's YouTube cookies, used only when YouTube refuses the video without
+    /// them. `None` keeps the fetch cookie-free.
+    pub youtube_cookies: Option<ExternalCookies>,
 }
 
 impl TranscriptionAudioTools {
@@ -64,11 +68,12 @@ impl TranscriptionAudioTools {
         if cancel.load(Ordering::Acquire) {
             return Err(AUDIO_CANCELED);
         }
-        let job = MediaDownloadJob::start_with_js_runtime(
+        let job = MediaDownloadJob::start_with_access(
             DownloadJobId(1),
             request,
             executable,
             self.js_runtime.clone(),
+            youtube_cookie_args(self.youtube_cookies.as_ref()),
             Arc::new(|| {}),
         )
         .map_err(|_| FAILED)?;
@@ -143,6 +148,7 @@ done
 printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.m4a""#,
             )),
             js_runtime: Vec::new(),
+            youtube_cookies: None,
         };
         let audio = tools
             .fetch(PAGE, &staging, &AtomicBool::new(false))
@@ -173,6 +179,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.m4a""#,
 printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
             )),
             js_runtime: Vec::new(),
+            youtube_cookies: None,
         };
         assert_eq!(
             webm.fetch(PAGE, &staging, &AtomicBool::new(false)),
@@ -193,6 +200,89 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
         );
     }
 
+    /// YouTube's bot check: nothing answers without the cookies.
+    fn bot_check_yt_dlp(root: &Path, availability: &str) -> PathBuf {
+        let path = root.join("yt-dlp");
+        let log = root.join("arguments.txt");
+        let body = format!(
+            r#"#!/usr/bin/env bash
+set -eu
+printf '%s ' "$@" >> '{log}'
+printf '\n' >> '{log}'
+case " $* " in *' --cookies '*) ;; *) exit 1 ;; esac
+case " $* " in *' --dump-single-json '*)
+  printf '%s\n' '{{"_type":"video","id":"dQw4w9WgXcQ","availability":{availability},"is_live":false}}'
+  exit 0 ;;
+esac
+stage=''
+previous=''
+for argument in "$@"; do
+  if [ "$previous" = "--paths" ]; then stage="$argument"; fi
+  previous="$argument"
+done
+printf 'aac-bytes' > "$stage/audio.m4a"
+printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.m4a"
+"#,
+            log = log.display()
+        );
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn chosen_cookies_are_the_last_step_when_youtube_refuses_the_video_without_them() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let cookies = root.path().join("cookies.txt");
+        fs::write(&cookies, "# Netscape HTTP Cookie File\n").unwrap();
+        let mut tools = TranscriptionAudioTools {
+            yt_dlp: Some(bot_check_yt_dlp(root.path(), r#""public""#)),
+            js_runtime: Vec::new(),
+            youtube_cookies: None,
+        };
+        let cancel = AtomicBool::new(false);
+        assert_eq!(tools.fetch(PAGE, &staging, &cancel), Err(FAILED));
+
+        let log = root.path().join("arguments.txt");
+        fs::remove_file(&log).unwrap();
+        tools.youtube_cookies = Some(ExternalCookies::File(cookies));
+        let audio = tools.fetch(PAGE, &staging, &cancel).unwrap();
+        assert_eq!(fs::read(audio).unwrap(), b"aac-bytes");
+        let runs = fs::read_to_string(log).unwrap();
+        assert!(
+            !runs.lines().next().unwrap().contains("--cookies "),
+            "the first attempt goes without the cookies"
+        );
+    }
+
+    #[test]
+    fn cookies_do_not_open_a_private_or_unknown_video_for_upload() {
+        for availability in [r#""private""#, r#""subscriber_only""#, "null"] {
+            cookies_refuse(availability);
+        }
+    }
+
+    fn cookies_refuse(availability: &str) {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let cookies = root.path().join("cookies.txt");
+        fs::write(&cookies, "# Netscape HTTP Cookie File\n").unwrap();
+        let tools = TranscriptionAudioTools {
+            yt_dlp: Some(bot_check_yt_dlp(root.path(), availability)),
+            js_runtime: Vec::new(),
+            youtube_cookies: Some(ExternalCookies::File(cookies)),
+        };
+        assert_eq!(
+            tools.fetch(PAGE, &staging, &AtomicBool::new(false)),
+            Err(FAILED),
+            "{availability}"
+        );
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
     #[test]
     fn cancel_stops_a_running_download() {
         let root = TempDir::new().unwrap();
@@ -201,6 +291,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
         let tools = TranscriptionAudioTools {
             yt_dlp: Some(fake_yt_dlp(root.path(), "sleep 600")),
             js_runtime: Vec::new(),
+            youtube_cookies: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);

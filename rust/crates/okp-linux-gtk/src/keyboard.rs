@@ -598,6 +598,15 @@ pub(crate) fn connect_progress_persistence(
         let _ = history::report_history_events(close_state.borrow_mut().history.finish());
         shutdown_replay_cache(&close_state);
         let save_worker = shutdown_save_video(&close_state);
+        let scribe_worker = shutdown_scribe_send(&close_state);
+        // Both remove their temporary files within the one grace period below.
+        let cleanup = match (save_worker, scribe_worker) {
+            (Some(save), Some(scribe)) => Some(std::thread::spawn(move || {
+                let _ = save.join();
+                let _ = scribe.join();
+            })),
+            (save, scribe) => save.or(scribe),
+        };
         // Unmap before any destroy-path libmpv work. After minimize + secondary
         // present (#518), a still-mapped shell can survive Alt+F4 while unrealize
         // joins render teardown — the candidate waiter then sees IsViewable forever.
@@ -615,7 +624,7 @@ pub(crate) fn connect_progress_persistence(
         }
         let close_app = close_app.clone();
         let shutdown_app = close_app.clone();
-        finish_after_save_shutdown(&shutdown_app, save_worker, move || {
+        finish_after_save_shutdown(&shutdown_app, cleanup, move || {
             let shutdown_watchdog = AppShutdownWatchdog::arm();
             if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
                 eprintln!("window close lifecycle: idle quit");
