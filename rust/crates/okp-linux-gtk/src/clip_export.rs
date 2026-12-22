@@ -91,6 +91,7 @@ pub(crate) fn clip_export_source(state: &PlayerState) -> ClipExportSource {
         duration: playback.as_ref().and_then(|playback| playback.duration),
         position: playback.as_ref().and_then(|playback| playback.time_pos),
         title: has_media.then(|| current_media_title(state)),
+        ..ClipExportSource::default()
     }
 }
 
