@@ -111,7 +111,7 @@ struct LocalCatalogView: View {
                             emptyShelf
                         }
                     }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 154, maximum: 240), spacing: 16)],
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 154, maximum: 240), spacing: 16, alignment: .top)],
                               alignment: .leading, spacing: 22) {
                         ForEach(rows) { item in
                             tile(item, showVersion: item.filmHint.map { editions[$0, default: 0] > 1 } ?? false)
@@ -174,7 +174,7 @@ struct LocalCatalogView: View {
                     Text(item.filename).font(.caption).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(.secondary)
                 }
-                Text([item.year.map { String($0) }, item.isOffline ? "Unavailable" : catalog.mark(for: item)?.label ?? "On this Mac"]
+                Text([item.year.map { String($0) }, item.isOffline ? "Unavailable" : catalog.mark(for: item)?.label ?? catalog.place(of: item)]
                     .compactMap { $0 }.joined(separator: " · "))
                     .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
             }.contentShape(Rectangle())
@@ -337,7 +337,7 @@ private struct CatalogFolders: View {
                 Text(problem).foregroundStyle(PaletteRole.danger.swiftUI)
             }
             if let candidate = catalog.candidateFolder {
-                Text("Online descriptions for \(candidate.lastPathComponent)?").font(.headline)
+                Text("Online descriptions for \(catalog.candidateName ?? candidate.lastPathComponent)?").font(.headline)
                 Text("On request, Cinemeta receives the suggested title only. The year is checked on this Mac. MetaHub receives the matching catalog ID for artwork. Files and paths stay on this Mac.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {

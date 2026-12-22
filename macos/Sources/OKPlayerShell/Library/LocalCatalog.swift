@@ -136,10 +136,13 @@ final class LocalCatalog {
     private(set) var selection: LocalCatalogItem?
     private(set) var details: LocalCatalogDetails?
     private(set) var loaded = false
+    /// The server or disk of each folder outside this Mac, named once per scan.
+    private var places: [String: String] = [:]
     var managingFolders = false {
         didSet {
             if !managingFolders {
                 candidateFolder = nil
+                candidateName = nil
                 addingLinked = false
             }
         }
@@ -147,6 +150,8 @@ final class LocalCatalog {
     /// The sheet was opened for one linked folder, so it closes with the answer.
     @ObservationIgnored private var addingLinked = false
     var candidateFolder: URL?
+    /// The name the user clicked. A link need not be called like its target.
+    private(set) var candidateName: String?
     @ObservationIgnored var searchControls: (([String: HistoryControl]) -> Void)?
     @ObservationIgnored var gridControls: (([String: HistoryControl]) -> Void)?
     @ObservationIgnored var folderControls: (([String: HistoryControl]) -> Void)?
@@ -303,6 +308,11 @@ final class LocalCatalog {
         if marks != current { marks = current }
     }
 
+    func place(of item: LocalCatalogItem) -> String {
+        guard item.path.hasPrefix("/Volumes/") else { return "On this Mac" }
+        return places.first { item.path.hasPrefix($0.key + "/") }?.value ?? "On this Mac"
+    }
+
     func mark(for item: LocalCatalogItem) -> LibraryMark? {
         privateSession ? nil : marks[item.path]
     }
@@ -355,19 +365,22 @@ final class LocalCatalog {
         guard !privateSession, managingFolders, !busy, urls.count == 1, let selected = urls.first,
               selected.isFileURL else { return }
         candidateFolder = selected
+        candidateName = nil
     }
 
     /// The only way a linked folder joins All and Search. The folder it leads to
     /// now is added; a link that is changed later adds nothing by itself.
-    func addLinked(_ target: String?) {
+    func addLinked(_ target: String?, name: String?) {
         guard !privateSession, !busy, let target else { return }
         manageFolders()
         addingLinked = true
+        candidateName = name
         candidateFolder = URL(fileURLWithPath: target, isDirectory: true)
     }
 
     func cancelCandidate() {
         candidateFolder = nil
+        candidateName = nil
         if addingLinked { managingFolders = false }
     }
 
@@ -428,6 +441,9 @@ final class LocalCatalog {
             }
             items = rows
             folders = roots
+            let mounts = LinkPlace.mounts()
+            places = Dictionary(roots.filter { $0.path.hasPrefix("/Volumes/") }
+                .map { ($0.path, LinkPlace.describe($0.path, mounts: mounts).label) }, uniquingKeysWith: { first, _ in first })
             links.update(reply.links ?? [], grants: roots.map(\.path))
             refreshHistory()
             reloadVisiblePreviews(cacheCleared: removed)

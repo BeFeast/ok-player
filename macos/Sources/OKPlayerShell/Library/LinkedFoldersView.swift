@@ -58,7 +58,7 @@ private struct LinkCardView: View {
         .contextMenu {
             Button(card.isVideo ? "Watch Now" : "Open", action: activate).disabled(card.state != .ready)
             if !card.isVideo, !card.inLibrary, !catalog.privateSession {
-                Button("Add to Library…") { catalog.addLinked(card.target) }.disabled(card.state != .ready)
+                Button("Add to Library…") { catalog.addLinked(card.target, name: card.link.name) }.disabled(card.state != .ready)
             }
             Button("Show Link in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: card.link.path)])
@@ -87,10 +87,10 @@ struct LinkedFolderView: View {
                 }.buttonStyle(.link).accessibilityIdentifier("catalog.link-back")
                 Spacer(minLength: 0)
                 if links.loading && links.problem == nil { ProgressView().controlSize(.small) }
-                if links.opened?.inLibrary == true {
+                if let level = links.levels.last, links.inLibrary(level.path) {
                     Text("In Library").foregroundStyle(.secondary)
                 } else if !catalog.privateSession {
-                    Button("Add to Library…") { catalog.addLinked(links.levels.last?.path) }
+                    Button("Add to Library…") { catalog.addLinked(links.levels.last?.path, name: links.levels.last?.name) }
                         .disabled(links.loading || links.problem != nil)
                         .accessibilityIdentifier("catalog.link-add")
                 }
@@ -127,7 +127,7 @@ struct LinkedFolderView: View {
                         }
                     }
                     if !links.items.isEmpty {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 154, maximum: 240), spacing: 16)],
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 154, maximum: 240), spacing: 16, alignment: .top)],
                                   alignment: .leading, spacing: 22) {
                             ForEach(links.items) { item in tile(item) }
                         }

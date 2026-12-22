@@ -109,7 +109,9 @@ final class LinkedFolders {
     private(set) var items: [LocalCatalogItem] = []
     private(set) var loading = false
     private(set) var problem: String?
-    private(set) var opened: LinkCard?
+    private var openedID: String?
+    /// Read from the row, so a folder added while it is open says so at once.
+    var opened: LinkCard? { cards.first { $0.id == openedID } }
     /// The folder just left, so a long list can return to it.
     private(set) var landing: String?
 
@@ -117,7 +119,7 @@ final class LinkedFolders {
     @ObservationIgnored private let queue = DispatchQueue(label: "OKPlayer.LinkedFolders", qos: .utility, attributes: .concurrent)
     /// A call that has not returned yet is never repeated.
     @ObservationIgnored private var pending: Set<String> = []
-    @ObservationIgnored private var grants: [String] = []
+    private var grants: [String] = []
     @ObservationIgnored private var request = 0
     @ObservationIgnored var patience = 3.0
     @ObservationIgnored var mounts: () -> [LinkPlace.Mount] = LinkPlace.mounts
@@ -176,9 +178,7 @@ final class LinkedFolders {
             } else { change(link) { $0.state = connected ? .missing : .offline } }
             return
         }
-        func holds(_ grant: String, _ path: String) -> Bool { path == grant || path.hasPrefix(grant + "/") }
-        let own = grants.first { holds($0, link.path) }
-        if let own, holds(own, real) {
+        if let own = grants.first(where: { Self.holds($0, link.path) }), Self.holds(own, real) {
             cards.removeAll { $0.link == link }
             return
         }
@@ -189,9 +189,13 @@ final class LinkedFolders {
             $0.place = place
             $0.isVideo = reply.directory == false
             $0.contents = $0.isVideo ? "Video" : Self.contents(folders: reply.subfolders?.count ?? 0, videos: reply.items?.count ?? 0)
-            $0.inLibrary = self.grants.contains { holds($0, real) }
+            $0.inLibrary = self.inLibrary(real)
         }
     }
+
+    private static func holds(_ grant: String, _ path: String) -> Bool { path == grant || path.hasPrefix(grant + "/") }
+
+    func inLibrary(_ path: String) -> Bool { grants.contains { Self.holds($0, path) } }
 
     static func contents(folders: Int, videos: Int) -> String {
         var parts: [String] = []
@@ -209,7 +213,7 @@ final class LinkedFolders {
 
     func open(_ card: LinkCard) {
         guard card.state == .ready, !card.isVideo, let target = card.target else { return }
-        opened = card
+        openedID = card.id
         landing = nil
         levels = [Level(name: card.link.name, path: target)]
         load()
@@ -231,7 +235,7 @@ final class LinkedFolders {
     func close() {
         request += 1
         levels = []
-        opened = nil
+        openedID = nil
         landing = nil
         show(LocalCatalogReply())
     }
