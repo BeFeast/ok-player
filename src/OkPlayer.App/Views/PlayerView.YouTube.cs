@@ -22,6 +22,7 @@ public sealed partial class PlayerView
         if (!_opens.LookupInFlight)
             return;
         _opens.CancelLookup();
+        _navigation.Closed();
         _currentPath = null;
         _loading = false;
         ApplyMediaPresence();
@@ -74,6 +75,7 @@ public sealed partial class PlayerView
     private async Task FailYouTubeOpenAsync(string title, string message)
     {
         _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
+        _navigation.Closed();
         _loading = false;
         ApplyMediaPresence();
         var dialog = new ContentDialog
