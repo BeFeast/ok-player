@@ -95,7 +95,7 @@ class MacReleaseAdmission(unittest.TestCase):
 
     def make_receipt(self, *, certificate=publisher.SIGNING_CERTIFICATE, source=SOURCE,
                      build="10.9", helper=True, helper_mode=0o755, stamped="self-signed",
-                     keychain=FIXTURE, keychain_mode=0o100755, duplicate=False):
+                     keychain=FIXTURE, keychain_mode=0o100755, duplicate=False, extra=None):
         (self.root / "source-sha.txt").write_text(SOURCE + "\n")
         requirement = f'identifier "{publisher.BUNDLE_ID}" and certificate leaf = H"{certificate.lower()}"'
         (self.root / "signing.txt").write_text(
@@ -110,6 +110,7 @@ class MacReleaseAdmission(unittest.TestCase):
                 "OKPSourceSHA": source,
                 "OKPPackageKind": "ZIP preview",
                 "OKPUpdateSigningMode": stamped,
+                **(extra or {}),
             }))
             bundle.writestr(entry("OK Player.app/Contents/MacOS/ok-player", 0o755), b"player fixture" * 80)
             if helper:
@@ -145,6 +146,11 @@ class MacReleaseAdmission(unittest.TestCase):
                 self.make_receipt(**args)
                 with self.assertRaisesRegex(ValueError, "Keychain"):
                     publisher.describe(self.root, SOURCE)
+
+    def test_a_test_build_is_refused(self):
+        self.make_receipt(extra={"OKPTestBase": "main 10 (01234567)", "OKPTestRepairs": ["#7"]})
+        with self.assertRaisesRegex(ValueError, "test build"):
+            publisher.describe(self.root, SOURCE)
 
     def test_changed_zip_bytes_fail_admission(self):
         self.make_receipt()

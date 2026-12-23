@@ -34,6 +34,7 @@ repository that has not configured the token yet gets no failing check from it.
 import argparse
 import hashlib
 import http.client
+import importlib.util
 import io
 import json
 import os
@@ -477,7 +478,7 @@ class Bridge:
     def run(self, sha, ref, timeout_seconds, download_dir=None, *,
             max_timeout_seconds=None, stall_timeout_seconds=None):
         """Build `sha` through the bridge branch `ref`; return (passed, report lines)."""
-        run_id, finished, report = None, False, [f"### macOS build of {sha}"]
+        run_id, known, finished, report = None, None, False, [f"### macOS build of {sha}"]
         self._status(sha, "pending", "Waiting for the GitHub-hosted macOS build")
         try:
             known = {run["id"] for run in self.github.runs(ref, sha)}
@@ -556,6 +557,8 @@ class Bridge:
         finally:
             if run_id is not None and not finished:
                 self._cancel(run_id)
+            elif run_id is None and known is not None:
+                self._cancel_unseen(ref, sha, known)
             try:
                 if self.remote.delete_if_at(ref, sha):
                     self.out(f"Deleted the bridge branch {ref}.")
@@ -574,6 +577,18 @@ class Bridge:
             self.out(f"Cancelled GitHub run {run_id}.")
         except BridgeError as error:
             self.out(f"warning: could not cancel GitHub run {run_id}: {error}")
+
+    def _cancel_unseen(self, ref, sha, known):
+        """Cancel a run our push started when the bridge stops before it learns the run's id.
+
+        A later push may use a branch with another base, so GitHub would not cancel it.
+        """
+        try:
+            for run in self.github.runs(ref, sha):
+                if run["id"] not in known and run.get("status") != "completed":
+                    self._cancel(run["id"])
+        except BridgeError as error:
+            self.out(f"warning: could not look for a started run: {error}")
 
     def _rerun_failed(self, run):
         """Have GitHub run the failed jobs again; the new attempt, or None if none started."""
@@ -755,6 +770,22 @@ def checksum_for(text, name):
     return None
 
 
+def with_base(ref, repo, main, sha):
+    """Name in the branch the commit of Forgejo's main that `sha` stands on.
+
+    The build marks a commit outside main as a test build, and the mirror's own main can be
+    days behind. The base is part of the pushed history, so the hosted clone always has it.
+    """
+    source = Path(__file__).with_name("generate-macos-info-plist.py")
+    spec = importlib.util.spec_from_file_location("generate_macos_info_plist", source)
+    stamp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stamp)
+    try:
+        return f"{ref}-from-{stamp.fork_point(repo, main, sha)}"
+    except stamp.VersionError as error:
+        raise BridgeError(str(error)) from None
+
+
 def run(args):
     if not SHA.match(args.sha):
         print(f"error: {args.sha!r} is not a full commit SHA", file=sys.stderr)
@@ -779,6 +810,12 @@ def run(args):
             return 0
         print(f"error: {message}", file=sys.stderr)
         return 1
+    try:
+        ref = with_base(args.ref, args.repo, args.main, args.sha)
+    except BridgeError as error:
+        print(f"error: {error}", file=sys.stderr)
+        write_summary(args.summary, [f"### macOS build of {args.sha}", f"Bridge error: {error}"])
+        return 1
     max_timeout_minutes = args.max_timeout_minutes
     if max_timeout_minutes is None:
         max_timeout_minutes = (
@@ -789,7 +826,7 @@ def run(args):
     bridge = Bridge(GitHub(args.github_repo, token), GitRemote(args.repo, args.remote),
                     poll_seconds=args.poll_seconds, forgejo=forgejo)
     passed, report = bridge.run(
-        args.sha, args.ref, args.timeout_minutes * 60, args.download_dir,
+        args.sha, ref, args.timeout_minutes * 60, args.download_dir,
         max_timeout_seconds=max_timeout_minutes * 60,
         stall_timeout_seconds=args.stall_timeout_minutes * 60,
     )
@@ -823,6 +860,8 @@ def main(argv):
     run_parser.add_argument("--sha", required=True, help="full commit SHA, present in --repo")
     run_parser.add_argument("--ref", required=True, help="bridge branch, for example mac-ci/pr-123")
     run_parser.add_argument("--repo", default=".")
+    run_parser.add_argument("--main", default="origin/main",
+                            help="Forgejo's main in --repo; a commit outside it becomes a marked test build")
     run_parser.add_argument("--github-repo", default="BeFeast/ok-player")
     run_parser.add_argument("--remote", help="push URL of the mirror (default: its HTTPS URL)")
     run_parser.add_argument("--download-dir", help="extract the run's artifact here")

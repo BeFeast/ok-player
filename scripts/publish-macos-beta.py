@@ -77,6 +77,8 @@ def describe(directory, source):
             raise ValueError("The ZIP does not contain the expected update-capable bundle")
     build, version = info["CFBundleVersion"], info["CFBundleShortVersionString"]
     build_order(build)
+    if "OKPTestBase" in info:
+        raise ValueError("A test build cannot be published")
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
         raise ValueError("The ZIP has an invalid version number")
     return image, {"source": source, "build": build, "version": version, "filename": FILENAME,
