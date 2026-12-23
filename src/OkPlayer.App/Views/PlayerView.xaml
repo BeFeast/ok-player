@@ -909,8 +909,14 @@
                     </Grid>
                 </Border>
                 <!-- FROM THIS FOLDER · N -->
-                <TextBlock x:Name="UpNextFolderHeader" Grid.Row="1" Text="FROM THIS FOLDER" FontSize="11" FontWeight="SemiBold"
-                           CharacterSpacing="60" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="2,2,0,5" />
+                <StackPanel Grid.Row="1">
+                    <TextBlock x:Name="UpNextFolderHeader" Text="FROM THIS FOLDER" FontSize="11" FontWeight="SemiBold"
+                               CharacterSpacing="60" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="2,2,0,5" />
+                    <!-- also finds the names of linked folders (PlayerView.FolderDrop.cs) -->
+                    <TextBox x:Name="UpNextSearch" PlaceholderText="Search&#x2026;" AutomationProperties.Name="Search Up Next"
+                             FontSize="12.5" CornerRadius="7" Margin="0,0,0,8" Visibility="Collapsed"
+                             TextChanged="OnUpNextSearchChanged" KeyDown="OnUpNextSearchKeyDown" />
+                </StackPanel>
                 <!-- the session queue, in playlist order -->
                 <ScrollViewer x:Name="UpNextList" Grid.Row="2" VerticalScrollBarVisibility="Auto">
                     <ItemsControl ItemsSource="{x:Bind UpNext}">

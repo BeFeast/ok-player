@@ -1,0 +1,132 @@
+using System.Diagnostics;
+using OkPlayer.Core;
+
+namespace OkPlayer.Tests;
+
+/// <summary>A folder on the real disk, removed without following the links in it.</summary>
+internal sealed class TempFolder : IDisposable
+{
+    public string Path { get; } =
+        System.IO.Path.Combine(Real(System.IO.Path.GetTempPath()), $"okplayer-scan-{Guid.NewGuid():N}");
+
+    public TempFolder() => Directory.CreateDirectory(Path);
+
+    public string this[string name] =>
+        System.IO.Path.Combine(Path, name.Replace('/', System.IO.Path.DirectorySeparatorChar));
+
+    public void Touch(params string[] names)
+    {
+        foreach (string name in names)
+        {
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(this[name])!);
+            File.WriteAllText(this[name], "x");
+        }
+    }
+
+    /// <summary>A linked folder that needs no privilege: a junction on Windows, a symbolic link elsewhere.</summary>
+    public void LinkFolder(string name, string target)
+    {
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(this[name])!);
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(this[name], target);
+            return;
+        }
+        using var mklink = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{this[name]}\" \"{target}\"")
+        {
+            CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+        })!;
+        mklink.WaitForExit();
+        Assert.True(mklink.ExitCode == 0, mklink.StandardError.ReadToEnd());
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(Path, recursive: true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    // The temp folder may itself be a link, and the scan reports real paths.
+    private static string Real(string path) =>
+        new DirectoryInfo(System.IO.Path.TrimEndingDirectorySeparator(path)).ResolveLinkTarget(true)?.FullName ?? path;
+}
+
+/// <summary>A file system in memory, in which links lead anywhere, fail or never answer.</summary>
+internal sealed class FakeFolderFiles : IFolderFiles, IDisposable
+{
+    private static readonly string Top = OperatingSystem.IsWindows() ? @"C:\fake" : "/fake";
+    private readonly Dictionary<string, List<FolderEntry>> _folders = new();
+    private readonly Dictionary<string, (string Target, string? Server)> _links = new();
+    private readonly Dictionary<string, Exception> _faults = new();
+    private readonly HashSet<string> _silent = new();
+    private readonly ManualResetEventSlim _wake = new();
+    private int _asked;
+
+    /// <summary>How many calls reached a silent place.</summary>
+    public int AskedSilent => Volatile.Read(ref _asked);
+    /// <summary>Called for each folder that is listed.</summary>
+    public Action<string>? Listing { get; set; }
+
+    public string this[string name] => Path.Combine(Top, name.Replace('/', Path.DirectorySeparatorChar));
+
+    public FolderScan Scan(int patienceMs = 150) => new()
+    {
+        Files = this, Patience = new Patience(),
+        RootPatience = TimeSpan.FromMilliseconds(patienceMs), LinkPatience = TimeSpan.FromMilliseconds(patienceMs),
+    };
+
+    public FakeFolderFiles Folder(string name, params string[] files)
+    {
+        var entries = Entries(name);
+        entries.AddRange(files.Select(file => new FolderEntry(this[name + "/" + file], EntryKind.File)));
+        int slash = name.LastIndexOf('/');
+        if (slash > 0 && Entries(name[..slash]).All(entry => entry.Path != this[name]))
+            Entries(name[..slash]).Add(new FolderEntry(this[name], EntryKind.Folder));
+        return this;
+    }
+
+    public FakeFolderFiles Link(string name, string target, string? server = null)
+    {
+        Entries(name[..name.LastIndexOf('/')]).Add(new FolderEntry(this[name], EntryKind.Link));
+        _links[this[name]] = (this[target], server);
+        return this;
+    }
+
+    public FakeFolderFiles Fail(string name, Exception fault) { _faults[this[name]] = fault; return this; }
+    public FakeFolderFiles Silence(string name) { _silent.Add(this[name]); return this; }
+    public void Wake() { _silent.Clear(); _wake.Set(); }
+    public void Dispose() => _wake.Set();
+
+    private List<FolderEntry> Entries(string name) =>
+        _folders.TryGetValue(this[name], out var entries) ? entries : _folders[this[name]] = [];
+
+    private void Answer(string path)
+    {
+        if (!_silent.Contains(path)) return;
+        Interlocked.Increment(ref _asked);
+        _wake.Wait();
+    }
+
+    public IEnumerable<FolderEntry> List(string folder)
+    {
+        Listing?.Invoke(folder);
+        Answer(folder);
+        foreach (FolderEntry entry in _folders[folder])
+            yield return entry;
+        if (_faults.TryGetValue(folder, out var fault))
+            throw fault;
+    }
+
+    public string? Server(string link) => _links[link].Server;
+
+    public LinkTarget Follow(string path)
+    {
+        Answer(path);
+        if (_faults.TryGetValue(path, out var fault) && !_folders.ContainsKey(path))
+            throw fault;
+        if (_links.TryGetValue(path, out var link))
+            path = link.Target;
+        return _folders.ContainsKey(path)
+            ? new LinkTarget(TargetKind.Folder, path, path)
+            : new LinkTarget(TargetKind.File, path, path);
+    }
+}
