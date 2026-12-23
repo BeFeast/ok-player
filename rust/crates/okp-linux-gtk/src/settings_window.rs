@@ -419,6 +419,15 @@ pub(crate) fn apply_settings_window_theme(
     apply_dark_and_contrast_classes(window, resolve_live_appearance(settings).is_dark());
 }
 
+/// For a window GTK paints in its own theme: our controls in it follow GTK, not the
+/// player's palette, or their text would be light on GTK's light background. GTK's own
+/// text colour answers for every way a desktop can ask for a dark theme.
+pub(crate) fn apply_native_window_theme(window: &gtk::Window) {
+    let ink = window.color();
+    let dark = (ink.red() + ink.green() + ink.blue()) / 3.0 > 0.5;
+    apply_dark_and_contrast_classes(window, dark);
+}
+
 pub(crate) fn resolve_live_appearance(
     settings: &settings::SettingsStore,
 ) -> okp_core::settings::ResolvedAppearance {
