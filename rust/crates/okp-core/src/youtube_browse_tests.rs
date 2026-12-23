@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-const NOW: u64 = 1_766_000_000;
+pub(crate) const NOW: u64 = 1_766_000_000;
 const CH_A: &str = "UC_x5XG1OV2P6uZZ5FSM9Ttw";
 const CH_B: &str = "UCBR8-60-B28hp2BmDPdntcQ";
 
-fn legacy_subscriptions_reply() -> Value {
+pub(crate) fn legacy_subscriptions_reply() -> Value {
     json!({
         "responseContext": {"visitorData": "CgtWaXNpdG9yMTIz"},
         "contents": {"twoColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"content": {
@@ -127,7 +127,7 @@ fn lockup_continuation_reply() -> Value {
     })
 }
 
-fn search_reply() -> Value {
+pub(crate) fn search_reply() -> Value {
     json!({
         "contents": {"twoColumnSearchResultsRenderer": {"primaryContents": {"sectionListRenderer": {"contents": [
             {"itemSectionRenderer": {"contents": [
@@ -304,21 +304,21 @@ fn duration_and_relative_age_texts_parse_strictly() {
 
 // ---- loopback HTTP ---------------------------------------------------------
 
-struct Captured {
-    target: String,
-    headers: String,
-    body: Value,
+pub(crate) struct Captured {
+    pub(crate) target: String,
+    pub(crate) headers: String,
+    pub(crate) body: Value,
 }
 
-struct Server {
-    origin: String,
+pub(crate) struct Server {
+    pub(crate) origin: String,
     requests: Arc<Mutex<Vec<Captured>>>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Server {
-    fn start(replies: Vec<String>) -> Self {
+    pub(crate) fn start(replies: Vec<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -373,7 +373,7 @@ impl Server {
         }
     }
 
-    fn finish(mut self) -> Vec<Captured> {
+    pub(crate) fn finish(mut self) -> Vec<Captured> {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
             handle.join().unwrap();
@@ -382,7 +382,7 @@ impl Server {
     }
 }
 
-fn http(status: u16, extra: &[&str], body: &str) -> String {
+pub(crate) fn http(status: u16, extra: &[&str], body: &str) -> String {
     let mut reply = format!(
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
@@ -408,7 +408,7 @@ fn cookie(domain: &str, name: &str, value: &str) -> WebCookie {
     }
 }
 
-fn signed_jar() -> Vec<WebCookie> {
+pub(crate) fn signed_jar() -> Vec<WebCookie> {
     vec![
         cookie(".youtube.com", "LOGIN_INFO", "login"),
         cookie(".youtube.com", "SAPISID", "sapisid"),

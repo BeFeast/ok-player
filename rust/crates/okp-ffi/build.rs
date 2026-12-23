@@ -28,6 +28,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/signed_updates.rs");
     println!("cargo:rerun-if-changed=src/c_text.rs");
     println!("cargo:rerun-if-changed=src/history_poster.rs");
+    println!("cargo:rerun-if-changed=src/remote.rs");
     println!("cargo:rerun-if-changed=src/jellyfin.rs");
     println!("cargo:rerun-if-changed=src/library_navigation.rs");
     println!("cargo:rerun-if-changed=src/playlist_library.rs");

@@ -1,0 +1,174 @@
+import Foundation
+import Network
+import Observation
+
+public struct DiscoveredPlayer: Hashable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var platform: String
+    public var endpoint: PlayerEndpoint
+
+    public init(id: String, name: String, platform: String = "", endpoint: PlayerEndpoint) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.endpoint = endpoint
+    }
+
+    /// Reads one advertisement. Without an id it cannot be matched with a paired player, so it is left out.
+    init?(service name: String, type: String, domain: String, txt: [String: String]) {
+        guard let id = txt["id"], !id.isEmpty else { return nil }
+        self.init(id: id, name: name, platform: txt["platform"] ?? "", endpoint: .service(name: name, type: type, domain: domain))
+    }
+}
+
+@MainActor @Observable
+public final class PlayerDiscovery {
+    public static let serviceType = "_okplayer._tcp"
+
+    public enum Status: Equatable, Sendable { case stopped, searching, denied, failed }
+
+    public private(set) var players: [DiscoveredPlayer] = []
+    public private(set) var status = Status.stopped
+    @ObservationIgnored public var onChange: () -> Void = {}
+    @ObservationIgnored private var browser: NWBrowser?
+    @ObservationIgnored private var retry: Task<Void, Never>?
+
+    public init() {}
+
+    public func start() {
+        guard browser == nil else { return }
+        status = .searching
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil), using: .tcp)
+        self.browser = browser
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+            let found = results.compactMap(Self.player)
+            Task { @MainActor in
+                guard let self, self.browser === browser else { return }
+                var seen = Set<String>()
+                self.players = found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                    .filter { seen.insert($0.id).inserted }
+                self.onChange()
+            }
+        }
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            Task { @MainActor in
+                guard let self, self.browser === browser else { return }
+                self.handle(state)
+            }
+        }
+        browser.start(queue: .main)
+    }
+
+    public func stop() {
+        retry?.cancel()
+        retry = nil
+        browser?.cancel()
+        browser = nil
+        status = .stopped
+    }
+
+    private func handle(_ state: NWBrowser.State) {
+        switch state {
+        case .ready: status = .searching
+        case .waiting(.dns(let code)), .failed(.dns(let code)):
+            status = ConnectionFailure.isPolicyDenied(code) ? .denied : .failed
+        case .waiting, .failed: status = .failed
+        default: return
+        }
+        // A failed browser never recovers on its own. A denied one is asked
+        // again too, because the user may allow it while the app is open.
+        if status != .searching {
+            retry?.cancel()
+            retry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, let self else { return }
+                let last = self.status
+                self.stop()
+                self.start()
+                self.status = last
+            }
+        }
+        onChange()
+    }
+
+    private nonisolated static func player(_ result: NWBrowser.Result) -> DiscoveredPlayer? {
+        guard case .service(let name, let type, let domain, _) = result.endpoint, case .bonjour(let record) = result.metadata else { return nil }
+        return DiscoveredPlayer(service: name, type: type, domain: domain, txt: record.dictionary)
+    }
+}
+
+/// An address the user typed: `192.0.2.10`, `desk.example`, with an optional port.
+public enum TypedAddress {
+    public static func parse(_ text: String) -> PlayerAddress? {
+        var rest = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if rest.hasPrefix("http://") { rest.removeFirst("http://".count) }
+        if rest.hasSuffix("/") { rest.removeLast() }
+        let parts = rest.split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count) else { return nil }
+        let host = String(parts[0])
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-.")
+        guard !host.isEmpty, host.count <= 253, host.unicodeScalars.allSatisfy(allowed.contains),
+              host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty }) else { return nil }
+        // Only digits and dots means an IPv4 address, and then it must be a whole one.
+        if host.allSatisfy({ $0.isNumber || $0 == "." }), host.split(separator: ".").count != 4 || IPv4Address(host) == nil { return nil }
+        guard parts.count == 2 else { return PlayerAddress(host: host, kind: "manual") }
+        guard let port = UInt16(parts[1]), port > 0 else { return nil }
+        return PlayerAddress(host: host, port: port, kind: "manual")
+    }
+}
+
+/// Asks every known address of a player at once and takes the first that is really that player.
+public enum PlayerRace {
+    public struct Winner: Sendable {
+        public var endpoint: PlayerEndpoint
+        public var info: PlayerInfo
+        public var peer: PlayerAddress?
+    }
+
+    public static func candidates(discovered: PlayerEndpoint?, remembered: [PlayerAddress]) -> [PlayerEndpoint] {
+        var seen = Set<PlayerEndpoint>()
+        return ([discovered].compactMap { $0 } + remembered.map(PlayerEndpoint.init)).filter { seen.insert($0).inserted }
+    }
+
+    /// `expected` nil accepts any player (a typed address before pairing).
+    /// Nothing is signed here: an address may belong to someone else by now.
+    public static func run(_ endpoints: [PlayerEndpoint], expected: String?, name: String, transport: Transport) async throws -> Winner {
+        try await withThrowingTaskGroup(of: Result<Winner, Error>.self) { group in
+            for endpoint in endpoints {
+                group.addTask {
+                    do {
+                        let (info, peer) = try await PlayerClient(endpoint: endpoint, transport: transport).info()
+                        if let expected, info.id != expected { return .failure(RemoteProblem.wrongPlayer) }
+                        // Without a session the player cannot check signatures, and the token is never sent instead.
+                        guard info.protocolVersion == supportedProtocol, info.session != nil else { return .failure(RemoteProblem.updateNeeded(info.name)) }
+                        return .success(Winner(endpoint: endpoint, info: info, peer: peer))
+                    } catch { return .failure(error) }
+                }
+            }
+            var errors: [Error] = []
+            for try await result in group {
+                switch result {
+                case .success(let winner):
+                    group.cancelAll()
+                    return winner
+                case .failure(let error): errors.append(error)
+                }
+            }
+            try Task.checkCancellation()
+            throw RemoteProblem.mostTelling(errors, player: name)
+        }
+    }
+}
+
+/// Waits between automatic attempts: quick at first, then every ten seconds.
+public struct ReconnectSchedule: Sendable {
+    static let delays: [TimeInterval] = [1, 2, 3, 5, 10]
+    private var failures = 0
+    public init() {}
+    public mutating func next() -> TimeInterval {
+        defer { failures += 1 }
+        return Self.delays[min(failures, Self.delays.count - 1)]
+    }
+    public mutating func reset() { failures = 0 }
+}

@@ -1,0 +1,169 @@
+import RemoteKit
+import SwiftUI
+
+struct PlayersSheet: View {
+    enum Route: Hashable {
+        case pair(id: String, name: String)
+        case pairAddress(PlayerAddress)
+        case addAddress
+    }
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State var path: [Route] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            List {
+                runningSection
+                if !model.missing.isEmpty { missingSection }
+                Section {
+                    Button { path.append(.addAddress) } label: { Label("Add by address", systemImage: "plus") }
+                        .accessibilityIdentifier("add-by-address")
+                } footer: {
+                    Text("For a player the phone can’t find by itself, for example over a VPN.")
+                }
+                .listRowBackground(Color(.surface))
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color(.canvas))
+            .navigationTitle("Players")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .pair(let id, let name): PairingView(pairing: model.pairing(id: id, name: name))
+                case .pairAddress(let address): PairingView(pairing: model.pairing(address: address))
+                case .addAddress: AddressView { path.append(.pairAddress($0)) }
+                }
+            }
+        }
+        .tint(Color(.link))
+        .task {
+            while !Task.isCancelled {
+                await model.lookForRemembered()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    private var runningSection: some View {
+        Section("Running now") {
+            if model.discovery.status == .denied {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(RemoteProblem.localNetworkDenied.title).font(.headline)
+                    Text(RemoteProblem.localNetworkDenied.detail).font(.subheadline).foregroundStyle(Color(.textMuted))
+                    Button("Open Settings", action: AppModel.openSettings)
+                }
+                .padding(.vertical, 4)
+            } else if model.running.isEmpty {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Looking for players…").foregroundStyle(Color(.textMuted))
+                }
+            }
+            ForEach(model.running) { entry in
+                Button { open(entry) } label: { row(entry) }
+            }
+        }
+        .listRowBackground(Color(.surface))
+    }
+
+    private var missingSection: some View {
+        Section {
+            ForEach(model.missing) { player in
+                Button { model.use(player) } label: {
+                    PlayerRow(name: player.name, platform: player.platform, detail: "Not found now", isChosen: model.link.player?.id == player.id)
+                }
+                .swipeActions { forget(player) }
+                .contextMenu { forget(player) }
+            }
+        } header: { Text("Remembered") } footer: { Text("Swipe left to forget a player.") }
+        .listRowBackground(Color(.surface))
+    }
+
+    private func forget(_ player: RememberedPlayer) -> some View {
+        Button("Forget", systemImage: "trash", role: .destructive) { model.forget(player) }
+    }
+
+    @ViewBuilder private func row(_ entry: AppModel.PlayerEntry) -> some View {
+        let row = PlayerRow(name: entry.name, platform: entry.platform, detail: entry.isPaired ? nil : "Tap to pair",
+                            isChosen: entry.isPaired && model.link.player?.id == entry.id)
+        if let known = model.remembered.first(where: { $0.id == entry.id }) {
+            row.swipeActions { forget(known) }.contextMenu { forget(known) }
+        } else {
+            row
+        }
+    }
+
+    private func open(_ entry: AppModel.PlayerEntry) {
+        if entry.isPaired, let player = model.remembered.first(where: { $0.id == entry.id }) {
+            model.use(player)
+        } else {
+            path.append(.pair(id: entry.id, name: entry.name))
+        }
+    }
+}
+
+private struct PlayerRow: View {
+    var name: String
+    var platform: String
+    var detail: String?
+    var isChosen: Bool
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: PlatformIcon.name(platform)).font(.title3).foregroundStyle(Color(isChosen ? .link : .textMuted)).frame(width: 32)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).foregroundStyle(Color(isChosen ? .link : .text)).fontWeight(isChosen ? .semibold : .regular)
+                if let detail { Text(detail).font(.footnote).foregroundStyle(Color(.textMuted)) }
+            }
+            Spacer()
+            if isChosen { Image(systemName: "checkmark").foregroundStyle(Color(.link)).accessibilityLabel("In use") }
+        }
+        .frame(minHeight: 40)
+        .contentShape(Rectangle())
+    }
+}
+
+struct AddressView: View {
+    var add: (PlayerAddress) -> Void
+    @State private var text = ""
+    @State private var isWrong = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("192.0.2.10 or desk.example", text: $text)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.continue)
+                    .focused($focused)
+                    .onSubmit(submit)
+                    .accessibilityIdentifier("address")
+            } footer: {
+                if isWrong {
+                    Text("This is not an address. Type it like 192.0.2.10 or desk.example, with :port at the end if needed.").foregroundStyle(Color(.danger))
+                } else {
+                    Text("OK Player shows its address in Settings, under Remote control.")
+                }
+            }
+            .listRowBackground(Color(.surface))
+            Section { Button("Continue", action: submit).disabled(text.isEmpty) }
+                .listRowBackground(Color(.surface))
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color(.canvas))
+        .navigationTitle("Add by address")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { focused = true }
+        .onChange(of: text) { isWrong = false }
+    }
+
+    private func submit() {
+        guard let address = TypedAddress.parse(text) else { isWrong = true; return }
+        add(address)
+    }
+}

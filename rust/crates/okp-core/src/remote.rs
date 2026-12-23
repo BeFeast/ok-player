@@ -1,0 +1,184 @@
+//! OK Player Remote: the small server every player embeds so that a paired
+//! phone can browse and control it. The contract is `docs/remote-protocol.md`.
+//!
+//! The shell implements [`RemoteHost`] and owns nothing else: pairing, the
+//! catalogue, command de-duplication and the wire format live here. Every type
+//! that crosses the trait is plain JSON, so a C ABI can carry it as text.
+//! All trait calls come from server threads and must return promptly; a shell
+//! hands commands to its UI thread and returns.
+
+mod api;
+mod catalogue;
+mod http;
+mod net;
+mod pairing;
+mod player;
+mod profile;
+mod server;
+mod signed;
+#[cfg(test)]
+mod tests;
+
+pub use net::{AddressKind, address_kind};
+pub use profile::{PairedPhone, ProfileError, RemoteProfile};
+pub use server::{RemoteOptions, RemoteServer};
+
+use crate::jellyfin::Jellyfin;
+use crate::youtube_access::WebCookie;
+use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_PORT: u16 = 44650;
+/// The DNS-SD service type a shell advertises through its system's responder.
+pub const SERVICE_TYPE: &str = "_okplayer._tcp";
+
+/// The TXT records of the advertisement, as `key=value`.
+pub fn service_txt(player_id: &str, platform: &str) -> Vec<String> {
+    vec![
+        format!("v={PROTOCOL_VERSION}"),
+        format!("id={player_id}"),
+        format!("platform={platform}"),
+    ]
+}
+
+/// What the shell provides. Implementations are called from several threads.
+pub trait RemoteHost: Send + Sync + 'static {
+    fn player(&self) -> PlayerInfo;
+    /// Addresses of this machine. The server keeps only the ones a phone may use.
+    fn addresses(&self) -> Vec<Ipv4Addr>;
+    /// While this is true every request is dropped, even if the shell has not
+    /// stopped the server yet.
+    fn private_session(&self) -> bool;
+    fn state(&self) -> HostState;
+    fn command(&self, command: Command);
+    fn play(&self, request: PlayRequest);
+    fn show_pairing(&self, prompt: PairingPrompt);
+    /// Called on success, on too many wrong codes and when another request
+    /// replaces the code. The shell also closes the prompt when it expires.
+    fn hide_pairing(&self, pairing_id: &str);
+    /// The client the player's own library uses, if the shell has one.
+    fn jellyfin(&self) -> Option<Arc<Mutex<Jellyfin>>>;
+    /// The sign-in for account feeds. Search never asks for it.
+    fn youtube_account(&self) -> YoutubeAccount;
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerInfo {
+    pub name: String,
+    /// `linux`, `macos`, `windows`, `tvos` or `androidtv`.
+    pub platform: String,
+    pub version: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackStatus {
+    #[default]
+    Idle,
+    Opening,
+    Playing,
+    Paused,
+    Ended,
+    Error,
+}
+
+/// What the player does now. `media` and `artwork` never leave this machine:
+/// the server turns them into a title and a picture link.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostState {
+    pub status: PlaybackStatus,
+    pub title: Option<String>,
+    /// The URL or path that plays, used to find the item in the catalogue.
+    pub media: Option<String>,
+    /// The Jellyfin item that plays, if the shell knows it. Needed only where
+    /// `media` alone does not lead to it.
+    pub item: Option<String>,
+    /// A picture file for the current item.
+    pub artwork: Option<PathBuf>,
+    /// Changes whenever another source is opened or the source is closed.
+    pub source: u64,
+    pub position: f64,
+    pub duration: Option<f64>,
+    /// 0 to 100. While muted, the level that comes back.
+    pub volume: f64,
+    pub muted: bool,
+    pub fullscreen: bool,
+    pub can_seek: bool,
+    pub can_next: bool,
+    pub can_previous: bool,
+    /// One plain sentence for `Error`.
+    pub message: Option<String>,
+    /// The last [`PlayRequest`] that failed before anything was opened.
+    pub failed_play: Option<FailedPlay>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedPlay {
+    pub id: String,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "value", rename_all = "snake_case")]
+pub enum Command {
+    Play,
+    Pause,
+    Toggle,
+    Stop,
+    Next,
+    Previous,
+    /// Seconds from the start.
+    Seek(f64),
+    /// Seconds, negative goes back.
+    Skip(f64),
+    /// 0 to 100.
+    Volume(f64),
+    Mute(bool),
+    Fullscreen(bool),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlayRequest {
+    pub id: String,
+    pub title: String,
+    pub media: PlayMedia,
+    /// False starts from the beginning.
+    pub resume: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum PlayMedia {
+    /// An item id the shared Jellyfin client accepts in `play`, with the resume
+    /// point the list showed.
+    Jellyfin {
+        item: String,
+        position: f64,
+    },
+    Youtube {
+        url: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingPrompt {
+    pub pairing_id: String,
+    pub client_name: String,
+    /// Six digits.
+    pub code: String,
+    /// Seconds.
+    pub expires_in: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "cookies", rename_all = "snake_case")]
+pub enum YoutubeAccount {
+    Private,
+    #[default]
+    SignedOut,
+    Cookies(Vec<WebCookie>),
+}
