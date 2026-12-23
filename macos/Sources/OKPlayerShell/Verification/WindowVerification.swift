@@ -113,10 +113,21 @@ extension VerifyRun {
             }
         case .pin, .unpin:
             let expected = step.action == .pin
-            guard controller.canTogglePin, app.pinItem.action != nil else {
-                throw VerifyError("Always on Top is not available")
+            // The Window menu turns it on, and the pin in the row turns it off.
+            if expected {
+                guard controller.canTogglePin, let menu = app.pinItem.menu else {
+                    throw VerifyError("Always on Top is missing from the Window menu")
+                }
+                menu.performActionForItem(at: menu.index(of: app.pinItem))
+                try await wait("the pin shows in the top row") {
+                    self.app.osc.noteActivity()
+                    return self.app.browser.controls["browser.pin"] != nil
+                }
+            } else {
+                app.osc.noteActivity()
+                try await clickRow("browser.pin")
+                try await wait("a click on the pin turns Always on Top off") { !controller.isPinned }
             }
-            app.browser.chrome.togglePin()
             if controller.isPinned != expected || app.browser.chrome.pinned != expected ||
                 (app.pinItem.state == .on) != expected { failures.append("window_float:pin_state") }
         case .overlapWindow:

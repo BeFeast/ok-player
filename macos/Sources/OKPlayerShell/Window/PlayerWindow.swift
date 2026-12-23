@@ -47,6 +47,8 @@ class PlayerWindow: NSWindow {
     var isCompactMusic = false
     fileprivate(set) var isBrowsingLibrary = false
     var onFind: (() -> Void)?
+    /// Command-K opens the search over everything from any page or mode.
+    var onSearch: (() -> Void)?
     var onBrowserEscape: (() -> Void)?
 
     override var canBecomeKey: Bool { isMiniPlayer || super.canBecomeKey }
@@ -113,10 +115,10 @@ class PlayerWindow: NSWindow {
     }
 
     private func handleFind(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown, attachedSheet == nil, let onFind,
+        guard event.type == .keyDown, attachedSheet == nil,
               event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
-              event.keyCode == 3 else { return false }
-        if !event.isARepeat { onFind() }
+              let action = event.keyCode == 3 ? onFind : event.keyCode == 40 ? onSearch : nil else { return false }
+        if !event.isARepeat { action() }
         return true
     }
 
@@ -193,6 +195,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     var onLightsMoved: ((_ fullscreen: Bool) -> Void)?
     private var nativeLights: (origins: [CGFloat], height: CGFloat)?
     private var placingLights = false
+    private weak var watchedClose: NSButton?
     /// The menu bar and the top row expose the same player window preference.
     var onPinChanged: ((Bool) -> Void)?
     var dismissTransient: (() -> Bool)?
@@ -262,11 +265,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(lightVariantChanged),
                            name: .okPlayerLightVariantChanged, object: nil)
-        if let close = window.standardWindowButton(.closeButton) {
-            close.postsFrameChangedNotifications = true
-            center.addObserver(self, selector: #selector(placeTrafficLights),
-                               name: NSView.frameDidChangeNotification, object: close)
-        }
+        watchCloseButton()
         for name in [NSWindow.didResizeNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             center.addObserver(self, selector: #selector(placeTrafficLights), name: name, object: window)
         }
@@ -381,6 +380,8 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
                 return true
             }
             window.makeKey()
+            // The press ends here, so AppKit does not raise the window itself.
+            if window.isVisible { window.orderFront(nil) }
             backgroundDrag = WindowDrag(start: start, frame: window.frame)
         case .leftMouseDragged:
             if let drag = resizeDrag {
@@ -734,6 +735,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     /// 28-point title bar and does so again on a resize, a title change or a
     /// new key window, so this also runs whenever the close button moves.
     @objc private func placeTrafficLights() {
+        watchCloseButton()
         let lights = trafficLights
         guard !placingLights, lights.count == 3, let bar = lights[0].superview, let container = bar.superview,
               let frame = container.superview else { return }
@@ -756,6 +758,18 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             if button.frame.origin != origin { button.setFrameOrigin(origin) }
         }
         titleChrome.needsLayout = true
+    }
+
+    /// AppKit may replace the buttons when the window changes its style.
+    private func watchCloseButton() {
+        let close = window.standardWindowButton(.closeButton)
+        guard close !== watchedClose else { return }
+        let center = NotificationCenter.default
+        if let watchedClose { center.removeObserver(self, name: NSView.frameDidChangeNotification, object: watchedClose) }
+        watchedClose = close
+        guard let close else { return }
+        close.postsFrameChangedNotifications = true
+        center.addObserver(self, selector: #selector(placeTrafficLights), name: NSView.frameDidChangeNotification, object: close)
     }
 
     /// The free space of the top row stands in for the title bar.

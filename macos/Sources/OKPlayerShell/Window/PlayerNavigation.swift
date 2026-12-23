@@ -201,17 +201,14 @@ extension BrowserChrome {
         }
     }
 
-    /// The server is out of reach in a private session.
-    var librarySources: [BrowserDestination] {
-        shortcutLibrary == nil ? [.local, .playlists] : [.jellyfin, .local, .playlists]
-    }
+    /// A private session signs out of the server, and its page offers a sign-in.
+    static let librarySources: [BrowserDestination] = [.jellyfin, .local, .playlists]
 
     /// Library opens the source used last. A server collection such as Movies
     /// has its own tab, so the server always opens on its overview.
     func openLibrarySection() {
-        if librarySource != .jellyfin { navigate(to: librarySource) }
-        else if shortcutLibrary != nil { openLibraries() }
-        else { navigate(to: .local) }
+        if librarySource == .jellyfin && shortcutLibrary != nil { openLibraries() }
+        else { navigate(to: librarySource) }
     }
 
     func navigate(to destination: BrowserDestination) {
@@ -312,10 +309,13 @@ struct BrowserSourceMenu: NSViewRepresentable {
     let collections: [JellyfinNode]
     let hasPlaylist: Bool
     let nowPlaying: Bool
+    let overVideo: Bool
 
     func makeNSView(context: Context) -> BrowserSourceButton { BrowserSourceButton(chrome: chrome) }
 
     func updateNSView(_ button: BrowserSourceButton, context: Context) {
+        // AppKit draws the title, so SwiftUI's white ink does not reach it.
+        button.appearance = overVideo ? NSAppearance(named: .darkAqua) : nil
         button.update(selection: selection, collections: collections, hasPlaylist: hasPlaylist, nowPlaying: nowPlaying)
     }
 }
@@ -338,6 +338,10 @@ final class BrowserLayout: NSObject {
     func reserveMusicBar(_ height: CGFloat) { cornerBottom?.constant = -49 - height }
     var episodePrompt: NSView?
     private(set) var tabs: NSView!
+    /// The row's mounted controls, for the hosted checks.
+    private(set) var controls: [String: HistoryControl] = [:]
+    /// Shifts the row away from the window buttons in the hosted negative control.
+    var verificationOffset: CGFloat = 0
     let expand: NSButton = ExpandVideoButton()
     let pause = NSButton()
     let close = NSButton()
@@ -354,14 +358,18 @@ final class BrowserLayout: NSObject {
     func install(in root: NSView, video: NSView, full: [NSLayoutConstraint]) {
         self.full = full
         self.video = video
-        let host = MainActor.assumeIsolated { FirstClickHostingView(rootView: BrowserToolbar(model: chrome)) }
+        let host = MainActor.assumeIsolated {
+            FirstClickHostingView(rootView: BrowserToolbar(model: chrome)
+                .coordinateSpace(name: "history-surface")
+                .onPreferenceChange(HistoryBoundsKey.self) { [weak self] in self?.controls = $0 })
+        }
         host.sizingOptions = []
         host.safeAreaRegions = []
         tabs = host
         host.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(host)
         NSLayoutConstraint.activate([
-            host.topAnchor.constraint(equalTo: root.topAnchor),
+            host.topAnchor.constraint(equalTo: root.topAnchor, constant: verificationOffset),
             host.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             host.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             host.heightAnchor.constraint(equalToConstant: BrowserToolbar.height),
@@ -486,7 +494,7 @@ extension PlayerApp {
             } else if browser.chrome.destination == .playlists && browser.chrome.saved.selection != nil {
                 MainActor.assumeIsolated { self.browser.chrome.saved.select(nil) }
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.selection != nil {
-                jellyfinLibrary.selection = nil
+                jellyfinLibrary.closeSelection()
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.directory != nil {
                 jellyfinLibrary.backToParent()
             } else {
@@ -591,6 +599,7 @@ extension PlayerApp {
         }
         browser.chrome.find = { [weak self] in MainActor.assumeIsolated { self?.showUnifiedSearch() } }
         if let window = windowBehaviour?.window {
+            window.onSearch = { [weak chrome = browser.chrome] in chrome?.find() }
             window.onFind = { [weak window, weak chrome = browser.chrome] in
                 guard let window else { return }
                 MainActor.assumeIsolated { chrome?.findInPage(in: window) }
@@ -605,7 +614,7 @@ extension PlayerApp {
             if browser.chrome.destination == .playlists && browser.chrome.saved.selection != nil {
                 MainActor.assumeIsolated { self.browser.chrome.saved.select(nil) }
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.selection != nil {
-                jellyfinLibrary.selection = nil
+                jellyfinLibrary.closeSelection()
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.directory != nil {
                 jellyfinLibrary.backToParent()
             } else { closeJellyfinLibrary(keepingSelection: true) }

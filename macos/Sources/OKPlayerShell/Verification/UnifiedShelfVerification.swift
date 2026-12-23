@@ -96,14 +96,43 @@ extension VerifyRun {
                                   "main_seconds": 360, "preview_seconds": 68, "destinations_selected": 2])
     }
 
+    /// Click a tab of the mounted row. A source of the Library is chosen from
+    /// the native menu that the destinations fold into in a narrow window.
     private func chooseSource(_ destination: BrowserDestination, window: NSWindow) async throws {
-        guard app.browser.tabs?.window === window, app.browser.tabs?.isHidden == false,
-              app.browser.chrome.librarySources.contains(destination) || [.home, .history].contains(destination) else {
-            throw VerifyError("Missing source " + destination.rawValue)
+        func findMenu(in view: NSView?) -> BrowserSourceButton? {
+            guard let view, !view.isHidden else { return nil }
+            if let button = view as? BrowserSourceButton { return button }
+            return view.subviews.lazy.compactMap { findMenu(in: $0) }.first
         }
-        app.browser.chrome.navigate(to: destination)
+        if destination == .home || destination == .history {
+            try await clickRow("browser." + destination.rawValue.lowercased())
+        } else {
+            let size = window.contentView?.bounds.size ?? window.frame.size
+            window.setContentSize(CGSize(width: 820, height: size.height))
+            defer { window.setContentSize(size) }
+            try await wait("mounted source menu") {
+                findMenu(in: self.app.browser.tabs).map { !$0.visibleRect.isEmpty && $0.window === window } ?? false
+            }
+            guard let menu = findMenu(in: app.browser.tabs)?.menu,
+                  let item = menu.items.first(where: { $0.representedObject as? BrowserDestination == destination }),
+                  item.isEnabled else { throw VerifyError("Missing source menu item " + destination.rawValue) }
+            menu.performActionForItem(at: menu.index(of: item))
+            try await wait("menu opened " + destination.rawValue) { self.app.browser.chrome.destination == destination }
+        }
         try await wait("row opened " + destination.rawValue) {
             self.app.browser.chrome.destination == destination
         }
+    }
+
+    /// A pointer click on a control of the top row, through the window.
+    func clickRow(_ id: String) async throws {
+        try await wait(id + " is mounted in the top row") {
+            self.app.browser.tabs?.isHiddenOrHasHiddenAncestor == false && self.app.browser.controls[id]?.frame.isEmpty == false
+        }
+        guard let tabs = app.browser.tabs, let frame = app.browser.controls[id]?.frame else {
+            throw VerifyError(id + " is missing from the top row")
+        }
+        let y = tabs.isFlipped ? frame.midY : tabs.bounds.height - frame.midY
+        try clickCommandSurface(at: tabs.convert(NSPoint(x: frame.midX, y: y), to: nil))
     }
 }

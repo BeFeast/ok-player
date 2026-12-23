@@ -475,6 +475,53 @@ final class PlayerWindowControllerTests: XCTestCase {
         XCTAssertEqual(opened, 1)
     }
 
+    func testCommandKSearchesWithTheRowHiddenAndOnEveryPage() throws {
+        let browser = BrowserLayout()
+        browser.install(in: try XCTUnwrap(window.contentView), video: video, full: [])
+        browser.tabs.isHidden = true
+        var searches = 0
+        window.onSearch = { searches += 1 }
+        func press(repeating: Bool = false) throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: repeating, keyCode: 40)))
+        }
+        try press()
+        controller.setLibraryVisible(true)
+        try press()
+        try press(repeating: true)
+        XCTAssertEqual(searches, 2)
+    }
+
+    func testReplacedWindowButtonsReturnToTheTopRow() throws {
+        window.styleMask = [.borderless, .resizable]
+        window.styleMask = PlayerWindow.style
+        controller.presentationChanged()
+        let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
+        close.setFrameOrigin(NSPoint(x: 3, y: 1))
+        let center = close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: nil)
+        XCTAssertEqual(window.frame.height - center.y, BrowserToolbar.height / 2, accuracy: 1)
+    }
+
+    func testControlClickOnThePictureAsksForItsMenu() throws {
+        final class Page: NSView {
+            var menus = 0
+            override func rightMouseDown(with event: NSEvent) { menus += 1 }
+        }
+        let page = Page(frame: try XCTUnwrap(window.contentView).bounds)
+        let picture = WindowDragArea.Surface(frame: page.bounds)
+        picture.click = { XCTFail("A Control-click opened the picture") }
+        page.addSubview(picture)
+        window.contentView?.addSubview(page)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 90, y: 90), modifierFlags: .control,
+                                                         timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                         eventNumber: 0, clickCount: 1, pressure: 1))
+            if type == .leftMouseDown { picture.mouseDown(with: event) } else { picture.mouseUp(with: event) }
+        }
+        XCTAssertEqual(page.menus, 1)
+    }
+
     func testOneEscapeLeavesAnEmptySearchOpenedOverAFilm() {
         let chrome = BrowserChrome()
         var returns = 0

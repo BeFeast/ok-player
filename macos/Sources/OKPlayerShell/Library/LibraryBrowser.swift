@@ -226,7 +226,7 @@ struct LibrarySearch: View {
             }
             Divider()
             let link = chrome.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if link.contains("://"), opensLink(link) {
+            if link.contains(":"), opensLink(link) {
                 result("Open link", link, "link") { openLink(link) }
                     .keyboardShortcut(.defaultAction)
                 Spacer()
@@ -388,9 +388,11 @@ extension PlayerApp {
                 browse(.library)
                 localCatalog.select(item)
             }, opensLink: { [weak self] text in
+                if HandoffRouter.isOkPlayerURI(text) { return true }
+                guard text.contains("://") else { return false }
                 switch self?.planOpenURL(text) {
-                case .playDirect, .playResolved, .toolingMissing: true
-                default: false
+                case .playDirect, .playResolved, .toolingMissing: return true
+                default: return false
                 }
             }, openLink: { [weak self] text in
                 guard let self else { return }

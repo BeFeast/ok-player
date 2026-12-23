@@ -178,7 +178,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let behaviour = PlayerWindowController(contentRect: NSRect(x: 0, y: 0, width: 960, height: 580))
         windowBehaviour = behaviour; window = behaviour.window
         if verification?.control == "title_misaligned" {
-            behaviour.titleChrome.verificationOffset = 5
+            browser.verificationOffset = 5
             osc.verificationTitleOffset = 5
         }
         behaviour.allowVideoFullscreen = verification?.control != "video_fullscreen_disabled"

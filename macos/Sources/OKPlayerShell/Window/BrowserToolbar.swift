@@ -26,16 +26,20 @@ struct BrowserToolbar: View {
 
     var body: some View {
         GeometryReader { space in
-            let wide = space.size.width >= Self.tabsWidth
+            let width = space.size.width
+            // The return button, the Private chip and the pin take their room
+            // from the destinations and the search field.
+            let room = width - extras
+            let wide = width >= Self.tabsWidth && room >= 660
             let tabs = wide && !model.nowPlaying
             HStack(spacing: 10) {
                 if showsBack { icon("Back", "chevron.left", model.back).padding(.leading, model.fullscreen ? 0 : 8) }
                 if tabs {
-                    destinations(width: space.size.width).padding(.leading, showsBack ? 6 : 18)
+                    destinations(showsSources: width >= 1080 && room >= 1045).padding(.leading, showsBack ? 6 : 18)
                 } else {
                     BrowserSourceMenu(chrome: model, selection: model.destination,
                                       collections: BrowserShortcut.allCases.flatMap(model.shortcutRoots),
-                                      hasPlaylist: hasPlaylist, nowPlaying: model.nowPlaying)
+                                      hasPlaylist: hasPlaylist, nowPlaying: model.nowPlaying, overVideo: overVideo)
                         .frame(width: model.nowPlaying || model.destination == .local ? 132 : 114, height: 30)
                         .historyBounds("browser.source")
                 }
@@ -48,9 +52,12 @@ struct BrowserToolbar: View {
                     }
                 }
                 if model.isPrivate && !overVideo { privateChip(titled: wide) }
-                if model.pinned { icon("Disable Always on Top", "pin.fill", model.togglePin) }
+                if showsPin {
+                    icon("Disable Always on Top", "pin.fill", model.togglePin)
+                        .historyBounds("browser.pin", action: model.togglePin)
+                }
                 HStack(spacing: 10) {
-                    search(field: space.size.width >= 980)
+                    search(field: width >= 980 && room >= 830)
                     menu
                     if overVideo { icon("Close Media", "xmark", model.close) }
                 }
@@ -69,6 +76,15 @@ struct BrowserToolbar: View {
 
     private var showsBack: Bool {
         model.nowPlaying || overVideo || (model.destination == .playlists && model.saved.selection != nil)
+    }
+
+    /// A fullscreen window cannot float, so its pin would do nothing.
+    private var showsPin: Bool { model.pinned && !model.fullscreen }
+
+    private var extras: CGFloat {
+        let returns = model.library.map { $0.parkedMusicTrack != nil || ($0.musicCanReturn && model.playing) } ?? false
+        let menus = BrowserShortcut.allCases.filter { model.shortcutRoots($0).count > 1 }.count
+        return (returns ? 150 : 0) + (model.isPrivate && !overVideo ? 100 : 0) + (showsPin ? 38 : 0) + 14 * CGFloat(menus)
     }
 
     private var hasPlaylist: Bool { model.playing || model.library?.musicTrack != nil }
@@ -93,7 +109,7 @@ struct BrowserToolbar: View {
 
     // MARK: Destinations
 
-    private func destinations(width: CGFloat) -> some View {
+    private func destinations(showsSources: Bool) -> some View {
         let root = model.destination == .jellyfin ? model.library?.folders.first?.node : nil
         let shortcuts = BrowserShortcut.allCases.map { ($0, model.shortcutRoots($0)) }.filter { !$0.1.isEmpty }
         let shortcut = shortcuts.first { item in item.1.contains { $0 === root } }?.0
@@ -104,17 +120,17 @@ struct BrowserToolbar: View {
                 collection(kind, roots: roots, active: shortcut == kind)
             }
             tab("History", id: "history", active: model.destination == .history) { model.navigate(to: .history) }
-            if library && width < 1080 {
+            if library && !showsSources {
                 Menu { sources } label: { title("Library", active: true, menu: true) }
                     .menuStyle(.button).menuIndicator(.hidden).fixedSize()
                     .historyBounds("browser.library")
             } else {
                 tab("Library", id: "library", active: library, action: model.openLibrarySection)
             }
-            if library && width >= 1080 {
+            if library && showsSources {
                 HStack(spacing: 16) {
                     Rectangle().fill(ink.opacity(0.22)).frame(width: 1, height: 16)
-                    ForEach(model.librarySources, id: \.self) { source in
+                    ForEach(BrowserChrome.librarySources, id: \.self) { source in
                         let active = model.destination == source
                         HistoryButton("browser.source." + source.rawValue, action: { model.navigate(to: source) }) {
                             Text(source.rawValue).font(.system(size: 13, weight: active ? .semibold : .regular))
@@ -132,7 +148,7 @@ struct BrowserToolbar: View {
     }
 
     @ViewBuilder private var sources: some View {
-        ForEach(model.librarySources, id: \.self) { source in
+        ForEach(BrowserChrome.librarySources, id: \.self) { source in
             Toggle(isOn: Binding(get: { model.destination == source }, set: { _ in model.navigate(to: source) })) {
                 Label(source.rawValue, systemImage: source.symbol)
             }
@@ -195,7 +211,7 @@ struct BrowserToolbar: View {
             .overlay(RoundedRectangle(cornerRadius: field ? 9 : 15).strokeBorder(ink.opacity(0.14), lineWidth: 0.5))
             .contentShape(Rectangle())
         }
-        .keyboardShortcut("k", modifiers: .command)
+        // PlayerWindow handles Command-K, also while the row is hidden.
         .accessibilityLabel("Search").help("Search  ⌘K")
         .historyBounds("browser.search", action: model.find)
         .popover(isPresented: Binding(get: { model.searching }, set: { if !$0 { model.dismissSearch() } })) {

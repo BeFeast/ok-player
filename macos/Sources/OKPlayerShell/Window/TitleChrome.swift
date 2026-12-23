@@ -3,7 +3,6 @@ import AppKit
 /// Holds the title of the open media. The transport and the tabs show it, so the label stays hidden.
 final class TitleChrome: NSView {
     let label = NSTextField(labelWithString: "OK Player")
-    var verificationOffset: CGFloat = 0
     var trafficLights: (() -> [NSButton])?
     var onLayout: (() -> Void)?
 
@@ -58,7 +57,7 @@ final class TitleChrome: NSView {
         // Leave room for the cell's text insets and fractional glyph widths.
         let textWidth = ceil(label.attributedStringValue.size().width) + 12
         let width = min(max(size.width, textWidth), max(0, trailing - leading - 8))
-        label.frame = CGRect(x: leading, y: center - size.height / 2 + verificationOffset,
+        label.frame = CGRect(x: leading, y: center - size.height / 2,
                              width: width, height: size.height)
         onLayout?()
     }

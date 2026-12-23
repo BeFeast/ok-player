@@ -26,7 +26,18 @@ struct WindowDragArea: NSViewRepresentable {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func mouseDown(with event: NSEvent) {
+            drag = nil
             guard let window else { return }
+            if event.modifierFlags.contains(.control) {
+                // A Control-click asks for the context menu, like a right click.
+                if let press = NSEvent.mouseEvent(with: .rightMouseDown, location: event.locationInWindow,
+                                                  modifierFlags: [], timestamp: event.timestamp,
+                                                  windowNumber: event.windowNumber, context: nil,
+                                                  eventNumber: event.eventNumber, clickCount: 1, pressure: 1) {
+                    rightMouseDown(with: press)
+                }
+                return
+            }
             drag = WindowDrag(start: WindowDrag.screenPoint(of: event, in: window), frame: window.frame)
         }
 
