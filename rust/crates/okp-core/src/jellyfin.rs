@@ -201,6 +201,11 @@ enum Action {
     Similar {
         id: String,
     },
+    /// The listed row behind an id, for a shell that was given only the id.
+    /// It asks nobody and grants nothing new.
+    Row {
+        id: String,
+    },
     /// Name the people in an open film. `library` also prepares the other
     /// films ahead of time. A shell clears it on battery power.
     Scout {
@@ -810,6 +815,11 @@ impl Jellyfin {
                         self.catalogue.title(&id)?;
                         let found = similar(server, visibility, &id, self.viewing.private)?;
                         return self.catalogue.relate(&id, found, &self.viewing);
+                    }
+                    Action::Row { id } => {
+                        let mut page = json!({"items":[self.catalogue.row(&id)?]});
+                        self.viewing.redact(&mut page);
+                        return Ok(page);
                     }
                     Action::Scout { library } => {
                         if self.scout.is_none()

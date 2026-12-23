@@ -724,6 +724,14 @@ fn shows_lead_through_seasons_to_an_episode_that_plays_once() {
         panic!("a library item");
     };
     assert_eq!((item.as_str(), *position), (hex(22).as_str(), 1500.0));
+    // A shell that keeps typed titles reads the row it was told to play.
+    let chosen = |id: &str| window(&mut client.lock().unwrap(), json!({"action":"row","id":id}));
+    let row = chosen(item);
+    assert_eq!(
+        (&row["items"][0]["title"], &row["items"][0]["series"]),
+        (&json!("Arrival"), &json!("Space"))
+    );
+    assert!(!chosen(&hex(77))["error"].is_null());
     let details = window(
         &mut client.lock().unwrap(),
         json!({"action":"unqueue","id":item}),

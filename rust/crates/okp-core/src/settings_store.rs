@@ -1373,6 +1373,74 @@ impl SettingsStore {
         ))
     }
 
+    /// Edit only `remote_control` on disk, preserving unrelated sections and
+    /// fields of the canonical settings document. A blank name goes back to the
+    /// computer's own.
+    pub fn edit_remote_control_at(
+        path: PathBuf,
+        enabled: Option<bool>,
+        name: Option<&str>,
+    ) -> io::Result<(Self, bool)> {
+        let (data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let mut store = Self {
+            path,
+            data,
+            dirty: false,
+        };
+        if let Some(enabled) = enabled {
+            store.set_remote_control_enabled(enabled);
+        }
+        if let Some(name) = name {
+            store.set_remote_control_name(name);
+        }
+        let changed = std::mem::take(&mut store.dirty);
+        if changed {
+            if let Some(document) = raw
+                .as_object_mut()
+                .filter(|document| document.contains_key("version"))
+            {
+                document.insert("version".to_owned(), store.data.version.into());
+                let chosen = &store.data.remote_control;
+                let mut section = document
+                    .remove("remote_control")
+                    .and_then(|section| match section {
+                        serde_json::Value::Object(section) => Some(section),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                // Absent rather than `false`, so a default document stays free of the section.
+                section.remove("enabled");
+                section.remove("name");
+                if chosen.enabled {
+                    section.insert("enabled".to_owned(), true.into());
+                }
+                if let Some(name) = &chosen.name {
+                    section.insert("name".to_owned(), name.as_str().into());
+                }
+                if !section.is_empty() {
+                    document.insert("remote_control".to_owned(), section.into());
+                }
+                Self::write_document(&store.path, &raw)?;
+            } else {
+                Self::write_document(&store.path, &store.data)?;
+            }
+        }
+        Ok((store, changed))
+    }
+
     /// Edit `online_video.replay_cache_enabled` and/or `online_video.replay_cache_max_bytes`
     /// on disk, preserving unrelated sections and fields of the canonical settings document.
     pub fn edit_replay_cache_at(
@@ -3003,6 +3071,54 @@ mod tests {
         );
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["lyrics"]["karaoke_service_url"], "http://svc.example");
+    }
+
+    #[test]
+    fn edit_remote_control_at_changes_its_own_section_only() {
+        let dir = unique_temp_dir("okp-remote-control-edit");
+        let path = dir.path().join("settings.json");
+        let read =
+            || -> serde_json::Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+        fs::write(
+            &path,
+            r#"{"version":1,"integration":{"handle_uri_scheme":false},"remote_control":{"later":7},"custom_shell":{"keep":true}}"#,
+        )
+        .unwrap();
+
+        let (store, changed) =
+            SettingsStore::edit_remote_control_at(path.clone(), Some(true), Some("  Desk "))
+                .unwrap();
+        assert!(changed && store.remote_control_enabled());
+        assert_eq!(store.remote_control_name(), Some("Desk"));
+        let saved = read();
+        assert_eq!(
+            saved["remote_control"],
+            serde_json::json!({"enabled":true,"name":"Desk","later":7})
+        );
+        assert_eq!(saved["integration"]["handle_uri_scheme"], false);
+        assert_eq!(saved["custom_shell"]["keep"], true);
+        assert!(SettingsStore::open_at(path.clone()).remote_control_enabled());
+
+        // The same values again write nothing; each edit leaves the other field.
+        assert!(
+            !SettingsStore::edit_remote_control_at(path.clone(), Some(true), None)
+                .unwrap()
+                .1
+        );
+        let (store, _) =
+            SettingsStore::edit_remote_control_at(path.clone(), Some(false), None).unwrap();
+        assert_eq!(store.remote_control_name(), Some("Desk"));
+        SettingsStore::edit_remote_control_at(path.clone(), None, Some(" ")).unwrap();
+        assert_eq!(read()["remote_control"], serde_json::json!({"later":7}));
+
+        // Nothing readable is ever overwritten.
+        fs::write(&path, "not json").unwrap();
+        assert!(SettingsStore::edit_remote_control_at(path.clone(), Some(true), None).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+        // A new profile gets a document of its own.
+        fs::remove_file(&path).unwrap();
+        SettingsStore::edit_remote_control_at(path.clone(), Some(true), None).unwrap();
+        assert!(SettingsStore::open_at(path.clone()).remote_control_enabled());
     }
 
     #[test]
