@@ -168,6 +168,7 @@ fn missing_wrong_edition_and_unsafe_grids_disable_only_the_preview() {
     for (key, value) in [
         ("Interval", json!(0)),
         ("ThumbnailCount", json!(0)),
+        ("ThumbnailCount", json!(u32::MAX)),
         ("Width", json!("64")),
         ("Height", json!(0)),
         ("TileWidth", json!(u32::MAX)),

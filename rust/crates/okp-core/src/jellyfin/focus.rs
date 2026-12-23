@@ -97,6 +97,16 @@ pub(super) struct Wanted {
 }
 
 #[cfg_attr(not(feature = "faces"), allow(dead_code))]
+impl Wanted {
+    /// Whether this very stream is still open, not only the same film.
+    pub(super) fn open(&self) -> bool {
+        sources()
+            .values()
+            .any(|source| Arc::ptr_eq(source, &self.source))
+    }
+}
+
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
 pub(super) fn wanted(server: &Arc<Server>) -> Option<Wanted> {
     sources().values().find_map(|source| {
         let version = source.version?;

@@ -203,6 +203,10 @@ pub(super) struct Grid {
     interval: u32,
 }
 
+/// A whole day with a preview every second. The count comes from the server
+/// and decides how many sheets the scene worker asks for.
+const MAX_THUMBNAILS: u32 = 24 * 60 * 60;
+
 impl Grid {
     // Alternate editions may have unrelated timelines. Never substitute
     // the parent item's thumbnails or the first version in the response.
@@ -269,8 +273,8 @@ impl Grid {
         index: u32,
     ) -> impl Iterator<Item = (u32, image::RgbImage)> + 'a {
         let count = self.tile_width * self.tile_height;
-        let first = index * count;
-        (first..self.thumbnail_count.min(first + count)).map(move |frame| {
+        let first = index.saturating_mul(count);
+        (first..self.thumbnail_count.min(first.saturating_add(count))).map(move |frame| {
             let left = (frame % self.tile_width) * self.width;
             let top = (frame / self.tile_width % self.tile_height) * self.height;
             let cell = sheet.crop_imm(left, top, self.width, self.height);
@@ -288,7 +292,7 @@ impl Grid {
             && width * height <= 8 * 1024 * 1024
             && self.width <= 2048
             && self.height <= 2048
-            && self.thumbnail_count > 0
+            && (1..=MAX_THUMBNAILS).contains(&self.thumbnail_count)
             && self.interval > 0
     }
 

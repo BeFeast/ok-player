@@ -313,6 +313,12 @@ final class JellyfinLibrary {
 
     @ObservationIgnored private var scouted: (account: Int, ahead: Bool)?
 
+    /// The rest of the library waits while the player or an album plays.
+    func prepareScenes(during status: Status, plentiful: @autoclosure () -> Bool) {
+        let resting = status != .opening && status != .playing && (musicTrack == nil || musicPaused)
+        prepareScenes(ahead: resting && plentiful())
+    }
+
     /// Let the core work out who is on screen in an open film and, while power
     /// is plentiful, in the rest of the library ahead of time.
     func prepareScenes(ahead: Bool) {

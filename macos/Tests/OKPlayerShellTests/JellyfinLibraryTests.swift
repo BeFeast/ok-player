@@ -902,6 +902,29 @@ extension JellyfinLibraryTests {
         XCTAssertNil(library.selection)
     }
 
+    func testTheLibraryWaitsForAnyPlayback() throws {
+        var asked: [Bool] = []
+        let library = library([], similar: [:]) { request in
+            if request["action"] as? String == "scout" { asked.append(request["library"] as? Bool ?? false) }
+        }
+        library.prepareScenes(during: .idle, plentiful: true)
+        // A local file or an online video, which the core knows nothing about.
+        library.prepareScenes(during: .opening, plentiful: true)
+        library.prepareScenes(during: .playing, plentiful: true)
+        XCTAssertEqual(asked, [true, false])
+        library.prepareScenes(during: .paused, plentiful: true)
+        XCTAssertEqual(asked, [true, false, true])
+        let song = #"{"id":"song","title":"Song","kind":"Audio","folder":false}"#
+        library.musicSession.track = try JSONDecoder().decode(JellyfinNode.self, from: Data(song.utf8))
+        library.prepareScenes(during: .idle, plentiful: true)
+        XCTAssertEqual(asked, [true, false, true, false])
+        library.musicSession.paused = true
+        library.prepareScenes(during: .idle, plentiful: true)
+        XCTAssertEqual(asked, [true, false, true, false, true])
+        library.prepareScenes(during: .idle, plentiful: false)
+        XCTAssertEqual(asked, [true, false, true, false, true, false])
+    }
+
     func testScenesFollowThePowerAndAreNotAskedTwice() {
         var asked: [Bool] = []
         let library = library([], similar: [:]) { request in

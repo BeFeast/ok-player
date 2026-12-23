@@ -43,6 +43,15 @@ impl Engine {
         })
     }
 
+    /// For pictures without faces, where the recognizer never runs.
+    #[cfg(test)]
+    pub(super) fn detector_only() -> Self {
+        Self {
+            detectors: Vec::new(),
+            recognizer: plan(DETECTOR, 32, 32).unwrap(),
+        }
+    }
+
     pub(super) fn faces(&mut self, image: &RgbImage, minimum: f32) -> TractResult<Vec<Face>> {
         let (width, height) = (image.width() as usize, image.height() as usize);
         let size = (width.next_multiple_of(32), height.next_multiple_of(32));

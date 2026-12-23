@@ -65,14 +65,16 @@ extension PlayerApp {
         configureJellyfinSignIn(directory: directory)
     }
 
-    private func prepareScenes() {
+    /// Any playback comes first, also a local file, an online video or music.
+    func prepareScenes() {
         guard !smoke, verification == nil, !shuttingDown else { return }
-        jellyfinLibrary.prepareScenes(ahead: PowerWatch.plentiful)
+        jellyfinLibrary.prepareScenes(during: client?.store.snapshot.status ?? .idle, plentiful: PowerWatch.plentiful)
     }
 
     func updateViewing(_ store: SessionStore, batch: EventBatch) {
         let guest = store.privateSession
         jellyfinLibrary.observePlayback(store.snapshot, privateSession: guest, batch: batch)
+        prepareScenes()
         localCatalog?.setPrivate(guest)
         MainActor.assumeIsolated { self.browser.playlists.syncScope() }
         guard browser.chrome.isPrivate != guest else { return }
