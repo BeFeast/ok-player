@@ -55,7 +55,9 @@ pairing.
 Errors: `{"error":{"code":"unpaired","message":"Pair this phone again."}}`. The
 message is one plain sentence that can be shown as it is. Extra fields such as
 `attempts_left` and `retry_after` sit inside `error`. An id the player does not
-know, or no longer knows, gives 404 `not_found`.
+know, or no longer knows, gives 404 `not_found`. A request that breaks the rules
+above gives 400 `bad_request`, 405 `method`, 411 `length_required` or 413
+`too_large`, and 503 `busy` means too many connections at once.
 
 ## Pairing
 
@@ -67,7 +69,7 @@ know, or no longer knows, gives 404 `not_found`.
 A wrong code gives 403 `wrong_code` with `attempts_left`. After five wrong codes
 or 60 seconds the pairing is gone: 410 `pairing_expired`. While another phone is
 pairing: 409 `pairing_busy`. Three pairings in a row that nobody confirmed lock
-pairing for 60 seconds: 429 `pairing_locked` with `retry_after`.
+pairing for 60 seconds: 429 `pairing_locked` with `retry_after` in seconds.
 
 `POST /v1/pair/cancel` `{"pairing_id":"…"}` → 200 `{}`. The code leaves the
 player's screen and another phone can pair at once. A cancelled pairing still
@@ -101,13 +103,19 @@ player profile.
 ```
 
 `status`: `idle`, `opening`, `playing`, `paused`, `ended`, `error`. `item` is null
-when idle; `message` explains an `error` in one sentence. The phone asks once a
+when idle; `message` explains an `error` in one sentence. It is also set for a
+while when a chosen item could not be opened and something else still plays.
+`revision` grows with every change except the position. `volume` is a whole
+number and, while muted, the level that comes back. `duration` is null when it is
+not known. The phone asks once a
 second while its screen is open and moves the position itself in between.
 
 ## `POST /v1/command`
 
 `{"id":"<uuid>","action":"seek","value":120}` → 200 with the state. A repeated
 `id` is answered without running the action twice, so a lost reply can be retried.
+The player waits up to a second for the action to take effect, so the state in the
+reply usually shows it.
 
 | Action | Value |
 |---|---|
@@ -130,7 +138,7 @@ source needs no new phone app.
  {"id":"…","type":"folder","source":"youtube","role":"subscriptions","title":"Subscriptions"}]}
 ```
 
-An item: `id` (opaque), `type` (`folder` or `video`), `title`, and when known
+An item: `id` (opaque), `type` (`folder` or `video`), `source`, `title`, and when known
 `subtitle`, `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
 `list`, `posters` (2:3) or `videos` (16:9). `next` is a cursor for the following
 page or null. An `artwork` that starts with `/` is read from the player with the

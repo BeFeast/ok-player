@@ -16,6 +16,7 @@ mod matroska;
 mod mp4;
 mod posters;
 mod queue;
+pub(crate) mod remote;
 mod scenes;
 pub use scenes::{local_scene_movie, scene_at};
 #[cfg(feature = "faces")]
@@ -29,7 +30,7 @@ mod subtitle_audio;
 pub(crate) mod subtitle_lookup;
 mod subtitles;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod transport;
 mod trickplay;
 mod viewing;
@@ -302,6 +303,7 @@ pub struct Jellyfin {
     page_focus: Option<focus::FocusLease>,
     page_preview: Option<trickplay::PreviewLease>,
     scout: Option<scout::Scout>,
+    remote: remote::Remote,
 }
 
 impl Jellyfin {
@@ -495,6 +497,7 @@ impl Jellyfin {
                         self.comparison = None;
                         self.catalogue = Catalogue::default();
                         self.libraries = libraries::Libraries::default();
+                        self.remote = remote::Remote::default();
                         self.page_preview = None;
                         self.page_focus = None;
                         self.scout = None;
@@ -906,6 +909,7 @@ impl Jellyfin {
         self.music = direct::Music::default();
         self.catalogue = Catalogue::default();
         self.libraries = libraries::Libraries::default();
+        self.remote = remote::Remote::default();
         if let Session::Ready(server) = &self.session {
             server.stop_streams();
         }

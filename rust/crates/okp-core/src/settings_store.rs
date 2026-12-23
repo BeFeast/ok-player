@@ -887,6 +887,37 @@ impl SettingsStore {
         }
     }
 
+    pub fn remote_control_enabled(&self) -> bool {
+        self.data.remote_control.enabled
+    }
+
+    /// The name the user gave this player for phones.
+    pub fn remote_control_name(&self) -> Option<&str> {
+        self.data
+            .remote_control
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
+    pub fn set_remote_control_enabled(&mut self, enabled: bool) {
+        if self.remote_control_enabled() != enabled {
+            self.data.remote_control.enabled = enabled;
+            self.dirty = true;
+        }
+    }
+
+    /// A blank name goes back to the computer's own.
+    pub fn set_remote_control_name(&mut self, name: &str) {
+        let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+        let name = name.trim();
+        if self.remote_control_name().unwrap_or_default() != name {
+            self.data.remote_control.name = (!name.is_empty()).then(|| name.to_owned());
+            self.dirty = true;
+        }
+    }
+
     pub fn save(&mut self) -> io::Result<()> {
         if !self.dirty {
             return Ok(());
@@ -1882,6 +1913,31 @@ mod tests {
             data: Settings::default(),
             dirty: false,
         }
+    }
+
+    #[test]
+    fn remote_control_is_off_until_chosen_and_leaves_a_default_document_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let mut store = SettingsStore::open_at(path.clone());
+        assert!(!store.remote_control_enabled());
+        assert_eq!(store.remote_control_name(), None);
+        store.set_volume(50.0);
+        store.save().unwrap();
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("remote_control")
+        );
+
+        store.set_remote_control_enabled(true);
+        store.set_remote_control_name("  Living\u{7} room ");
+        store.save().unwrap();
+        let mut store = SettingsStore::open_at(path);
+        assert!(store.remote_control_enabled());
+        assert_eq!(store.remote_control_name(), Some("Living room"));
+        store.set_remote_control_name(" ");
+        assert_eq!(store.remote_control_name(), None);
     }
 
     #[test]

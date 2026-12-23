@@ -738,6 +738,12 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         Rc::clone(&status_toast),
         mpris_commands,
     );
+    crate::remote_control::connect(
+        &window,
+        &state,
+        &status_toast,
+        Arc::clone(&mpris_controller.snapshot),
+    );
     connect_progress_persistence(app, &window, Rc::clone(&state), Rc::clone(&launch_delivery));
     // Visual smoke hook: render the Chapters/Up Next side panel with representative
     // fixture rows so its layout can be screenshot-tested without loaded media.

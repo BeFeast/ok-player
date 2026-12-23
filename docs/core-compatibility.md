@@ -533,6 +533,10 @@ cover the Windows reader/writer and legacy-settings upgrade.
 - **`integration.restore_uri_scheme_default` is Linux-only.** It remembers that turning
   `ok-player://` link handling back on should make OK Player the scheme's default handler again
   (#850). It is absent unless set, and a migrated Windows document leaves it absent.
+- **`remote_control` is read by Linux so far.** `enabled` (absent means off) and `name` (absent
+  means the computer's own name) belong to the server for paired phones
+  (`docs/remote-protocol.md`). Paired phones are not settings: they live beside the document in
+  `remote/phones.json`, which only its owner can read.
 
 ### Video adjustment parity ledger
 

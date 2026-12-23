@@ -364,6 +364,47 @@ struct Model {
     chosen_views: HashMap<String, LibraryView>,
 }
 
+/// Where a film starts. The server's own resume point wins over the listed one.
+#[derive(Clone, Copy)]
+pub(crate) enum VideoStart {
+    Resume(f64),
+    Beginning,
+}
+
+/// A play that a phone asked for: it can be called off before the server
+/// answers, and the phone hears why nothing opened.
+pub(crate) struct PhonePlay {
+    wanted: Box<dyn Fn() -> bool>,
+    failed: Box<dyn Fn(&str)>,
+    settled: Cell<bool>,
+}
+
+impl PhonePlay {
+    pub(crate) fn new(
+        wanted: impl Fn() -> bool + 'static,
+        failed: impl Fn(&str) + 'static,
+    ) -> Self {
+        Self {
+            wanted: Box::new(wanted),
+            failed: Box::new(failed),
+            settled: Cell::new(false),
+        }
+    }
+
+    fn fail(&self, message: &str) {
+        if !self.settled.replace(true) {
+            (self.failed)(message);
+        }
+    }
+}
+
+/// An expired sign-in or a new account drops the reply unheard.
+impl Drop for PhonePlay {
+    fn drop(&mut self) {
+        self.fail("Sign in to Jellyfin on the player.");
+    }
+}
+
 pub(crate) struct LibrarySurface {
     pub(crate) page: gtk::Box,
     state: Rc<RefCell<PlayerState>>,
@@ -1104,6 +1145,16 @@ impl LibrarySurface {
     pub(crate) fn play_home_movie(&self, id: String, resume_at: f64) {
         self.show_toast("Opening from Jellyfin…");
         self.play_video_with_resume(id, None, resume_at);
+    }
+
+    /// The session client, which the server for phones browses as well.
+    pub(crate) fn client(&self) -> Arc<Mutex<Jellyfin>> {
+        Arc::clone(&self.client.borrow())
+    }
+
+    /// Play what a paired phone chose, the way a click here would.
+    pub(crate) fn play_for_phone(&self, id: String, start: VideoStart, phone: PhonePlay) {
+        self.open_video(id, None, start, Some(phone));
     }
 
     /// Quietly restore a saved sign-in on startup so Home's `Movies ›` shelf and Overview are
@@ -2688,38 +2739,60 @@ impl LibrarySurface {
     }
 
     fn play_video_with_resume(&self, id: String, version: Option<String>, resume_at: f64) {
+        self.open_video(id, version, VideoStart::Resume(resume_at), None);
+    }
+
+    fn open_video(
+        &self,
+        id: String,
+        version: Option<String>,
+        start: VideoStart,
+        phone: Option<PhonePlay>,
+    ) {
         let mut request = json!({"action":"play","id":id});
         if let Some(version) = &version {
             request["version"] = Value::String(version.clone());
         }
         self.show_toast("Opening…");
         self.send(request, move |me, reply| {
+            if phone.as_ref().is_some_and(|phone| !(phone.wanted)()) {
+                return;
+            }
+            let failed = |message: &str| {
+                me.set_notice(Some(message));
+                me.show_toast(message);
+                if let Some(phone) = &phone {
+                    phone.fail(message);
+                }
+            };
             if let Some(error) = reply["error"].as_str() {
-                me.set_notice(Some(error));
-                me.show_toast(error);
+                failed(error);
                 return;
             }
             // Several editions: Direct Play the first one the server lists.
             if version.is_none()
                 && let Some(first) = reply["versions"][0]["id"].as_str()
             {
-                me.play_video_with_resume(id.clone(), Some(first.to_owned()), resume_at);
+                me.open_video(id.clone(), Some(first.to_owned()), start, phone);
                 return;
             }
-            let pos = reply["position"]
-                .as_f64()
-                .or_else(|| reply["resumeAt"].as_f64())
-                .filter(|p| p.is_finite() && *p > 0.0)
-                .unwrap_or(resume_at);
+            let pos = match start {
+                VideoStart::Beginning => 0.0,
+                VideoStart::Resume(resume_at) => reply["position"]
+                    .as_f64()
+                    .or_else(|| reply["resumeAt"].as_f64())
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .unwrap_or(resume_at),
+            };
             match reply["stream"].as_str() {
                 Some(stream) => {
-                    let _ = me.start_at(MediaLane::Video, stream, pos);
+                    if !me.start_at(MediaLane::Video, stream, pos) {
+                        failed("OK Player could not start this Jellyfin stream.");
+                    } else if let Some(phone) = &phone {
+                        phone.settled.set(true);
+                    }
                 }
-                None => {
-                    let message = "Could not open the original file from Jellyfin.";
-                    me.set_notice(Some(message));
-                    me.show_toast(message);
-                }
+                None => failed("Could not open the original file from Jellyfin."),
             }
         });
     }

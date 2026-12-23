@@ -73,6 +73,17 @@ pub(super) struct Page {
     sort: Option<Sort>,
 }
 
+/// The visible roots as entries, in server order.
+pub(super) fn root_entries(visibility: &Visibility) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    visibility
+        .roots()
+        .iter()
+        .filter(|row| id(row).is_some_and(|root| seen.insert(root)))
+        .filter_map(|row| entry(row, true))
+        .collect()
+}
+
 fn id(row: &Value) -> Option<Uuid> {
     Uuid::parse_str(row["Id"].as_str()?)
         .ok()
@@ -225,6 +236,27 @@ impl Libraries {
             roots.push(node);
         }
         Value::Array(roots)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.folders.is_empty()
+    }
+
+    /// A page request for a phone, which repeats a page after a lost reply and
+    /// can share a folder with another phone. It always uses one order per
+    /// folder, so any offset continues the same list. Only an issued folder
+    /// gets one.
+    pub(super) fn continue_at(&mut self, root: Uuid, parent: Uuid, offset: u32) -> Option<Page> {
+        let folder = self.folders.get_mut(&(root, parent))?;
+        let sort = (!folder.ordered).then_some(Sort::Title);
+        folder.next = Some((offset, false, sort));
+        Some(Page {
+            root,
+            parent,
+            offset,
+            music: false,
+            sort,
+        })
     }
 
     pub(super) fn children(
