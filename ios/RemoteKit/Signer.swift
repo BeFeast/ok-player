@@ -2,7 +2,8 @@ import CryptoKit
 import Foundation
 
 /// Signs requests with the phone's token, so the token itself is never sent.
-/// Any device can announce a player's id; a signature is of no use to it.
+/// Any device can announce a player's id. It learns no token from a signature, but it chooses the time the
+/// phone signs, so it can keep that one request and use it once later (docs/remote-protocol.md).
 final class Signer: @unchecked Sendable {
     private let phone: String
     private let player: String
@@ -11,7 +12,8 @@ final class Signer: @unchecked Sendable {
     private let lock = NSLock()
     private var session: PlayerInfo.Session
 
-    /// `clock` must run while the phone sleeps, because the player's clock does.
+    /// `clock` runs while the phone sleeps. The player's stands still while its computer sleeps; it then calls the
+    /// signature stale and the phone asks for the time again.
     init(phone: String, token: String, player: PlayerInfo,
          clock: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) throws {
         guard let session = player.session else { throw RemoteProblem.updateNeeded(player.name) }

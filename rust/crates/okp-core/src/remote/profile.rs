@@ -317,7 +317,13 @@ mod tests {
             Err(ProfileError::InUse)
         ));
         drop(first);
-        assert!(RemoteProfile::open(root.path()).is_ok());
+        // A process that another test starts just now holds a copy of the lock until
+        // it runs its own program.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while RemoteProfile::open(root.path()).is_err() {
+            assert!(std::time::Instant::now() < end, "the lock was not released");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

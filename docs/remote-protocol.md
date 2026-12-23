@@ -19,8 +19,10 @@ time, and a client ignores the ones it does not know.
   reply. So is a connection that came in on an address the player does not
   offer to phones, for example an office VPN. The address decides who may knock,
   never who is trusted.
-- Devices that have not shown a token get four connections each and sixteen
-  together, so that they cannot keep a paired phone out.
+- An address from which no paired phone has signed a request since the server
+  started gets four connections, and all such addresses together sixteen. When
+  the sixteen are taken, a new address gets the place of the one that has been
+  silent longest, so silent devices cannot keep out a paired phone that has moved.
 - Default port: 44650/tcp on IPv4. If it is taken, the system picks a free one.
   The phone always uses the advertised or last reported port.
 
@@ -57,10 +59,22 @@ it, and a token if it records the pairing itself. An overlay network encrypts it
 `fingerprint` in `info` is reserved for the TLS key a later version pins during
 pairing.
 
+The player does not prove to the phone that it is the real one either. A device
+on the same network that poses as the player can
+
+- make the phone offer to pair again. If the person then types the code from the
+  real player, that device gets full access until the phone is removed in Settings;
+- give the phone a wrong time, for example an hour ahead. The one action the phone
+  signs for it can then be used once later, unless the server has restarted since.
+
+So turn Remote control on only in a network you trust, and do not type a code when
+the phone asks for one without a reason.
+
 ### Signed requests
 
 A device can announce a player's `id`, so the phone never sends its token to
-whoever answers. It signs each request instead:
+whoever answers. It signs each request instead, which protects the token and
+limits what is signed to one use. The limits above remain:
 
 `Authorization: OKPlayer <client_id>.<session>.<at>.<nonce>.<mac>`
 
@@ -105,8 +119,10 @@ player's screen and another phone can pair at once. A cancelled pairing still
 counts as one that nobody confirmed.
 
 The token is 256 random bits, one per phone. The player stores only its SHA-256
-with the phone's name, and the user can remove a phone in Settings.
-`POST /v1/unpair` with the token → 200 `{}` removes the calling phone.
+with the phone's name, in `phones.json`, which only the user can read. That digest
+is the signing key: whoever reads the file can act as the phone. The user can
+remove a phone in Settings. `POST /v1/unpair`, signed → 200 `{}` removes the
+calling phone.
 
 ## `GET /v1/info`
 
@@ -119,8 +135,8 @@ with the phone's name, and the user can remove a phone in Settings.
               {"host":"100.64.0.10","port":44650,"kind":"overlay"}]}
 ```
 
-Without a token, or with one the player does not know, the reply is still 200 with
-`"paired":false`. `addresses` is present only for a paired phone. `id` is random, made once per
+Without a signature, or with one of a phone the player does not know, the reply is
+still 200 with `"paired":false`. `addresses` is present only for a paired phone. `id` is random, made once per
 player profile.
 
 ## `GET /v1/state`
@@ -176,8 +192,8 @@ An item: `id` (opaque), `type` (`folder` or `video`), `source`, `title`, and whe
 `subtitle`, `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
 `list`, `posters` (2:3) or `videos` (16:9). `next` is a cursor for the following
 page or null; only cursors the player gave out are accepted for account feeds.
-An `artwork` that starts with `/` is read from the player with the
-token. One that starts with `https://` is a public picture the phone loads itself.
+An `artwork` that starts with `/` is read from the player with a
+signed request. One that starts with `https://` is a public picture the phone loads itself.
 
 A source that needs a sign-in on the player still has its folder; opening it
 gives 503 `unavailable` with a sentence that says what to do on the player.
