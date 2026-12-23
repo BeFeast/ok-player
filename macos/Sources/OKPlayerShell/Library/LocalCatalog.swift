@@ -495,9 +495,12 @@ final class LocalCatalog {
             reloadVisiblePreviews(cacheCleared: removed)
             partial = reply.partial == true
             loaded = true
-            // The same file may only have changed its state.
-            if let selection, !rows.contains(selection) {
-                if let row = rows.first(where: { $0.path == selection.path }) { self.selection = row } else { select(nil) }
+            // A disk that went away or came back keeps the open card. Any other
+            // change closes it, so a revoked description never stays on screen.
+            if var kept = selection, !rows.contains(kept) {
+                let row = rows.first { $0.path == kept.path }
+                kept.available = row?.available
+                if kept == row { selection = row } else { select(nil) }
             }
             for root in roots where root.pending == true {
                 whenSettled(root.path) { [weak self] in
