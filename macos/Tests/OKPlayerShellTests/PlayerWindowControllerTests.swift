@@ -518,6 +518,18 @@ final class PlayerWindowControllerTests: XCTestCase {
         }
     }
 
+    func testTrafficLightsStayInTheRowWhenTheTitleChanges() throws {
+        controller.presentationChanged()
+        for title in ["A film", "Another film"] {
+            window.title = title
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            for light in controller.trafficLights {
+                let center = light.convert(NSPoint(x: light.bounds.midX, y: light.bounds.midY), to: nil)
+                XCTAssertEqual(window.frame.height - center.y, BrowserToolbar.height / 2, accuracy: 1)
+            }
+        }
+    }
+
     func testControlClickOnThePictureAsksForItsMenu() throws {
         final class Page: NSView {
             var menus = 0

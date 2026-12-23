@@ -760,9 +760,11 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         titleChrome.needsLayout = true
     }
 
-    /// Hiding or showing the lights makes AppKit lay out its title bar again,
-    /// partly on the next turn of the run loop.
-    private func settleTrafficLights() {
+    /// A change of the title, or of a light's opacity or visibility, makes AppKit
+    /// lay out its title bar again. It ignores a move of the button it is placing
+    /// at that moment, so the lights return to the row on the next turn.
+    @objc private func closeButtonMoved() {
+        guard !placingLights else { return }
         placeTrafficLights()
         DispatchQueue.main.async { [weak self] in self?.placeTrafficLights() }
     }
@@ -776,7 +778,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         watchedClose = close
         guard let close else { return }
         close.postsFrameChangedNotifications = true
-        center.addObserver(self, selector: #selector(placeTrafficLights), name: NSView.frameDidChangeNotification, object: close)
+        center.addObserver(self, selector: #selector(closeButtonMoved), name: NSView.frameDidChangeNotification, object: close)
     }
 
     /// The free space of the top row stands in for the title bar.
@@ -836,11 +838,11 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
                 view.alphaValue = show ? 1 : 0
                 view.isHidden = !show
             }
-            settleTrafficLights()
+            placeTrafficLights()
             setSubtitleTitleVisible(showTitle)
             return
         }
-        settleTrafficLights()
+        placeTrafficLights()
         if showTitle { setSubtitleTitleVisible(true) }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.18
@@ -848,7 +850,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         }, completionHandler: { [weak self] in
             guard let self, self.chromeChanges == change else { return }
             for (view, show) in views where !show { view.isHidden = true }
-            self.settleTrafficLights()
+            self.placeTrafficLights()
             if !showTitle { self.setSubtitleTitleVisible(false) }
         })
     }
