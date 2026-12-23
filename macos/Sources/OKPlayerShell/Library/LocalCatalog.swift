@@ -320,7 +320,7 @@ final class LocalCatalog {
     /// Project the current session's exact local paths. A similarly named
     /// edition, remote entry or previous profile cannot supply a position.
     func refreshHistory() {
-        let items = items + links.items.filter { !items.contains($0) }
+        let items = self.items + links.items.filter { !self.items.contains($0) }
         guard !privateSession, !items.isEmpty else {
             marks = [:]
             return

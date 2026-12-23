@@ -163,7 +163,7 @@ final class LinkedFolders {
             return
         }
         change(link) { if $0.state != .ready { $0.state = .checking } }
-        let (mounts, recorded, resolve) = (mounts, recorded, resolve)
+        let (mounts, recorded, resolve) = (self.mounts, self.recorded, self.resolve)
         queue.async { [weak self] in
             if asked { Thread.sleep(forTimeInterval: 0.5) }
             let written = recorded(link)
