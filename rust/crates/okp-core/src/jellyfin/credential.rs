@@ -28,8 +28,10 @@ fn id(value: &Value) -> Option<Uuid> {
 
 fn secure_origin(url: &str) -> bool {
     // Unit tests route the HTTP fixture through an ephemeral loopback port.
-    // All library consumers, including debug builds, require HTTPS.
-    url.starts_with("https://") || (cfg!(test) && url.starts_with("http://127.0.0.1:"))
+    // All library consumers, including debug builds, require HTTPS. The feature is for a
+    // synthetic server in a check and is in no shipped build.
+    url.starts_with("https://")
+        || (cfg!(any(test, feature = "loopback-fixtures")) && url.starts_with("http://127.0.0.1:"))
 }
 
 impl Credential {

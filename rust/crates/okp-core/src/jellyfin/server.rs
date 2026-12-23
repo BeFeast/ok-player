@@ -209,6 +209,8 @@ impl Server {
     fn client_header(device_id: Uuid) -> Result<HeaderValue, Failure> {
         let device = if cfg!(target_os = "tvos") {
             "Apple TV"
+        } else if cfg!(target_os = "android") {
+            "Android TV"
         } else {
             "Desktop"
         };
