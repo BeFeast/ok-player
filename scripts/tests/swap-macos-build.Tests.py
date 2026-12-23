@@ -5,6 +5,7 @@ Real folders, a pretended Mac. A bundle is a directory with an Info.plist and an
 """
 import importlib.util
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -570,11 +571,37 @@ class Failure(SwapCase):
 
 
 class RealMac(unittest.TestCase):
+    """The reading of `ps`, with a pretended answer. This process stands for one that is alive."""
+
+    def setUp(self):
+        self.mac, self.me, self.paths, self.waits = swap.Mac(), os.getpid(), {}, []
+        self.listing = f"  1 launchd\n{self.me} ok-player\n"
+        self.mac.run = lambda *args, **options: swap.subprocess.CompletedProcess(args, 0, self.listing, "")
+        self.mac.executable = self.paths.get
+        self.mac.sleep = self.waits.append
+
+    def processes(self):
+        return self.mac.processes(Path("/Applications/OK Player.app"))
+
+    def test_only_processes_of_this_bundle_count(self):
+        self.paths[self.me] = "/Applications/OK Player.app/Contents/MacOS/ok-player"
+        self.assertEqual(self.processes(), [self.me])
+        self.paths[self.me] = "/Applications/OK Player.app copy/Contents/MacOS/ok-player"
+        self.assertEqual(self.processes(), [])
+
     def test_an_empty_process_list_is_an_error(self):
-        mac = swap.Mac()
-        mac.run = lambda *args, **options: swap.subprocess.CompletedProcess(args, 0, "", "")
+        self.listing = ""
         with self.assertRaises(swap.SwapError):
-            mac.processes(Path("/Applications/OK Player.app"))
+            self.processes()
+
+    def test_a_player_whose_file_stays_unreadable_is_an_error(self):
+        with self.assertRaises(swap.SwapError):
+            self.processes()
+        self.assertEqual(self.waits, [0.5])
+
+    def test_a_player_that_is_just_quitting_gets_a_second_look(self):
+        self.mac.sleep = lambda seconds: setattr(self, "listing", "  1 launchd\n")
+        self.assertEqual(self.processes(), [])
 
 
 class Report(SwapCase):

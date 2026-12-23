@@ -112,7 +112,16 @@ class Mac:
 
     def processes(self, app):
         """PIDs of every process whose executable is inside the bundle."""
-        found, inside = [], os.path.realpath(app) + "/"
+        found, unreadable = self.list_processes(app)
+        if unreadable:                           # a player that is just quitting looks like this for a moment
+            self.sleep(0.5)
+            found, unreadable = self.list_processes(app)
+        if unreadable:
+            raise SwapError(f"process {unreadable[0]} may be the player, its file cannot be read")
+        return found
+
+    def list_processes(self, app):
+        found, unreadable, inside = [], [], os.path.realpath(app) + "/"
         listing = self.run("ps", "-axo", "pid=,ucomm=", check=True).stdout
         if not listing.strip():
             raise SwapError("ps printed nothing")
@@ -124,10 +133,10 @@ class Mac:
                     os.kill(int(pid), 0)
                 except ProcessLookupError:
                     continue
-                raise SwapError(f"process {pid} may be the player, its file cannot be read")
-            if path and path.startswith(inside):
+                unreadable.append(int(pid))
+            elif path and path.startswith(inside):
                 found.append(int(pid))
-        return found
+        return found, unreadable
 
     def runs(self, pid, executable):
         return self.executable(pid) == os.path.realpath(executable)
@@ -167,13 +176,11 @@ class Mac:
         on = [name for name, value in enabled.items() if value is not False]
         if on:
             return "media is open (" + ", ".join(on) + ")"
-        # With a film in the corner player those items are off, so look at the decoder and the windows too.
-        services = self.run("launchctl", "print", f"pid/{pid}")
-        if services.returncode or "videodecoder" in services.stdout:
-            return "a video decoder is loaded, or cannot be ruled out"
+        # With a film in the corner player those items are off, but its buttons are in the window. The video
+        # decoder service is no sign: every process lists it, and it outlives the film.
         windows = attribute(app, "AXWindows")
         if not windows:
-            return "no window can be read"
+            return "no window can be read; it was started in the background, or is on another desktop"
         queue, seen = [(window, 0) for window in windows], 0
         while queue:
             element, depth = queue.pop()
