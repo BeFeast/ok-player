@@ -28,6 +28,18 @@ internal static class Utf8Text
         }
     }
 
+    /// <summary><see cref="Encode"/> for a directory the core keeps files in. A relative one would depend on
+    /// the working directory.</summary>
+    public static byte[] EncodeAbsolutePath(string path, string parameter)
+    {
+        var text = Encode(path, parameter);
+        return Path.IsPathFullyQualified(path) ? text
+            : throw new ArgumentException("The path is not absolute.", parameter);
+    }
+
+    /// <exception cref="EncoderFallbackException">The text has a lone surrogate.</exception>
+    public static void RequireUnicode(string text) => Strict.GetByteCount(text);
+
     public static string Decode(ReadOnlySpan<byte> bytes)
     {
         try

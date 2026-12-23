@@ -48,6 +48,7 @@ public sealed partial class MainWindow : Window
         Player.FitToVideoRequested += (_, size) => FitToVideo(size.Width, size.Height);
         Player.AlwaysOnTopRequested += (_, on) => SetAlwaysOnTop(on);
         Player.SettingsRequested += (_, _) => OpenSettings();
+        Player.ScribeSettingsRequested += (_, _) => OpenSettings("Integration");
         Player.SavePlaylistRequested += (_, content) => SavePlaylist(content);
         // Drag the window by the video / welcome backdrop, like the title bar. handledEventsToo=true so the
         // ScrollViewer's own move handling can't swallow the drag.
@@ -118,12 +119,16 @@ public sealed partial class MainWindow : Window
 
     private SettingsWindow? _settingsWindow;
 
-    private void OpenSettings()
+    private void OpenSettings(string? panel = null)
     {
         if (_settingsWindow is null)
         {
-            _settingsWindow = new SettingsWindow();
+            _settingsWindow = new SettingsWindow(panel);
             _settingsWindow.Closed += (_, _) => _settingsWindow = null; // single instance; clear on close
+        }
+        else if (panel is not null)
+        {
+            _settingsWindow.SelectPanel(panel);
         }
         _settingsWindow.Activate();
     }

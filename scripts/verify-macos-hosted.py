@@ -107,8 +107,9 @@ def main():
     if args.sha is not None and not FULL_SHA.fullmatch(args.sha):
         parser.error("--sha must be a full 40-character Forgejo SHA")
     try:
-        sha = args.sha or git("ls-remote", FORGEJO, "refs/heads/main").split()[0]
-        git("fetch", "--no-tags", "--no-write-fetch-head", FORGEJO, sha)
+        main_sha = git("ls-remote", FORGEJO, "refs/heads/main").split()[0]
+        sha = args.sha or main_sha
+        git("fetch", "--no-tags", "--no-write-fetch-head", FORGEJO, sha, main_sha)
         # The packaged-app protocol is carried by the tested commit.
         git("cat-file", "-e", f"{sha}:macos/verification/{args.scenario}.json")
     except (OSError, subprocess.SubprocessError, ValueError, IndexError) as error:
@@ -129,7 +130,7 @@ def main():
     ref = f"mac-ci/verify/{args.scenario}/{tag}{uuid.uuid4().hex}"
     run = subprocess.run([
         sys.executable, str(ROOT / "scripts/mac-ci-bridge.py"), "run",
-        "--sha", sha, "--ref", ref, "--repo", str(ROOT), "--github-repo", GITHUB,
+        "--sha", sha, "--main", main_sha, "--ref", ref, "--repo", str(ROOT), "--github-repo", GITHUB,
         "--download-dir", str(output), "--summary", str(output / "hosted-run.md"),
     ], env={**env, "PYTHONUNBUFFERED": "1"})
     verdict = output / "verify/result.json"

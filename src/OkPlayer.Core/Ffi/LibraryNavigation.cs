@@ -1,4 +1,3 @@
-using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace OkPlayer.Core.Ffi;
@@ -26,22 +25,14 @@ public sealed record LibraryNavigation(
         ArgumentNullException.ThrowIfNull(query);
         OkpCore.EnsureLoaded();
 
-        var request = JsonSerializer.Serialize(
+        var request = CoreJson.Encode(
             new LibraryNavigationRequest(libraries, favorites, query, toggle),
-            LibraryNavigationJson.Default.LibraryNavigationRequest);
-        fixed (byte* json = Utf8Text.Encode(request, nameof(libraries)))
+            LibraryNavigationJson.Default.LibraryNavigationRequest, nameof(libraries));
+        fixed (byte* json = request)
         {
             using var reply = NativeMethods.okp_library_navigation(json);
-            if (reply.IsInvalid)
-                return null;
-            try
-            {
-                return JsonSerializer.Deserialize(reply.Read(), LibraryNavigationJson.Default.LibraryNavigation);
-            }
-            catch (JsonException e)
-            {
-                throw new OkpCoreException(OkpCoreFailure.InvalidResponse, "The shared core returned unreadable JSON.", e);
-            }
+            return reply.IsInvalid ? null
+                : CoreJson.Decode(reply.Read(), LibraryNavigationJson.Default.LibraryNavigation);
         }
     }
 }
@@ -49,7 +40,12 @@ public sealed record LibraryNavigation(
 internal sealed record LibraryNavigationRequest(
     IReadOnlyList<LibraryEntry> Libraries, IReadOnlyList<string> Favorites, string Query, string? Toggle);
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    GenerationMode = JsonSourceGenerationMode.Metadata,
+    RespectNullableAnnotations = true,
+    RespectRequiredConstructorParameters = true,
+    Converters = [typeof(StrictStringConverter)])]
 [JsonSerializable(typeof(LibraryNavigationRequest))]
 [JsonSerializable(typeof(LibraryNavigation))]
 internal sealed partial class LibraryNavigationJson : JsonSerializerContext;

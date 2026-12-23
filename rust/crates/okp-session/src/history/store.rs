@@ -1044,6 +1044,14 @@ fn unix_now() -> i64 {
         .unwrap_or_default()
 }
 
+/// A history path that no system can create: its parent is a file, this test binary.
+#[cfg(test)]
+pub(super) fn unwritable_path() -> PathBuf {
+    std::env::current_exe()
+        .expect("the test binary has a path")
+        .join("history.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,15 +1065,10 @@ mod tests {
         HistoryStore::in_memory()
     }
 
-    /// A store whose path cannot be written: `/dev/null` exists but is not a directory,
-    /// so `create_dir_all` on the parent fails and every `save()` errors deterministically
+    /// A store whose path cannot be written, so every `save()` errors deterministically
     /// without touching the real filesystem.
     fn unwritable_store() -> HistoryStore {
-        HistoryStore::with_data(
-            Some(PathBuf::from("/dev/null/history.json")),
-            History::default(),
-            unix_now,
-        )
+        HistoryStore::with_data(Some(super::unwritable_path()), History::default(), unix_now)
     }
 
     fn record(

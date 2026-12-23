@@ -1559,7 +1559,10 @@ fn a_history_file_written_by_the_linux_build_loads_and_keeps_its_fields() {
 
     let root = unique_temp_dir("okp-session-history-linux-file");
     let media = root.path().join("Videos");
-    let episode = media.join("Severance/Season 02/Severance S02E03.mkv");
+    // JSON takes `/` as it is, and Windows accepts it as a separator.
+    let media_root = media.to_string_lossy().replace('\\', "/");
+    let episode_key = format!("{media_root}/Severance/Season 02/Severance S02E03.mkv");
+    let episode = PathBuf::from(&episode_key);
     fs::create_dir_all(episode.parent().expect("episode folder")).expect("media folders");
     for path in [
         episode.clone(),
@@ -1570,13 +1573,11 @@ fn a_history_file_written_by_the_linux_build_loads_and_keeps_its_fields() {
     }
     let data = root.path().join("data");
     fs::create_dir_all(&data).expect("data directory");
-    let media_root = media.to_string_lossy().into_owned();
     fs::write(
         history_path(&data),
         fixture.replace("/home/example/Videos", &media_root),
     )
     .expect("history fixture");
-    let episode_key = episode.to_string_lossy().into_owned();
 
     let harness = Harness::new(&data);
     let (_, sections) = harness.page("", 0);

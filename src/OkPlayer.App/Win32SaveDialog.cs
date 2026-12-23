@@ -42,15 +42,15 @@ internal static class Win32SaveDialog
         finally { if (dlg is not null) Marshal.ReleaseComObject(dlg); }
     }
 
-    private const uint SIGDN_FILESYSPATH = 0x80058000;
+    internal const uint SIGDN_FILESYSPATH = 0x80058000;
     private const uint FOS_OVERWRITEPROMPT = 0x2;
-    private const int ERROR_CANCELLED = unchecked((int)0x800704C7);
+    internal const int ERROR_CANCELLED = unchecked((int)0x800704C7);
 
     [ComImport, Guid("C0B4E2F3-BA21-4773-8DBA-335EC946EB8B")]
     private class FileSaveDialogRcw { }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct COMDLG_FILTERSPEC
+    internal struct COMDLG_FILTERSPEC
     {
         public string pszName;
         public string pszSpec;
@@ -96,7 +96,7 @@ internal static class Win32SaveDialog
     }
 
     [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IShellItem
+    internal interface IShellItem
     {
         void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
         void GetParent(out IShellItem ppsi);

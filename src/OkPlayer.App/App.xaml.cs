@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
 using OkPlayer.App.Services;
 using OkPlayer.Core;
+using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.App;
 
@@ -127,6 +128,9 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         Log.Step("App.OnLaunched: start");
+        // Load the shared Rust core (okp_ffi.dll) and record whether it is usable. Nothing in the app calls it yet
+        // and a dev build may come without it, so a failure is only logged. Off the UI thread (disk I/O).
+        System.Threading.Tasks.Task.Run(LogSharedCore);
         // Point the render layer's diagnostic sinks at the file logger BEFORE the video panel is created, so a
         // hang inside GL/D3D/libmpv init (which throws nothing) is still pinned to its last breadcrumb, and
         // mpv's own warnings land in the same file.
@@ -176,6 +180,19 @@ public partial class App : Application
             }
             catch (Exception ex) { Log.Warn("file associations: refresh failed: " + ex.Message); }
         });
+    }
+
+    private static void LogSharedCore()
+    {
+        try
+        {
+            if (OkpCore.TryLoad(out var failure))
+                Log.Info($"shared core: {OkpCore.LibraryFileName} loaded, ABI version {OkpCore.ExpectedAbiVersion}");
+            else
+                Log.Warn($"shared core: not used, {failure.Failure}: {failure.Message}"
+                    + (failure.InnerException is { } cause ? $" ({cause.Message})" : ""));
+        }
+        catch (Exception ex) { Log.Exception("shared core", ex); }
     }
 
     /// <summary>A file/URL passed on the command line (Explorer "Open with", a file association, or a

@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media;
 using OkPlayer.App.Services;
+using OkPlayer.Core;
 
 namespace OkPlayer.App.ViewModels;
 
@@ -26,10 +27,26 @@ public sealed partial class HistoryRow : ObservableObject
     [ObservableProperty] private ImageSource? _poster;
     [ObservableProperty] private bool _hovered;       // pointer-over: reveals row bg + the ⋮ button
 
+    public bool AllowFind { get; init; } // off in a private session, which must not write down a new place
+
+    /// <summary>What the last look at the disk found; null (treated as present) until it has answered.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(FinishedVisibility), nameof(ProgressVisibility), nameof(BarelyVisibility),
+        nameof(UnavailableVisibility), nameof(UnavailableLabel), nameof(FindVisibility), nameof(LeadOpacity))]
+    private FileAvailability? _availability;
+
+    public bool IsMissing => Availability == FileAvailability.Missing;
+    public bool IsAvailable => Availability is null or FileAvailability.Present;
+    public string UnavailableLabel => IsMissing ? "Missing" : "Offline";
+    public Visibility UnavailableVisibility => Vis(!IsAvailable);
+    public Visibility FindVisibility => Vis(IsMissing && AllowFind);
+    public double LeadOpacity => IsAvailable ? 1.0 : 0.6;
+    public string FindName => "Find " + Title; // for screen readers: every row has the same button
+
     public bool IsFinished => StateKind == HistoryStateKind.Finished;
-    public Visibility FinishedVisibility => Vis(IsFinished);
-    public Visibility ProgressVisibility => Vis(StateKind == HistoryStateKind.Progress);
-    public Visibility BarelyVisibility => Vis(StateKind == HistoryStateKind.Barely);
+    public Visibility FinishedVisibility => Vis(IsAvailable && IsFinished);
+    public Visibility ProgressVisibility => Vis(IsAvailable && StateKind == HistoryStateKind.Progress);
+    public Visibility BarelyVisibility => Vis(IsAvailable && StateKind == HistoryStateKind.Barely);
     public Visibility FillVisibility => Vis(!IsFinished);
     // Finished thumbnails read as "done" — dimmed; in-progress ones stay full strength.
     public double ThumbOpacity => IsFinished ? 0.5 : 1.0;

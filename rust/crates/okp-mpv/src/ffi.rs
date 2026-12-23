@@ -162,6 +162,10 @@ pub const MPV_FORMAT_BYTE_ARRAY: c_int = 9;
 pub const GL_FRAMEBUFFER_BINDING: c_uint = 0x8CA6;
 pub const GL_VIEWPORT: c_uint = 0x0BA2;
 
+// Windows has no libmpv SDK or pkg-config file to link against. The import table
+// is generated here, so the build needs no import library; `libmpv-2.dll` must sit
+// next to the application at run time. Other systems link in build.rs.
+#[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
 unsafe extern "C" {
     pub fn mpv_error_string(error: c_int) -> *const c_char;
     pub fn mpv_create() -> *mut mpv_handle;
@@ -254,14 +258,30 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn mpv_render_context_report_swap(ctx: *mut mpv_render_context);
     pub fn mpv_render_context_free(ctx: *mut mpv_render_context);
+}
 
-    #[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
+unsafe extern "C" {
     pub fn eglGetProcAddress(name: *const c_char) -> *mut c_void;
-    #[cfg(not(target_os = "macos"))]
     pub fn glXGetProcAddressARB(name: *const u8) -> *mut c_void;
+}
+
+#[cfg_attr(windows, link(name = "opengl32"))]
+unsafe extern "system" {
     pub fn glGetIntegerv(pname: c_uint, data: *mut c_int);
     pub fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
     pub fn glGetString(name: c_uint) -> *const u8;
+    #[cfg(windows)]
+    pub fn wglGetProcAddress(name: *const c_char) -> *mut c_void;
 }
 
 pub const GL_RENDERER: c_uint = 0x1F01;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+    pub fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub fn QueryPerformanceCounter(count: *mut i64) -> c_int;
+    pub fn QueryPerformanceFrequency(frequency: *mut i64) -> c_int;
+}

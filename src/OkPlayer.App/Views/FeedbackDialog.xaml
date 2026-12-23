@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Send Feedback. Every action goes through FeedbackSession; the code-behind only shows its state. -->
+<ContentDialog
+    x:Class="OkPlayer.App.Views.FeedbackDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Style="{StaticResource DefaultContentDialogStyle}"
+    Title="Send Feedback"
+    CloseButtonText="Close"
+    PrimaryButtonClick="OnPrimary"
+    SecondaryButtonClick="OnDiscard"
+    Closing="OnClosing">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
+        <StackPanel Spacing="12" Padding="0,0,16,0">
+            <ProgressRing x:Name="OpeningRing" IsActive="True" Width="32" Height="32" Margin="0,24" />
+
+            <StackPanel x:Name="Form" Spacing="12" Visibility="Collapsed" PreviewKeyDown="OnFormPreviewKeyDown">
+                <ComboBox x:Name="KindBox" SelectedIndex="0" MinWidth="180" AutomationProperties.Name="Feedback type">
+                    <ComboBoxItem Content="Bug report" />
+                    <ComboBoxItem Content="Feature request" />
+                </ComboBox>
+                <TextBox x:Name="DescriptionBox" Header="Description" AcceptsReturn="True" TextWrapping="Wrap"
+                         Height="150" MaxLength="10000" ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                <TextBox x:Name="NameBox" PlaceholderText="Name or GitHub (optional)" MaxLength="128"
+                         AutomationProperties.Name="Name or GitHub (optional)" />
+
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="AttachButton" Content="Attach image&#x2026;" Click="OnAttach"
+                            ToolTipService.ToolTip="Choose an image, or paste one with Ctrl+V" />
+                    <Border x:Name="ThumbnailFrame" Width="96" Height="54" CornerRadius="4" Visibility="Collapsed"
+                            Background="{ThemeResource OkSubtleFillStrongBrush}">
+                        <Image x:Name="Thumbnail" Stretch="Uniform" AutomationProperties.Name="Attached image" />
+                    </Border>
+                    <Button x:Name="RemoveButton" Content="Remove" Click="OnRemove" Visibility="Collapsed"
+                            AutomationProperties.Name="Remove image" />
+                </StackPanel>
+
+                <CheckBox x:Name="DiagnosticsBox" Content="Include private diagnostics"
+                          ToolTipService.ToolTip="Playback state, fullscreen and window size. No file names." />
+                <TextBlock x:Name="PrivateNote" TextWrapping="Wrap" FontSize="12.5" Visibility="Collapsed"
+                           Text="Private session: diagnostics are not sent. Check that your description and image do not show what you are watching." />
+                <TextBlock x:Name="PrivacyText" TextWrapping="Wrap" FontSize="12.5"
+                           Foreground="{ThemeResource OkTextSecondaryBrush}" />
+            </StackPanel>
+
+            <TextBlock x:Name="StatusText" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="Collapsed"
+                       AutomationProperties.LiveSetting="Polite" />
+        </StackPanel>
+    </ScrollViewer>
+</ContentDialog>

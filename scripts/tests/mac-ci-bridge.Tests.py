@@ -206,6 +206,18 @@ class BridgeOutcomeTests(unittest.TestCase):
         run_bridge(FakeGitHub([("completed", "success")], artifact_zip()), remote=remote)
         self.assertEqual(remote.events[:2], [("delete", REF), ("push", SHA, REF)])
 
+    def test_a_run_started_but_not_yet_seen_is_cancelled_when_the_bridge_is_stopped(self):
+        github, remote = FakeGitHub([("queued", None)], start_after=2), FakeRemote()
+
+        def stopped(_seconds):
+            raise SystemExit(143)
+
+        subject = bridge.Bridge(github, remote, out=lambda line: None, sleep=stopped, clock=Clock())
+        with self.assertRaises(SystemExit):
+            subject.run(SHA, REF, 3600)
+        self.assertEqual(github.cancelled, [100])
+        self.assertIsNone(remote.sha_of(REF))
+
     def test_branch_moved_by_a_newer_push_is_left_alone(self):
         remote = FakeRemote()
 
@@ -781,6 +793,21 @@ class GitRemoteTests(unittest.TestCase):
             self.assertEqual(remote.sha_of(REF), second)
             self.assertTrue(remote.delete_if_at(REF, second))
             self.assertIsNone(remote.sha_of(REF))
+
+    def test_the_branch_names_the_commit_of_main_the_build_stands_on(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch)
+            git(repo, "init", "-q", "-b", "trunk")
+            base = commit(repo, "a.txt", "1\n")
+            repair = commit(repo, "b.txt", "1\n")
+            git(repo, "checkout", "-q", "-B", "main", base)
+            newer = commit(repo, "a.txt", "2\n")
+            named = [bridge.with_base(REF, str(repo), "main", sha) for sha in (repair, base, newer)]
+            self.assertEqual(named, [f"{REF}-from-{sha}" for sha in (base, base, newer)])
+            for ref in named:
+                self.assertRegex(ref, bridge.BRIDGE_REF)
+            with self.assertRaisesRegex(bridge.BridgeError, "fetch main"):
+                bridge.with_base(REF, str(repo), "origin/main", repair)
 
 
 class DeadlineAndProgressTests(unittest.TestCase):

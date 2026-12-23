@@ -937,6 +937,10 @@ class ExecutionAndAggregationTests(unittest.TestCase):
         task = shards_mod.parse_single_ref("mac-ci/verify/alpha/repeat-3/deadbeef")
         self.assertEqual((task.scenario, task.negative_control, task.repeats), ("alpha", False, 3))
         self.assertEqual(shards_mod.parse_single_ref("mac-ci/verify/alpha/negative-x").repeats, 1)
+        base = f"-from-{'a' * 40}"
+        self.assertEqual(shards_mod.parse_single_ref(f"mac-ci/verify/alpha/repeat-3{base}"),
+                         shards_mod.parse_single_ref("mac-ci/verify/alpha/repeat-3"))
+        self.assertEqual(shards_mod.parse_single_ref(f"mac-ci/verify/alpha{base}").scenario, "alpha")
         for bad in ("repeat-0", "repeat-11", "repeat-x"):
             with self.assertRaises(ValueError):
                 shards_mod.parse_single_ref(f"mac-ci/verify/alpha/{bad}/deadbeef")

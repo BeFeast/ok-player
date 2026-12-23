@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -11,6 +13,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
+using OkPlayer.Core;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.System;
@@ -37,6 +40,8 @@ public sealed partial class HistoryView : UserControl
     private bool _suppressSearch;   // guards programmatic SearchBox.Text changes
     private bool _sawItems;         // distinguishes "first run" (never had history) from "cleared"
     private bool _reloading;        // guards against our own Remove re-triggering a full reload via Changed
+    private bool _showMissing;      // only the files that are gone are listed
+    private bool _dialogOpen;       // a Find or Remove question is on screen; a second one can't open
 
     public HistoryView()
     {
@@ -44,15 +49,32 @@ public sealed partial class HistoryView : UserControl
         KeyDown += OnViewKeyDown;
         // Reflect out-of-band history changes (Settings "Clear history" / retention prune) while open.
         _history.Changed += OnHistoryChanged;
-        Unloaded += (_, _) => _history.Changed -= OnHistoryChanged; // shared instance outlives the view
+        _history.AvailabilityChanged += OnAvailabilityChanged;
+        Unloaded += (_, _) => // shared instance outlives the view
+        {
+            _history.Changed -= OnHistoryChanged;
+            _history.AvailabilityChanged -= OnAvailabilityChanged;
+        };
     }
 
     private void OnHistoryChanged()
     {
         if (_reloading)
             return; // our own Remove already updated the list in place
-        DispatcherQueue.TryEnqueue(() => { if (Visibility == Visibility.Visible) Load(); });
+        DispatcherQueue.TryEnqueue(() => { if (Visibility == Visibility.Visible) Refresh(); });
     }
+
+    /// <summary>A background look found a file gone or back. Rows change in place; the list is rebuilt only
+    /// where the filter depends on it.</summary>
+    private void OnAvailabilityChanged() => DispatcherQueue.TryEnqueue(() =>
+    {
+        foreach (var (row, _) in _allRows)
+            row.Availability = _history.Availability(row.Path);
+        if (_showMissing)
+            Rebuild();
+        else
+            RefreshFilter();
+    });
 
     /// <summary>(Re)populate from history. Call each time the surface is shown.</summary>
     public void Load()
@@ -62,7 +84,15 @@ public sealed partial class HistoryView : UserControl
         _suppressSearch = false;
         _query = string.Empty;
         SearchClear.Visibility = Visibility.Collapsed; // OnSearchChanged is suppressed above, so clear it here
+        _showMissing = false;
 
+        Refresh();
+        Scroll.ChangeView(null, 0, null, disableAnimation: true);
+    }
+
+    /// <summary>Re-read history, keeping the search and the filter, and have the files looked at again.</summary>
+    private void Refresh()
+    {
         _allRows.Clear();
         DateTime now = DateTime.Now;
         foreach (var (path, rec) in _history.All())
@@ -79,6 +109,8 @@ public sealed partial class HistoryView : UserControl
                 StateLabel = state.Label,
                 Percent = state.Percent,
                 PlaceholderGradient = PosterGradient(_allRows.Count),
+                AllowFind = !_history.Private,
+                Availability = _history.Availability(path),
             };
             if (!string.IsNullOrEmpty(rec.PosterPath) && File.Exists(rec.PosterPath))
             {
@@ -93,7 +125,7 @@ public sealed partial class HistoryView : UserControl
         if (_allRows.Count > 0)
             _sawItems = true;
         Rebuild();
-        Scroll.ChangeView(null, 0, null, disableAnimation: true);
+        _history.CheckFiles();
     }
 
     /// <summary>Rebuild the visible groups/state for the current query without re-reading history.</summary>
@@ -101,6 +133,9 @@ public sealed partial class HistoryView : UserControl
     {
         bool isPrivate = _history.Private;
         string q = _query.Trim();
+        RefreshFilter();
+        MissingBar.Visibility = _showMissing && q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        var shown = _allRows.Where(x => !_showMissing || x.Row.IsMissing).ToList();
 
         if (_allRows.Count == 0)
         {
@@ -119,7 +154,7 @@ public sealed partial class HistoryView : UserControl
 
         if (q.Length > 0)
         {
-            var matches = _allRows.Where(x => Match(x.Row, q)).Select(x => x.Row).ToList();
+            var matches = shown.Where(x => Match(x.Row, q)).Select(x => x.Row).ToList();
             if (matches.Count == 0)
             {
                 ShowState("", "No matches", $"Nothing in your history matches “{_query.Trim()}”.", clearButton: true);
@@ -136,7 +171,7 @@ public sealed partial class HistoryView : UserControl
             var groups = new List<HistoryGroup>();
             foreach (HistoryBucket bucket in new[] { HistoryBucket.Today, HistoryBucket.Yesterday, HistoryBucket.EarlierThisWeek, HistoryBucket.Earlier })
             {
-                var rows = _allRows.Where(x => x.Bucket == bucket).Select(x => x.Row).ToList();
+                var rows = shown.Where(x => x.Bucket == bucket).Select(x => x.Row).ToList();
                 if (rows.Count > 0)
                     groups.Add(new HistoryGroup { Header = HistoryFormat.BucketHeader(bucket), ShowHeader = true, Rows = rows });
             }
@@ -146,6 +181,35 @@ public sealed partial class HistoryView : UserControl
         ListPanel.Visibility = Visibility.Visible;
         StateCard.Visibility = Visibility.Collapsed;
         RefreshFooter(isPrivate);
+    }
+
+    /// <summary>The Missing filter is offered while any file is missing; when the last one is found or
+    /// removed, the list goes back to all.</summary>
+    private void RefreshFilter()
+    {
+        int missing = _allRows.Count(x => x.Row.IsMissing);
+        _showMissing &= missing > 0;
+        FilterBar.Visibility = missing > 0 ? Visibility.Visible : Visibility.Collapsed;
+        AllFilterActive.Visibility = _showMissing ? Visibility.Collapsed : Visibility.Visible;
+        MissingFilterActive.Visibility = _showMissing ? Visibility.Visible : Visibility.Collapsed;
+        AutomationProperties.SetItemStatus(AllFilter, _showMissing ? string.Empty : "Selected");
+        AutomationProperties.SetItemStatus(MissingFilter, _showMissing ? "Selected" : string.Empty);
+        MissingFilterText.Text = $"Missing {missing}";
+        MissingBarTitle.Text = missing == 1 ? "1 file is no longer where you opened it"
+            : $"{missing} files are no longer where you opened them";
+        RemoveMissingButton.Content = missing == 1 ? "Remove…" : $"Remove All {missing}…";
+    }
+
+    private void OnAllFilterClick(object sender, RoutedEventArgs e) => SetShowMissing(false);
+    private void OnMissingFilterClick(object sender, RoutedEventArgs e) => SetShowMissing(true);
+
+    private void SetShowMissing(bool show)
+    {
+        if (_showMissing == show)
+            return;
+        _showMissing = show;
+        Rebuild();
+        Scroll.ChangeView(null, 0, null, disableAnimation: true);
     }
 
     private static bool Match(HistoryRow row, string q)
@@ -239,8 +303,17 @@ public sealed partial class HistoryView : UserControl
 
     private void OnRowTapped(object sender, TappedRoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
-            OpenRequested?.Invoke(this, new OpenRequest(row.Path, FromStart: false));
+        if ((sender as FrameworkElement)?.DataContext is not HistoryRow row)
+            return;
+        if (row.IsAvailable)
+        {
+            Open(row, fromStart: false);
+            return;
+        }
+        ToastRequested?.Invoke(this, row.IsMissing
+            ? "This file is no longer where you opened it"
+            : "This file can't be reached. Connect its drive and try again");
+        _history.CheckFiles(); // it may be back since the last look
     }
 
     private void OnRowContextRequested(UIElement sender, ContextRequestedEventArgs e)
@@ -274,14 +347,20 @@ public sealed partial class HistoryView : UserControl
         if (Application.Current.Resources.TryGetValue("OkMenuFlyoutPresenterStyle", out var style) && style is Style s)
             menu.MenuFlyoutPresenterStyle = s;
 
+        if (row.IsMissing && row.AllowFind)
+        {
+            menu.Items.Add(MenuItem("Find file…", (_, _) => _ = FindAsync(row)));
+            menu.Items.Add(new MenuFlyoutSeparator());
+        }
+
         // "Resume" only when there is somewhere to resume to (matches the design: not finished, started).
         bool resumable = row.StateKind != HistoryStateKind.Finished && row.Percent > 0;
         if (resumable)
-            menu.Items.Add(MenuItem("Resume", (_, _) => Open(row, fromStart: false)));
-        menu.Items.Add(MenuItem("Play from start", (_, _) => Open(row, fromStart: true)));
+            menu.Items.Add(MenuItem("Resume", (_, _) => Open(row, fromStart: false), row.IsAvailable));
+        menu.Items.Add(MenuItem("Play from start", (_, _) => Open(row, fromStart: true), row.IsAvailable));
 
         menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row)));
+        menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
         menu.Items.Add(MenuItem("Copy path", (_, _) => CopyPath(row)));
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(MenuItem("Remove from history", (_, _) => Remove(row)));
@@ -292,9 +371,9 @@ public sealed partial class HistoryView : UserControl
             menu.ShowAt(target);
     }
 
-    private static MenuFlyoutItem MenuItem(string text, RoutedEventHandler onClick)
+    private static MenuFlyoutItem MenuItem(string text, RoutedEventHandler onClick, bool enabled = true)
     {
-        var item = new MenuFlyoutItem { Text = text };
+        var item = new MenuFlyoutItem { Text = text, IsEnabled = enabled };
         item.Click += onClick;
         return item;
     }
@@ -335,6 +414,84 @@ public sealed partial class HistoryView : UserControl
         _sawItems = true;          // a removal that empties the list reads as "cleared", not "first run"
         Rebuild();
         ToastRequested?.Invoke(this, "Removed from history");
+    }
+
+    private void OnRowFindClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
+            _ = FindAsync(row);
+    }
+
+    /// <summary>Ask where a missing file is now and move its entry there. The dialog opens in the closest
+    /// folder that still exists.</summary>
+    private async Task FindAsync(HistoryRow row)
+    {
+        if (_dialogOpen)
+            return;
+        _dialogOpen = true;
+        try
+        {
+            string? folder = await Task.Run(() => FileCheck.ClosestFolder(row.Path));
+            if (Visibility != Visibility.Visible || XamlRoot is null)
+                return; // History was left meanwhile
+            IntPtr hwnd = Microsoft.UI.Win32Interop.GetWindowFromWindowId(XamlRoot.ContentIslandEnvironment.AppWindowId);
+            string? chosen = Win32OpenDialog.PickFile(hwnd, $"Where is “{Path.GetFileName(row.Path)}” now?", folder,
+                                                      "Video and audio", MediaFormats.Extensions);
+            if (chosen is null)
+                return;
+            string still = $"“{row.Title}” still points to the old place: ";
+            ToastRequested?.Invoke(this, await _history.RelocateAsync(row.Path, chosen) switch
+            {
+                HistoryEditResult.Done => $"Found “{Path.GetFileName(chosen)}”",
+                HistoryEditResult.NotThere => still + "the chosen file is not there",
+                HistoryEditResult.NotMedia => still + "the chosen file is not a video or audio file",
+                HistoryEditResult.NotSaved => still + "the history could not be saved",
+                _ => "Nothing changed: the file is back", // the chosen place is the old one
+            });
+            _history.CheckFiles();
+        }
+        catch (Exception ex) { Log.Exception("history: find a missing file", ex); }
+        finally { _dialogOpen = false; }
+    }
+
+    /// <summary>Ask, then forget the missing files. Exactly what was asked about goes, and only if it is
+    /// still missing.</summary>
+    private async void OnRemoveMissingClick(object sender, RoutedEventArgs e)
+    {
+        var asked = _allRows.Where(x => x.Row.IsMissing).Select(x => x.Row.Path).ToList();
+        if (_dialogOpen || asked.Count == 0)
+            return;
+        _dialogOpen = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                Title = asked.Count == 1 ? "Remove 1 missing file from history?" : $"Remove {asked.Count} missing files from history?",
+                Content = new TextBlock
+                {
+                    Text = "Their saved positions and bookmarks are removed too. This can’t be undone.\n\n"
+                        + "Nothing on your disk is deleted. Files on drives that aren’t connected stay in history.",
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                PrimaryButtonText = "Remove",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot,
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+                return;
+            _sawItems = true;
+            ToastRequested?.Invoke(this, await _history.RemoveMissingAsync(asked) switch
+            {
+                HistoryEditResult.Done => "Missing files removed from history",
+                HistoryEditResult.NoAnswer => "Nothing removed: the disk did not answer in time",
+                HistoryEditResult.NotSaved => "Nothing removed: the history could not be saved",
+                _ => "Nothing removed: the files are back",
+            });
+            _history.CheckFiles();
+        }
+        catch (Exception ex) { Log.Exception("history: remove missing files", ex); } // e.g. another dialog is open
+        finally { _dialogOpen = false; }
     }
 
     // Soft light placeholder gradients (same band-04 palette as the welcome shelf) so a row without a

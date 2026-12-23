@@ -12,6 +12,7 @@ struct FeedbackReport: Codable {
         var osVersion: String
         var arch: String
         var channel: String
+        var testBuild: String?
     }
 
     struct Diagnostics: Codable {

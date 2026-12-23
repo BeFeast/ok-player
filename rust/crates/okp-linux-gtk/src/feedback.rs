@@ -40,6 +40,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         os_version: linux_os_label(),
         arch: std::env::consts::ARCH.into(),
         channel: about_display_channel(APP_BUILD_VERSION),
+        test_build: None,
     };
     let diagnostics = Diagnostics {
         playback,

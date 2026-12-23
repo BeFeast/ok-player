@@ -64,9 +64,12 @@ struct FakeFolders {
 
 impl FakeFolders {
     fn folder(mut self, dir: &str, names: &[&str]) -> Self {
-        let dir = PathBuf::from(dir);
-        let entries = names.iter().map(|name| dir.join(name)).collect();
-        self.folders.insert(dir, entries);
+        // Not `join`: on Windows it would mix `\` into the `/` paths of these tests.
+        let entries = names
+            .iter()
+            .map(|name| PathBuf::from(format!("{dir}/{name}")))
+            .collect();
+        self.folders.insert(PathBuf::from(dir), entries);
         self
     }
 
@@ -155,6 +158,12 @@ fn source(path: &str) -> MediaSource {
         location: path.to_owned(),
         path_bytes: None,
     }
+}
+
+/// `path` as an M3U entry resolves: on Windows it gains the current drive.
+fn absolute(path: &str) -> String {
+    let path = std::path::absolute(path).expect("an absolute path");
+    path.to_str().expect("UTF-8").to_owned()
 }
 
 fn playlist(session: &Session) -> PlaylistState {
@@ -531,15 +540,15 @@ fn an_m3u_open_is_read_off_the_callers_thread_and_plays_its_entries() {
     let list = settled_on(
         &session,
         &[
-            "/lists/shows/ep2.mkv",
+            &absolute("/lists/shows/ep2.mkv"),
             "https://example.test/ep3.mp4",
-            "/abs/ep1.mkv",
+            &absolute("/abs/ep1.mkv"),
         ],
     );
     assert_eq!(list.items[1].source.kind, SourceKind::Url);
     assert_eq!(list.items[1].title, "ep3.mp4");
     assert_eq!(list.current_index, Some(0));
-    assert_eq!(opened(&engine), ["/lists/shows/ep2.mkv"]);
+    assert_eq!(opened(&engine), [absolute("/lists/shows/ep2.mkv")]);
 }
 
 #[test]
@@ -1847,7 +1856,8 @@ fn repeated_track_keeps_its_occurrence(kind: SourceKind, a: &str, b: &str, c: &s
 
 #[test]
 fn a_repeated_local_track_keeps_its_occurrence_through_queue_edits() {
-    repeated_track_keeps_its_occurrence(SourceKind::Local, "/m/a.mkv", "/m/b.mkv", "/m/c.mkv");
+    let [a, b, c] = ["/m/a.mkv", "/m/b.mkv", "/m/c.mkv"].map(absolute);
+    repeated_track_keeps_its_occurrence(SourceKind::Local, &a, &b, &c);
 }
 
 #[test]
