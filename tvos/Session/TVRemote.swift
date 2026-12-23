@@ -46,13 +46,14 @@ extension TVSession {
     func playChosen(_ id: String, from start: Double, wanted: () -> Bool, failed: (String) -> Void) async {
         guard user != nil else { failed("Sign in to Jellyfin on the Apple TV."); return }
         let before = opens
+        let asked = ContinuousClock.now
         let reply = await send(["action": "row", "id": id])
         guard wanted(), before == opens, user != nil else { failed(Self.replaced); return }
         guard reply.error == nil, let row = reply.items?.first else {
             failed("This list is out of date. Open it again.")
             return
         }
-        present(row.item, from: start.isFinite ? max(0, start) : 0)
+        present(row.item, from: start.isFinite ? max(0, start) : 0, asked: asked)
     }
 
     /// What a phone sees. The core finds the picture by the item.

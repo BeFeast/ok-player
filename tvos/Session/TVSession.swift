@@ -24,6 +24,8 @@ struct TVReply: Decodable {
     var credential: String?
     var stream: String?
     var items: [TVRow]?
+    var copied: Bool?
+    var times: TVServerTimes?
 }
 
 /// Only presentation lives here. The production Jellyfin client owns network
@@ -63,6 +65,10 @@ final class TVSession {
     private(set) var opens: UInt64 = 0
     /// The player on screen, once it has a stream.
     @ObservationIgnored private(set) var transport: TVTransport?
+    /// Whether this Apple TV and its screen show HDR.
+    @ObservationIgnored var showsHDR: () -> Bool = { false }
+    /// How the current video opened. Every report of its playback carries it.
+    @ObservationIgnored private(set) var opening = TVOpening()
     @ObservationIgnored var onPlaybackChange: (() -> Void)?
     // The library's SwiftUI observers can be suspended under a full-screen player.
     private(set) var playback = TVPlayback() {
@@ -306,10 +312,34 @@ extension TVSession {
     }
 
     /// Replaces the video on screen, if there is one.
-    func present(_ item: TVItem, from start: Double = 0) {
+    func present(_ item: TVItem, from start: Double = 0, asked: ContinuousClock.Instant = .now) {
         if let presentation { closeVideo(presentation) }
+        opening = TVOpening()
         playback = TVPlayback(phase: .loading)
-        presentation = TVPresentation(item: item, start: start)
+        presentation = TVPresentation(item: item, start: start, asked: asked)
+    }
+
+    enum OpeningStage { case url, ready, picture }
+
+    /// Keeps the first time of each stage.
+    func reached(_ stage: OpeningStage, _ request: TVPresentation) {
+        guard presentation?.id == request.id else { return }
+        let passed = request.asked.duration(to: .now).components
+        let time = Int(passed.seconds) * 1000 + Int(passed.attoseconds / 1_000_000_000_000_000)
+        switch stage {
+        case .url: opening.url = opening.url ?? time
+        case .ready: opening.ready = opening.ready ?? time
+        case .picture:
+            guard opening.picture == nil else { return }
+            opening.picture = time
+            Task { [send] in
+                let times = await send(["action": "tvtimes"]).times
+                guard presentation?.id == request.id else { return }
+                opening.server = times
+                playback.opening = opening
+            }
+        }
+        playback.opening = opening
     }
 
     /// `nil` when the player of `request` is gone.
@@ -319,13 +349,17 @@ extension TVSession {
         onPlaybackChange?()
     }
 
-    func stream(_ request: TVPresentation) async -> URL? {
+    /// `safe` asks for the encoded stream after a copied one has failed.
+    func stream(_ request: TVPresentation, safe: Bool = false) async -> URL? {
         await stopping?.value
         guard presentation?.id == request.id, !Task.isCancelled, streamOwner == nil,
               let video = request.item.video else { return nil }
         streamOwner = request.id
-        playback = TVPlayback(phase: .loading)
-        let reply = await send(["action": "tvplay", "id": video.id])
+        opening = TVOpening(retried: safe)
+        playback = TVPlayback(phase: .loading, opening: opening)
+        let reply = await send([
+            "action": "tvplay", "id": video.id, "start": request.start, "hdr": showsHDR(), "safe": safe,
+        ])
         guard presentation?.id == request.id else { return nil }
         if reply.expired == true || reply.accessDenied == true {
             reportFailure(request, at: .openStream)
@@ -337,12 +371,14 @@ extension TVSession {
             reportFailure(request, at: .openStream)
             return nil
         }
+        opening.copied = reply.copied == true
+        reached(.url, request)
         return url
     }
 
     func report(_ request: TVPresentation, phase: TVPlayback.Phase, seconds: Double, hasVideo: Bool) {
         guard presentation?.id == request.id else { return }
-        playback = TVPlayback(phase: phase, playedSeconds: seconds, hasVideo: hasVideo)
+        playback = TVPlayback(phase: phase, playedSeconds: seconds, hasVideo: hasVideo, opening: opening)
     }
 
     func reportFailure(_ request: TVPresentation, at stage: TVPlayback.FailureStage,
@@ -353,7 +389,7 @@ extension TVSession {
         playback = TVPlayback(phase: .failed, playedSeconds: playback.playedSeconds,
                               hasVideo: playback.hasVideo, failureStage: stage,
                               errorCode: cause?.code, underlyingCode: underlying?.code,
-                              streamCode: streamCode)
+                              streamCode: streamCode, opening: opening)
     }
 
     func releaseStream(_ request: TVPresentation) {

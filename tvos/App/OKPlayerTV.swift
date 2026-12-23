@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 private extension Color {
@@ -52,6 +53,7 @@ struct OKPlayerTV: App {
             .preferredColorScheme(.dark)
             .pairingCode(remote)
             .task {
+                session.showsHDR = { AVPlayer.eligibleForHDRPlayback }
                 remote.connect(session, connection: connection)
                 #if targetEnvironment(simulator)
                 if let server = UserDefaults.standard.string(forKey: "OKPTestServer") {

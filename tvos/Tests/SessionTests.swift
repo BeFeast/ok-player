@@ -278,16 +278,18 @@ extension SessionTests {
             NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: "private error text"
         ])
         session.reportFailure(request, at: .player, error: error, streamCode: 502)
-        XCTAssertEqual(records.map(\.phase), [.loading, .failed])
+        XCTAssertEqual(records.last?.phase, .failed)
+        XCTAssertTrue(records.dropLast().allSatisfy { $0.phase == .loading }, "only the opening times change")
+        let count = records.count
         let data = try JSONEncoder().encode(XCTUnwrap(records.last))
         let report = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(Set(report.keys), Set(["phase", "playedSeconds", "hasVideo", "failureStage",
+        XCTAssertEqual(Set(report.keys), Set(["phase", "playedSeconds", "hasVideo", "failureStage", "opening",
                                               "errorCode", "underlyingCode", "streamCode"]))
         XCTAssertEqual(report["failureStage"] as? String, "player")
         XCTAssertEqual(report["errorCode"] as? Int, -11800)
         XCTAssertEqual(report["underlyingCode"] as? Int, -1004)
         XCTAssertEqual(report["streamCode"] as? Int, 502)
         session.closeVideo(request)
-        XCTAssertEqual(records.count, 2)
+        XCTAssertEqual(records.count, count)
     }
 }
