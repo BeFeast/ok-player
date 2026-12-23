@@ -2731,12 +2731,16 @@ pub(crate) fn settings_appearance_section(
     let swatch_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     swatch_row.set_halign(gtk::Align::Center);
 
-    let palette_options = [
+    let mut palette_options = vec![
         (AppearancePalette::Riviera, "Riviera"),
         (AppearancePalette::AzureLight, "Azure Light"),
         (AppearancePalette::Scope, "Scope"),
         (AppearancePalette::BeFeast, "BeFeast"),
     ];
+    // Offered only where the desktop has a theme to follow.
+    if current_palette == AppearancePalette::Desktop || crate::desktop_theme::current().is_some() {
+        palette_options.push((AppearancePalette::Desktop, "Desktop"));
+    }
     let mut palette_buttons = Vec::with_capacity(palette_options.len());
     for (option, label) in palette_options {
         let button = appearance_palette_swatch(
@@ -2823,6 +2827,26 @@ pub(crate) fn settings_appearance_section(
     accent_row.append(&accent_pair);
 
     let all_palette_pairs = Rc::new(palette_buttons.clone());
+    {
+        let weak_section = section.downgrade();
+        let state = Rc::clone(&state);
+        let redraw = [preview.clone(), accent_dot.clone()];
+        let detail = palette_detail.clone();
+        let buttons = Rc::clone(&all_palette_pairs);
+        crate::desktop_theme::on_change(move || {
+            if weak_section.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            detail.set_text(&appearance_palette_detail(&state.borrow().settings));
+            for area in &redraw {
+                area.queue_draw();
+            }
+            for (_, button) in buttons.iter() {
+                queue_draw_tree(button.upcast_ref());
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     for (theme_opt, btn) in [
         (AppearanceTheme::Light, &light),
         (AppearanceTheme::Dark, &dark),
@@ -2927,6 +2951,15 @@ pub(crate) fn settings_appearance_section(
     section
 }
 
+fn queue_draw_tree(widget: &gtk::Widget) {
+    widget.queue_draw();
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        queue_draw_tree(&widget);
+        child = widget.next_sibling();
+    }
+}
+
 fn rounded_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
     let right = x + w;
@@ -3013,6 +3046,21 @@ fn draw_appearance_scene_preview(
     let scene_h = (h - bar_h).max(1.0);
     let horizon_y = scene_y + scene_h * 0.66;
 
+    // A desktop theme paints the scene in its own background, text and accent.
+    let desktop = matches!(
+        palette,
+        ResolvedPalette::DesktopLight | ResolvedPalette::DesktopDark
+    );
+    let blend = |to: &str, amount: f64| {
+        let role = |role| <[u8; 3]>::from(crate::palette::palette_color(palette, role));
+        crate::palette::Rgb::from(okp_core::desktop_theme::mix(
+            role("canvas"),
+            role(to),
+            amount,
+        ))
+        .unit()
+    };
+
     // Sky gradient
     let sky = cairo::LinearGradient::new(0.0, scene_y, 0.0, horizon_y);
     match palette {
@@ -3040,6 +3088,16 @@ fn draw_appearance_scene_preview(
             sky.add_color_stop_rgb(0.0, 0.42, 0.68, 0.96);
             sky.add_color_stop_rgb(0.68, 0.68, 0.84, 0.97);
             sky.add_color_stop_rgb(1.0, 0.87, 0.94, 0.99);
+        }
+        ResolvedPalette::DesktopLight | ResolvedPalette::DesktopDark => {
+            let (top, bottom) = if palette.is_dark() {
+                (0.0, 0.42)
+            } else {
+                (0.55, 0.08)
+            };
+            for (at, (r, g, b)) in [(0.0, blend("accent", top)), (1.0, blend("accent", bottom))] {
+                sky.add_color_stop_rgb(at, r, g, b);
+            }
         }
     }
     let _ = cr.set_source(&sky);
@@ -3096,6 +3154,16 @@ fn draw_appearance_scene_preview(
             ((0.18, 0.27, 0.42), (0.11, 0.18, 0.31), (0.06, 0.10, 0.19))
         }
         ResolvedPalette::Riviera => ((0.44, 0.66, 0.67), (0.28, 0.48, 0.52), (0.17, 0.27, 0.32)),
+        ResolvedPalette::DesktopDark => (
+            blend("text", 0.30),
+            blend("text", 0.18),
+            blend("text", 0.06),
+        ),
+        ResolvedPalette::DesktopLight => (
+            blend("text", 0.35),
+            blend("text", 0.60),
+            blend("text", 0.90),
+        ),
         _ => ((0.48, 0.65, 0.80), (0.31, 0.48, 0.63), (0.18, 0.26, 0.34)),
     };
     cr.set_source_rgb(m_far.0, m_far.1, m_far.2);
@@ -3147,6 +3215,16 @@ fn draw_appearance_scene_preview(
         ResolvedPalette::Riviera => {
             water.add_color_stop_rgb(0.0, 0.72, 0.90, 0.89);
             water.add_color_stop_rgb(1.0, 0.21, 0.52, 0.60);
+        }
+        _ if desktop => {
+            let (top, bottom) = if palette.is_dark() {
+                (0.50, 0.12)
+            } else {
+                (0.20, 0.80)
+            };
+            for (at, (r, g, b)) in [(0.0, blend("accent", top)), (1.0, blend("accent", bottom))] {
+                water.add_color_stop_rgb(at, r, g, b);
+            }
         }
         _ => {
             water.add_color_stop_rgb(0.0, 0.64, 0.81, 0.96);
@@ -3280,6 +3358,7 @@ fn appearance_palette_swatch(
             AppearancePalette::Riviera => (0.89, 0.95, 0.94),
             AppearancePalette::AzureLight => (0.98, 0.99, 1.0),
             AppearancePalette::Scope => (0.20, 0.14, 0.25),
+            AppearancePalette::Desktop => desktop_swatch_colors()[0],
             AppearancePalette::Auto => (0.90, 0.91, 0.93),
             AppearancePalette::BeFeast => (0.14, 0.36, 0.72),
         };
@@ -3320,6 +3399,16 @@ fn appearance_palette_swatch(
                 cr.arc(cx + 5.5, cy - 4.0, 1.5, 0.0, std::f64::consts::TAU);
                 let _ = cr.fill();
             }
+            AppearancePalette::Desktop => {
+                // Two tiled windows, the focused one in the accent.
+                let [_, ink, accent] = desktop_swatch_colors();
+                cr.set_source_rgba(ink.0, ink.1, ink.2, 0.45);
+                rounded_rect_path(cr, cx + 1.0, cy - 7.0, 10.0, 14.0, 2.0);
+                let _ = cr.fill();
+                cr.set_source_rgb(accent.0, accent.1, accent.2);
+                rounded_rect_path(cr, cx - 11.0, cy - 7.0, 10.0, 14.0, 2.0);
+                let _ = cr.fill();
+            }
             AppearancePalette::Auto => {
                 cr.set_source_rgb(0.22, 0.24, 0.28);
                 cr.set_line_width(1.6);
@@ -3357,6 +3446,15 @@ fn appearance_palette_swatch(
     button
 }
 
+/// Background, text and accent of the desktop theme.
+fn desktop_swatch_colors() -> [(f64, f64, f64); 3] {
+    let color = |role| {
+        crate::palette::palette_color(okp_core::settings::ResolvedPalette::DesktopLight, role)
+            .unit()
+    };
+    ["canvas", "text", "accent"].map(color)
+}
+
 fn appearance_palette_detail(settings: &settings::SettingsStore) -> String {
     use okp_core::settings::AppearancePalette;
     match settings.appearance_palette() {
@@ -3370,6 +3468,13 @@ fn appearance_palette_detail(settings: &settings::SettingsStore) -> String {
         AppearancePalette::Scope => {
             "Scope dark palette with warm plum surfaces and apricot accents.".to_owned()
         }
+        AppearancePalette::Desktop => match crate::desktop_theme::current() {
+            Some(theme) => theme.name.map_or_else(
+                || "Colors from your Omarchy theme. Changes with it.".to_owned(),
+                |name| format!("Colors from your Omarchy theme, {name}. Changes with it."),
+            ),
+            None => "No desktop theme found. Follows light and dark mode instead.".to_owned(),
+        },
         AppearancePalette::Auto => format!(
             "Auto follows your desktop with {} in light mode and {} in dark mode.",
             settings.appearance_light_palette().display_name(),
