@@ -30,6 +30,7 @@ pub mod image_luma;
 pub mod integration;
 pub mod interaction_geometry;
 pub mod jellyfin;
+pub mod jump_ahead;
 pub mod karaoke;
 pub mod key_layout;
 pub mod key_press;
