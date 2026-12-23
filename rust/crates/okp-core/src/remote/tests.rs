@@ -999,6 +999,30 @@ fn subscriptions_use_the_sign_in_and_search_never_does() {
     };
     let state = player.get("/v1/state", &token).json();
     assert_eq!(state["item"]["title"], "Kernel scheduling deep dive");
+    // While it opens, the player only has the end of the link for a title.
+    let shown = |media: &str, title: &str| {
+        *player.shell.state.lock().unwrap() = HostState {
+            status: PlaybackStatus::Opening,
+            title: Some(title.into()),
+            media: Some(media.into()),
+            source: 6,
+            ..HostState::default()
+        };
+        player.get("/v1/state", &token).json()["item"]["title"].clone()
+    };
+    let listed = "https://www.youtube.com/watch?v=vidLegacy01";
+    let unlisted = "https://www.youtube.com/watch?v=vidUnseen01";
+    assert_eq!(
+        shown(listed, "watch?v=vidLegacy01"),
+        "Kernel scheduling deep dive"
+    );
+    assert_eq!(shown(unlisted, "watch?v=vidUnseen01"), "YouTube video");
+    assert_eq!(shown(unlisted, "A real name"), "A real name");
+    // Only a YouTube page is held to that: a file keeps any name it has.
+    assert_eq!(
+        shown("/films/watch?v=1.mkv", "watch?v=1.mkv"),
+        "watch?v=1.mkv"
+    );
 
     let requests = site.finish();
     assert!(requests[0].headers.contains("sapisidhash"));

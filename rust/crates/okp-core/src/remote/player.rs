@@ -197,16 +197,24 @@ fn current(state: &HostState, catalogue: &RemoteCatalogue) -> Known {
             .map(|path| format!("/v1/artwork?id={}", picture_id(path)))
     });
     // The player's own title is current even when another track plays. A URL is
-    // never a title: it can hold a token.
+    // never a title: it can hold a token. A video that is still opening goes by
+    // the end of its link, which names nothing.
+    let video = id.starts_with(&youtube_video_id(""));
     if let Some(title) = state
         .title
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty() && !title.contains("://"))
+        .filter(|title| !video || crate::youtube_access::is_video_title(title))
     {
         known.title = title.to_owned();
     } else if known.title.is_empty() {
-        known.title = "Network stream".to_owned();
+        known.title = if video {
+            "YouTube video"
+        } else {
+            "Network stream"
+        }
+        .to_owned();
     }
     known
 }
