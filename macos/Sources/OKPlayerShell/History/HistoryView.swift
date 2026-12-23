@@ -642,6 +642,8 @@ struct HistorySearchField: NSViewRepresentable {
     @Binding var text: String
     var placeholder = "Search history"
     var onCreate: ((NSTextField) -> Void)?
+    /// Escape in the field; returns whether it was handled.
+    var onCancel: () -> Bool = { false }
 
     func makeNSView(context: Context) -> HistorySearchTextField {
         let field = HistorySearchTextField(frame: .zero)
@@ -661,6 +663,7 @@ struct HistorySearchField: NSViewRepresentable {
 
     func updateNSView(_ field: HistorySearchTextField, context: Context) {
         context.coordinator.text = $text
+        context.coordinator.onCancel = onCancel
         if field.stringValue != text {
             field.stringValue = text
             field.currentEditor()?.string = text
@@ -671,9 +674,14 @@ struct HistorySearchField: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var text: Binding<String>
+        var onCancel: () -> Bool = { false }
 
         init(text: Binding<String>) {
             self.text = text
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            selector == #selector(NSResponder.cancelOperation(_:)) && !textView.hasMarkedText() && onCancel()
         }
 
         func controlTextDidChange(_ notification: Notification) {
