@@ -592,6 +592,7 @@ pub(crate) fn connect_progress_persistence(
             eprintln!("window close lifecycle: close-request");
         }
         close_state.borrow_mut().url_resolver.cancel();
+        close_state.borrow_mut().remote.shut_down();
         close_companion_windows(&close_state);
         save_current_progress(&close_state);
         // The last progress is on disk before the window goes (writer thread).

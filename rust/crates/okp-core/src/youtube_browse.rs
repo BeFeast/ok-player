@@ -1200,4 +1200,4 @@ fn parse_channel_renderer(renderer: &Value) -> Option<FeedChannel> {
 
 #[cfg(test)]
 #[path = "youtube_browse_tests.rs"]
-mod tests;
+pub(crate) mod tests;
