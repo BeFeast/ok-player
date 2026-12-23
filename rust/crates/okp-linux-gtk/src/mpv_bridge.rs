@@ -2359,6 +2359,11 @@ pub(crate) fn connect_state_poll(
         }
         drain_thumbnail_events(&controls, &state);
         update_up_next_panel(&controls, &state, &chrome);
+        let jump_dot = controls.jump_ahead.update(
+            &state,
+            chrome.is_revealed() && !surface_owns_window && !compact_mode.is_active(),
+        );
+        controls.timeline_rail.set_jump_dot(jump_dot);
 
         if let Some(playback) = playback {
             try_pending_subtitles(&state);

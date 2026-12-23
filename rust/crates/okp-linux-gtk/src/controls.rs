@@ -84,6 +84,9 @@ pub(crate) struct TimelineRail {
     loading_phase: Rc<Cell<f64>>,
     hovered: Rc<Cell<bool>>,
     marks: Rc<RefCell<Vec<TimelineMark>>>,
+    /// Where YouTube's "Jump ahead" dot stands, in seconds.
+    jump_dot: Rc<Cell<Option<f64>>>,
+    pointer_x: Rc<Cell<Option<f64>>>,
 }
 
 impl TimelineRail {
@@ -100,12 +103,16 @@ impl TimelineRail {
         let loading_phase = Rc::new(Cell::new(0.0));
         let hovered = Rc::new(Cell::new(false));
         let marks = Rc::new(RefCell::new(Vec::new()));
+        let jump_dot = Rc::new(Cell::new(None));
+        let pointer_x = Rc::new(Cell::new(None));
         let draw_adjustment = adjustment.clone();
         let draw_buffered_fraction = Rc::clone(&buffered_fraction);
         let draw_loading = Rc::clone(&loading);
         let draw_loading_phase = Rc::clone(&loading_phase);
         let draw_hovered = Rc::clone(&hovered);
         let draw_marks = Rc::clone(&marks);
+        let draw_jump_dot = Rc::clone(&jump_dot);
+        let draw_pointer_x = Rc::clone(&pointer_x);
         area.set_draw_func(move |area, cr, width, height| {
             let marks = draw_marks.borrow();
             let snapshot = TimelineDrawSnapshot {
@@ -116,6 +123,8 @@ impl TimelineRail {
                 hovered: draw_hovered.get(),
                 on_dark: on_dark_chrome(area),
                 marks: &marks,
+                jump_dot: draw_jump_dot.get(),
+                pointer_x: draw_pointer_x.get(),
             };
             draw_timeline_rail(cr, width, height, snapshot);
         });
@@ -132,6 +141,8 @@ impl TimelineRail {
             loading_phase,
             hovered,
             marks,
+            jump_dot,
+            pointer_x,
         }
     }
 
@@ -173,6 +184,18 @@ impl TimelineRail {
         self.marks.replace(marks);
         self.area.queue_draw();
     }
+
+    pub(crate) fn set_jump_dot(&self, time: Option<f64>) {
+        if self.jump_dot.replace(time) != time {
+            self.area.queue_draw();
+        }
+    }
+
+    fn set_pointer_x(&self, x: Option<f64>) {
+        if self.pointer_x.replace(x) != x && self.jump_dot.get().is_some() {
+            self.area.queue_draw();
+        }
+    }
 }
 
 struct TimelineDrawSnapshot<'a> {
@@ -184,6 +207,8 @@ struct TimelineDrawSnapshot<'a> {
     /// The rail sits on the dark stage glass (a video is showing, or a dark palette).
     on_dark: bool,
     marks: &'a [TimelineMark],
+    jump_dot: Option<f64>,
+    pointer_x: Option<f64>,
 }
 
 /// Whether a widget is drawn on dark chrome: the nearest themed ancestor says so. Over a
@@ -369,6 +394,26 @@ fn draw_timeline_rail(
             cr.set_font_size(8.0);
             cr.move_to(label_x, f64::from(height) - 1.0);
             let _ = cr.show_text(label);
+        }
+    }
+
+    // YouTube's dot: white, on the rail, larger under the pointer.
+    if let Some(time) = snapshot.jump_dot
+        && range.is_finite()
+        && range > 0.0
+        && time > lower
+        && time < upper
+    {
+        let x = trough.x + trough.width * ((time - lower) / range);
+        let pointed = snapshot.pointer_x.is_some_and(|at| (at - x).abs() <= 6.0);
+        let radius = if pointed { 4.5 } else { 3.0 };
+        for (radius, color) in [
+            (radius + 1.0, (0.0, 0.0, 0.0, 0.55)),
+            (radius, (1.0, 1.0, 1.0, 1.0)),
+        ] {
+            cr.set_source_rgba(color.0, color.1, color.2, color.3);
+            cr.arc(x, rail_center_y, radius, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
         }
     }
 
@@ -1773,7 +1818,15 @@ pub(crate) fn build_controls(
         let rail_enter = timeline_rail.clone();
         hover_motion.connect_enter(move |_, _, _| rail_enter.set_hovered(true));
         let rail_leave = timeline_rail.clone();
-        hover_motion.connect_leave(move |_| rail_leave.set_hovered(false));
+        hover_motion.connect_leave(move |_| {
+            rail_leave.set_hovered(false);
+            rail_leave.set_pointer_x(None);
+        });
+        let rail_motion = timeline_rail.clone();
+        // The scale counts from the start of its rail, the drawing from its own edge.
+        hover_motion.connect_motion(move |_, x, _| {
+            rail_motion.set_pointer_x(Some(x + TIMELINE_THUMB_DIAMETER / 2.0));
+        });
         seek.add_controller(hover_motion);
     }
 
@@ -2238,6 +2291,8 @@ pub(crate) fn build_controls(
     let seek_hover_preview = connect_seek_hover(&seek, Rc::clone(&state), Rc::clone(&chrome));
 
     let bar = OscBar::new();
+    let jump_ahead = jump_ahead::JumpAheadControl::new(&state);
+    jump_ahead.stand_clear_of(&up_next_revealer);
 
     Controls {
         subtitle_button,
@@ -2284,6 +2339,7 @@ pub(crate) fn build_controls(
         side_panel_actions: up_next_actions,
         chapter_detection,
         chapters_view_cache: RefCell::new(None),
+        jump_ahead,
         side_panel_preview_frozen: Rc::new(Cell::new(false)),
         seek_hover_preview,
         thumbnail_sender,
