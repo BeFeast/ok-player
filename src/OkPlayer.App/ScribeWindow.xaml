@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="OkPlayer.App.ScribeWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d">
+
+    <Grid Background="{ThemeResource OkSettingsWindowBrush}">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="24,50,24,20">
+            <StackPanel Spacing="12">
+                <TextBlock Text="Send to Scribe" Style="{StaticResource OkSettingsTitleTextStyle}" />
+                <TextBlock x:Name="MediaText" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" FontSize="13"
+                           FontWeight="SemiBold" />
+                <TextBlock TextWrapping="Wrap" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}"
+                           Text="OK Player extracts the audio of this file and sends it to your Scribe server. The file name is not sent. Scribe keeps the audio in its library. Transcription may cost money." />
+
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock x:Name="ServerText" VerticalAlignment="Center" FontSize="12.5" />
+                    <HyperlinkButton x:Name="SettingsLink" Content="Scribe settings&#x2026;" Click="OnSettings"
+                                     Padding="6,2" FontSize="12.5" />
+                </StackPanel>
+
+                <StackPanel x:Name="ProgressPanel" Spacing="6" Visibility="Collapsed">
+                    <TextBlock x:Name="ProgressText" FontSize="12.5" TextWrapping="Wrap" />
+                    <ProgressBar x:Name="Progress" Maximum="1" IsIndeterminate="True" />
+                </StackPanel>
+
+                <InfoBar x:Name="Notice" IsClosable="False" IsOpen="False" />
+
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,4,0,0">
+                    <Button Content="Close" Click="OnClose" CornerRadius="7" Padding="14,7" FontSize="12.5" />
+                    <Button x:Name="StopButton" Content="Cancel sending" Click="OnStop" CornerRadius="7" Padding="14,7"
+                            FontSize="12.5" Visibility="Collapsed" />
+                    <Button x:Name="OpenButton" Content="Open in Scribe" Click="OnOpen" CornerRadius="7" Padding="14,7"
+                            FontSize="12.5" FontWeight="SemiBold" Background="{ThemeResource OkAccentBrush}"
+                            Foreground="{ThemeResource OkOnAccentBrush}" BorderThickness="0" Visibility="Collapsed" />
+                    <Button x:Name="SendButton" Content="Send" Click="OnSend" CornerRadius="7" Padding="18,7"
+                            FontSize="12.5" FontWeight="SemiBold" Background="{ThemeResource OkAccentBrush}"
+                            Foreground="{ThemeResource OkOnAccentBrush}" BorderThickness="0" />
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+        <Grid x:Name="DragRegion" Height="42" VerticalAlignment="Top" Background="Transparent" />
+    </Grid>
+</Window>

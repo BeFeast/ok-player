@@ -212,6 +212,9 @@
                 <MenuFlyoutItem x:Name="OpenFileLocationItem" Text="Open file location" Click="OnOpenFileLocationClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE838;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="SendToScribeItem" Text="Send to Scribe&#x2026;" Click="OnSendToScribeClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F2;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE711;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -659,8 +662,8 @@
                                              slot — wired once the Scribe clip-transcribe endpoint lands (Core aligner + clip extractor done). -->
                                         <Button Style="{StaticResource OkSwitcherRowStyle}" IsEnabled="False"
                                                 Foreground="{ThemeResource OkAccentTextBrush}" Content="Auto-sync subtitles&#x2026;  (soon)" />
-                                        <Button Style="{StaticResource OkSwitcherRowStyle}" IsEnabled="False"
-                                                Foreground="{ThemeResource OkAccentTextBrush}" Content="Generate subtitles&#x2026;  (Scribe)" />
+                                        <Button x:Name="ScribeRow" Style="{StaticResource OkSwitcherRowStyle}" Click="OnSendToScribeClick"
+                                                Foreground="{ThemeResource OkAccentTextBrush}" Content="Send to Scribe&#x2026;" />
                                         <!-- Direct entry beats nudging: type a value (e.g. 3000), Enter/blur applies it.
                                              Up/Down buttons nudge by 50 ms; PageUp/Down in the field nudges by 500 ms. -->
                                         <StackPanel Orientation="Horizontal" Spacing="6" Margin="10,6,10,2">

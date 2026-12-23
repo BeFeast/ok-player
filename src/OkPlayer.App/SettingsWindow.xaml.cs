@@ -65,7 +65,7 @@ public sealed partial class SettingsWindow : Window
         LoadAppearance();
         ShowVersion();
         _loaded = true;
-        SelectInitialPanel(initialPanel); // land on About by default (or the deep-linked panel)
+        SelectPanel(initialPanel); // land on About by default (or the deep-linked panel)
     }
 
     [DllImport("user32.dll")]
@@ -93,9 +93,9 @@ public sealed partial class SettingsWindow : Window
         AppWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
     }
 
-    /// <summary>Drive the initial rail selection (rather than just toggling visibility) so the chosen panel's
+    /// <summary>Drive the rail selection (rather than just toggling visibility) so the chosen panel's
     /// load hook runs via <see cref="OnNavChanged"/>. Defaults to About; an unknown name also falls back to it.</summary>
-    private void SelectInitialPanel(string? panelName)
+    internal void SelectPanel(string? panelName)
     {
         int index = ResolvePanelIndex(panelName);
         if (index == 8)
@@ -1113,6 +1113,7 @@ public sealed partial class SettingsWindow : Window
         RetentionCombo.SelectedIndex = idx >= 0 ? idx : 0; // unknown value falls back to "Forever"
         _retentionReady = true;
 
+        LoadScribe();
         if (_assocBuilt)
         {
             RefreshAssocChecks();
@@ -1121,6 +1122,47 @@ public sealed partial class SettingsWindow : Window
         BuildAssoc(AssocVideoPanel, VideoExts);
         BuildAssoc(AssocAudioPanel, AudioExts);
         _assocBuilt = true;
+    }
+
+    private void LoadScribe()
+    {
+        ScribeServerBox.Text = ScribeConnection.Server;
+        ScribeTokenBox.Password = "";
+        ScribeTokenBox.PlaceholderText = ScribeConnection.HasToken ? "Entered for this session" : "Access token";
+        ScribeForgetButton.IsEnabled = ScribeConnection.Server.Length > 0;
+        ScribeStatus.Text = "";
+    }
+
+    private void OnScribeSave(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            ScribeConnection.Configure(ScribeServerBox.Text, ScribeTokenBox.Password);
+            LoadScribe();
+            ScribeStatus.Text = "Saved";
+        }
+        catch (ScribeException ex)
+        {
+            ScribeStatus.Text = ex.Message;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ScribeStatus.Text = "Couldn't save the server";
+        }
+    }
+
+    private void OnScribeForget(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            ScribeConnection.Forget();
+            LoadScribe();
+            ScribeStatus.Text = "Server removed";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ScribeStatus.Text = "Couldn't remove the server";
+        }
     }
 
     private void OnRetentionChanged(object sender, SelectionChangedEventArgs e)
