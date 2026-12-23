@@ -185,6 +185,25 @@ pub unsafe extern "C" fn okp_local_scene_movie(path: *const c_char) -> *mut c_ch
         .map_or(ptr::null_mut(), CString::into_raw)
 }
 
+/// Who is on screen at `seconds` of an open Jellyfin film: positions in the
+/// cast from `okp_jellyfin_focus`, and whether they are still being prepared.
+/// Reads memory only. Null when nothing is known. Free with okp_string_free.
+///
+/// # Safety
+/// `location` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_people(location: *const c_char, seconds: f64) -> *mut c_char {
+    if location.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(location) = unsafe { CStr::from_ptr(location) }.to_str() else {
+        return ptr::null_mut();
+    };
+    okp_core::jellyfin::people_on_screen(location, seconds)
+        .and_then(|value| CString::new(value.to_string()).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
+}
+
 /// In-memory projection for a verified reference edit. Free with okp_string_free.
 #[unsafe(no_mangle)]
 pub extern "C" fn okp_reference_scene_at(seconds: f64, original_audio: bool) -> *mut c_char {

@@ -55,17 +55,26 @@ extension PlayerApp {
         jellyfinLibrary.viewingChanged = { [weak self] in
             guard let self, !shuttingDown else { return }
             MainActor.assumeIsolated { self.browser.playlists.syncScope() }
+            prepareScenes()
             if history.showsWelcome { history.refreshWelcome() }
             if history.showsHistory { history.page.refresh() }
             if jellyfinLibrary.user == nil || jellyfinLibrary.applyingVisibility { browser.chrome.dismissSearch() }
         }
+        powerWatch = PowerWatch { [weak self] in self?.prepareScenes() }
         history.page.refreshPrivacy()
         configureJellyfinSignIn(directory: directory)
+    }
+
+    /// Any playback comes first, also a local file, an online video or music.
+    func prepareScenes() {
+        guard !smoke, verification == nil, !shuttingDown else { return }
+        jellyfinLibrary.prepareScenes(during: client?.store.snapshot.status ?? .idle, plentiful: PowerWatch.plentiful)
     }
 
     func updateViewing(_ store: SessionStore, batch: EventBatch) {
         let guest = store.privateSession
         jellyfinLibrary.observePlayback(store.snapshot, privateSession: guest, batch: batch)
+        prepareScenes()
         localCatalog?.setPrivate(guest)
         MainActor.assumeIsolated { self.browser.playlists.syncScope() }
         guard browser.chrome.isPrivate != guest else { return }

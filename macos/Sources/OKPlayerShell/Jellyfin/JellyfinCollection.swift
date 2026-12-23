@@ -21,7 +21,7 @@ extension JellyfinTitle {
 }
 
 extension JellyfinView {
-    private func start(_ item: JellyfinTitle, fromBeginning: Bool = false) {
+    func start(_ item: JellyfinTitle, fromBeginning: Bool = false) {
         library.selection = item
         library.play(item, fromStart: fromBeginning, ready: play)
     }
@@ -75,7 +75,7 @@ extension JellyfinView {
         }
     }
 
-    private func poster(_ item: JellyfinTitle) -> some View {
+    func poster(_ item: JellyfinTitle) -> some View {
         Rectangle().fill(PaletteRole.surfaceRaised.swiftUI)
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .overlay {
@@ -148,7 +148,8 @@ extension JellyfinView {
 
     func details(_ item: JellyfinTitle, width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 18) {
-            spotlight(item, width: width, detail: true)
+            let movie = item.kind == "Movie"
+            if movie { movieHeader(item, width: width) } else { spotlight(item, width: width, detail: true) }
             let copies = library.copies(for: item)
             if !copies.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -174,18 +175,19 @@ extension JellyfinView {
                     Text("Each file keeps its own playback position.").font(.callout).foregroundStyle(.secondary)
                 }
             }
-            HStack {
-                Button { library.queueNext(item) } label: {
-                    Label("Play Next", systemImage: "text.insert")
+            if !movie {
+                HStack {
+                    Button { library.queueNext(item) } label: {
+                        Label("Play Next", systemImage: "text.insert")
+                    }
+                    .disabled(library.busy || (library.multipleSources && library.chosen == nil))
+                    if library.queued.first?.id == item.id { Text("Up next").foregroundStyle(.secondary) }
                 }
-                .disabled(library.busy || (library.multipleSources && library.chosen == nil))
-                if library.queued.first?.id == item.id { Text("Up next").foregroundStyle(.secondary) }
             }
             if let catalog, let inspectLocal, !library.privateSession, item.kind == "Movie", item.filmHint != nil {
                 JellyfinLocalAlternatives(item: item, catalog: catalog, inspect: inspectLocal)
             }
-            if let page = library.details {
-                MovieSetup(library: library, page: page)
+            if library.details != nil {
                 JellyfinMatchButton(library: library, item: item, play: play, openSeparate: openSeparate)
             } else if library.detailsFailed {
                 Button("Retry movie details") { library.loadDetails(item) }
@@ -200,14 +202,16 @@ extension JellyfinView {
                     .disabled(library.busy)
                 }
             }
-            if let overview = item.overview, !overview.isEmpty {
+            if !movie, let overview = item.overview, !overview.isEmpty {
                 Text(overview).font(.system(size: 15)).lineSpacing(4)
                     .frame(maxWidth: 690, alignment: .leading).textSelection(.enabled)
             }
             if let page = library.details {
-                MovieCredits(page: page) { chapter in
+                MovieCredits(page: page, width: width, offline: library.privateSession,
+                             trailer: openSeparate == nil ? nil : { openTrailer($0) }) { chapter in
                     library.play(item, chapter: chapter, ready: play)
                 }.id(page.key)
+                similarMovies(item, width: width)
             }
             Label(library.reportingSummary, systemImage: library.syncEnabled ? "arrow.triangle.2.circlepath" : "lock")
                 .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)

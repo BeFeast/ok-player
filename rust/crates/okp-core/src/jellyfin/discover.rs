@@ -21,6 +21,7 @@ pub(super) enum Shelf {
     Recent,
     Search,
     Lookup,
+    Related,
     Movies(u32),
     Children(uuid::Uuid, uuid::Uuid, u32),
     // Album covers and audio grants must never authorize video commands.
@@ -485,6 +486,39 @@ impl Catalogue {
             reply["home"] = self.home(viewing);
         }
         Ok(reply)
+    }
+
+    /// Replace nothing that a film page already offered. Going back from a
+    /// similar film must still find the one that led there.
+    pub(super) fn relate(
+        &mut self,
+        id: &str,
+        found: Vec<(Value, Option<MovieIdentity>)>,
+        viewing: &Viewing,
+    ) -> Result<Value, Failure> {
+        let source = self.row(id)?.clone();
+        let own = source["movieKey"].as_str().map(str::to_owned);
+        let mut seen = HashSet::new();
+        let mut identities = HashMap::new();
+        let mut items = Vec::new();
+        for (row, identity) in found {
+            let key = row["movieKey"].as_str().or(row["id"].as_str());
+            let Some(key) = key.map(str::to_owned) else {
+                continue;
+            };
+            if row["id"] == id || Some(&key) == own.as_ref() || !seen.insert(key) {
+                continue;
+            }
+            if let (Some(identity), Some(id)) = (identity, row["id"].as_str()) {
+                identities.insert(id.to_owned(), identity);
+            }
+            items.push(row);
+        }
+        let mut rows = items.clone();
+        rows.push(source);
+        rows.extend(self.rows(Shelf::Related).iter().take(240).cloned());
+        self.update_with_identities(Shelf::Related, json!({"items":rows}), identities, viewing)?;
+        Ok(json!({"items":items}))
     }
 
     pub(super) fn resolve_folder_movie_key(

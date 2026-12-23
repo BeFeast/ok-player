@@ -83,23 +83,12 @@ struct HistoryView: View {
             }
             .foregroundStyle(.primary)
             if !model.privateSession && showFilters {
-                HStack(spacing: 5) {
-                    filter("All", nil)
-                    filter("Movies", .movie)
-                    filter("Series", .series)
-                    filter("YouTube", .youtube)
-                    Button { model.showMoreFilters.toggle() } label: {
-                        HStack(spacing: 3) {
-                            Text("More")
-                            Image(systemName: model.showMoreFilters ? "chevron.down" : "chevron.right")
-                                .font(.caption2)
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.horizontal, 9).frame(height: 26)
-                        .background(moreSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08),
-                                    in: Capsule())
-                        .contentShape(Capsule())
-                    }.accessibilityLabel("More filters")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) { mainFilters; missingFilter }
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 5) { mainFilters }
+                        missingFilter
+                    }
                 }.buttonStyle(.plain)
                 if model.showMoreFilters {
                     ViewThatFits(in: .horizontal) {
@@ -110,13 +99,67 @@ struct HistoryView: View {
                     Button("Clear filters", action: model.clearFilters).buttonStyle(.link)
                 }
             }
-            if (canSwitch || !model.search.isEmpty) && !model.summary.isEmpty {
+            if model.showsMissing {
+                if model.listsAllMissing { missingBar }
+            } else if (canSwitch || !model.search.isEmpty) && !model.summary.isEmpty {
                 Text(model.summary)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
         }
         .padding(.bottom, 12)
+    }
+
+    @ViewBuilder private var mainFilters: some View {
+        filter("All", nil)
+        filter("Movies", .movie)
+        filter("Series", .series)
+        filter("YouTube", .youtube)
+        Button { model.showMoreFilters.toggle() } label: {
+            HStack(spacing: 3) {
+                Text("More")
+                Image(systemName: model.showMoreFilters ? "chevron.down" : "chevron.right")
+                    .font(.caption2)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 9).frame(height: 26)
+            .background(moreSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08),
+                        in: Capsule())
+            .contentShape(Capsule())
+        }.accessibilityLabel("More filters")
+    }
+
+    /// Offered only while there are files to find or remove.
+    @ViewBuilder private var missingFilter: some View {
+        if model.missingCount > 0 {
+            HistoryButton("filter-missing", action: model.showMissing) {
+                chip("Missing \(model.missingCount)", active: model.showsMissing)
+            }
+            .fixedSize()
+            .accessibilityAddTraits(model.showsMissing ? .isSelected : [])
+            .help("Files that are no longer where you opened them")
+        }
+    }
+
+    private var missingBar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.missingCount == 1 ? "1 file is no longer where you opened it"
+                    : "\(model.missingCount) files are no longer where you opened them")
+                    .font(.callout.weight(.semibold))
+                Text("Removing them also forgets their saved positions. Nothing is deleted from disk.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            HistoryButton("remove-missing", action: model.requestRemoveMissing) {
+                Text(model.missingCount == 1 ? "Remove…" : "Remove All \(model.missingCount)…").foregroundStyle(.red)
+            }.fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(PaletteRole.surfaceRaised.swiftUI, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(PaletteRole.borderSubtle.swiftUI, lineWidth: 0.5))
     }
 
     private var historySearch: some View {
@@ -174,13 +217,16 @@ struct HistoryView: View {
     }
 
     private func filter(_ title: String, _ value: HistoryCategory?) -> some View {
-        let active = model.category == value
-        return Button { model.setCategory(value) } label: {
-            Text(title).font(.system(size: 12, weight: active ? .semibold : .medium))
-                .padding(.horizontal, 10).frame(height: 26)
-                .background(active ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08), in: Capsule())
-                .contentShape(Capsule())
-        }.accessibilityAddTraits(active ? .isSelected : [])
+        let active = model.category == value && !model.showsMissing
+        return Button { model.setCategory(value) } label: { chip(title, active: active) }
+            .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func chip(_ title: String, active: Bool) -> some View {
+        Text(title).font(.system(size: 12, weight: active ? .semibold : .medium))
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(active ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08), in: Capsule())
+            .contentShape(Capsule())
     }
 
     private func banner(_ text: String, symbol: String, role: Color) -> some View {
@@ -218,7 +264,7 @@ struct HistoryView: View {
         case .sections(let sections):
             ScrollViewReader { reader in
                 rows(sections, columns: columns)
-                    .id(model.search + "/" + (model.category?.rawValue ?? ""))
+                    .id(model.search + "/" + (model.showsMissing ? "missing" : model.category?.rawValue ?? ""))
                     .onChange(of: model.scrollTarget, initial: true) { _, target in
                         guard let target else { return }
                         reader.scrollTo(target)
@@ -346,7 +392,7 @@ struct HistoryRow: View {
         Group {
             VStack(alignment: .leading, spacing: 2) {
                 if cover { coverItem } else { listItem }
-                if let preview = entry.previewFrom {
+                if let preview = entry.previewFrom, entry.isAvailable {
                     ResumeChoices(main: entry.position, preview: preview,
                                   resume: { model.open(entry, .resume) },
                                   show: { model.open(entry, .resume, preview: true) })
@@ -379,7 +425,7 @@ struct HistoryRow: View {
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {
-                        Text(entry.isAvailable ? historyStateText(entry) : "Missing")
+                        Text(entry.isAvailable ? historyStateText(entry) : entry.unavailableLabel)
                             .font(.caption.weight(.semibold)).monospacedDigit()
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6).padding(.vertical, 3)
@@ -391,6 +437,9 @@ struct HistoryRow: View {
             .buttonStyle(.plain)
             .disabled(!entry.isAvailable)
             .accessibilityLabel("Resume \(entry.title)")
+            .overlay(alignment: .bottomLeading) {
+                if entry.isMissing { findButton.padding(10) }
+            }
             HStack(spacing: 5) {
                 Button { model.open(entry, .resume) } label: {
                     Text(entry.title).font(.body.weight(.semibold)).lineLimit(1)
@@ -412,37 +461,28 @@ struct HistoryRow: View {
 
     private var listItem: some View {
         HStack(spacing: 8) {
-            Button { model.open(entry, .resume) } label: {
+            if entry.isMissing {
                 HStack(spacing: 12) {
-                    HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
-                                  width: 64, height: 36)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.title)
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        HistorySourceLine(entry: entry)
-                    }
-                    Spacer(minLength: 4)
-                    VStack(alignment: .trailing, spacing: 3) {
-                        Text(entry.whenLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(entry.isAvailable ? historyStateText(entry) : "Missing")
-                            .font(.caption.weight(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    listLead.opacity(0.6)
+                    findButton
+                    listTrail
                 }
                 .frame(maxWidth: .infinity, minHeight: 54)
-                .contentShape(Rectangle())
+                .help(entry.source.location)
+            } else {
+                Button { model.open(entry, .resume) } label: {
+                    HStack(spacing: 12) {
+                        listLead
+                        listTrail
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 54)
+                    .contentShape(Rectangle())
+                }
+                .frame(minWidth: 0, maxWidth: .infinity)
+                .disabled(!entry.isAvailable)
+                .buttonStyle(.plain)
+                .help(entry.source.kind == .local ? entry.source.location : entry.location)
             }
-            .frame(minWidth: 0, maxWidth: .infinity)
-            .disabled(!entry.isAvailable)
-            .buttonStyle(.plain)
-            .help(entry.source.kind == .local ? entry.source.location : entry.location)
             menu
         }
         .padding(.horizontal, 8)
@@ -452,6 +492,43 @@ struct HistoryRow: View {
                 RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06))
             }
         }
+    }
+
+    private var listLead: some View {
+        HStack(spacing: 12) {
+            HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
+                          width: 64, height: 36)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                HistorySourceLine(entry: entry)
+            }
+            Spacer(minLength: 4)
+        }
+    }
+
+    private var listTrail: some View {
+        VStack(alignment: .trailing, spacing: 3) {
+            Text(entry.whenLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(entry.isAvailable ? historyStateText(entry) : entry.unavailableLabel)
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var findButton: some View {
+        HistoryButton("find:\(entry.id)", action: { model.requestFind(entry) }) { Text("Find…") }
+            .controlSize(.small)
+            .fixedSize()
+            .accessibilityLabel("Find \(entry.title)")
+            .help("Choose where this file is now")
     }
 
     private var menu: some View {
@@ -473,6 +550,10 @@ struct HistoryRow: View {
     }
 
     @ViewBuilder private var actions: some View {
+        if entry.isMissing {
+            Button("Find File…", systemImage: "magnifyingglass") { model.requestFind(entry) }
+            Divider()
+        }
         Button("Resume", systemImage: "play.fill") { model.open(entry, .resume) }
             .disabled(!entry.isAvailable)
         Button("Play from Start", systemImage: "backward.end.fill") { model.open(entry, .fromStart) }

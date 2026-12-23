@@ -317,4 +317,28 @@ extension FocusTests {
         XCTAssertNil(overlay.scene)
         XCTAssertEqual(overlay.castCount, 2)
     }
+
+    @MainActor
+    func testThePanelFollowsWhoIsOnScreen() async throws {
+        let overlay = FocusOverlay()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        var asked: [Double] = []
+        overlay.show(in: root, positionSeconds: 5, load: { _ in Self.credits }, people: { seconds in
+            asked.append(seconds)
+            if seconds < 10 { return .init(visible: [], state: .preparing) }
+            return .init(visible: seconds < 20 ? [1] : [], state: .ready)
+        }, seek: { _ in })
+        defer { overlay.dismiss() }
+        overlay.update(positionSeconds: 5)
+        XCTAssertNil(overlay.onScreen, "Positions mean nothing before the cast arrives")
+        await overlay.work?.value
+        XCTAssertEqual(overlay.onScreen?.state, .preparing)
+        overlay.update(positionSeconds: 12)
+        XCTAssertEqual(overlay.onScreen?.visible, [1])
+        overlay.update(positionSeconds: 25)
+        XCTAssertEqual(overlay.onScreen?.visible, [])
+        XCTAssertEqual(asked, [5, 12, 25])
+        overlay.dismiss()
+        XCTAssertNil(overlay.onScreen)
+    }
 }
