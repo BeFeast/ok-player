@@ -280,3 +280,148 @@ impl JumpAhead {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(start: f64, offer_end: f64, target: f64) -> JumpPoint {
+        JumpPoint {
+            start,
+            offer_end,
+            target,
+        }
+    }
+
+    /// The shape YouTube sends: numbers in the skip data, strings in the cue range.
+    fn action(start: u64, cue_end: u64, end: u64) -> Value {
+        json!({
+            "cueRange": {
+                "startTimeMilliseconds": start.to_string(),
+                "endTimeMilliseconds": cue_end.to_string(),
+            },
+            "smartSkipMetadata": {"smartSkipData": {"startMillis": start, "endMillis": end}},
+        })
+    }
+
+    fn reply(actions: Vec<Value>) -> Value {
+        json!({"playerOverlays": {"playerOverlayRenderer": {"playerOverlayLayerRenderers": [
+            {"playerOverlayLayerRenderer": {"timelyActionsOverlayData": {
+                "primaryTimelyActions": actions,
+            }}},
+        ]}}})
+    }
+
+    #[test]
+    fn the_reply_gives_every_point_by_start() {
+        // The intro comes last in YouTube's own order.
+        let points = from_next_reply(&reply(vec![
+            action(37_120, 72_200, 82_200),
+            action(0, 24_000, 34_000),
+        ]));
+        assert_eq!(points, [point(0.0, 24.0, 34.0), point(37.12, 72.2, 82.2)]);
+    }
+
+    #[test]
+    fn a_reply_without_usable_points_gives_none() {
+        for reply in [
+            json!({}),
+            reply(vec![]),
+            reply(vec![json!({"cueRange": {"startTimeMilliseconds": "5000"}})]),
+            reply(vec![action(80_000, 70_000, 60_000)]),
+            reply(vec![json!({"smartSkipMetadata": {"smartSkipData": {
+                "startMillis": -1, "endMillis": "soon",
+            }}})]),
+        ] {
+            assert_eq!(from_next_reply(&reply), [], "{reply}");
+        }
+    }
+
+    #[test]
+    fn an_ad_chapter_ends_where_the_next_one_starts() {
+        let chapters = [
+            (0.0, Some("Welcome")),
+            (34.0, Some("Ad Spot")),
+            (87.0, Some("Question 1")),
+            (200.0, Some("[Реклама]")),
+            (230.0, Some("Sponsor: Brand")),
+            (260.0, Some("Question 2")),
+            (300.0, Some("Sponsor")),
+        ];
+        // Neighbouring ads are one; the ad in the last chapter has no marked end.
+        assert_eq!(
+            from_ad_chapters(&chapters),
+            [point(34.0, 86.0, 87.0), point(200.0, 259.0, 260.0)]
+        );
+    }
+
+    #[test]
+    fn a_chapter_about_ads_is_not_an_ad() {
+        for title in [
+            "How to find podcast sponsors",
+            "Pleasing A Sponsor",
+            "Полезная реклама",
+            "SOC as Advertised?",
+            "Adventure",
+            "",
+        ] {
+            let chapters = [(10.0, Some(title)), (60.0, Some("Next"))];
+            assert_eq!(from_ad_chapters(&chapters), [], "{title}");
+        }
+        assert_eq!(from_ad_chapters::<&str>(&[(10.0, None), (60.0, None)]), []);
+    }
+
+    fn sample() -> JumpAhead {
+        let mut jumps = JumpAhead::default();
+        jumps.set_points(vec![point(37.12, 72.2, 82.2)]);
+        jumps
+    }
+
+    #[test]
+    fn the_dot_stands_at_the_target_while_the_stretch_plays() {
+        let jumps = sample();
+        assert_eq!(jumps.dot(30.0), None);
+        assert_eq!(jumps.dot(40.0), Some(82.2));
+        // The button is gone by now, the dot is still ahead.
+        assert_eq!(jumps.dot(80.0), Some(82.2));
+        assert_eq!(jumps.dot(82.2), None);
+    }
+
+    #[test]
+    fn the_jump_is_offered_only_inside_its_range() {
+        let mut jumps = sample();
+        assert_eq!(jumps.offer(30.0), None);
+        assert_eq!(jumps.offer(40.0), Some(JumpOffer::Ahead { to: 82.2 }));
+        assert_eq!(jumps.offer(75.0), None);
+        assert_eq!(jumps.take(75.0), None);
+    }
+
+    #[test]
+    fn a_jump_can_be_undone_for_a_few_seconds_after_it_lands() {
+        let mut jumps = sample();
+        let back = Some(JumpOffer::Back { to: 47.0 });
+        assert_eq!(jumps.take(47.0), Some(82.2));
+        // The player still reports the old position while the seek is on its way.
+        assert_eq!(jumps.offer(47.4), back);
+        assert_eq!(jumps.offer(82.2), back);
+        assert_eq!(jumps.offer(90.0), back);
+        assert_eq!(jumps.offer(91.0), None);
+
+        assert_eq!(jumps.take(47.0), Some(82.2));
+        assert_eq!(jumps.take(83.0), Some(47.0));
+        assert_eq!(jumps.offer(47.0), Some(JumpOffer::Ahead { to: 82.2 }));
+    }
+
+    #[test]
+    fn seeking_elsewhere_or_opening_another_video_forgets_the_way_back() {
+        let mut jumps = sample();
+        jumps.take(47.0);
+        assert_eq!(jumps.offer(500.0), None);
+        assert_eq!(jumps.offer(84.0), None);
+
+        jumps.take(47.0);
+        jumps.set_points(Vec::new());
+        assert_eq!(jumps.offer(84.0), None);
+        assert_eq!(jumps.dot(47.0), None);
+    }
+}
