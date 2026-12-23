@@ -42,7 +42,7 @@ public sealed class PlaylistRow
     public Microsoft.UI.Xaml.Visibility CheckVisibility => Vis(IsWatched && !IsCurrent);
     public Microsoft.UI.Xaml.Visibility CircleVisibility => Vis(!IsWatched && !IsCurrent);
     public double RowOpacity => IsWatched && !IsCurrent ? 0.55 : 1.0;
-    public bool CanMoveUp => Index > 0;
+    public bool CanMoveUp { get; set; }
     public bool CanMoveDown { get; set; }
     public bool CanPlayNext { get; set; }
     public bool CanRemove { get; set; }

@@ -4,66 +4,51 @@ namespace OkPlayer.Tests;
 
 public class FolderScanTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), $"okplayer-scan-{Guid.NewGuid():N}");
+    private readonly TempFolder _root = new();
 
-    public FolderScanTests() => Directory.CreateDirectory(_root);
+    public void Dispose() => _root.Dispose();
 
-    public void Dispose()
-    {
-        try { Directory.Delete(_root, recursive: true); } catch { }
-    }
-
-    private void Touch(params string[] relativePaths)
-    {
-        foreach (string rel in relativePaths)
-        {
-            string full = Path.Combine(_root, rel);
-            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-            File.WriteAllText(full, "x");
-        }
-    }
+    private static List<string> MediaFiles(string root, int maxDepth = FolderScan.DefaultMaxDepth)
+        => new FolderScan { MaxDepth = maxDepth }.Run([root]).Media.Select(item => item.Path).ToList();
 
     [Fact]
     public void MediaFiles_CollectsRecursively_NaturalSorted_SkipsNonMedia()
     {
-        Touch("b.mkv", "a.mp4", "notes.txt", Path.Combine("sub", "c.mkv"), Path.Combine("sub", "readme.nfo"));
+        _root.Touch("b.mkv", "a.mp4", "notes.txt", "sub/c10.mkv", "sub/c9.mkv", "sub/readme.nfo");
 
-        var media = FolderScan.MediaFiles(_root);
-
-        Assert.Equal(3, media.Count); // a.mp4, b.mkv, sub/c.mkv — .txt/.nfo excluded
-        Assert.EndsWith("a.mp4", media[0]); // natural-sorted by full path: a < b < sub
-        Assert.EndsWith("b.mkv", media[1]);
-        Assert.EndsWith("c.mkv", media[2]);
-        Assert.DoesNotContain(media, m => m.EndsWith(".txt") || m.EndsWith(".nfo"));
+        Assert.Equal(
+            new[] { "a.mp4", "b.mkv", "sub/c9.mkv", "sub/c10.mkv" }.Select(name => _root[name]),
+            MediaFiles(_root.Path));
     }
 
     [Fact]
     public void MediaFiles_RespectsMaxDepth()
     {
-        Touch("top.mkv", Path.Combine("d1", "deep.mkv"), Path.Combine("d1", "d2", "tooDeep.mkv"));
+        _root.Touch("top.mkv", "d1/deep.mkv", "d1/d2/tooDeep.mkv");
 
         // maxDepth 1: root files (depth 0) + one level down (depth 1). d1/d2 (depth 2) is not descended.
-        var media = FolderScan.MediaFiles(_root, maxDepth: 1);
-
-        Assert.Contains(media, m => m.EndsWith("top.mkv"));
-        Assert.Contains(media, m => m.EndsWith("deep.mkv"));
-        Assert.DoesNotContain(media, m => m.EndsWith("tooDeep.mkv"));
+        Assert.Equal(new[] { _root["d1/deep.mkv"], _root["top.mkv"] }, MediaFiles(_root.Path, maxDepth: 1));
     }
 
     [Fact]
     public void MediaFiles_MissingRoot_ReturnsEmpty()
-        => Assert.Empty(FolderScan.MediaFiles(Path.Combine(_root, "does-not-exist")));
+    {
+        var result = new FolderScan().Run([_root["does-not-exist"]]);
+
+        Assert.Empty(result.Media);
+        Assert.Equal(new SkippedLink("does-not-exist", LinkProblem.Missing), Assert.Single(result.Skipped));
+    }
 
     [Fact] // a child entry removed/locked mid-enumeration must not discard the siblings already seen
-    public void SafeList_KeepsEntriesEnumeratedBeforeAFault()
+    public void KeepsEntriesListedBeforeAFault()
     {
-        static IEnumerable<string> FaultsAfterTwo()
-        {
-            yield return "a";
-            yield return "b";
-            throw new IOException("entry vanished mid-enumeration");
-        }
+        var files = new FakeFolderFiles();
+        files.Folder("films", "a.mkv", "b.mkv").Fail("films", new IOException("entry vanished mid-enumeration"));
+        files.Folder("films/later", "c.mkv");
 
-        Assert.Equal(new[] { "a", "b" }, FolderScan.SafeList(FaultsAfterTwo));
+        var result = files.Scan().Run([files["films"]]);
+
+        Assert.Equal(new[] { "a.mkv", "b.mkv", "c.mkv" }, result.Media.Select(item => Path.GetFileName(item.Path)));
+        Assert.False(result.Complete);
     }
 }
