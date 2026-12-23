@@ -109,7 +109,7 @@ extension PlayerApp {
         guard host.superview == nil else { return }
         root.addSubview(host, positioned: .below, relativeTo: video)
         NSLayoutConstraint.activate([
-            host.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 46),
+            host.topAnchor.constraint(equalTo: root.topAnchor, constant: BrowserToolbar.height),
             host.bottomAnchor.constraint(equalTo: history.welcomeView.superview === root
                 ? history.welcomeView.bottomAnchor : root.bottomAnchor),
             host.leadingAnchor.constraint(equalTo: root.leadingAnchor),
