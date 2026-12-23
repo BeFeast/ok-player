@@ -136,6 +136,19 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-natives.ps1
 
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        if: steps.decision.outputs.should_build == 'true'
+        with:
+          toolchain: 1.98.1
+          target: x86_64-pc-windows-msvc
+          cache-workspaces: rust
+          rustflags: ''
+
+      - name: Build the shared Rust core (okp_ffi.dll)
+        if: steps.decision.outputs.should_build == 'true'
+        shell: pwsh
+        run: ./scripts/build-windows-ffi.ps1
+
       - name: Build C# solution
         if: steps.decision.outputs.should_build == 'true'
         run: dotnet build OkPlayer.sln -c Release

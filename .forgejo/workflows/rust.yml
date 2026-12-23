@@ -241,7 +241,7 @@ jobs:
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/lane-split.Tests.sh
 
-      - name: Feeds workflow keeps the signed-archive handoff intact
+      - name: Feeds workflow runs on hosted runners and deploys the whole site
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/feeds-workflow.Tests.sh
 
@@ -401,6 +401,10 @@ jobs:
       - name: APT repository generator policy tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/apt-repo-generator.Tests.sh
+
+      - name: Signed APT archive carry-over tests
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: ./scripts/tests/mirror-apt-archive.Tests.sh
 
       - name: Candidate GTK binary resolution stays correct
         if: steps.source-evidence.outputs.reused != 'true'

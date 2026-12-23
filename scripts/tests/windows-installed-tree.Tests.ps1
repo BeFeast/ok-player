@@ -21,6 +21,7 @@ New-Item -ItemType Directory -Path $work -Force | Out-Null
 $plausibleSizes = @{
     'OkPlayer.exe'             = 256KB
     'libmpv-2.dll'             = 4MB
+    'okp_ffi.dll'              = 4MB
     'ffmpeg.exe'               = 4MB
     'LICENSE.txt'              = 32KB
     'LICENSE.LGPL-3.0.txt'     = 7KB
@@ -29,6 +30,7 @@ $plausibleSizes = @{
 $allFiles = @(
     'OkPlayer.exe',
     'libmpv-2.dll',
+    'okp_ffi.dll',
     'ffmpeg.exe',
     'LICENSE.txt',
     'LICENSE.LGPL-3.0.txt',
@@ -117,6 +119,9 @@ try {
     Assert-Rejects -Label 'a tree without the playback engine is rejected' `
         -Root (New-InstallRoot -Name 'no-libmpv' -Omit @('libmpv-2.dll')) `
         -Expected @('libmpv-2.dll', 'missing')
+    Assert-Rejects -Label 'a tree without the shared core is rejected' `
+        -Root (New-InstallRoot -Name 'no-okp-ffi' -Omit @('okp_ffi.dll')) `
+        -Expected @('okp_ffi.dll', 'missing')
     Assert-Rejects -Label 'a tree without ffmpeg is rejected' `
         -Root (New-InstallRoot -Name 'no-ffmpeg' -Omit @('ffmpeg.exe')) `
         -Expected @('ffmpeg.exe', 'missing')
@@ -146,6 +151,9 @@ try {
     Assert-Rejects -Label 'a zero-byte playback engine is rejected' `
         -Root (New-InstallRoot -Name 'empty-libmpv' -Truncate @{ 'libmpv-2.dll' = 0 }) `
         -Expected @('libmpv-2.dll', 'truncated', '0 bytes')
+    Assert-Rejects -Label 'a zero-byte shared core is rejected' `
+        -Root (New-InstallRoot -Name 'empty-okp-ffi' -Truncate @{ 'okp_ffi.dll' = 0 }) `
+        -Expected @('okp_ffi.dll', 'truncated')
     Assert-Rejects -Label 'a zero-byte ffmpeg is rejected' `
         -Root (New-InstallRoot -Name 'empty-ffmpeg' -Truncate @{ 'ffmpeg.exe' = 0 }) `
         -Expected @('ffmpeg.exe', 'truncated')

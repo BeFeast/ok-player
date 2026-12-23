@@ -1,5 +1,25 @@
 # APT repository lane
 
+> **Status: frozen (issue #1518).** The internal builder that could reach the signing key is
+> retired, and no lane builds new Linux `.deb` packages; Linux beta builds ship as a signed
+> AppImage through a separate channel. The archive stays online at its last signed contents
+> (signed 2026-08-01), so existing subscriptions keep working but receive no new versions.
+>
+> Every Pages deploy replaces the whole site, so *Update Feeds* carries the archive over with
+> `scripts/mirror-apt-archive.sh`. That script downloads the live archive, requires `InRelease`
+> and `Release.gpg` of both suites to verify against the committed public key, checks every
+> index and package against the signed digests, and copies the bytes unchanged. It has no
+> signing key and no unsigned fallback: if anything is missing or differs, the deploy fails and
+> the previous site stays up.
+>
+> The live site is therefore the source of the next copy. If `apt/` is ever lost from it, deploys
+> fail until the archive is restored or deliberately retired by removing the step.
+>
+> The rest of this document describes how the archive was generated; the generator and its
+> tests are kept. To publish new versions again, run `scripts/build-apt-repo.sh` and
+> `scripts/verify-apt-repo.sh` on a builder that can reach the key, in place of the carry-over
+> step.
+
 Debian and Ubuntu users should not have to watch a Releases page. This lane publishes a signed
 APT repository on the same GitHub Pages site that already serves the JSON update feeds, so
 `apt upgrade` — and every desktop update notifier built on top of it — carries OK Player along
@@ -86,9 +106,9 @@ its own container case for the upgrade path before it could be trusted.
 ### One pool, one key, one generator
 
 Both suites are produced by one run of `scripts/build-apt-repo.sh` and signed by one key in one
-loop. There is no second archive and no second signing path;
-`scripts/tests/feeds-workflow.Tests.sh` asserts that `build-apt-repo.sh` appears exactly once in
-the workflow, in the signing job.
+loop. There is no second archive and no second signing path. While the archive is frozen,
+`scripts/tests/feeds-workflow.Tests.sh` asserts that no job in *Update Feeds* runs
+`build-apt-repo.sh` or references the signing credentials.
 
 They share `pool/`. The pool is indexed **once** with `dpkg-scanpackages`, and each suite's
 `Packages` is a subset of that single index, so a package both suites carry is stored once and
@@ -390,6 +410,9 @@ A missing container runtime is a hard failure (exit 127), not a skip. This gate 
 that distinguishes a working archive from a plausible-looking one.
 
 ## Operating it
+
+The first two points describe the lane before it was frozen (see the status at the top); a
+revived lane would need them again.
 
 * The lane runs inside *Update Feeds* (`.github/workflows/publish-update-feeds.yml`), which is
   the only writer of the Pages site. `release-linux.yml` calls it with `secrets: inherit` after
