@@ -504,6 +504,11 @@ final class JellyfinLibrary {
         return openedEdition.edition
     }
 
+    /// What this library opened as `source`, while its account is signed in.
+    func playbackTitle(for source: MediaSource?) -> JellyfinTitle? {
+        playbackEdition(for: source) == nil ? nil : openedEdition?.title
+    }
+
     private func clearPlaybackThumbnail() {
         guard let source = thumbnailSource else { return }
         thumbnailSource = nil
@@ -512,7 +517,7 @@ final class JellyfinLibrary {
     }
 
     /// Only the library that issued this stream can resolve its
-    /// picture. Never pass its opaque route to the system media center.
+    /// picture. Now Playing gets the picture, never this opaque route.
     func updatePlaybackThumbnail(_ snapshot: SessionSnapshot, guestQueue: Bool) {
         guard !guestQueue, !privateSession, snapshot.hasActiveMedia, !applyingVisibility, !previewing,
               user != nil, let source = snapshot.source, source.isJellyfinStream,
@@ -1768,6 +1773,8 @@ final class JellyfinLibrary {
                 }
                 touchPoster(id)
                 posters[id] = image
+                // Now Playing shows the album's cover too.
+                if musicAlbum?.id == id { musicSession.onTransportChange() }
                 trimPosters()
             }
             drainImages()

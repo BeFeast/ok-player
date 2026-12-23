@@ -79,6 +79,7 @@ struct NowPlayingState: Equatable {
     var playback: MPNowPlayingPlaybackState
     var queue: QueuePosition
     var chapterCount: Int
+    var details: NowPlayingDetails?
 
     /// The state for a snapshot, or `nil` when no media is open.
     init?(snapshot: SessionSnapshot, queue: QueuePosition = .single) {
@@ -151,6 +152,8 @@ enum NowPlayingInfo {
             MPNowPlayingInfoPropertyChapterCount: state.chapterCount,
         ]
         if let duration = state.duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
+        if let artist = state.details?.artist { info[MPMediaItemPropertyArtist] = artist }
+        if let album = state.details?.album { info[MPMediaItemPropertyAlbumTitle] = album }
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         return info
     }

@@ -30,6 +30,12 @@ final class SystemIntegration: NSObject {
     private var artworkRequest: NowPlayingArtworkRequest?
     private var artworkGeneration: UInt64 = 0
     private var artworkTask: Task<Void, Never>?
+    /// A picture the Jellyfin library already holds for what plays. The loader above
+    /// never sees a library stream, and its address never leaves the app.
+    private var libraryArtwork: CGImage?
+    private var streamArtwork: (source: MediaSource, image: CGImage)?
+    private var albumArtwork: (poster: NSImage, image: CGImage)?
+    private var details: (source: MediaSource, value: NowPlayingDetails)?
 
     var library: JellyfinLibrary? {
         get { remote.library }
@@ -104,23 +110,73 @@ final class SystemIntegration: NSObject {
     func refreshTransport() {
         if let album = remote.activeAlbum, let track = album.musicTrack {
             updateArtwork(SessionSnapshot())
+            showLibraryArtwork(albumCover(album))
             let queue = album.musicQueue
             let index = queue.firstIndex(where: { $0 === track }) ?? 0
             let music = SessionSnapshot(status: album.musicPaused ? .paused : .playing,
                                         source: MediaSource(kind: .url, location: ""),
                                         timePos: album.musicPosition, duration: track.duration,
                                         title: privateSession ? "OK Player" : track.title)
-            nowPlaying.update(NowPlayingState(snapshot: music, queue: QueuePosition(index: index, count: queue.count)))
+            var state = NowPlayingState(snapshot: music, queue: QueuePosition(index: index, count: queue.count))
+            if !privateSession { state?.details = album.musicNowPlayingDetails }
+            nowPlaying.update(state)
         } else {
             // A guest queue can outlive the toggle. Keep controls available
             // without publishing a private file name or looking up its cover.
+            let hidden = guestQueue || privateSession
             updateArtwork(guestQueue ? SessionSnapshot() : snapshot)
+            let stream = !hidden && snapshot.hasActiveMedia && streamArtwork?.source == snapshot.source
+            showLibraryArtwork(stream ? streamArtwork?.image : nil)
             var state = NowPlayingState(snapshot: snapshot, queue: playlist?.position ?? .single)
-            if guestQueue || privateSession { state?.title = "OK Player" }
+            if hidden { state?.title = "OK Player" }
+            else if details?.source == snapshot.source { state?.details = details?.value }
             nowPlaying.update(state)
         }
         remote.mediaOpen = snapshot.source != nil
         remote.refresh()
+    }
+
+    /// Performer, channel or series of the open item, once the shell knows them.
+    func setDetails(_ value: NowPlayingDetails?, for source: MediaSource?) {
+        guard details?.source != source || details?.value != value else { return }
+        guard let source, let value else {
+            guard details != nil else { return }
+            details = nil
+            refreshTransport()
+            return
+        }
+        details = (source, value)
+        refreshTransport()
+    }
+
+    /// The library's picture for the stream it opened; `nil` withdraws it.
+    func setStreamArtwork(_ image: CGImage?, for source: MediaSource) {
+        if let image {
+            streamArtwork = (source, image)
+        } else {
+            guard streamArtwork?.source == source else { return }
+            streamArtwork = nil
+        }
+        refreshTransport()
+    }
+
+    private func albumCover(_ library: JellyfinLibrary) -> CGImage? {
+        guard !privateSession, let album = library.musicAlbum else { return nil }
+        guard let poster = library.posters[album.id] else {
+            // The library asks once and calls back through the transport change.
+            library.albumAppeared(album)
+            return nil
+        }
+        if let albumArtwork, albumArtwork.poster === poster { return albumArtwork.image }
+        guard let image = poster.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        albumArtwork = (poster, image)
+        return image
+    }
+
+    private func showLibraryArtwork(_ image: CGImage?) {
+        guard image !== libraryArtwork else { return }
+        libraryArtwork = image
+        nowPlaying.setArtwork(image.map(NowPlayingArtwork.make) ?? fallbackArtwork)
     }
 
     /// Off only for the hosted negative control: repeat and shuffle from the system
@@ -162,6 +218,10 @@ final class SystemIntegration: NSObject {
         artworkTask?.cancel()
         artworkTask = nil
         artworkRequest = nil
+        libraryArtwork = nil
+        streamArtwork = nil
+        albumArtwork = nil
+        details = nil
         onArtwork?(nil, nil)
         isStarted = false
         remote.stop()
