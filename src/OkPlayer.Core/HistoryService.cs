@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.Tasks;
+using OkPlayer.Core;
 
 namespace OkPlayer.App.Services;
 
@@ -38,6 +40,22 @@ public sealed class FileRecord
     public List<ChapterMark> UserChapters { get; set; } = new(); // user-added chapters (the file's own are read-only)
 }
 
+/// <summary>How an edit of the history that depends on the disk ended.</summary>
+public enum HistoryEditResult
+{
+    Done,
+    /// <summary>There was nothing to change.</summary>
+    Unchanged,
+    /// <summary>The chosen file does not exist.</summary>
+    NotThere,
+    /// <summary>The chosen file is not a video or audio file.</summary>
+    NotMedia,
+    /// <summary>The disk did not answer in time; nothing changed.</summary>
+    NoAnswer,
+    /// <summary>history.json could not be written; nothing changed.</summary>
+    NotSaved,
+}
+
 /// <summary>
 /// Per-file watch history persisted as human-readable JSON under %APPDATA%/OkPlayer (no database,
 /// per the storage decision). Keyed by full path; drives resume-on-open, bookmarks and the
@@ -54,6 +72,7 @@ public sealed class HistoryService
     private readonly string? _path; // null when AppData is unavailable — persistence is disabled, not fatal
     private readonly object _lock = new();
     private Dictionary<string, FileRecord> _records = new(StringComparer.OrdinalIgnoreCase);
+    private readonly MissingFiles _files; // which remembered files are gone, found out in the background
 
     /// <summary>
     /// Private (incognito) session: when true, no new playback data is recorded — <see cref="Record"/>,
@@ -64,13 +83,22 @@ public sealed class HistoryService
     /// </summary>
     public bool Private { get; set; }
 
-    /// <summary>Raised after records are removed out-of-band (<see cref="Clear"/> or
-    /// <see cref="PruneOlderThan"/>) so other windows — the player's continue-watching recents — can
+    /// <summary>Raised after records are removed or moved out-of-band (<see cref="Clear"/>,
+    /// <see cref="PruneOlderThan"/>, <see cref="RelocateAsync"/>, …) so other windows — the player's continue-watching recents — can
     /// refresh instead of showing stale entries.</summary>
     public event Action? Changed;
 
+    /// <summary>Raised on a background thread when a look at the disk changed an
+    /// <see cref="Availability"/> answer.</summary>
+    public event Action? AvailabilityChanged
+    {
+        add => _files.Changed += value;
+        remove => _files.Changed -= value;
+    }
+
     public HistoryService()
     {
+        _files = new MissingFiles(FileCheck.Check);
         try
         {
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OkPlayer");
@@ -81,9 +109,11 @@ public sealed class HistoryService
         Load();
     }
 
-    /// <summary>Test seam: persist to a caller-supplied path (or null for in-memory only) instead of %APPDATA%.</summary>
-    internal HistoryService(string? path)
+    /// <summary>Test seam: persist to a caller-supplied path (or null for in-memory only) instead of %APPDATA%,
+    /// and optionally replace the look at the disk.</summary>
+    internal HistoryService(string? path, MissingFiles? files = null)
     {
+        _files = files ?? new MissingFiles(FileCheck.Check);
         _path = path;
         Load();
     }
@@ -101,10 +131,11 @@ public sealed class HistoryService
         catch { /* corrupt/unreadable history is non-fatal — start fresh */ }
     }
 
-    private void Save()
+    /// <summary>Best-effort write that never throws. False when the file could not be written.</summary>
+    private bool Save()
     {
         if (_path is null)
-            return; // persistence disabled this session
+            return true; // persistence disabled this session
         string json;
         lock (_lock)
             json = JsonSerializer.Serialize(_records, JsonOpts);
@@ -119,7 +150,7 @@ public sealed class HistoryService
             {
                 File.WriteAllText(tmp, json);
                 File.Move(tmp, _path, overwrite: true); // replace in one step so a crash can't truncate history
-                break;
+                return true;
             }
             catch (Exception ex) when (attempt < 8 && ex is IOException or UnauthorizedAccessException)
             {
@@ -127,7 +158,7 @@ public sealed class HistoryService
             }
             catch
             {
-                break; // give up after the retries (or an unexpected error) — Save stays best-effort, never throws
+                return false; // give up after the retries (or an unexpected error) — Save stays best-effort, never throws
             }
         }
     }
@@ -284,37 +315,150 @@ public sealed class HistoryService
                 .ToList();
     }
 
-    /// <summary>Every tracked file that is still present, newest-opened first — the full History list. Unlike
-    /// <see cref="Recents"/> this keeps finished files and applies no resume-progress threshold. A genuinely
-    /// local-and-missing file is hidden so History never shows a dead path, but a network/URL entry is kept
-    /// (see <see cref="IsListable"/>) so a transiently-offline NFS/SMB file doesn't vanish.</summary>
+    /// <summary>Every tracked file, newest-opened first — the full History list. Unlike <see cref="Recents"/>
+    /// this keeps finished files, and files that are gone: History is where a moved file is found again or
+    /// its entry removed. Never touches the disk; see <see cref="Availability"/> for what is known of a file.</summary>
     public IReadOnlyList<(string Path, FileRecord Record)> All()
     {
         lock (_lock)
             return _records
-                .Where(kv => IsListable(kv.Key))
                 .OrderByDescending(kv => kv.Value.LastOpenedUtc, StringComparer.Ordinal)
                 .Select(kv => (kv.Key, kv.Value))
                 .ToList();
     }
 
-    /// <summary>Whether a tracked path should still be listed in History / recents. Local files are listed only
+    /// <summary>What the last look found out about a file, or null while there was none. Never touches the disk.</summary>
+    public FileAvailability? Availability(string path) => _files.Last(path);
+
+    /// <summary>Have every tracked local file looked at again in the background;
+    /// <see cref="AvailabilityChanged"/> follows if an answer differs.</summary>
+    public void CheckFiles()
+    {
+        List<string> paths;
+        lock (_lock)
+            paths = _records.Keys.Where(IsTrackable).ToList();
+        _files.Request(paths);
+    }
+
+    /// <summary>Remove those of the <paramref name="confirmed"/> entries whose files are still missing, in one
+    /// write. They are looked at once more first: a file that is back, or whose drive is not connected, keeps
+    /// its entry. Nothing is removed when the disk does not answer or the write fails.</summary>
+    public async Task<HistoryEditResult> RemoveMissingAsync(IEnumerable<string> confirmed)
+    {
+        List<string> paths;
+        lock (_lock)
+            paths = confirmed.Where(path => IsTrackable(path) && _records.ContainsKey(path)).ToList();
+        if (paths.Count == 0)
+            return HistoryEditResult.Unchanged;
+        if (await _files.ConfirmAsync(paths) is not { } missing)
+            return HistoryEditResult.NoAnswer;
+        var removed = new Dictionary<string, FileRecord>();
+        lock (_lock)
+        {
+            foreach (string path in missing)
+                if (_records.Remove(path, out var record))
+                    removed[path] = record;
+        }
+        if (removed.Count == 0)
+            return HistoryEditResult.Unchanged;
+        if (!Save())
+        {
+            lock (_lock)
+                foreach (var (path, record) in removed)
+                    _records.TryAdd(path, record);
+            return HistoryEditResult.NotSaved;
+        }
+        Changed?.Invoke();
+        return HistoryEditResult.Done;
+    }
+
+    /// <summary>The media at <paramref name="from"/> is now at <paramref name="to"/>: move its record there,
+    /// with position, tracks, bookmarks and chapters. When <paramref name="to"/> has a record of its own the
+    /// two become one (<see cref="Merge"/>). Does nothing in a <see cref="Private"/> session, which must not
+    /// write down a new place.</summary>
+    public async Task<HistoryEditResult> RelocateAsync(string from, string to)
+    {
+        if (Private)
+            return HistoryEditResult.Unchanged;
+        if (!IsTrackable(to) || !await Task.Run(() => File.Exists(to)))
+            return HistoryEditResult.NotThere;
+        if (!MediaFormats.IsMedia(to))
+            return HistoryEditResult.NotMedia;
+        FileRecord? old, other;
+        lock (_lock)
+        {
+            if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase) || !_records.Remove(from, out old))
+                return HistoryEditResult.Unchanged;
+            _records.Remove(to, out other);
+            FileRecord merged = Merge(old, other);
+            // Record() names an entry after its file, so a renamed file takes its new name.
+            if (string.IsNullOrEmpty(old.Title) || old.Title == Path.GetFileNameWithoutExtension(from))
+                merged.Title = Path.GetFileNameWithoutExtension(to);
+            _records[to] = merged;
+        }
+        if (!Save())
+        {
+            lock (_lock)
+            {
+                _records.Remove(to);
+                _records[from] = old;
+                if (other is not null)
+                    _records[to] = other;
+            }
+            return HistoryEditResult.NotSaved;
+        }
+        _files.MarkPresent(to);
+        Changed?.Invoke();
+        return HistoryEditResult.Done;
+    }
+
+    /// <summary>One record out of two of the same media, by the rules of the shared core: the furthest
+    /// progress, the latest opening and the bookmarks of both; anything else comes from
+    /// <paramref name="record"/>, or from <paramref name="other"/> where that one has nothing.</summary>
+    private static FileRecord Merge(FileRecord record, FileRecord? other)
+    {
+        other ??= new FileRecord();
+        FileRecord furthest = other.Finished || (!record.Finished && other.Position > record.Position) ? other : record;
+        var bookmarks = record.Bookmarks.ToList();
+        foreach (double time in other.Bookmarks)
+            if (!bookmarks.Any(b => Math.Abs(b - time) < 0.5))
+                bookmarks.Add(time);
+        bookmarks.Sort();
+        return new FileRecord
+        {
+            Position = furthest.Position,
+            Duration = furthest.Duration > 0 ? furthest.Duration : Math.Max(record.Duration, other.Duration),
+            Finished = furthest.Finished,
+            LastOpenedUtc = string.CompareOrdinal(record.LastOpenedUtc, other.LastOpenedUtc) >= 0
+                ? record.LastOpenedUtc : other.LastOpenedUtc,
+            Title = record.Title ?? other.Title,
+            // A poster can also be a mark that none could be made; a real one is worth more.
+            PosterPath = Path.IsPathFullyQualified(record.PosterPath ?? string.Empty)
+                ? record.PosterPath : other.PosterPath ?? record.PosterPath,
+            SubtitleId = record.SubtitleId ?? other.SubtitleId,
+            AudioId = record.AudioId ?? other.AudioId,
+            Bookmarks = bookmarks,
+            UserChapters = (record.UserChapters.Count > 0 ? record : other).UserChapters.ToList(),
+        };
+    }
+
+    /// <summary>Whether a tracked path should still be listed in recents. Local files are listed only
     /// while they exist (a deleted file shouldn't linger). But <see cref="File.Exists"/> is unreliable for
     /// network paths — an NFS/SMB share that is briefly slow, offline, or auth-gated returns <c>false</c> even
     /// when the file is there (Exists swallows the IO/timeout exception) — so a URL or a network path (UNC or a
     /// mapped network drive) is never hidden on a false Exists; only a genuinely local-and-missing file is
-    /// dropped. Without this, an NFS file vanished from History/recents on any transient blip.</summary>
+    /// dropped. Without this, an NFS file vanished from recents on any transient blip.</summary>
     private static bool IsListable(string path)
         => path.Contains("://", StringComparison.Ordinal) || IsNetworkPath(path) || File.Exists(path);
 
-    /// <summary>True for a UNC path or a path on a mapped network drive — see <see cref="NetworkPath"/>.
+    /// <summary>True for a UNC path or a path on a mapped network drive — see <see cref="OkPlayer.Core.NetworkPath"/>.
     /// Network paths are never hidden on a false <see cref="File.Exists"/> (a flaky share returns <c>false</c>
-    /// even when the file is there), so an NFS/SMB file doesn't vanish from History on a transient blip.</summary>
-    public static bool IsNetworkPath(string path) => OkPlayer.Core.NetworkPath.IsNetwork(path);
+    /// even when the file is there), so an NFS/SMB file doesn't vanish from recents on a transient blip.</summary>
+    public static bool IsNetworkPath(string path) => NetworkPath.IsNetwork(path);
 
     /// <summary>Testable core (injected drive-type probe) — forwards to <see cref="OkPlayer.Core.NetworkPath"/>.</summary>
     internal static bool IsNetworkPath(string path, Func<string, DriveType?> rootDriveType)
-        => OkPlayer.Core.NetworkPath.IsNetwork(path, rootDriveType);
+        => NetworkPath.IsNetwork(path, rootDriveType);
 
     /// <summary>Wipe all watch history (resume positions, recents, bookmarks, user chapters). Returns
     /// the number of file records removed. Persists the empty store so it survives restart.</summary>
