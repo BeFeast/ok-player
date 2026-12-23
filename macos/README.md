@@ -868,6 +868,11 @@ self-signed. A build signed with the existing persistent
 certificate keeps bundle identity `uk.oklabs.ok-player` and the designated
 requirement covered by existing macOS access grants.
 
+`scripts/swap-macos-build.py` puts a finished local build in place of the
+installed one. It waits until the player is closed, or until nobody uses the Mac
+and nothing is open or playing, never forces a quit, and puts the old version
+back when the new one does not start. `--check` prints what it would decide now.
+
 To publish Beta, dispatch **macOS PR check** on Forgejo main with
 `beta_source` set to the exact first-parent main SHA. The bridge publishes the
 verified GitHub-hosted ZIP for that revision. Routine preview builds leave the
