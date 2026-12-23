@@ -2281,6 +2281,8 @@ pub(crate) fn connect_state_poll(
         } else {
             subtitle_position_snapshot.set(None);
         }
+        let song = music_owns.then(|| empty_surface.music.chip()).flatten();
+        now_playing::refresh(&state, has_media, song.as_ref(), docked_poster.as_deref());
         {
             let state = state.borrow();
             update_mpris_snapshot(&mpris_snapshot, &mpris_signals, &state, playback);

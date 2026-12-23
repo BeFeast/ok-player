@@ -11,6 +11,8 @@ native/
 │  ├─ libmpv-2.dll          # GPL build, x64  (the engine — ~115 MB)
 │  ├─ libmpv.dll.a          # import lib (reference)
 │  └─ include/mpv/*.h       # client.h, render.h, render_gl.h (P/Invoke reference)
+├─ okp-ffi/
+│  └─ okp_ffi.dll          # the shared Rust core, built from rust/crates/okp-ffi by scripts/build-windows-ffi.ps1
 ├─ ffmpeg/
 │  └─ ffmpeg.exe           # GPL win64 static build (~140 MB) — media processing (sync clips, cut/convert)
 └─ angle/                   # libEGL.dll, libGLESv2.dll, d3dcompiler_47.dll (provenance TBD — see render notes)
