@@ -1596,6 +1596,7 @@ public sealed partial class PlayerView : UserControl
         ContinueHeader.Text = allAudio ? "Continue listening" : "Continue watching";
         WelcomeVariationA.Visibility = hasRecents ? Visibility.Visible : Visibility.Collapsed;
         WelcomeFirstRun.Visibility = hasRecents ? Visibility.Collapsed : Visibility.Visible;
+        FirstRunHistoryLink.Visibility = _history.All().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         RebuildVisibleRecents(); // pick the leading cards that fit + the "+N more" hint
         _ = GeneratePostersAsync(); // fill any missing posters in the background
     }

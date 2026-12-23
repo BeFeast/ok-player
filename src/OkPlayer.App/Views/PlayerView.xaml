@@ -350,6 +350,15 @@
                                        FontSize="11" HorizontalAlignment="Center" />
                         </StackPanel>
                     </Grid>
+                    <!-- every remembered file may be gone from its place: History is where they are found again -->
+                    <Button x:Name="FirstRunHistoryLink" Visibility="Collapsed" Click="OnHistoryClick" HorizontalAlignment="Center"
+                            Background="Transparent" BorderThickness="0" Padding="8,4"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE81C;" FontSize="13" />
+                            <TextBlock Text="History" FontSize="12" FontWeight="Medium" />
+                        </StackPanel>
+                    </Button>
                 </StackPanel>
                 </Grid>
             </ScrollViewer>
