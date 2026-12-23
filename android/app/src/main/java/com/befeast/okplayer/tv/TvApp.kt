@@ -21,10 +21,10 @@ class TvApp : Application() {
         val client = JellyfinClient()
         session = Session(KeystoreGrants(File(noBackupFilesDir, "jellyfin")), scope, client::send)
         video = VideoPlayer(this, session, scope)
-        val server = NativeRemoteServer(File(noBackupFilesDir, "remote"), deviceName(this), client)
+        val server = NativeRemoteServer(File(noBackupFilesDir, "remote"), playerName(this), client)
         remote = PhoneRemote(
             session, server, NsdAnnouncer(this), PreferenceSwitch(this), stage, scope,
-            { deviceName(this) }, NetworkAddresses::current,
+            { playerName(this) }, NetworkAddresses::current,
         )
         server.onEvents(remote::drain)
         scope.launch { session.start() }

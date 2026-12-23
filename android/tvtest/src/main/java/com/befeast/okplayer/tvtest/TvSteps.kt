@@ -30,7 +30,13 @@ class TvSteps {
         instrumentation.sendStatus(Activity.RESULT_FIRST_USER, Bundle().apply { putString(key, value) })
 
     private fun picture(name: String) {
-        device.takeScreenshot(File(instrumentation.context.getExternalFilesDir(null), "$name.png"))
+        val file = File(instrumentation.context.getExternalFilesDir(null), "$name.png")
+        // Android can give up on one while a video plays.
+        repeat(5) {
+            if (device.takeScreenshot(file)) return
+            Thread.sleep(500)
+        }
+        if (name != "failure") throw AssertionError("no picture: $name")
     }
 
     private fun see(text: String, seconds: Int = 20): UiObject2 {
@@ -45,13 +51,22 @@ class TvSteps {
         context.startActivity(
             context.packageManager.getLeanbackLaunchIntentForPackage(APP)!!.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
-        assertTrue("the app opens", device.wait(Until.hasObject(By.pkg(APP)), 20_000))
+        assertTrue("the app opens", device.wait(Until.hasObject(By.pkg(APP)), 40_000))
     }
 
-    private fun focused(text: String) = device.hasObject(By.focused(true).textContains(text)) ||
-        device.hasObject(By.focused(true).hasDescendant(By.textContains(text)))
+    /** It keeps the arrows to itself while it is open. */
+    private fun closeKeyboard() {
+        fun shown() = "mInputShown=true" in device.executeShellCommand("dumpsys input_method")
+        val end = System.currentTimeMillis() + 5_000
+        while (!shown() && System.currentTimeMillis() < end) Thread.sleep(250)
+        if (shown()) device.pressBack()
+        while (shown() && System.currentTimeMillis() < end + 5_000) Thread.sleep(250)
+    }
 
-    /** Moves with the arrows until the row with this text has the focus. */
+    private fun focused(text: String) = device.hasObject(By.focused(true).textStartsWith(text)) ||
+        device.hasObject(By.focused(true).hasDescendant(By.textStartsWith(text)))
+
+    /** Moves with the arrows until the row that starts with this text has the focus. */
     private fun focus(text: String, press: () -> Unit) {
         repeat(12) {
             if (focused(text)) return
@@ -70,8 +85,13 @@ class TvSteps {
 
     private fun openPhoneRemote() {
         see("Last Local", 40)
-        focus("Movies") { device.pressDPadLeft() }
-        choose("Phone remote", up)
+        // Up reaches the nearest button of the header, and this one is its first.
+        repeat(8) {
+            if (listOf("Phone remote", "Refresh", "Sign out").any(::focused)) return@repeat
+            up()
+            Thread.sleep(400)
+        }
+        choose("Phone remote") { device.pressDPadLeft() }
         see("Phone remote: O")
     }
 
@@ -93,6 +113,7 @@ class TvSteps {
         assertNotNull("the address field", field)
         assertTrue("the address field has the focus", field.isFocused)
         field.text = arguments.getString("server")
+        closeKeyboard()
         choose("Quick Connect", down)
         see("Last Local", 40)
         picture("2-library")
@@ -103,8 +124,25 @@ class TvSteps {
         device.pressDPadCenter()
         see("Phone remote: On")
         see("does not let OK Player open by itself")
+        // The name comes from Android once it has announced the player.
+        see("Your iPhone finds it as")
         picture("3-phone-remote")
+        seeWhereToAllow()
         close()
+    }
+
+    /** The button leads to Android's own screen, or the page says that there is none. */
+    private fun seeWhereToAllow() {
+        choose("Allow in Settings", down)
+        val left = device.wait(Until.gone(By.textContains("Phone remote: On")), 8_000)
+        picture("3-where-to-allow")
+        if (!left) see("has no settings screen for that permission")
+        tell("settings", if (left) "opened" else "missing")
+        repeat(4) {
+            if (device.wait(Until.hasObject(By.textContains("Phone remote: On")), 2_000)) return
+            device.pressBack()
+        }
+        see("Phone remote: On")
     }
 
     @Test

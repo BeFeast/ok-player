@@ -207,7 +207,9 @@ class PreferenceSwitch(context: Context) : SwitchStore {
         set(value) = store.edit().putBoolean("enabled", value).apply()
 }
 
-/** The name the user gave the TV. */
-fun deviceName(context: Context): String =
-    Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.trim()
-        ?.takeIf(String::isNotEmpty) ?: android.os.Build.MODEL
+/** The name the user gave the TV, and the app's. Android 14 does not announce a service whose
+ * name another one on the TV has, whatever its type, and the TV's own services use its name. */
+fun playerName(context: Context): String {
+    val device = Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.trim()
+    return "${device?.takeIf(String::isNotEmpty) ?: android.os.Build.MODEL} (OK Player)"
+}

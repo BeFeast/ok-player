@@ -31,6 +31,8 @@ screen for the permission; then only a computer with adb can give it:
 adb shell appops set com.befeast.okplayer.tv SYSTEM_ALERT_WINDOW allow
 ```
 
+- Phones find the player as `<TV name> (OK Player)`. Android 14 does not announce a service
+  whose name another one on the TV has, and the TV's own services use its plain name.
 - There is no YouTube here, and the TV keeps its own volume. The app reports that in
   `capabilities`, and answers such a command with the unchanged state.
 - Only private and overlay (100.64/10) addresses are offered. A VPN tunnel with another
@@ -55,7 +57,7 @@ workspace Rust toolchain:
 rustup target add armv7-linux-androideabi i686-linux-android
 export ANDROID_HOME=… ANDROID_NDK_HOME=…
 android/build.sh debug     # unit tests, and packages for a TV emulator
-android/build.sh release   # 32-bit ARM, which TV boxes run
+android/build.sh release   # 32-bit ARM, which TV boxes run, also many with a 64-bit chip
 ```
 
 `cpp/bridge.c` is the whole JNI layer over `okp-ffi`; it compiles against the generated header.
@@ -69,6 +71,8 @@ keystore and a file with its password. An update must have the same key.
 from a closed app with and without the permission, transport, a reboot, and the switch. The
 steps on the TV are in `tvtest/`. The emulator's core is built with the feature
 `loopback-fixtures`, which keeps a sign-in at the synthetic server; a release has it not.
+With `--shipped` and a signed release it leaves the reboot out; that needs an image that runs
+ARM code, such as Android TV 14 for x86.
 
 ```sh
 android/verify-remote.py --serial emulator-5554 --pictures "$pictures" \

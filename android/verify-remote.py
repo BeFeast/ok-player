@@ -32,7 +32,13 @@ check = tv.check
 class Jellyfin(tv.Jellyfin):
     def do_GET(self):
         self.server.devices.add(self.headers.get("Authorization", ""))
-        super().do_GET()
+        # What a saved sign-in is checked against.
+        if self.path == "/System/Info/Public":
+            self.reply({"Id": "a609c45521834c4792f30218c99c56e5"})
+        elif self.path == "/Users/Me":
+            self.reply({"Name": "Viewer", "Id": "367d08cda7cd4011b0aa63b0c2958c27"})
+        else:
+            super().do_GET()
 
 
 class Emulator:
@@ -66,8 +72,8 @@ class Emulator:
                 return self.connect()
         raise SystemExit("FAIL the emulator does not come back")
 
-    def step(self, name, **arguments):
-        return Step(self, name, arguments)
+    def step(self, test, /, **arguments):
+        return Step(self, test, arguments)
 
 
 class Step:
@@ -136,6 +142,7 @@ def first_use(phone, emulator, server):
     step = emulator.step("signInAndTurnOn", server=f"http://127.0.0.1:{server.server_port}")
     step.told("okp")
     check(not listens(phone), "nothing listens before the switch is on")
+    print(f"     Android's screen for the permission: {step.told('settings')}", flush=True)
     step.done()
     check(any('Device="Android TV"' in device for device in server.devices), "Jellyfin knows it as an Android TV")
     wait_until("the closed app answers", lambda: listens(phone))
@@ -171,10 +178,10 @@ def with_permission(phone, emulator, server, film):
     emulator.run("shell", "appops", "set", APP, "SYSTEM_ALERT_WINDOW", "allow")
     state = plays(phone, "a choice opens the closed app and plays from its resume point", film, "resume", 29)
     check(state["item"]["title"] == "Last Local" and abs(state["duration"] - tv.SECONDS) < 2, "Now Playing names it")
-    emulator.step("seeTheVideo", name="5-opened-by-phone").done()
     now = phone.ask("/v1/state")[1]["position"]
     phone.wait("the picture moves", lambda s: s["position"] > now + 2)
     check(phone.command("pause")["status"] == "paused", "pause")
+    emulator.step("seeTheVideo", name="5-opened-by-phone").done()
     held = phone.ask("/v1/state")[1]["position"]
     time.sleep(1.5)
     check(abs(phone.ask("/v1/state")[1]["position"] - held) < 0.3, "it stays paused")
@@ -206,6 +213,7 @@ def after_reboot(phone, emulator, film):
     wait_until("it signs in by itself", lambda: phone.ask("/v1/browse?node=jellyfin.movies")[0] == 200, 60)
     emulator.step("nothingOpened").done()
     plays(phone, "a choice after the reboot plays", film)
+    phone.command("pause")
     emulator.step("seeTheVideo", name="6-after-reboot").done()
     phone.command("stop")
 
@@ -217,6 +225,9 @@ def main():
     parser.add_argument("--test", type=Path, required=True)
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--shipped", action="store_true",
+                        help="a release package on an image that runs ARM code: it keeps no sign-in at a server on "
+                             "loopback, so the reboot is left out")
     parser.add_argument("--stream", type=Path, help="a folder that make_stream filled earlier, instead of ffmpeg")
     parser.add_argument("--pictures", type=Path, help="save the screenshots here")
     args = parser.parse_args()
@@ -240,7 +251,8 @@ def main():
             first_use(phone, emulator, server)
             film = without_permission(phone, emulator)
             with_permission(phone, emulator, server, film)
-            after_reboot(phone, emulator, film)
+            if not args.shipped:
+                after_reboot(phone, emulator, film)
             emulator.step("turnOff").done()
             check(not listens(phone), "nothing listens once the switch is off")
             check("RemoteService" not in emulator.run("shell", "dumpsys", "activity", "services", APP),
@@ -248,8 +260,9 @@ def main():
             emulator.keep_logs()
             for what, secret in [("the phone's token", phone.token), ("the film's title", "Last Local"),
                                  ("the film's id", tv.MOVIE), ("the server's address", f"127.0.0.1:{server.server_port}")]:
-                # The steps are told the address, and Android prints what they were told.
-                lines = [line for line in emulator.logs.splitlines() if secret in line and TEST not in line]
+                # The steps are told the address and look for the title, and their tool prints both.
+                lines = [line for line in emulator.logs.splitlines()
+                         if secret in line and TEST not in line and not re.search(r" Ui(Device|Object2): ", line)]
                 check(not lines, f"{what} is not in the log" + "".join(f"\n     {line}" for line in lines[:5]))
             print("PASSED", flush=True)
         finally:

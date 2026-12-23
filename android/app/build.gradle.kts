@@ -21,8 +21,14 @@ android {
     }
 
     buildTypes {
+        // Only the ABI that build.sh makes the core for: Compose brings a library for every
+        // ABI, and a 64-bit device would otherwise choose one without the core.
+        debug { ndk { abiFilters += "x86" } }
         // build.sh signs it. No key material is known to this script.
-        release { isMinifyEnabled = false }
+        release {
+            isMinifyEnabled = false
+            ndk { abiFilters += "armeabi-v7a" }
+        }
     }
 
     buildFeatures {

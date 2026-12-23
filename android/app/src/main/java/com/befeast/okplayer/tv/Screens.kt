@@ -271,7 +271,7 @@ private fun LibraryScreen(app: TvApp) {
     val session = app.session
     val here = session.path.lastOrNull()?.id
     // Where the focus goes once the folder has loaded: an id, or the first row for "".
-    var target by remember { mutableStateOf<String?>(null) }
+    var target by remember { mutableStateOf<String?>("") }
     val focus = remember { FocusRequester() }
     fun open(path: List<Item>, focusOn: String? = "") {
         target = focusOn
@@ -436,7 +436,8 @@ private fun Label(
 @Composable
 private fun Pressable(modifier: Modifier, color: Color, onClick: () -> Unit, content: @Composable () -> Unit) = Surface(
     onClick, modifier, shape = ClickableSurfaceDefaults.shape(SHAPE),
-    scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
+    // A larger row would be cut off at the edge of its list.
+    scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
     colors = ClickableSurfaceDefaults.colors(
         containerColor = color, contentColor = Palette.text,
         // The focus must be plain from a sofa.
