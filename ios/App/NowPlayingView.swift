@@ -156,7 +156,7 @@ private struct Scrubber: View {
     @State private var lastSeek: Double?
 
     private var duration: Double { state.duration ?? 0 }
-    private var position: Double { dragged ?? model.link.clock?.position(at: now) ?? 0 }
+    private var position: Double { dragged ?? model.link.position(at: now) }
 
     var body: some View {
         VStack(spacing: 2) {

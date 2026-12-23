@@ -44,6 +44,9 @@ public final class PlayerLink {
     /// The volume under the user's finger, ahead of what the player reports.
     private var volumeDraft: Int?
 
+    /// When the player was last heard before a loss.
+    private var lostAt: Date?
+
     @ObservationIgnored private let memory: PlayerMemory
     @ObservationIgnored private let tokens: TokenStore
     @ObservationIgnored private let transport: Transport
@@ -66,6 +69,8 @@ public final class PlayerLink {
 
     public var state: PlayerState? { clock?.state }
     public var volume: Int { volumeDraft ?? Int((state?.volume ?? 0).rounded()) }
+    /// Where playback is now. It stands still while the player is lost, because nobody knows whether it goes on.
+    public func position(at now: Date) -> Double { clock?.position(at: lostAt.map { min($0, now) } ?? now) ?? 0 }
     public var hasItem: Bool { state?.item != nil && state?.status != .idle }
 
     // MARK: Choosing and life cycle
@@ -74,6 +79,7 @@ public final class PlayerLink {
         if player?.id != self.player?.id {
             clock = nil
             info = nil
+            lostAt = nil
             notice = nil
         }
         memory.chosenID = player?.id
@@ -132,6 +138,7 @@ public final class PlayerLink {
                 if case .pairAgain = problem { phase = .needsPairing; return }
                 // A drop is tried again at once, before the user hears about it.
                 if wasConnected { phase = .connecting; continue }
+                if lostAt == nil { lostAt = clock?.receivedAt }
                 phase = .lost(problem)
                 try? await sleep(schedule.next())
             }
@@ -152,6 +159,7 @@ public final class PlayerLink {
         self.info = info
         self.client = client
         clock = PlaybackClock(state: state, receivedAt: Date())
+        lostAt = nil
         connections += 1
         phase = .connected
         return client

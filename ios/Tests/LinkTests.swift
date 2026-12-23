@@ -40,9 +40,11 @@ final class LinkTests: XCTestCase {
         transport.change { _, _ in throw ConnectionFailure.refused }
         let lost = await eventually { link.phase == .lost(.notListening("Desk")) }
         XCTAssertTrue(lost)
+        XCTAssertEqual(link.position(at: Date().addingTimeInterval(60)), 10, "the position must not run on without the player")
         transport.change { request, _ in Self.healthy(request) }
         let back = await eventually { link.phase == .connected }
         XCTAssertTrue(back)
+        XCTAssertGreaterThan(link.position(at: Date().addingTimeInterval(60)), 60)
         link.suspend()
     }
 

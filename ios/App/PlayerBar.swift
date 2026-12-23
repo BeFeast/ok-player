@@ -101,9 +101,9 @@ private struct ProgressLine: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            if let clock = model.link.clock, let duration = clock.state.duration, duration > 0 {
+            if let duration = model.link.state?.duration, duration > 0 {
                 GeometryReader { space in
-                    Rectangle().fill(Color(.accent)).frame(width: space.size.width * clock.position(at: context.date) / duration)
+                    Rectangle().fill(Color(.accent)).frame(width: space.size.width * model.link.position(at: context.date) / duration)
                 }
             }
         }
