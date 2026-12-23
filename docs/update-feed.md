@@ -196,7 +196,9 @@ from the policy alone — which must reproduce the false denial.
 ## Who writes the feeds
 
 `.github/workflows/publish-update-feeds.yml` is the only writer of the Pages site. It runs both
-generators into one `_site` and deploys once:
+generators into one `_site`, carries over the frozen signed APT archive with
+`scripts/mirror-apt-archive.sh` (see [apt-repository.md](apt-repository.md)), and deploys once.
+Every job runs on a GitHub-hosted runner (#1518):
 
 - `scripts/build-win-feed.sh` finds the newest published `v*` release carrying `releases.win.json`,
   rewrites each `FileName` to that release's asset URL (refusing to publish an empty manifest or a
