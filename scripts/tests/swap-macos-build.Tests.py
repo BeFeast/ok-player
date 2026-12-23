@@ -36,6 +36,7 @@ class FakeMac:
         self.prefs = {"volume": 19}
         self.now, self.limit = 0.0, 3600.0
         self.running, self.next_pid = {}, 100      # pid -> source of the version it runs
+        self.helpers = set()                       # pids that are not the player itself
         self.files = {}                            # pid -> inode of its executable
         self.idle, self.media, self.asserted, self.testing = 700.0, None, "", False
         self.quits, self.opened, self.events = True, [], {}
@@ -85,6 +86,9 @@ class FakeMac:
         self.opened.append(source)
         if source not in self.broken_start:
             self.start(app)
+
+    def runs(self, pid, executable):
+        return pid not in self.helpers and self.files[pid] == executable.stat().st_ino
 
     def signed(self, app):
         return swap.info(app)["OKPSourceSHA"] not in self.invalid
@@ -421,7 +425,8 @@ class Failure(SwapCase):
         self.mac.exchange = once
         self.assertEqual(self.go(), 3)
         self.assertEqual(self.mac.opened, [OLD])
-        self.assertIn("opened from there", self.text("needs-a-look.md"))
+        self.assertRegex(self.text("needs-a-look.md"), r"The player runs from `.*/stage/OK Player\.app`")
+        self.assertIn("Going back failed: busy", self.text("needs-a-look.md"))
 
     def test_process_lists_that_fail_after_the_quit_do_not_leave_the_player_closed(self):
         real, failures = self.mac.processes, [1] * 5
@@ -445,6 +450,99 @@ class Failure(SwapCase):
         self.mac.broken_start.add(NEW)
         self.assertEqual(self.go(), 3)
         self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+
+    def test_an_update_during_the_way_back_is_never_deleted(self):
+        for moment in ("before", "during"):
+            with self.subTest(moment):
+                self.setUp()
+                self.mac.broken_start.add(NEW)
+                exchange, signed, calls = self.mac.exchange, self.mac.signed, []
+                def update():
+                    self.app.rename(self.root / "replaced.app")
+                    bundle(self.app, "c" * 40, "11.0")
+                def racing(one, other):
+                    calls.append(1)
+                    if len(calls) == 2 and moment == "during":
+                        update()
+                    exchange(one, other)
+                self.mac.exchange = racing
+                if moment == "before":
+                    gone = swap.Swap.gone
+                    def gone_then_update(this, seconds):
+                        done = gone(this, seconds)
+                        if self.installed() == NEW:
+                            update()
+                        return done
+                    swap.Swap.gone = gone_then_update
+                    self.addCleanup(setattr, swap.Swap, "gone", gone)
+                self.assertEqual(self.go(), 3)
+                there = [swap.info(app)["OKPSourceSHA"] for app in
+                         [self.app, *(self.root / "work").glob("*/stage/OK Player.app")]]
+                self.assertEqual(sorted(there), [OLD, "c" * 40])
+                self.assertEqual(len(self.mac.running), 1)
+                self.assertTrue((self.report / "needs-a-look.md").exists())
+                if moment == "before":
+                    self.assertEqual(self.installed(), "c" * 40)
+                    swap.Swap.gone = gone
+
+    def test_a_new_version_opened_during_the_way_back_keeps_its_files(self):
+        self.mac.broken_start.add(NEW)
+        exchange, calls = self.mac.exchange, []
+        def raced(one, other):
+            calls.append(1)
+            if len(calls) == 2:
+                self.mac.start(self.app)
+            exchange(one, other)
+        self.mac.exchange = raced
+        self.assertEqual(self.go(), 3)
+        self.assertEqual(self.installed(), OLD)
+        stage, = (self.root / "work").glob("*/stage/OK Player.app")
+        self.assertEqual(swap.info(stage)["OKPSourceSHA"], NEW)
+        self.assertIn("a player runs from it", self.text("not-installed.md"))
+
+    def test_a_player_is_opened_even_when_processes_cannot_be_listed_any_more(self):
+        def fail(folder):
+            raise swap.SwapError("ps failed")
+        self.after_exchange(lambda call: setattr(self.mac, "processes", fail))
+        self.assertEqual(self.go(), 3)
+        self.assertEqual(self.mac.opened, [OLD])           # the new version had not passed its checks yet
+        self.assertIn("Opening the player again failed", self.text("needs-a-look.md"))
+
+    def test_a_new_version_that_quits_late_is_still_rolled_back(self):
+        def slow(app):
+            FakeMac.open(self.mac, app)
+            if self.installed() == NEW:
+                self.mac.quits = False
+                self.mac.events[self.mac.now + 60] = self.mac.running.clear
+                raise swap.SwapError("open reported an error")
+        self.mac.open = slow
+        self.assertEqual(self.go(), 3)
+        self.assert_old_player_runs()
+
+    def test_a_helper_is_not_taken_for_the_player(self):
+        def helper(app):
+            FakeMac.open(self.mac, app)
+            if self.installed() == NEW:
+                self.mac.helpers.add(self.mac.next_pid)
+        self.mac.open = helper
+        self.assertEqual(self.go(), 3)
+        self.assert_old_player_runs()
+
+    def test_a_player_that_quits_late_and_does_not_open_needs_a_look(self):
+        self.mac.quits = False
+        self.mac.broken_start.add(OLD)
+        self.mac.events[40] = self.mac.running.clear
+        self.assertEqual(self.go(), 3)
+        self.assertIn("did not open again", self.text("needs-a-look.md"))
+
+
+class RealMac(unittest.TestCase):
+    def test_an_empty_process_list_is_an_error(self):
+        mac = swap.Mac()
+        mac.run = lambda *args, **options: swap.subprocess.CompletedProcess(args, 0, "", "")
+        with self.assertRaises(swap.SwapError):
+            mac.processes(Path("/Applications/OK Player.app"))
 
 
 class Report(SwapCase):

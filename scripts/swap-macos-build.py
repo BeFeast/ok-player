@@ -15,7 +15,9 @@ Anything it cannot read counts as "not now". A player that is open is asked to q
 The new bundle takes the place of the old one in a single step, so there is always an app at the
 installed path. If anything fails after the quit, the old version is put back and opened again.
 Only the bundle is ever rolled back; the user's files are backed up and compared, not restored.
-If this script is killed (SIGKILL, power) after the quit, a whole app is in place but stays closed.
+If this script is killed (SIGKILL, power) after the quit, the player stays closed. The app in place
+is then the old one or the new one, whose signature was checked beforehand but which has not been
+started yet; the other one is in the work folder, under swap-…/stage.
 
 DIR of --report receives waiting.md (the player is open, the build is ready), then exactly one of
 installed.md, not-installed.md (the old version is in place) and needs-a-look.md. With --turn the
@@ -111,7 +113,10 @@ class Mac:
     def processes(self, app):
         """PIDs of every process whose executable is inside the bundle."""
         found, inside = [], os.path.realpath(app) + "/"
-        for line in self.run("ps", "-axo", "pid=,ucomm=", check=True).stdout.splitlines():
+        listing = self.run("ps", "-axo", "pid=,ucomm=", check=True).stdout
+        if not listing.strip():
+            raise SwapError("ps printed nothing")
+        for line in listing.splitlines():
             pid, _, name = line.strip().partition(" ")
             path = self.executable(int(pid))
             if path is None and "ok-player" in name:
@@ -123,6 +128,9 @@ class Mac:
             if path and path.startswith(inside):
                 found.append(int(pid))
         return found
+
+    def runs(self, pid, executable):
+        return self.executable(pid) == os.path.realpath(executable)
 
     def idle_seconds(self):
         found = re.search(r'"HIDIdleTime" = (\d+)', self.run("ioreg", "-c", "IOHIDSystem", "-d", "4").stdout)
@@ -269,6 +277,7 @@ class Swap:
         self.work = Path(tempfile.mkdtemp(prefix=f"swap-{self.version}-", dir=work))
         self.stage = self.work / "stage" / app.name      # after the exchange the old version is here
         self.finished = False
+        self.places = None                               # inodes of (installed, stage) before the exchange
 
     # reports -----------------------------------------------------------------
     def write(self, name, text):
@@ -295,12 +304,30 @@ class Swap:
         except Exception as error:
             found, unclear = f"cannot be read: {error!r}", True
         title = "Needs a look" if unclear else "Not installed"
-        if not unclear:                          # macOS may open a spare copy with a higher number
-            shutil.rmtree(self.stage, ignore_errors=True)
+        if not unclear:
+            kept = self.drop_new_copy()
+            notes = [*notes, *([f"- **Still there:** `{self.stage}`, {kept}"] if kept else [])]
         self.finish("needs-a-look.md" if unclear else "not-installed.md",
                     [f"# {title}: OK Player {self.version}", "", f"- {stamp()}: {why}",
                      f"- Installed bundle now: {found}", *notes])
         return False
+
+    def drop_new_copy(self):
+        """Delete the build that was not installed: macOS may open a spare copy with a higher number.
+
+        Only that build, and only when nothing runs from it. Returns why it was kept, or None.
+        """
+        try:
+            if not self.stage.exists():
+                return None
+            if self.places and self.stage.stat().st_ino != self.places[1]:
+                return "it is not the build this swap brought"
+            if self.mac.processes(self.stage):
+                return "a player runs from it"
+            shutil.rmtree(self.stage)
+        except Exception as error:
+            return f"it could not be deleted: {error}"
+        return None
 
     # preparation -------------------------------------------------------------
     def verify(self, app):
@@ -329,6 +356,14 @@ class Swap:
 
     def inodes(self):
         return self.app.stat().st_ino, self.stage.stat().st_ino
+
+    def trade(self, expected):
+        """Exchange the two bundles, only when each is where it should be, before and after."""
+        if self.inodes() != expected:
+            raise SwapError("something else was installed meanwhile")
+        self.mac.exchange(self.stage, self.app)
+        if self.inodes() != expected[::-1]:
+            raise SwapError("something else was installed in the moment of the exchange")
 
     # the user's files --------------------------------------------------------
     def backup(self, name):
@@ -375,26 +410,32 @@ class Swap:
                 return False
             self.mac.sleep(0.5)
 
-    def started(self):
-        """PID once the installed executable runs and stays up, else None."""
+    def started(self, app):
+        """PID once the player itself, no helper, runs from this bundle and stays up, else None."""
+        def player():
+            return next((pid for pid in self.mac.processes(app) if self.mac.runs(pid, app / PLAYER)), None)
+
         end = self.mac.clock() + START_WAIT
         while self.mac.clock() < end:
-            pids = self.mac.processes(self.app)
-            if pids:
+            pid = player()
+            if pid:
                 self.mac.sleep(STAY_UP)
-                return pids[0] if pids[0] in self.mac.processes(self.app) else None
+                return pid if player() == pid else None
             self.mac.sleep(0.5)
         return None
 
-    def reopen(self):
+    def running(self, app):
+        """PIDs, or None when they cannot be listed."""
         try:
-            running = self.mac.processes(self.app)
-        except Exception as error:               # `open` only activates a player that runs already
+            return self.mac.processes(app)
+        except Exception as error:
             log("cannot list the processes:", error)
-            running = None
-        if not running:
-            self.mac.open(self.app)
-        return self.started()
+            return None
+
+    def reopen(self, app):
+        if not self.running(app):                # `open` only activates a player that runs already
+            self.mac.open(app)
+        return self.started(app)
 
     # the swap ----------------------------------------------------------------
     def look(self):
@@ -422,28 +463,31 @@ class Swap:
                 signal.signal(name, handler)
 
     def replace(self, verdict, was_open, before):
+        self.accepted = False                    # whether the new version passed its checks in place
         try:
             if was_open:
                 self.mac.quit(verdict.pid)
                 if not self.gone(QUIT_WAIT):
                     # Something holds it, perhaps a question to the user. Never forced.
                     late = self.gone(LATE_QUIT_WAIT)
-                    pid = self.reopen() if late else None
+                    pid = self.reopen(self.app) if late else None
                     return self.not_installed("OK Player did not quit when asked, and was not forced",
-                                              f"- It quit later and was opened again, PID {pid}" if late
-                                              else "- It still runs. If it quits later, nobody opens it again")
+                                              "- It still runs. If it quits later, nobody opens it again" if not late
+                                              else f"- It quit later and was opened again, PID {pid}" if pid
+                                              else "- It quit later and did not open again", unclear=late and not pid)
             closed = self.backup(f"{before.parent.name}/after-quit") if was_open else before
             if self.mac.processes(self.app):
                 raise SwapError("OK Player was opened again before the swap")
             if info(self.app).get("OKPSourceSHA") != self.old.get("OKPSourceSHA"):
                 raise SwapError("the installed bundle was replaced while the player quit")
-            self.mac.exchange(self.stage, self.app)
+            self.trade(self.places)
             if self.mac.processes(self.stage):
                 raise SwapError("OK Player was opened in the moment of the swap")
             self.verify(self.app)
             if self.mac.requirement(self.app) != self.requirement:
                 raise SwapError("the installed build has another designated requirement")
-            pid = self.reopen() if was_open else None
+            self.accepted = True
+            pid = self.reopen(self.app) if was_open else None
             if was_open and not pid:
                 raise SwapError("the new version did not start and stay up")
         except Exception as error:
@@ -461,9 +505,10 @@ class Swap:
                     if busy:
                         raise SwapError(f"the new version runs and was left alone: {busy}")
                     self.mac.quit(pid)
-                if not self.gone(QUIT_WAIT):
-                    raise SwapError("the new version runs and did not quit")
-                self.mac.exchange(self.stage, self.app)
+                if not self.gone(QUIT_WAIT + LATE_QUIT_WAIT):
+                    raise SwapError("the new version was asked to quit and still runs; if it quits later, "
+                                    "nobody opens it again")
+                self.trade(places)
                 if not self.mac.signed(self.app):
                     raise SwapError("the old version is back, but its signature is not valid")
                 notes.append("- The old version is back, signature valid")
@@ -476,21 +521,27 @@ class Swap:
             notes += [f"- Going back failed: {second}", f"- The other version is in `{self.stage}`"]
         if was_open:
             try:
-                if unclear and not self.mac.processes(self.app) and self.inodes() == self.places[::-1]:
-                    self.mac.open(self.stage)    # the rejected build is in place; the old one still works
-                    notes.append("- The old version was opened from there")
-                else:
-                    pid = self.reopen()
-                    unclear = unclear or not pid
-                    notes.append(f"- The player runs, PID {pid}" if pid else "- The player did not open again")
+                app = self.where_to_open()
+                pid = self.reopen(app)
+                unclear = unclear or not pid
+                notes.append(f"- The player runs from `{app}`, PID {pid}" if pid
+                             else f"- **No running player was seen** after opening `{app}`")
             except Exception as second:
                 unclear = True
-                notes.append(f"- Opening the player again failed: {second}")
+                notes.append(f"- **Opening the player again failed:** {second}")
         try:
             notes.append(f"- User's files against the backup: {self.changes(before)}")
         except Exception as second:
             notes.append(f"- The user's files were not compared: {second}")
         return self.not_installed(why, *notes, f"- Backup: `{before}`", unclear=unclear)
+
+    def where_to_open(self):
+        """The installed app, unless that is the new version, it does not run, and the old one is at hand."""
+        if self.inodes() != self.places[::-1]:
+            return self.app
+        running = self.running(self.app)
+        # Unknown: a second player beside a running one is worse than activating a version that passed its checks.
+        return self.app if running or running is None and self.accepted else self.stage
 
     def report_installed(self, verdict, pid, before, closed):
         """The new version is in place: from here on a failure is a note, never a rollback."""
@@ -529,6 +580,8 @@ class Swap:
             copy = Path(scratch) / self.stage.name
             if not self.mac.signed(copy) or digest(copy / PLAYER) != digest(self.stage / PLAYER):
                 raise SwapError("the ZIP does not give the old version back")
+        if self.stage.stat().st_ino != self.places[0] or self.mac.processes(self.stage):
+            raise SwapError("it changed or was opened meanwhile")
         shutil.rmtree(self.stage)
         return target
 
