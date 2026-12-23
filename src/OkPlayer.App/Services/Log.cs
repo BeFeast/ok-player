@@ -101,7 +101,8 @@ public static class Log
 
     private static void Write(string level, string msg)
     {
-        string line = $"{Now()} [{level,-5}] (t{Environment.CurrentManagedThreadId,2}) {msg}";
+        // A Jellyfin location grants access, and libmpv or an exception may quote it.
+        string line = $"{Now()} [{level,-5}] (t{Environment.CurrentManagedThreadId,2}) {OkPlayer.Core.Jellyfin.JellyfinPlayback.Redact(msg)}";
         lock (Gate)
         {
             try { _writer?.WriteLine(line); } catch { }

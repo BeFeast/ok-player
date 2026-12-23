@@ -2,20 +2,37 @@ using System;
 using System.IO;
 using Microsoft.UI.Xaml;
 using OkPlayer.App.Services;
+using OkPlayer.Core.Ffi;
 using OkPlayer.Core.Jellyfin;
+using OkPlayer.Mpv;
 
 namespace OkPlayer.App.Views;
 
 /// <summary>Jellyfin: the account, its window, and playing what the viewer picks there.</summary>
 public sealed partial class PlayerView
 {
+    private MpvContext? _jellyfinEngine; // the engine that has the okpjellyfin:// protocol
+
     /// <summary>
     /// Whether the engine can open the <c>okpjellyfin://</c> location a Play request returns. Its bytes come from
-    /// the shared core through a libmpv stream protocol, which okp-ffi registers only for the engine it owns itself
-    /// and not for the one this app creates. Until it does (#1521), a stream would only fail to load, so none is
-    /// asked for.
+    /// the shared core through a libmpv stream protocol, which the first question adds to the engine. False
+    /// without an engine, or with an okp-ffi that is missing or too old: then no stream is asked for.
     /// </summary>
-    private const bool EngineOpensJellyfin = false;
+    private bool EngineOpensJellyfin()
+    {
+        if (Video.Engine is not { } engine)
+            return false;
+        if (engine == _jellyfinEngine)
+            return true;
+        string? problem = null;
+        if (!engine.AddStreamProtocol((mpv, add) => JellyfinStreamProtocol.TryAdd(mpv, add, out problem)))
+        {
+            Log.Warn($"jellyfin: the engine cannot play streams ({problem ?? "it is closed"})");
+            return false;
+        }
+        _jellyfinEngine = engine;
+        return true;
+    }
 
     // The account outlives its window: closing the session would stop what is playing from it.
     private JellyfinService? _jellyfin;
@@ -30,7 +47,7 @@ public sealed partial class PlayerView
                 new JellyfinSessionFile(Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OkPlayer")),
                 () => _history.Private, Log.Step);
-            var window = new JellyfinWindow(_jellyfin, () => EngineOpensJellyfin);
+            var window = new JellyfinWindow(_jellyfin, EngineOpensJellyfin);
             window.PlayRequested += PlayJellyfin;
             window.Closed += (_, _) => _jellyfinWindow = null;
             _jellyfinWindow = window;

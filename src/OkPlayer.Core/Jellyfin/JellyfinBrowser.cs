@@ -176,7 +176,8 @@ public sealed class JellyfinBrowser : IDisposable
     }
 
     /// <summary>Shown as long as <see cref="CanPlay"/> is false.</summary>
-    public const string PlaybackUnavailable = "This version of OK Player can browse Jellyfin but cannot play from it yet.";
+    public const string PlaybackUnavailable =
+        "OK Player can browse Jellyfin here but cannot play from it. Reinstalling OK Player may help.";
 
     public void Dispose() => _service.Changed -= Restart;
 

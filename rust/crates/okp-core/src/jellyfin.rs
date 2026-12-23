@@ -14,6 +14,7 @@ pub(crate) mod lan;
 mod libraries;
 mod matroska;
 mod mp4;
+pub mod mpv_stream;
 mod posters;
 mod queue;
 mod scenes;

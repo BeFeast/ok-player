@@ -637,9 +637,11 @@ point, duration or track id (the ABI reads them as "none"), an enum value outsid
 The other types in `OkPlayer.Core.Ffi` bind the rest of the default `okp-ffi` surface the same way:
 library navigation, update intervals, feedback, the playlist library and preview, Jellyfin, and the
 reference film. The Windows app loads the library at startup and logs its ABI version or why it is
-not usable. Its Jellyfin window uses the Jellyfin binding to sign in and browse. It cannot play from there
-yet: the core serves a title as `okpjellyfin://`, a libmpv stream protocol that `okp-ffi` registers only for
-an engine it owns, not for the one the Windows app creates. The `live-mpv` exports have no C# binding.
+not usable. Its Jellyfin window uses the Jellyfin binding to sign in and browse. To play,
+it hands its own libmpv engine to `okp_jellyfin_add_stream_protocol`, which adds the core's `okpjellyfin://`
+stream protocol. The caller passes the address of `mpv_stream_cb_add_ro`, so `okp-ffi` still loads without
+libmpv; with a library that lacks the export the app browses but does not play. The `live-mpv` exports have
+no C# binding.
 
 - **Sentinels are `Option`/enums, never magic values.** The convention noted for `Playlist`,
   `ChapterMath`, and the rest carries through: "no active media"/"unknown" are `Option`

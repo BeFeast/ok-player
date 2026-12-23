@@ -23,6 +23,10 @@ public static class OkpCore
         : OperatingSystem.IsMacOS() ? "libokp_ffi.dylib"
         : "libokp_ffi.so";
 
+    /// <summary>The loaded library, for an export that an older core may lack.</summary>
+    /// <exception cref="OkpCoreException">The core cannot be used.</exception>
+    internal static nint Handle => Library.Value;
+
     /// <summary>Load and verify the core. Cheap after the first call.</summary>
     /// <exception cref="OkpCoreException">The core cannot be used.</exception>
     public static void EnsureLoaded() => _ = Library.Value;

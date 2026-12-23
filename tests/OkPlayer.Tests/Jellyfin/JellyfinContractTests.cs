@@ -1,4 +1,5 @@
 using System.Text.Json;
+using OkPlayer.Core.Ffi;
 using OkPlayer.Core.Jellyfin;
 
 namespace OkPlayer.Tests.Jellyfin;
@@ -83,6 +84,23 @@ public sealed class JellyfinContractTests
         Assert.True(JellyfinPlayback.IsStream("okpjellyfin://a/Jellyfin.mkv"));
         Assert.False(JellyfinPlayback.IsStream("https://a/okpjellyfin://b"));
         Assert.False(JellyfinPlayback.IsStream(null));
+    }
+
+    [Fact]
+    public void A_log_line_names_no_stream()
+    {
+        Assert.Equal("[Error] cplayer: Failed to open okpjellyfin://...",
+            JellyfinPlayback.Redact($"[Error] cplayer: Failed to open {FakeJellyfin.Stream}"));
+        Assert.Equal("a okpjellyfin://... b\nokpjellyfin://... c",
+            JellyfinPlayback.Redact("a OKPJellyfin://one/Jellyfin.mkv b\nokpjellyfin://two'. c"));
+        Assert.Equal("https://example.org/a", JellyfinPlayback.Redact("https://example.org/a"));
+    }
+
+    [Fact]
+    public void Without_the_shared_core_an_engine_gets_no_streams()
+    {
+        Assert.False(JellyfinStreamProtocol.TryAdd(1, 1, out var problem)); // no okp_ffi next to these tests
+        Assert.Contains("missing", problem);
     }
 
     [Fact]

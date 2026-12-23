@@ -14,6 +14,7 @@ internal static partial class MpvNative
 
     private static int _resolverInstalled;
     private static string? _customMpvPath;
+    private static IntPtr _mpv; // the loaded libmpv, once a call needed it
 
     /// <summary>Point the "mpv" import at a bundled libmpv-2.dll. Call before EnsureResolver()/first use.</summary>
     public static void SetCustomMpvPath(string? path) => _customMpvPath = path;
@@ -32,8 +33,15 @@ internal static partial class MpvNative
             "gl" => "opengl32.dll",
             _ => name,
         };
-        return NativeLibrary.Load(file, assembly, searchPath);
+        IntPtr library = NativeLibrary.Load(file, assembly, searchPath);
+        if (name == Lib)
+            _mpv = library;
+        return library;
     }
+
+    /// <summary>The address of a function of the loaded libmpv, or zero.</summary>
+    public static IntPtr FunctionAddress(string name)
+        => _mpv != IntPtr.Zero && NativeLibrary.TryGetExport(_mpv, name, out IntPtr address) ? address : IntPtr.Zero;
 
     public static string ErrorString(MpvError error)
         => Marshal.PtrToStringUTF8(mpv_error_string(error)) ?? error.ToString();

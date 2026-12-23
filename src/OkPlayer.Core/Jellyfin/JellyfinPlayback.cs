@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace OkPlayer.Core.Jellyfin;
 
 /// <summary>A title ready for the player.</summary>
@@ -10,6 +12,13 @@ public sealed record JellyfinPlayback(string Stream, string Title, double Start)
 
     public static bool IsStream(string? location) =>
         location is not null && location.StartsWith(Scheme, StringComparison.Ordinal);
+
+    /// <summary>The text with every stream location cut off after the scheme, for a log. libmpv quotes what it
+    /// could not open.</summary>
+    public static string Redact(string text) =>
+        text.Contains(Scheme, StringComparison.OrdinalIgnoreCase)
+            ? Regex.Replace(text, Scheme + @"\S*", Scheme + "...", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+            : text;
 
     public override string ToString() => nameof(JellyfinPlayback);
 }
