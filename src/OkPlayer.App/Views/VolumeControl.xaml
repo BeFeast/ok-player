@@ -25,7 +25,7 @@
 
         <Popup x:Name="Capsule" IsLightDismissEnabled="False">
             <Border x:Name="CapsuleBorder" PointerEntered="OnCapsuleEnter" PointerExited="OnRootExit" Opacity="0"
-                    Background="#E6161619" CornerRadius="11" Padding="14,9" BorderThickness="1" BorderBrush="#22FFFFFF">
+                    Background="{ThemeResource OkOscCapsuleBrush}" CornerRadius="11" Padding="14,9" BorderThickness="1" BorderBrush="{ThemeResource OkOscBorderBrush}">
                 <Border.RenderTransform>
                     <CompositeTransform x:Name="CapsuleXform" TranslateY="6" ScaleX="0.96" ScaleY="0.96" />
                 </Border.RenderTransform>

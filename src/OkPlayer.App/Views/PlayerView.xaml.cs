@@ -194,7 +194,12 @@ public sealed partial class PlayerView : UserControl
         Vm.PropertyChanged += OnVmPropertyChanged;
         Vm.ToastRequested += ShowToast;
         // Recolour the caption glyphs when the welcome shell flips light<->dark (no effect over video — white wins).
-        ActualThemeChanged += (_, _) => { if (!Vm.HasMedia) ApplyCaptionPalette(false); };
+        ActualThemeChanged += (_, _) =>
+        {
+            if (!Vm.HasMedia) ApplyCaptionPalette(false);
+            RefreshModeButtons(); // the side panel's code-set brushes belong to one theme: pick them again
+            SetPanelTab(UpNextView.Visibility == Visibility.Visible);
+        };
         ApplyCaptionPalette(false); // start on the light welcome shell
         LyricsList.ItemsSource = _lyrics;
         // "Clear history" / retention prune can fire from the Settings window — refresh when it does.
@@ -2933,9 +2938,9 @@ public sealed partial class PlayerView : UserControl
     /// <summary>Reflect the active play-modes on the footer toggle buttons (glyph + accent vs. dimmed).</summary>
     private void RefreshModeButtons()
     {
-        var accent = PanelBrush("OkAccentTextBrush", AccentManager.ToColor(AccentPalette.Brand.TextDark));
+        var accent = PanelBrush("OkAccentTextBrush", AccentManager.ToColor(AccentManager.PaletteAccent.TextDark));
         var dim = PanelBrush("OkTextSecondaryBrush", Windows.UI.Color.FromArgb(0xB3, 0xFF, 0xFF, 0xFF));
-        var tint = new Microsoft.UI.Xaml.Media.SolidColorBrush(AccentManager.ToColor(AccentPalette.Brand.AccentLight.WithAlpha(0x24)));
+        var tint = PanelBrush("OkAccentTintBrush", AccentManager.ToColor(AccentManager.PaletteAccent.TintDark));
 
         var rep = _playlist?.Repeat ?? _repeat;
         RepeatIcon.Glyph = rep == OkPlayer.Core.RepeatMode.One ? "" : ""; // RepeatOne vs RepeatAll
@@ -3077,7 +3082,7 @@ public sealed partial class PlayerView : UserControl
         ChapterList.Visibility = upNext ? Visibility.Collapsed : Visibility.Visible;
         ChaptersFooter.Visibility = upNext ? Visibility.Collapsed : Visibility.Visible;
 
-        var accent = PanelBrush("OkAccentTextBrush", AccentManager.ToColor(AccentPalette.Brand.TextDark));
+        var accent = PanelBrush("OkAccentTextBrush", AccentManager.ToColor(AccentManager.PaletteAccent.TextDark));
         var secondary = PanelBrush("OkTextSecondaryBrush", Windows.UI.Color.FromArgb(0xB3, 0xFF, 0xFF, 0xFF));
         var pill = PanelBrush("OkPopoverBrush", Windows.UI.Color.FromArgb(0xF7, 0x1F, 0x1F, 0x1F));
         ChaptersTab.Background = upNext ? null : pill;
@@ -3086,9 +3091,9 @@ public sealed partial class PlayerView : UserControl
         UpNextTabText.Foreground = upNext ? accent : secondary;
     }
 
-    private static Microsoft.UI.Xaml.Media.Brush PanelBrush(string key, Windows.UI.Color fallback) =>
-        Microsoft.UI.Xaml.Application.Current.Resources.TryGetValue(key, out var v) && v is Microsoft.UI.Xaml.Media.Brush b
-            ? b : new Microsoft.UI.Xaml.Media.SolidColorBrush(fallback);
+    // The panel is themed, so its code-set brushes come from the dictionary of the theme it is shown in.
+    private Microsoft.UI.Xaml.Media.Brush PanelBrush(string key, Windows.UI.Color fallback) =>
+        AccentManager.ThemedBrush(key, ActualTheme) ?? new Microsoft.UI.Xaml.Media.SolidColorBrush(fallback);
 
     private void OnUpNextRowClick(object sender, RoutedEventArgs e)
     {
