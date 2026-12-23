@@ -128,6 +128,7 @@ final class BrowserChrome {
         set { librarySource = newValue ? .local : .jellyfin }
     }
     let saved = SavedPlaylistsModel()
+    var youTube: YouTubePageModel?
     @ObservationIgnored var saveQueue: () -> Void = {}
     let findRequests = PassthroughSubject<BrowserFindRequest, Never>()
     @ObservationIgnored weak var historyField: NSTextField?
@@ -179,6 +180,7 @@ enum BrowserShortcut: String, CaseIterable {
 /// Library sources share the same window. Only one takes input at a time.
 enum BrowserDestination: String {
     case home = "Home", history = "History", playlists = "Playlists", jellyfin = "Jellyfin", local = "On My Mac"
+    case youtube = "YouTube"
 
     var symbol: String {
         switch self {
@@ -187,6 +189,7 @@ enum BrowserDestination: String {
         case .playlists: "music.note.list"
         case .jellyfin: "play.rectangle.on.rectangle"
         case .local: "desktopcomputer"
+        case .youtube: "play.rectangle"
         }
     }
 }
@@ -207,15 +210,15 @@ extension BrowserChrome {
     /// Library opens the source used last. A server collection such as Movies
     /// has its own tab, so the server always opens on its overview.
     func openLibrarySection() {
-        if librarySource == .jellyfin && shortcutLibrary != nil { openLibraries() }
-        else { navigate(to: librarySource) }
+        if [.jellyfin, .youtube].contains(librarySource) && shortcutLibrary != nil { openLibraries() }
+        else { navigate(to: librarySource == .youtube ? .jellyfin : librarySource) }
     }
 
     func navigate(to destination: BrowserDestination) {
         switch destination {
         case .home: select(.home)
         case .history: select(.history)
-        case .jellyfin, .local, .playlists:
+        case .jellyfin, .local, .playlists, .youtube:
             librarySource = destination
             select(.library)
         }
@@ -235,6 +238,7 @@ final class BrowserSourceButton: NSPopUpButton {
         toolTip = "Switch source"
         addItem(withTitle: "Browse")
         addDestination(.home)
+        addDestination(.youtube)
         addDestination(.history)
         addDestination(.playlists)
         menu?.addItem(.separator())
@@ -276,13 +280,13 @@ final class BrowserSourceButton: NSPopUpButton {
         let shown = itemArray.compactMap { $0.representedObject as? JellyfinNode }
         if shown.map(ObjectIdentifier.init) != collections.map(ObjectIdentifier.init) {
             for item in itemArray where item.representedObject is JellyfinNode { menu?.removeItem(item) }
-            // Movies, Music and Photos follow Home, before History.
+            // Movies, Music and Photos follow Home and YouTube, before History.
             for (offset, root) in collections.enumerated() {
                 let item = NSMenuItem(title: root.title, action: #selector(openCollection(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = root
                 item.image = NSImage(systemSymbolName: root.symbol, accessibilityDescription: nil)
-                menu?.insertItem(item, at: 2 + offset)
+                menu?.insertItem(item, at: 3 + offset)
             }
         }
         synchronizeTitleAndSelectedItem()
@@ -659,6 +663,7 @@ extension PlayerApp {
         if section != .library || browser.chrome.librarySource != .playlists {
             browser.playlists.leave()
         }
+        if section != .library || browser.chrome.librarySource != .youtube { browser.chrome.youTube?.hidden() }
         navigation.browse(section)
         // An interactive file notice must remain available. A playback-only
         // confirmation would otherwise cover the first browser row.
@@ -668,7 +673,8 @@ extension PlayerApp {
         if section != .library { jellyfinLibrary.refreshViewingHistory() }
         let browsing = navigation.inCorner || section != .home
         let changed = isBrowsingLibrary != browsing
-        windowBehaviour?.setLibraryVisible(browsing, title: section.rawValue)
+        windowBehaviour?.setLibraryVisible(browsing, title: section == .library && browser.chrome.librarySource == .youtube
+            ? BrowserDestination.youtube.rawValue : section.rawValue)
         if changed { osc.suspend(browsing) }
         if section != .library { detachLibrary(keepingSelection: true) }
         let pane = history.welcomeView
@@ -700,6 +706,7 @@ extension PlayerApp {
 
     func leaveBrowser(keepingSelection: Bool) {
         MainActor.assumeIsolated { self.browser.playlists.leave() }
+        browser.chrome.youTube?.hidden()
         window?.makeFirstResponder(nil)
         browser.chrome.dismissSearch()
         browser.nowPlaying.dismiss()

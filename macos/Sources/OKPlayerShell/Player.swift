@@ -1034,6 +1034,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if batch.events.contains(.shutdown) { fail("The playback engine stopped"); return }
         statusLayer.sessionChanged(shown)
         let snapshot = client.store.snapshot
+        browser.chrome.youTube?.observe(snapshot)
         if HistoryIntegration.shouldCloseAtEOF(snapshot, scanning: playlist.state.scanning, errorShown: errorShown) {
             if advanceServerQueue(snapshot) { return }
             jellyfinLibrary.offerNextEpisode(for: snapshot)

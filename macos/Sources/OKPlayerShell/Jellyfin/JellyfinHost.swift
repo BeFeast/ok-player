@@ -102,6 +102,7 @@ extension PlayerApp {
         // EOF can publish its mark while video still fills the window. A
         // retained hosting view does not reliably run SwiftUI onAppear again.
         if browser.chrome.librarySource == .playlists { browser.playlists.present() }
+        else if browser.chrome.librarySource == .youtube { browser.chrome.youTube?.shown() }
         else if browser.chrome.local { localCatalog?.refreshHistory() }
         else { jellyfinLibrary.revisitHome() }
         let host = jellyfinHost ?? makeJellyfinHost()
@@ -121,7 +122,8 @@ extension PlayerApp {
         guard jellyfinHost?.superview != nil else { return }
         jellyfinHost?.removeFromSuperview()
         jellyfinLibrary.dismiss(keepingSelection: keepingSelection)
-        if jellyfinLibrary.user == nil && localCatalog?.loaded != true { jellyfinHost = nil }
+        if jellyfinLibrary.user == nil && localCatalog?.loaded != true
+            && browser.chrome.youTube?.page == nil { jellyfinHost = nil }
     }
 
     @MainActor private func makeJellyfinHost() -> NSView {
