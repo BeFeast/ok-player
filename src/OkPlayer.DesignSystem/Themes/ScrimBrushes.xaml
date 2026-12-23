@@ -15,6 +15,11 @@
     <!-- Inset top hairline highlight: rgba(255,255,255,.14) -->
     <SolidColorBrush x:Key="OkOverVideoHairlineBrush" Color="#24FFFFFF" />
 
+    <!-- Control bar and volume capsule: neutral glass, or the active palette's own (AccentManager fills them). -->
+    <SolidColorBrush x:Key="OkOscFillBrush" />
+    <SolidColorBrush x:Key="OkOscCapsuleBrush" />
+    <SolidColorBrush x:Key="OkOscBorderBrush" />
+
     <!-- Content over video -->
     <SolidColorBrush x:Key="OkOverVideoTextBrush" Color="#F2FFFFFF" />
     <SolidColorBrush x:Key="OkOverVideoTextDimBrush" Color="#CCFFFFFF" />

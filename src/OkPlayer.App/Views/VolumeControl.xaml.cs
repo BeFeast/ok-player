@@ -64,8 +64,7 @@ public sealed partial class VolumeControl : UserControl
         double frac = v / Max;
 
         Wick.Width = Muted ? 0 : WickW * frac;
-        Wick.Background = Boost ? SolidBrush(0xFFF0B840)
-            : new SolidColorBrush(AccentManager.ToColor(Muted ? AccentPalette.Brand.OverVideo.WithAlpha(0x66) : AccentPalette.Brand.OverVideo));
+        Wick.Background = Boost ? SolidBrush(0xFFF0B840) : AccentManager.OverVideoAccentBrush;
 
         SpeakerIcon.Glyph = (Muted || v < 1) ? "" : v < 50 ? "" : "";
         SpeakerIcon.Foreground = SolidBrush(Boost ? 0xFFF0B840 : Muted ? 0x73FFFFFF : 0xFFFFFFFF);

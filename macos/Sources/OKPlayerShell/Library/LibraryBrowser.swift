@@ -172,6 +172,15 @@ extension BrowserChrome {
         searching = true
     }
 
+    /// Opened over a film, an untouched search takes one Escape back to it.
+    /// With text in the field, Escape only closes the search.
+    func cancelEmptySearch() -> Bool {
+        guard searching, searchText.isEmpty, let back = searchReturn else { return false }
+        dismissSearch()
+        back()
+        return true
+    }
+
     @MainActor func focusSearch() {
         guard searching, let searchField, let window = searchField.window,
               window.attachedSheet == nil, !searchField.isHiddenOrHasHiddenAncestor else { return }
@@ -188,6 +197,8 @@ struct LibrarySearch: View {
     let posters: HistoryPosters
     let select: (JellyfinTitle) -> Void
     let local: (LocalCatalogItem) -> Void
+    var opensLink: (String) -> Bool = { _ in false }
+    var openLink: (String) -> Void = { _ in }
 
     @State private var results: [JellyfinTitle] = []
     private var cards: [LibrarySearchCard] {
@@ -208,13 +219,18 @@ struct LibrarySearch: View {
                     .buttonStyle(.plain).keyboardShortcut("f", modifiers: .command)
                     .accessibilityLabel("Focus search")
                 HistorySearchField(text: Binding(get: { chrome.searchText }, set: { chrome.searchText = $0 }),
-                                   placeholder: chrome.isPrivate ? "Search Library" : "Search History and Library",
-                                   onCreate: { chrome.searchField = $0 })
+                                   placeholder: chrome.isPrivate ? "Search Library or paste a link" : "Search History and Library, or paste a link",
+                                   onCreate: { chrome.searchField = $0 }, onCancel: chrome.cancelEmptySearch)
                     .frame(maxWidth: .infinity).frame(height: 18)
                 Button(action: chrome.dismissSearch) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
             }
             Divider()
-            if !chrome.searchText.isEmpty {
+            let link = chrome.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if link.contains(":"), opensLink(link) {
+                result("Open link", link, "link") { openLink(link) }
+                    .keyboardShortcut(.defaultAction)
+                Spacer()
+            } else if !chrome.searchText.isEmpty {
                 let matches = cards
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
@@ -232,7 +248,7 @@ struct LibrarySearch: View {
                 }
             } else {
                 Text(chrome.isPrivate ? "Private session · Only library titles are visible." :
-                     "Search by title, source or day. Try “yesterday” or “YouTube”.")
+                     "Search by title, source or day, or paste a link. Try “yesterday” or “YouTube”.")
                     .font(.callout).foregroundStyle(.secondary)
                 Spacer()
             }
@@ -244,6 +260,13 @@ struct LibrarySearch: View {
         .onAppear {
             chrome.focusSearch()
             if !catalog.loaded { catalog.refresh() }
+        }
+        .task {
+            // The field joins the popover's window after the first appearance.
+            try? await Task.sleep(for: .milliseconds(60))
+            guard chrome.searchField?.currentEditor() == nil else { return }
+            chrome.searchField?.window?.makeKey()
+            chrome.focusSearch()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard let window = note.object as? NSWindow, window === chrome.searchField?.window,
@@ -332,8 +355,12 @@ struct LibrarySearch: View {
 extension PlayerApp {
     @MainActor func showUnifiedSearch() {
         guard window?.attachedSheet == nil, let localCatalog, let client else { return }
+        let overMedia = navigation.section == nil && navigation.hasPlayback
         if navigation.section == nil { browse(.home) }
         browser.chrome.presentSearch { makeLibrarySearch(client: client, localCatalog: localCatalog) }
+        if overMedia {
+            browser.chrome.searchReturn = { [weak self] in self?.closeJellyfinLibrary(keepingSelection: true) }
+        }
     }
 
     @MainActor private func makeLibrarySearch(client: SessionClient, localCatalog: LocalCatalog) -> AnyView {
@@ -360,6 +387,17 @@ extension PlayerApp {
                 browser.chrome.local = true
                 browse(.library)
                 localCatalog.select(item)
+            }, opensLink: { [weak self] text in
+                if HandoffRouter.isOkPlayerURI(text) { return true }
+                guard text.contains("://") else { return false }
+                switch self?.planOpenURL(text) {
+                case .playDirect, .playResolved, .toolingMissing: return true
+                default: return false
+                }
+            }, openLink: { [weak self] text in
+                guard let self else { return }
+                browser.chrome.dismissSearch()
+                openURLText(text)
             }))
     }
 }

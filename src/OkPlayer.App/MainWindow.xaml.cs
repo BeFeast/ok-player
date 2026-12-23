@@ -88,7 +88,7 @@ public sealed partial class MainWindow : Window
     private void ApplyAppTheme()
     {
         if (Content is FrameworkElement root)
-            root.RequestedTheme = SettingsWindow.ThemeFor(App.Settings.Current.Theme);
+            root.RequestedTheme = AccentManager.RequestedTheme;
     }
 
     /// <summary>Open a file a second launch forwarded into this single instance (see <see cref="App"/>), then

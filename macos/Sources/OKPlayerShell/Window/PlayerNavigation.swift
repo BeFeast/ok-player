@@ -115,6 +115,11 @@ final class BrowserChrome {
 
     var selected: PlayerSection? = .home
     var isPrivate = false
+    var pinned = false
+    var fullscreen = false
+    /// Home draws its artwork behind the top row until it scrolls away.
+    var heroShown = false
+    var heroScrolled = false
     var playing = false
     var paused = false
     var librarySource: BrowserDestination = .jellyfin
@@ -130,6 +135,7 @@ final class BrowserChrome {
     var searchText = ""
     var searchView: AnyView?
     @ObservationIgnored weak var searchField: NSTextField?
+    @ObservationIgnored var searchReturn: (() -> Void)?
     var queueShown = false
     var playlist = PlaylistState()
     var library: JellyfinLibrary?
@@ -137,6 +143,7 @@ final class BrowserChrome {
     @ObservationIgnored var playQueued: () -> Void = {}
     @ObservationIgnored var fullQueue: () -> Void = {}
     func dismissSearch() {
+        searchReturn = nil
         searchField = nil
         searchView = nil
         searching = false
@@ -145,6 +152,9 @@ final class BrowserChrome {
     }
     @ObservationIgnored var openFile: () -> Void = {}
     @ObservationIgnored var openPlaylist: () -> Void = {}
+    @ObservationIgnored var openURL: () -> Void = {}
+    @ObservationIgnored var settings: () -> Void = {}
+    @ObservationIgnored var togglePin: () -> Void = {}
     @ObservationIgnored var select: (PlayerSection) -> Void = { _ in }
     @ObservationIgnored var find: () -> Void = {}
     @ObservationIgnored var queue: () -> Void = {}
@@ -189,6 +199,16 @@ extension BrowserChrome {
         case .library: librarySource
         case nil: nil
         }
+    }
+
+    /// A private session signs out of the server, and its page offers a sign-in.
+    static let librarySources: [BrowserDestination] = [.jellyfin, .local, .playlists]
+
+    /// Library opens the source used last. A server collection such as Movies
+    /// has its own tab, so the server always opens on its overview.
+    func openLibrarySection() {
+        if librarySource == .jellyfin && shortcutLibrary != nil { openLibraries() }
+        else { navigate(to: librarySource) }
     }
 
     func navigate(to destination: BrowserDestination) {
@@ -244,16 +264,27 @@ final class BrowserSourceButton: NSPopUpButton {
         menu?.addItem(item)
     }
 
-    func update(selection: BrowserDestination?, hasPlaylist: Bool, nowPlaying: Bool = false, browse: Bool = false) {
+    func update(selection: BrowserDestination?, collections: [JellyfinNode] = [], hasPlaylist: Bool, nowPlaying: Bool = false) {
         let header = item(at: 0)
-        let current = browse ? nil : selection
-        header?.title = nowPlaying ? "Now Playing" : current?.rawValue ?? "Browse"
-        header?.image = NSImage(systemSymbolName: nowPlaying ? "waveform" : current?.symbol ?? "sidebar.left", accessibilityDescription: nil)
+        header?.title = nowPlaying ? "Now Playing" : selection?.rawValue ?? "Browse"
+        header?.image = NSImage(systemSymbolName: nowPlaying ? "waveform" : selection?.symbol ?? "sidebar.left", accessibilityDescription: nil)
         for item in itemArray {
             guard let destination = item.representedObject as? BrowserDestination else { continue }
             item.state = destination == selection ? .on : .off
         }
         currentPlaylist.isEnabled = hasPlaylist
+        let shown = itemArray.compactMap { $0.representedObject as? JellyfinNode }
+        if shown.map(ObjectIdentifier.init) != collections.map(ObjectIdentifier.init) {
+            for item in itemArray where item.representedObject is JellyfinNode { menu?.removeItem(item) }
+            // Movies, Music and Photos follow Home, before History.
+            for (offset, root) in collections.enumerated() {
+                let item = NSMenuItem(title: root.title, action: #selector(openCollection(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = root
+                item.image = NSImage(systemSymbolName: root.symbol, accessibilityDescription: nil)
+                menu?.insertItem(item, at: 2 + offset)
+            }
+        }
         synchronizeTitleAndSelectedItem()
     }
 
@@ -262,259 +293,30 @@ final class BrowserSourceButton: NSPopUpButton {
         chrome.navigate(to: destination)
     }
 
+    @objc private func openCollection(_ item: NSMenuItem) {
+        guard let root = item.representedObject as? JellyfinNode else { return }
+        chrome.openLibrary(root)
+    }
+
     @objc private func showPlaylist() { chrome.fullQueue() }
     @objc private func openPlaylist() { chrome.openPlaylist() }
     @objc private func openFile() { chrome.openFile() }
 }
 
-private struct BrowserSourceMenu: NSViewRepresentable {
+struct BrowserSourceMenu: NSViewRepresentable {
     let chrome: BrowserChrome
     let selection: BrowserDestination?
+    let collections: [JellyfinNode]
     let hasPlaylist: Bool
     let nowPlaying: Bool
-    let browse: Bool
+    let overVideo: Bool
 
     func makeNSView(context: Context) -> BrowserSourceButton { BrowserSourceButton(chrome: chrome) }
 
     func updateNSView(_ button: BrowserSourceButton, context: Context) {
-        button.update(selection: selection, hasPlaylist: hasPlaylist, nowPlaying: nowPlaying, browse: browse)
-    }
-}
-
-/// Keep the stronger tint local to navigation controls, leaving the footage
-/// visible through the spaces between them.
-enum VideoNavigation {
-    static func controlTint(dark: Bool) -> NSColor {
-        (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.64)
-    }
-}
-
-/// Blend with the playing frame only. Keep the controls outside this view so
-/// they remain at full opacity and keep their own focus and hit targets.
-private struct VideoToolbarBlur: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let blur = NSVisualEffectView()
-        blur.blendingMode = .withinWindow
-        blur.material = .headerView
-        blur.state = .active
-        blur.alphaValue = 0.18
-        blur.wantsLayer = true
-        blur.layer?.cornerRadius = 10
-        blur.layer?.masksToBounds = true
-        blur.setAccessibilityElement(false)
-        return blur
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
-}
-
-/// Shared navigation stays independent of a decoder. A return button always
-/// addresses the suspended session, never the visible album or folder.
-struct BrowserToolbar: View {
-    let model: BrowserChrome
-    @AppStorage(Riviera.key) private var themed = false
-    @AppStorage(Riviera.azureKey) private var azure = false
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        GeometryReader { space in
-            let narrow = space.size.width < 700
-            let source = model.destination
-            let translucent = source == nil && !reduceTransparency && contrast != .increased
-            let shade: Color = scheme == .dark ? .black : .white
-            let tint = translucent ? Color(nsColor: VideoNavigation.controlTint(dark: scheme == .dark)) : Color.clear
-            let music = model.library?.musicTrack != nil
-            let studio = themed && source == .home && !model.nowPlaying
-            let sidebar = studio && scheme == .light && StudioSidebar.width(for: space.size.width) != nil
-                && model.welcome?.isFirstRun == false
-            let scope = studio && scheme == .dark && space.size.width >= 980
-                && model.library?.parkedMusicTrack == nil && !model.playing
-            HStack(spacing: narrow ? 4 : 12) {
-                if model.nowPlaying || source == nil || source == .playlists || (source == .local && !narrow) {
-                    tool("Back", "chevron.left", model.back)
-                        .background(tint, in: RoundedRectangle(cornerRadius: 8))
-                }
-                BrowserSourceMenu(chrome: model, selection: source,
-                                  hasPlaylist: model.playing || music, nowPlaying: model.nowPlaying, browse: sidebar || scope)
-                    .frame(width: model.nowPlaying || source == .local ? 132 : 114, height: 30)
-                    .background(tint, in: RoundedRectangle(cornerRadius: 8))
-                    .historyBounds("browser.source")
-                if source == .jellyfin, !model.nowPlaying, space.size.width > 820,
-                   let library = model.shortcutLibrary, !library.libraries.isEmpty {
-                    Divider().frame(height: 15)
-                    let count = library.libraries.count
-                    Text(count == 1 ? "1 library" : "\(count) libraries")
-                        .font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                if let library = model.library {
-                    if let song = library.parkedMusicTrack {
-                        returnButton(library, song: song, narrow: narrow)
-                    } else if library.musicCanReturn && model.playing {
-                        returnButton(library, song: nil, narrow: narrow)
-                    } else if !sidebar && !model.nowPlaying && (source == .home || source == nil) {
-                        shortcuts(width: space.size.width, narrow: narrow, scope: scope, home: source == .home)
-                            .background(tint, in: RoundedRectangle(cornerRadius: 8))
-                    }
-                }
-                Spacer(minLength: 0)
-                if source == .jellyfin, !model.isPrivate, !model.nowPlaying, let library = model.library,
-                   library.user != nil, !library.applyingVisibility {
-                    if narrow {
-                        JellyfinSyncButton(library: library).labelStyle(.iconOnly).fixedSize()
-                    } else {
-                        JellyfinSyncButton(library: library).fixedSize()
-                    }
-                } else if model.isPrivate && !narrow {
-                    Text("Private").font(.callout).foregroundStyle(translucent ? Color.primary : Color.secondary).lineLimit(1)
-                        .background(tint, in: RoundedRectangle(cornerRadius: 8))
-                }
-                HStack(spacing: narrow ? 2 : 8) {
-                    if source == .home || source == .history || source == .local || source == .playlists,
-                       !model.nowPlaying, model.shortcutLibrary != nil {
-                        tool("Jellyfin libraries", "rectangle.stack", model.openLibraries)
-                            .historyBounds("browser.libraries", action: model.openLibraries)
-                    }
-                    tool("Search", "magnifyingglass", model.find)
-                        .popover(isPresented: Binding(get: { model.searching }, set: { if !$0 { model.dismissSearch() } })) {
-                            model.searchView
-                        }
-                    if source != nil && !music {
-                        tool("Up Next", "text.line.first.and.arrowtriangle.forward", model.queue)
-                            .popover(isPresented: Binding(get: { model.queueShown }, set: { model.queueShown = $0 })) {
-                                if let library = model.library { BrowserQueue(chrome: model, library: library) }
-                            }
-                    }
-                    if source == nil {
-                        tool("Close Media", "xmark", model.close)
-                    } else {
-                        tool(model.isPrivate ? "End Private Session" : "Start Private Session",
-                             model.isPrivate ? "eye.slash.fill" : "eye", model.privacy)
-                    }
-                }
-                .padding(.horizontal, 4)
-                .background {
-                    if studio {
-                        Capsule().fill(scheme == .dark ? Color.black.opacity(0.2) : .white.opacity(0.8))
-                            .overlay(Capsule().strokeBorder(PaletteRole.borderSubtle.swiftUI, lineWidth: 0.6))
-                    }
-                }
-                .background(tint, in: RoundedRectangle(cornerRadius: 8))
-                .historyBounds("browser.actions")
-            }
-            .padding(.horizontal, narrow ? 8 : 18)
-            .frame(width: space.size.width, height: space.size.height)
-            .shadow(color: translucent ? shade : .clear, radius: 1.4, y: 0.5)
-            .background(WindowDragBackground())
-            .background {
-                if translucent {
-                    VideoToolbarBlur()
-                        .overlay(RoundedRectangle(cornerRadius: 10).fill(shade.opacity(0.06)))
-                        .allowsHitTesting(false)
-                } else if source == nil {
-                    RoundedRectangle(cornerRadius: 10).fill(PaletteRole.surface.swiftUI)
-                } else if sidebar, let width = StudioSidebar.width(for: space.size.width) {
-                    HStack(spacing: 0) {
-                        Color(nsColor: .fromSRGB(azure ? 0xEDF7FF : 0xF0F8F9)).frame(width: width)
-                        PaletteRole.surface.swiftUI
-                    }
-                } else {
-                    PaletteRole.surface.swiftUI
-                }
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private func shortcuts(width: CGFloat, narrow: Bool, scope: Bool, home: Bool) -> some View {
-        HStack(spacing: narrow ? 4 : 18) {
-            if scope {
-                Button { model.navigate(to: .home) } label: {
-                    Label("Home", systemImage: "house.fill")
-                        .fontWeight(.semibold).padding(.horizontal, 14).frame(height: 28)
-                        .foregroundStyle(Color(nsColor: .fromSRGB(0x352139)))
-                        .background(Color(nsColor: .fromSRGB(0xFFF2E4)), in: Capsule())
-                }.accessibilityAddTraits(.isSelected)
-            }
-            ForEach(home ? BrowserShortcut.allCases : [.music], id: \.self) { kind in
-                shortcut(kind, compact: narrow, width: width)
-            }
-            if scope {
-                Button { model.navigate(to: .history) } label: {
-                    Label("History", systemImage: "clock").frame(height: 30).padding(.trailing, 10)
-                }
-            }
-        }
-        .padding(scope ? 3 : 0)
-        .background {
-            if scope {
-                Capsule().fill(Color.black.opacity(0.2))
-                    .overlay(Capsule().strokeBorder(PaletteRole.borderSubtle.swiftUI, lineWidth: 0.6))
-            }
-        }
-    }
-
-    @ViewBuilder private func shortcut(_ kind: BrowserShortcut, compact: Bool, width: CGFloat) -> some View {
-        let roots = model.shortcutRoots(kind)
-        let id = "browser." + kind.rawValue
-        if roots.count == 1, let root = roots.first {
-            HistoryButton(id, action: { model.openLibrary(root) }) {
-                HStack(spacing: 6) {
-                    Image(systemName: kind.symbol)
-                    if !compact {
-                        Text(root.title).lineLimit(1)
-                            .frame(maxWidth: width < 860 ? 76 : 120, alignment: .leading)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }.frame(minWidth: 28, minHeight: 30).contentShape(Rectangle())
-            }.accessibilityLabel("Open " + root.title).help("Open " + root.title)
-        } else if roots.count > 1 {
-            let title = kind.rawValue.capitalized
-            Menu {
-                ForEach(roots) { root in Button(root.title) { model.openLibrary(root) } }
-            } label: {
-                if compact { Image(systemName: kind.symbol).frame(width: 28, height: 30) }
-                else { Label(title, systemImage: kind.symbol) }
-            }
-            .menuStyle(.borderlessButton).menuIndicator(compact ? .hidden : .automatic)
-            .fixedSize().accessibilityLabel(title + " libraries").help(title + " libraries")
-            .historyBounds(id)
-        }
-    }
-
-    private func returnButton(_ library: JellyfinLibrary, song: JellyfinNode?, narrow: Bool) -> some View {
-        let title = song?.title ?? model.videoTitle
-        let time = LocalEditionText.clock(song == nil ? model.videoTime : library.musicPosition) ?? "0:00"
-        return Button {
-            if let song {
-                guard library.parkedMusicTrack === song else { return }
-                model.resumeAlbum()
-            } else if library.parkedMusicTrack == nil { library.returnToPlaylist() }
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "arrow.uturn.backward").foregroundStyle(PaletteRole.link.swiftUI)
-                if !narrow, let album = library.parkedMusicAlbum {
-                    MusicArt(library: library, album: album, small: true).frame(width: 26, height: 26)
-                } else if !narrow, song == nil, let art = model.videoArt {
-                    Image(nsImage: art).resizable().scaledToFill().frame(width: 42, height: 24)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-                Text(title).lineLimit(1).truncationMode(.tail).fontWeight(.semibold)
-                if !narrow { Text(time).monospacedDigit().foregroundStyle(PaletteRole.textMuted.swiftUI) }
-            }.padding(.horizontal, 8).frame(height: 31)
-                .background(PaletteRole.selected.swiftUI, in: RoundedRectangle(cornerRadius: 8))
-        }.frame(maxWidth: narrow ? 155 : 310)
-            .help("Resume " + title + " at " + time).accessibilityLabel("Resume " + title + " at " + time)
-            .historyBounds("browser.return")
-    }
-
-    private func tool(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 14, weight: .medium))
-                .frame(width: 28, height: 30).contentShape(Rectangle())
-        }.accessibilityLabel(title).help(title)
+        // AppKit draws the title, so SwiftUI's white ink does not reach it.
+        button.appearance = overVideo ? NSAppearance(named: .darkAqua) : nil
+        button.update(selection: selection, collections: collections, hasPlaylist: hasPlaylist, nowPlaying: nowPlaying)
     }
 }
 
@@ -536,6 +338,10 @@ final class BrowserLayout: NSObject {
     func reserveMusicBar(_ height: CGFloat) { cornerBottom?.constant = -49 - height }
     var episodePrompt: NSView?
     private(set) var tabs: NSView!
+    /// The row's mounted controls, for the hosted checks.
+    private(set) var controls: [String: HistoryControl] = [:]
+    /// Shifts the row away from the window buttons in the hosted negative control.
+    var verificationOffset: CGFloat = 0
     let expand: NSButton = ExpandVideoButton()
     let pause = NSButton()
     let close = NSButton()
@@ -552,16 +358,21 @@ final class BrowserLayout: NSObject {
     func install(in root: NSView, video: NSView, full: [NSLayoutConstraint]) {
         self.full = full
         self.video = video
-        let host = MainActor.assumeIsolated { FirstClickHostingView(rootView: BrowserToolbar(model: chrome)) }
+        let host = MainActor.assumeIsolated {
+            FirstClickHostingView(rootView: BrowserToolbar(model: chrome)
+                .coordinateSpace(name: "history-surface")
+                .onPreferenceChange(HistoryBoundsKey.self) { [weak self] in self?.controls = $0 })
+        }
         host.sizingOptions = []
+        host.safeAreaRegions = []
         tabs = host
         host.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(host)
         NSLayoutConstraint.activate([
-            host.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 3),
+            host.topAnchor.constraint(equalTo: root.topAnchor, constant: verificationOffset),
             host.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             host.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            host.heightAnchor.constraint(equalToConstant: 40),
+            host.heightAnchor.constraint(equalToConstant: BrowserToolbar.height),
         ])
         let preferred = video.widthAnchor.constraint(equalTo: root.widthAnchor, multiplier: 0.36)
         // Once the corner reaches its width or height cap, the preview must
@@ -683,7 +494,7 @@ extension PlayerApp {
             } else if browser.chrome.destination == .playlists && browser.chrome.saved.selection != nil {
                 MainActor.assumeIsolated { self.browser.chrome.saved.select(nil) }
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.selection != nil {
-                jellyfinLibrary.selection = nil
+                jellyfinLibrary.closeSelection()
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.directory != nil {
                 jellyfinLibrary.backToParent()
             } else {
@@ -696,6 +507,9 @@ extension PlayerApp {
             jellyfinLibrary.resumeMusic { [weak self] in self?.browser.nowPlaying.setDetail(true) }
         }
         browser.chrome.openFile = { [weak self] in self?.openFile() }
+        browser.chrome.openURL = { [weak self] in self?.history.welcome.openURL() }
+        browser.chrome.settings = { [weak self] in self?.history.welcome.showSettings() }
+        browser.chrome.togglePin = { [weak self] in self?.windowBehaviour?.togglePin() }
         browser.chrome.openPlaylist = { [weak self] in
             guard let self, let window, window.attachedSheet == nil,
                   case .openFormats(let formats)? = client?.query(.openFormats) else { return }
@@ -785,6 +599,7 @@ extension PlayerApp {
         }
         browser.chrome.find = { [weak self] in MainActor.assumeIsolated { self?.showUnifiedSearch() } }
         if let window = windowBehaviour?.window {
+            window.onSearch = { [weak chrome = browser.chrome] in chrome?.find() }
             window.onFind = { [weak window, weak chrome = browser.chrome] in
                 guard let window else { return }
                 MainActor.assumeIsolated { chrome?.findInPage(in: window) }
@@ -799,7 +614,7 @@ extension PlayerApp {
             if browser.chrome.destination == .playlists && browser.chrome.saved.selection != nil {
                 MainActor.assumeIsolated { self.browser.chrome.saved.select(nil) }
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.selection != nil {
-                jellyfinLibrary.selection = nil
+                jellyfinLibrary.closeSelection()
             } else if browser.chrome.destination == .jellyfin && jellyfinLibrary.directory != nil {
                 jellyfinLibrary.backToParent()
             } else { closeJellyfinLibrary(keepingSelection: true) }

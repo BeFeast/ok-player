@@ -112,15 +112,23 @@ extension VerifyRun {
                 }
             }
         case .pin, .unpin:
-            let button = controller.pinButton
             let expected = step.action == .pin
-            guard viewVisible(button), button.isEnabled, button.window === window,
-                  button.bounds.width >= 22, button.bounds.height >= 20,
-                  !(button.accessibilityLabel() ?? "").isEmpty else {
-                throw VerifyError("Always on Top has no live, accessible title bar button")
+            // The Window menu turns it on, and the pin in the row turns it off.
+            if expected {
+                guard controller.canTogglePin, let menu = app.pinItem.menu else {
+                    throw VerifyError("Always on Top is missing from the Window menu")
+                }
+                menu.performActionForItem(at: menu.index(of: app.pinItem))
+                try await wait("the pin shows in the top row") {
+                    self.app.osc.noteActivity()
+                    return self.app.browser.controls["browser.pin"] != nil
+                }
+            } else {
+                app.osc.noteActivity()
+                try await clickRow("browser.pin")
+                try await wait("a click on the pin turns Always on Top off") { !controller.isPinned }
             }
-            button.performClick(nil)
-            if controller.isPinned != expected || (button.state == .on) != expected ||
+            if controller.isPinned != expected || app.browser.chrome.pinned != expected ||
                 (app.pinItem.state == .on) != expected { failures.append("window_float:pin_state") }
         case .overlapWindow:
             let overlap = testWindow ?? NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
@@ -190,12 +198,13 @@ extension VerifyRun {
         // title-bar duplicate would outlast the OSC's auto-hide deadline.
         let transportTitle = expected == .playing || expected == .chromeHidden
             || expected == .landscape || expected == .portrait
-        let label = transportTitle ? app.osc.titleLabel : title.label
+        // Idle, the top row carries the destinations and no title.
+        let label: NSView = transportTitle ? app.osc.titleLabel : app.browser.tabs
         func titleVisible() -> Bool {
-            guard viewVisible(title), viewVisible(label), label.window === window else { return false }
+            guard viewVisible(title), viewVisible(label), label.window === window, title.label.isHidden else { return false }
             if !transportTitle { return true }
-            return title.label.isHidden && app.osc.isRevealed && viewVisible(app.osc.panel)
-                && label.stringValue == title.title && app.osc.panel.bounds.contains(label.frame)
+            return app.osc.isRevealed && viewVisible(app.osc.panel)
+                && app.osc.titleLabel.stringValue == title.title && app.osc.panel.bounds.contains(label.frame)
         }
         // Wait for transitions (chrome fade, playhead advance, window fit/restore) to settle
         // without masking negative-control assertion failures.
@@ -206,12 +215,11 @@ extension VerifyRun {
                 root.layoutSubtreeIfNeeded()
                 let lights = controller.trafficLights
                 let chromeVisible = titleVisible()
-                let pinVisible = self.viewVisible(controller.pinButton) && controller.pinButton.isEnabled
                 if expectsChrome {
-                    return chromeVisible && pinVisible && lights.count == 3 && lights.allSatisfy(self.viewVisible)
+                    return chromeVisible && lights.count == 3 && lights.allSatisfy(self.viewVisible)
                 }
-                return !chromeVisible && !pinVisible && !lights.contains(where: self.viewVisible)
-                    && title.isHidden && controller.pinButton.isHidden && lights.allSatisfy(\.isHidden)
+                return !chromeVisible && !lights.contains(where: self.viewVisible)
+                    && title.isHidden && lights.allSatisfy(\.isHidden)
             }
         case .fullscreen, .restored:
             let fullscreen = expected == .fullscreen
@@ -222,8 +230,7 @@ extension VerifyRun {
                 if self.options.control == "video_fullscreen_disabled" { return progressing }
                 guard progressing, window.isInFullscreen == fullscreen else { return false }
                 if fullscreen {
-                    return !self.viewVisible(title) && !self.viewVisible(controller.pinButton)
-                        && self.viewVisible(self.app.osc.panel)
+                    return !self.viewVisible(title) && self.viewVisible(self.app.osc.panel)
                 }
                 return self.preFullscreenFrame.map { self.sameFrame(window.frame, $0) } ?? true
             }
@@ -259,9 +266,9 @@ extension VerifyRun {
         var facts: [String: Any] = [
             "name": name, "fullscreen": window.isInFullscreen, "fullscreen_entries": fullscreenEntries,
             "window_frame_points": dimensions(window.frame), "video_plane_points": dimensions(videoRect),
-            "title_frame_points": dimensions(titleRect), "title": label.stringValue, "title_visible": chromeVisible,
-            "title_surface": transportTitle ? "osc" : "titlebar",
-            "pin_visible": viewVisible(controller.pinButton), "pinned": controller.isPinned,
+            "title_frame_points": dimensions(titleRect), "title": transportTitle ? app.osc.titleLabel.stringValue : title.title, "title_visible": chromeVisible,
+            "title_surface": transportTitle ? "osc" : "tabs",
+            "pinned": controller.isPinned,
             "window_level": window.level.rawValue, "playback": snapshot.status.rawValue,
             "time_seconds": snapshot.timePos ?? -1, "swap_count": swaps, "render_scale": 2,
         ]
@@ -269,13 +276,10 @@ extension VerifyRun {
         case .welcome, .playing, .chromeHidden:
             let lights = controller.trafficLights
             let lightRects = lights.map { $0.convert($0.bounds, to: root) }
-            let lightsRight = lightRects.map(\.maxX).max() ?? 0
             let detail = app.osc.detailLabel
             let detailRect = detail.convert(detail.bounds, to: root)
             let offset = transportTitle ? abs(titleRect.minX - detailRect.minX)
                 : (lightRects.map { abs($0.midY - titleRect.midY) }.max() ?? .infinity)
-            let pin = controller.pinButton.convert(controller.pinButton.bounds, to: root)
-            let visiblePin = viewVisible(controller.pinButton) && controller.pinButton.isEnabled
             let mediaTitle = snapshot.title ?? options.fixture.lastPathComponent
             let onscreen = screen.visibleFrame.contains(window.frame)
             let playback = expected != .welcome
@@ -291,19 +295,21 @@ extension VerifyRun {
                 let placed = transportTitle
                     ? viewVisible(detail) && titleRect.minY >= detailRect.maxY
                         && titleRect.midX < app.osc.playButton.convert(app.osc.playButton.bounds, to: root).midX
-                    : titleRect.minX > lightsRight && titleRect.maxX <= pin.minX
-                if !chromeVisible || !lights.allSatisfy(viewVisible) || !visiblePin ||
-                    lightsRight >= pin.minX || !placed || offset > 1 {
+                    : titleRect.minX <= root.bounds.minX && titleRect.maxX >= root.bounds.maxX
+                // The lights must return to the row each time the chrome reappears.
+                let row = app.browser.tabs.convert(app.browser.tabs.bounds, to: root)
+                let lightOffset = lightRects.map { abs($0.midY - row.midY) }.max() ?? .infinity
+                facts["lights_row_offset_points"] = lightOffset.isFinite ? lightOffset : nil
+                if !chromeVisible || !lights.allSatisfy(viewVisible) || !placed || offset > 1 || lightOffset > 1 {
                     failures.append("window_chrome:alignment:\(name)")
                 }
-            } else if chromeVisible || visiblePin || lights.contains(where: viewVisible) ||
-                        !title.isHidden || !controller.pinButton.isHidden || !lights.allSatisfy(\.isHidden) {
+            } else if chromeVisible || lights.contains(where: viewVisible) ||
+                        !title.isHidden || !lights.allSatisfy(\.isHidden) {
                 failures.append("window_chrome:auto_hide")
             }
             facts["native_lights"] = lightRects.map(dimensions)
             let offsetKey = transportTitle ? "title_leading_offset_points" : "title_center_offset_points"
             facts[offsetKey] = offset.isFinite ? offset : nil
-            facts["pin_frame_points"] = dimensions(pin)
             facts["osc_visible"] = oscVisible
         case .fullscreen, .restored:
             let fullscreen = expected == .fullscreen
@@ -313,7 +319,7 @@ extension VerifyRun {
             let progressing = snapshot.status == .playing && (snapshot.timePos ?? 0) > (preFullscreenTime ?? 0)
             let oscVisible = viewVisible(app.osc.panel)
             if window.isInFullscreen != fullscreen || fullscreenEntries != 1 || !progressing ||
-                (fullscreen ? (!fillsScreen || chromeVisible || viewVisible(controller.pinButton) || !oscVisible) : !restored) {
+                (fullscreen ? (!fillsScreen || chromeVisible || !oscVisible) : !restored) {
                 failures.append("window_fullscreen:\(name)")
             }
             facts["screen_frame_points"] = dimensions(screenFrame)
@@ -375,9 +381,19 @@ extension VerifyRun {
         if options.scenarioID == "window-chrome", expected != .welcome {
             // The fixture paints a red marker at the video's top-left. Sample
             // it above the native buttons, well inside the rounded corner.
-            let pixel = bitmap.colorAt(x: 46, y: 10)?.usingColorSpace(.sRGB)
-            let videoAtTop = pixel.map { $0.redComponent > 0.6 && max($0.greenComponent, $0.blueComponent) < 0.35 }
-                ?? false
+            // While the top row shows, its scrim darkens the marker. With
+            // Reduce Transparency or Increase Contrast the row is solid black.
+            let workspace = NSWorkspace.shared
+            let solid = workspace.accessibilityDisplayShouldReduceTransparency
+                || workspace.accessibilityDisplayShouldIncreaseContrast
+            let covered = viewVisible(app.browser.tabs)
+            let videoAtTop = bitmap.colorAt(x: 46, y: 10)?.usingColorSpace(.sRGB).map { pixel in
+                let other = max(pixel.greenComponent, pixel.blueComponent)
+                if covered && solid { return max(pixel.redComponent, other) < 0.1 && sameFrame(videoRect, root.bounds) }
+                if covered { return pixel.redComponent > 0.25 && pixel.redComponent > 3 * other }
+                return pixel.redComponent > 0.6 && other < 0.35
+            } ?? false
+            facts["top_row_over_video"] = covered ? (solid ? "solid" : "scrim") : "hidden"
             facts["video_visible_at_top_edge"] = videoAtTop
             if !videoAtTop { failures.append("window_chrome:top_edge:\(name)") }
         }

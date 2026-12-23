@@ -399,17 +399,8 @@ public sealed partial class SettingsWindow : Window
     private void ApplyTheme()
     {
         if (Content is FrameworkElement root)
-            root.RequestedTheme = ThemeFor(App.Settings.Current.Theme);
+            root.RequestedTheme = AccentManager.RequestedTheme;
     }
-
-    /// <summary>Map the persisted theme preference to an <see cref="ElementTheme"/>: explicit Light/Dark, or
-    /// Default ("Auto" — follow the system) for anything else. Shared by the player window.</summary>
-    internal static ElementTheme ThemeFor(string theme) => theme switch
-    {
-        "Light" => ElementTheme.Light,
-        "Dark" => ElementTheme.Dark,
-        _ => ElementTheme.Default,
-    };
 
     // The segment pills and shortcut editor rows bake theme-dependent colors when they are built.
     // ActualThemeChanged fires whenever the effective theme flips — by setting change or
@@ -1360,18 +1351,66 @@ public sealed partial class SettingsWindow : Window
     private void RefreshAppearance()
     {
         var s = App.Settings.Current;
-        // "Auto" is anything that isn't an explicit Light/Dark — mirrors ThemeFor's default arm.
-        StyleSegment(ThemeLightBtn, s.Theme == "Light");
-        StyleSegment(ThemeDarkBtn, s.Theme == "Dark");
-        StyleSegment(ThemeAutoBtn, s.Theme is not ("Light" or "Dark"));
+        ResolvedAppearance appearance = AccentManager.Appearance;
+        AppearancePalette palette = AppearancePalettes.Parse(s.Palette);
+        StylePalette(PaletteBeFeastBtn, PaletteBeFeastSwatch, AppearancePalette.BeFeast,
+            ResolvedPalette.BeFeastLight, ResolvedPalette.BeFeastDark);
+        StylePalette(PaletteRivieraBtn, PaletteRivieraSwatch, AppearancePalette.Riviera,
+            ResolvedPalette.Riviera, ResolvedPalette.Riviera);
+        StylePalette(PaletteAzureBtn, PaletteAzureSwatch, AppearancePalette.AzureLight,
+            ResolvedPalette.AzureLight, ResolvedPalette.AzureLight);
+        StylePalette(PaletteScopeBtn, PaletteScopeSwatch, AppearancePalette.Scope,
+            ResolvedPalette.Scope, ResolvedPalette.Scope);
+        StylePalette(PaletteAutoBtn, PaletteAutoSwatch, AppearancePalette.Auto, appearance.Light, appearance.Dark);
+        PaletteDetail.Text = palette switch
+        {
+            AppearancePalette.Riviera => "Light palette with coastal teal accents.",
+            AppearancePalette.AzureLight => "Light palette with clear sky blue accents.",
+            AppearancePalette.Scope => "Dark palette with warm plum surfaces and apricot accents.",
+            AppearancePalette.Auto => $"Follows Windows: {AppearancePalettes.DisplayName(appearance.Light)} in light mode, "
+                + $"{AppearancePalettes.DisplayName(appearance.Dark)} in dark mode.",
+            _ => "The default palette, in light or dark.",
+        };
+        // Only BeFeast has both a light and a dark side to choose from.
+        ModeSection.Visibility = palette == AppearancePalette.BeFeast ? Visibility.Visible : Visibility.Collapsed;
+        AppearanceMode mode = AppearancePalettes.ParseMode(s.Theme);
+        StyleSegment(ThemeLightBtn, mode == AppearanceMode.Light);
+        StyleSegment(ThemeDarkBtn, mode == AppearanceMode.Dark);
+        StyleSegment(ThemeAutoBtn, mode == AppearanceMode.Auto);
         // Anything but "System" resolves to the app palette, exactly as AccentManager does.
         bool brand = s.AccentSource != "System";
         StyleCard(AccentBrandBtn, brand);
         StyleCard(AccentSystemBtn, !brand);
         // Preview the real Windows accent on the System card and the app accent on the other, so the two
         // options read as distinct choices instead of two identical swatches.
-        BrandAccentSwatch.Background = Accent;
+        BrandAccentSwatch.Background = new SolidColorBrush(
+            AccentManager.ToColor(AppearancePalettes.Colors(appearance.Active).Accent));
+        BrandAccentText.Text = AppearancePalettes.AccentLabel(appearance.Active);
         SystemAccentSwatch.Background = new SolidColorBrush(_ui.GetColorValue(Windows.UI.ViewManagement.UIColorType.Accent));
+    }
+
+    /// <summary>One palette card: a swatch of the light and dark canvas with an accent dot, outlined when chosen.</summary>
+    private void StylePalette(Button card, Border swatch, AppearancePalette option, ResolvedPalette left, ResolvedPalette right)
+    {
+        bool selected = AppearancePalettes.Parse(App.Settings.Current.Palette) == option;
+        StyleCard(card, selected);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(card, selected ? "Selected" : string.Empty);
+        BrandThemeColors a = AppearancePalettes.Colors(left), b = AppearancePalettes.Colors(right);
+        var split = new LinearGradientBrush
+        {
+            StartPoint = new Windows.Foundation.Point(0, 0),
+            EndPoint = new Windows.Foundation.Point(1, 0),
+        };
+        split.GradientStops.Add(new GradientStop { Color = AccentManager.ToColor(a.Canvas), Offset = 0.5 });
+        split.GradientStops.Add(new GradientStop { Color = AccentManager.ToColor(b.Canvas), Offset = 0.5 });
+        swatch.Background = split;
+        swatch.BorderBrush = new SolidColorBrush(AccentManager.ToColor(a.Border));
+        swatch.Child = new Microsoft.UI.Xaml.Shapes.Ellipse
+        {
+            Width = 12,
+            Height = 12,
+            Fill = new SolidColorBrush(AccentManager.ToColor(a.Accent)),
+        };
     }
 
     private void StyleSegment(Button b, bool selected)
@@ -1397,6 +1436,19 @@ public sealed partial class SettingsWindow : Window
         b.BorderBrush = selected ? Res("OkAccentBrush", Accent) : Res("OkStrokeBrush", new SolidColorBrush(Color.FromArgb(0x14, 0, 0, 0)));
         b.BorderThickness = new Thickness(selected ? 1.5 : 1);
         b.Background = selected ? Res("OkAccentTintBrush", AccentTint) : Transparent;
+    }
+
+    private void OnPaletteBeFeast(object sender, RoutedEventArgs e) => SetPalette(AppearancePalette.BeFeast);
+    private void OnPaletteRiviera(object sender, RoutedEventArgs e) => SetPalette(AppearancePalette.Riviera);
+    private void OnPaletteAzure(object sender, RoutedEventArgs e) => SetPalette(AppearancePalette.AzureLight);
+    private void OnPaletteScope(object sender, RoutedEventArgs e) => SetPalette(AppearancePalette.Scope);
+    private void OnPaletteAuto(object sender, RoutedEventArgs e) => SetPalette(AppearancePalette.Auto);
+
+    private void SetPalette(AppearancePalette palette)
+    {
+        AppearancePalettes.Select(App.Settings.Current, palette);
+        App.Settings.Save();   // raises Changed → the brushes recolour, then both windows re-apply
+        RefreshAppearance();
     }
 
     private void OnThemeLight(object sender, RoutedEventArgs e) => SetTheme("Light");

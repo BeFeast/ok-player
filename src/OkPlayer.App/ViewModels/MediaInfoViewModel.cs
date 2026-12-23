@@ -14,11 +14,12 @@ internal static class MediaInfoTokens
     public static readonly FontFamily Mono = new("Cascadia Code, Consolas");
     public static readonly FontFamily Segoe = new("Segoe UI Variable Text, Segoe UI");
     public static readonly SolidColorBrush Value = new(Windows.UI.Color.FromArgb(0xFF, 0x1A, 0x1A, 0x1A));
-    // The card is always light-themed (RequestedTheme="Light"), so it uses the light accent slots.
-    public static readonly SolidColorBrush Accent = new(AccentManager.ToColor(AccentPalette.Brand.SecondaryLight));
+    // The card is always light-themed (RequestedTheme="Light"), so it uses the light accent slots
+    // of the current palette.
+    public static SolidColorBrush Accent => new(AccentManager.ToColor(AccentManager.PaletteAccent.SecondaryLight));
     public static readonly SolidColorBrush Transparent = new(Colors.Transparent);
-    public static readonly SolidColorBrush TrackTint = new(AccentManager.ToColor(AccentPalette.Brand.AccentLight.WithAlpha(0x12)));
-    public static readonly SolidColorBrush TrackBorder = new(AccentManager.ToColor(AccentPalette.Brand.AccentLight.WithAlpha(0x29)));
+    public static SolidColorBrush TrackTint => new(AccentManager.ToColor(AccentManager.PaletteAccent.AccentLight.WithAlpha(0x12)));
+    public static SolidColorBrush TrackBorder => new(AccentManager.ToColor(AccentManager.PaletteAccent.AccentLight.WithAlpha(0x29)));
 }
 
 /// <summary>One label → value row in a Streams/Stats section.</summary>

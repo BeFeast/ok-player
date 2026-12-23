@@ -11,6 +11,12 @@ enum LocalFilePath {
         return path
     }
 
+    /// Show a file or link in Finder. Saying that it is no folder keeps the URL
+    /// from asking a server that may be silent.
+    static func reveal(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: false)])
+    }
+
     /// Put the path on the pasteboard as text and as a file URL, so it pastes
     /// as a path into a text field and as the file into Finder or a terminal.
     @discardableResult
@@ -19,7 +25,7 @@ enum LocalFilePath {
         pasteboard.clearContents()
         pasteboard.declareTypes([.string, .fileURL], owner: nil)
         pasteboard.setString(path, forType: .string)
-        pasteboard.setString(URL(fileURLWithPath: path).absoluteString, forType: .fileURL)
+        pasteboard.setString(URL(fileURLWithPath: path, isDirectory: false).absoluteString, forType: .fileURL)
         return true
     }
 }
