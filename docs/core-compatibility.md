@@ -638,6 +638,11 @@ playback yet. The binding refuses what the flat struct would silently misread: a
 point, duration or track id (the ABI reads them as "none"), an enum value outside the declared ones
 (undefined behaviour in Rust), and text with an embedded NUL or a lone surrogate.
 
+The other types in `OkPlayer.Core.Ffi` bind the rest of the default `okp-ffi` surface the same way:
+library navigation, update intervals, feedback, the playlist library and preview, Jellyfin, and the
+reference film. The Windows app only loads the library at startup and logs its ABI version or why it is
+not usable. The `live-mpv` exports have no C# binding.
+
 - **Sentinels are `Option`/enums, never magic values.** The convention noted for `Playlist`,
   `ChapterMath`, and the rest carries through: "no active media"/"unknown" are `Option`
   (`snapshot.source`, `time_pos`, `duration`, a track `id: Option<i64>` where `None` = off), and

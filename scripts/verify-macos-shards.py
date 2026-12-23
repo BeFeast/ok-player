@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -257,7 +258,8 @@ def parse_single_ref(ref_name, durations=None):
     """Parse a single-scenario hosted verification branch ref (mac-ci/verify/<scenario>/...)."""
     if not ref_name or not ref_name.startswith(SINGLE_REF_PREFIX):
         return None
-    requested = ref_name.removeprefix(SINGLE_REF_PREFIX)
+    # The bridge ends the branch name with the commit of main the build stands on.
+    requested = re.sub(r"-from-[0-9a-f]{40}$", "", ref_name.removeprefix(SINGLE_REF_PREFIX))
     scenario, _, suffix = requested.partition("/")
     if not scenario:
         raise ValueError(f"Malformed single-scenario verify ref: {ref_name!r}")

@@ -174,6 +174,9 @@
                 <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8EE;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="ExportClipItem" Text="Export clip/GIF&#x2026;" Click="OnExportClipClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C6;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Add bookmark here" Click="OnAddBookmarkClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE840;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -212,6 +215,9 @@
                 <MenuFlyoutItem x:Name="OpenFileLocationItem" Text="Open file location" Click="OnOpenFileLocationClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE838;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="SendToScribeItem" Text="Send to Scribe&#x2026;" Click="OnSendToScribeClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F2;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE711;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -222,6 +228,9 @@
                 <MenuFlyoutItem Text="Media info&#x2026;" Click="OnMediaInfoClick" />
                 <MenuFlyoutItem Text="Settings&#x2026;" Click="OnSettingsClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE713;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Send Feedback&#x2026;" Click="OnSendFeedbackClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xED15;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
             </MenuFlyout>
         </Grid.ContextFlyout>
@@ -350,6 +359,15 @@
                                        FontSize="11" HorizontalAlignment="Center" />
                         </StackPanel>
                     </Grid>
+                    <!-- every remembered file may be gone from its place: History is where they are found again -->
+                    <Button x:Name="FirstRunHistoryLink" Visibility="Collapsed" Click="OnHistoryClick" HorizontalAlignment="Center"
+                            Background="Transparent" BorderThickness="0" Padding="8,4"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE81C;" FontSize="13" />
+                            <TextBlock Text="History" FontSize="12" FontWeight="Medium" />
+                        </StackPanel>
+                    </Button>
                 </StackPanel>
                 </Grid>
             </ScrollViewer>
@@ -659,8 +677,8 @@
                                              slot — wired once the Scribe clip-transcribe endpoint lands (Core aligner + clip extractor done). -->
                                         <Button Style="{StaticResource OkSwitcherRowStyle}" IsEnabled="False"
                                                 Foreground="{ThemeResource OkAccentTextBrush}" Content="Auto-sync subtitles&#x2026;  (soon)" />
-                                        <Button Style="{StaticResource OkSwitcherRowStyle}" IsEnabled="False"
-                                                Foreground="{ThemeResource OkAccentTextBrush}" Content="Generate subtitles&#x2026;  (Scribe)" />
+                                        <Button x:Name="ScribeRow" Style="{StaticResource OkSwitcherRowStyle}" Click="OnSendToScribeClick"
+                                                Foreground="{ThemeResource OkAccentTextBrush}" Content="Send to Scribe&#x2026;" />
                                         <!-- Direct entry beats nudging: type a value (e.g. 3000), Enter/blur applies it.
                                              Up/Down buttons nudge by 50 ms; PageUp/Down in the field nudges by 500 ms. -->
                                         <StackPanel Orientation="Horizontal" Spacing="6" Margin="10,6,10,2">
@@ -744,6 +762,7 @@
                                 <MenuFlyoutItem Text="Open file&#x2026;" Click="OnOpenFromMenu" />
                                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick" />
+                                <MenuFlyoutItem Text="Export clip/GIF&#x2026;" Click="OnExportClipClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="Fit window to video" Click="OnFitToVideoClick" />
                                 <MenuFlyoutSeparator />
                                 <MenuFlyoutItem Text="Screenshot with subtitles" Click="OnScreenshotWithSubsClick" />
@@ -753,6 +772,7 @@
                                 <MenuFlyoutItem Text="Mini player" Click="OnMiniPlayerClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="Media info&#x2026;" Click="OnMediaInfoClick" />
                                 <MenuFlyoutItem Text="Settings&#x2026;" Click="OnSettingsClick" />
+                                <MenuFlyoutItem Text="Send Feedback&#x2026;" Click="OnSendFeedbackClick" />
                             </MenuFlyout>
                         </Button.Flyout>
                     </Button>

@@ -1880,6 +1880,22 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
+        button.okp-jump-ahead {
+            min-height: 0;
+            padding: 11px 18px;
+            border-radius: 10px;
+            background: rgba(22, 22, 25, 0.82);
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+            color: #ffffff;
+            font-size: 14px;
+            font-weight: 600;
+        }
+
+        button.okp-jump-ahead:hover {
+            background: rgba(48, 48, 54, 0.92);
+        }
+
         .okp-status-toast-thumbnail {
             min-width: 64px;
             min-height: 36px;
@@ -2013,6 +2029,13 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-timeline-rail {
             min-width: 48px;
             min-height: 20px;
+        }
+
+        /* The drawn rail is inset by half a thumb. The theme's wider padding put the time under
+           the pointer up to six pixels away from the mark it stood on. */
+        scale.okp-seek {
+            padding-left: 6px;
+            padding-right: 6px;
         }
 
         scale.okp-seek trough {
@@ -5111,7 +5134,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .is-light .okp-sidebar-brand-mark { color: @okp_light_accent; }
-        .is-dark .okp-sidebar-brand-mark { color: @okp_dark_accent; }
+        .is-dark .okp-sidebar-brand-mark { color: @okp_dark_accent_fg; }
 
         separator.okp-studio-sidebar-divider {
             min-height: 1px;
@@ -5172,7 +5195,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .is-dark button.okp-studio-sidebar-row.is-selected {
             background: @okp_dark_sidebar_active_bg;
-            color: @okp_dark_accent;
+            color: @okp_dark_accent_fg;
             font-weight: 650;
         }
 
@@ -5252,7 +5275,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .is-dark button.toggle.okp-top-capsule-button.is-active,
         .is-dark button.toggle.okp-top-capsule-button:checked {
             background: @okp_dark_selected;
-            color: @okp_dark_accent;
+            color: @okp_dark_accent_fg;
         }
 
         button.okp-top-nav-icon-button {
@@ -5489,7 +5512,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .is-light button.okp-home-history-heading { color: @okp_light_text; }
         .is-dark button.okp-home-history-heading { color: @okp_dark_text; }
         .is-light button.okp-home-history-heading:hover { color: @okp_light_link; }
-        .is-dark button.okp-home-history-heading:hover { color: @okp_dark_accent; }
+        .is-dark button.okp-home-history-heading:hover { color: @okp_dark_accent_fg; }
 
         .okp-home-card-thumb {
             border-radius: 10px;
@@ -7472,7 +7495,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
         window.okp-settings-window.is-dark dropdown.okp-settings-dropdown popover listview > row:selected {
             background: @okp_dark_selected;
-            color: @okp_dark_accent;
+            color: @okp_dark_accent_fg;
         }
 
         window.okp-settings-window.is-dark .okp-update-action-surface {
@@ -7505,7 +7528,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-settings-window.is-dark button.okp-screenshot-format-button.is-selected,
         window.okp-settings-window.is-dark button.okp-settings-track-row.is-selected {
             background: @okp_dark_selected;
-            color: @okp_dark_accent;
+            color: @okp_dark_accent_fg;
         }
         window.okp-settings-window.is-dark button.okp-shortcut-chip.is-empty,
         window.okp-settings-window.is-dark button.okp-shortcut-chip.is-capturing,
@@ -7845,7 +7868,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             box-shadow: none;
             border-radius: 10px;
             background: @okp_dark_sidebar_active_bg;
-            color: @okp_dark_accent;
+            color: @okp_dark_accent_fg;
         }
 
         window.okp-settings-window .okp-settings-window-controls {

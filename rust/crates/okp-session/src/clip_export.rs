@@ -1598,6 +1598,7 @@ fn run_ffmpeg_encode(
 ) -> Result<(), WorkerError> {
     let mut child = spawn_ffmpeg(ffmpeg_path, args, work_dir)
         .map_err(|error| WorkerError::Failed(format!("Could not start FFmpeg: {error}")))?;
+    #[cfg(unix)]
     let pid = child.id();
     #[cfg(unix)]
     if let Err(error) = control.register_pid(pid) {
@@ -1680,6 +1681,7 @@ fn run_probe(
 ) -> Result<(String, String), WorkerError> {
     let mut child = spawn_ffmpeg(tool, args, None)
         .map_err(|error| WorkerError::Failed(format!("Could not run media probe: {error}")))?;
+    #[cfg(unix)]
     let pid = child.id();
     #[cfg(unix)]
     if let Err(error) = control.register_pid(pid) {

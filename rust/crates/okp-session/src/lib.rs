@@ -11,6 +11,10 @@
 //!
 //! The session decides; a shell only renders what it reports.
 
+// The fake yt-dlp and FFmpeg of the unit tests are shell scripts, so those tests are
+// `cfg(unix)` and leave some test-only helpers without a caller elsewhere.
+#![cfg_attr(all(test, not(unix)), allow(dead_code))]
+
 /// When a test gives up on something that has to happen. A wait ends as soon as
 /// its condition holds, so a passing test never spends this. It is far above what
 /// a loaded build host adds to one step (3 to 5 s was not: starting a few fake

@@ -910,6 +910,25 @@
                                        Foreground="{ThemeResource OkAccentTextBrush}" />
                         </StackPanel>
 
+                        <TextBlock Text="SCRIBE" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
+                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,30,0,10" />
+                        <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"
+                                   Foreground="{ThemeResource OkTextSecondaryBrush}"
+                                   Text="Your Scribe server transcribes the file you are playing: right-click the video and choose Send to Scribe. A server on a network it trusts needs no token. A token is kept in memory until OK Player closes and is never saved." />
+                        <StackPanel Spacing="8" Margin="0,12,0,0" MaxWidth="360" HorizontalAlignment="Left">
+                            <TextBox x:Name="ScribeServerBox" Header="Server" PlaceholderText="scribe.example.org"
+                                     Width="360" FontSize="12.5" InputScope="Url" IsSpellCheckEnabled="False" />
+                            <PasswordBox x:Name="ScribeTokenBox" Header="Access token" Width="360" FontSize="12.5" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,12,0,0" VerticalAlignment="Center">
+                            <Button Content="Save" Click="OnScribeSave" CornerRadius="7" Padding="16,7"
+                                    FontSize="12.5" FontWeight="SemiBold" />
+                            <Button x:Name="ScribeForgetButton" Content="Remove" Click="OnScribeForget" CornerRadius="7"
+                                    Padding="14,7" FontSize="12.5" />
+                        </StackPanel>
+                        <TextBlock x:Name="ScribeStatus" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left"
+                                   FontSize="12" Foreground="{ThemeResource OkAccentTextBrush}" Margin="0,8,0,0" />
+
                         <TextBlock Text="PRIVACY" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,30,0,10" />
                         <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"

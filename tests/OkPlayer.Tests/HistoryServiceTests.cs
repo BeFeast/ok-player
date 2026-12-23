@@ -352,11 +352,12 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
-    public void All_HidesMissingFiles()
+    public void All_KeepsMissingFiles_ButRecentsHidesThem()
     {
         var h = New();
         h.Record(Movie, 10, 100); // Movie path does not exist on disk
-        Assert.Empty(h.All());
+        Assert.Equal(Movie, h.All().Single().Path); // History is where a moved file is found again
+        Assert.Empty(h.Recents(10));
     }
 
     private static string TempMedia()

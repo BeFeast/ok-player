@@ -97,6 +97,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onTestKaraokeService: ((String, KaraokeTokenEdit) -> Void)?
     var aboutDiagnostics: () -> AboutDiagnostics = { AboutDiagnostics(runtime: nil) }
     var updates: PlayerUpdates?
+    var testBuild = TestBuild()
     var openUpdateURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     init(state: SettingsState, playback: PlaybackSettingsState = .default, appearanceDefaults: UserDefaults = .standard) {
@@ -461,7 +462,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         let status = label(updates.message, size: 15, weight: .semibold)
         if updates.problem != nil { status.textColor = .systemRed }
         let identity = SettingsStyle.row([current, install], control: check)
-        var views: [NSView] = [identity, SettingsStyle.divider(), status]
+        let test = testBuild.map { [TestBuildMark($0, centered: false)] } ?? []
+        var views: [NSView] = [identity] + test + [SettingsStyle.divider(), status]
         if let offer = updates.offer {
             views.append(label("Available version \(offer.version) · Build \(offer.build)"))
         }

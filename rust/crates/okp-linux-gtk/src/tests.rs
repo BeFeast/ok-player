@@ -12034,6 +12034,36 @@ impl Drop for AppStylesheet {
     }
 }
 
+/// A mark is drawn on the rail, while the time under the pointer is counted across the seek
+/// scale. When the two differ, hovering a mark names another time and a click lands beside it.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn the_pointer_is_measured_along_the_rail_as_drawn() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let app = test_application();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
+        seek.set_draw_value(false);
+        seek.set_size_request(600, TIMELINE_HEIGHT);
+        seek.add_css_class("okp-seek");
+        let timeline = gtk::Overlay::new();
+        timeline.set_halign(gtk::Align::Center);
+        timeline.set_child(Some(&seek));
+        window.set_child(Some(&timeline));
+        window.present();
+        settle_main_loop(20);
+
+        let rail = timeline_geometry(timeline.width(), TIMELINE_HEIGHT, 0.0, 0.0).trough;
+        let start = seek
+            .compute_point(&timeline, &gtk::graphene::Point::new(0.0, 0.0))
+            .expect("the scale is inside the timeline");
+        assert_eq!(f64::from(start.x()), rail.x);
+        assert_eq!(f64::from(seek.width()), rail.width);
+        window.close();
+    });
+}
+
 /// GTK drops a declaration it cannot parse and only logs a warning, so a web-only property
 /// name silently loses its rule.
 #[test]

@@ -69,6 +69,27 @@
                         Foreground="{ThemeResource OkAccentTextBrush}" UnderlineStyle="Single">keeping last 90 days</Hyperlink>
                 </TextBlock>
 
+                <!-- offered only while there are files to find or remove -->
+                <StackPanel x:Name="FilterBar" Visibility="Collapsed" Orientation="Horizontal" Spacing="6" Margin="0,14,0,0">
+                    <Button x:Name="AllFilter" Click="OnAllFilterClick" Height="28" Padding="0" CornerRadius="14" BorderThickness="0"
+                            Background="{ThemeResource OkSubtleFillStrongBrush}">
+                        <Grid>
+                            <Border x:Name="AllFilterActive" CornerRadius="14" Background="{ThemeResource OkAccentTintBrush}" />
+                            <TextBlock x:Name="AllFilterText" Text="All" FontSize="12" FontWeight="Medium" Margin="12,0" VerticalAlignment="Center"
+                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                        </Grid>
+                    </Button>
+                    <Button x:Name="MissingFilter" Click="OnMissingFilterClick" Height="28" Padding="0" CornerRadius="14" BorderThickness="0"
+                            Background="{ThemeResource OkSubtleFillStrongBrush}"
+                            ToolTipService.ToolTip="Files that are no longer where you opened them">
+                        <Grid>
+                            <Border x:Name="MissingFilterActive" CornerRadius="14" Background="{ThemeResource OkAccentTintBrush}" />
+                            <TextBlock x:Name="MissingFilterText" Text="All" FontSize="12" FontWeight="Medium" Margin="12,0" VerticalAlignment="Center"
+                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                        </Grid>
+                    </Button>
+                </StackPanel>
+
                 <Border Height="1" Margin="0,16,0,0" Background="{ThemeResource OkStrokeBrush}" />
 
                 <!-- private banner -->
@@ -87,6 +108,19 @@
 
                     <!-- LIST -->
                     <StackPanel x:Name="ListPanel">
+                        <Border x:Name="MissingBar" Visibility="Collapsed" Margin="0,16,0,0" Padding="14,10" CornerRadius="8"
+                                Background="{ThemeResource OkSubtleFillStrongBrush}" BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock x:Name="MissingBarTitle" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap"
+                                               Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                    <TextBlock Text="Removing them also forgets their saved positions. Nothing is deleted from disk."
+                                               FontSize="11.5" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </StackPanel>
+                                <Button x:Name="RemoveMissingButton" Grid.Column="1" Click="OnRemoveMissingClick" VerticalAlignment="Center"
+                                        CornerRadius="7" Padding="12,6" FontSize="12" Foreground="{ThemeResource OkErrorBrush}" />
+                            </Grid>
+                        </Border>
                         <TextBlock x:Name="ResultsCaption" Visibility="Collapsed" Margin="12,18,0,0"
                                    FontSize="11" FontWeight="SemiBold" CharacterSpacing="40"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
@@ -119,7 +153,9 @@
                                                                 </Grid>
                                                             </Border>
                                                             <!-- title + folder -->
-                                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                                                            <Grid Grid.Column="1" ColumnDefinitions="*,Auto">
+                                                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="3"
+                                                                        Opacity="{x:Bind LeadOpacity, Mode=OneWay}">
                                                                 <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="Medium"
                                                                            MaxLines="1" TextTrimming="CharacterEllipsis"
                                                                            Foreground="{ThemeResource TextFillColorPrimaryBrush}"
@@ -127,15 +163,21 @@
                                                                 <TextBlock Text="{x:Bind Folder}" FontSize="11.5" MaxLines="1"
                                                                            TextTrimming="CharacterEllipsis"
                                                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                                                                           ToolTipService.ToolTip="{x:Bind Folder}" />
+                                                                           ToolTipService.ToolTip="{x:Bind Path}" />
                                                             </StackPanel>
+                                                            <Button Grid.Column="1" Content="Find&#x2026;" Click="OnRowFindClick" Tapped="OnRowMenuButtonTapped"
+                                                                    Visibility="{x:Bind FindVisibility, Mode=OneWay}" Margin="13,0,0,0" Padding="10,4"
+                                                                    FontSize="12" CornerRadius="7" VerticalAlignment="Center"
+                                                                    AutomationProperties.Name="{x:Bind FindName}"
+                                                                    ToolTipService.ToolTip="Choose where this file is now" />
+                                                            </Grid>
                                                             <!-- when + state -->
                                                             <StackPanel Grid.Column="2" MinWidth="92" Spacing="5"
                                                                         HorizontalAlignment="Right" VerticalAlignment="Center">
                                                                 <TextBlock Text="{x:Bind When}" FontSize="11.5" HorizontalAlignment="Right"
                                                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                                                                 <!-- finished chip -->
-                                                                <Border Visibility="{x:Bind FinishedVisibility}" HorizontalAlignment="Right"
+                                                                <Border Visibility="{x:Bind FinishedVisibility, Mode=OneWay}" HorizontalAlignment="Right"
                                                                         CornerRadius="6" Padding="6,3,8,3" Background="{ThemeResource OkSubtleFillStrongBrush}">
                                                                     <StackPanel Orientation="Horizontal" Spacing="4">
                                                                         <FontIcon Glyph="&#xE73E;" FontSize="10"
@@ -145,13 +187,18 @@
                                                                     </StackPanel>
                                                                 </Border>
                                                                 <!-- in-progress: time left (accent) -->
-                                                                <TextBlock Text="{x:Bind StateLabel}" Visibility="{x:Bind ProgressVisibility}"
+                                                                <TextBlock Text="{x:Bind StateLabel}" Visibility="{x:Bind ProgressVisibility, Mode=OneWay}"
                                                                            HorizontalAlignment="Right" FontSize="11" FontWeight="SemiBold"
                                                                            Foreground="{ThemeResource OkAccentTextBrush}" />
                                                                 <!-- barely started: minutes in (secondary) -->
-                                                                <TextBlock Text="{x:Bind StateLabel}" Visibility="{x:Bind BarelyVisibility}"
+                                                                <TextBlock Text="{x:Bind StateLabel}" Visibility="{x:Bind BarelyVisibility, Mode=OneWay}"
                                                                            HorizontalAlignment="Right" FontSize="11"
                                                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                                                <!-- the file is gone, or its drive is not connected -->
+                                                                <TextBlock Text="{x:Bind UnavailableLabel, Mode=OneWay}"
+                                                                           Visibility="{x:Bind UnavailableVisibility, Mode=OneWay}"
+                                                                           HorizontalAlignment="Right" FontSize="11" FontWeight="SemiBold"
+                                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                                             </StackPanel>
                                                             <!-- overflow -->
                                                             <Button Grid.Column="3" Click="OnRowMenuClick" Tapped="OnRowMenuButtonTapped"

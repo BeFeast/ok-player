@@ -35,4 +35,38 @@ public class OwnershipTests
             }
         });
     }
+
+    // The core allocates little for the ones below, so a step makes many.
+    [Fact]
+    public unsafe void Feedback_replies_are_returned_to_the_core()
+    {
+        OkpCore.EnsureLoaded();
+        NativeMemory.AssertNoLeak(() =>
+        {
+            for (var i = 0; i < 40_000; i++)
+                NativeMethods.okp_feedback_form(null, 0).Dispose(); // An error message.
+        });
+    }
+
+    [Fact]
+    public void Jellyfin_clients_are_returned_to_the_core()
+    {
+        OkpCore.EnsureLoaded();
+        NativeMemory.AssertNoLeak(() =>
+        {
+            for (var i = 0; i < 2_000; i++)
+                NativeMethods.okp_jellyfin_new().Dispose();
+        });
+    }
+
+    [Fact]
+    public void Playlist_previews_are_returned_to_the_core()
+    {
+        OkpCore.EnsureLoaded();
+        NativeMemory.AssertNoLeak(() =>
+        {
+            for (var i = 0; i < 30_000; i++)
+                NativeMethods.okp_playlist_preview_new().Dispose();
+        });
+    }
 }

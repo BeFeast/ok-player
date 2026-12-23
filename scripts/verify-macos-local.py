@@ -1750,6 +1750,8 @@ print(json.dumps(versions))
             "Update channel": "Beta",
             "Build": receipt["bundle_build"], "Revision": receipt["bundle_revision"],
             "License": plist["OKPLicense"],
+            **({"Based on": plist["OKPTestBase"], "Repairs": ", ".join(plist["OKPTestRepairs"])}
+               if "OKPTestBase" in plist else {}),
         },
         "Engine": {
             "libmpv": versions["libmpv"], "FFmpeg": versions["FFmpeg"],

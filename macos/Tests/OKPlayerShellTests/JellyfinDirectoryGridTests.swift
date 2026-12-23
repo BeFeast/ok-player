@@ -134,7 +134,9 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         render()
         XCTAssertTrue(library.directory === page)
         let before = try XCTUnwrap(controls["directory.art:clip17"]?.frame)
-        XCTAssertTrue(host.bounds.intersects(before))
+        let top = try XCTUnwrap(controls["directory.list"]?.frame).minY
+        XCTAssertGreaterThan(top, 0)
+        XCTAssertEqual(before.minY, top, accuracy: 2, "Back shows the whole saved row, from the top of the list")
         page.filter = "Nested"
         render()
         try XCTUnwrap(controls["entry:clip3"]?.activate)()
@@ -151,6 +153,8 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         try XCTUnwrap(controls["directory.clearFilter"]?.activate)()
         render()
         let restored = try XCTUnwrap(controls["directory.art:clip17"]?.frame)
+        let restoredTop = try XCTUnwrap(controls["directory.list"]?.frame).minY
+        XCTAssertEqual(restored.minY, restoredTop, accuracy: 2, "clearing the filter does the same")
         XCTAssertEqual(restored.minY, before.minY, accuracy: 2)
     }
 }

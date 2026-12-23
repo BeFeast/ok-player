@@ -15,24 +15,61 @@ internal sealed class PlayerMachineHandle : SafeHandleZeroOrMinusOneIsInvalid
     }
 }
 
-/// <summary>Owns a string the core allocated, released with <c>okp_string_free</c>. Invalid when the
-/// core returned null.</summary>
-internal sealed class OwnedUtf8Handle : SafeHandleZeroOrMinusOneIsInvalid
+/// <summary>Owns an <c>OkpJellyfin*</c>. A call in progress keeps it alive.</summary>
+internal sealed class JellyfinHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
-    public OwnedUtf8Handle() : base(ownsHandle: true) { }
+    public JellyfinHandle() : base(ownsHandle: true) { }
 
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_jellyfin_free(handle);
+        return true;
+    }
+}
+
+/// <summary>Owns an <c>OkpPlaylistPreview*</c>.</summary>
+internal sealed class PlaylistPreviewHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public PlaylistPreviewHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_playlist_preview_free(handle);
+        return true;
+    }
+}
+
+/// <summary>Text the core allocated. Each kind goes back through its own function. Invalid when the core
+/// returned null.</summary>
+internal abstract class CoreTextHandle() : SafeHandleZeroOrMinusOneIsInvalid(ownsHandle: true)
+{
     /// <summary>Copy the text out.</summary>
+    /// <exception cref="OkpCoreException">The core returned no text, or not UTF-8.</exception>
     public unsafe string Read()
     {
         ObjectDisposedException.ThrowIf(IsClosed, this);
         if (IsInvalid)
-            throw new InvalidOperationException("The core returned no text.");
+            throw new OkpCoreException(OkpCoreFailure.InvalidResponse, "The shared core returned no text.");
         return Utf8Text.Decode(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)handle));
     }
+}
 
+/// <summary>Released with <c>okp_string_free</c>.</summary>
+internal sealed class OwnedUtf8Handle : CoreTextHandle
+{
     protected override bool ReleaseHandle()
     {
         NativeMethods.okp_string_free(handle);
+        return true;
+    }
+}
+
+/// <summary>Released with <c>okp_feedback_free</c>.</summary>
+internal sealed class FeedbackTextHandle : CoreTextHandle
+{
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_feedback_free(handle);
         return true;
     }
 }

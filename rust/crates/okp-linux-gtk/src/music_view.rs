@@ -2944,7 +2944,7 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-dark togglebutton.okp-music-queue-button,
         .is-dark button.toggle.okp-music-queue-button, .is-dark .okp-music-volume-readout, .is-dark button.okp-music-step,
         .is-dark button.okp-music-volume-button, .is-dark .okp-music-volume-icon, .is-dark .okp-music-track-hover-play { color: @okp_dark_text; }
-        .is-dark button.toggle.okp-music-queue-button:checked { background: @okp_dark_selected; color: @okp_dark_accent; }
+        .is-dark button.toggle.okp-music-queue-button:checked { background: @okp_dark_selected; color: @okp_dark_accent_fg; }
         .is-dark .okp-music-queue-drawer { background: @okp_dark_surface; border-left: 1px solid @okp_dark_border_subtle; }
         .is-dark .okp-music-queue-header { border-bottom: 1px solid @okp_dark_border_subtle; }
         .is-dark button.okp-music-queue-row:hover { background: alpha(@okp_dark_text, 0.06); }
@@ -2953,8 +2953,8 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-dark entry.okp-music-search:focus-within, .is-dark .okp-music-search:focus-within { border-color: @okp_dark_focus; }
         .is-dark .okp-music-card-cover { border: 1px solid alpha(@okp_dark_text, 0.10); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34); }
         .is-dark .okp-music-card.is-selected .okp-music-card-cover { box-shadow: 0 0 0 2px @okp_dark_accent, 0 6px 16px rgba(0, 0, 0, 0.38); }
-        .is-dark .okp-music-card.is-selected .okp-music-card-title { color: @okp_dark_accent; }
-        .is-dark .okp-music-card.is-current .okp-music-card-title { color: @okp_dark_accent; }
+        .is-dark .okp-music-card.is-selected .okp-music-card-title { color: @okp_dark_accent_fg; }
+        .is-dark .okp-music-card.is-current .okp-music-card-title { color: @okp_dark_accent_fg; }
         .is-dark button.okp-music-card-badge.is-playing { background: @okp_dark_accent; color: @okp_dark_on_accent; border-color: transparent; }
         .is-dark .okp-music-hero-scrim { background: linear-gradient(to bottom, alpha(@okp_dark_canvas, 0.24), @okp_dark_canvas 100%); }
         .is-dark button.okp-music-play-album { background: @okp_dark_accent; color: @okp_dark_on_accent; }
@@ -2963,7 +2963,7 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-dark button.okp-music-track:hover { background: alpha(@okp_dark_text, 0.06); border-bottom-color: transparent; }
         .is-dark button.okp-music-track.is-current { background: alpha(@okp_dark_accent, 0.16); border-bottom-color: transparent; }
         .is-dark button.okp-music-track.is-current .okp-music-track-title,
-        .is-dark .okp-music-track-wave { color: @okp_dark_accent; }
+        .is-dark .okp-music-track-wave { color: @okp_dark_accent_fg; }
         .is-dark .okp-music-bar { background: alpha(@okp_dark_canvas, 0.96); border-top: 1px solid @okp_dark_border_subtle; }
         .is-dark scale.okp-music-seek trough { background: alpha(@okp_dark_text_muted, 0.26); }
         .is-dark scale.okp-music-seek highlight { background: @okp_dark_accent; }
@@ -2974,7 +2974,7 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-dark button.okp-now-album-link { color: @okp_dark_link; }
         .is-dark .okp-now-page { background: radial-gradient(circle at 50% 42%, alpha(@okp_dark_surface_raised, 0.55), transparent 70%); }
         .is-dark button.okp-music-queue-row.is-current { background: alpha(@okp_dark_accent, 0.16); }
-        .is-dark button.okp-music-queue-row.is-current .okp-music-track-title { color: @okp_dark_accent; font-weight: 700; }
+        .is-dark button.okp-music-queue-row.is-current .okp-music-track-title { color: @okp_dark_accent_fg; font-weight: 700; }
 
         .is-light .okp-music-detail-pane { border-left: 1px solid alpha(@okp_light_border_subtle, 0.72); }
         .is-light .okp-music-heading, .is-light .okp-music-card-title, .is-light .okp-music-album-title,

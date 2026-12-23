@@ -2,7 +2,7 @@ use super::*;
 use crate::clip_export::ClipExportAudio;
 use crate::protocol::{
     ClipExportAction, ClipExportActionResult, ClipExportFormat, ClipExportJobState, ClipExportView,
-    ClipExporterMode, SeekDetailsAction,
+    ClipExporterMode,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -235,12 +235,12 @@ fn export_publishes_verified_output_and_rejects_duration_mismatch_without_clobbe
     fake.publish(|obs| obs.playback.time_pos = Some(2.0), vec![]);
     let _ = session.snapshot();
     let _ = session.dispatch(&Command::SeekDetails {
-        action: SeekDetailsAction::ToggleAbLoop {},
+        action: crate::protocol::SeekDetailsAction::ToggleAbLoop {},
     });
     fake.publish(|obs| obs.playback.time_pos = Some(5.0), vec![]);
     let _ = session.snapshot();
     let _ = session.dispatch(&Command::SeekDetails {
-        action: SeekDetailsAction::ToggleAbLoop {},
+        action: crate::protocol::SeekDetailsAction::ToggleAbLoop {},
     });
 
     // Fake ffmpeg that writes a valid output on encode and reports 3.04s on probe.

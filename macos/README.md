@@ -129,6 +129,11 @@ The Swift package (`Package.swift`, no Xcode project) has three targets:
   `v<semver>` tag, without a prerelease suffix, because macOS reads three integers
   there. `CFBundleVersion` is the number of commits reachable from the build commit,
   then the CI run number (0 locally), so a newer build always has the higher value.
+  A commit outside `origin/main` makes a **test build**: its number is one commit
+  below the newest `main` commit it holds, with a second part above 1000000, so every beta
+  made from `main` at that point or later is offered to it and no earlier one is. About, Settings → Updates and feedback reports
+  name its base and the repairs it carries; the publisher refuses it. Updates and the
+  chosen channel work as in any build. Fetch `origin/main` before building.
   The build needs the full history and tags; a shallow clone fails instead of
   stamping a wrong version.
 - **Icon.** `Resources/OKPlayer.icns` and the Welcome tile use
@@ -231,7 +236,9 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   reads changed (the bridge's `MACOS_PATHS`: `macos/`, the macOS scripts, `brand/`,
   the Cargo manifest and lock file, okp-ffi, okp-session, okp-mpv, okp-core and both
   workflow files), the check passes at once.
-- Otherwise `run` pushes the head commit to `mac-ci/pr-<number>` on the GitHub mirror.
+- Otherwise `run` pushes the head commit to `mac-ci/pr-<number>-from-<base>` on the GitHub
+  mirror. The base is the commit of Forgejo's `main` it stands on; the build tells a commit
+  of `main` from a test build by it.
   That push starts `.github/workflows/macos-player-preview.yml`; no GitHub pull request
   is opened. The bridge waits up to 140 minutes (82 when started by hand), prints the
   run link, fails unless the

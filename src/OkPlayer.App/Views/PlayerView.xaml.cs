@@ -141,6 +141,8 @@ public sealed partial class PlayerView : UserControl
     public event EventHandler<(int Width, int Height)>? FitToVideoRequested;
     /// <summary>Open the Settings window. The host owns the single SettingsWindow instance.</summary>
     public event EventHandler? SettingsRequested;
+    /// <summary>Open Settings where the Scribe server is set.</summary>
+    public event EventHandler? ScribeSettingsRequested;
     /// <summary>Custom caption buttons (the native min/max/close are hidden so they can auto-hide over video).
     /// The host owns the AppWindow/presenter that actually minimizes, maximizes/restores, and closes.</summary>
     public event EventHandler? CaptionMinimizeRequested;
@@ -251,9 +253,11 @@ public sealed partial class PlayerView : UserControl
         Vm.Detach();
         Video.Dispose();
         _mediaInfoWindow?.Close();
+        _scribeWindow?.Shutdown();
         _lyricsCts?.Cancel();
         _lyricsCts?.Dispose();
         _lyricsCts = null;
+        _clipDialog?.Stop();
 
         // The two independent decoders cancel their pending waits and drain off the UI thread.
         // Their gate holders use ConfigureAwait(false), so neither needs this dispatcher to exit.
@@ -1601,6 +1605,7 @@ public sealed partial class PlayerView : UserControl
         ContinueHeader.Text = allAudio ? "Continue listening" : "Continue watching";
         WelcomeVariationA.Visibility = hasRecents ? Visibility.Visible : Visibility.Collapsed;
         WelcomeFirstRun.Visibility = hasRecents ? Visibility.Collapsed : Visibility.Visible;
+        FirstRunHistoryLink.Visibility = _history.All().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         RebuildVisibleRecents(); // pick the leading cards that fit + the "+N more" hint
         _ = GeneratePostersAsync(); // fill any missing posters in the background
     }
@@ -1869,6 +1874,12 @@ public sealed partial class PlayerView : UserControl
 
     private void OnSettingsClick(object sender, RoutedEventArgs e) => SettingsRequested?.Invoke(this, EventArgs.Empty);
 
+    private async void OnSendFeedbackClick(object sender, RoutedEventArgs e)
+    {
+        try { await FeedbackDialog.ShowAsync(this, Vm.HasMedia, _loading, Vm.IsPaused, () => _history.Private); }
+        catch (Exception ex) { Log.Warn($"feedback: the dialog did not open ({ex.GetType().Name})"); } // e.g. another dialog is open
+    }
+
     /// <summary>History was cleared or pruned out-of-band (from the Settings window). Refresh the
     /// welcome recents and, if a file is open, its now-stale bookmarks/user-chapters too.</summary>
     private void OnHistoryChanged() => DispatcherQueue.TryEnqueue(() =>
@@ -1886,6 +1897,8 @@ public sealed partial class PlayerView : UserControl
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
         _history.Private = PrivateModeToggle.IsChecked;
+        if (_history.Private)
+            _scribeWindow?.CancelSending();
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 
@@ -2217,6 +2230,7 @@ public sealed partial class PlayerView : UserControl
         double available = RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight - 132 : 520;
         SubtitleFlyoutRoot.MaxHeight = Math.Clamp(available, 280, 560);
         SyncSubDelayBox(force: true);
+        ScribeRow.IsEnabled = CanSendToScribe;
     }
 
     private void OnSubtitleFlyoutClosed(object? sender, object e)
@@ -2551,6 +2565,33 @@ public sealed partial class PlayerView : UserControl
     // ---- overflow ----  (the volume control owns its own mute / drag / scroll / type interactions)
 
     private void OnAbLoopClick(object sender, RoutedEventArgs e) => Vm.ToggleAbLoop();
+
+    private ClipExportDialog? _clipDialog;
+
+    /// <summary>Export a stretch of the open local file. The dialog keeps the file, the loop and the playhead of
+    /// this moment, so playback can move on.</summary>
+    private async void OnExportClipClick(object sender, RoutedEventArgs e)
+    {
+        if (_clipDialog is not null || !Vm.HasMedia || _currentPath is not { } path)
+            return;
+        if (OkPlayer.Core.ClipExport.SourceProblem(path, Vm.Duration, FfmpegRunner.IsAvailable) is { } problem)
+        {
+            ShowToast(problem);
+            return;
+        }
+        try
+        {
+            _clipDialog = new ClipExportDialog(path, Vm.Duration, Vm.Position, Vm.AbLoopA, Vm.AbLoopB)
+            {
+                XamlRoot = XamlRoot,
+                RequestedTheme = ActualTheme,
+            };
+            await _clipDialog.ShowAsync();
+        }
+        catch (Exception ex) { Log.Warn($"export clip: the dialog did not open ({ex.GetType().Name})"); } // e.g. another dialog is open
+        finally { _clipDialog = null; }
+    }
+
     private void OnOpenFromMenu(object sender, RoutedEventArgs e) => OpenFileRequested?.Invoke(this, EventArgs.Empty);
 
     /// <summary>Reveal the current file in Explorer (selected). Local files only — URLs/streams have no
@@ -2561,8 +2602,68 @@ public sealed partial class PlayerView : UserControl
     // streams aren't on disk, so exclude them here too (Greptile P2).
     private void OnContextMenuOpening(object sender, object e)
     {
+        ExportClipItem.IsEnabled = Vm.HasMedia && OkPlayer.Core.ClipExport.IsLocalFile(_currentPath);
         OpenFileLocationItem.IsEnabled =
             _currentPath is { } path && !path.Contains("://", StringComparison.Ordinal);
+        SendToScribeItem.IsEnabled = CanSendToScribe;
+    }
+
+    // ---- Send to Scribe ----
+
+    private ScribeWindow? _scribeWindow;
+
+    /// <summary>A local file is playing, or a send is still running and its window can be brought back.</summary>
+    private bool CanSendToScribe
+        => _scribeWindow is { Busy: true } || (Vm.HasMedia && OkPlayer.Core.ScribeSend.IsLocalFile(_currentPath));
+
+    private void OnSendToScribeClick(object sender, RoutedEventArgs e)
+    {
+        SubtitleFlyout.Hide();
+        if (_scribeWindow is { } open)
+        {
+            if (open.Busy || open.MediaPath == _currentPath)
+            {
+                open.Present();
+                return;
+            }
+            open.Close(); // it belongs to another file and has nothing left to do
+        }
+        if (!Vm.HasMedia || _currentPath is not { } path || !OkPlayer.Core.ScribeSend.IsLocalFile(path))
+        {
+            ShowToast("Open a local file first");
+            return;
+        }
+        if (_history.Private)
+        {
+            ShowToast(OkPlayer.Core.ScribeSend.PrivateMessage);
+            return;
+        }
+        if (Vm.Duration <= 0)
+        {
+            ShowToast("This file is still opening. Try again in a moment.");
+            return;
+        }
+        int stream;
+        try
+        {
+            stream = OkPlayer.Core.ScribeSend.AudioStream(Vm.AudioTracks
+                .Select(t => new OkPlayer.Core.ScribeAudioTrack(t.Id, t.Selected, t.External)).ToList());
+        }
+        catch (OkPlayer.Core.ScribeException ex)
+        {
+            ShowToast(ex.Message);
+            return;
+        }
+        var window = new ScribeWindow(path, stream, Vm.Duration, () => _history.Private);
+        window.SettingsRequested += () => ScribeSettingsRequested?.Invoke(this, EventArgs.Empty);
+        window.FinishedHidden += ShowToast;
+        window.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_scribeWindow, window))
+                _scribeWindow = null;
+        };
+        _scribeWindow = window;
+        window.Present();
     }
 
     private void OnOpenFileLocationClick(object sender, RoutedEventArgs e)

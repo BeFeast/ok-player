@@ -384,7 +384,7 @@ public partial class PlayerViewModel : ObservableObject
                 string? codec = e.GetPropertyString($"track-list/{i}/codec");
                 if (!string.IsNullOrEmpty(channels)) parts.Add(channels!);
                 if (!string.IsNullOrEmpty(codec)) parts.Add(codec!.ToUpperInvariant());
-                auds.Add(new TrackInfo { Id = id, Selected = selected, Label = Check(selected) + string.Join($" {Glyph(0x00B7)} ", parts) });
+                auds.Add(new TrackInfo { Id = id, Selected = selected, External = external, Label = Check(selected) + string.Join($" {Glyph(0x00B7)} ", parts) });
             }
         }
         return (!anyPrimary, secondarySid == "no");
@@ -791,6 +791,10 @@ public partial class PlayerViewModel : ObservableObject
     /// <summary>A–B loop start/end as 0..1 fractions for the seek bar, or NaN when unset.</summary>
     public double AbLoopAFraction => _abA is double a && Duration > 0 ? System.Math.Clamp(a / Duration, 0, 1) : double.NaN;
     public double AbLoopBFraction => _abB is double b && Duration > 0 ? System.Math.Clamp(b / Duration, 0, 1) : double.NaN;
+
+    /// <summary>A–B loop start/end in seconds, or null when unset.</summary>
+    public double? AbLoopA => _abA;
+    public double? AbLoopB => _abB;
 
     private static double? ParseAbLoop(string? s) =>
         s is null || s == "no" ? null

@@ -1166,10 +1166,10 @@ fn create_opengl_render_context(
     advanced_control: bool,
 ) -> Result<Option<NonNull<ffi::mpv_render_context>>, MpvError> {
     let api = CString::new("opengl")?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let get_proc_address =
         get_proc_address as unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let get_proc_address = if native_wayland_display.is_some() {
         get_egl_proc_address as unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void
     } else {
@@ -3775,7 +3775,7 @@ fn terminate_destroy_bounded(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 unsafe extern "C" fn get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
     let glx = unsafe { ffi::glXGetProcAddressARB(name.cast::<u8>()) };
     if !glx.is_null() {
@@ -3793,7 +3793,23 @@ unsafe extern "C" fn get_proc_address(_ctx: *mut c_void, name: *const c_char) ->
     unsafe { libc::dlsym(libc::RTLD_DEFAULT, name) }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// `wglGetProcAddress` resolves extensions and OpenGL 1.2+ only, and some drivers
+/// report a miss as 1, 2, 3 or -1. OpenGL 1.1 entry points are exports of
+/// `opengl32.dll`.
+#[cfg(windows)]
+unsafe extern "C" fn get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+    let address = unsafe { ffi::wglGetProcAddress(name) };
+    if !matches!(address as isize, -1..=3) {
+        return address;
+    }
+    let module = unsafe { ffi::GetModuleHandleA(c"opengl32.dll".as_ptr()) };
+    if module.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { ffi::GetProcAddress(module, name) }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 unsafe extern "C" fn get_egl_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
     let egl = unsafe { ffi::eglGetProcAddress(name) };
     if !egl.is_null() {
