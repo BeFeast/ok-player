@@ -9,6 +9,8 @@ internal sealed class TempFolder : IDisposable
     public string Path { get; } =
         System.IO.Path.Combine(Real(System.IO.Path.GetTempPath()), $"okplayer-scan-{Guid.NewGuid():N}");
 
+    private readonly List<string> _links = [];
+
     public TempFolder() => Directory.CreateDirectory(Path);
 
     public string this[string name] =>
@@ -27,6 +29,7 @@ internal sealed class TempFolder : IDisposable
     public void LinkFolder(string name, string target)
     {
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(this[name])!);
+        _links.Add(this[name]);
         if (!OperatingSystem.IsWindows())
         {
             Directory.CreateSymbolicLink(this[name], target);
@@ -42,7 +45,10 @@ internal sealed class TempFolder : IDisposable
 
     public void Dispose()
     {
-        try { Directory.Delete(Path, recursive: true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        // A recursive delete fails on a junction, so the links go first.
+        foreach (string link in _links)
+            Directory.Delete(link);
+        Directory.Delete(Path, recursive: true);
     }
 
     // The temp folder may itself be a link, and the scan reports real paths.
