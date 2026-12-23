@@ -226,6 +226,9 @@
                 <MenuFlyoutItem Text="Settings&#x2026;" Click="OnSettingsClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE713;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Send Feedback&#x2026;" Click="OnSendFeedbackClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xED15;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
             </MenuFlyout>
         </Grid.ContextFlyout>
 
@@ -765,6 +768,7 @@
                                 <MenuFlyoutItem Text="Mini player" Click="OnMiniPlayerClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="Media info&#x2026;" Click="OnMediaInfoClick" />
                                 <MenuFlyoutItem Text="Settings&#x2026;" Click="OnSettingsClick" />
+                                <MenuFlyoutItem Text="Send Feedback&#x2026;" Click="OnSendFeedbackClick" />
                             </MenuFlyout>
                         </Button.Flyout>
                     </Button>

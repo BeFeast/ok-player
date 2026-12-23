@@ -1873,6 +1873,12 @@ public sealed partial class PlayerView : UserControl
 
     private void OnSettingsClick(object sender, RoutedEventArgs e) => SettingsRequested?.Invoke(this, EventArgs.Empty);
 
+    private async void OnSendFeedbackClick(object sender, RoutedEventArgs e)
+    {
+        try { await FeedbackDialog.ShowAsync(this, Vm.HasMedia, _loading, Vm.IsPaused, () => _history.Private); }
+        catch (Exception ex) { Log.Warn($"feedback: the dialog did not open ({ex.GetType().Name})"); } // e.g. another dialog is open
+    }
+
     /// <summary>History was cleared or pruned out-of-band (from the Settings window). Refresh the
     /// welcome recents and, if a file is open, its now-stale bookmarks/user-chapters too.</summary>
     private void OnHistoryChanged() => DispatcherQueue.TryEnqueue(() =>
