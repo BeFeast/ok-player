@@ -540,6 +540,13 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             xray_toggle.toggle();
         });
     }
+    connect_scribe_button(
+        &window_chrome.scribe_button,
+        &window,
+        &state,
+        &status_toast,
+        &chrome,
+    );
     {
         let fb_win = window.clone();
         let fb_state = Rc::clone(&state);
@@ -2055,6 +2062,15 @@ pub(crate) fn build_player_window_chrome(
     xray_button.set_visible(false);
     bar.append(&xray_button);
 
+    let scribe_button = gtk::Button::new();
+    scribe_button.add_css_class("okp-player-feedback-button");
+    scribe_button.add_css_class("okp-top-chrome-motion");
+    scribe_button.set_has_frame(false);
+    scribe_button.set_valign(gtk::Align::Center);
+    scribe_button.set_margin_end(6);
+    scribe_button.set_visible(false);
+    bar.append(&scribe_button);
+
     let feedback_button = gtk::Button::with_label("Feedback");
     feedback_button.add_css_class("okp-player-feedback-button");
     feedback_button.add_css_class("okp-top-chrome-motion");
@@ -2129,6 +2145,7 @@ pub(crate) fn build_player_window_chrome(
             browse_button.clone().upcast(),
             title_box.clone().upcast(),
             xray_button.clone().upcast(),
+            scribe_button.clone().upcast(),
             feedback_button.clone().upcast(),
         ],
         persistent_widgets: Vec::new(),
@@ -2137,6 +2154,7 @@ pub(crate) fn build_player_window_chrome(
         controls,
         browse_button,
         xray_button,
+        scribe_button,
         feedback_button,
         title_box,
         title_label,
