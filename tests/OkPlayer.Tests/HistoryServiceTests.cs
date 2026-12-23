@@ -365,4 +365,62 @@ public class HistoryServiceTests : IDisposable
         File.WriteAllText(p, "x");
         return p;
     }
+
+    private const string Linked = @"C:\link\movie.mkv"; // the path of Movie through a linked folder
+
+    [Fact]
+    public void WhatWasSavedThroughALink_CountsForTheRealPath()
+    {
+        var h = New();
+        h.Record(Linked, 600, 5000, subtitleId: 2);
+        h.AddBookmark(Linked, 30);
+        h.AddUserChapter(Linked, 40, "Mark");
+        h.AlsoKnownAs([(Movie, Linked), (@"C:\media\new.mkv", @"C:\link\new.mkv")]);
+
+        Assert.Equal((600, 2), (h.Get(Movie)!.Position, h.Get(Movie)!.SubtitleId));
+        Assert.Equal(new[] { 30.0 }, h.GetBookmarks(Movie));
+        Assert.Single(h.GetUserChapters(Movie));
+        Assert.Null(h.Get(@"C:\media\new.mkv"));
+
+        h.Record(Movie, 700, 5000);
+
+        var later = New(); // another run, which knows nothing of the link
+        Assert.Equal((700, 2), (later.Get(Movie)!.Position, later.Get(Movie)!.SubtitleId));
+        Assert.Equal(new[] { 30.0 }, later.GetBookmarks(Movie));
+        Assert.Equal(600, later.Get(Linked)!.Position); // opened through the link it is still there
+    }
+
+    [Fact]
+    public void ThePlaceSavedLast_Wins_AndMarksOfBothStay()
+    {
+        var h = New();
+        h.Record(Movie, 100, 5000);
+        h.AddBookmark(Movie, 10);
+        Thread.Sleep(20);
+        h.Record(Linked, 600, 5000);
+        h.AddBookmark(Linked, 30);
+        h.AlsoKnownAs([(Movie, Linked)]);
+
+        Assert.Equal(600, h.Get(Movie)!.Position);
+        h.RemoveBookmark(Movie, 30);
+        Assert.Equal(new[] { 10.0 }, h.GetBookmarks(Movie)); // a removed one does not come back
+
+        Thread.Sleep(20);
+        h.Record(Movie, 900, 5000);
+        h.AlsoKnownAs([(Movie, Linked)]);
+        Assert.Equal(900, h.Get(Movie)!.Position);
+    }
+
+    [Fact]
+    public void RemovingAFile_AlsoForgetsItsPlaceThroughTheLink()
+    {
+        var h = New();
+        h.Record(Linked, 600, 5000);
+        h.AlsoKnownAs([(Movie, Linked)]);
+        h.Record(Movie, 700, 5000);
+        h.AlsoKnownAs([(Movie, Linked)]);
+
+        Assert.True(h.Remove(Movie));
+        Assert.Null(h.Get(Movie));
+    }
 }

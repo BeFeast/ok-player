@@ -150,6 +150,8 @@ public sealed partial class PlayerView : UserControl
 
     public PlayerView()
     {
+        _folderDrop = new OkPlayer.Core.FolderDrop();
+        _upNextSearch = new OkPlayer.Core.QueueSearch(_folderDrop.Matches);
         InitializeComponent();
 
         _idleTimer = DispatcherQueue.CreateTimer();
@@ -2917,11 +2919,13 @@ public sealed partial class PlayerView : UserControl
     /// empty state. Called whenever the playlist or its cursor changes.</summary>
     private void RebuildUpNext()
     {
+        if (_upNextSearch.Show(_playlist))
+            UpNextSearch.Text = string.Empty;
         UpNext.Clear();
         int cur = _playlist?.CurrentIndex ?? -1;
         int count = _playlist?.Count ?? 0;
         string? nextPath = _playlist?.PeekNext; // the up-next item in play order (handles shuffle + wrap)
-        for (int i = 0; i < count; i++)
+        foreach (int i in _upNextSearch.Rows)
         {
             string p = _playlist!.Items[i];
             UpNext.Add(new ViewModels.PlaylistRow
@@ -2932,7 +2936,8 @@ public sealed partial class PlayerView : UserControl
                 IsCurrent = i == cur,
                 IsNext = string.Equals(p, nextPath, StringComparison.OrdinalIgnoreCase),
                 IsWatched = _history.Get(p) is { Finished: true } or { Position: > 60 }, // watched to end, or seen a minute in
-                CanMoveDown = i + 1 < count,
+                CanMoveUp = _upNextSearch.Beside(i, -1) is not null,
+                CanMoveDown = _upNextSearch.Beside(i, +1) is not null,
                 CanPlayNext = cur >= 0 && i != cur && i != cur + 1,
                 CanRemove = count > 1 && i != cur,
             });
@@ -2940,6 +2945,7 @@ public sealed partial class PlayerView : UserControl
         bool hasFolder = count > 1;
         UpNextFolderHeader.Text = hasFolder ? $"FROM THIS FOLDER · {count}" : string.Empty;
         UpNextFolderHeader.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
+        RefreshUpNextSearch(count);
         UpNextList.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
         UpNextEmpty.Visibility = hasFolder ? Visibility.Collapsed : Visibility.Visible;
         QueueFilesButton.IsEnabled = _currentPath is not null;
@@ -3197,24 +3203,24 @@ public sealed partial class PlayerView : UserControl
         }
         else if (IsKeyDown(VirtualKey.Menu) && e.Key == VirtualKey.Up)
         {
-            MoveQueueItem(index, index - 1);
+            MoveQueueItem(index, -1);
             e.Handled = true;
         }
         else if (IsKeyDown(VirtualKey.Menu) && e.Key == VirtualKey.Down)
         {
-            MoveQueueItem(index, index + 1);
+            MoveQueueItem(index, +1);
             e.Handled = true;
         }
     }
 
     private void OnQueueMoveUpClick(object sender, RoutedEventArgs e)
     {
-        if (TryQueueIndex(sender, out int index)) MoveQueueItem(index, index - 1);
+        if (TryQueueIndex(sender, out int index)) MoveQueueItem(index, -1);
     }
 
     private void OnQueueMoveDownClick(object sender, RoutedEventArgs e)
     {
-        if (TryQueueIndex(sender, out int index)) MoveQueueItem(index, index + 1);
+        if (TryQueueIndex(sender, out int index)) MoveQueueItem(index, +1);
     }
 
     private void OnQueuePlayNextClick(object sender, RoutedEventArgs e)
@@ -3246,9 +3252,10 @@ public sealed partial class PlayerView : UserControl
         }
     }
 
-    private void MoveQueueItem(int from, int to)
+    /// <summary>Move an item past the row shown above (-1) or below (+1) it, and past what the search hides there.</summary>
+    private void MoveQueueItem(int index, int step)
     {
-        if (_playlist is { } playlist && to >= 0 && to < playlist.Count && playlist.Reorder(from, to))
+        if (_upNextSearch.Beside(index, step) is int to && _playlist?.Reorder(index, to) == true)
             RebuildUpNext();
     }
 
@@ -3366,36 +3373,6 @@ public sealed partial class PlayerView : UserControl
         DragOverlay.Visibility = Visibility.Collapsed;
     }
 
-    /// <summary>Drop-a-folder → playlist: scan the folder for media (recursively, depth-bounded — see
-    /// <see cref="OkPlayer.Core.FolderScan"/>), build the playlist, and start the first file. The scan runs off
-    /// the UI thread because a deep or network folder can take a moment.</summary>
-    private async Task OpenFolderAsPlaylist(string folderPath)
-    {
-        // A large or network folder can take a while to scan off-thread. If the user opens or drops something
-        // else meanwhile, that newer action must win — claim a generation up front and bail if it's superseded,
-        // so a slow scan can't silently replace whatever is playing by the time it finishes. (_openGeneration is
-        // UI-thread-only and bumped by OpenMedia/CloseFile; the continuation resumes on the UI thread.)
-        int gen = _opens.NextGeneration(); // a YouTube lookup goes on: the folder may hold no media
-        var media = await Task.Run(() => OkPlayer.Core.FolderScan.MediaFiles(folderPath));
-        if (gen != _openGeneration)
-            return; // a newer open/drop took over while we were scanning — don't clobber it
-        if (media.Count == 0)
-        {
-            ShowToast("No media in that folder");
-            return;
-        }
-        OpenMedia(media[0]); // builds the immediate-folder playlist and handles a failed open via its own catch
-        if (_currentPath != media[0])
-            return; // the first file wouldn't open (OpenMedia toasted + restored the idle surface) — don't leave
-                    // the player on a playlist rooted on a file that never played
-        // Override the immediate-folder playlist OpenMedia just built with the full recursive scan (subfolders
-        // included) and surface it in the Up-Next panel.
-        _shuffle = false; // a folder defines a natural order — honor it rather than shuffle it away
-        _playlist = new OkPlayer.Core.Playlist(media, media[0], sort: false) { Repeat = _repeat };
-        RebuildUpNext();
-        Vm.Play();
-    }
-
     private async void OnDrop(object sender, DragEventArgs e)
     {
         HideDragOverlay();
@@ -3405,7 +3382,8 @@ public sealed partial class PlayerView : UserControl
         // Resolve WHAT was dropped first, release the OLE drop, and only THEN open it. Opening can do slow work
         // (a network folder/file), and anything still running inside the deferral keeps the source's drag loop
         // alive — which freezes the drag ghost on screen system-wide. Decide here; act after Complete().
-        string? openUrl = null, openFile = null, openFolder = null, addSub = null;
+        string? openUrl = null, openFile = null, addSub = null;
+        IReadOnlyList<string>? scan = null;
         try
         {
             // Resolve a dragged LINK first. A browser link drag also exposes a virtual ".url" file via
@@ -3416,16 +3394,18 @@ public sealed partial class PlayerView : UserControl
             {
                 var items = await data.GetStorageItemsAsync();
                 var file = items.OfType<StorageFile>().FirstOrDefault();
-                if (file is not null)
+                bool subtitle = file is not null && Vm.HasMedia && OkPlayer.Core.MediaFormats.IsSubtitle(file.Path);
+                if (!subtitle && OkPlayer.Core.FolderDrop.NeedsScan(
+                        items.Select(item => (item.Path, item is StorageFolder)).ToList()))
+                    scan = items.Select(item => item.Path).Where(path => !string.IsNullOrEmpty(path)).ToList();
+                else if (file is not null)
                 {
                     // A subtitle dropped onto a playing video loads as a track rather than replacing the media.
-                    if (Vm.HasMedia && OkPlayer.Core.MediaFormats.IsSubtitle(file.Path))
+                    if (subtitle)
                         addSub = file.Path;
                     else
                         openFile = file.Path;
                 }
-                else if (items.OfType<StorageFolder>().FirstOrDefault() is { } folder)
-                    openFolder = folder.Path;
                 else if (items.Count > 0)
                     ShowToast("Drop a media file or folder");
             }
@@ -3449,7 +3429,7 @@ public sealed partial class PlayerView : UserControl
             if (openUrl is not null) OpenMedia(openUrl);
             else if (addSub is not null) AddSubtitle(addSub);
             else if (openFile is not null) OpenMedia(openFile);
-            else if (openFolder is not null) await OpenFolderAsPlaylist(openFolder); // recursive playlist, play first
+            else if (scan is not null) await OpenDroppedAsPlaylist(scan); // recursive playlist, play first
         }
         catch (Exception)
         {

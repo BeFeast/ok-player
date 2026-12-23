@@ -32,4 +32,33 @@ public class NetworkPathTests
     [Fact] // probe couldn't classify the root -> treat as local
     public void IsNetwork_UnclassifiableRoot_IsLocal()
         => Assert.False(NetworkPath.IsNetwork(RootedMediaPath(), _ => null));
+
+    [Theory]
+    [InlineData(@"C:\media", null)]
+    [InlineData(@"\\?\C:\media", null)]
+    [InlineData(@"\\?\Volume{0-1}\media", null)]
+    [InlineData(@"\\nas\media", "nas")]
+    [InlineData(@"//nas/media", "nas")]
+    [InlineData(@"\\?\UNC\nas\media", "nas")]
+    [InlineData(@"\\.\unc\nas\media", "nas")]
+    [InlineData(@"\\nas@8080\media", "nas@8080")]
+    [InlineData(@"\\?\GLOBALROOT\Device\Mup\nas\media", "")] // may lead anywhere
+    [InlineData(@"\??\UNC\nas\media", "")]
+    public void Server_IsReadFromEveryFormOfAPath(string path, string? expected)
+        => Assert.Equal(expected, NetworkPath.Server(path));
+
+    [Theory]
+    [InlineData(@"C:\media", @"\\?\C:\media")]
+    [InlineData(@"\\nas\films\a", @"\\?\UNC\nas\films\a")]
+    public void ExtendedAndPlain_AreEachOthersReverse(string plain, string extended)
+    {
+        Assert.Equal(extended, NetworkPath.Extended(plain));
+        Assert.Equal(extended, NetworkPath.Extended(extended));
+        Assert.Equal(plain, NetworkPath.Plain(extended));
+        Assert.Equal(plain, NetworkPath.Plain(plain));
+    }
+
+    [Fact]
+    public void Plain_KeepsAVolumeWithoutALetter()
+        => Assert.Equal(@"\\?\Volume{0-1}\a", NetworkPath.Plain(@"\\?\Volume{0-1}\a"));
 }
