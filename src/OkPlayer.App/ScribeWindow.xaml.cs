@@ -102,7 +102,7 @@ public sealed partial class ScribeWindow : Window
     private void ApplyTheme()
     {
         if (Content is FrameworkElement root)
-            root.RequestedTheme = SettingsWindow.ThemeFor(App.Settings.Current.Theme);
+            root.RequestedTheme = AccentManager.RequestedTheme;
     }
 
     private void Sync()
