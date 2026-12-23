@@ -8,6 +8,15 @@ final class BrowserSearchFocusTests: XCTestCase {
     func testCommandFEditsMoviesLocalFilesAndHistoryInPlace() throws {
         _ = NSApplication.shared
         let app = PlayerApp()
+        // The sample catalogue shows an account the real client never signed in to.
+        // Its answer to the search that follows typing is an expired sign-in, which
+        // rightly clears the query, so a signed-in server has to answer here.
+        var searches: [String] = []
+        app.jellyfinLibrary = JellyfinLibrary { request, reply in
+            guard request["action"] as? String == "search" else { return }
+            searches.append(request["query"] as? String ?? "")
+            reply(JellyfinReply(items: []))
+        }
         let rect = NSRect(x: 0, y: 0, width: 980, height: 640)
         let controller = PlayerWindowController(contentRect: rect)
         let window = controller.window
@@ -65,6 +74,10 @@ final class BrowserSearchFocusTests: XCTestCase {
         chrome.local = true
         settle { catalog.loaded }
         try edit("Forest") { catalog.query }
+        // The movie search starts by itself once typing pauses, often only now, behind Local Files.
+        settle { !searches.isEmpty }
+        XCTAssertEqual(searches, ["River"])
+        XCTAssertEqual(library.searchTerm, "River")
         XCTAssertEqual(library.query, "River")
 
         chrome.selected = .history

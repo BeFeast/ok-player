@@ -20,8 +20,8 @@ extension VerifyRun {
             try await clipExportRunAndVerify()
         case .clipExportCancelAndFail:
             try await clipExportCancelAndFail()
-        case .clipExportIneligibleStream:
-            try await clipExportIneligibleStream()
+        case .clipExportOnlineStream:
+            try await clipExportOnlineStream()
         case .capture:
             guard let name = step.name, step.expect == .clipExport else {
                 throw VerifyError("Clip export capture lacks name or clip_export expectation")
@@ -231,7 +231,7 @@ extension VerifyRun {
         }
     }
 
-    private func clipExportIneligibleStream() async throws {
+    private func clipExportOnlineStream() async throws {
         // Close existing sheet and restore real ffmpeg before opening the HTTP stream.
         app.clipExportPanel?.closeSheet()
         try await wait("Export Clip sheet dismissed before switching to stream") {
@@ -240,13 +240,13 @@ extension VerifyRun {
         try configureClipFfmpeg(options.ffmpegExecutable)
 
         guard let base = options.httpFixture else {
-            throw VerifyError("Missing loopback HTTP fixture for clip export ineligible stream check")
+            throw VerifyError("Missing loopback HTTP fixture for clip export online stream check")
         }
         let stream = MediaSource(kind: .url, location: base.appendingPathComponent("stream.mp4").absoluteString)
         let before = swaps
         _ = app.client?.dispatch(.setPaused(paused: false))
         app.play(stream)
-        try await wait("HTTP stream loaded for ineligible clip export check") {
+        try await wait("HTTP stream loaded for online clip export check") {
             self.snapshot.source == stream &&
                 (self.snapshot.status == .playing || self.snapshot.status == .paused) &&
                 self.swaps > before
@@ -256,23 +256,38 @@ extension VerifyRun {
         positionClipExportWindow()
 
         guard app.commands.run("export-clip") == .performed else {
-            failures.append("capture_export_clip:ineligible_stream")
+            failures.append("capture_export_clip:online_stream")
             return
         }
         try await wait("Export Clip sheet attached for stream") {
             self.app.clipExportPanel != nil && self.app.window.attachedSheet === self.app.clipExportPanel?.window
         }
         guard let panel = app.clipExportPanel else {
-            failures.append("capture_export_clip:ineligible_stream")
+            failures.append("capture_export_clip:online_stream")
             return
         }
 
-        let streamBlocked = !panel.currentView.sourceEligible &&
-            !panel.exportButton.isEnabled &&
-            panel.bannerText == "Clip export unavailable" &&
-            (panel.bannerDetailText?.contains("Network streams") == true)
-        if !streamBlocked {
-            failures.append("capture_export_clip:ineligible_stream")
+        guard panel.currentView.sourceEligible, panel.exportButton.isEnabled, panel.bannerText == nil else {
+            failures.append("capture_export_clip:online_stream")
+            return
+        }
+        panel.startField.stringValue = "00:02"
+        panel.endField.stringValue = "00:05"
+        panel.refreshFromSession()
+        let outputURL = clipExportDir.appendingPathComponent("online-clip-3s.mp4")
+        panel.chooseDestination = { _, _, reply in reply(outputURL) }
+        guard panel.beginExportFlow() else {
+            failures.append("capture_export_clip:online_stream")
+            return
+        }
+        let finished = try await waitUntil(timeout: 20.0) {
+            panel.currentView.job.state == .completed || panel.currentView.job.state == .failed
+        }
+        let job = panel.currentView.job
+        if !finished || job.state != .completed || abs((job.actualDurationSeconds ?? -1) - 3) > 0.5
+            || !FileManager.default.fileExists(atPath: outputURL.path)
+            || !ownedPartials(in: clipExportDir).isEmpty {
+            failures.append("capture_export_clip:online_stream")
         }
     }
 

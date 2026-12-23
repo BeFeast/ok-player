@@ -617,6 +617,22 @@ fn is_non_manifest_path(path_query: &str) -> bool {
         || lower.ends_with(".f4m"))
 }
 
+/// True when `url` names an HLS, DASH or similar playlist rather than one media file.
+#[must_use]
+pub fn is_manifest_url(url: &str) -> bool {
+    parse_http_url(url).is_some_and(|(_, _, path_query)| !is_non_manifest_path(path_query))
+}
+
+/// True for YouTube's HLS playlist of one chosen quality, not its list of qualities.
+#[must_use]
+pub fn is_youtube_variant_playlist(url: &str) -> bool {
+    parse_http_url(url).is_some_and(|(scheme, host, path_query)| {
+        scheme == "https"
+            && host_matches_domain(&host, "googlevideo.com")
+            && path_query.contains("/hls_playlist/")
+    })
+}
+
 /// True when `url` is a direct HTTPS `*.googlevideo.com` media stream suited for
 /// bounded-range `okpyt://` transport (excludes manifests and arbitrary hosts).
 #[must_use]
