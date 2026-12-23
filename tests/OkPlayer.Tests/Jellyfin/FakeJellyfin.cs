@@ -1,0 +1,160 @@
+using System.Text.Json;
+using OkPlayer.Core.Ffi;
+using OkPlayer.Core.Jellyfin;
+
+namespace OkPlayer.Tests.Jellyfin;
+
+/// <summary>Answers like the shared core, from a table of actions, and keeps what it was asked.</summary>
+internal sealed class FakeJellyfin
+{
+    public const string Password = "pass-SECRET-1";
+    public const string Token = "token-SECRET-2";
+    public const string Stream = "okpjellyfin://ticket-SECRET-3/Jellyfin.mkv";
+    public const string Server = "https://media-SECRET-4.example.org";
+    public static readonly string[] Secrets = [Password, Token, Stream, "ticket-SECRET-3", "media-SECRET-4"];
+
+    public const string Movies = "00000000000000000000000000000001";
+    public const string Shows = "00000000000000000000000000000002";
+    public const string Series = "00000000000000000000000000000003";
+    public const string Season = "00000000000000000000000000000004";
+
+    private readonly Dictionary<string, Func<JsonElement, string>> _answers = new()
+    {
+        ["login"] = _ => """{"user":"Ada"}""",
+        ["restore"] = _ => """{"user":"Ada","hint":"aGludA=="}""",
+        ["visibility"] = _ => $$"""
+            {"libraries":[
+              {"id":"{{Movies}}","title":"Movies","kind":"CollectionFolder","folder":true,"collection":"movies"},
+              {"id":"{{Shows}}","title":"Shows","kind":"CollectionFolder","folder":true,"collection":"tvshows"}]}
+            """,
+        ["credential"] = _ => $$"""{"credential":"{{Token}}","server":"{{Server}}"}""",
+        ["resume"] = _ => Items(Video("a1", "Half seen", position: 600)),
+        ["recent"] = _ => Items(Video("a2", "Fresh")),
+        ["search"] = request => Items(Video("s1", "Found " + request.GetProperty("query").GetString())),
+        ["children"] = _ => """{"entries":[],"nextOffset":null,"sortable":true}""",
+        ["artworks"] = request => JsonSerializer.Serialize(new
+        {
+            images = request.GetProperty("ids").EnumerateArray().ToDictionary(id => id.GetString()!, _ => "AQID"),
+        }),
+        ["play"] = _ => $$"""{"stream":"{{Stream}}","canResume":true}""",
+        ["logout"] = _ => "{}",
+    };
+
+    private readonly Lock _gate = new();
+    private readonly List<JsonElement> _requests = [];
+
+    public int Opened { get; private set; }
+    public int Closed { get; private set; }
+    public OkpCoreException? CoreFailure { get; set; }
+
+    public Func<JsonElement, string> this[string action]
+    {
+        set => _answers[action] = value;
+    }
+
+    public IJellyfinTransport Connect()
+    {
+        if (CoreFailure is { } failure)
+            throw failure;
+        Opened++;
+        return new Transport(this);
+    }
+
+    public IReadOnlyList<JsonElement> Requests(string? action = null)
+    {
+        lock (_gate)
+            return [.. _requests.Where(request => action is null || Action(request) == action)];
+    }
+
+    public IReadOnlyList<string> Actions => [.. Requests().Select(Action)];
+
+    public static string Video(string id, string title, double position = 0, string more = "") =>
+        $$"""{"id":"{{id}}","title":"{{title}}","kind":"Movie","year":1999,"series":null,"overview":null,"duration":7200.0,"position":{{position}},"progress":0.25,"artwork":true,"genres":[],"multiple":false,"played":false,"favorite":false{{more}}}""";
+
+    public static string Items(params string[] videos) => $$"""{"items":[{{string.Join(',', videos)}}]}""";
+
+    public static string Folder(string id, string title, string kind) =>
+        $$"""{"id":"{{id}}","title":"{{title}}","kind":"{{kind}}","folder":true,"collection":null,"artwork":true}""";
+
+    public static string Entry(string id, string title) =>
+        $$"""{"id":"{{id}}","title":"{{title}}","kind":"Movie","folder":false,"collection":null,"video":{{Video(id, title)}}}""";
+
+    public static string Children(long? next, params string[] entries) =>
+        $$"""{"entries":[{{string.Join(',', entries)}}],"nextOffset":{{next?.ToString() ?? "null"}},"sortable":true}""";
+
+    public static string Error(string message, bool expired = false, string more = "") =>
+        $$"""{"error":"{{message}}","expired":{{(expired ? "true" : "false")}}{{more}}}""";
+
+    private static string Action(JsonElement request) => request.GetProperty("action").GetString()!;
+
+    private sealed class Transport(FakeJellyfin owner) : IJellyfinTransport
+    {
+        private bool _disposed;
+
+        public JellyfinReply Request(string request)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var json = JsonDocument.Parse(request).RootElement;
+            lock (owner._gate)
+                owner._requests.Add(json);
+            var body = JsonDocument.Parse(owner._answers[Action(json)](json)).RootElement;
+            var failure = body.Deserialize(JellyfinJson.Default.JellyfinFailure)!;
+            return new JellyfinReply(body, failure.Error, failure.Expired, failure.ServerChanged);
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+            lock (owner._gate)
+                owner.Closed++;
+        }
+    }
+}
+
+internal sealed class MemoryStore : IJellyfinSessionStore
+{
+    public JellyfinSavedSession? Saved { get; set; }
+    public bool Works { get; set; } = true;
+    public int Loads { get; private set; }
+
+    public JellyfinSavedSession? Load()
+    {
+        Loads++;
+        return Saved;
+    }
+
+    public bool Save(JellyfinSavedSession session)
+    {
+        if (Works)
+            Saved = session;
+        return Works;
+    }
+
+    public bool Forget()
+    {
+        if (Works)
+            Saved = null;
+        return Works;
+    }
+}
+
+/// <summary>A service over <see cref="FakeJellyfin"/>, with everything a test may switch.</summary>
+internal sealed class JellyfinFixture : IDisposable
+{
+    public JellyfinFixture() => Service = new JellyfinService(Core.Connect, Store, () => Private, line =>
+    {
+        lock (Log)
+            Log.Add(line);
+    });
+
+    public FakeJellyfin Core { get; } = new();
+    public MemoryStore Store { get; } = new();
+    public List<string> Log { get; } = [];
+    public bool Private { get; set; }
+    public JellyfinService Service { get; }
+
+    public Task SignInAsync(bool remember = true) =>
+        Service.SignInAsync(FakeJellyfin.Server, "Ada", FakeJellyfin.Password, remember);
+
+    public void Dispose() => Service.Dispose();
+}

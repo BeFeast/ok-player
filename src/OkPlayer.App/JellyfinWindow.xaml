@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="OkPlayer.App.JellyfinWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:OkPlayer.App.ViewModels">
+
+    <Grid x:Name="Root" Background="{ThemeResource OkSettingsWindowBrush}" RowDefinitions="42,Auto,*">
+        <Grid x:Name="DragRegion" Background="Transparent" />
+
+        <InfoBar x:Name="Notice" Grid.Row="1" Margin="24,0,24,8" IsOpen="False" IsClosable="True" Closed="OnNoticeClosed" />
+
+        <!-- sign in; also the place where a missing core is explained -->
+        <ScrollViewer x:Name="SignInPanel" Grid.Row="2" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+            <StackPanel MaxWidth="380" Spacing="12" Padding="24,12,24,24">
+                <TextBlock Text="Sign in to Jellyfin" Style="{StaticResource OkSettingsTitleTextStyle}" />
+                <StackPanel x:Name="SignInForm" Spacing="12">
+                    <TextBox x:Name="ServerBox" Header="Server address" PlaceholderText="https://jellyfin.example.org"
+                             IsSpellCheckEnabled="False" KeyDown="OnSignInKeyDown" />
+                    <TextBox x:Name="UserBox" Header="Username" IsSpellCheckEnabled="False" KeyDown="OnSignInKeyDown" />
+                    <PasswordBox x:Name="PasswordInput" Header="Password" KeyDown="OnSignInKeyDown" />
+                    <CheckBox x:Name="RememberBox" Content="Stay signed in on this computer" IsChecked="True" />
+                    <TextBlock x:Name="PrivateNote" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12.5"
+                               Foreground="{ThemeResource OkTextSecondaryBrush}"
+                               Text="Private session: this sign-in is not saved." />
+                    <Button x:Name="SignInButton" Content="Sign in" Click="OnSignIn" HorizontalAlignment="Stretch"
+                            CornerRadius="7" Padding="18,8" FontWeight="SemiBold" BorderThickness="0"
+                            Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}" />
+                    <Button x:Name="RetryRestoreButton" Content="Try the saved sign-in again" Click="OnRetryRestore"
+                            HorizontalAlignment="Stretch" CornerRadius="7" Padding="18,8" Visibility="Collapsed" />
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+
+        <StackPanel x:Name="ConnectingPanel" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12"
+                    Visibility="Collapsed">
+            <ProgressRing IsActive="True" HorizontalAlignment="Center" />
+            <TextBlock Text="Connecting to Jellyfin&#x2026;" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+        </StackPanel>
+
+        <Grid x:Name="BrowsePanel" Grid.Row="2" RowDefinitions="Auto,Auto,*" Visibility="Collapsed">
+            <Grid Margin="24,0,24,10" ColumnDefinitions="Auto,*,240,Auto" ColumnSpacing="10">
+                <Button x:Name="BackButton" Click="OnBack" Width="32" Height="32" Padding="0" CornerRadius="8"
+                        ToolTipService.ToolTip="Back" AutomationProperties.Name="Back">
+                    <FontIcon Glyph="&#xE76B;" FontSize="14" />
+                </Button>
+                <TextBlock x:Name="PageTitle" Grid.Column="1" Style="{StaticResource OkSettingsTitleTextStyle}" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                <AutoSuggestBox x:Name="SearchBox" Grid.Column="2" PlaceholderText="Search all libraries" QueryIcon="Find"
+                                VerticalAlignment="Center" QuerySubmitted="OnSearch" TextChanged="OnSearchTextChanged" />
+                <Button Grid.Column="3" Height="32" Padding="10,0" CornerRadius="8" AutomationProperties.Name="Account"
+                        ToolTipService.ToolTip="Account">
+                    <FontIcon Glyph="&#xE77B;" FontSize="14" />
+                    <Button.Flyout>
+                        <MenuFlyout Placement="BottomEdgeAlignedRight">
+                            <MenuFlyoutItem x:Name="AccountItem" IsEnabled="False" />
+                            <MenuFlyoutSeparator />
+                            <MenuFlyoutItem Text="Refresh libraries" Click="OnRefresh" />
+                            <MenuFlyoutItem Text="Sign out" Click="OnSignOut" />
+                        </MenuFlyout>
+                    </Button.Flyout>
+                </Button>
+            </Grid>
+            <TextBlock x:Name="PlaybackNote" Grid.Row="1" Margin="24,0,24,10" TextWrapping="Wrap" FontSize="12.5"
+                       Foreground="{ThemeResource OkTextSecondaryBrush}" Visibility="Collapsed" />
+            <ListView x:Name="Rows" Grid.Row="2" Padding="16,0,16,16" SelectionMode="None" IsItemClickEnabled="True"
+                      ItemClick="OnRowClick" ContainerContentChanging="OnRowShown">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="vm:JellyfinRow">
+                        <Grid>
+                            <TextBlock Text="{x:Bind Title}" Visibility="{x:Bind HeadingVisibility}" Margin="0,14,0,6"
+                                       FontSize="15" FontWeight="SemiBold" />
+                            <Grid Visibility="{x:Bind EntryVisibility}" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14" Padding="0,6">
+                                <Border Width="44" Height="64" CornerRadius="6" Background="{ThemeResource OkSubtleFillStrongBrush}">
+                                    <Grid>
+                                        <FontIcon Glyph="{x:Bind Glyph}" FontSize="17" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                        <Image Source="{x:Bind Poster, Mode=OneWay}" Stretch="UniformToFill"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Grid>
+                                </Border>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                                    <TextBlock Text="{x:Bind Title}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{x:Bind Detail}" Visibility="{x:Bind DetailVisibility}" FontSize="12.5"
+                                               TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                    <ProgressBar Value="{x:Bind Progress}" Maximum="1" Visibility="{x:Bind ProgressVisibility}"
+                                                 MaxWidth="220" HorizontalAlignment="Left" MinWidth="220" />
+                                </StackPanel>
+                                <FontIcon Grid.Column="2" Glyph="&#xE76C;" FontSize="12" Visibility="{x:Bind FolderVisibility}"
+                                          Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                            </Grid>
+                        </Grid>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+                <ListView.Footer>
+                    <StackPanel Spacing="10" Padding="0,14" HorizontalAlignment="Center">
+                        <ProgressRing x:Name="PageBusy" Width="24" Height="24" HorizontalAlignment="Center" IsActive="False" />
+                        <TextBlock x:Name="PageMessage" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="420"
+                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Visibility="Collapsed" />
+                        <Button x:Name="MoreButton" Click="OnMore" HorizontalAlignment="Center" CornerRadius="7" Visibility="Collapsed" />
+                    </StackPanel>
+                </ListView.Footer>
+            </ListView>
+        </Grid>
+    </Grid>
+</Window>

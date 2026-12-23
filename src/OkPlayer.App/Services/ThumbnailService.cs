@@ -66,6 +66,8 @@ public sealed class ThumbnailService : IDisposable
             SeedBucketIndex(_fileKey); // rebuild the in-memory cached-second index from disk for this file
             TeardownEngine();
             PruneCache(); // bound the cache; do NOT wipe it — entries are now keyed per file and reused across loads
+            if (OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(path))
+                return false; // it opens only once, and that is for the player
 
             var mpv = new MpvContext();
             mpv.SetOption("vo", "null");                 // decode only, no window
