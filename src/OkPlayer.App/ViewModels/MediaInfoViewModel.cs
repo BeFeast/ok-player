@@ -91,6 +91,9 @@ public sealed partial class MediaInfoViewModel : ObservableObject
     public string FileName { get; set; } = string.Empty;
     public string DirectoryPath { get; set; } = string.Empty;
 
+    /// <summary>The public page facts of a YouTube video; null for a local file or any other stream.</summary>
+    public OkPlayer.Core.VideoDetails? VideoDetails { get; set; }
+
     // Streams tab
     public ObservableCollection<InfoSection> StreamSections { get; } = new(); // FILE, VIDEO, HDR (HDR omitted if SDR)
     public TrackSection AudioSection { get; } = new() { Eyebrow = "AUDIO" };

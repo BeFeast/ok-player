@@ -3,8 +3,8 @@
 .SYNOPSIS
   Fetch the pinned yt-dlp.exe into native\yt-dlp\ and verify its SHA-256.
 .DESCRIPTION
-  OkPlayer.App.csproj copies the file next to OkPlayer.exe, which is the first
-  place the app looks for it when it opens a YouTube link.
+  OkPlayer.App.csproj copies the file next to OkPlayer.exe as the bundled fallback
+  used whenever %LOCALAPPDATA%\OkPlayer\tools\yt-dlp.exe is not present.
 
   This is the only place the version is pinned. To update it, change $Version
   and $Sha256 together; the digest is the yt-dlp.exe line of the release's

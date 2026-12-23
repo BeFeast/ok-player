@@ -1,0 +1,90 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml.Controls;
+using OkPlayer.App.Services;
+using OkPlayer.Core;
+
+namespace OkPlayer.App.Views;
+
+// Opening a YouTube link: OpenMedia sets up the per-file state at once, yt-dlp finds the stream in the
+// background, and only then is the engine given something to load.
+public sealed partial class PlayerView
+{
+    private readonly YouTubeResolver _youTubeResolver = new();
+    private YouTubeVideo? _youTubeVideo; // the video the engine was last given, or null
+
+    private static bool IsYouTube(string path) => YouTubeLink.Classify(path, out _) != YouTubeLinkKind.NotYouTube;
+
+    /// <summary>Drop a lookup the user no longer waits for and return to the welcome screen.</summary>
+    private void AbandonYouTubeOpen()
+    {
+        if (!_opens.LookupInFlight)
+            return;
+        _opens.CancelLookup();
+        _currentPath = null;
+        _loading = false;
+        ApplyMediaPresence();
+    }
+
+    /// <summary>Stop the outgoing file, so it does not keep playing behind the loading screen.</summary>
+    private void StopForYouTubeOpen()
+    {
+        if (Video.Engine is not { } engine)
+            throw new InvalidOperationException("The playback engine is not running.");
+        engine.CommandAsync("stop");
+    }
+
+    private async Task PlayYouTubeAsync(YouTubeLink link)
+    {
+        _loadWatchdog.Stop(); // the lookup has its own deadline; the watchdog covers the engine's part
+        using CancellationTokenSource open = _opens.BeginLookup();
+        try
+        {
+            // Off the UI thread: looking for yt-dlp touches the disk, and PATH may name a dead network share.
+            YouTubeVideo video = await Task.Run(() => _youTubeResolver.ResolveAsync(link, open.Token), open.Token);
+            if (!IsCurrentOpen(open) || Video.Engine is not { } engine)
+                return;
+            _opens.SourceFound();
+            engine.CommandAsync(YouTubeLoad.Command(video));
+            _youTubeVideo = video;
+            _loadWatchdog.Start();
+        }
+        catch (OperationCanceledException) { /* superseded, closed or shutting down */ }
+        catch (YouTubeResolveException ex)
+        {
+            Log.Step(YouTubeErrors.LogLine(ex));
+            if (IsCurrentOpen(open))
+                await FailYouTubeOpenAsync(ex.Title, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            Log.Step(YouTubeErrors.LogLine(ex));
+            if (IsCurrentOpen(open))
+                await FailYouTubeOpenAsync(YouTubeErrors.Title(YouTubeErrorKind.Failed), YouTubeErrors.Message(YouTubeErrorKind.Failed));
+        }
+        finally
+        {
+            _opens.EndLookup(open);
+        }
+    }
+
+    private bool IsCurrentOpen(CancellationTokenSource open) => !_viewUnloaded && _opens.IsCurrent(open);
+
+    private async Task FailYouTubeOpenAsync(string title, string message)
+    {
+        _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
+        _loading = false;
+        ApplyMediaPresence();
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = new TextBlock { Text = message, TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap },
+            CloseButtonText = "Close",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot,
+        };
+        try { await dialog.ShowAsync(); }
+        catch { ShowToast(title); } // another dialog is already open
+    }
+}
