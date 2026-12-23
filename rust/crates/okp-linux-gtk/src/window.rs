@@ -540,13 +540,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             xray_toggle.toggle();
         });
     }
-    connect_scribe_button(
-        &window_chrome.scribe_button,
-        &window,
-        &state,
-        &status_toast,
-        &chrome,
-    );
+    let scribe_popover =
+        connect_scribe_button(&window_chrome.scribe_button, &window, &state, &status_toast);
+    connect_popover_chrome_pin(&scribe_popover, Rc::clone(&chrome));
     {
         let fb_win = window.clone();
         let fb_state = Rc::clone(&state);

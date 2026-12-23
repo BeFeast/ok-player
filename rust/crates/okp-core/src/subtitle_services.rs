@@ -1907,6 +1907,40 @@ mod youtube_transcription_tests {
     }
 
     #[test]
+    fn a_server_check_asks_only_who_the_user_is() {
+        let check = |origin: &str| json!({"action":"check", "server":origin, "token":"fixture"});
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = window(&calls, &Arc::default());
+
+        let scribe = FakeScribe::start(r#"{"authenticated":true,"kind":"machine"}"#);
+        let reply = send(&mut client, check(&scribe.origin));
+        assert_eq!(reply, json!({"origin":scribe.origin}));
+        let received = scribe.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].line, "GET /api/auth/me HTTP/1.1");
+        assert!(received[0].body.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no audio is fetched");
+
+        for (answer, message) in [
+            (
+                r#"{"authenticated":false}"#,
+                "Scribe denied access. Check the token.",
+            ),
+            ("<html>Another site</html>", BAD_REPLY),
+        ] {
+            let other = FakeScribe::start(answer);
+            assert_eq!(send(&mut client, check(&other.origin))["error"], message);
+        }
+
+        // A private session does not even ask.
+        let mut private = check(&scribe.origin);
+        private["private"] = json!(true);
+        drop(received);
+        assert_eq!(send(&mut client, private)["error"], PROTECTED);
+        assert_eq!(scribe.requests(), 1);
+    }
+
+    #[test]
     fn the_request_reaches_scribe_with_the_video_audio_and_title() {
         let scribe = FakeScribe::start(r#"{"job_id":5,"status":"queued"}"#);
         let calls = Arc::new(AtomicUsize::new(0));

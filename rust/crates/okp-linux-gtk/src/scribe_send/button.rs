@@ -70,8 +70,7 @@ pub(crate) fn connect_scribe_button(
     parent: &gtk::ApplicationWindow,
     state: &Rc<RefCell<PlayerState>>,
     toast: &Rc<StatusToast>,
-    chrome: &Rc<ChromeVisibility>,
-) {
+) -> gtk::Popover {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 7);
     let spinner = gtk::Spinner::new();
     let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -90,7 +89,6 @@ pub(crate) fn connect_scribe_button(
     popover.set_has_arrow(false);
     popover.set_position(gtk::PositionType::Bottom);
     popover.set_parent(button);
-    connect_popover_chrome_pin(&popover, Rc::clone(chrome));
     let orphan = popover.clone();
     button.connect_destroy(move |_| orphan.unparent());
 
@@ -99,7 +97,7 @@ pub(crate) fn connect_scribe_button(
         spinner,
         dot,
         label,
-        popover,
+        popover: popover.clone(),
         parent: parent.clone(),
         state: Rc::downgrade(state),
         toast: Rc::clone(toast),
@@ -120,6 +118,7 @@ pub(crate) fn connect_scribe_button(
         view.refresh();
         glib::ControlFlow::Continue
     });
+    popover
 }
 
 impl ScribeButton {

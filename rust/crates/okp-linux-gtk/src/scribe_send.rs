@@ -1024,6 +1024,96 @@ mod tests {
         });
     }
 
+    fn labels(widget: &gtk::Widget) -> Vec<String> {
+        let mut found = Vec::new();
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            found.push(label.text().to_string());
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            found.extend(labels(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_button_over_the_video_sends_cancels_and_offers_the_transcript() {
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let button = gtk::Button::new();
+            parent.set_child(Some(&button));
+            parent.present();
+            let popover =
+                connect_scribe_button(&button, &parent, &state, &Rc::new(StatusToast::new()));
+            let says = |text: &str| labels(button.upcast_ref()).contains(&text.to_owned());
+            let offers = |text: &str| labels(popover.upcast_ref()).contains(&text.to_owned());
+            assert!(button.is_visible() && says("Transcribe"));
+
+            let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&fetches);
+            let dialog = open_window(
+                &parent,
+                &state,
+                "https://scribe.invalid",
+                Box::new(move |_, _, cancel| {
+                    seen.fetch_add(1, Ordering::AcqRel);
+                    while !cancel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(CANCELED)
+                }),
+            );
+            dialog.send.emit_clicked();
+            dialog.window.close();
+            // One press after a cancel sends the same video again, without a window.
+            for attempt in 1..=2 {
+                run_until(|| fetches.load(Ordering::Acquire) == attempt && says("Sending…"));
+                if !popover.is_visible() {
+                    button.emit_clicked();
+                }
+                run_until(|| offers("Cancel Sending"));
+                dialog.cancel_sending();
+                run_until(|| !dialog.sending.get() && says("Transcribe"));
+                run_until(|| !popover.is_visible());
+                if attempt == 1 {
+                    button.emit_clicked();
+                    assert!(!dialog.window.is_visible());
+                }
+            }
+            assert_eq!(state.borrow().scribe_send.dialogs.len(), 1);
+
+            // The job is on the server, then its transcript is ready.
+            dialog.canceled.set(false);
+            dialog.watching.set(true);
+            dialog
+                .link
+                .replace(Some("https://scribe.invalid/#/jobs/5".to_owned()));
+            dialog.open.set_label("Open Job #5");
+            run_until(|| says("Transcribing…"));
+            button.emit_clicked();
+            assert!(offers("Open Job #5") && offers("Open Scribe Queue"));
+            assert!(!offers("Show as Subtitles"));
+            dialog.watching.set(false);
+            dialog.transcript.set(Some(7));
+            run_until(|| says("Transcript ready") && offers("Show as Subtitles"));
+
+            // Asking again shows the finished one; nothing is sent twice.
+            open_scribe_send(&parent, &state, &Rc::new(StatusToast::new()));
+            assert!(dialog.window.is_visible());
+            assert_eq!(state.borrow().scribe_send.dialogs.len(), 1);
+            assert_eq!(fetches.load(Ordering::Acquire), 2);
+
+            state.borrow_mut().current_url = Some("https://example.org/film.mp4".to_owned());
+            run_until(|| !button.is_visible());
+            dialog.window.destroy();
+            parent.close();
+        });
+    }
+
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
     fn quitting_during_the_fetch_leaves_no_audio_or_subtitle_files() {

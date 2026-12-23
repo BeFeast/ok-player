@@ -775,6 +775,61 @@ pub(super) fn grid_columns(width: i32) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "needs a display server"]
+    fn a_card_sends_its_video_to_scribe_without_playing_it() {
+        crate::tests::on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let window = gtk::ApplicationWindow::builder().build();
+            let view = YoutubeView::new(&window, &state, Rc::new(StatusToast::new()));
+            let scribe = |video: &FeedVideo| {
+                let body = column(0);
+                view.card_menu(&body, video, 0);
+                let first = body.first_child().and_downcast::<gtk::Button>().unwrap();
+                assert_eq!(first.label().as_deref(), Some("Send to Scribe…"));
+                first
+            };
+            let video = FeedVideo {
+                video_id: "dQw4w9WgXcQ".to_owned(),
+                title: "A talk".to_owned(),
+                duration_seconds: Some(212),
+                ..FeedVideo::default()
+            };
+            for refused in [
+                FeedVideo {
+                    is_live: true,
+                    ..video.clone()
+                },
+                FeedVideo {
+                    is_members_only: true,
+                    ..video.clone()
+                },
+                FeedVideo {
+                    duration_seconds: None,
+                    ..video.clone()
+                },
+            ] {
+                assert!(!scribe(&refused).is_sensitive());
+            }
+            let asks = || {
+                gtk::Window::list_toplevels().into_iter().any(|window| {
+                    window
+                        .downcast::<gtk::Window>()
+                        .is_ok_and(|window| window.title().as_deref() == Some("Send to Scribe"))
+                })
+            };
+            assert!(!asks());
+            scribe(&video).emit_clicked();
+            assert!(asks(), "the first send asks for the server");
+            assert!(
+                state.borrow().current_url.is_none(),
+                "nothing starts to play"
+            );
+            set_private_session(&mut state.borrow_mut(), true);
+            assert!(!scribe(&video).is_sensitive());
+            window.destroy();
+        });
+    }
+    #[test]
     fn reason_pill_shows_the_rankers_two_leading_explanations() {
         let card = RankedVideo {
             item: FeedVideo::default(),
