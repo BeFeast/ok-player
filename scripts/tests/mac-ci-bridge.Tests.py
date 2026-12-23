@@ -206,6 +206,18 @@ class BridgeOutcomeTests(unittest.TestCase):
         run_bridge(FakeGitHub([("completed", "success")], artifact_zip()), remote=remote)
         self.assertEqual(remote.events[:2], [("delete", REF), ("push", SHA, REF)])
 
+    def test_a_run_started_but_not_yet_seen_is_cancelled_when_the_bridge_is_stopped(self):
+        github, remote = FakeGitHub([("queued", None)], start_after=2), FakeRemote()
+
+        def stopped(_seconds):
+            raise SystemExit(143)
+
+        subject = bridge.Bridge(github, remote, out=lambda line: None, sleep=stopped, clock=Clock())
+        with self.assertRaises(SystemExit):
+            subject.run(SHA, REF, 3600)
+        self.assertEqual(github.cancelled, [100])
+        self.assertIsNone(remote.sha_of(REF))
+
     def test_branch_moved_by_a_newer_push_is_left_alone(self):
         remote = FakeRemote()
 

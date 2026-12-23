@@ -478,7 +478,7 @@ class Bridge:
     def run(self, sha, ref, timeout_seconds, download_dir=None, *,
             max_timeout_seconds=None, stall_timeout_seconds=None):
         """Build `sha` through the bridge branch `ref`; return (passed, report lines)."""
-        run_id, finished, report = None, False, [f"### macOS build of {sha}"]
+        run_id, known, finished, report = None, None, False, [f"### macOS build of {sha}"]
         self._status(sha, "pending", "Waiting for the GitHub-hosted macOS build")
         try:
             known = {run["id"] for run in self.github.runs(ref, sha)}
@@ -557,6 +557,8 @@ class Bridge:
         finally:
             if run_id is not None and not finished:
                 self._cancel(run_id)
+            elif run_id is None and known is not None:
+                self._cancel_unseen(ref, sha, known)
             try:
                 if self.remote.delete_if_at(ref, sha):
                     self.out(f"Deleted the bridge branch {ref}.")
@@ -575,6 +577,18 @@ class Bridge:
             self.out(f"Cancelled GitHub run {run_id}.")
         except BridgeError as error:
             self.out(f"warning: could not cancel GitHub run {run_id}: {error}")
+
+    def _cancel_unseen(self, ref, sha, known):
+        """Cancel a run our push started when the bridge stops before it learns the run's id.
+
+        A later push may use a branch with another base, so GitHub would not cancel it.
+        """
+        try:
+            for run in self.github.runs(ref, sha):
+                if run["id"] not in known and run.get("status") != "completed":
+                    self._cancel(run["id"])
+        except BridgeError as error:
+            self.out(f"warning: could not look for a started run: {error}")
 
     def _rerun_failed(self, run):
         """Have GitHub run the failed jobs again; the new attempt, or None if none started."""
