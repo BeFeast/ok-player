@@ -324,7 +324,16 @@ public class AppearancePalettesTests : IDisposable
         Assert.Equal(expected.Accent, brushes["AccentFillColorDefaultBrush"]);
         Assert.Equal(expected.Accent, brushes["TextControlBorderBrushFocused"]);
         Assert.Equal(expected.Accent, brushes["AccentFillColorSelectedTextBackgroundBrush"]);
+        Assert.Equal(expected.Accent, brushes["ToggleSwitchFillOn"]);
+        Assert.Equal(expected.Accent, brushes["CheckBoxCheckBackgroundFillChecked"]);
+        Assert.Equal(expected.Accent, brushes["RadioButtonOuterEllipseCheckedStroke"]);
+        Assert.Equal(expected.Accent, brushes["AccentButtonBackground"]);
+        Assert.Equal(expected.Accent, brushes["SelectorBarItemSelectedPillFillBrush"]);
         Assert.Equal(expected.OnAccent, brushes["TextOnAccentFillColorPrimaryBrush"]);
+        Assert.Equal(expected.OnAccent, brushes["ToggleSwitchKnobFillOn"]);
+        Assert.Equal(expected.OnAccent, brushes["CheckBoxCheckGlyphForegroundChecked"]);
+        Assert.Equal(expected.OnAccent, brushes["RadioButtonCheckGlyphFill"]);
+        Assert.Equal(expected.OnAccent, brushes["AccentButtonForeground"]);
         Assert.Equal(expected.Link, brushes["AccentTextFillColorPrimaryBrush"]);
         Assert.Equal(expected.Accent.WithAlpha(0xE6), brushes["AccentFillColorSecondaryBrush"]);
         Assert.Equal(expected.Accent.WithAlpha(0xCC), brushes["AccentFillColorTertiaryBrush"]);
