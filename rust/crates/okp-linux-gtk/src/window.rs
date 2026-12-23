@@ -644,8 +644,10 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     // the non-modal error card captures input; paused/loading leave the canvas usable.
     overlay.add_overlay(media_state_overlay.widget());
     overlay.add_overlay(window_chrome.widget());
+    controls.jump_ahead.stand_clear_of(&xray_overlay.revealer);
     overlay.add_overlay(&xray_overlay.revealer);
     overlay.add_overlay(chrome.widget());
+    overlay.add_overlay(controls.jump_ahead.widget());
     overlay.add_overlay(&controls.up_next_revealer);
     attach_seek_preview(&overlay, &controls);
     controls
