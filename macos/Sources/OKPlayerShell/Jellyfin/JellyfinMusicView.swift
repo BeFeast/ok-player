@@ -143,6 +143,7 @@ private struct MusicGrid: View {
                 }
             }
             .scrollPosition(id: $page.anchor, anchor: .top)
+            .restoresTop(of: page.anchor, with: proxy)
             .task(id: filtering ? page.nextOffset : nil) {
                 // A filtered page may contain no visible cells to request the next page.
                 if filtering, page.error == nil, page.nextOffset != nil { library.loadMore(page) }

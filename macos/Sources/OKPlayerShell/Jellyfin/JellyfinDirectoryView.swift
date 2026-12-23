@@ -28,6 +28,19 @@ extension JellyfinNode {
     }
 }
 
+extension View {
+    /// Put the saved row exactly at the top when a list is built again, as on Back.
+    /// `scrollPosition` alone can leave that row partly above the edge on some
+    /// macOS versions. A list without a saved row opens as usual.
+    func restoresTop(of anchor: String?, with proxy: ScrollViewProxy) -> some View {
+        onAppear {
+            guard let anchor else { return }
+            // The rows have their final places only after the first layout.
+            DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .top) }
+        }
+    }
+}
+
 /// Camera timestamps describe the clock printed in the filename, not an instant
 /// in the viewer's time zone. Only format complete, valid camera names.
 struct DirectoryCaption {
@@ -159,6 +172,8 @@ struct JellyfinDirectoryView: View {
                         .padding(.bottom, playingInCorner ? min(180, width * 0.36 * 9 / 16) + 56 : 20)
                 }
                 .scrollPosition(id: term.isEmpty ? $page.anchor : $page.filteredAnchor, anchor: .top)
+                .restoresTop(of: term.isEmpty ? page.anchor : page.filteredAnchor, with: proxy)
+                .historyBounds("directory.list")
                 .onChange(of: term.isEmpty) { _, restored in
                     if restored, let anchor = page.anchor {
                         proxy.scrollTo(anchor, anchor: .top)

@@ -35,6 +35,12 @@ impl ScribeRoute {
         route.server.starts_with("https://").then_some(route)
     }
 
+    /// The server let this private network in before, so it needs no token now.
+    #[must_use]
+    pub fn trusts_this_network(&self) -> bool {
+        self.ip.parse().is_ok_and(|ip: Ipv4Addr| ip.is_private())
+    }
+
     /// Remember the server after it accepted an upload.
     pub fn save(&self, directory: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(directory)?;
@@ -56,6 +62,19 @@ impl ScribeRoute {
             None => self.ip.parse().ok().filter(Ipv4Addr::is_private),
         }
     }
+}
+
+/// Whether the server name leads anywhere. Blocking: it asks the system resolver.
+#[must_use]
+pub fn server_is_known(server: &str) -> bool {
+    server.parse::<Uri>().is_ok_and(|uri| {
+        let port = uri.port_u16().unwrap_or(443);
+        uri.host().is_some_and(|host| {
+            (host, port)
+                .to_socket_addrs()
+                .is_ok_and(|mut addresses| addresses.next().is_some())
+        })
+    })
 }
 
 fn private_address(addresses: impl Iterator<Item = IpAddr>) -> Option<Ipv4Addr> {
