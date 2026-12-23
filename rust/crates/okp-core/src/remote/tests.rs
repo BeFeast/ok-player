@@ -1,0 +1,1262 @@
+//! The real server over loopback, with the media clients' own loopback fixtures.
+use super::*;
+use crate::jellyfin::tests::serve_with_hook;
+use crate::youtube_browse::YoutubeBrowseClient;
+use crate::youtube_browse::tests as youtube;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const CLIENT: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01";
+const OTHER: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c02";
+
+#[derive(Default)]
+struct Shell {
+    state: Mutex<HostState>,
+    commands: Mutex<Vec<Command>>,
+    plays: Mutex<Vec<PlayRequest>>,
+    prompts: Mutex<Vec<PairingPrompt>>,
+    hidden: Mutex<Vec<String>>,
+    private: AtomicBool,
+    jellyfin: Mutex<Option<Arc<Mutex<Jellyfin>>>>,
+    youtube: Mutex<YoutubeAccount>,
+}
+
+impl RemoteHost for Shell {
+    fn player(&self) -> PlayerInfo {
+        PlayerInfo {
+            name: "Desk".into(),
+            platform: "linux".into(),
+            version: "1.2.3".into(),
+        }
+    }
+    fn addresses(&self) -> Vec<Ipv4Addr> {
+        ["127.0.0.1", "192.168.7.9", "100.64.0.10", "203.0.113.5"]
+            .map(|address| address.parse().unwrap())
+            .to_vec()
+    }
+    fn private_session(&self) -> bool {
+        self.private.load(Ordering::Acquire)
+    }
+    fn state(&self) -> HostState {
+        self.state.lock().unwrap().clone()
+    }
+    fn command(&self, command: Command) {
+        self.commands.lock().unwrap().push(command);
+        let mut state = self.state.lock().unwrap();
+        match command {
+            Command::Pause => state.status = PlaybackStatus::Paused,
+            Command::Play => state.status = PlaybackStatus::Playing,
+            Command::Seek(seconds) => state.position = seconds,
+            Command::Volume(level) => state.volume = level,
+            Command::Mute(muted) => state.muted = muted,
+            _ => {}
+        }
+    }
+    fn play(&self, request: PlayRequest) {
+        self.plays.lock().unwrap().push(request);
+    }
+    fn show_pairing(&self, prompt: PairingPrompt) {
+        self.prompts.lock().unwrap().push(prompt);
+    }
+    fn hide_pairing(&self, pairing_id: &str) {
+        self.hidden.lock().unwrap().push(pairing_id.to_owned());
+    }
+    fn jellyfin(&self) -> Option<Arc<Mutex<Jellyfin>>> {
+        self.jellyfin.lock().unwrap().clone()
+    }
+    fn youtube_account(&self) -> YoutubeAccount {
+        self.youtube.lock().unwrap().clone()
+    }
+}
+
+struct Player {
+    shell: Arc<Shell>,
+    profile: Arc<RemoteProfile>,
+    server: RemoteServer,
+    seconds: Arc<AtomicU64>,
+    _directory: tempfile::TempDir,
+}
+
+struct Answer {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+    fn code(&self) -> String {
+        self.json()["error"]["code"].as_str().unwrap().to_owned()
+    }
+}
+
+fn exchange(port: u16, request: &[u8]) -> Option<Answer> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let _ = stream.write_all(request);
+    let mut bytes = Vec::new();
+    let _ = stream.read_to_end(&mut bytes);
+    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8(bytes[..end].to_vec()).unwrap();
+    Some(Answer {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        head,
+        body: bytes[end + 4..].to_vec(),
+    })
+}
+
+impl Player {
+    fn start() -> Self {
+        Self::with(YoutubeBrowseClient::default())
+    }
+
+    fn with(youtube: YoutubeBrowseClient) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Arc::new(RemoteProfile::open(directory.path()).unwrap());
+        let shell = Arc::new(Shell::default());
+        let seconds = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&seconds);
+        let server = RemoteServer::start(
+            Arc::clone(&shell) as Arc<dyn RemoteHost>,
+            Arc::clone(&profile),
+            RemoteOptions {
+                address: Ipv4Addr::LOCALHOST,
+                port: 0,
+                youtube,
+                clock: Arc::new(move || Duration::from_secs(clock.load(Ordering::Acquire))),
+            },
+        )
+        .unwrap();
+        Self {
+            shell,
+            profile,
+            server,
+            seconds,
+            _directory: directory,
+        }
+    }
+
+    fn at(&self, seconds: u64) {
+        self.seconds.store(seconds, Ordering::Release);
+    }
+
+    fn get(&self, target: &str, token: &str) -> Answer {
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: okplayer.local\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        exchange(self.server.port(), request.as_bytes()).unwrap()
+    }
+
+    fn post(&self, target: &str, token: &str, body: &Value) -> Answer {
+        let body = body.to_string();
+        let request = format!(
+            "POST {target} HTTP/1.1\r\nHost: okplayer.local\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        exchange(self.server.port(), request.as_bytes()).unwrap()
+    }
+
+    fn ask(&self, client: &str) -> Answer {
+        self.post(
+            "/v1/pair",
+            "",
+            &json!({"client_id":client,"client_name":" My\u{202e}\n phone ","method":"code"}),
+        )
+    }
+
+    fn confirm(&self, code: &str) -> Answer {
+        let id = self
+            .shell
+            .prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .pairing_id
+            .clone();
+        self.post(
+            "/v1/pair/confirm",
+            "",
+            &json!({"pairing_id":id,"code":code}),
+        )
+    }
+
+    fn code(&self) -> String {
+        self.shell
+            .prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .code
+            .clone()
+    }
+
+    fn wrong_code(&self) -> String {
+        let code: u32 = self.code().parse().unwrap();
+        format!("{:06}", (code + 1) % 1_000_000)
+    }
+
+    fn pair(&self, client: &str) -> String {
+        assert_eq!(self.ask(client).status, 202);
+        let reply = self.confirm(&self.code());
+        assert_eq!(reply.status, 200);
+        reply.json()["token"].as_str().unwrap().to_owned()
+    }
+}
+
+#[test]
+fn every_check_of_the_contract_refuses_with_its_own_code() {
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    let port = player.server.port();
+    let refused = |request: String| {
+        let answer = exchange(port, request.as_bytes()).unwrap();
+        (answer.status, answer.code())
+    };
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    for (request, status, code) in [
+        (
+            format!("GET /v1/state HTTP/1.1\r\nHost: okplayer.local\r\nOrigin: null\r\n{auth}\r\n"),
+            403,
+            "origin",
+        ),
+        (
+            "GET /v1/info HTTP/1.1\r\nHost: okplayer.local\r\nOrigin: http://192.168.1.1\r\n\r\n"
+                .into(),
+            403,
+            "origin",
+        ),
+        (
+            format!("GET /v1/state HTTP/1.1\r\nHost: player.example.com\r\n{auth}\r\n"),
+            403,
+            "host",
+        ),
+        (format!("GET /v1/state HTTP/1.1\r\n{auth}\r\n"), 403, "host"),
+        (
+            format!(
+                "POST /v1/command HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+            415,
+            "content_type",
+        ),
+        (
+            format!(
+                "POST /v1/command HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Length: 2\r\n\r\n{{}}"
+            ),
+            415,
+            "content_type",
+        ),
+        (
+            "GET /v1/state HTTP/1.1\r\nHost: localhost\r\n\r\n".into(),
+            401,
+            "unpaired",
+        ),
+        (
+            "GET /v1/nothing HTTP/1.1\r\nHost: localhost\r\n\r\n".into(),
+            401,
+            "unpaired",
+        ),
+        (
+            "GET /v1/browse HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer nope\r\n\r\n"
+                .into(),
+            401,
+            "unpaired",
+        ),
+        (
+            format!(
+                "POST /v1/command HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+            411,
+            "length_required",
+        ),
+        (
+            format!(
+                "POST /v1/command HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\n\r\n"
+            ),
+            411,
+            "length_required",
+        ),
+        (
+            format!(
+                "POST /v1/command HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: 65536\r\n\r\n"
+            ),
+            413,
+            "too_large",
+        ),
+        (
+            format!(
+                "GET /v1/state HTTP/1.1\r\nHost: localhost\r\nX: {}\r\n\r\n",
+                "a".repeat(70_000)
+            ),
+            413,
+            "too_large",
+        ),
+        (
+            format!("GET /v1/state HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n{auth}\r\n"),
+            400,
+            "bad_request",
+        ),
+        ("nonsense\r\n\r\n".into(), 400, "bad_request"),
+        (
+            format!("GET /v1/command HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n"),
+            405,
+            "method",
+        ),
+        (
+            format!("GET /v1/nothing HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n"),
+            404,
+            "not_found",
+        ),
+    ] {
+        assert_eq!(refused(request), (status, code.to_owned()));
+    }
+    let fine = player.get("/v1/state", &token);
+    assert_eq!(fine.status, 200);
+    assert!(!fine.head.to_ascii_lowercase().contains("access-control"));
+}
+
+#[test]
+fn pairing_gives_one_phone_a_token_that_removal_takes_back() {
+    let player = Player::start();
+    let public = player.get("/v1/info", "").json();
+    assert_eq!(public["paired"], false);
+    assert!(public.get("addresses").is_none());
+
+    let asked = player.ask(CLIENT);
+    assert_eq!(
+        (asked.status, asked.json()["expires_in"].clone()),
+        (202, json!(60))
+    );
+    let prompt = player.shell.prompts.lock().unwrap()[0].clone();
+    assert_eq!(prompt.client_name, "My phone");
+    assert!(!asked.json().to_string().contains(&prompt.code));
+
+    let wrong = player.confirm(&player.wrong_code());
+    assert_eq!((wrong.status, wrong.code()), (403, "wrong_code".into()));
+    assert_eq!(wrong.json()["error"]["attempts_left"], 4);
+    let confirmed = player.confirm(&prompt.code).json();
+    let token = confirmed["token"].as_str().unwrap();
+    assert_eq!(confirmed["player"]["paired"], true);
+    assert_eq!(*player.shell.hidden.lock().unwrap(), [prompt.pairing_id]);
+    assert_eq!(player.confirm(&prompt.code).status, 410);
+
+    let info = player.get("/v1/info", token).json();
+    let port = player.server.port();
+    assert_eq!(
+        info["addresses"],
+        json!([{"host":"192.168.7.9","port":port,"kind":"lan"},
+               {"host":"100.64.0.10","port":port,"kind":"overlay"}])
+    );
+    assert_eq!(info["id"], player.profile.player_id());
+    assert_eq!(player.get("/v1/state", token).status, 200);
+    assert!(player.profile.remove(CLIENT).unwrap());
+    assert_eq!(player.get("/v1/state", token).code(), "unpaired");
+}
+
+#[test]
+fn a_signed_request_proves_the_phone_without_its_token() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::Digest;
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    player.at(500);
+    let info = player.get("/v1/info", "").json();
+    assert_eq!(info["session"]["now"], 500);
+    let sign = |token: &str, nonce: &str, at: u64, method: &str, target: &str, body: &str| {
+        let text = format!(
+            "okplayer-1\n{}\n{}\n{at}\n{nonce}\n{method}\n{target}\n{}",
+            info["id"].as_str().unwrap(),
+            info["session"]["id"].as_str().unwrap(),
+            crate::sha256sums::sha256_hex(body.as_bytes()),
+        );
+        let mac = signed::hmac(&sha2::Sha256::digest(token.as_bytes()), text.as_bytes());
+        format!(
+            "OKPlayer {CLIENT}.{}.{at}.{nonce}.{}",
+            info["session"]["id"].as_str().unwrap(),
+            URL_SAFE_NO_PAD.encode(mac)
+        )
+    };
+    let send = |header: &str, method: &str, target: &str, body: &str| {
+        let kind = if method == "POST" {
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            )
+        } else {
+            String::new()
+        };
+        let request = format!(
+            "{method} {target} HTTP/1.1\r\nHost: okplayer.local\r\nAuthorization: {header}\r\n{kind}\r\n{body}"
+        );
+        let answer = exchange(player.server.port(), request.as_bytes()).unwrap();
+        let code = answer.json()["error"]["code"].clone();
+        (answer.status, code)
+    };
+    let fine = (200, Value::Null);
+    let refused = |code: &str| (401, json!(code));
+
+    let state = sign(&token, "nonce-nonce-0001", 500, "GET", "/v1/state", "");
+    assert_eq!(send(&state, "GET", "/v1/state", ""), fine);
+    // Whoever recorded it can neither repeat it nor use it for anything else.
+    assert_eq!(send(&state, "GET", "/v1/state", ""), refused("stale"));
+    assert_eq!(send(&state, "GET", "/v1/browse", ""), refused("unpaired"));
+    let quiet = r#"{"id":"a","action":"volume","value":5}"#;
+    let loud = r#"{"id":"a","action":"volume","value":9}"#;
+    let command = sign(
+        &token,
+        "nonce-nonce-0002",
+        500,
+        "POST",
+        "/v1/command",
+        quiet,
+    );
+    assert_eq!(
+        send(&command, "POST", "/v1/command", loud),
+        refused("unpaired")
+    );
+    assert_eq!(send(&command, "POST", "/v1/command", quiet), fine);
+    let old = sign(&token, "nonce-nonce-0003", 469, "GET", "/v1/state", "");
+    assert_eq!(send(&old, "GET", "/v1/state", ""), refused("stale"));
+    let foreign = sign("guess", "nonce-nonce-0004", 500, "GET", "/v1/state", "");
+    assert_eq!(send(&foreign, "GET", "/v1/state", ""), refused("unpaired"));
+    // A removed phone is out, whatever it signs.
+    assert!(player.profile.remove(CLIENT).unwrap());
+    let late = sign(&token, "nonce-nonce-0005", 500, "GET", "/v1/state", "");
+    assert_eq!(send(&late, "GET", "/v1/state", ""), refused("unpaired"));
+}
+
+#[test]
+fn pairing_expires_runs_out_of_attempts_and_locks() {
+    let player = Player::start();
+    // Expired.
+    player.ask(CLIENT);
+    assert_eq!(player.ask(OTHER).code(), "pairing_busy");
+    player.at(60);
+    assert_eq!(player.confirm(&player.code()).code(), "pairing_expired");
+    // Five wrong codes, and then the right one is too late.
+    assert_eq!(player.ask(OTHER).status, 202);
+    for left in (0..5).rev() {
+        let reply = player.confirm(&player.wrong_code());
+        assert_eq!(reply.json()["error"]["attempts_left"], left);
+    }
+    assert_eq!(player.confirm(&player.code()).code(), "pairing_expired");
+    // Cancelled on the player: the third that nobody confirmed.
+    assert_eq!(player.ask(CLIENT).status, 202);
+    let id = player.shell.prompts.lock().unwrap()[2].pairing_id.clone();
+    player.server.cancel_pairing(&id);
+    let locked = player.ask(CLIENT);
+    assert_eq!(
+        (locked.status, locked.code()),
+        (429, "pairing_locked".into())
+    );
+    assert_eq!(locked.json()["error"]["retry_after"], 60);
+    player.at(120);
+    player.pair(CLIENT);
+}
+
+#[test]
+fn a_phone_can_take_back_its_request_and_its_pairing() {
+    let player = Player::start();
+    let first = player.ask(CLIENT).json();
+    let cancel = json!({"pairing_id":first["pairing_id"]});
+    let cancelled = player.post("/v1/pair/cancel", "", &cancel);
+    assert_eq!((cancelled.status, cancelled.json()), (200, json!({})));
+    assert_eq!(player.shell.hidden.lock().unwrap().len(), 1);
+    assert_eq!(player.confirm(&player.code()).code(), "pairing_expired");
+    // Another phone does not wait, and repeating the request changes nothing.
+    let other = player.ask(OTHER).json();
+    assert_eq!(player.post("/v1/pair/cancel", "", &cancel).status, 200);
+    player.post(
+        "/v1/pair/cancel",
+        "",
+        &json!({"pairing_id":other["pairing_id"]}),
+    );
+    // Two cancelled ones count: the third locks.
+    player.ask(CLIENT);
+    player.at(60);
+    assert_eq!(player.ask(CLIENT).code(), "pairing_locked");
+
+    player.at(120);
+    let token = player.pair(CLIENT);
+    let kept = player.pair(OTHER);
+    assert_eq!(player.post("/v1/unpair", "", &json!({})).status, 401);
+    assert_eq!(player.post("/v1/unpair", &token, &json!({})).status, 200);
+    assert_eq!(player.get("/v1/state", &token).status, 401);
+    let info = player.get("/v1/info", &token);
+    assert_eq!((info.status, &info.json()["paired"]), (200, &json!(false)));
+    assert!(info.json().get("addresses").is_none());
+    assert_eq!(player.get("/v1/state", &kept).status, 200);
+}
+
+#[test]
+fn a_command_runs_once_and_the_reply_already_shows_it() {
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    *player.shell.state.lock().unwrap() = HostState {
+        status: PlaybackStatus::Playing,
+        title: Some("okpjellyfin://secret/stream".into()),
+        media: Some("https://user:secret@example.com/a.mkv".into()),
+        position: 10.0,
+        duration: Some(100.0),
+        volume: 80.0,
+        can_seek: true,
+        ..HostState::default()
+    };
+    let first = player.get("/v1/state", &token).json();
+    assert_eq!(first["item"]["title"], "Network stream");
+    assert!(!first.to_string().contains("secret"));
+    // A stream without a name goes by the end of its link in the player.
+    for (link, title, shown) in [
+        (
+            "https://example.com/live?token=secret",
+            "live?token=secret",
+            "Network stream",
+        ),
+        (
+            "https://example.com/live?secret",
+            "live?secret",
+            "Network stream",
+        ),
+        (
+            "https://example.com/live?token=secret",
+            "Where are we?",
+            "Where are we?",
+        ),
+    ] {
+        {
+            let mut state = player.shell.state.lock().unwrap();
+            state.media = Some(link.into());
+            state.title = Some(title.into());
+        }
+        let state = player.get("/v1/state", &token).json();
+        assert_eq!(state["item"]["title"], shown);
+    }
+    let send = |id: &str, action: &str, value: Value| {
+        player.post(
+            "/v1/command",
+            &token,
+            &json!({"id":id,"action":action,"value":value}),
+        )
+    };
+    let paused = send("one", "pause", Value::Null).json();
+    assert_eq!(paused["status"], "paused");
+    assert!(paused["revision"].as_u64() > first["revision"].as_u64());
+    let again = send("one", "pause", Value::Null);
+    assert_eq!((again.status, again.json()), (200, paused.clone()));
+    assert_eq!(send("two", "seek", json!(63.5)).json()["position"], 63.5);
+    assert_eq!(send("three", "volume", json!(30)).json()["volume"], 30);
+    assert_eq!(send("four", "mute", json!(true)).json()["muted"], true);
+    assert_eq!(
+        *player.shell.commands.lock().unwrap(),
+        [
+            Command::Pause,
+            Command::Seek(63.5),
+            Command::Volume(30.0),
+            Command::Mute(true)
+        ]
+    );
+    for (action, value) in [
+        ("volume", json!(101)),
+        ("volume", Value::Null),
+        ("seek", json!(-1)),
+        ("mute", json!("yes")),
+        ("explode", Value::Null),
+    ] {
+        assert_eq!(send("bad", action, value).status, 400, "{action}");
+    }
+    // The clock of the film alone is not a change.
+    let before = player.get("/v1/state", &token).json();
+    player.shell.state.lock().unwrap().position = 64.0;
+    let after = player.get("/v1/state", &token).json();
+    assert_eq!(after["revision"], before["revision"]);
+    assert_eq!(after["position"], 64.0);
+}
+
+#[test]
+fn a_private_session_answers_nobody_and_closing_cuts_everyone() {
+    let mut player = Player::start();
+    let port = player.server.port();
+    let info = b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    player.shell.private.store(true, Ordering::Release);
+    assert!(exchange(port, info).is_none());
+    player.shell.private.store(false, Ordering::Release);
+    assert_eq!(exchange(port, info).unwrap().status, 200);
+
+    player.ask(CLIENT);
+    let mut silent = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    silent.write_all(b"GET /v1").unwrap();
+    // Wait until the silent one is being served, or closing proves nothing.
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    player.server.close();
+    assert_eq!(player.shell.hidden.lock().unwrap().len(), 1);
+    assert_eq!(silent.read(&mut [0; 8]).unwrap_or(0), 0);
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    drop(player);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn silent_connections_cannot_take_unlimited_places() {
+    let player = Player::start();
+    let port = player.server.port();
+    let held: Vec<_> = (0..4)
+        .map(|_| {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream.write_all(b"G").unwrap();
+            stream
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(player.get("/v1/info", "").code(), "busy");
+    for stream in held {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while player.get("/v1/info", "").status != 200 {
+        assert!(Instant::now() < end, "places were not given back");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_taken_port_falls_back_to_a_free_one() {
+    let first = Player::start();
+    let directory = tempfile::tempdir().unwrap();
+    let second = RemoteServer::start(
+        Arc::new(Shell::default()),
+        Arc::new(RemoteProfile::open(directory.path()).unwrap()),
+        RemoteOptions {
+            address: Ipv4Addr::LOCALHOST,
+            port: first.server.port(),
+            ..RemoteOptions::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(second.port(), first.server.port());
+    let info = b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert_eq!(exchange(second.port(), info).unwrap().status, 200);
+}
+
+#[test]
+fn the_cover_of_what_plays_arrives_as_a_small_jpeg_without_its_path() {
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    let directory = tempfile::tempdir().unwrap();
+    let cover = directory.path().join("cover.png");
+    image::RgbImage::new(1200, 900).save(&cover).unwrap();
+    *player.shell.state.lock().unwrap() = HostState {
+        status: PlaybackStatus::Playing,
+        title: Some("Film".into()),
+        artwork: Some(cover),
+        ..HostState::default()
+    };
+    let link = player.get("/v1/state", &token).json()["item"]["artwork"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!link.contains("cover"));
+    let picture = player.get(&link, &token);
+    assert!(picture.head.contains("Content-Type: image/jpeg"));
+    let decoded =
+        image::load_from_memory_with_format(&picture.body, image::ImageFormat::Jpeg).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (640, 480));
+    // Another file is not reachable by any id once it no longer plays.
+    player.shell.state.lock().unwrap().artwork = None;
+    assert_eq!(player.get(&link, &token).status, 404);
+}
+
+// ---- Jellyfin --------------------------------------------------------------
+
+fn hex(n: u128) -> String {
+    format!("{n:032x}")
+}
+
+fn page(rows: Vec<Value>, total: usize) -> (u16, Vec<u8>, &'static str) {
+    let page = json!({"Items":rows,"TotalRecordCount":total});
+    (200, page.to_string().into_bytes(), "")
+}
+
+fn root(n: u128, name: &str, collection: &str) -> Value {
+    json!({"Id":hex(n),"Name":name,"Type":"CollectionFolder","CollectionType":collection})
+}
+
+fn row(parent: u128, n: u128, name: &str, kind: &str) -> Value {
+    json!({"Id":hex(n),"ParentId":hex(parent),"Name":name,"Type":kind,"RunTimeTicks":60_000_000_000_u64})
+}
+
+type Replies = Vec<(u16, Vec<u8>, &'static str)>;
+type Calls = std::thread::JoinHandle<Vec<crate::jellyfin::tests::Request>>;
+
+/// A signed-in client under a policy, as the shell leaves it.
+fn library(hidden: &[u128], roots: Vec<Value>, replies: Replies) -> (Arc<Mutex<Jellyfin>>, Calls) {
+    library_with(hidden, roots, replies, &Value::Null)
+}
+
+/// The same with the directories of the player's own history.
+fn library_with(
+    hidden: &[u128],
+    roots: Vec<Value>,
+    replies: Replies,
+    viewing: &Value,
+) -> (Arc<Mutex<Jellyfin>>, Calls) {
+    let login = json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(21)},
+        "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"});
+    let count = roots.len();
+    let mut all = vec![
+        (200, login.to_string().into_bytes(), ""),
+        page(roots, count),
+    ];
+    all.extend(replies);
+    let (address, calls) = serve_with_hook(all, |_| {});
+    let mut client = Jellyfin::default();
+    window(
+        &mut client,
+        json!({"action":"login","server":address,"username":"a","password":"b"}),
+    );
+    let hidden: Vec<_> = hidden.iter().copied().map(hex).collect();
+    let mut policy = json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":hidden});
+    if !viewing.is_null() {
+        policy["viewing"] = viewing.clone();
+        policy["private_session"] = false.into();
+    }
+    window(&mut client, policy);
+    (Arc::new(Mutex::new(client)), calls)
+}
+
+fn window(client: &mut Jellyfin, request: Value) -> Value {
+    client.request(request.to_string().as_bytes())
+}
+
+fn titles(page: &Value) -> Vec<&str> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["title"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn without_a_sign_in_every_library_folder_is_there_and_says_what_to_do() {
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    let top = player.get("/v1/browse", &token).json();
+    let items = top["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    for signed_out in [None, Some(Arc::default())] {
+        *player.shell.jellyfin.lock().unwrap() = signed_out;
+        for item in items {
+            let node = item["id"].as_str().unwrap();
+            let answer = player.get(&format!("/v1/browse?node={node}"), &token);
+            assert_eq!((answer.status, answer.code()), (503, "unavailable".into()));
+            let message = answer.json()["error"]["message"].to_string();
+            assert!(message.contains("Sign in to"), "{message}");
+        }
+    }
+    let unknown = player.get("/v1/browse?node=jellyfin.other", &token);
+    assert_eq!(unknown.code(), "not_found");
+}
+
+#[test]
+fn shows_lead_through_seasons_to_an_episode_that_plays_once() {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::new(9, 16))
+        .unwrap();
+    let mut series = row(2, 20, "Space", "Series");
+    series["ImageTags"] = json!({"Primary":"tag"});
+    let mut episode = row(21, 22, "Arrival", "Episode");
+    episode["SeriesName"] = "Space".into();
+    episode["ParentIndexNumber"] = 1.into();
+    episode["IndexNumber"] = 3.into();
+    episode["UserData"] = json!({"PlaybackPositionTicks":15_000_000_000_u64});
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
+        vec![
+            page(vec![series], 1),
+            (200, jpeg.clone(), ""),
+            page(vec![row(20, 21, "Season 1", "Season")], 1),
+            page(vec![episode], 1),
+        ],
+    );
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(Arc::clone(&client));
+    let token = player.pair(CLIENT);
+    let open = |id: &Value| {
+        let answer = player.get(&format!("/v1/browse?node={}", id.as_str().unwrap()), &token);
+        assert_eq!(answer.status, 200);
+        answer.json()
+    };
+
+    let shows = open(&json!("jellyfin.shows"));
+    assert_eq!(
+        (titles(&shows), &shows["layout"]),
+        (vec!["Space"], &json!("posters"))
+    );
+    let cover = shows["items"][0]["artwork"].as_str().unwrap();
+    assert_eq!(player.get(cover, &token).body, jpeg);
+    let seasons = open(&shows["items"][0]["id"]);
+    assert_eq!(
+        (titles(&seasons), &seasons["title"]),
+        (vec!["Season 1"], &json!("Space"))
+    );
+    let episodes = open(&seasons["items"][0]["id"]);
+    let item = &episodes["items"][0];
+    assert_eq!(episodes["layout"], "videos");
+    assert_eq!(item["subtitle"], "S1 E3");
+    assert_eq!(
+        (&item["duration"], &item["progress"]),
+        (&json!(6000.0), &json!(0.25))
+    );
+
+    // The window never listed this episode, so it could not play it before.
+    let play = json!({"id":"tap","item":item["id"],"start":"resume"});
+    let answer = player.post("/v1/play", &token, &play);
+    assert_eq!(answer.status, 202);
+    assert_eq!(answer.json()["status"], "opening");
+    assert_eq!(answer.json()["item"]["title"], "Arrival");
+    assert_eq!(player.post("/v1/play", &token, &play).status, 202);
+    let plays = player.shell.plays.lock().unwrap().clone();
+    assert_eq!(plays.len(), 1);
+    assert!(plays[0].resume);
+    let PlayMedia::Jellyfin { item, position } = &plays[0].media else {
+        panic!("a library item");
+    };
+    assert_eq!((item.as_str(), *position), (hex(22).as_str(), 1500.0));
+    // A shell that keeps typed titles reads the row it was told to play.
+    let chosen = |id: &str| window(&mut client.lock().unwrap(), json!({"action":"row","id":id}));
+    let row = chosen(item);
+    assert_eq!(
+        (&row["items"][0]["title"], &row["items"][0]["series"]),
+        (&json!("Arrival"), &json!("Space"))
+    );
+    assert!(!chosen(&hex(77))["error"].is_null());
+    let details = window(
+        &mut client.lock().unwrap(),
+        json!({"action":"unqueue","id":item}),
+    );
+    assert!(details["error"].is_null());
+
+    // The shell reports that opening failed: nothing plays, so it is the state.
+    player.shell.state.lock().unwrap().failed_play = Some(FailedPlay {
+        id: plays[0].id.clone(),
+        message: "The file is gone.".into(),
+    });
+    let failed = player.get("/v1/state", &token).json();
+    assert_eq!(
+        (&failed["status"], &failed["message"]),
+        (&json!("error"), &json!("The file is gone."))
+    );
+
+    let unknown = json!({"id":"other","item":format!("jellyfin.video.{}", hex(77))});
+    assert_eq!(
+        player.post("/v1/play", &token, &unknown).code(),
+        "not_found"
+    );
+    let lines: Vec<_> = calls
+        .join()
+        .unwrap()
+        .into_iter()
+        .map(|call| call.line)
+        .collect();
+    assert!(lines[2].contains(&format!("parentId={}", hex(2))));
+    assert!(lines[5].contains(&format!("parentId={}", hex(21))));
+}
+
+#[test]
+fn search_finds_a_show_by_its_name_and_opens_it() {
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
+        vec![
+            page(vec![row(2, 20, "Space", "Series")], 1),
+            page(vec![row(1, 11, "Space film", "Movie")], 1),
+            page(vec![row(20, 21, "Season 1", "Season")], 1),
+        ],
+    );
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(client);
+    let token = player.pair(CLIENT);
+    let found = player
+        .get("/v1/search?source=jellyfin&q=space", &token)
+        .json();
+    assert_eq!(titles(&found), ["Space", "Space film"]);
+    let show = &found["items"][0];
+    assert_eq!(
+        (&show["type"], &show["subtitle"], &found["items"][1]["type"]),
+        (&json!("folder"), &json!("TV show"), &json!("video"))
+    );
+    let node = format!("/v1/browse?node={}", show["id"].as_str().unwrap());
+    let seasons = player.get(&node, &token).json();
+    assert_eq!(
+        (titles(&seasons), &seasons["title"]),
+        (vec!["Season 1"], &json!("Space"))
+    );
+    let calls = calls.join().unwrap();
+    for part in [
+        format!("parentId={}", hex(2)),
+        "includeItemTypes=Series".into(),
+        "searchTerm=space".into(),
+    ] {
+        assert!(calls[2].line.contains(&part), "{}", calls[2].line);
+    }
+}
+
+#[test]
+fn search_never_names_a_show_the_policy_cannot_place() {
+    let ancestors = |root: u128, name: &str| {
+        let chain = json!([{"Id":hex(root),"Name":name,"Type":"CollectionFolder"}]);
+        (200, chain.to_string().into_bytes(), "")
+    };
+    let (client, calls) = library(
+        &[9],
+        vec![root(2, "Series", "tvshows"), root(9, "Hidden", "tvshows")],
+        vec![
+            page(
+                vec![
+                    row(2, 20, "Space", "Series"),
+                    row(90, 30, "Space secret", "Series"),
+                ],
+                2,
+            ),
+            ancestors(2, "Series"),
+            ancestors(9, "Hidden"),
+            page(vec![], 0),
+        ],
+    );
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(client);
+    let token = player.pair(CLIENT);
+    let found = player
+        .get("/v1/search?source=jellyfin&q=space", &token)
+        .json();
+    assert_eq!(titles(&found), ["Space"]);
+    // Neither library's id opens the hidden show.
+    for library in [2, 9] {
+        let node = format!(
+            "/v1/browse?node=jellyfin.folder.{}.{}",
+            hex(library),
+            hex(30)
+        );
+        assert_eq!(player.get(&node, &token).status, 404);
+    }
+    // The hidden library itself was never searched.
+    assert_eq!(calls.join().unwrap().len(), 6);
+}
+
+#[test]
+fn a_phone_neither_ends_the_windows_paging_nor_takes_its_rows() {
+    let films = |from: u128, count: u128| -> Vec<Value> {
+        (from..from + count)
+            .map(|n| row(1, n, &format!("Film {n}"), "Movie"))
+            .collect()
+    };
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Films", "movies")],
+        vec![
+            page(films(100, 36), 72),
+            // The phone opens the same library, and repeats a page.
+            page(films(100, 36), 72),
+            page(films(136, 36), 72),
+            page(films(136, 36), 72),
+            // The window goes on where it was.
+            page(films(136, 36), 72),
+            (200, br#"{"MediaSources":[]}"#.to_vec(), ""),
+        ],
+    );
+    let children =
+        |offset: u32| json!({"action":"children","root":hex(1),"parent":hex(1),"offset":offset});
+    assert_eq!(
+        window(&mut client.lock().unwrap(), children(0))["nextOffset"],
+        36
+    );
+
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(Arc::clone(&client));
+    let token = player.pair(CLIENT);
+    // Issue the folder the way a list does, then page through it.
+    let node = format!("/v1/browse?node=jellyfin.folder.{}.{}", hex(1), hex(1));
+    assert_eq!(player.get(&node, &token).json()["next"], "36");
+    for _ in 0..2 {
+        let second = player.get(&format!("{node}&cursor=36"), &token).json();
+        assert_eq!(titles(&second)[0], "Film 136");
+        assert_eq!(second["next"], Value::Null);
+    }
+
+    let mut client = client.lock().unwrap();
+    assert!(window(&mut client, children(36))["entries"].is_array());
+    let played = window(&mut client, json!({"action":"play","id":hex(100)}));
+    // The row is known: the refusal is about the file, not about the request.
+    assert!(played["error"].as_str().unwrap().contains("Direct Play"));
+    drop(client);
+    assert_eq!(calls.join().unwrap().len(), 8);
+}
+
+#[test]
+fn the_players_visibility_policy_hides_the_same_titles_from_a_phone() {
+    let ancestors = |root: u128, name: &str| {
+        let chain = json!([{"Id":hex(root),"Name":name,"Type":"CollectionFolder"}]);
+        (200, chain.to_string().into_bytes(), "")
+    };
+    let (client, calls) = library(
+        &[9],
+        vec![root(1, "Films", "movies"), root(9, "Hidden", "tvshows")],
+        vec![
+            page(
+                vec![row(1, 11, "Open", "Movie"), row(90, 12, "Secret", "Movie")],
+                2,
+            ),
+            ancestors(1, "Films"),
+            ancestors(9, "Hidden"),
+        ],
+    );
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(client);
+    let token = player.pair(CLIENT);
+    assert_eq!(
+        titles(&player.get("/v1/browse?node=jellyfin.movies", &token).json()),
+        ["Open"]
+    );
+    let shows = player.get("/v1/browse?node=jellyfin.shows", &token).json();
+    assert!(titles(&shows).is_empty());
+    let secret = json!({"id":"x","item":format!("jellyfin.video.{}", hex(12))});
+    assert_eq!(player.post("/v1/play", &token, &secret).status, 404);
+    let forged = format!("/v1/browse?node=jellyfin.folder.{}.{}", hex(9), hex(9));
+    assert_eq!(player.get(&forged, &token).status, 404);
+    calls.join().unwrap();
+}
+
+#[test]
+fn what_the_user_took_off_home_is_not_offered_to_the_phone() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut film = row(1, 11, "Watched", "Movie");
+    film["UserData"] = json!({"PlaybackPositionTicks":6_000_000_000_u64,
+        "LastPlayedDate":"2026-12-01T00:00:00Z"});
+    let (client, calls) = library_with(
+        &[],
+        vec![root(1, "Films", "movies")],
+        vec![page(vec![film.clone()], 1), page(vec![film], 1)],
+        &json!({"directory":directory.path(),"data_directory":directory.path()}),
+    );
+    let listed = client.lock().unwrap().remote_continue().unwrap().rows;
+    let mut history = crate::history::History::default();
+    assert!(history.remote_dismissals.set_hidden(
+        listed[0]["remoteID"].as_str().unwrap(),
+        listed[0]["lastPlayed"].as_i64().unwrap(),
+        false,
+        true,
+    ));
+    std::fs::write(
+        directory.path().join("history.json"),
+        serde_json::to_vec(&history).unwrap(),
+    )
+    .unwrap();
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(client);
+    let token = player.pair(CLIENT);
+    let page = player.get("/v1/browse?node=jellyfin.continue", &token);
+    assert_eq!((page.status, titles(&page.json()).len()), (200, 0));
+    calls.join().unwrap();
+}
+
+#[test]
+fn film_libraries_stay_apart_and_the_main_one_leads() {
+    let watched = |parent: u128, n: u128, name: &str, kind: &str, date: &str| {
+        let mut row = row(parent, n, name, kind);
+        row["UserData"] = json!({"PlaybackPositionTicks":6_000_000_000_u64,"LastPlayedDate":date});
+        row
+    };
+    let mut poster = watched(2, 11, "Main film", "Movie", "2026-01-02T00:00:00Z");
+    poster["ImageTags"] = json!({"Primary":"tag"});
+    poster["ProductionYear"] = 2013.into();
+    let (client, calls) = library(
+        &[],
+        vec![
+            root(1, "Lectures", "movies"),
+            root(2, "Movies", "movies"),
+            root(3, "Series", "tvshows"),
+        ],
+        vec![
+            page(vec![poster.clone()], 1),
+            page(vec![row(1, 12, "Lecture", "Movie")], 1),
+            page(vec![poster], 1),
+            page(
+                vec![watched(3, 13, "Newest", "Episode", "2026-01-03T00:00:00Z")],
+                1,
+            ),
+        ],
+    );
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(client);
+    let token = player.pair(CLIENT);
+    let open = |id: &str| player.get(&format!("/v1/browse?node={id}"), &token);
+
+    let top = player.get("/v1/browse", &token).json();
+    let films: Vec<_> = top["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["role"] == "movies")
+        .map(|item| {
+            (
+                item["title"].as_str().unwrap(),
+                item["id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let lectures = format!("jellyfin.movies.{}", hex(1));
+    assert_eq!(
+        films,
+        [
+            ("Movies", "jellyfin.movies"),
+            ("Lectures", lectures.as_str())
+        ]
+    );
+    assert_eq!(titles(&open("jellyfin.movies").json()), ["Main film"]);
+    let other = open(&lectures).json();
+    assert_eq!(
+        (titles(&other), &other["title"]),
+        (vec!["Lecture"], &json!("Lectures"))
+    );
+    // A library of another kind is not opened by a made-up id.
+    let forged = open(&format!("jellyfin.movies.{}", hex(3)));
+    assert_eq!(forged.code(), "not_found");
+    assert_eq!(
+        titles(&open("jellyfin.continue").json()),
+        ["Newest", "Main film"]
+    );
+
+    // The shell names the item behind a location that says nothing.
+    *player.shell.state.lock().unwrap() = HostState {
+        status: PlaybackStatus::Playing,
+        title: Some("Main film".into()),
+        media: Some("okpjellyfin://opaque".into()),
+        item: Some(hex(11)),
+        ..HostState::default()
+    };
+    let playing = player.get("/v1/state", &token).json()["item"].clone();
+    assert_eq!(playing["subtitle"], "2013");
+    assert_eq!(
+        playing["artwork"],
+        format!("/v1/artwork?id=jellyfin.{}", hex(11))
+    );
+
+    let lines: Vec<_> = calls
+        .join()
+        .unwrap()
+        .into_iter()
+        .map(|call| call.line)
+        .collect();
+    for (line, library) in lines[2..].iter().zip([2, 1, 2, 3]) {
+        assert!(
+            line.contains(&format!("parentId={}", hex(library))),
+            "{line}"
+        );
+    }
+    assert!(lines[4].contains("/UserItems/Resume"));
+}
+
+// ---- YouTube ---------------------------------------------------------------
+
+#[test]
+fn subscriptions_use_the_sign_in_and_search_never_does() {
+    let site = youtube::Server::start(vec![
+        youtube::http(200, &[], &youtube::legacy_subscriptions_reply().to_string()),
+        youtube::http(200, &[], &youtube::search_reply().to_string()),
+        youtube::http(200, &[], &youtube::search_reply().to_string()),
+    ]);
+    let player = Player::with(YoutubeBrowseClient::for_loopback_test(
+        site.origin.clone(),
+        youtube::NOW,
+    ));
+    let token = player.pair(CLIENT);
+    *player.shell.youtube.lock().unwrap() = YoutubeAccount::Cookies(youtube::signed_jar());
+    let feed = player
+        .get("/v1/browse?node=youtube.subscriptions", &token)
+        .json();
+    assert_eq!(feed["layout"], "videos");
+    assert_eq!(feed["next"], "4qmFsgLegacyNext");
+    assert!(!titles(&feed).contains(&"Album premiere"));
+    // A cursor the player never gave out does not reach the account.
+    let made_up = "/v1/browse?node=youtube.subscriptions&cursor=4qmFsgMadeUp";
+    assert_eq!(player.get(made_up, &token).code(), "not_found");
+    let item = &feed["items"][0];
+    assert_eq!(item["title"], "Kernel scheduling deep dive");
+    assert_eq!(item["subtitle"], "Dev Channel · 3 days ago");
+    assert_eq!(
+        (&item["duration"], &item["progress"]),
+        (&json!(2467.0), &json!(1.0))
+    );
+
+    let found = player
+        .get("/v1/search?source=youtube&q=home%20lab", &token)
+        .json();
+    let cursor = found["next"].as_str().unwrap();
+    let next = format!("/v1/search?source=youtube&q=home%20lab&cursor={cursor}");
+    assert_eq!(player.get(&next, &token).status, 200);
+
+    let play = json!({"id":"y","item":item["id"],"start":"beginning"});
+    assert_eq!(player.post("/v1/play", &token, &play).status, 202);
+    let request = player.shell.plays.lock().unwrap()[0].clone();
+    assert!(!request.resume);
+    assert_eq!(
+        request.media,
+        PlayMedia::Youtube {
+            url: "https://www.youtube.com/watch?v=vidLegacy01".into()
+        }
+    );
+    // Once the page plays, whoever opened it, the state names it.
+    *player.shell.state.lock().unwrap() = HostState {
+        status: PlaybackStatus::Playing,
+        media: Some("https://youtu.be/vidLegacy01".into()),
+        source: 5,
+        ..HostState::default()
+    };
+    let state = player.get("/v1/state", &token).json();
+    assert_eq!(state["item"]["title"], "Kernel scheduling deep dive");
+    // While it opens, the player only has the end of the link for a title.
+    let shown = |media: &str, title: &str| {
+        *player.shell.state.lock().unwrap() = HostState {
+            status: PlaybackStatus::Opening,
+            title: Some(title.into()),
+            media: Some(media.into()),
+            source: 6,
+            ..HostState::default()
+        };
+        player.get("/v1/state", &token).json()["item"]["title"].clone()
+    };
+    let listed = "https://www.youtube.com/watch?v=vidLegacy01";
+    let unlisted = "https://www.youtube.com/watch?v=vidUnseen01";
+    assert_eq!(
+        shown(listed, "watch?v=vidLegacy01"),
+        "Kernel scheduling deep dive"
+    );
+    assert_eq!(shown(unlisted, "watch?v=vidUnseen01"), "YouTube video");
+    assert_eq!(shown(unlisted, "A real name"), "A real name");
+    // Only a YouTube page is held to that: a file keeps any name it has.
+    assert_eq!(
+        shown("/films/watch?v=1.mkv", "watch?v=1.mkv"),
+        "watch?v=1.mkv"
+    );
+
+    let requests = site.finish();
+    assert!(requests[0].headers.contains("sapisidhash"));
+    for search in &requests[1..] {
+        assert!(search.target.contains("/search"));
+        assert!(!search.headers.contains("cookie:"));
+        assert!(!search.headers.contains("authorization:"));
+    }
+    assert_eq!(requests[1].body["query"], "home lab");
+}

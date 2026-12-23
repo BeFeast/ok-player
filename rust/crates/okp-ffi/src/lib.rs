@@ -7,7 +7,6 @@
 //! event-driven `okp-mpv` adapter. The C header (`okp_core.h`) is generated from these
 //! declarations by cbindgen at build time.
 
-#[cfg(feature = "live-mpv")]
 mod c_text;
 
 #[cfg(feature = "live-mpv")]
@@ -58,6 +57,8 @@ mod library_navigation;
 pub use library_navigation::*;
 mod playlist_library;
 pub use playlist_library::*;
+mod remote;
+pub use remote::*;
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
