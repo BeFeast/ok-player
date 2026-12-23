@@ -219,6 +219,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         _miniPlayer = on; // commit the flag only once the presenter actually switched
+        Player.InMiniPlayer = on;
         Services.Log.Step("SetPresenter done [mini-player]");
         if (!on) // back to the overlapped presenter — it restores the native title bar, so re-hide it
         {

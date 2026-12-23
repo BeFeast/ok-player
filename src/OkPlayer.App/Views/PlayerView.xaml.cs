@@ -198,7 +198,7 @@ public sealed partial class PlayerView : UserControl
         // Recolour the caption glyphs when the welcome shell flips light<->dark (no effect over video — white wins).
         ActualThemeChanged += (_, _) =>
         {
-            if (!Vm.HasMedia) ApplyCaptionPalette(false);
+            if (!OnVideo) ApplyCaptionPalette(false);
             RefreshModeButtons(); // the side panel's code-set brushes belong to one theme: pick them again
             SetPanelTab(UpNextView.Visibility == Visibility.Visible);
         };
@@ -279,7 +279,6 @@ public sealed partial class PlayerView : UserControl
     // Light-first shell: over Mica show the Welcome card with no video plane / no over-video chrome;
     // once media is loaded, show the video plane + reveal the OSC, and let the host darken→whiten the
     // caption buttons.
-    private bool _historyOpen; // the History surface is showing (idle-only; mutually exclusive with playback)
     private bool _loading;     // an open is in flight (load accepted, awaiting the first frame or a load error)
     private string? _audioArtForPath; // the audio file we've resolved the now-playing cover art for
 
@@ -291,18 +290,15 @@ public sealed partial class PlayerView : UserControl
             _loading = false;       // the file is ready — drop the loading spinner
             _loadWatchdog.Stop();   // and disarm the never-hang backstop
         }
-        if (has && _historyOpen)
-            _historyOpen = false; // opening a file from History (or anywhere) takes over the canvas
-        // While a load is in flight the spinner owns the canvas, so suppress the welcome/History idle surfaces.
-        bool idle = !has && !_loading;
-        WelcomeCard.Visibility = (idle && !_historyOpen) ? Visibility.Visible : Visibility.Collapsed;
-        HistorySurface.Visibility = (idle && _historyOpen) ? Visibility.Visible : Visibility.Collapsed;
-        VideoBackdrop.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
-        LoadingOverlay.Visibility = _loading ? Visibility.Visible : Visibility.Collapsed;
-        ApplyAudioSurface(has); // owns Video plane visibility (hidden for audio so a stale video frame can't show)
-        ApplyCaptionPalette(has); // white caption glyphs over video; theme-aware on the welcome shell
-        MediaPresenceChanged?.Invoke(this, has);
         if (has)
+            _navigation.Loaded();
+        // While a load is in flight the spinner owns the canvas, unless the user went to Home or History.
+        var page = ApplyPage();
+        bool onVideo = page == OkPlayer.Core.PlayerPage.Video;
+        ApplyAudioSurface(onVideo); // owns Video plane visibility (hidden for audio so a stale video frame can't show)
+        ApplyCaptionPalette(onVideo); // white caption glyphs over video; theme-aware on the welcome shell
+        MediaPresenceChanged?.Invoke(this, has);
+        if (onVideo)
         {
             RevealChrome();
         }
@@ -317,8 +313,8 @@ public sealed partial class PlayerView : UserControl
             CaptionBar.IsHitTestVisible = true;
             ChromeHideSb.Begin();
             CaptionShowSb.Begin(); // caption buttons are always available on the idle welcome/History surface
-            if (idle && !_historyOpen)
-                LoadRecents(); // refresh the welcome shelf (skip while History owns the canvas or a load is in flight)
+            if (page == OkPlayer.Core.PlayerPage.Home)
+                LoadRecents(); // refresh Home (skip while History or a load owns the canvas)
         }
     }
 
@@ -564,6 +560,7 @@ public sealed partial class PlayerView : UserControl
 
     private void OnLoadFailed()
     {
+        _navigation.Closed();
         _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
         _loadWatchdog.Stop();
         ApplyMediaPresence();  // back to the idle welcome surface
@@ -576,6 +573,7 @@ public sealed partial class PlayerView : UserControl
         sender.Stop();
         if (!_loading || Vm.HasMedia)
             return; // already resolved between the tick firing and now
+        _navigation.Closed();
         _loading = false;
         ApplyMediaPresence();
         ShowToast("Couldn't play this file");
@@ -639,16 +637,16 @@ public sealed partial class PlayerView : UserControl
         // up until the video is ready and remains if the file fails to load (async decode errors leave
         // HasMedia false and never re-run ApplyMediaPresence, so collapsing to a bare canvas would strand it).
         CloseHistory();
-        OpenMedia(req.Path, req.FromStart);
+        OpenFromHome(req.Path, req.FromStart);
     }
 
-    /// <summary>Open the full History surface — a third idle-canvas state alongside Welcome and playback.
-    /// Idle-only: a file must be closed first (the OSC's Close file / X), so History never sits over video.</summary>
+    /// <summary>Open the full History surface. Loaded media plays on in the background.</summary>
     private void OpenHistory()
     {
-        if (Vm.HasMedia || _historyOpen)
+        if (CurrentPage == OkPlayer.Core.PlayerPage.History)
             return;
-        _historyOpen = true;
+        LeaveVideo();
+        _navigation.ShowHistory(MediaActive);
         HistorySurface.Load();
         ApplyMediaPresence();
         HistorySurface.Focus(FocusState.Programmatic); // History owns the keyboard (search / Esc) while open
@@ -658,7 +656,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (!_historyOpen)
             return;
-        _historyOpen = false;
+        _navigation.CloseHistory();
         ApplyMediaPresence();   // back to the welcome shelf (and refresh it for any removals)
         Focus(FocusState.Programmatic);
     }
@@ -737,12 +735,12 @@ public sealed partial class PlayerView : UserControl
         else if (e.PropertyName == nameof(PlayerViewModel.VideoWidth))
         {
             // dwidth can arrive after file-loaded (or flip when cover art decodes), so re-decide the audio card.
-            ApplyAudioSurface(Vm.HasMedia);
+            ApplyAudioSurface(OnVideo);
         }
         else if (e.PropertyName == nameof(PlayerViewModel.MediaTitle))
         {
             if (AudioNowPlaying.Visibility == Visibility.Visible)
-                ApplyAudioSurface(Vm.HasMedia); // the metadata title arrives after file-loaded — refresh the card
+                ApplyAudioSurface(OnVideo); // the metadata title arrives after file-loaded — refresh the card
             ReloadOpenLyricsIf(metadataChanged: false); // title change marks a track change for the open overlay
         }
         else if (e.PropertyName == nameof(PlayerViewModel.Duration))
@@ -848,8 +846,8 @@ public sealed partial class PlayerView : UserControl
 
     private void RevealChrome()
     {
-        if (!Vm.HasMedia)
-            return; // no over-video chrome on the light welcome shell
+        if (!OnVideo)
+            return; // no over-video chrome on Home or History
         if (!_chromeVisible)
         {
             _chromeVisible = true;
@@ -951,6 +949,7 @@ public sealed partial class PlayerView : UserControl
     private void OnSettingsChanged()
     {
         ReloadShortcutBindings();
+        RefreshHomeLead(); // Play or Resume depends on a setting
         if (Vm.IsPaused)
             RevealChrome();
     }
@@ -1080,8 +1079,8 @@ public sealed partial class PlayerView : UserControl
             _ = OpenClipboardMediaAsync();
             handled = true;
         }
-        // History has no shared shortcut action. Keep the idle-only H affordance as an unclaimed shell fallback.
-        else if (!handled && keyName == "h" && modifiers == default && !Vm.HasMedia)
+        // History has no shared shortcut action. Keep H on Home as an unclaimed shell fallback.
+        else if (!handled && keyName == "h" && modifiers == default && !OnVideo)
         {
             OpenHistory();
             handled = true;
@@ -1477,6 +1476,7 @@ public sealed partial class PlayerView : UserControl
         ResetLyricsData();       // …and the loaded sheet
         _loading = false;        // a close during a slow playlist/file open owns the loading state: drop the spinner…
         _loadWatchdog.Stop();    // …and disarm the watchdog so a superseded open can't later fire a false toast
+        _navigation.Closed();
         _playlist = null;        // drop the folder-as-playlist…
         UpNext.Clear();          // …and its projected rows
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
@@ -1563,7 +1563,7 @@ public sealed partial class PlayerView : UserControl
         double target = _resumeTarget;
         _resumeTarget = -1; // apply once per open
         // PRD: skip resume when < 5% watched or within 30s of the end.
-        if (target > Vm.Duration * 0.05 && target < Vm.Duration - 30)
+        if (OkPlayer.Core.HomeLead.IsResumable(target, Vm.Duration))
         {
             Vm.SeekToFraction(target / Vm.Duration);
             ShowToast($"Resumed at {FormatPreviewTime(target)}");
@@ -1573,7 +1573,7 @@ public sealed partial class PlayerView : UserControl
     private void LoadRecents()
     {
         Recents.Clear();
-        foreach (var (path, rec) in _history.Recents(30))
+        foreach (var (path, rec) in OkPlayer.Core.HomeLead.ByRecency(_history.Recents(30)))
         {
             // The shelf selects by last-opened recency alone (#776) — "pick up where you left off, or
             // open something new". Finished files stay on it, showing their Finished state instead of a
@@ -1596,13 +1596,11 @@ public sealed partial class PlayerView : UserControl
             if (Recents.Count >= 10) // a bounded pool; the shelf shows what fits, the rest live in History
                 break;
         }
-        // Two welcome layouts: recents-forward "Continue watching" when there is any history,
+        RefreshHomeLead();
+        // Two welcome layouts: recents-forward Home when there is any history,
         // else the centred first-run hero.
         bool hasRecents = Recents.Count > 0;
-        // You don't "watch" audio: when every recent item is a track, call the shelf "Continue listening".
-        // Mixed or any video keeps "Continue watching" (there's something to watch).
-        bool allAudio = hasRecents && Recents.All(r => OkPlayer.Core.MediaFormats.IsAudio(r.Path));
-        ContinueHeader.Text = allAudio ? "Continue listening" : "Continue watching";
+        RecentsHeader.Visibility = Recents.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
         WelcomeVariationA.Visibility = hasRecents ? Visibility.Visible : Visibility.Collapsed;
         WelcomeFirstRun.Visibility = hasRecents ? Visibility.Collapsed : Visibility.Visible;
         FirstRunHistoryLink.Visibility = _history.All().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -1610,8 +1608,8 @@ public sealed partial class PlayerView : UserControl
         _ = GeneratePostersAsync(); // fill any missing posters in the background
     }
 
-    /// <summary>Split <see cref="Recents"/> into <see cref="VisibleRecents"/> (as many cards as fit the row
-    /// width — never overflowing into a horizontal scrollbar) and <see cref="OverflowRecents"/> (the rest,
+    /// <summary>Split <see cref="Recents"/>, after the first one, which leads the page, into
+    /// <see cref="VisibleRecents"/> (as many cards as fit the row width — never overflowing into a horizontal scrollbar) and <see cref="OverflowRecents"/> (the rest,
     /// reached through the "+N more" flyout so nothing becomes unreachable). Idempotent and flicker-free: each
     /// collection is only mutated when its slice actually differs.</summary>
     private void RebuildVisibleRecents()
@@ -1623,13 +1621,14 @@ public sealed partial class PlayerView : UserControl
         // and inset by its horizontal padding. 0 before first layout → VisibleCount falls back to its default.
         double viewport = VariationAScroll?.ViewportWidth ?? 0;
         double avail = viewport <= 0 ? 0 : Math.Min(RecentsShelfMaxWidth, viewport) - 2 * RecentsShelfPadding;
+        int first = Math.Min(1, Recents.Count);
         int want = OkPlayer.Core.RecentsShelf.VisibleCount(
-            avail, Recents.Count, RecentCardWidth, RecentCardSpacing);
+            avail, Recents.Count - first, RecentCardWidth, RecentCardSpacing);
 
-        SyncSlice(VisibleRecents, 0, want);
-        SyncSlice(OverflowRecents, want, Recents.Count);
+        SyncSlice(VisibleRecents, first, first + want);
+        SyncSlice(OverflowRecents, first + want, Recents.Count);
 
-        int more = Recents.Count - want;
+        int more = Recents.Count - first - want;
         MoreRecentsText.Text = more > 0 ? $"+{more} more" : string.Empty;
         MoreRecentsLink.Visibility = more > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -1653,7 +1652,7 @@ public sealed partial class PlayerView : UserControl
     private void OnRecentClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string path })
-            OpenMedia(path);
+            OpenFromHome(path);
     }
 
     private static string FormatRuntime(double seconds)
@@ -2845,6 +2844,7 @@ public sealed partial class PlayerView : UserControl
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
             _loading = true;
+            _navigation.Opening(_keepPage);
             LoadingName.Text = DisplayNameFor(pathOrUrl);
             _loadWatchdog.Stop();
             _loadWatchdog.Start(); // (re)arm the never-hang backstop for this open
@@ -3357,7 +3357,7 @@ public sealed partial class PlayerView : UserControl
         // failed open can't leave the cursor ahead of the Up-Next rows.
         if (_playlist?.PeekNext is string next)
         {
-            OpenMedia(next);
+            OpenFromPlaylist(next);
             Vm.Play(); // a hop from a played-out (keep-open paused) file must not inherit that pause
         }
     }
@@ -3367,7 +3367,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (_playlist?.PeekPrev is string prev)
         {
-            OpenMedia(prev);
+            OpenFromPlaylist(prev);
             Vm.Play();
         }
     }
@@ -3393,7 +3393,7 @@ public sealed partial class PlayerView : UserControl
             else
             {
                 ShowToast("Up next… " + System.IO.Path.GetFileNameWithoutExtension(next));
-                OpenMedia(next);
+                OpenFromPlaylist(next);
                 Vm.Play(); // the just-ended file left pause=yes (keep-open); play the next one through
             }
         }

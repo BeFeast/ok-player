@@ -1,0 +1,126 @@
+using System;
+using System.Collections.ObjectModel;
+using System.Linq;
+using Microsoft.UI.Xaml;
+using OkPlayer.App.ViewModels;
+using OkPlayer.Core;
+
+namespace OkPlayer.App.Views;
+
+/// <summary>Home and History beside the video: the card Home leads with, going there while media plays on, and
+/// the way back.</summary>
+public sealed partial class PlayerView
+{
+    private const double HomeButtonWidth = 46;
+    private const double CaptionStripWidth = 138;
+    private const double ReturnBarInset = 62; // what the bar covers above the footer
+
+    private readonly HomeNavigation _navigation = new();
+    private bool _keepPage; // the playlist, not the user, opens the next item
+
+    /// <summary>The card Home leads with; empty when there is no history. A list so that the template binds it.</summary>
+    public ObservableCollection<HomeLeadEntry> HomeLeads { get; } = new();
+
+    /// <summary>The window is the small always-on-top player, too small for Home. Set by the host.</summary>
+    internal bool InMiniPlayer { get; set; }
+
+    private bool _historyOpen => _navigation.HistoryOpen;
+    private bool MediaActive => Vm.HasMedia || _loading;
+    private PlayerPage CurrentPage => _navigation.Page(Vm.HasMedia, _loading);
+    private bool OnVideo => CurrentPage == PlayerPage.Video;
+
+    /// <summary>Show the page the navigation is on. Playback is not touched: the video plane keeps drawing while
+    /// it is collapsed, as it does behind the audio card.</summary>
+    private PlayerPage ApplyPage()
+    {
+        PlayerPage page = CurrentPage;
+        bool canReturn = _navigation.CanReturn(Vm.HasMedia, _loading);
+        WelcomeCard.Visibility = VisIf(page == PlayerPage.Home);
+        HistorySurface.Visibility = VisIf(page == PlayerPage.History);
+        VideoBackdrop.Visibility = VisIf(page == PlayerPage.Video);
+        LoadingOverlay.Visibility = VisIf(page == PlayerPage.Loading);
+
+        ActiveVideoBar.Visibility = VisIf(canReturn);
+        ReturnButtonText.Text = HomeLead.ReturnLabel(_currentPath);
+        double inset = canReturn ? ReturnBarInset : 0; // the bar must not cover the end of the page
+        VariationAScroll.Margin = WelcomeFirstRun.Margin = new Thickness(0, 0, 0, inset);
+        HistorySurface.BottomInset = inset;
+
+        // The button only works outside the drag region, so that one gives way while it is there.
+        HomeButton.Visibility = VisIf(page == PlayerPage.Video);
+        TitleDragRegion.Margin = new Thickness(page == PlayerPage.Video ? HomeButtonWidth : 0, 0, CaptionStripWidth, 0);
+        return page;
+    }
+
+    private void OnHomeClick(object sender, RoutedEventArgs e)
+    {
+        if (CurrentPage == PlayerPage.Home)
+            return;
+        LeaveVideo();
+        _navigation.ShowHome(MediaActive);
+        ApplyMediaPresence();
+        Focus(FocusState.Programmatic);
+    }
+
+    private void OnReturnToVideoClick(object sender, RoutedEventArgs e) => ReturnToVideo();
+
+    private void OnReturnBarPlayClick(object sender, RoutedEventArgs e) => Vm.TogglePlay();
+
+    private void ReturnToVideo()
+    {
+        _navigation.ReturnToVideo();
+        ApplyMediaPresence();
+        Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>Before Home or History takes the window from the video.</summary>
+    private void LeaveVideo()
+    {
+        if (!OnVideo)
+            return;
+        SaveProgress(); // Home leads with the latest item, which is this one
+        if (_panelOpen)
+            TogglePanel(); // the panel belongs to the video
+        if (InMiniPlayer)
+            MiniPlayerRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Open an item of Home or History. The one that is loaded already is shown where it is, unless the
+    /// user asked for its start.</summary>
+    private void OpenFromHome(string path, bool fromStart = false)
+    {
+        if (!fromStart && MediaActive && HomeLead.IsSameMedia(path, _currentPath))
+            ReturnToVideo();
+        else
+            OpenMedia(path, fromStart);
+    }
+
+    /// <summary>Open another item of the playlist. Someone who is on Home or History stays there.</summary>
+    private void OpenFromPlaylist(string path)
+    {
+        _keepPage = true;
+        try { OpenMedia(path); }
+        finally { _keepPage = false; }
+    }
+
+    private void OnHomeLeadClick(object sender, RoutedEventArgs e)
+    {
+        if (HomeLeads.FirstOrDefault() is { } shown)
+            OpenFromHome(shown.Item.Path);
+    }
+
+    /// <summary>Project the latest item, the first of <see cref="Recents"/>, to the large card.</summary>
+    private void RefreshHomeLead()
+    {
+        HomeLeadEntry? lead = null;
+        if (Recents.FirstOrDefault() is { } item && _history.Get(item.Path) is { } record)
+            lead = new HomeLeadEntry(item, HomeLead.For(item.Path, record, item.TimeLeft,
+                App.Settings.Current.ResumePlayback, MediaActive ? _currentPath : null));
+        HomeLeadEntry? shown = HomeLeads.FirstOrDefault();
+        if (ReferenceEquals(shown?.Item, lead?.Item) && shown?.Lead == lead?.Lead)
+            return; // drawing it again would make the poster flicker
+        HomeLeads.Clear();
+        if (lead is not null)
+            HomeLeads.Add(lead);
+    }
+}

@@ -23,11 +23,31 @@
                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="11" VerticalAlignment="Center">
                         <Button Click="OnBackClick" Width="32" Height="32" Padding="0" CornerRadius="8"
                                 Background="{ThemeResource OkSubtleFillStrongBrush}" BorderThickness="0"
-                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" ToolTipService.ToolTip="Back to Continue watching">
+                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" ToolTipService.ToolTip="Back to Home">
                             <FontIcon Glyph="&#xE76B;" FontSize="15" />
                         </Button>
                         <TextBlock Text="History" FontSize="30" FontWeight="SemiBold" CharacterSpacing="-15"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <StackPanel x:Name="LayoutSwitch" Grid.Column="1" Orientation="Horizontal" Spacing="4"
+                                HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <Button x:Name="ListLayoutButton" Click="OnListLayoutClick" Width="34" Height="34" Padding="0" CornerRadius="8"
+                                BorderThickness="0" Background="{ThemeResource OkSubtleFillStrongBrush}"
+                                AutomationProperties.Name="Show as list" ToolTipService.ToolTip="Show as list">
+                            <Grid>
+                                <Border x:Name="ListLayoutActive" Width="34" Height="34" CornerRadius="8" Background="{ThemeResource OkAccentTintBrush}" />
+                                <FontIcon Glyph="&#xEA37;" FontSize="14" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                            </Grid>
+                        </Button>
+                        <Button x:Name="GridLayoutButton" Click="OnGridLayoutClick" Width="34" Height="34" Padding="0" CornerRadius="8"
+                                BorderThickness="0" Background="{ThemeResource OkSubtleFillStrongBrush}"
+                                AutomationProperties.Name="Show as grid" ToolTipService.ToolTip="Show as grid">
+                            <Grid>
+                                <Border x:Name="GridLayoutActive" Width="34" Height="34" CornerRadius="8" Background="{ThemeResource OkAccentTintBrush}" />
+                                <FontIcon Glyph="&#xF0E2;" FontSize="14" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                            </Grid>
+                        </Button>
                     </StackPanel>
 
                     <Border x:Name="SearchWrap" Grid.Column="2" Width="236" CornerRadius="8" Padding="10,8"
@@ -218,6 +238,79 @@
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
+                        <!-- GRID: the same groups as poster cards; the list above is empty then -->
+                        <ItemsControl x:Name="CardGroupsList" Visibility="Collapsed">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:HistoryGroup">
+                                    <StackPanel Margin="0,18,0,0">
+                                        <TextBlock Text="{x:Bind Header}" Visibility="{x:Bind HeaderVisibility}"
+                                                   FontSize="11" FontWeight="SemiBold" CharacterSpacing="90" Padding="8,0,0,8"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <ItemsRepeater ItemsSource="{x:Bind Rows}">
+                                            <ItemsRepeater.Layout>
+                                                <!-- every card gets the size of the first, so nothing in a card may change its height -->
+                                                <UniformGridLayout MinItemWidth="170" MinItemHeight="158" MinColumnSpacing="6" MinRowSpacing="6"
+                                                                   ItemsStretch="Fill" />
+                                            </ItemsRepeater.Layout>
+                                            <ItemsRepeater.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:HistoryRow">
+                                                    <Grid Tapped="OnRowTapped" ContextRequested="OnRowContextRequested"
+                                                          PointerEntered="OnRowPointerEntered" PointerExited="OnRowPointerExited"
+                                                          Background="Transparent" Height="158">
+                                                        <Border CornerRadius="10" Background="{ThemeResource OkSubtleFillStrongBrush}"
+                                                                Opacity="{x:Bind Hovered, Mode=OneWay, Converter={StaticResource BoolToOpacity}}" />
+                                                        <Grid Margin="8" RowDefinitions="100,Auto,Auto" RowSpacing="4">
+                                                            <Border Grid.Row="0" CornerRadius="8" Opacity="{x:Bind ThumbOpacity}">
+                                                                <Grid>
+                                                                    <Border Background="{x:Bind PlaceholderGradient}" />
+                                                                    <Image Source="{x:Bind Poster, Mode=OneWay}" Stretch="UniformToFill"
+                                                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                    <ProgressBar VerticalAlignment="Bottom" Value="{x:Bind Percent}" Maximum="1"
+                                                                                 Visibility="{x:Bind StartedVisibility}"
+                                                                                 Foreground="{ThemeResource OkOverVideoAccentBrush}" />
+                                                                </Grid>
+                                                            </Border>
+                                                            <Border Grid.Row="0" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,6,8"
+                                                                    CornerRadius="5" Padding="6,2" Background="#99000000">
+                                                                <Grid>
+                                                                    <TextBlock Text="Finished" Visibility="{x:Bind FinishedVisibility, Mode=OneWay}"
+                                                                               FontSize="10" FontWeight="SemiBold" Foreground="White" />
+                                                                    <TextBlock Text="{x:Bind StateLabel}" Visibility="{x:Bind ProgressVisibility, Mode=OneWay}"
+                                                                               FontSize="10" FontWeight="SemiBold" Foreground="White" />
+                                                                    <TextBlock Text="{x:Bind StateLabel}" Visibility="{x:Bind BarelyVisibility, Mode=OneWay}"
+                                                                               FontSize="10" FontWeight="SemiBold" Foreground="White" />
+                                                                    <TextBlock Text="{x:Bind UnavailableLabel, Mode=OneWay}"
+                                                                               Visibility="{x:Bind UnavailableVisibility, Mode=OneWay}"
+                                                                               FontSize="10" FontWeight="SemiBold" Foreground="White" />
+                                                                </Grid>
+                                                            </Border>
+                                                            <Button Grid.Row="0" Content="Find&#x2026;" Click="OnRowFindClick" Tapped="OnRowMenuButtonTapped"
+                                                                    Visibility="{x:Bind FindVisibility, Mode=OneWay}" Margin="6,6,0,0" Padding="10,4"
+                                                                    HorizontalAlignment="Left" VerticalAlignment="Top" FontSize="12" CornerRadius="7"
+                                                                    AutomationProperties.Name="{x:Bind FindName}"
+                                                                    ToolTipService.ToolTip="Choose where this file is now" />
+                                                            <Button Grid.Row="0" Click="OnRowMenuClick" Tapped="OnRowMenuButtonTapped" Width="28" Height="28"
+                                                                    Padding="0" Margin="0,6,6,0" HorizontalAlignment="Right" VerticalAlignment="Top"
+                                                                    CornerRadius="7" BorderThickness="0" Background="#99000000" Foreground="White"
+                                                                    Opacity="{x:Bind Hovered, Mode=OneWay, Converter={StaticResource BoolToOpacity}}"
+                                                                    AutomationProperties.Name="More" ToolTipService.ToolTip="More">
+                                                                <FontIcon Glyph="&#xE712;" FontSize="14" />
+                                                            </Button>
+                                                            <TextBlock Grid.Row="1" Text="{x:Bind Title}" FontSize="12.5" FontWeight="Medium" MaxLines="1"
+                                                                       TextTrimming="CharacterEllipsis" Opacity="{x:Bind LeadOpacity, Mode=OneWay}"
+                                                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                                       ToolTipService.ToolTip="{x:Bind Title}" />
+                                                            <TextBlock Grid.Row="2" Text="{x:Bind When}" FontSize="11" MaxLines="1"
+                                                                       Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                                        </Grid>
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsRepeater.ItemTemplate>
+                                        </ItemsRepeater>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
                         <Border x:Name="EndCap" Margin="0,26,0,0" Padding="0,18,0,0"
                                 BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}">
                             <TextBlock Text="End of history &#x00B7; keeping last 90 days" TextAlignment="Center"
@@ -250,14 +343,14 @@
             </StackPanel>
         </ScrollViewer>
 
-        <!-- footer: left flips to "Continue watching", center records pill, right gear -->
+        <!-- footer: left goes back Home, center records pill, right gear -->
         <Grid Grid.Row="1" Height="42" Padding="24,0" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}"
               ColumnDefinitions="Auto,*,Auto">
             <Button Grid.Column="0" Click="OnFooterLeftClick" Background="Transparent" BorderThickness="0" Padding="2,4"
                     Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <FontIcon Glyph="&#xE76B;" FontSize="12" />
-                    <TextBlock Text="Continue watching" FontSize="12" FontWeight="Medium" />
+                    <TextBlock Text="Home" FontSize="12" FontWeight="Medium" />
                 </StackPanel>
             </Button>
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">

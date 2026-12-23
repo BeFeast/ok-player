@@ -48,6 +48,7 @@ public sealed partial class HistoryRow : ObservableObject
     public Visibility ProgressVisibility => Vis(IsAvailable && StateKind == HistoryStateKind.Progress);
     public Visibility BarelyVisibility => Vis(IsAvailable && StateKind == HistoryStateKind.Barely);
     public Visibility FillVisibility => Vis(!IsFinished);
+    public Visibility StartedVisibility => Vis(StateKind != HistoryStateKind.Finished && Percent > 0);
     // Finished thumbnails read as "done" — dimmed; in-progress ones stay full strength.
     public double ThumbOpacity => IsFinished ? 0.5 : 1.0;
     // Fill width against the 64px thumb; a small floor so a just-started file still shows a sliver.
