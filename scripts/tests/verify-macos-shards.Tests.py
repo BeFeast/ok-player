@@ -1305,5 +1305,45 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('--jobs-json "$RUNNER_TEMP/run-jobs.json"', merge["run"])
 
 
+
+class FeedbackReceiverTests(unittest.TestCase):
+    """The loopback issue tracker of the `feedback-dialog` scenario."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("verify_macos_local", ROOT / "scripts" / "verify-macos-local.py")
+        cls.local = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.local)
+
+    def send(self, **meta):
+        meta = {"version": "0.11.0", "source": SHA, "os": "macOS", "os_version": "26", "arch": "aarch64",
+                "channel": "beta", **meta}
+        fields = {"text": "OK Player verifier \u2014 light".encode(), "kind": b"bug",
+                  "meta": json.dumps(meta).encode(), "install_id": b"5f0c7a52-3d0e-4c55-9a55-0f3f6d6f2a11",
+                  "screenshot": b"\x89PNG\r\n\x1a\n", "log": b'{"playback":"paused"}'}
+        body = b"".join(b'--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (name.encode(), value)
+                        for name, value in fields.items()) + b"--b--\r\n"
+        with tempfile.TemporaryDirectory() as folder:
+            with self.local.feedback_fixture(Path(folder), "light") as address:
+                client = http.client.HTTPConnection(address.split("/")[2], timeout=5)
+                client.request("POST", "/api/feedback/ok-player", body,
+                               {"Content-Type": "multipart/form-data; boundary=b"})
+                status = client.getresponse().status
+                client.close()
+            return status, len(json.loads((Path(folder) / "feedback-loopback.json").read_text()))
+
+    def test_a_published_build_reports_without_a_test_mark(self):
+        self.assertEqual(self.send(build="2037.1671"), (201, 1))
+        self.assertEqual(self.send(build="2037.1671", test_build="main 2037 + #7"), (400, 0))
+
+    def test_a_test_build_names_what_it_is_made_of(self):
+        self.assertEqual(self.send(build="2037.1001671", test_build="main 2037 (01234567) + #7"), (201, 1))
+        self.assertEqual(self.send(build="2037.1001671"), (400, 0))
+        self.assertEqual(self.send(build="2037.1001671", test_build=" "), (400, 0))
+
+    def test_an_unknown_field_is_refused(self):
+        self.assertEqual(self.send(build="2037.1671", file_name="holiday.mkv"), (400, 0))
+
+
 if __name__ == "__main__":
     unittest.main()
