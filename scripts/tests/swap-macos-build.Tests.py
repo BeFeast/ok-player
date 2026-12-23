@@ -201,6 +201,14 @@ Listed by owning process:
 """
         self.assertEqual(self.go(), 0)
 
+    def test_a_running_copy_of_the_new_build_in_the_work_folder_blocks(self):
+        copy = self.mac.copy
+        def opened(source, target):
+            copy(source, target)
+            self.mac.start(target)
+        self.mac.copy = opened
+        self.assert_waits()
+
     def test_the_menu_is_read_with_music_loaded_too(self):
         names = {title: swap.media_item(title) for title in ("Play", "Pause", "Play / Pause", "Playback", "Play Next")}
         self.assertEqual(names, {"Play": "Play / Pause", "Pause": "Play / Pause", "Play / Pause": "Play / Pause",
@@ -320,7 +328,7 @@ class Failure(SwapCase):
         self.assertEqual(self.go(), 3)
         self.assert_old_player_runs()
         self.assertEqual(self.mac.quit_calls, 1)
-        self.assertIn("was not forced", self.text("not-installed.md"))
+        self.assertIn("was not forced", self.text("needs-a-look.md"))      # it may still quit, unseen
 
     def test_a_player_that_quits_late_is_opened_again(self):
         self.mac.quits = False
@@ -485,6 +493,30 @@ class Failure(SwapCase):
                 if moment == "before":
                     self.assertEqual(self.installed(), "c" * 40)
                     swap.Swap.gone = gone
+
+    def test_an_update_in_the_moment_of_the_first_exchange_is_kept_and_reported(self):
+        exchange = self.mac.exchange
+        def racing(one, other):
+            self.app.rename(self.root / "replaced.app")
+            bundle(self.app, "c" * 40, "11.0")
+            exchange(one, other)
+        self.mac.exchange = racing
+        self.assertEqual(self.go(), 3)
+        stage, = (self.root / "work").glob("*/stage/OK Player.app")
+        self.assertEqual(swap.info(stage)["OKPSourceSHA"], "c" * 40)
+        self.assertEqual(len(self.mac.running), 1)
+        self.assertIn("nothing was deleted", self.text("needs-a-look.md"))
+
+    def test_an_update_before_the_start_is_not_reported_as_this_build(self):
+        def updated(app):
+            self.app.rename(self.root / "replaced.app")
+            bundle(self.app, "c" * 40, "11.0")
+            FakeMac.open(self.mac, app)
+        self.mac.open = updated
+        self.assertEqual(self.go(), 3)
+        self.assertFalse((self.report / "installed.md").exists())
+        self.assertEqual(list(self.mac.running.values()), ["c" * 40])
+        self.assertIn("something else was installed right after", self.text("needs-a-look.md"))
 
     def test_a_new_version_opened_during_the_way_back_keeps_its_files(self):
         self.mac.broken_start.add(NEW)

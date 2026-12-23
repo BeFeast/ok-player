@@ -439,7 +439,10 @@ class Swap:
 
     # the swap ----------------------------------------------------------------
     def look(self):
-        return decide(self.mac, self.app, self.old.get("OKPSourceSHA"), self.idle)
+        verdict = decide(self.mac, self.app, self.old.get("OKPSourceSHA"), self.idle)
+        if verdict.case and self.running(self.stage) != []:
+            return Verdict(None, None, "the waiting copy of the new build runs, or that cannot be ruled out")
+        return verdict
 
     def attempt(self):
         """True: installed. False: gave up, reported. None: not now, keep watching."""
@@ -474,7 +477,7 @@ class Swap:
                     return self.not_installed("OK Player did not quit when asked, and was not forced",
                                               "- It still runs. If it quits later, nobody opens it again" if not late
                                               else f"- It quit later and was opened again, PID {pid}" if pid
-                                              else "- It quit later and did not open again", unclear=late and not pid)
+                                              else "- It quit later and did not open again", unclear=not pid)
             closed = self.backup(f"{before.parent.name}/after-quit") if was_open else before
             if self.mac.processes(self.app):
                 raise SwapError("OK Player was opened again before the swap")
@@ -490,6 +493,8 @@ class Swap:
             pid = self.reopen(self.app) if was_open else None
             if was_open and not pid:
                 raise SwapError("the new version did not start and stay up")
+            if self.inodes() != self.places[::-1]:
+                raise SwapError("something else was installed right after the exchange")
         except Exception as error:
             return self.roll_back(error, was_open, before)
         self.report_installed(verdict, pid, before, closed)
@@ -514,8 +519,10 @@ class Swap:
                 notes.append("- The old version is back, signature valid")
             elif places[0] == self.places[0]:
                 notes.append("- The installed bundle was not touched")
-            else:
+            elif places[1] == self.places[1]:
                 notes.append("- Something else was installed meanwhile and was kept")
+            else:
+                raise SwapError("the two versions are not where this swap put them; nothing was deleted")
         except Exception as second:
             unclear = True
             notes += [f"- Going back failed: {second}", f"- The other version is in `{self.stage}`"]
