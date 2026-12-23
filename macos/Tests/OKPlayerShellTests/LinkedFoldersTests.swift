@@ -156,8 +156,8 @@ final class LinkedFoldersTests: XCTestCase {
         let links = LinkedFolders { _, _ in XCTFail("Nothing was resolved yet") }
         links.patience = 0.1
         links.mounts = { [Self.media] }
-        links.recorded = { _ in held.wait(); return nil }
-        links.resolve = { _ in held.wait(); return nil }
+        links.recorded = { _ in _ = held.wait(timeout: .now() + 3); return nil }
+        links.resolve = { _ in _ = held.wait(timeout: .now() + 3); return nil }
         let start = Date()
         links.update([link(nil)], grants: ["/Users/viewer/Downloads"])
         XCTAssertLessThan(Date().timeIntervalSince(start), 1)
