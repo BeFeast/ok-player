@@ -107,7 +107,7 @@ public class YouTubeResolverTests
     // ---- finding yt-dlp ----
 
     [Fact]
-    public void The_bundled_tool_wins_then_the_managed_one_then_path()
+    public void The_managed_tools_folder_wins_then_the_bundled_tool_then_path()
     {
         string root = Path.GetFullPath("tool-root");
         string app = Path.Combine(root, "app"), data = Path.Combine(root, "data"), bin = Path.Combine(root, "bin");
@@ -117,8 +117,8 @@ public class YouTubeResolverTests
         string path = "relative" + Path.PathSeparator + Path.PathSeparator + "." + Path.PathSeparator + bin;
         string? Find(params string[] present) => YouTubeResolver.FindTool("yt-dlp.exe", app, data, path, present.Contains);
 
-        Assert.Equal(bundled, Find(onPath, managed, bundled));
-        Assert.Equal(managed, Find(onPath, managed));
+        Assert.Equal(managed, Find(onPath, bundled, managed));
+        Assert.Equal(bundled, Find(onPath, bundled));
         Assert.Equal(onPath, Find(onPath));
         Assert.Null(Find());
         // The current folder may hold a downloaded yt-dlp.exe: relative PATH entries are never used.

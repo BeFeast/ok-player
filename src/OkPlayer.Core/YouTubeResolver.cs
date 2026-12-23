@@ -104,14 +104,17 @@ public sealed class YouTubeResolver
         Environment.GetEnvironmentVariable("PATH"),
         File.Exists);
 
-    /// <summary>The tool next to the app, then the player's own tools folder, then PATH. Relative PATH entries
-    /// are skipped, so a program lying in the current folder is never run.</summary>
+    /// <summary>The player's own tools folder (%LOCALAPPDATA%\OkPlayer\tools), then the tool next to the app,
+    /// then PATH. Putting the tools folder first lets a newer user-installed binary override the bundled copy
+    /// without waiting for an app update. Relative PATH entries are skipped, so a program lying in the current
+    /// folder is never run.</summary>
     internal static string? FindTool(
         string name, string appFolder, string localAppData, string? path, Func<string, bool> exists)
     {
-        var folders = new List<string> { appFolder };
+        var folders = new List<string>();
         if (localAppData.Length > 0)
             folders.Add(Path.Combine(localAppData, "OkPlayer", "tools"));
+        folders.Add(appFolder);
         foreach (string entry in (path ?? string.Empty).Split(Path.PathSeparator))
             folders.Add(entry.Trim().Trim('"'));
         foreach (string folder in folders)
