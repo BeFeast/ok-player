@@ -330,21 +330,25 @@ public sealed partial class HistoryView : UserControl
 
     // ---- row interaction ----
 
+    /// <summary>The row an element of the list or the grid belongs to. Both templates put it in Tag:
+    /// ItemsRepeater, unlike ItemsControl, sets no DataContext on a template that uses x:Bind.</summary>
+    private static HistoryRow? RowOf(object sender) => (sender as FrameworkElement)?.Tag as HistoryRow;
+
     private void OnRowPointerEntered(object sender, PointerRoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
+        if (RowOf(sender) is { } row)
             row.Hovered = true;
     }
 
     private void OnRowPointerExited(object sender, PointerRoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
+        if (RowOf(sender) is { } row)
             row.Hovered = false;
     }
 
     private void OnRowTapped(object sender, TappedRoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is not HistoryRow row)
+        if (RowOf(sender) is not { } row)
             return;
         if (row.IsAvailable)
         {
@@ -359,7 +363,7 @@ public sealed partial class HistoryView : UserControl
 
     private void OnRowContextRequested(UIElement sender, ContextRequestedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is not HistoryRow row)
+        if (RowOf(sender) is not { } row)
             return;
         Point pt = e.TryGetPosition(sender, out var p) ? p : new Point(0, 0);
         ShowRowMenu(row, (FrameworkElement)sender, pt);
@@ -368,8 +372,8 @@ public sealed partial class HistoryView : UserControl
 
     private void OnRowMenuClick(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement fe && fe.DataContext is HistoryRow row)
-            ShowRowMenu(row, fe, null);
+        if (RowOf(sender) is { } row)
+            ShowRowMenu(row, (FrameworkElement)sender, null);
     }
 
     /// <summary>The overflow button opens its menu via <see cref="OnRowMenuClick"/> (Click). Swallow the
@@ -459,7 +463,7 @@ public sealed partial class HistoryView : UserControl
 
     private void OnRowFindClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
+        if (RowOf(sender) is { } row)
             _ = FindAsync(row);
     }
 

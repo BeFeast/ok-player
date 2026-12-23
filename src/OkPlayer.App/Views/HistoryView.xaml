@@ -154,7 +154,7 @@
                                         <ItemsControl ItemsSource="{x:Bind Rows}">
                                             <ItemsControl.ItemTemplate>
                                                 <DataTemplate x:DataType="vm:HistoryRow">
-                                                    <Grid Tapped="OnRowTapped" ContextRequested="OnRowContextRequested"
+                                                    <Grid Tag="{x:Bind}" Tapped="OnRowTapped" ContextRequested="OnRowContextRequested"
                                                           PointerEntered="OnRowPointerEntered" PointerExited="OnRowPointerExited"
                                                           Background="Transparent" Padding="0" Margin="0,1">
                                                         <!-- hover background (fades in on pointer-over) -->
@@ -185,7 +185,7 @@
                                                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                                                            ToolTipService.ToolTip="{x:Bind Path}" />
                                                             </StackPanel>
-                                                            <Button Grid.Column="1" Content="Find&#x2026;" Click="OnRowFindClick" Tapped="OnRowMenuButtonTapped"
+                                                            <Button Grid.Column="1" Content="Find&#x2026;" Tag="{x:Bind}" Click="OnRowFindClick" Tapped="OnRowMenuButtonTapped"
                                                                     Visibility="{x:Bind FindVisibility, Mode=OneWay}" Margin="13,0,0,0" Padding="10,4"
                                                                     FontSize="12" CornerRadius="7" VerticalAlignment="Center"
                                                                     AutomationProperties.Name="{x:Bind FindName}"
@@ -221,7 +221,7 @@
                                                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                                             </StackPanel>
                                                             <!-- overflow -->
-                                                            <Button Grid.Column="3" Click="OnRowMenuClick" Tapped="OnRowMenuButtonTapped"
+                                                            <Button Grid.Column="3" Tag="{x:Bind}" Click="OnRowMenuClick" Tapped="OnRowMenuButtonTapped"
                                                                     Width="30" Height="30" Padding="0"
                                                                     VerticalAlignment="Center" CornerRadius="7" BorderThickness="0"
                                                                     Background="Transparent" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -254,7 +254,7 @@
                                             </ItemsRepeater.Layout>
                                             <ItemsRepeater.ItemTemplate>
                                                 <DataTemplate x:DataType="vm:HistoryRow">
-                                                    <Grid Tapped="OnRowTapped" ContextRequested="OnRowContextRequested"
+                                                    <Grid Tag="{x:Bind}" Tapped="OnRowTapped" ContextRequested="OnRowContextRequested"
                                                           PointerEntered="OnRowPointerEntered" PointerExited="OnRowPointerExited"
                                                           Background="Transparent" Height="158">
                                                         <Border CornerRadius="10" Background="{ThemeResource OkSubtleFillStrongBrush}"
@@ -284,12 +284,12 @@
                                                                                FontSize="10" FontWeight="SemiBold" Foreground="White" />
                                                                 </Grid>
                                                             </Border>
-                                                            <Button Grid.Row="0" Content="Find&#x2026;" Click="OnRowFindClick" Tapped="OnRowMenuButtonTapped"
+                                                            <Button Grid.Row="0" Content="Find&#x2026;" Tag="{x:Bind}" Click="OnRowFindClick" Tapped="OnRowMenuButtonTapped"
                                                                     Visibility="{x:Bind FindVisibility, Mode=OneWay}" Margin="6,6,0,0" Padding="10,4"
                                                                     HorizontalAlignment="Left" VerticalAlignment="Top" FontSize="12" CornerRadius="7"
                                                                     AutomationProperties.Name="{x:Bind FindName}"
                                                                     ToolTipService.ToolTip="Choose where this file is now" />
-                                                            <Button Grid.Row="0" Click="OnRowMenuClick" Tapped="OnRowMenuButtonTapped" Width="28" Height="28"
+                                                            <Button Grid.Row="0" Tag="{x:Bind}" Click="OnRowMenuClick" Tapped="OnRowMenuButtonTapped" Width="28" Height="28"
                                                                     Padding="0" Margin="0,6,6,0" HorizontalAlignment="Right" VerticalAlignment="Top"
                                                                     CornerRadius="7" BorderThickness="0" Background="#99000000" Foreground="White"
                                                                     Opacity="{x:Bind Hovered, Mode=OneWay, Converter={StaticResource BoolToOpacity}}"

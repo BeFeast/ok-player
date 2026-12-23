@@ -64,6 +64,12 @@ public sealed record HomeLead(string Path, HomeAction Action, string Eyebrow, st
         => string.Equals(path, other, path.Contains("://", StringComparison.Ordinal)
             ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Whether Home may make a picture for an item now. While media is loaded only that film gets one,
+    /// from the engine that has it open already; for any other item a second one would have to decode.</summary>
+    /// <param name="loadedPath">What is loaded in this window, or null.</param>
+    public static bool CanMakePicture(string path, string? loadedPath)
+        => loadedPath is null || (IsSameMedia(path, loadedPath) && !MediaFormats.IsAudio(path));
+
     private static DateTimeOffset OpenedAt(FileRecord record)
         => DateTimeOffset.TryParse(record.LastOpenedUtc, CultureInfo.InvariantCulture,
             DateTimeStyles.AssumeUniversal, out var opened) ? opened : DateTimeOffset.MinValue;

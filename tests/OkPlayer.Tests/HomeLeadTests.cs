@@ -141,4 +141,13 @@ public sealed class HomeLeadTests : IDisposable
     [InlineData(@"C:\a.mkv", null, false)]
     public void SameMedia_IgnoresCaseInPathsOnly(string path, string? other, bool same)
         => Assert.Equal(same, HomeLead.IsSameMedia(path, other));
+
+    [Theory]
+    [InlineData(Film, null, true)]
+    [InlineData(@"C:\media\song.flac", null, true)]
+    [InlineData(Film, @"c:\MEDIA\film.mkv", true)]            // the loaded film, by its own engine
+    [InlineData(@"C:\media\other.mkv", Film, false)]        // would need a second engine
+    [InlineData(@"C:\media\song.flac", @"C:\media\song.flac", false)]
+    public void WhileMediaIsLoaded_OnlyThatFilmGetsAPicture(string path, string? loaded, bool can)
+        => Assert.Equal(can, HomeLead.CanMakePicture(path, loaded));
 }

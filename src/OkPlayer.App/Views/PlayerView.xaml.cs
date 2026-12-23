@@ -1257,6 +1257,8 @@ public sealed partial class PlayerView : UserControl
     {
         if (!Vm.HasMedia)
             return; // the menu items are IsEnabled-bound to HasMedia, but guard here too: never enter PiP on the welcome screen
+        if (!OnVideo)
+            ReturnToVideo(); // the small window is for the film, not for Home or History
         MiniPlayerRequested?.Invoke(this, EventArgs.Empty);
     }
 
@@ -1734,8 +1736,8 @@ public sealed partial class PlayerView : UserControl
             const double minUsableLuma = 22; // below this a thumbnail reads as a black block — show the gradient
             foreach (var entry in Recents.ToList())
             {
-                if (Vm.HasMedia) // playback started — stop the background pass
-                    break;
+                if (!OkPlayer.Core.HomeLead.CanMakePicture(entry.Path, Vm.HasMedia ? _currentPath : null))
+                    continue;
                 var rec = _history.Get(entry.Path);
                 string poster = System.IO.Path.Combine(dir, PosterHash(entry.Path) + ".png");
                 if (IsYouTube(entry.Path))
@@ -1758,9 +1760,10 @@ public sealed partial class PlayerView : UserControl
                     continue;
                 }
 
-                if (!await _posterThumbs.OpenAsync(entry.Path))
-                    continue;
-                var (frame, frameLuma) = await PickRepresentativeFrameAsync(rec is { Duration: > 0 } ? rec.Duration : 0);
+                double duration = rec is { Duration: > 0 } ? rec.Duration : 0;
+                var (frame, frameLuma) = Vm.HasMedia ? await PickLoadedFilmFrameAsync(entry.Path, duration) : (null, -1);
+                if (frame is null && !Vm.HasMedia && await _posterThumbs.OpenAsync(entry.Path)) // also when it was closed meanwhile
+                    (frame, frameLuma) = await PickRepresentativeFrameAsync(_posterThumbs, duration);
                 if (frame is null)
                     continue; // nothing decoded (transient) — retry on a later pass, don't give up
                 if (frameLuma < minUsableLuma)
@@ -1774,7 +1777,9 @@ public sealed partial class PlayerView : UserControl
                 }
                 try { System.IO.File.Copy(frame, poster, overwrite: true); } catch { continue; }
                 _history.SetPoster(entry.Path, poster);
-                DispatcherQueue.TryEnqueue(() => entry.Poster = PosterImage.Load(poster));
+                // Home may have listed its items again while the frame was made.
+                DispatcherQueue.TryEnqueue(() =>
+                    (Recents.FirstOrDefault(shown => shown.Path == entry.Path) ?? entry).Poster = PosterImage.Load(poster));
             }
         }
         catch { /* best effort */ }
@@ -1824,11 +1829,23 @@ public sealed partial class PlayerView : UserControl
         DispatcherQueue.TryEnqueue(() => entry.Poster = PosterImage.Load(posterPath));
     }
 
+    /// <summary>A poster frame of the loaded film, from the engine that makes its seek previews. Null when that
+    /// engine can't open it, or when another file took its place before the choice was made.</summary>
+    private async System.Threading.Tasks.Task<(string? Frame, double Luma)> PickLoadedFilmFrameAsync(string path, double duration)
+    {
+        bool StillLoaded() => Vm.HasMedia && OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath);
+        if (!StillLoaded() || _thumbReady is not { } ready || !await ready || !StillLoaded())
+            return (null, -1);
+        var picked = await PickRepresentativeFrameAsync(_thumbs, duration, StillLoaded);
+        return StillLoaded() ? picked : (null, -1);
+    }
+
     /// <summary>Pick a non-black poster frame. A single fixed 20% grab often lands on a fade/dark scene (studio
     /// logos, dark openings) → a black poster; instead sample a few positions across the file and keep the
     /// brightest. Stops early once a clearly-lit frame is found. Falls back to the brightest sampled frame when
     /// the whole film is dark, and to a single fixed grab when the duration is unknown.</summary>
-    private async System.Threading.Tasks.Task<(string? Frame, double Luma)> PickRepresentativeFrameAsync(double duration)
+    private async System.Threading.Tasks.Task<(string? Frame, double Luma)> PickRepresentativeFrameAsync(
+        ThumbnailService engine, double duration, Func<bool>? stillWanted = null)
     {
         const double litEnough = 48; // mean luma (0–255); a clearly-lit scene, well clear of black/fade frames
         // Sample widely — many films open dark and only brighten mid-reel, so cover 15%–82% of the runtime.
@@ -1837,8 +1854,10 @@ public sealed partial class PlayerView : UserControl
         double bestLuma = -1;
         foreach (double f in fractions)
         {
+            if (stillWanted?.Invoke() == false)
+                break;
             double when = duration > 0 ? Math.Max(3, duration * f) : 30;
-            string? frame = await _posterThumbs.GetThumbnailAsync(when);
+            string? frame = await engine.GetThumbnailAsync(when);
             if (frame is { } && System.IO.File.Exists(frame)
                 && await MeanLumaAsync(frame) is double luma && luma > bestLuma)
             {
@@ -2737,23 +2756,33 @@ public sealed partial class PlayerView : UserControl
     private double? _pendingInitialResume; // explicit resume paired with _pendingInitialPath
     private int? _pendingInitialSub, _pendingInitialAudio; // launch-time track preselection paired with _pendingInitialPath
 
+    private readonly OkPlayer.Core.SubtitleDefaults _subtitleDefaults = new(App.Settings.Current);
+
+    /// <summary>After any setting was saved: write only the subtitle settings that changed, so that the size
+    /// chosen for the playing film survives the others.</summary>
+    public void ApplyChangedSubtitleDefaults()
+        => ApplySubtitleDefaults(_subtitleDefaults.Update(App.Settings.Current));
+
     /// <summary>Apply the user's default subtitle size/position (Settings -> Subtitles) to the engine. Live —
     /// safe to call any time; a no-op when no engine/file is up.</summary>
-    public void ApplySubtitleDefaults()
+    private void ApplySubtitleDefaults(OkPlayer.Core.SubtitleChanges changes)
     {
         try
         {
             if (Video.Engine is { } e)
             {
-                e.SetProperty("sub-scale", App.Settings.Current.SubtitleScale);
+                if (changes.HasFlag(OkPlayer.Core.SubtitleChanges.Size))
+                    e.SetProperty("sub-scale", App.Settings.Current.SubtitleScale);
                 // Appearance preset (Settings -> Subtitles -> STYLE): a fixed set of sub-* style options.
                 // Every preset writes the same options, so switching fully overrides the previous look.
                 // These style mpv's own text-sub renderer; ASS subs keep their embedded styling by design.
-                foreach (var (name, value) in OkPlayer.Core.SubtitleStyle.FromKey(App.Settings.Current.SubtitleStyle).Options)
-                    e.SetProperty(name, value);
+                if (changes.HasFlag(OkPlayer.Core.SubtitleChanges.Style))
+                    foreach (var (name, value) in OkPlayer.Core.SubtitleStyle.FromKey(App.Settings.Current.SubtitleStyle).Options)
+                        e.SetProperty(name, value);
                 // sub-pos is owned by the OSC-lift (it both positions and lifts subtitles); re-apply it for
                 // the current chrome state so a live position change keeps the lift consistent.
-                Vm.ApplySubtitlePosition(App.Settings.Current.SubtitlePosition, _chromeVisible ? ComputeOscLift() : 0);
+                if (changes.HasFlag(OkPlayer.Core.SubtitleChanges.Position))
+                    Vm.ApplySubtitlePosition(App.Settings.Current.SubtitlePosition, _chromeVisible ? ComputeOscLift() : 0);
             }
         }
         catch { /* setting a property never blocks startup/open */ }
@@ -2910,7 +2939,7 @@ public sealed partial class PlayerView : UserControl
             _resumeAudioId = record?.AudioId;
             Vm.SetSpeed(App.Settings.Current.DefaultSpeed); // every file starts at the default speed, incl. 1x
                                                             // (so a manual speed change doesn't carry over)
-            ApplySubtitleDefaults(); // default sub size/position (Settings -> Subtitles)
+            ApplySubtitleDefaults(OkPlayer.Core.SubtitleChanges.All); // default sub size/position (Settings -> Subtitles)
             ApplyAudioDefaults();    // loudness normalization (Settings -> Audio)
             ApplyRememberedTracks(); // reselect the remembered sub/audio track (mpv honours sid/aid as the file loads)
             LoadBookmarks();       // refresh the panel's bookmarks for the new file (panel may be open)
