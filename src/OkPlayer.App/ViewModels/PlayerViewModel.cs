@@ -792,6 +792,10 @@ public partial class PlayerViewModel : ObservableObject
     public double AbLoopAFraction => _abA is double a && Duration > 0 ? System.Math.Clamp(a / Duration, 0, 1) : double.NaN;
     public double AbLoopBFraction => _abB is double b && Duration > 0 ? System.Math.Clamp(b / Duration, 0, 1) : double.NaN;
 
+    /// <summary>A–B loop start/end in seconds, or null when unset.</summary>
+    public double? AbLoopA => _abA;
+    public double? AbLoopB => _abB;
+
     private static double? ParseAbLoop(string? s) =>
         s is null || s == "no" ? null
         : double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v) ? v

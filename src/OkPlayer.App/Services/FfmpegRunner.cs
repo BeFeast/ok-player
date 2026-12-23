@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -9,7 +10,7 @@ namespace OkPlayer.App.Services;
 
 /// <summary>
 /// A thin, robust wrapper around the bundled <c>ffmpeg.exe</c> for media-processing tasks (subtitle-sync audio
-/// clips today; cut/convert/remux later). Resolves the binary next to the app (it ships in the same folder, fetched
+/// clips, Export Clip). Resolves the binary next to the app (it ships in the same folder, fetched
 /// into <c>native/ffmpeg/</c> and copied at build), falling back to <c>ffmpeg</c> on PATH for the dev loop.
 /// Captures stderr, enforces a timeout/cancellation, and throws <see cref="FfmpegException"/> on failure.
 /// </summary>
@@ -42,21 +43,30 @@ public static class FfmpegRunner
 
     /// <summary>Run ffmpeg with the given arguments. Returns when it exits 0; throws <see cref="FfmpegException"/>
     /// on a non-zero exit (with the tail of stderr) or a timeout. Runs off the UI thread.</summary>
-    public static async Task RunAsync(string arguments, TimeSpan timeout, CancellationToken ct = default)
+    public static Task RunAsync(string arguments, TimeSpan timeout, CancellationToken ct = default)
+        => RunAsync(new ProcessStartInfo { Arguments = arguments }, null, timeout, ct);
+
+    /// <summary>Run ffmpeg with a list of arguments, each passed on exactly as given, and no time limit.
+    /// <paramref name="onOutput"/> gets the lines of standard output on a background thread.</summary>
+    public static Task RunAsync(IReadOnlyList<string> arguments, Action<string> onOutput, CancellationToken ct)
+        => RunAsync(new ProcessStartInfo(ExecutablePath, arguments), onOutput, Timeout.InfiniteTimeSpan, ct);
+
+    private static async Task RunAsync(
+        ProcessStartInfo psi, Action<string>? onOutput, TimeSpan timeout, CancellationToken ct)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = ExecutablePath,
-            Arguments = arguments,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
+        psi.FileName = ExecutablePath;
+        psi.RedirectStandardError = true;
+        psi.RedirectStandardOutput = true;
+        psi.StandardErrorEncoding = Encoding.UTF8;
+        psi.StandardOutputEncoding = Encoding.UTF8;
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
 
         using var proc = new Process { StartInfo = psi };
         var stderr = new StringBuilder();
         proc.ErrorDataReceived += (_, e) => { if (e.Data is { } s) stderr.AppendLine(s); };
+        if (onOutput is not null)
+            proc.OutputDataReceived += (_, e) => { if (e.Data is { } s) onOutput(s); };
 
         try { proc.Start(); }
         catch (Exception ex) { throw new FfmpegException($"Could not start ffmpeg ({ExecutablePath}): {ex.Message}", ex); }
@@ -72,7 +82,7 @@ public static class FfmpegRunner
         }
         catch (OperationCanceledException)
         {
-            TryKill(proc);
+            await KillAsync(proc).ConfigureAwait(false);
             if (ct.IsCancellationRequested) throw; // caller cancelled — propagate
             throw new FfmpegException($"ffmpeg timed out after {timeout.TotalSeconds:0}s");
         }
@@ -81,9 +91,15 @@ public static class FfmpegRunner
             throw new FfmpegException($"ffmpeg exited {proc.ExitCode}. {Tail(stderr.ToString())}");
     }
 
-    private static void TryKill(Process p)
+    // Kill only asks: until the process is gone it still holds its output file, and the caller wants to delete that.
+    private static async Task KillAsync(Process p)
     {
-        try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+        try
+        {
+            if (!p.HasExited) p.Kill(entireProcessTree: true);
+            await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch { /* already gone */ }
     }
 
     // Last few stderr lines — enough to diagnose without dumping ffmpeg's full banner.
