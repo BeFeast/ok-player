@@ -384,11 +384,11 @@ pub(crate) fn mpris_track_transition_seek(
 }
 
 pub(crate) fn mpris_seeked_position(previous: &MprisSnapshot, next: &MprisSnapshot) -> Option<i64> {
+    // Not the title or the duration: both arrive late, in the same poll as the resume jump.
     let same_media = previous.has_media
         && next.has_media
-        && previous.title == next.title
-        && previous.uri == next.uri
-        && previous.duration_us == next.duration_us;
+        && previous.source_generation == next.source_generation
+        && previous.uri == next.uri;
     if !same_media {
         return None;
     }
