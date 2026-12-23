@@ -62,7 +62,8 @@ extension VerifyRun {
             let appearance = window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
             checkAbout(appearance == (options.appearance == "dark" ? .darkAqua : .aqua), "appearance")
             let badRows = pane.specRows.compactMap(rowProblem)
-            checkAbout(pane.cards.count == 3 && pane.specRows.count == 15 && badRows.isEmpty, "rows_fit")
+            checkAbout(pane.cards.count == 3 && pane.specRows.count == (pane.diagnostics.testBuild == nil ? 15 : 17)
+                       && badRows.isEmpty, "rows_fit")
             if step.expect == .aboutIdentity {
                 checkAbout(!pane.mark.visibleRect.isEmpty, "mark_visible")
             }

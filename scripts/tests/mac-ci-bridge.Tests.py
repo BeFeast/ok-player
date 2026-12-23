@@ -104,6 +104,12 @@ class FakeRemote:
         self.events.append(("push", sha, ref))
         self.refs[ref] = sha
 
+    def main_sha(self, main):
+        return "c" * 40
+
+    def advance(self, sha, ref):
+        self.refs[ref] = sha
+
     def delete(self, ref):
         self.events.append(("delete", ref))
         self.refs.pop(ref, None)
@@ -781,6 +787,34 @@ class GitRemoteTests(unittest.TestCase):
             self.assertEqual(remote.sha_of(REF), second)
             self.assertTrue(remote.delete_if_at(REF, second))
             self.assertIsNone(remote.sha_of(REF))
+
+    def test_main_travels_with_the_commit_and_never_moves_back(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            repo, mirror = Path(scratch, "repo"), Path(scratch, "mirror.git")
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            older = commit(repo, "a.txt", "1\n")
+            newer = commit(repo, "a.txt", "2\n")
+            subprocess.run(["git", "init", "-q", "--bare", str(mirror)], check=True)
+            remote = bridge.GitRemote(str(repo), str(mirror))
+            self.assertEqual(remote.main_sha("main"), newer)
+            remote.advance(older, bridge.BASE_REF)
+            remote.advance(newer, bridge.BASE_REF)
+            remote.advance(older, bridge.BASE_REF)
+            self.assertEqual(remote.sha_of(bridge.BASE_REF), newer)
+            with self.assertRaisesRegex(bridge.BridgeError, "fetch main"):
+                remote.main_sha("origin/main")
+            with self.assertRaisesRegex(bridge.BridgeError, "failed"):
+                bridge.GitRemote(str(repo), str(Path(scratch, "absent"))).advance(newer, bridge.BASE_REF)
+
+    def test_the_run_starts_only_after_main_is_on_the_mirror(self):
+        class Ordered(FakeRemote):
+            def push(self, sha, ref):
+                assert self.refs.get(bridge.BASE_REF) == "c" * 40
+                super().push(sha, ref)
+
+        passed, *_ = run_bridge(FakeGitHub([("completed", "success")], artifact_zip()), remote=Ordered())
+        self.assertTrue(passed)
 
 
 class DeadlineAndProgressTests(unittest.TestCase):

@@ -81,6 +81,9 @@ ARTIFACT_PREFIX = "macos-player-"
 STATUS_CONTEXT = "macOS PR check / manual bridge"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 NO_COMMIT = "0" * 40
+# Forgejo's main on the mirror, whose own main can be days behind. The build tells a
+# commit of main from a test build by it. Outside mac-ci/, so pushing it starts no run.
+BASE_REF = "mac-ci-base"
 BRIDGE_REF = re.compile(r"^mac-ci/[A-Za-z0-9._/-]+$")
 BUILD_JOB = "Build Apple Silicon app (GitHub-hosted)"
 AGGREGATE_JOB = "Aggregate macOS build and verification"
@@ -388,6 +391,18 @@ class GitRemote:
     def push(self, sha, ref):
         self._git("push", "--force", self.url, f"{sha}:refs/heads/{ref}")
 
+    def advance(self, sha, ref):
+        """Move the branch forward to `sha`; one that a newer clone already moved on stays."""
+        result = self._git("push", self.url, f"{sha}:refs/heads/{ref}", check=False)
+        if result.returncode != 0 and not re.search(r"non-fast-forward|fetch first", result.stderr):
+            raise BridgeError(f"git push of {ref} failed: {result.stderr.strip()}")
+
+    def main_sha(self, main):
+        result = self._git("rev-parse", "--verify", "--quiet", f"{main}^{{commit}}", check=False)
+        if result.returncode != 0:
+            raise BridgeError(f"{main} is not in the clone; fetch main, or name it with --main")
+        return result.stdout.strip()
+
     def delete(self, ref):
         self._git("push", self.url, f":refs/heads/{ref}")
 
@@ -474,12 +489,13 @@ class Bridge:
         self.sleep, self.clock, self.poll_seconds = sleep, clock, poll_seconds
         self.start_timeout, self.forgejo = start_timeout, forgejo
 
-    def run(self, sha, ref, timeout_seconds, download_dir=None, *,
+    def run(self, sha, ref, timeout_seconds, download_dir=None, *, main="origin/main",
             max_timeout_seconds=None, stall_timeout_seconds=None):
         """Build `sha` through the bridge branch `ref`; return (passed, report lines)."""
         run_id, finished, report = None, False, [f"### macOS build of {sha}"]
         self._status(sha, "pending", "Waiting for the GitHub-hosted macOS build")
         try:
+            self.remote.advance(self.remote.main_sha(main), BASE_REF)
             known = {run["id"] for run in self.github.runs(ref, sha)}
             if self.remote.sha_of(ref) == sha:
                 # A push that changes nothing starts no workflow run.
@@ -789,7 +805,7 @@ def run(args):
     bridge = Bridge(GitHub(args.github_repo, token), GitRemote(args.repo, args.remote),
                     poll_seconds=args.poll_seconds, forgejo=forgejo)
     passed, report = bridge.run(
-        args.sha, args.ref, args.timeout_minutes * 60, args.download_dir,
+        args.sha, args.ref, args.timeout_minutes * 60, args.download_dir, main=args.main,
         max_timeout_seconds=max_timeout_minutes * 60,
         stall_timeout_seconds=args.stall_timeout_minutes * 60,
     )
@@ -823,6 +839,8 @@ def main(argv):
     run_parser.add_argument("--sha", required=True, help="full commit SHA, present in --repo")
     run_parser.add_argument("--ref", required=True, help="bridge branch, for example mac-ci/pr-123")
     run_parser.add_argument("--repo", default=".")
+    run_parser.add_argument("--main", default="origin/main",
+                            help="Forgejo's main in --repo; the build marks a commit outside it as a test build")
     run_parser.add_argument("--github-repo", default="BeFeast/ok-player")
     run_parser.add_argument("--remote", help="push URL of the mirror (default: its HTTPS URL)")
     run_parser.add_argument("--download-dir", help="extract the run's artifact here")

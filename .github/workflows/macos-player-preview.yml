@@ -277,8 +277,8 @@ jobs:
         shell: bash
         env:
           OKP_MACOS_BUILD_NUMBER: ${{ github.run_number }}
-          # The bridge pushes commits of main here before the mirror's own main moves.
-          OKP_MACOS_MAIN_REF: ${{ github.ref == 'refs/heads/mac-ci/main' && 'HEAD' || 'origin/main' }}
+          # The bridge brings Forgejo's main along; the mirror's own main can be days behind.
+          OKP_MACOS_MAIN_REF: ${{ github.event_name == 'push' && 'origin/mac-ci-base' || 'origin/main' }}
         run: |
           set -Eeuo pipefail
           bash scripts/build-macos-preview.sh

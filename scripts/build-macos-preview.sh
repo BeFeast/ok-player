@@ -28,6 +28,12 @@ if test -n "${OKP_SIGNING_MODE:-}" && test "$OKP_SIGNING_MODE" != "$signing_mode
   echo "build-macos-preview: OKP_SIGNING_MODE=$OKP_SIGNING_MODE disagrees with the signing identity ($signing_mode)" >&2
   exit 1
 fi
+# The Info.plist stamp needs main; say so before the long build, not after it.
+main_ref="${OKP_MACOS_MAIN_REF:-origin/main}"
+if ! git -C "$root" rev-parse --verify --quiet "$main_ref^{commit}" >/dev/null; then
+  echo "build-macos-preview: $main_ref is not in the clone; fetch main or set OKP_MACOS_MAIN_REF" >&2
+  exit 1
+fi
 package="$root/macos"
 mkdir -p "$OKP_MACOS_OUTPUT"
 output="$(cd "$OKP_MACOS_OUTPUT" && pwd)"
@@ -96,7 +102,7 @@ relocate "$app/Contents/MacOS/ok-player"
 cp "$frameworks/"*.dylib "$app/Contents/Frameworks/"
 
 python3 "$root/scripts/generate-macos-info-plist.py" "$package/Info.plist" "$app/Contents/Info.plist" \
-  --repo "$root" --build-number "${OKP_MACOS_BUILD_NUMBER:-0}" --main "${OKP_MACOS_MAIN_REF:-origin/main}" \
+  --repo "$root" --build-number "${OKP_MACOS_BUILD_NUMBER:-0}" --main "$main_ref" \
   --document-types "$work/document-types.plist" | tee "$output/version.txt"
 plutil -insert OKPPackageKind -string "ZIP preview" "$app/Contents/Info.plist"
 plutil -insert OKPUpdateSigningMode -string "$signing_mode" "$app/Contents/Info.plist"

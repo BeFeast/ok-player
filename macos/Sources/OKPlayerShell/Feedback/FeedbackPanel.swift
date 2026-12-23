@@ -92,14 +92,13 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     private var token: String?
     private let client: FeedbackClient
     private unowned let app: PlayerApp
-    private let metadata: FeedbackReport.Metadata
+    let metadata: FeedbackReport.Metadata
     private let diagnostics: FeedbackReport.Diagnostics
 
-    init(app: PlayerApp, client: FeedbackClient, form: FeedbackForm) {
+    init(app: PlayerApp, client: FeedbackClient, form: FeedbackForm, bundle: Bundle = .main) {
         self.app = app
         self.client = client
         token = form.draft?.token
-        let bundle = Bundle.main
         #if arch(arm64)
         let architecture = "aarch64"
         #else

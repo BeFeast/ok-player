@@ -36,6 +36,37 @@ final class TestBuildTests: XCTestCase {
     }
 
     @MainActor
+    func testUpdatesAndAFeedbackReportNameTheTestBuild() throws {
+        _ = NSApplication.shared
+        let app = try bundle(["OKPTestBase": "main 42 (01234567)", "OKPTestRepairs": ["#7"]])
+        let published = try bundle([:])
+        let summary = "main 42 (01234567) + #7"
+
+        let reply = try GoldenFixtures.decode(QueryReply.self, "settings/reply-settings.json")
+        guard case .settings(let state) = reply.result else { return XCTFail("Not a settings reply") }
+        let window = SettingsWindow(state: state)
+        window.updates = PlayerUpdates(bundle: app, defaults: nil)
+        window.testBuild = TestBuild(bundle: published)
+        window.navigate(to: .updates)
+        XCTAssertFalse(texts(in: try XCTUnwrap(window.contentView)).contains("Test build"))
+        window.testBuild = TestBuild(bundle: app)
+        window.refreshUpdates()
+        let shown = texts(in: try XCTUnwrap(window.contentView))
+        XCTAssertTrue(shown.contains("Test build"))
+        XCTAssertTrue(shown.contains(summary))
+
+        let player = PlayerApp()
+        player.window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 200), styleMask: [.titled],
+                                 backing: .buffered, defer: true)
+        func metadata(_ bundle: Bundle) -> FeedbackReport.Metadata {
+            FeedbackPanel(app: player, client: .init(directory: ""),
+                          form: .init(privacy: "", reporterName: "", draft: nil), bundle: bundle).metadata
+        }
+        XCTAssertEqual(metadata(app).testBuild, summary)
+        XCTAssertNil(metadata(published).testBuild)
+    }
+
+    @MainActor
     func testAPublishedBuildShowsNoMark() throws {
         let about = AboutDiagnostics(bundle: try bundle([:]), runtime: nil)
         XCTAssertNil(about.testBuild)

@@ -234,7 +234,9 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   reads changed (the bridge's `MACOS_PATHS`: `macos/`, the macOS scripts, `brand/`,
   the Cargo manifest and lock file, okp-ffi, okp-session, okp-mpv, okp-core and both
   workflow files), the check passes at once.
-- Otherwise `run` pushes the head commit to `mac-ci/pr-<number>` on the GitHub mirror.
+- Otherwise `run` pushes the head commit to `mac-ci/pr-<number>` on the GitHub mirror,
+  after moving `mac-ci-base` there to Forgejo's `main`: the build tells a commit of `main`
+  from a test build by it. That branch stays and only moves forward.
   That push starts `.github/workflows/macos-player-preview.yml`; no GitHub pull request
   is opened. The bridge waits up to 140 minutes (82 when started by hand), prints the
   run link, fails unless the
