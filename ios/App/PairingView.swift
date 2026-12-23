@@ -32,6 +32,7 @@ struct PairingView: View {
             text = ""
             await pairing.start(clientName: AppModel.phoneName)
         }
+        .onDisappear { Task { await pairing.cancel() } }
         .onChange(of: pairing.phase, initial: true) { _, phase in
             if case .done(let player) = phase { model.use(player) }
             if case .enterCode = phase { focused = true }

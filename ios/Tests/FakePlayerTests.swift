@@ -130,6 +130,34 @@ final class FakePlayerTests: XCTestCase {
         XCTAssertEqual(title, "Another phone is pairing")
     }
 
+    func testLeavingTheCodeScreenLetsAnotherPhonePair() async throws {
+        let pairing = Pairing(name: "Desk", expected: nil, candidates: [endpoint], memory: memory, tokens: tokens)
+        await pairing.start(clientName: "Test phone")
+        await pairing.cancel()
+        guard case .failed = pairing.phase else { return XCTFail("\(pairing.phase)") }
+        let offer = try await PlayerClient(endpoint: endpoint).pair(clientID: "other", clientName: "Other phone")
+        XCTAssertFalse(offer.pairingID.isEmpty)
+    }
+
+    func testCancellingAFinishedPairingKeepsThePhone() async throws {
+        let pairing = Pairing(name: "Desk", expected: nil, candidates: [endpoint], memory: memory, tokens: tokens)
+        await pairing.start(clientName: "Test phone")
+        await pairing.type("123456")
+        await pairing.cancel()
+        guard case .done(let player) = pairing.phase else { return XCTFail("\(pairing.phase)") }
+        let info = try await PlayerClient(endpoint: endpoint, token: tokens.token(for: player.id)).info().info
+        XCTAssertTrue(info.paired)
+    }
+
+    func testUnpairingEndsTheToken() async throws {
+        let player = try await pair()
+        let client = PlayerClient(endpoint: endpoint, token: tokens.token(for: player.id))
+        try await client.unpair()
+        let info = try await client.info().info
+        XCTAssertFalse(info.paired)
+        XCTAssertTrue(info.addresses.isEmpty)
+    }
+
     func testAKnownPlayerAtATypedAddressNeedsNoNewCode() async throws {
         let player = try await pair()
         let again = Pairing(name: "127.0.0.1", expected: nil, candidates: [endpoint], memory: memory, tokens: tokens)

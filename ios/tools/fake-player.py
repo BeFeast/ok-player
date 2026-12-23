@@ -405,6 +405,21 @@ class Player:
             print("Paired.", flush=True)
             return {"token": token, "player": self.info(True)}
 
+    def cancel(self, body):
+        with self.lock:
+            if self.pairing and self.pairing["id"] == body.get("pairing_id"):
+                self.end_unconfirmed()
+                print("Pairing cancelled.", flush=True)
+            return {}
+
+    def unpair(self, header):
+        with self.lock:
+            self.tokens.pop(hashlib.sha256(header[7:].encode()).hexdigest(), None)
+            if self.keep:
+                self.keep.write_text(json.dumps(self.tokens))
+            print("Unpaired.", flush=True)
+            return {}
+
     def info(self, paired, host=None):
         info = {"protocol": 1, "id": self.id, "name": self.options.name, "platform": self.options.platform,
                 "version": "0.0.0-fake", "auth": ["code"], "fingerprint": None, "paired": paired,
@@ -489,11 +504,15 @@ class Handler(BaseHTTPRequestHandler):
             return 202, player.pair(body)
         if call == ("POST", "/v1/pair/confirm"):
             return 200, player.confirm(body)
+        if call == ("POST", "/v1/pair/cancel"):
+            return 200, player.cancel(body)
         if not paired:
             raise Refused(401, "unpaired", "Pair this phone again.")
         if call == ("GET", "/v1/state"):
             with player.lock:
                 return 200, player.state()
+        if call == ("POST", "/v1/unpair"):
+            return 200, player.unpair(self.headers["Authorization"])
         if call == ("POST", "/v1/command"):
             return 200, player.command(body)
         if call == ("POST", "/v1/play"):

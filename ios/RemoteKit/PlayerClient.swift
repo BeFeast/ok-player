@@ -52,6 +52,18 @@ public struct PlayerClient: Sendable {
         try await post("/v1/pair/confirm", ["pairing_id": pairingID, "code": code], timeout: 8)
     }
 
+    /// Takes the code off the player's screen, so another phone can pair at once.
+    public func cancelPairing(_ pairingID: String) async throws {
+        try await tell("/v1/pair/cancel", ["pairing_id": pairingID])
+    }
+
+    /// Removes this phone from the player's list.
+    public func unpair() async throws { try await tell("/v1/unpair", [String: String]()) }
+
+    private func tell(_ path: String, _ body: [String: String]) async throws {
+        _ = try await send(HTTPRequest(method: "POST", target: path, token: token, body: try JSONEncoder().encode(body)), timeout: 5)
+    }
+
     /// The body carries an id the player remembers, so sending it again is safe.
     private func retryingLostReply<T>(_ call: () async throws -> T) async throws -> T {
         do { return try await call() } catch is ConnectionFailure {

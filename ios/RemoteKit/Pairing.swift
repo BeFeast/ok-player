@@ -76,6 +76,17 @@ public final class Pairing {
         } catch { end(error) }
     }
 
+    /// The user left the code screen. A code nobody needs any more should not stay on the player.
+    public func cancel() async {
+        switch phase {
+        case .enterCode, .checking: break
+        default: return
+        }
+        guard let winner else { return }
+        phase = .failed(title: "Pairing was cancelled", detail: "Ask the player for a new code.")
+        try? await client(winner).cancelPairing(pairingID)
+    }
+
     public func expire() {
         if case .enterCode = phase { phase = .failed(title: "The code expired", detail: "Ask the player for a new one.") }
     }
