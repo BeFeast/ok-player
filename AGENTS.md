@@ -13,6 +13,7 @@ rust/crates/okp-linux-gtk  Linux shell (GTK4, gtk-rs/Relm4)
 rust/crates/okp-mpv, okp-session, okp-test-fixtures
 src/OkPlayer.*             Windows shell (C#, WinUI 3, Mica), OkPlayer.sln
 macos/                     macOS shell (Swift package)
+tvos/, android/            Apple TV and Android TV apps over okp-ffi
 browser-extension/, native/  browser bridge and native host
 scripts/, scripts/tests/   CI gates and their tests
 .forgejo/workflows/        rust.yml, macos-pr-check.yml, macos-player-preview.yml, github-intake.yml
@@ -31,6 +32,7 @@ Durations are from Forgejo CI (2026-11-09); local runs not measured.
 | Gate scripts | `python3 scripts/check-unfinished-work.py --root .`, `python3 scripts/check-source-grep-tests.py --root .` | anywhere with Python 3 | not measured |
 | Browser bridge tests | `node --test browser-extension/tests/bridge.test.mjs`, `python3 -m unittest discover -s browser-extension/tests -p 'test_*.py'` | anywhere | not measured |
 | macOS app | job «Apple Silicon app (GitHub-hosted)» in `macos-pr-check.yml` | CI only | 269–450 s |
+| Android TV app | `android/build.sh debug`, then `android/verify-remote.py` (`android/README.md`) | a build host with an Android SDK and NDK; no CI job yet | not measured |
 | Windows | `.github/workflows/ci.yml` on `windows-latest` | GitHub only; WinUI does not build on Linux | not measured |
 
 ## Merge gate

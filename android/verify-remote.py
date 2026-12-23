@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Drive the app on an Android TV emulator as a phone would, against a synthetic Jellyfin.
+
+Usage: verify-remote.py --serial emulator-5554 --app APK --test APK [--pictures DIR]
+
+Build both packages with `build.sh debug`. The steps in tvtest/ press the TV remote's buttons
+and this script plays the phone. All connections stay on loopback, through adb. It installs the
+app afresh, gives it a permission and reboots the emulator, so it refuses a real TV.
+"""
+import argparse
+import importlib.util
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("tv", ROOT / "tvos/verify-remote.py")
+tv = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(tv)
+APP = "com.befeast.okplayer.tv"
+TEST = "com.befeast.okplayer.tvtest"
+PLAYER_PORT = 44650
+check = tv.check
+
+
+class Jellyfin(tv.Jellyfin):
+    def do_GET(self):
+        self.server.devices.add(self.headers.get("Authorization", ""))
+        super().do_GET()
+
+
+class Emulator:
+    def __init__(self, adb, serial, server_port):
+        self.adb, self.server_port, self.port = [adb, "-s", serial], server_port, None
+        self.logs = ""
+
+    def run(self, *command):
+        done = subprocess.run([*self.adb, *command], text=True, capture_output=True)
+        if done.returncode:
+            raise SystemExit(f"FAIL adb {command[0]}: {done.stdout}{done.stderr}")
+        return done.stdout
+
+    def connect(self):
+        self.run("reverse", f"tcp:{self.server_port}", f"tcp:{self.server_port}")
+        self.port = int(self.run("forward", f"tcp:{self.port or 0}", f"tcp:{PLAYER_PORT}") or self.port)
+
+    def keep_logs(self):
+        self.logs += self.run("logcat", "-d")
+
+    def reboot(self):
+        self.keep_logs()
+        before = self.run("shell", "cat", "/proc/sys/kernel/random/boot_id")
+        self.run("reboot")
+        end = time.monotonic() + 240
+        while time.monotonic() < end:
+            time.sleep(1)
+            state = subprocess.run([*self.adb, "shell", "getprop sys.boot_completed; cat /proc/sys/kernel/random/boot_id"],
+                                   text=True, capture_output=True).stdout.split()
+            if len(state) == 2 and state[0] == "1" and state[1] != before.strip():
+                return self.connect()
+        raise SystemExit("FAIL the emulator does not come back")
+
+    def step(self, name, **arguments):
+        return Step(self, name, arguments)
+
+
+class Step:
+    """One test of TvSteps while it runs."""
+
+    def __init__(self, emulator, name, arguments):
+        self.name, self.output = name, ""
+        extra = [part for key, value in arguments.items() for part in ("-e", key, value)]
+        self.process = subprocess.Popen(
+            [*emulator.adb, "shell", "am", "instrument", "-w", "-r", "-e", "class", f"{TEST}.TvSteps#{name}", *extra,
+             f"{TEST}/androidx.test.runner.AndroidJUnitRunner"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def told(self, key):
+        for line in self.process.stdout:
+            self.output += line
+            if match := re.match(rf"INSTRUMENTATION_STATUS: {key}=(\w+)", line):
+                return match[1]
+        raise SystemExit(f"FAIL {self.name}\n{self.output}")
+
+    def done(self):
+        self.output += self.process.stdout.read()
+        self.process.wait()
+        if "OK (1 test)" not in self.output:
+            raise SystemExit(f"FAIL {self.name}\n{self.output}")
+        print(f"ok   on the TV: {self.name}", flush=True)
+
+
+def listens(phone):
+    try:
+        return phone.ask("/v1/info")[0] == 200
+    except (OSError, ValueError):
+        return False
+
+
+def wait_until(what, done, seconds=30):
+    end = time.monotonic() + seconds
+    while not done():
+        if time.monotonic() > end:
+            raise SystemExit(f"FAIL {what}")
+        time.sleep(0.3)
+    print(f"ok   {what}", flush=True)
+
+
+def ask_for_code(phone):
+    status, asked = phone.ask("/v1/pair", {"client_id": str(uuid.uuid4()), "client_name": "Test iPhone"})
+    check(status == 202, "the TV is asked for a code")
+    return asked["pairing_id"]
+
+
+def pair(phone, emulator):
+    asked = ask_for_code(phone)
+    step = emulator.step("readTheCode")
+    status, reply = phone.ask("/v1/pair/confirm", {"pairing_id": asked, "code": step.told("code")})
+    check(status == 200, "the code from the screen pairs the phone")
+    phone.token = reply["token"]
+    step.done()
+
+
+def plays(phone, what, film, start="beginning", reached=0.5):
+    phone.play(film, start)
+    return phone.wait(what, lambda s: s["status"] == "playing" and s["position"] >= reached and s["duration"], 60)
+
+
+def first_use(phone, emulator, server):
+    step = emulator.step("signInAndTurnOn", server=f"http://127.0.0.1:{server.server_port}")
+    step.told("okp")
+    check(not listens(phone), "nothing listens before the switch is on")
+    step.done()
+    check(any('Device="Android TV"' in device for device in server.devices), "Jellyfin knows it as an Android TV")
+    wait_until("the closed app answers", lambda: listens(phone))
+    info = phone.ask("/v1/info")[1]
+    check(info["platform"] == "androidtv", "the player is an Android TV")
+    check(info["capabilities"] == ["browse", "search", "play", "transport"], "it lists only what it can do")
+    check("addresses" not in info and phone.ask("/v1/browse")[0] == 401, "a stranger learns nothing more")
+    check(phone.ask("/v1/play", {"id": str(uuid.uuid4()), "item": "x", "start": "resume"})[0] == 401,
+          "a stranger cannot play")
+
+
+def without_permission(phone, emulator):
+    asked = ask_for_code(phone)
+    time.sleep(1)
+    status, _ = phone.ask("/v1/pair/confirm", {"pairing_id": asked, "code": "000000"})
+    check(status == 410, "a closed app that may not open ends the pairing at once")
+    step = emulator.step("openTheApp")
+    step.told("okp")
+    step.done()
+    pair(phone, emulator)
+    emulator.step("closeTheApp").done()
+    films = phone.ask("/v1/browse?node=jellyfin.movies")[1]["items"]
+    film = next(item["id"] for item in films if item["title"] == "Last Local")
+    phone.ask("/v1/play", {"id": str(uuid.uuid4()), "item": film, "start": "resume"})
+    state = phone.wait("the phone is told why nothing plays", lambda s: s["message"], 10)
+    check("may not open by itself" in state["message"] and state["status"] != "playing", state["message"])
+    emulator.step("nothingOpened").done()
+    return film
+
+
+def with_permission(phone, emulator, server, film):
+    # What a person does in Settings → Display over other apps.
+    emulator.run("shell", "appops", "set", APP, "SYSTEM_ALERT_WINDOW", "allow")
+    state = plays(phone, "a choice opens the closed app and plays from its resume point", film, "resume", 29)
+    check(state["item"]["title"] == "Last Local" and abs(state["duration"] - tv.SECONDS) < 2, "Now Playing names it")
+    emulator.step("seeTheVideo", name="5-opened-by-phone").done()
+    now = phone.ask("/v1/state")[1]["position"]
+    phone.wait("the picture moves", lambda s: s["position"] > now + 2)
+    check(phone.command("pause")["status"] == "paused", "pause")
+    held = phone.ask("/v1/state")[1]["position"]
+    time.sleep(1.5)
+    check(abs(phone.ask("/v1/state")[1]["position"] - held) < 0.3, "it stays paused")
+    check(abs(phone.command("seek", 80)["position"] - 80) < 3, "seek")
+    back = phone.command("skip", -20)["position"]
+    check(abs(back - 60) < 4, f"skip back (now at {back:.1f})")
+    phone.command("play")
+    phone.wait("it plays on from there", lambda s: s["status"] == "playing" and 58 < s["position"] < 75)
+    before = phone.ask("/v1/state")[1]
+    after = phone.command("volume", 20)
+    check((after["volume"], after["status"]) == (before["volume"], "playing"), "volume changes nothing and is no error")
+    phone.play(film, "beginning")
+    phone.wait("another choice replaces it, from the beginning",
+               lambda s: s["status"] == "playing" and 0.5 < s["position"] < 15)
+    check(phone.command("stop")["status"] == "idle", "stop goes back to the library")
+    wait_until("both streams were given back to the server", lambda: server.stopped >= 2, 5)
+    plays(phone, "it plays once more", film)
+    emulator.step("leaveTheVideo").done()
+    phone.wait("Back on the TV stops it for the phone too", lambda s: s["status"] == "idle", 3)
+    emulator.step("closeTheApp").done()
+    second = tv.Phone(emulator.port)
+    pair(second, emulator)
+    emulator.step("closeTheApp").done()
+
+
+def after_reboot(phone, emulator, film):
+    emulator.reboot()
+    wait_until("after a reboot it answers without anybody opening it", lambda: listens(phone), 90)
+    wait_until("it signs in by itself", lambda: phone.ask("/v1/browse?node=jellyfin.movies")[0] == 200, 60)
+    emulator.step("nothingOpened").done()
+    plays(phone, "a choice after the reboot plays", film)
+    emulator.step("seeTheVideo", name="6-after-reboot").done()
+    phone.command("stop")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--serial", required=True)
+    parser.add_argument("--app", type=Path, required=True)
+    parser.add_argument("--test", type=Path, required=True)
+    parser.add_argument("--adb", default="adb")
+    parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--stream", type=Path, help="a folder that make_stream filled earlier, instead of ffmpeg")
+    parser.add_argument("--pictures", type=Path, help="save the screenshots here")
+    args = parser.parse_args()
+    if not args.serial.startswith("emulator-"):
+        parser.error("only an emulator: this replaces the app and reboots")
+    with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
+        server.hls = args.stream or Path(folder)
+        if not args.stream:
+            tv.make_stream(args.ffmpeg, server.hls)
+        server.fixture = (tv.fake.movie(tv.SECONDS), {}, b"", b"")
+        server.stopped, server.sheets, server.subtitle_requests, server.devices = 0, 0, [], set()
+        Thread(target=server.serve_forever, daemon=True).start()
+        emulator = Emulator(args.adb, args.serial, server.server_port)
+        subprocess.run([*emulator.adb, "uninstall", APP], capture_output=True)
+        emulator.run("install", "-r", str(args.app))
+        emulator.run("install", "-r", "-t", str(args.test))
+        emulator.run("logcat", "-c")
+        emulator.connect()
+        phone = tv.Phone(emulator.port)
+        try:
+            first_use(phone, emulator, server)
+            film = without_permission(phone, emulator)
+            with_permission(phone, emulator, server, film)
+            after_reboot(phone, emulator, film)
+            emulator.step("turnOff").done()
+            check(not listens(phone), "nothing listens once the switch is off")
+            check("RemoteService" not in emulator.run("shell", "dumpsys", "activity", "services", APP),
+                  "and its service is gone")
+            emulator.keep_logs()
+            for what, secret in [("the phone's token", phone.token), ("the film's title", "Last Local"),
+                                 ("the film's id", tv.MOVIE), ("the server's address", f"127.0.0.1:{server.server_port}")]:
+                # The steps are told the address, and Android prints what they were told.
+                lines = [line for line in emulator.logs.splitlines() if secret in line and TEST not in line]
+                check(not lines, f"{what} is not in the log" + "".join(f"\n     {line}" for line in lines[:5]))
+            print("PASSED", flush=True)
+        finally:
+            if args.pictures:
+                args.pictures.mkdir(parents=True, exist_ok=True)
+                subprocess.run([*emulator.adb, "pull", f"/sdcard/Android/data/{TEST}/files/.", str(args.pictures)],
+                               capture_output=True)
+                (args.pictures / "logcat.txt").write_text(emulator.logs + emulator.run("logcat", "-d"))
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
