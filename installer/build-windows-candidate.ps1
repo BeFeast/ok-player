@@ -32,6 +32,10 @@ New-Item -ItemType Directory -Force -Path $publishDir, $releases | Out-Null
 # The shared Rust core. The publish below copies the staged library next to the exe.
 & (Join-Path $PSScriptRoot '..\scripts\build-windows-ffi.ps1')
 
+# The pinned yt-dlp.exe and deno.exe, so a package never carries another version left in native\.
+& (Join-Path $PSScriptRoot '..\scripts\fetch-yt-dlp.ps1')
+& (Join-Path $PSScriptRoot '..\scripts\fetch-deno.ps1')
+
 $publishArgs = @(
   'publish', $appProj,
   '-c', 'Release',
@@ -42,7 +46,9 @@ $publishArgs = @(
 )
 dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
-if (-not (Test-Path (Join-Path $publishDir 'okp_ffi.dll'))) { throw 'The publish output has no okp_ffi.dll.' }
+foreach ($name in @('okp_ffi.dll', 'yt-dlp.exe', 'deno.exe')) {
+  if (-not (Test-Path (Join-Path $publishDir $name))) { throw "The publish output has no $name." }
+}
 
 Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $publishDir 'LICENSE.txt') -Force
 Copy-Item (Join-Path $repo 'THIRD-PARTY-NOTICES.md') $publishDir -Force
@@ -70,7 +76,11 @@ if (-not (Test-Path $feed)) { throw 'Velopack did not produce releases.win-candi
 $full = @(Get-ChildItem $releases -Filter '*-full.nupkg')
 if ($full.Count -ne 1) { throw "Expected one full package, found $($full.Count)." }
 $zip = [System.IO.Compression.ZipFile]::OpenRead($full[0].FullName)
-try { $bundled = @($zip.Entries | Where-Object { $_.Name -eq 'okp_ffi.dll' -and $_.Length -gt 0 }) }
+try {
+  foreach ($name in @('okp_ffi.dll', 'yt-dlp.exe', 'deno.exe')) {
+    $bundled = @($zip.Entries | Where-Object { $_.Name -eq $name -and $_.Length -gt 0 })
+    if ($bundled.Count -ne 1) { throw "$($full[0].Name) does not contain $name." }
+  }
+}
 finally { $zip.Dispose() }
-if ($bundled.Count -ne 1) { throw "$($full[0].Name) does not contain okp_ffi.dll." }
 Write-Host "Windows candidate package set written to $releases"
