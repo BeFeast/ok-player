@@ -9,7 +9,7 @@ internal sealed class TempFolder : IDisposable
     public string Path { get; } =
         System.IO.Path.Combine(Real(System.IO.Path.GetTempPath()), $"okplayer-scan-{Guid.NewGuid():N}");
 
-    private readonly List<string> _links = [];
+    private readonly List<string> _junctions = [];
 
     public TempFolder() => Directory.CreateDirectory(Path);
 
@@ -29,12 +29,12 @@ internal sealed class TempFolder : IDisposable
     public void LinkFolder(string name, string target)
     {
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(this[name])!);
-        _links.Add(this[name]);
         if (!OperatingSystem.IsWindows())
         {
             Directory.CreateSymbolicLink(this[name], target);
             return;
         }
+        _junctions.Add(this[name]);
         using var mklink = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{this[name]}\" \"{target}\"")
         {
             CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
@@ -45,9 +45,9 @@ internal sealed class TempFolder : IDisposable
 
     public void Dispose()
     {
-        // A recursive delete fails on a junction, so the links go first.
-        foreach (string link in _links)
-            Directory.Delete(link);
+        // A recursive delete fails on a junction, so the junctions go first.
+        foreach (string junction in _junctions)
+            Directory.Delete(junction);
         Directory.Delete(Path, recursive: true);
     }
 
