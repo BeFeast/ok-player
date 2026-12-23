@@ -144,13 +144,17 @@ public sealed class JellyfinViewingTests : IDisposable
     public async Task Every_frame_may_be_observed_but_the_core_is_not_asked_every_time()
     {
         await WatchAsync(600);
-        for (int i = 0; i < 200; i++)
+        var clock = Stopwatch.StartNew();
+        for (int i = 0; i < 60; i++)
+        {
             Service.Observe(600 + i / 25.0, Length, playing: true);
+            await Task.Delay(5); // long enough for an answer
+        }
         Service.StopWatching();
         await Until(() => Observed.Any(told => told.Stopped));
 
-        Assert.InRange(Observed.Count, 2, 4); // 1 a second, not 200
-        Assert.Equal(600 + 199 / 25.0, Observed[^1].Position);
+        Assert.InRange(Observed.Count, 2, 3 + (int)clock.Elapsed.TotalSeconds); // 1 a second, not 60
+        Assert.Equal(600 + 59 / 25.0, Observed[^1].Position);
     }
 
     [Theory]
@@ -536,7 +540,17 @@ public sealed class JellyfinViewingTests : IDisposable
     {
         private readonly BlockingCollection<(SendOrPostCallback, object?)> _queue = [];
 
-        public override void Post(SendOrPostCallback d, object? state) => _queue.Add((d, state));
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            try
+            {
+                _queue.Add((d, state));
+            }
+            catch (InvalidOperationException)
+            {
+                // The test is over, perhaps because it failed. The window is gone and nobody listens.
+            }
+        }
 
         public static Task RunAsync(Func<Task> action)
         {
