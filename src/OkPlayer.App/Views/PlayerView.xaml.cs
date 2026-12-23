@@ -258,6 +258,7 @@ public sealed partial class PlayerView : UserControl
         _lyricsCts?.Dispose();
         _lyricsCts = null;
         _clipDialog?.Stop();
+        CloseInFocus();
 
         // The two independent decoders cancel their pending waits and drain off the UI thread.
         // Their gate holders use ConfigureAwait(false), so neither needs this dispatcher to exit.
@@ -1086,6 +1087,12 @@ public sealed partial class PlayerView : UserControl
             OpenHistory();
             handled = true;
         }
+        // As on Linux, a fixed chord that a user binding may claim.
+        else if (!handled && keyName == "j" && modifiers == new ShortcutModifiers(Ctrl: true, Shift: true) && Vm.HasMedia)
+        {
+            ToggleInFocus();
+            handled = true;
+        }
         if (handled)
         {
             e.Handled = true;
@@ -1135,6 +1142,7 @@ public sealed partial class PlayerView : UserControl
         if (_mediaInfoWindow is not null) CloseMediaInfo();
         else if (LyricsOverlay.Visibility == Visibility.Visible) CloseLyrics();
         else if (_panelOpen) TogglePanel();
+        else if (_inFocus is not null) CloseInFocus();
         else ExitFullscreenRequested?.Invoke(this, EventArgs.Empty);
     }
 
@@ -2396,6 +2404,7 @@ public sealed partial class PlayerView : UserControl
             ChaptersPanel.Visibility = Visibility.Visible;
             PanelBackdrop.Visibility = Visibility.Visible; // arm light-dismiss: a click outside the panel closes it
             PanelShowSb.Begin();
+            CloseInFocus(); // it sits at the same edge
             RevealChrome(); // an open panel pins the chrome
             WarmChapterThumbnails(); // ensure previews are filling (usually already warmed on open)
         }
