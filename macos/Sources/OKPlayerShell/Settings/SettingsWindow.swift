@@ -450,7 +450,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         let status = label(updates.message, size: 15, weight: .semibold)
         if updates.problem != nil { status.textColor = .systemRed }
         let identity = SettingsStyle.row([current, install], control: check)
-        var views: [NSView] = [identity, SettingsStyle.divider(), status]
+        let test = TestBuild().map { [TestBuildMark($0, centered: false)] } ?? []
+        var views: [NSView] = [identity] + test + [SettingsStyle.divider(), status]
         if let offer = updates.offer {
             views.append(label("Available version \(offer.version) · Build \(offer.build)"))
         }

@@ -40,6 +40,9 @@ pub struct Metadata {
     pub os_version: String,
     pub arch: String,
     pub channel: String,
+    /// What a test build is made of; absent in a published build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_build: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -429,6 +432,7 @@ mod tests {
                 os_version: "Debian 13".into(),
                 arch: "x86_64".into(),
                 channel: "preview".into(),
+                test_build: None,
             },
             diagnostics: Some(Diagnostics {
                 playback: Playback::Paused,

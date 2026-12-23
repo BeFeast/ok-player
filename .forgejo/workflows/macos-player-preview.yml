@@ -54,8 +54,8 @@ jobs:
           git init -q "$stage/source"
           git -C "$stage/source" remote add origin "$FORGEJO_ENDPOINT/BeFeast/ok-player.git"
           # Full history and tags: the bundle version is derived from `git describe`.
-          git -C "$stage/source" -c http.followRedirects=false fetch --tags origin "$SOURCE_SHA"
-          git -C "$stage/source" checkout -q --detach FETCH_HEAD
+          git -C "$stage/source" -c http.followRedirects=false fetch --tags origin "$SOURCE_SHA" main:refs/remotes/origin/main
+          git -C "$stage/source" checkout -q --detach "$SOURCE_SHA"
           test "$(git -C "$stage/source" rev-parse HEAD)" = "$SOURCE_SHA"
           printf '%s\n' "$SOURCE_SHA" > "$receipt/source-sha.txt"
           curl --fail --silent --show-error "$FORGEJO_ENDPOINT/api/packages/BeFeast/generic/ok-player-macos-runtime/media-kit-v0.7.2-arm64/ok-player-macos-runtime-media-kit-v0.7.2-arm64.tar.gz" -o "$stage/runtime.tar.gz"

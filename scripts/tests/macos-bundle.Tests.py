@@ -60,14 +60,14 @@ DOCUMENT_TYPES = {
 }
 
 
-def stamp(repo, build_number="0", template=TEMPLATE, document_types=None):
+def stamp(repo, build_number="0", template=TEMPLATE, document_types=None, main="HEAD"):
     """Run the generator as the build script does; return (exit code, plist or None, stderr)."""
     with tempfile.TemporaryDirectory() as scratch:
         output = Path(scratch, "Info.plist")
         types = Path(scratch, "document-types.plist")
         types.write_bytes(plistlib.dumps(DOCUMENT_TYPES if document_types is None else document_types))
         result = subprocess.run([sys.executable, str(PLIST_SCRIPT), str(template), str(output),
-                                 "--repo", str(repo), "--build-number", build_number,
+                                 "--repo", str(repo), "--build-number", build_number, "--main", main,
                                  "--document-types", str(types)],
                                 capture_output=True, text=True)
         info = plistlib.loads(output.read_bytes()) if output.exists() else None
@@ -79,7 +79,7 @@ class BundleVersionTests(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         self.repo = Path(self.scratch.name, "repo")
         self.repo.mkdir()
-        git(self.repo, "init", "-q")
+        git(self.repo, "init", "-q", "-b", "trunk")
 
     def tearDown(self):
         self.scratch.cleanup()
@@ -130,6 +130,52 @@ class BundleVersionTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("shallow", stderr)
 
+    def combine(self, key):
+        """A repair merged the way the shared test build merges it."""
+        tip = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "--detach", "main")
+        commit(self.repo, "part one")
+        repair = commit(self.repo, "part two")
+        merged = git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit-tree",
+                     f"{tip}^{{tree}}", "-p", tip, "-p", repair, "-m", f"Combine {key}")
+        git(self.repo, "checkout", "-q", "--detach", merged)
+
+    def test_a_test_build_is_marked_and_numbered_below_every_beta_of_its_base(self):
+        commit(self.repo, "one")
+        git(self.repo, "tag", "v1.0.0")
+        base = commit(self.repo, "two")
+        git(self.repo, "branch", "-f", "main")
+        self.combine("ok-player#1509")
+        self.combine("card:31")
+        code, info, stderr = stamp(self.repo, "10", main="main")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(info["CFBundleVersion"], "1.1000010")
+        self.assertEqual(info["OKPReleaseChannel"], "Test build")
+        self.assertEqual(info["OKPTestBase"], f"main 2 ({base[:8]})")
+        self.assertEqual(info["OKPTestRepairs"], ["#1509", "card 31"])
+        commit(self.repo, "by hand")
+        self.assertEqual(stamp(self.repo, main="main")[1]["OKPTestRepairs"], ["#1509", "card 31", "1 other commit"])
+
+    def test_a_build_of_main_carries_no_mark_even_when_main_has_moved_on(self):
+        commit(self.repo, "one")
+        git(self.repo, "tag", "v1.0.0")
+        source = commit(self.repo, "two")
+        commit(self.repo, "three")
+        git(self.repo, "branch", "-f", "main")
+        git(self.repo, "checkout", "-q", "--detach", source)
+        _, info, stderr = stamp(self.repo, "7", main="main")
+        self.assertEqual(info["CFBundleVersion"], "2.7", stderr)
+        self.assertEqual(info["OKPReleaseChannel"], "Beta")
+        self.assertNotIn("OKPTestBase", info)
+        self.assertNotIn("OKPTestRepairs", info)
+
+    def test_without_main_the_build_fails_instead_of_guessing(self):
+        commit(self.repo, "one")
+        git(self.repo, "tag", "v1.0.0")
+        code, _, stderr = stamp(self.repo, main="origin/main")
+        self.assertNotEqual(code, 0)
+        self.assertIn("fetch main", stderr)
+
     def test_a_build_number_that_is_not_a_number_is_refused(self):
         commit(self.repo, "one")
         git(self.repo, "tag", "v1.0.0")
@@ -143,7 +189,7 @@ class InfoPlistTests(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         self.repo = Path(self.scratch.name, "repo")
         self.repo.mkdir()
-        git(self.repo, "init", "-q")
+        git(self.repo, "init", "-q", "-b", "trunk")
         commit(self.repo, "one")
         git(self.repo, "tag", "v2.0.0")
 
