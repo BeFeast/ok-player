@@ -92,6 +92,27 @@ impl Jellyfin {
         })
     }
 
+    /// Shows with that name, each with the library it is in.
+    pub(crate) fn remote_search_shows(
+        &mut self,
+        query: &str,
+    ) -> Result<Vec<(Uuid, Value)>, RemoteFailure> {
+        self.remote(|me, server, policy| {
+            me.remote.libraries.issue(policy);
+            let mut found = Vec::new();
+            for root in library_ids(policy, "tvshows") {
+                let shows = me
+                    .remote
+                    .libraries
+                    .find_series(server, policy, root, query.trim())?;
+                found.extend(shows.into_iter().map(|show| (root, show)));
+            }
+            me.remember(found.iter().map(|(_, show)| show.clone()).collect())?;
+            Ok(found)
+        })
+    }
+
+    /// Films and episodes with that name.
     pub(crate) fn remote_search(&mut self, query: &str) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
             let (page, _) = catalogue(

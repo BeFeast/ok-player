@@ -153,7 +153,8 @@ gives 503 `unavailable` with a sentence that says what to do on the player.
 
 ## `GET /v1/search?source=jellyfin|youtube&q=…&cursor=…`
 
-The same reply as `browse`.
+The same reply as `browse`. Library results start with the shows of that name, as
+folders to open, then come films and episodes.
 
 ## `GET /v1/artwork?id=…`
 

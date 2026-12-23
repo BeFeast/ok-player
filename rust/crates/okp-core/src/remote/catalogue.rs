@@ -201,8 +201,20 @@ impl RemoteCatalogue {
         }
         match source {
             "jellyfin" => {
+                let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
                 let page = self.jellyfin(host, |client| client.remote_search(query))?;
-                Ok(self.videos(query, "list", page, true))
+                // A show comes before its own episodes, and says what it is.
+                let mut items: Vec<_> = shows
+                    .iter()
+                    .filter_map(|(root, show)| {
+                        let id = Uuid::try_parse(show["id"].as_str()?).ok()?;
+                        let mut item = folder(show, *root, id);
+                        item["subtitle"] = "TV show".into();
+                        Some(item)
+                    })
+                    .collect();
+                items.extend(page.rows.iter().filter_map(|row| video(row, true)));
+                Ok(self.page(query, "list", items, None))
             }
             "youtube" => {
                 // Never with the account: a signed search can end up in its history.

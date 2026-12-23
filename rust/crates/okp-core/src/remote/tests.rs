@@ -765,6 +765,87 @@ fn shows_lead_through_seasons_to_an_episode_that_plays_once() {
 }
 
 #[test]
+fn search_finds_a_show_by_its_name_and_opens_it() {
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
+        vec![
+            page(vec![row(2, 20, "Space", "Series")], 1),
+            page(vec![row(1, 11, "Space film", "Movie")], 1),
+            page(vec![row(20, 21, "Season 1", "Season")], 1),
+        ],
+    );
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(client);
+    let token = player.pair(CLIENT);
+    let found = player
+        .get("/v1/search?source=jellyfin&q=space", &token)
+        .json();
+    assert_eq!(titles(&found), ["Space", "Space film"]);
+    let show = &found["items"][0];
+    assert_eq!(
+        (&show["type"], &show["subtitle"], &found["items"][1]["type"]),
+        (&json!("folder"), &json!("TV show"), &json!("video"))
+    );
+    let node = format!("/v1/browse?node={}", show["id"].as_str().unwrap());
+    let seasons = player.get(&node, &token).json();
+    assert_eq!(
+        (titles(&seasons), &seasons["title"]),
+        (vec!["Season 1"], &json!("Space"))
+    );
+    let calls = calls.join().unwrap();
+    for part in [
+        format!("parentId={}", hex(2)),
+        "includeItemTypes=Series".into(),
+        "searchTerm=space".into(),
+    ] {
+        assert!(calls[2].line.contains(&part), "{}", calls[2].line);
+    }
+}
+
+#[test]
+fn search_never_names_a_show_the_policy_cannot_place() {
+    let ancestors = |root: u128, name: &str| {
+        let chain = json!([{"Id":hex(root),"Name":name,"Type":"CollectionFolder"}]);
+        (200, chain.to_string().into_bytes(), "")
+    };
+    let (client, calls) = library(
+        &[9],
+        vec![root(2, "Series", "tvshows"), root(9, "Hidden", "tvshows")],
+        vec![
+            page(
+                vec![
+                    row(2, 20, "Space", "Series"),
+                    row(90, 30, "Space secret", "Series"),
+                ],
+                2,
+            ),
+            ancestors(2, "Series"),
+            ancestors(9, "Hidden"),
+            page(vec![], 0),
+        ],
+    );
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(client);
+    let token = player.pair(CLIENT);
+    let found = player
+        .get("/v1/search?source=jellyfin&q=space", &token)
+        .json();
+    assert_eq!(titles(&found), ["Space"]);
+    // Neither library's id opens the hidden show.
+    for library in [2, 9] {
+        let node = format!(
+            "/v1/browse?node=jellyfin.folder.{}.{}",
+            hex(library),
+            hex(30)
+        );
+        assert_eq!(player.get(&node, &token).status, 404);
+    }
+    // The hidden library itself was never searched.
+    assert_eq!(calls.join().unwrap().len(), 6);
+}
+
+#[test]
 fn a_phone_neither_ends_the_windows_paging_nor_takes_its_rows() {
     let films = |from: u128, count: u128| -> Vec<Value> {
         (from..from + count)
