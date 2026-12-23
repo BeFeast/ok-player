@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -69,8 +70,11 @@ impl Harness {
     }
 
     fn with_store(store: HistoryStore, data_dir: &Path) -> Self {
+        Self::with_history(SessionHistory::with_store(store), data_dir)
+    }
+
+    fn with_history(history: SessionHistory, data_dir: &Path) -> Self {
         let script = Arc::new(Script::default());
-        let history = SessionHistory::with_store(store);
         let writer = history.probe().expect("the history is kept in a file");
         let session = Session::start(Box::new(ScriptedEngine(Arc::clone(&script))), history, None);
         Self {
@@ -2136,4 +2140,213 @@ fn remembered_file_choices_keep_existing_tracks_and_filter_invalid_values() {
         FileChoices::for_loaded_file(&preferences, |_, _| false).subtitle,
         None
     );
+}
+
+/// Missing files are listed on their own, moved with their position, and removed
+/// together, while an entry on a drive that is not connected stays.
+#[cfg(unix)]
+#[test]
+fn missing_files_can_be_found_or_removed_together_and_offline_ones_stay() {
+    let root = unique_temp_dir("okp-session-history-missing");
+    let data = root.path().join("data");
+    let path = |name: &str| root.path().join(name).to_str().unwrap().to_owned();
+    let (here, moved, deleted) = (path("here.mkv"), path("old/moved.mkv"), path("deleted.mkv"));
+    let found = path("moved.mkv");
+    let offline = "/Volumes/okp-not-connected/film.mkv";
+    let stream = "https://example.com/talk.mp4";
+    fs::write(&here, b"x").unwrap();
+    fs::write(&found, b"x").unwrap();
+    seed(
+        &data,
+        &[
+            (&here, 20.0, 100.0),
+            (&moved, 57.0, 100.0),
+            // Opened once from its new place: the further position must win.
+            (&found, 2.0, 100.0),
+            (&deleted, 30.0, 100.0),
+            (offline, 40.0, 100.0),
+            (stream, 50.0, 100.0),
+        ],
+    );
+    let harness = Harness::new(&data);
+    let query = |query| match harness
+        .session
+        .query(&crate::protocol::Query::History { query })
+    {
+        crate::protocol::QueryResult::History { result } => result,
+        answer => panic!("unexpected history answer: {answer:?}"),
+    };
+    let count = || match query(HistoryQuery::Missing {}) {
+        HistoryQueryResult::Missing { count } => count,
+        answer => panic!("unexpected missing answer: {answer:?}"),
+    };
+    let listed = |missing| match query(HistoryQuery::Timeline {
+        search: String::new(),
+        utc_offset_seconds: 0,
+        limit: 20,
+        category: None,
+        remote: Vec::new(),
+        missing,
+    }) {
+        HistoryQueryResult::Page { sections, .. } => sections
+            .into_iter()
+            .flat_map(|section| section.entries)
+            .collect::<Vec<_>>(),
+        answer => panic!("unexpected timeline: {answer:?}"),
+    };
+    let local = |location: &str| MediaSource {
+        kind: SourceKind::Local,
+        location: location.to_owned(),
+        path_bytes: None,
+    };
+
+    // The disk is looked at in the background, never by the question itself.
+    let settles_at = |expected| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count() != expected {
+            assert!(Instant::now() < deadline, "still {} missing", count());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    settles_at(2);
+    let missing = listed(true);
+    assert_eq!(missing.len(), 2);
+    assert!(missing.iter().all(|entry| {
+        entry.available == Some(false)
+            && entry.offline.is_none()
+            && entry.source.location != offline
+    }));
+    let all = listed(false);
+    let away = all.iter().find(|e| e.source.location == offline).unwrap();
+    assert_eq!((away.available, away.offline), (Some(false), Some(true)));
+
+    assert!(matches!(
+        harness.act(HistoryAction::Relocate {
+            source: local(&moved),
+            to: local(&path("nowhere.mkv")),
+        }),
+        HistoryActionResult::Failed { .. }
+    ));
+    assert_eq!(
+        harness.act(HistoryAction::Relocate {
+            source: local(&moved),
+            to: local(&found),
+        }),
+        HistoryActionResult::Done {}
+    );
+    assert_eq!(harness.saved(&moved), None);
+    assert_eq!(harness.saved(&found).map(|e| e.position), Some(57.0));
+    assert_eq!(count(), 1);
+
+    let text = path("notes.txt");
+    fs::write(&text, b"x").unwrap();
+    assert!(matches!(
+        harness.act(HistoryAction::Relocate {
+            source: local(&deleted),
+            to: local(&text),
+        }),
+        HistoryActionResult::Failed { .. }
+    ));
+    assert!(harness.saved(&deleted).is_some() && harness.saved(&text).is_none());
+
+    // While the user reads the question one confirmed file comes back and another,
+    // which the question never named, goes away.
+    let remove = |locations: &[&str]| {
+        harness.act(HistoryAction::RemoveMissing {
+            sources: locations.iter().map(|location| local(location)).collect(),
+        })
+    };
+    fs::write(&deleted, b"x").unwrap();
+    fs::remove_file(&here).unwrap();
+    assert_eq!(remove(&[&deleted]), HistoryActionResult::Unchanged {});
+    assert!(harness.saved(&deleted).is_some() && harness.saved(&here).is_some());
+    fs::remove_file(&deleted).unwrap();
+    assert_eq!(
+        remove(&[&deleted, offline, stream, "/never/listed.mkv"]),
+        HistoryActionResult::Done {}
+    );
+    fs::write(&here, b"x").unwrap();
+    assert_eq!(harness.saved(&deleted), None);
+    for kept in [here.as_str(), found.as_str(), offline, stream] {
+        assert!(harness.saved(kept).is_some(), "{kept}");
+    }
+    settles_at(0);
+    assert_eq!(remove(&[&deleted]), HistoryActionResult::Unchanged {});
+}
+
+/// A disk that answers only after the clean-up has given up: the late answer removes
+/// nothing, neither when it arrives nor with the next save.
+#[test]
+fn a_late_answer_from_the_disk_removes_nothing() {
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    static ANSWERED: AtomicBool = AtomicBool::new(false);
+    fn sleeping_disk(_: &str) -> missing::Verdict {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        ANSWERED.store(true, Ordering::Release);
+        missing::Verdict::Gone
+    }
+
+    let root = unique_temp_dir("okp-session-history-late-disk");
+    let film = "/media/late/film.mkv";
+    seed(root.path(), &[(film, 30.0, 100.0)]);
+    let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
+    history.missing = MissingFiles::with_check(sleeping_disk);
+    let harness = Harness::with_history(history, root.path());
+
+    // Until the disk answers the file is not called missing.
+    let crate::protocol::QueryResult::History {
+        result: HistoryQueryResult::Page { sections, .. },
+    } = harness.session.query(&crate::protocol::Query::History {
+        query: HistoryQuery::Timeline {
+            search: String::new(),
+            utc_offset_seconds: 0,
+            limit: 20,
+            category: None,
+            remote: Vec::new(),
+            missing: false,
+        },
+    })
+    else {
+        panic!("unexpected timeline")
+    };
+    let row = &sections[0].entries[0];
+    assert_eq!((row.available, row.offline), (Some(false), Some(true)));
+
+    let asked = Instant::now();
+    let reply = harness.act(HistoryAction::RemoveMissing {
+        sources: vec![MediaSource {
+            kind: SourceKind::Local,
+            location: film.to_owned(),
+            path_bytes: None,
+        }],
+    });
+    assert!(
+        matches!(reply, HistoryActionResult::Failed { .. }),
+        "{reply:?}"
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "the window waited"
+    );
+
+    RELEASED.store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ANSWERED.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the disk never answered");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    // Something else is saved after the answer has arrived.
+    harness.act(HistoryAction::SetContinueHidden {
+        source: MediaSource {
+            kind: SourceKind::Local,
+            location: film.to_owned(),
+            path_bytes: None,
+        },
+        hidden: true,
+    });
+    assert_eq!(harness.saved(film).map(|entry| entry.position), Some(30.0));
 }

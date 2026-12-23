@@ -38,6 +38,8 @@ const CHECKED: &[&str] = &[
     "query-library-marks.json",
     "query-reply-library-marks.json",
     "query-privacy.json",
+    "command-relocate.json",
+    "command-remove-missing.json",
     "query-reply-welcome-shelf.json",
     "query-reply-welcome-shelf-karaoke.json",
     "query-reply-page.json",
@@ -107,6 +109,24 @@ fn every_history_command_and_reply_matches_its_fixture() {
                 location: "/Users/example/Movies/film.mkv".to_owned(),
                 path_bytes: None,
             },
+        }),
+    );
+    let local = |location: &str| MediaSource {
+        kind: SourceKind::Local,
+        location: location.to_owned(),
+        path_bytes: None,
+    };
+    golden(
+        "command-relocate.json",
+        command(HistoryAction::Relocate {
+            source: local("/Users/example/Downloads/film.mkv"),
+            to: local("/Users/example/Movies/film.mkv"),
+        }),
+    );
+    golden(
+        "command-remove-missing.json",
+        command(HistoryAction::RemoveMissing {
+            sources: vec![local("/Users/example/Downloads/film.mkv")],
         }),
     );
     golden("command-clear.json", command(HistoryAction::Clear {}));
@@ -228,6 +248,7 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                 updated_at_unix: 1_699_990_000,
                 resume_from: Some(1325.5),
                 available: None,
+                offline: None,
                 karaoke: None,
                 category: None,
                 preview_from: None,
@@ -262,6 +283,7 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                 updated_at_unix: 1_699_990_000,
                 resume_from: Some(42.0),
                 available: None,
+                offline: None,
                 karaoke: Some(true),
                 category: None,
                 preview_from: None,
@@ -303,6 +325,7 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                     updated_at_unix: 1_686_528_000,
                     resume_from: None,
                     available: None,
+                    offline: None,
                     karaoke: None,
                     category: None,
                     preview_from: None,

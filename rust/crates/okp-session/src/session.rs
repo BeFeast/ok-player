@@ -3291,7 +3291,8 @@ impl State {
         if lyrics_polled || lyrics_observed {
             self.queue.push_once(Event::LyricsChanged {});
         }
-        if self.karaoke_badges.take_changed() {
+        let missing_changed = self.history.take_missing_changed();
+        if self.karaoke_badges.take_changed() || missing_changed {
             self.queue.push_once(Event::History {
                 event: crate::protocol::HistoryEvent::Changed {},
             });

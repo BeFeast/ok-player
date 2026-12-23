@@ -92,6 +92,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @MainActor lazy var focus = FocusOverlay()
     @MainActor var focusLocation: String?
     @MainActor var focusButton: NSButton?
+    @MainActor var focusDwell: HoverDwell?
+    var powerWatch: PowerWatch?
+    @MainActor var focusHovered: Date?
     @MainActor var checkedFocusSource: MediaSource?
     @MainActor var localFocusMovie: Data?
     var jellyfinHost: NSView?

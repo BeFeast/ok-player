@@ -1473,6 +1473,22 @@ under the newest matching event. Each view keeps its timestamp, device and
 position. Source, device and date filters apply to the individual views.
 A page can exceed its limit to keep the last verified card together.
 
+With `missing: true` the timeline lists only local entries whose file is gone,
+one row each. `missing {}` answers `missing {count}` with how many there are. Both
+answer from the last check without touching the disk; `missing {}` has every local
+file checked again on a background thread, and `changed` follows if an answer
+differs, so the first count can be 0. An
+unavailable entry whose drive is not connected, or whose path cannot be checked,
+carries `offline: true` and is never counted as missing. In doubt a file is offline: until
+the disk has answered, and
+when its folder is empty but for hidden files, as an unmounted volume leaves it.
+`remove_missing {sources}` takes the entries the user confirmed, checks them again
+for one second at most, and removes those still gone in one write; when the disk
+does not answer it fails and removes nothing.
+`relocate {source, to}` moves an entry, with its position and bookmarks, to the
+local video or audio file `to`; an entry `to` already has is merged, keeping the furthest
+progress.
+
 Both queries accept an optional `remote` array from the active authenticated
 profile. Each snapshot contains `id`, `title`, `category`, `position`,
 `duration`, `finished`, `updated_at_unix` and optionally `series_id`, `device`,
