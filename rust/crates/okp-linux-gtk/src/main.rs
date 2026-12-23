@@ -1149,6 +1149,8 @@ struct PlayerWindowChrome {
     browse_button: gtk::Button,
     /// Toggles the X-Ray (In Focus) cast/scene panel during Jellyfin playback.
     xray_button: gtk::Button,
+    /// Sends the playing YouTube video to Scribe and tells how far its transcript is.
+    scribe_button: gtk::Button,
     /// Opens the Feedback dialog during playback.
     feedback_button: gtk::Button,
     title_box: gtk::Box,
