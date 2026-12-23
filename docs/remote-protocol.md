@@ -123,6 +123,11 @@ Without a token, or with one the player does not know, the reply is still 200 wi
 `"paired":false`. `addresses` is present only for a paired phone. `id` is random, made once per
 player profile.
 
+`capabilities` lists what this player acts on. An Apple TV has neither `volume`,
+which `mute` belongs to, nor `fullscreen`, and no YouTube folder. A command the
+player does not list still gives 200 with the unchanged state, so an app that does
+not read the list shows a control without effect and no error.
+
 ## `GET /v1/state`
 
 ```json

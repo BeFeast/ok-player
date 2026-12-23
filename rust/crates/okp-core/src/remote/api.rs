@@ -191,7 +191,7 @@ fn info(shared: &Shared, paired: bool) -> Value {
         "fingerprint": null,
         "paired": paired,
         "session": {"id":shared.session.id,"now":shared.now().as_secs()},
-        "capabilities": ["browse","search","play","transport","volume","fullscreen"],
+        "capabilities": shared.host.features().capabilities(),
     });
     if paired {
         info["addresses"] = shared
@@ -376,7 +376,9 @@ fn request_id(id: &str) -> Result<&str, ApiError> {
 fn command(shared: &Shared, phone: &str, body: CommandBody) -> Result<Reply, ApiError> {
     let id = request_id(&body.id)?;
     let command = parse_command(&body.action, body.value).ok_or_else(ApiError::bad_request)?;
-    if shared.player.begin(phone, id) {
+    // An app that does not read `capabilities` still offers its slider. It gets
+    // the state as it stays, not an error.
+    if shared.host.features().allow(command) && shared.player.begin(phone, id) {
         let before = shared.host.state();
         if matches!(command, Command::Stop | Command::Next | Command::Previous) {
             shared.player.settle();

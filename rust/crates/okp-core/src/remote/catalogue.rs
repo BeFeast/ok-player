@@ -133,6 +133,7 @@ impl RemoteCatalogue {
                 &self
                     .jellyfin(host, Jellyfin::remote_movie_libraries)
                     .unwrap_or_default(),
+                host.features().youtube,
             )),
             Node::Continue => {
                 let page = self.jellyfin(host, |client| client.remote_continue())?;
@@ -153,13 +154,14 @@ impl RemoteCatalogue {
                     .map_or_else(|| "Jellyfin".to_owned(), |known| known.title);
                 self.folder(host, &title, root, parent, cursor)
             }
+            Node::Subscriptions if !host.features().youtube => Err(stale()),
             Node::Subscriptions => self.subscriptions(host, cursor),
         }
     }
 
     /// The main film library keeps one id whatever the server calls it. Others
     /// stand beside it, never mixed into it.
-    fn top(&self, films: &[Value]) -> Value {
+    fn top(&self, films: &[Value], youtube: bool) -> Value {
         let folder = |id: &str, source: &str, role: &str, title: &str| json!({"id":id,"type":"folder","source":source,"role":role,"title":title});
         let mut items = vec![folder(
             "jellyfin.continue",
@@ -183,12 +185,14 @@ impl RemoteCatalogue {
             ))
         }));
         items.push(folder("jellyfin.shows", "jellyfin", "shows", "TV shows"));
-        items.push(folder(
-            "youtube.subscriptions",
-            "youtube",
-            "subscriptions",
-            "Subscriptions",
-        ));
+        if youtube {
+            items.push(folder(
+                "youtube.subscriptions",
+                "youtube",
+                "subscriptions",
+                "Subscriptions",
+            ));
+        }
         self.page("OK Player", "list", items, None)
     }
 
@@ -220,7 +224,7 @@ impl RemoteCatalogue {
                 items.extend(page.rows.iter().filter_map(|row| video(row, true)));
                 Ok(self.page(query, "list", items, None))
             }
-            "youtube" => {
+            "youtube" if host.features().youtube => {
                 // Never with the account: a signed search can end up in its history.
                 let page = self
                     .youtube
@@ -228,6 +232,7 @@ impl RemoteCatalogue {
                     .map_err(youtube_error)?;
                 Ok(self.youtube_page(query, page))
             }
+            "youtube" => Err(unavailable("This player does not play YouTube.")),
             _ => Err(ApiError::bad_request()),
         }
     }
@@ -260,7 +265,7 @@ impl RemoteCatalogue {
         }
         if let Some(video) = id
             .strip_prefix("youtube.video.")
-            .filter(|video| is_video_id(video))
+            .filter(|video| host.features().youtube && is_video_id(video))
         {
             let video = FeedVideo {
                 video_id: video.to_owned(),

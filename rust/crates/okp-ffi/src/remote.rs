@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use okp_core::jellyfin::Jellyfin;
 use okp_core::remote::{
-    self, Command, HostState, PairingPrompt, PlayRequest, PlayerInfo, RemoteHost, RemoteOptions,
-    RemoteProfile, RemoteServer, YoutubeAccount,
+    self, Command, HostFeatures, HostState, PairingPrompt, PlayRequest, PlayerInfo, RemoteHost,
+    RemoteOptions, RemoteProfile, RemoteServer, YoutubeAccount,
 };
 use okp_core::settings_store::SettingsStore;
 use okp_core::youtube_access::WebCookie;
@@ -42,6 +42,8 @@ struct Config {
     address: Ipv4Addr,
     #[serde(default = "default_port")]
     port: u16,
+    #[serde(default)]
+    features: HostFeatures,
 }
 
 fn every_interface() -> Ipv4Addr {
@@ -111,6 +113,7 @@ impl Shell {
 /// One run of the server. Requests that outlive it reach nobody.
 struct Host {
     shell: Arc<Shell>,
+    features: HostFeatures,
     stopped: AtomicBool,
 }
 
@@ -177,6 +180,10 @@ impl RemoteHost for Host {
             .clone()
             .map_or(YoutubeAccount::SignedOut, YoutubeAccount::Cookies)
     }
+
+    fn features(&self) -> HostFeatures {
+        self.features
+    }
 }
 
 struct Running {
@@ -237,6 +244,7 @@ impl OkpRemote {
         let profile = self.profile()?;
         let host = Arc::new(Host {
             shell: Arc::clone(&self.shell),
+            features: self.config.features,
             stopped: AtomicBool::new(false),
         });
         let server = RemoteServer::start(
@@ -295,7 +303,8 @@ impl OkpRemote {
 /// Prepare remote control from a config document: `directory` (this profile's
 /// own, created on the first start), `name`, `platform`, `version`, and
 /// optionally `address` (every IPv4 interface by default) and `port` (if it is
-/// taken the system picks a free one). Nothing listens and nothing is written
+/// taken the system picks a free one) and `features` (`youtube`, `volume`,
+/// `fullscreen`, each true unless it says false). Nothing listens and nothing is written
 /// until [`okp_remote_start`]. Null when the document is refused.
 ///
 /// # Safety

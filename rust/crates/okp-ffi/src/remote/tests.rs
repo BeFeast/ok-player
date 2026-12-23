@@ -272,6 +272,24 @@ fn a_phone_pairs_reads_the_published_state_and_its_wishes_are_drained() {
 }
 
 #[test]
+fn a_shell_names_what_its_player_lacks() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = json!({"directory":directory.path().join("remote"),"name":"TV","platform":"tvos",
+        "version":"1","address":"127.0.0.1","port":0,"features":{"volume":false,"youtube":false}});
+    let remote = unsafe { okp_remote_new(text(&config).as_ptr()) };
+    assert!(unsafe { okp_remote_start(remote, ptr::null_mut(), 0) });
+    let status = json_of(unsafe { okp_remote_status(remote) });
+    let port = u16::try_from(status["port"].as_u64().unwrap()).unwrap();
+    assert_eq!(status["service"]["txt"][2], "platform=tvos");
+    let (_, info) = ask(port, "/v1/info", "", None).unwrap();
+    assert_eq!(
+        info["capabilities"],
+        json!(["browse", "search", "play", "transport", "fullscreen"])
+    );
+    unsafe { okp_remote_free(remote) };
+}
+
+#[test]
 fn cancelling_on_the_player_ends_the_pairing() {
     let player = Player::started();
     let phone = json!({"client_id":"6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01","client_name":"Phone"});
@@ -354,6 +372,7 @@ fn cookies_reach_the_server_only_outside_a_private_session() {
     let shell = unsafe { &(*player.remote).shell };
     let host = Host {
         shell: Arc::clone(shell),
+        features: HostFeatures::default(),
         stopped: AtomicBool::new(false),
     };
     assert!(matches!(host.youtube_account(), YoutubeAccount::SignedOut));

@@ -63,6 +63,48 @@ pub trait RemoteHost: Send + Sync + 'static {
     fn jellyfin(&self) -> Option<Arc<Mutex<Jellyfin>>>;
     /// The sign-in for account feeds. Search never asks for it.
     fn youtube_account(&self) -> YoutubeAccount;
+    /// What this player can do beyond its library and transport.
+    fn features(&self) -> HostFeatures {
+        HostFeatures::default()
+    }
+}
+
+/// A computer has all of it. A phone neither sees nor reaches what is false.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostFeatures {
+    pub youtube: bool,
+    /// The player's own level, which `mute` belongs to as well.
+    pub volume: bool,
+    pub fullscreen: bool,
+}
+
+impl Default for HostFeatures {
+    fn default() -> Self {
+        Self {
+            youtube: true,
+            volume: true,
+            fullscreen: true,
+        }
+    }
+}
+
+impl HostFeatures {
+    /// Whether the player acts on this command at all.
+    fn allow(self, command: Command) -> bool {
+        match command {
+            Command::Volume(_) | Command::Mute(_) => self.volume,
+            Command::Fullscreen(_) => self.fullscreen,
+            _ => true,
+        }
+    }
+
+    fn capabilities(self) -> Vec<&'static str> {
+        let mut list = vec!["browse", "search", "play", "transport"];
+        list.extend(self.volume.then_some("volume"));
+        list.extend(self.fullscreen.then_some("fullscreen"));
+        list
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
