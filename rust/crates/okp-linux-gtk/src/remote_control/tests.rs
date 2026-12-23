@@ -322,6 +322,7 @@ fn what_was_opened_privately_stays_unnamed_after_the_session() {
     };
     let mpris = Mutex::new(MprisSnapshot {
         has_media: true,
+        paused: false,
         source_generation: 4,
         title: "Private film".into(),
         art_url: Some("file:///covers/private.jpg".into()),
