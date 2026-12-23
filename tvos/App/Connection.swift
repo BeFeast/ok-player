@@ -9,6 +9,11 @@ final class TVConnection: @unchecked Sendable {
 
     deinit { if let handle { okp_jellyfin_free(handle) } }
 
+    /// Phones browse with this client on the server's threads.
+    func share(with server: OpaquePointer) {
+        if let handle { okp_remote_set_jellyfin(server, handle) }
+    }
+
     func send(_ request: [String: Any]) async -> TVReply {
         let failure = TVReply(error: "Could not read the server response.")
         guard let bytes = try? JSONSerialization.data(withJSONObject: request) else { return failure }

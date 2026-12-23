@@ -49,15 +49,18 @@ class Fixture(hover.Fixture):
             super().do_GET()
 
 
+def movie(seconds):
+    return {
+        "Id": hover.MOVIE, "Name": "Last Local", "Type": "Movie", "MediaType": "Video", "ProductionYear": 2025,
+        "RunTimeTicks": int(seconds * 10_000_000), "MediaSourceCount": 1,
+        "UserData": {"ItemId": hover.MOVIE, "Played": False, "PlayCount": 1,
+                     "LastPlayedDate": "2026-01-01T00:00:00Z", "PlaybackPositionTicks": RESUME_TICKS},
+    }
+
+
 def main(media, seconds):
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
-        movie = {
-            "Id": hover.MOVIE, "Name": "Last Local", "Type": "Movie", "MediaType": "Video", "ProductionYear": 2025,
-            "RunTimeTicks": int(float(seconds) * 10_000_000), "MediaSourceCount": 1,
-            "UserData": {"ItemId": hover.MOVIE, "Played": False, "PlayCount": 1,
-                         "LastPlayedDate": "2026-01-01T00:00:00Z", "PlaybackPositionTicks": RESUME_TICKS},
-        }
-        server.fixture = (movie, {}, b"", b"")
+        server.fixture = (movie(float(seconds)), {}, b"", b"")
         server.video = Path(media)
         server.sheets = 0
         server.subtitle_requests = []

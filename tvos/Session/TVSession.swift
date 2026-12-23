@@ -23,6 +23,7 @@ struct TVReply: Decodable {
     var server: String?
     var credential: String?
     var stream: String?
+    var items: [TVRow]?
 }
 
 /// Only presentation lives here. The production Jellyfin client owns network
@@ -31,7 +32,7 @@ struct TVReply: Decodable {
 final class TVSession {
     typealias Send = ([String: Any]) async -> TVReply
 
-    private let send: Send
+    let send: Send
     private let recordPlayback: ((TVConnectivity, TVPlayback) -> Void)?
     private let store: TVStore
     private let waitForPoll: () async throws -> Void
@@ -50,11 +51,25 @@ final class TVSession {
     private(set) var path: [TVItem] = []
     private(set) var entries: [TVItem] = []
     private(set) var nextOffset: Int?
-    private(set) var presentation: TVPresentation?
+    private(set) var presentation: TVPresentation? {
+        didSet {
+            guard presentation?.id != oldValue?.id else { return }
+            opens &+= 1
+            transport = nil
+            onPlaybackChange?()
+        }
+    }
+    /// Counts every video that opens or closes.
+    private(set) var opens: UInt64 = 0
+    /// The player on screen, once it has a stream.
+    @ObservationIgnored private(set) var transport: TVTransport?
+    @ObservationIgnored var onPlaybackChange: (() -> Void)?
     // The library's SwiftUI observers can be suspended under a full-screen player.
     private(set) var playback = TVPlayback() {
         didSet {
-            if playback != oldValue { recordPlayback?(connectivity, playback) }
+            guard playback != oldValue else { return }
+            recordPlayback?(connectivity, playback)
+            onPlaybackChange?()
         }
     }
     @ObservationIgnored private var streamOwner: UUID?
@@ -287,8 +302,21 @@ extension TVSession {
     func play(_ item: TVItem) {
         guard user != nil, status == nil, presentation == nil, !item.folder,
               item.video != nil, entries.contains(item) else { return }
+        present(item)
+    }
+
+    /// Replaces the video on screen, if there is one.
+    func present(_ item: TVItem, from start: Double = 0) {
+        if let presentation { closeVideo(presentation) }
         playback = TVPlayback(phase: .loading)
-        presentation = TVPresentation(item: item)
+        presentation = TVPresentation(item: item, start: start)
+    }
+
+    /// `nil` when the player of `request` is gone.
+    func attach(_ transport: TVTransport?, for request: TVPresentation) {
+        guard presentation?.id == request.id else { return }
+        self.transport = transport
+        onPlaybackChange?()
     }
 
     func stream(_ request: TVPresentation) async -> URL? {

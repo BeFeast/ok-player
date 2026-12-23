@@ -13,14 +13,20 @@ private extension Color {
 struct OKPlayerTV: App {
     @State private var session: TVSession
     @State private var confirmingSignOut = false
+    @State private var showingRemote = false
+    @State private var remote = TVRemoteModel()
+    @Environment(\.scenePhase) private var phase
+    private let connection: TVConnection
 
     init() {
+        let connection = TVConnection()
+        self.connection = connection
         let config = Bundle.main.url(forResource: "Server", withExtension: "plist")
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
         _session = State(initialValue: TVSession(store: TVKeychain(), address: config?["Server"] ?? "",
                                                recordPlayback: TVReceipt.record,
-                                               send: TVConnection().send))
+                                               send: connection.send))
     }
 
     var body: some Scene {
@@ -30,7 +36,9 @@ struct OKPlayerTV: App {
                 if let warning = session.warning {
                     Text(warning).font(.caption).foregroundStyle(Color(.warning))
                 }
-                if session.user != nil {
+                if showingRemote {
+                    TVRemoteScreen(model: remote) { showingRemote = false }
+                } else if session.user != nil {
                     LibraryScreen(session: session)
                 } else {
                     SignInScreen(session: session)
@@ -42,14 +50,34 @@ struct OKPlayerTV: App {
             .foregroundStyle(Color(.text))
             .background(Color(.canvas).ignoresSafeArea())
             .preferredColorScheme(.dark)
-            .task { await session.start() }
+            .pairingCode(remote)
+            .task {
+                remote.connect(session, connection: connection)
+                #if targetEnvironment(simulator)
+                if let server = UserDefaults.standard.string(forKey: "OKPTestServer") {
+                    session.address = server
+                    session.allowHTTP = true
+                    await session.pair()
+                    return
+                }
+                #endif
+                await session.start()
+            }
+            .onChange(of: phase) { _, phase in remote.setAsleep(phase == .background) }
+            // A question left open would keep the video off the screen.
+            .onChange(of: session.opens) { confirmingSignOut = false }
             .onChange(of: session.connectivity, initial: true) { _, snapshot in
                 TVReceipt.record(snapshot, playback: session.playback)
             }
-            .fullScreenCover(item: Binding(get: { session.presentation }, set: { value in
-                if value == nil, let current = session.presentation { session.closeVideo(current) }
-            })) { request in
-                TVVideoScreen(session: session, request: request)
+            // One cover for all videos: one that replaces another swaps inside it.
+            .fullScreenCover(isPresented: Binding(get: { session.presentation != nil }, set: { shown in
+                if !shown, let current = session.presentation { session.closeVideo(current) }
+            })) {
+                if let request = session.presentation {
+                    TVVideoScreen(session: session, request: request)
+                        .id(request.id)
+                        .pairingCode(remote)
+                }
             }
             .alert("Sign out of Jellyfin?", isPresented: $confirmingSignOut) {
                 Button("Cancel", role: .cancel) {}
@@ -68,7 +96,9 @@ struct OKPlayerTV: App {
             Text("OK Player").font(.headline)
             Text("Jellyfin").foregroundStyle(Color(.textMuted))
             Spacer()
-            if let user = session.user {
+            // The page has its own way out, and its switch must get the focus.
+            if !showingRemote { Button("Phone Remote") { showingRemote = true } }
+            if !showingRemote, let user = session.user {
                 Label(user, systemImage: "person.crop.circle")
                     .lineLimit(1).font(.callout)
                 Button("Refresh") { Task { await session.refresh() } }

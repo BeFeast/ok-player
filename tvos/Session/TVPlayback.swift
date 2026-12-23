@@ -11,6 +11,8 @@ struct TVVideo: Equatable, Decodable {
 struct TVPresentation: Identifiable {
     let id = UUID()
     let item: TVItem
+    /// Seconds from the start.
+    var start = 0.0
 }
 
 /// The native player only receives the core's ephemeral loopback manifest.

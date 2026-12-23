@@ -22,6 +22,30 @@ The player skips optional Jellyfin Trickplay thumbnail playlists when opening
 the video. This alpha does not report playback to Jellyfin History, save a resume point,
 download media for offline use or play audio-only albums.
 
+## Phone Remote
+
+Starting with 0.1.0 (5), a paired iPhone with OK Player Remote chooses films and
+episodes and controls what plays here
+([docs/remote-protocol.md](../docs/remote-protocol.md)). Open **Phone Remote** at the
+top of the app and turn the switch on. It is off by default, and the server runs only
+while the app is on screen. Pairing shows a six-digit code over the whole screen.
+
+- A choice replaces what plays. **Resume** starts at the point the phone's list shows.
+- There is no YouTube here, and the TV keeps its own volume. The app reports that in
+  `capabilities`, and answers such a command with the unchanged state.
+- tvOS lets an app write files only to its caches, which it may empty. A copy of the
+  switch and the list of phones is therefore kept in the device-only Keychain.
+
+`Session/TVRemote.swift` maps the session to the phone's state and commands, and the
+host tests cover it. The server link, the controller, the announcement and the address
+list are the Mac app's files: `project.yml` compiles them from
+`macos/Sources/OKPlayerShell/Remote`, and `Session/RemoteProtocol.swift` is a link to
+the one that the host tests need.
+
+`tvos/build.sh simulator` builds for a tvOS Simulator, where the server stays on
+loopback and is not announced. `tvos/verify-remote.py` then acts as Jellyfin and as the
+phone, and `UITests` turns the switch on with the Siri Remote's buttons.
+
 ## Build
 
 Use Xcode with tvOS 17 or newer, XcodeGen, Python 3 and the workspace Rust

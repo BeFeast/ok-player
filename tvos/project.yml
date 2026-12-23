@@ -9,7 +9,13 @@ targets:
     sources:
       - path: App
         excludes: ["Info.plist"]
+      # Session/RemoteProtocol.swift is a link to the Mac's file, so that the host tests see it too.
       - Session
+      - ../macos/Sources/OKPlayerShell/Remote/RemoteAdvertiser.swift
+      - ../macos/Sources/OKPlayerShell/Remote/RemoteArtworkFile.swift
+      - ../macos/Sources/OKPlayerShell/Remote/RemoteControl.swift
+      - ../macos/Sources/OKPlayerShell/Remote/RemoteLink.swift
+      - ../macos/Sources/OKPlayerShell/Remote/RemoteNetwork.swift
       - Generated/Palette.swift
       - Generated/Server.plist
     settings:
@@ -20,14 +26,28 @@ targets:
         TARGETED_DEVICE_FAMILY: 3
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 4
+        CURRENT_PROJECT_VERSION: 5
         CODE_SIGN_STYLE: Automatic
         ASSETCATALOG_COMPILER_APPICON_NAME: Player
         SWIFT_OBJC_BRIDGING_HEADER: App/TVBridge.h
         LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Generated"]
         OTHER_LDFLAGS: ["$(inherited)", "-lokp_ffi", "-lz", "-liconv", "-framework", Security, "-framework", SystemConfiguration]
+  OKPlayerTVUITests:
+    type: bundle.ui-testing
+    platform: tvOS
+    sources: [UITests]
+    dependencies:
+      - target: OKPlayerTV
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.befeast.okplayer.tv.uitests
+        SWIFT_VERSION: "5.0"
 schemes:
   OKPlayerTV:
     build:
       targets:
         OKPlayerTV: all
+        OKPlayerTVUITests: [test]
+    test:
+      targets: [OKPlayerTVUITests]

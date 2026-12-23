@@ -32,6 +32,10 @@
         </dict>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>OK Player connects to your Jellyfin server to browse libraries and play videos.</string>
+    <string>OK Player connects to your Jellyfin server to browse libraries and play videos. With Phone Remote on, your iPhone can find this Apple TV and control it.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_okplayer._tcp</string>
+    </array>
 </dict>
 </plist>
