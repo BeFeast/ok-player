@@ -36,6 +36,7 @@ class FakeMac:
         self.prefs = {"volume": 19}
         self.now, self.limit = 0.0, 3600.0
         self.running, self.next_pid = {}, 100      # pid -> source of the version it runs
+        self.files = {}                            # pid -> inode of its executable
         self.idle, self.media, self.asserted, self.testing = 700.0, None, "", False
         self.quits, self.opened, self.events = True, [], {}
         self.broken_start, self.invalid, self.identity = set(), set(), {}
@@ -53,11 +54,14 @@ class FakeMac:
         return self.now
 
     def processes(self, app):
-        return list(self.running)
+        """As on a Mac: the path follows the file, so a process moves with its bundle."""
+        inode = (app / swap.PLAYER).stat().st_ino if (app / swap.PLAYER).exists() else None
+        return [pid for pid in self.running if self.files[pid] == inode]
 
     def start(self, app):
         self.next_pid += 1
         self.running[self.next_pid] = swap.info(app)["OKPSourceSHA"]
+        self.files[self.next_pid] = (app / swap.PLAYER).stat().st_ino
 
     def idle_seconds(self):
         return self.idle
@@ -81,9 +85,6 @@ class FakeMac:
         self.opened.append(source)
         if source not in self.broken_start:
             self.start(app)
-
-    def runs(self, pid, executable):
-        return self.running.get(pid) == swap.info(executable.parents[2])["OKPSourceSHA"]
 
     def signed(self, app):
         return swap.info(app)["OKPSourceSHA"] not in self.invalid
@@ -184,10 +185,22 @@ class Moment(SwapCase):
                 vars(self.mac).update(state)
                 self.assert_waits()
 
-    def test_an_unrelated_assertion_does_not_block(self):
+    def test_assertions_that_are_no_playback_do_not_block(self):
         self.mac.start(self.app)
-        self.mac.asserted = 'pid 1010(sync): PreventUserIdleSystemSleep named: "upload"'
+        self.mac.asserted = """Assertion status system-wide:
+   PreventUserIdleDisplaySleep    0
+   PreventUserIdleSystemSleep     1
+Listed by owning process:
+   pid 1010(sync): [0x1] 00:01:00 PreventUserIdleSystemSleep named: "upload"
+   pid 300(coreaudiod): [0x2] 06:46:00 PreventUserIdleSystemSleep named: "com.apple.audio.USB.context.preventuseridlesleep"
+\tCreated for PID: 4242.
+"""
         self.assertEqual(self.go(), 0)
+
+    def test_the_menu_is_read_with_music_loaded_too(self):
+        names = {title: swap.media_item(title) for title in ("Play", "Pause", "Play / Pause", "Playback", "Play Next")}
+        self.assertEqual(names, {"Play": "Play / Pause", "Pause": "Play / Pause", "Play / Pause": "Play / Pause",
+                                 "Playback": None, "Play Next": None})
 
     def test_two_processes_block(self):
         self.mac.start(self.app)
@@ -244,6 +257,16 @@ class Turn(SwapCase):
         self.mac.events[20] = lambda: shutil.copy(wanted, self.report / "turn-held")
         self.assertEqual(self.go("--turn"), 0)
         self.assertEqual(self.installed(), NEW)
+        self.assertFalse((self.report / "turn-held").exists())      # used up
+
+    def test_two_requests_never_look_the_same(self):
+        seen = []
+        for _ in range(2):
+            this = swap.Swap(self.mac, self.new, self.app, NEW, "", self.root / "work", self.report)
+            write = this.write
+            this.write = lambda name, text, write=write: (seen.append(text), write(name, text))
+            self.assertFalse(this.has_turn())
+        self.assertNotEqual(*seen)
 
 
 class NewBuild(SwapCase):
@@ -251,6 +274,7 @@ class NewBuild(SwapCase):
         self.assertEqual(self.go(**kwargs), 1)
         self.assertEqual(self.installed(), OLD)
         self.assertIn("before anything was changed", self.text("not-installed.md"))
+        self.assertEqual(list((self.root / "work").glob("**/*.app")), [])      # macOS could open it
 
     def test_an_invalid_signature_is_refused(self):
         self.mac.invalid.add(NEW)
@@ -273,6 +297,15 @@ class Failure(SwapCase):
     def setUp(self):
         super().setUp()
         self.mac.start(self.app)
+
+    def after_exchange(self, act):
+        """Do something right after the first exchange."""
+        exchange, calls = self.mac.exchange, []
+        def exchanged(one, other):
+            exchange(one, other)
+            calls.append(1)
+            act(len(calls))
+        self.mac.exchange = exchanged
 
     def assert_old_player_runs(self):
         self.assertEqual(self.installed(), OLD)
@@ -343,17 +376,75 @@ class Failure(SwapCase):
         self.assert_old_player_runs()
         self.assertEqual(self.mac.opened, [OLD])
 
-    def test_the_bundle_is_not_pulled_from_under_a_new_version_that_keeps_running(self):
-        self.mac.runs = lambda pid, executable: False
-        leave = self.mac.quit
-        def quit_once(pid):
-            leave(pid)
-            self.mac.quits = False
-        self.mac.quit = quit_once
+    def test_the_new_version_is_not_quit_while_somebody_uses_it(self):
+        def used(app):
+            self.mac.start(app)
+            self.mac.media = "media is open (Pause)"
+            raise swap.SwapError("open reported an error")
+        self.mac.open = used
         self.assertEqual(self.go(), 3)
+        self.assertEqual(self.mac.quit_calls, 1)
         self.assertEqual(self.installed(), NEW)
         self.assertEqual(list(self.mac.running.values()), [NEW])
-        self.assertIn("Needs a look", self.text("not-installed.md"))
+        self.assertIn("left alone: media is open", self.text("needs-a-look.md"))
+        self.assertFalse((self.report / "not-installed.md").exists())
+
+    def test_a_player_opened_in_the_moment_of_the_swap_gets_its_bundle_back(self):
+        exchange, calls = self.mac.exchange, []
+        def raced(one, other):
+            calls.append(1)
+            if len(calls) == 1:
+                self.mac.start(self.app)
+            exchange(one, other)
+        self.mac.exchange = raced
+        self.assertEqual(self.go(), 3)
+        self.assert_old_player_runs()
+        self.assertEqual((self.mac.quit_calls, self.mac.opened), (1, []))
+        self.assertEqual(self.mac.processes(self.app), list(self.mac.running))
+
+    def test_an_error_right_after_the_exchange_is_still_seen_as_an_exchange(self):
+        def interrupted(call):
+            if call == 1:
+                raise OSError("interrupted")
+        self.after_exchange(interrupted)
+        self.assertEqual(self.go(), 3)
+        self.assert_old_player_runs()
+
+    def test_when_going_back_fails_the_old_version_is_opened_from_where_it_is(self):
+        exchange, calls = self.mac.exchange, []
+        def once(one, other):
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError("busy")
+            exchange(one, other)
+            (self.app / swap.PLAYER).write_text("damaged")
+        self.mac.exchange = once
+        self.assertEqual(self.go(), 3)
+        self.assertEqual(self.mac.opened, [OLD])
+        self.assertIn("opened from there", self.text("needs-a-look.md"))
+
+    def test_process_lists_that_fail_after_the_quit_do_not_leave_the_player_closed(self):
+        real, failures = self.mac.processes, [1] * 5
+        def flaky(app):
+            if self.mac.quit_calls and failures:
+                failures.pop()
+                raise swap.SwapError("ps failed")
+            return real(app)
+        self.mac.processes = flaky
+        self.assertEqual(self.go(), 0)
+        self.assertEqual(list(self.mac.running.values()), [NEW])
+
+    def test_an_installed_app_that_cannot_be_restored_is_not_replaced(self):
+        self.mac.invalid.add(OLD)
+        self.assertEqual(self.go(), 1)
+        self.assert_old_player_runs()
+        self.assertEqual(self.mac.quit_calls, 0)
+
+    def test_ordinary_signals_work_again_after_an_attempt(self):
+        before = signal.getsignal(signal.SIGTERM)
+        self.mac.broken_start.add(NEW)
+        self.assertEqual(self.go(), 3)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
 
 
 class Report(SwapCase):
@@ -395,6 +486,20 @@ class Report(SwapCase):
         self.mac.exchange = away
         self.assertEqual(self.go(), 0)
         self.assertEqual(len(list((self.root / "work").glob("*/installed.md"))), 1)
+
+    def test_a_later_replacement_is_not_reported_as_this_build(self):
+        archive = self.mac.archive
+        def updated(app, target):
+            archive(app, target)
+            self.app.rename(self.root / "gone.app")
+            bundle(self.app, "c" * 40, "11.0")
+        self.mac.archive = updated
+        self.assertEqual(self.go(), 0)
+        self.assertIn("Replaced since then", self.text("installed.md"))
+
+    def test_there_is_one_result_only(self):
+        self.assertEqual(self.go(), 0)
+        self.assertEqual([p.name for p in self.report.glob("*.md")], ["installed.md"])
 
     def test_backups_are_private(self):
         self.assertEqual(self.go(), 0)
