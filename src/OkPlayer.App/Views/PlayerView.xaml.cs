@@ -149,6 +149,8 @@ public sealed partial class PlayerView : UserControl
 
     public PlayerView()
     {
+        _folderDrop = new OkPlayer.Core.FolderDrop();
+        _upNextSearch = new OkPlayer.Core.QueueSearch(_folderDrop.Matches);
         InitializeComponent();
 
         _idleTimer = DispatcherQueue.CreateTimer();
@@ -2882,15 +2884,15 @@ public sealed partial class PlayerView : UserControl
     /// empty state. Called whenever the playlist or its cursor changes.</summary>
     private void RebuildUpNext()
     {
+        if (_upNextSearch.Show(_playlist))
+            UpNextSearch.Text = string.Empty;
         UpNext.Clear();
         int cur = _playlist?.CurrentIndex ?? -1;
         int count = _playlist?.Count ?? 0;
         string? nextPath = _playlist?.PeekNext; // the up-next item in play order (handles shuffle + wrap)
-        for (int i = 0; i < count; i++)
+        foreach (int i in _upNextSearch.Rows)
         {
             string p = _playlist!.Items[i];
-            if (!InUpNextSearch(p))
-                continue;
             UpNext.Add(new ViewModels.PlaylistRow
             {
                 Index = i,
@@ -2899,7 +2901,8 @@ public sealed partial class PlayerView : UserControl
                 IsCurrent = i == cur,
                 IsNext = string.Equals(p, nextPath, StringComparison.OrdinalIgnoreCase),
                 IsWatched = _history.Get(p) is { Finished: true } or { Position: > 60 }, // watched to end, or seen a minute in
-                CanMoveDown = i + 1 < count,
+                CanMoveUp = _upNextSearch.Beside(i, -1) is not null,
+                CanMoveDown = _upNextSearch.Beside(i, +1) is not null,
                 CanPlayNext = cur >= 0 && i != cur && i != cur + 1,
                 CanRemove = count > 1 && i != cur,
             });
@@ -3163,24 +3166,24 @@ public sealed partial class PlayerView : UserControl
         }
         else if (IsKeyDown(VirtualKey.Menu) && e.Key == VirtualKey.Up)
         {
-            MoveQueueItem(index, index - 1);
+            MoveQueueItem(index, -1);
             e.Handled = true;
         }
         else if (IsKeyDown(VirtualKey.Menu) && e.Key == VirtualKey.Down)
         {
-            MoveQueueItem(index, index + 1);
+            MoveQueueItem(index, +1);
             e.Handled = true;
         }
     }
 
     private void OnQueueMoveUpClick(object sender, RoutedEventArgs e)
     {
-        if (TryQueueIndex(sender, out int index)) MoveQueueItem(index, index - 1);
+        if (TryQueueIndex(sender, out int index)) MoveQueueItem(index, -1);
     }
 
     private void OnQueueMoveDownClick(object sender, RoutedEventArgs e)
     {
-        if (TryQueueIndex(sender, out int index)) MoveQueueItem(index, index + 1);
+        if (TryQueueIndex(sender, out int index)) MoveQueueItem(index, +1);
     }
 
     private void OnQueuePlayNextClick(object sender, RoutedEventArgs e)
@@ -3212,9 +3215,10 @@ public sealed partial class PlayerView : UserControl
         }
     }
 
-    private void MoveQueueItem(int from, int to)
+    /// <summary>Move an item past the row shown above (-1) or below (+1) it, and past what the search hides there.</summary>
+    private void MoveQueueItem(int index, int step)
     {
-        if (_playlist is { } playlist && to >= 0 && to < playlist.Count && playlist.Reorder(from, to))
+        if (_upNextSearch.Beside(index, step) is int to && _playlist?.Reorder(index, to) == true)
             RebuildUpNext();
     }
 

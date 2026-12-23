@@ -19,18 +19,32 @@ internal enum TargetKind { File, Folder, Other }
 /// <summary>What a link leads to. <paramref name="Identity"/> is the same for every way to reach one place.</summary>
 internal readonly record struct LinkTarget(TargetKind Kind, string Path, string Identity);
 
-/// <summary>The file system as the folder scan sees it. <see cref="List"/> and <see cref="Follow"/> can block for
-/// as long as a disk or server does, so <see cref="FolderScan"/> only calls them on threads it can abandon.</summary>
+/// <summary>The disk or share that a path is on. All its folders are awake or silent together.</summary>
+internal readonly record struct Location(string Root, bool IsServer);
+
+/// <summary>A shortcut names a server that may not be asked. Nothing was sent to it.</summary>
+internal sealed class ServerNotAskedException(string server) : Exception($"Not asked: {server}");
+
+/// <summary>The file system as the folder scan sees it. Reading a folder or a link can block for as long as a disk
+/// or server does, so <see cref="FolderScan"/> only does it on threads it can abandon.</summary>
 internal interface IFolderFiles
 {
     /// <summary>The entries of one folder, streamed. Throws when the folder cannot be read.</summary>
     IEnumerable<FolderEntry> List(string folder);
 
-    /// <summary>The server a link names, or null for a local target. Reads the link only.</summary>
-    string? Server(string link);
+    /// <summary>Where a path is, from its text alone.</summary>
+    Location Where(string path);
 
-    /// <summary>Follow a link (or confirm a plain path) to its end. Throws when nothing answers there.</summary>
-    LinkTarget Follow(string path);
+    /// <summary>Where a link leads (or a plain path is). Reads the link only.</summary>
+    Location Target(string link);
+
+    /// <summary>The servers of the network drives that are connected now.</summary>
+    IEnumerable<string> ConnectedServers();
+
+    /// <summary>Follow a link (or confirm a plain path) to its end. Throws when nothing answers there. A shortcut
+    /// to a server is followed only when <paramref name="mayAsk"/> agrees: whoever made the shortcut chose the
+    /// server, and Windows signs in to it on the first look.</summary>
+    LinkTarget Follow(string path, Func<string, bool> mayAsk);
 }
 
 /// <summary>Symbolic links, NTFS junctions and <c>.lnk</c> shortcuts on the real file system.</summary>
@@ -62,20 +76,42 @@ internal sealed class RealFolderFiles : IFolderFiles
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; } // Follow says why
     }
 
-    public string? Server(string link)
+    public Location Where(string path)
+    {
+        string root = Path.GetPathRoot(path) ?? path;
+        return new Location(OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root, NetworkPath.IsNetwork(path));
+    }
+
+    public Location Target(string link)
     {
         try
         {
-            string? target = ShellLink.IsShortcut(link) ? ShellLink.Read(link)?.Path : new FileInfo(link).LinkTarget;
-            return target is not null && NetworkPath.IsNetwork(target) ? Path.GetPathRoot(target) : null;
+            string? target = ShellLink.IsShortcut(link) && !Directory.Exists(link)
+                ? ShellLink.Read(link)?.Path : new FileInfo(link).LinkTarget;
+            if (!string.IsNullOrEmpty(target) && !string.IsNullOrEmpty(Path.GetPathRoot(target)))
+                return Where(target);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        // Follow meets the same fault and reports it.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
+        return Where(link);
+    }
+
+    public IEnumerable<string> ConnectedServers()
+    {
+        if (!OperatingSystem.IsWindows())
+            yield break;
+        for (char letter = 'A'; letter <= 'Z'; letter++)
         {
-            return null; // Follow meets the same fault and reports it
+            var remote = new StringBuilder(1024);
+            int length = remote.Capacity;
+            // Fails for a drive that is remembered but not connected. Asks this computer only.
+            if (WNetGetConnectionW($"{letter}:", remote, ref length) == 0 &&
+                NetworkPath.Server(remote.ToString()) is { Length: > 0 } server)
+                yield return server;
         }
     }
 
-    public LinkTarget Follow(string path)
+    public LinkTarget Follow(string path, Func<string, bool> mayAsk)
     {
         string target = path;
         if (ShellLink.IsShortcut(path) && !Directory.Exists(path))
@@ -85,6 +121,8 @@ internal sealed class RealFolderFiles : IFolderFiles
             // A desktop is full of shortcuts to programs. They need no look at the disk.
             if (!shortcut.IsFolder && !MediaFormats.IsMedia(shortcut.Path))
                 return new LinkTarget(TargetKind.Other, shortcut.Path, shortcut.Path);
+            if (NetworkPath.Server(shortcut.Path) is { } server && !mayAsk(server))
+                throw new ServerNotAskedException(server);
             target = shortcut.Path;
         }
         FileAttributes attributes;
@@ -107,10 +145,21 @@ internal sealed class RealFolderFiles : IFolderFiles
     private static string FinalTarget(string path)
     {
         string full = Path.GetFullPath(path);
-        string? target = new FileInfo(full).ResolveLinkTarget(returnFinalTarget: true)?.FullName;
+        if (IsRoot(full))
+            return full; // Windows cannot look up a drive or share by name, and neither can be a link
+        // Asked with an extended path, .NET answers with one. Otherwise it cuts four characters off the answer,
+        // which leaves "UNC\server\share" of a share.
+        string? target = new FileInfo(OperatingSystem.IsWindows() ? NetworkPath.Extended(full) : full)
+            .ResolveLinkTarget(returnFinalTarget: true)?.FullName;
+        if (target is not null)
+            target = NetworkPath.Plain(target);
         // A volume mounted in a folder has no other path than that folder.
         return target is null || target.Contains("Volume{", StringComparison.OrdinalIgnoreCase) ? full : target;
     }
+
+    /// <summary>True for a drive (<c>D:\</c>) or a share (<c>\\server\share</c>) itself.</summary>
+    internal static bool IsRoot(string full) =>
+        Path.TrimEndingDirectorySeparator(full).Length <= Path.TrimEndingDirectorySeparator(Path.GetPathRoot(full)!).Length;
 
     /// <summary>The path with every link in it followed.</summary>
     private static string Identity(string path)
@@ -131,10 +180,12 @@ internal sealed class RealFolderFiles : IFolderFiles
     {
         const uint shareAll = 7, openExisting = 3, backupSemantics = 0x02000000;
         // No access is asked for: only the name is read, also of a folder that may not be opened.
-        using SafeFileHandle handle = CreateFileW(path, 0, shareAll, 0, openExisting, backupSemantics, 0);
+        using SafeFileHandle handle = CreateFileW(NetworkPath.Extended(path), 0, shareAll, 0, openExisting, backupSemantics, 0);
         if (handle.IsInvalid)
-            throw new IOException($"Could not open the target: {new Win32Exception().Message}",
-                Marshal.GetHRForLastWin32Error());
+        {
+            int code = Marshal.GetHRForLastWin32Error(); // before anything else calls Windows
+            throw new IOException($"Could not open the target: {new Win32Exception(code & 0xFFFF).Message}", code);
+        }
         var name = new StringBuilder(1024);
         uint length = GetFinalPathNameByHandleW(handle, name, (uint)name.Capacity, 0);
         if (length > name.Capacity)
@@ -151,4 +202,7 @@ internal sealed class RealFolderFiles : IFolderFiles
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
+
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int WNetGetConnectionW(string drive, StringBuilder remote, ref int length);
 }

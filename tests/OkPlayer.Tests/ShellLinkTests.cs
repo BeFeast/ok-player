@@ -41,6 +41,17 @@ public class ShellLinkTests
     }
 
     [Fact]
+    public void Variables_AreFilledInForALocalPath_ButNeverSentToAServer()
+    {
+        Environment.SetEnvironmentVariable("OKP_TEST_DIR", @"D:\Films");
+        Environment.SetEnvironmentVariable("OKP_TEST_NET", @"\\nas\video");
+
+        Assert.Equal(@"D:\Films\a", ShellLink.Parse(Build(null, variables: @"%OKP_TEST_DIR%\a"), null)?.Path);
+        Assert.Equal(@"\\nas\%OKP_TEST_DIR%", ShellLink.Parse(Build(null, variables: @"\\nas\%OKP_TEST_DIR%"), null)?.Path);
+        Assert.Null(ShellLink.Parse(Build(null, variables: @"%OKP_TEST_NET%\%OKP_TEST_DIR%"), null));
+    }
+
+    [Fact]
     public void WithoutAPath_ThereIsNoTarget() => Assert.Null(ShellLink.Parse(Build(null, idList: true), null));
 
     [Fact]
@@ -60,7 +71,7 @@ public class ShellLinkTests
         Assert.Null(ShellLink.Parse(whole, "x"));
     }
 
-    private static byte[] Build(byte[]? info, bool folder = false, bool idList = false, string? relative = null)
+    internal static byte[] Build(byte[]? info, bool folder = false, bool idList = false, string? relative = null, string? variables = null)
     {
         var bytes = new MemoryStream();
         var writer = new BinaryWriter(bytes);
@@ -80,6 +91,14 @@ public class ShellLinkTests
             writer.Write((ushort)relative.Length);
             writer.Write(Encoding.Unicode.GetBytes(relative));
         }
+        if (variables is not null)
+        {
+            var block = new byte[0x314];
+            BitConverter.GetBytes(0x314).CopyTo(block, 0);
+            BitConverter.GetBytes(0xA0000001).CopyTo(block, 4);
+            Encoding.Unicode.GetBytes(variables).CopyTo(block, 8 + 260);
+            writer.Write(block);
+        }
         writer.Write(0);
         return bytes.ToArray();
     }
@@ -98,7 +117,7 @@ public class ShellLinkTests
         return [.. fields.SelectMany(BitConverter.GetBytes), .. a, .. b, .. c, .. d];
     }
 
-    private static byte[] ShareInfo(string share, string suffix)
+    internal static byte[] ShareInfo(string share, string suffix)
     {
         byte[] name = Z(share), rest = Z(suffix);
         int[] network = [0x14 + name.Length, 0, 0x14, 0, 0x20000];

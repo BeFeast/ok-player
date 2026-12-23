@@ -171,6 +171,143 @@ public class LinkedFolderScanTests : IDisposable
     }
 
     [Fact]
+    public void ASilentServer_DoesNotCostTheDisksTheirFolders()
+    {
+        _files.On(@"\\nas\films", "nas").On("D", "d").Folder("films", "a.mkv").Link("films/nas", "nas").Link("films/movies", "d");
+        for (int i = 0; i < 5; i++)
+            _files.Folder($"nas/{i}", "x.mkv").Silence($"nas/{i}");
+        _files.Folder("d/series").Folder("d/series/season 1", "s1.mkv");
+
+        var result = _files.Scan().Run([_files["films"]]);
+
+        Assert.Equal(new[] { "films/a.mkv", "d/series/season 1/s1.mkv" }, Real(result));
+        Assert.Equal(1, _files.AskedSilent);
+        Assert.Equal(5, result.Unread.Count);
+    }
+
+    [Fact]
+    public void OneDiskGivenUp_DoesNotCostTheOthersTheirFolders()
+    {
+        _files.On("E", "e").On("D", "d").Folder("films", "a.mkv").Link("films/e", "e").Link("films/movies", "d");
+        for (int i = 0; i < 5; i++)
+            _files.Folder($"e/{i}", "x.mkv").Silence($"e/{i}");
+        _files.Folder("d/series").Folder("d/series/season 1", "s1.mkv");
+
+        Assert.Equal(new[] { "films/a.mkv", "d/series/season 1/s1.mkv" }, Scan("films"));
+        Assert.Equal(3, _files.AskedSilent);
+    }
+
+    [Fact]
+    public void FoldersKnownToBeSilent_AreLeftOutWithoutGivingUpTheirDisk()
+    {
+        for (int i = 0; i < 4; i++)
+            _files.Folder($"d/{i}", "x.mkv").Silence($"d/{i}");
+        _files.Folder("d/z", "z.mkv");
+        var scan = _files.Scan();
+        for (int i = 0; i < 4; i++)
+            Assert.Empty(scan.Run([_files[$"d/{i}"]]).Media);
+
+        Assert.Equal(new[] { "d/z/z.mkv" }, Real(scan.Run([_files["d"]])));
+        Assert.Equal(4, _files.AskedSilent);
+    }
+
+    [Fact]
+    public void ManyLinksToOneSleepingDisk_DoNotCostTheOthersTheirAnswer()
+    {
+        _files.On("E", "e").On("D", "d").On(@"\\nas\v", "nas").Folder("films", "a.mkv").Folder("d", "d.mkv").Folder("nas", "n.mkv");
+        for (int i = 0; i < 12; i++)
+            _files.Link($"films/{i}", $"e/{i}").Silence($"films/{i}");
+        _files.Link("films/x", "d").Link("films/y", "nas");
+
+        var result = _files.Scan().Run([_files["films"]]);
+
+        Assert.Equal(new[] { "films/a.mkv", "d/d.mkv", "nas/n.mkv" }, Real(result));
+        Assert.Equal(12, result.Skipped.Count);
+    }
+
+    [Fact]
+    public void ADiskThatHasToStart_GetsTheTimeOfADroppedItem_AndCostsTheOthersNothing()
+    {
+        _files.On("D", "d").On(@"\\nas\v", "nas").Folder("films", "a.mkv").Folder("d", "d.mkv").Folder("nas", "n.mkv")
+            .Link("films/disk", "d").Slow("films/disk", 700).Link("films/nas", "nas");
+        var scan = new FolderScan
+        {
+            Files = _files, Patience = new Patience(), RootPatience = TimeSpan.FromSeconds(20),
+            LinkPatience = TimeSpan.FromMilliseconds(100), LinkedBudget = TimeSpan.FromMilliseconds(400),
+        };
+
+        var result = scan.Run([_files["films"]]);
+
+        Assert.Equal(new[] { "films/a.mkv", "d/d.mkv", "nas/n.mkv" }, Real(result));
+        Assert.True(result.Complete);
+    }
+
+    [Theory]
+    [InlineData("elsewhere", false)]
+    [InlineData("NAS", true)]      // the server of the dropped folder
+    [InlineData("office", true)]   // a connected network drive
+    [InlineData("nas.evil", false)]
+    public void AShortcutInADroppedFolder_LeadsOnlyToServersInUse(string server, bool followed)
+    {
+        _files.Connected = ["Office"];
+        _files.On(@"\\nas\films", "films").Folder("films", "a.mkv").Link("films/more.lnk", "far", server).Folder("far", "f.mkv");
+
+        var result = _files.Scan().Run([_files["films"]]);
+
+        Assert.Equal(followed ? new[] { "films/a.mkv", "far/f.mkv" } : ["films/a.mkv"], Real(result));
+        Assert.Equal(followed ? [] : new[] { new SkippedLink("more", LinkProblem.OtherServer) }, result.Skipped);
+    }
+
+    [Fact]
+    public void ADroppedShortcut_OpensItsServer_AndShortcutsThereToTheSameOne()
+    {
+        _files.On(@"\\nas\films", "nas").Folder("desk").Link("desk/films.lnk", "nas", "nas").Folder("nas", "n.mkv")
+            .Link("nas/other.lnk", "other", "nas").Folder("other", "o.mkv").Link("nas/away.lnk", "away", "away").Folder("away", "x.mkv");
+
+        var result = _files.Scan().Run([_files["desk/films.lnk"]]);
+
+        Assert.Equal(new[] { "nas/n.mkv", "other/o.mkv" }, Real(result));
+        Assert.Equal("away", Assert.Single(result.Skipped).Name);
+    }
+
+    [Fact]
+    public void PlaybackStartsWithAFileThatAnswered()
+    {
+        _files.Folder("films", "2.mkv").Link("films/1.mkv", "far/1.mkv").Silence("films/1.mkv");
+
+        var result = _files.Scan().Run([_files["films"]]);
+
+        Assert.Equal(new[] { "films/1.mkv", "films/2.mkv" }, Real(result));
+        Assert.Equal(_files["films/2.mkv"], result.First?.Path);
+        Assert.Equal("“1.mkv” is not connected", FolderDrop.Describe(result));
+    }
+
+    [Fact]
+    public void ALinkedVideoThatFellSilent_IsNotListedTwice()
+    {
+        _files.Folder("films", "2.mkv").Link("films/1.mkv", "far/1.mkv");
+        var before = _files.Scan().Run([_files["films"]]);
+        _files.Silence("films/1.mkv");
+
+        Assert.Equal(new[] { "far/1.mkv", "films/2.mkv" }, Real(_files.Scan().Run([_files["films"]]).KeepUnread(before)));
+    }
+
+    [Fact]
+    public async Task ADropThatOpensNothing_LeavesTheSearchOfTheListThatStays()
+    {
+        _files.Folder("films", "a.mkv").Link("films/Living Room", "nas").Folder("nas", "n.mkv").Folder("empty");
+        var drop = new FolderDrop(_files.Scan());
+        await drop.ScanAsync([_files["films"]]);
+        drop.Use();
+
+        Assert.Empty((await drop.ScanAsync([_files["empty"]]))!.Media); // and no Use
+
+        Assert.True(drop.Matches("living", _files["nas/n.mkv"]));
+        _files.Silence("films/Living Room");
+        Assert.Equal(2, (await drop.ScanAsync([_files["films"]]))!.Media.Count);
+    }
+
+    [Fact]
     public void Limits_EndTheScanAndSaySo()
     {
         _files.Folder("films", "a.mkv");
@@ -233,6 +370,7 @@ public class LinkedFolderScanTests : IDisposable
         _files.Folder("films", "a.mkv").Link("films/nas", "nas").Folder("nas", "n.mkv");
         var drop = new FolderDrop(_files.Scan(patienceMs: 30_000));
         Assert.Equal(2, (await drop.ScanAsync([_files["films"]]))!.Media.Count);
+        drop.Use();
 
         _files.Silence("films/nas");
         using var cancel = new CancellationTokenSource();
@@ -255,9 +393,11 @@ public class LinkedFolderScanTests : IDisposable
         _files.Folder("films", "a.mkv").Link("films/nas", "nas").Folder("nas", "n.mkv");
         var drop = new FolderDrop(_files.Scan());
         await drop.ScanAsync([_files["films"]]);
+        drop.Use();
         _files.Silence("films/nas");
 
         var result = (await drop.ScanAsync([_files["films"]]))!;
+        drop.Use();
 
         Assert.Equal(new[] { "films/a.mkv", "nas/n.mkv" }, Real(result));
         Assert.Equal("“nas” is not connected", FolderDrop.Describe(result));
@@ -270,6 +410,7 @@ public class LinkedFolderScanTests : IDisposable
         _files.Folder("films", "Solaris (1972).mkv").Link("films/Living Room", "nas/v1").Folder("nas/v1/Kubrick", "2001.mkv");
         var drop = new FolderDrop(_files.Scan());
         await drop.ScanAsync([_files["films"]]);
+        drop.Use();
         string solaris = _files["films/Solaris (1972).mkv"], odyssey = _files["nas/v1/Kubrick/2001.mkv"];
 
         Assert.True(drop.Matches("", solaris));

@@ -107,7 +107,11 @@ public static class ShellLink
         while (blocks.Length >= 8 && U32(blocks, 0) is >= 8 and var size)
         {
             if (U32(blocks, 4) == EnvironmentBlock)
-                return Environment.ExpandEnvironmentVariables(Wide(blocks, 8 + 260));
+            {
+                // A server must not learn the user's variables, so a network path is taken as it is written.
+                string written = Wide(blocks, 8 + 260), expanded = Environment.ExpandEnvironmentVariables(written);
+                return NetworkPath.Server(written) is null && NetworkPath.Server(expanded) is null ? expanded : written;
+            }
             blocks = blocks[checked((int)size)..];
         }
         return null;

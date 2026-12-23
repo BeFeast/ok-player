@@ -64,11 +64,15 @@ internal sealed class FakeFolderFiles : IFolderFiles, IDisposable
     private readonly Dictionary<string, (string Target, string? Server)> _links = new();
     private readonly Dictionary<string, Exception> _faults = new();
     private readonly HashSet<string> _silent = new();
+    private readonly Dictionary<string, int> _slow = new();
+    private readonly Dictionary<string, Location> _places = new();
     private readonly ManualResetEventSlim _wake = new();
     private int _asked;
 
     /// <summary>How many calls reached a silent place.</summary>
     public int AskedSilent => Volatile.Read(ref _asked);
+    /// <summary>The servers of connected network drives.</summary>
+    public string[] Connected { get; set; } = [];
     /// <summary>Called for each folder that is listed.</summary>
     public Action<string>? Listing { get; set; }
 
@@ -98,6 +102,14 @@ internal sealed class FakeFolderFiles : IFolderFiles, IDisposable
     }
 
     public FakeFolderFiles Fail(string name, Exception fault) { _faults[this[name]] = fault; return this; }
+    /// <summary>Answers only after this time, like a disk that has to start.</summary>
+    public FakeFolderFiles Slow(string name, int ms) { _slow[this[name]] = ms; return this; }
+    /// <summary>What is under this name is on its own disk, or on a share written as <c>\\server\share</c>.</summary>
+    public FakeFolderFiles On(string root, string name)
+    {
+        _places[this[name]] = new Location(root, root.StartsWith(@"\\"));
+        return this;
+    }
     public FakeFolderFiles Silence(string name) { _silent.Add(this[name]); return this; }
     public void Wake() { _silent.Clear(); _wake.Set(); }
     public void Dispose() => _wake.Set();
@@ -107,6 +119,7 @@ internal sealed class FakeFolderFiles : IFolderFiles, IDisposable
 
     private void Answer(string path)
     {
+        if (_slow.TryGetValue(path, out int ms)) Thread.Sleep(ms);
         if (!_silent.Contains(path)) return;
         Interlocked.Increment(ref _asked);
         _wake.Wait();
@@ -122,10 +135,19 @@ internal sealed class FakeFolderFiles : IFolderFiles, IDisposable
             throw fault;
     }
 
-    public string? Server(string link) => _links[link].Server;
+    public Location Where(string path) =>
+        _places.Where(place => FolderScan.IsUnder(path, place.Key)).OrderBy(place => place.Key.Length)
+            .Select(place => place.Value).LastOrDefault(new Location("main", false));
 
-    public LinkTarget Follow(string path)
+    public Location Target(string link) => !_links.TryGetValue(link, out var to) ? Where(link)
+        : to.Server is null ? Where(to.Target) : new Location($@"\\{to.Server}\share", true);
+
+    public IEnumerable<string> ConnectedServers() => Connected;
+
+    public LinkTarget Follow(string path, Func<string, bool> mayAsk)
     {
+        if (ShellLink.IsShortcut(path) && NetworkPath.Server(Target(path).Root) is { } server && !mayAsk(server))
+            throw new ServerNotAskedException(server);
         Answer(path);
         if (_faults.TryGetValue(path, out var fault) && !_folders.ContainsKey(path))
             throw fault;

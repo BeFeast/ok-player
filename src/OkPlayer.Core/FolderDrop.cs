@@ -13,7 +13,8 @@ public sealed class FolderDrop
 {
     private readonly FolderScan _scan;
     private CancellationTokenSource? _running;
-    private FolderScanResult? _last;
+    private FolderScanResult? _last, _scanned;
+    private IReadOnlyList<string> _dropped = [];
     private Dictionary<string, string> _names = new(FolderScan.Paths);
 
     public FolderDrop() : this(new FolderScan()) { }
@@ -25,6 +26,16 @@ public sealed class FolderDrop
         items.Any(item => item.IsFolder || ShellLink.IsShortcut(item.Path)) ||
         items.Count(item => MediaFormats.IsMedia(item.Path)) > 1;
 
+    /// <summary>The last scan is the list the user sees now. Until this is said, the search and the videos of a
+    /// silent server belong to the list before it.</summary>
+    public void Use()
+    {
+        if (_scanned is null)
+            return;
+        _last = _scanned;
+        _names = Names(_last.Media, _dropped);
+    }
+
     /// <summary>Scan off the calling thread. Null when it was cancelled or a newer scan replaced it:
     /// the caller then leaves everything as it is. Call from one thread.</summary>
     public async Task<FolderScanResult?> ScanAsync(IReadOnlyList<string> paths, CancellationToken cancel = default)
@@ -35,9 +46,8 @@ public sealed class FolderDrop
         {
             FolderScanResult result = await Task.Run(() => _scan.Run(paths, running.Token), running.Token);
             running.Token.ThrowIfCancellationRequested(); // it may have ended just before it was replaced
-            _last = result.KeepUnread(_last);
-            _names = Names(_last.Media, paths);
-            return _last;
+            _dropped = paths;
+            return _scanned = result.KeepUnread(_last);
         }
         catch (OperationCanceledException)
         {
@@ -53,6 +63,7 @@ public sealed class FolderDrop
             {
                 LinkProblem.Missing => $"The original of “{one.Name}” is no longer there",
                 LinkProblem.Denied => $"No access to “{one.Name}”",
+                LinkProblem.OtherServer => $"“{one.Name}” leads to another server. Drop it by itself to open it",
                 _ => $"“{one.Name}” is not connected",
             };
         if (result.Skipped.Count > 1)

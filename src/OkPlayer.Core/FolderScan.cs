@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -7,7 +9,7 @@ using System.Threading;
 namespace OkPlayer.Core;
 
 /// <summary>Why a linked folder was left out.</summary>
-public enum LinkProblem { Missing, Denied, NotConnected }
+public enum LinkProblem { Missing, Denied, NotConnected, OtherServer }
 
 /// <summary>A dropped item or a link that did not open.</summary>
 public sealed record SkippedLink(string Name, LinkProblem Problem);
@@ -16,7 +18,7 @@ public sealed record SkippedLink(string Name, LinkProblem Problem);
 /// it was reached. <paramref name="ShownPath"/> leads through the links that were followed.</summary>
 public sealed record ScannedMedia(string Path, string ShownPath)
 {
-    /// <summary>Kept from an earlier scan because its folder did not answer this time.</summary>
+    /// <summary>Listed although its place did not answer this time: a link to it, or an earlier scan, names it.</summary>
     public bool Kept { get; init; }
 }
 
@@ -27,17 +29,23 @@ public sealed record FolderScanResult(
     /// <summary>False when a folder failed or the scan reached one of its limits.</summary>
     public bool Complete => Unread.Count == 0;
 
+    /// <summary>Where playback starts: the first file that is there now.</summary>
+    public ScannedMedia? First => Media.FirstOrDefault(item => !item.Kept);
+
     /// <summary>Add what an earlier scan had found in the places this one could not read. A place that was read,
     /// or is known to be gone, is taken as it is now.</summary>
     public FolderScanResult KeepUnread(FolderScanResult? earlier)
     {
         if (earlier is null || Complete)
             return this;
-        var known = new HashSet<string>(Media.Select(item => item.Path), FolderScan.Paths);
+        // A silent link to a video is known by its own path now and by the real one from before: keep the real one.
+        var before = new HashSet<string>(earlier.Media.Select(item => item.ShownPath), FolderScan.Paths);
+        var media = Media.Where(item => !item.Kept || !before.Contains(item.ShownPath)).ToList();
+        var known = new HashSet<string>(media.Select(item => item.Path), FolderScan.Paths);
         var kept = earlier.Media
             .Where(item => Unread.Any(place => FolderScan.IsUnder(item.ShownPath, place)) && known.Add(item.Path))
             .Select(item => item with { Kept = true });
-        return this with { Media = FolderScan.Sorted(Media.Concat(kept)) };
+        return this with { Media = FolderScan.Sorted(media.Concat(kept)) };
     }
 }
 
@@ -53,15 +61,17 @@ public sealed class FolderScan
     internal static readonly StringComparer Paths =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    private const int FollowThreads = 8;
-    private const int MaxSilentFolders = 3;
+    private const int MaxLocations = 32; // asked at the same time
+    private const int DiskThreads = 3;   // for one disk, so a single stuck link does not hold the others there
+    private const int MaxWaits = 3;      // for one disk or server, before the scan goes on without it
 
     internal int MaxDepth { get; init; } = DefaultMaxDepth;
-    /// <summary>How long a dropped item may stay silent. A sleeping disk needs several seconds to start.</summary>
+    /// <summary>How long a dropped item or a disk may stay silent. A sleeping disk needs several seconds to start.</summary>
     internal TimeSpan RootPatience { get; init; } = TimeSpan.FromSeconds(30);
-    /// <summary>How long a link met on the way may stay silent.</summary>
+    /// <summary>How long a server behind a link may stay silent. One that is away never answers.</summary>
     internal TimeSpan LinkPatience { get; init; } = TimeSpan.FromSeconds(3);
-    /// <summary>Time for everything behind links together: one of them may lead to a whole disk.</summary>
+    /// <summary>Time for listing everything behind links together: one of them may lead to a whole disk. Waiting for
+    /// a silent place does not count, or it would cost the others their time.</summary>
     internal TimeSpan LinkedBudget { get; init; } = TimeSpan.FromSeconds(30);
     internal int MaxLinks { get; init; } = 1000;
     internal IFolderFiles Files { get; init; } = RealFolderFiles.Instance;
@@ -100,48 +110,58 @@ public sealed class FolderScan
         private readonly HashSet<string> _seenFolders = new(Paths), _seenFiles = new(Paths);
         private readonly Queue<Folder> _folders = new();
         private List<Link> _links = [];
-        private int _silentFolders, _linksFollowed;
+        private readonly Dictionary<Location, int> _waits = [];
+        private readonly List<string> _droppedServers = [];
+        private HashSet<string>? _knownServers; // set before the threads that read it start
+        private TimeSpan _listingLinked;
+        private int _linksFollowed;
 
         public FolderScanResult Run(IEnumerable<string> roots)
         {
-            Follow(roots.Select(root => new Link(root, Shown(root), 0)).ToList(), scan.RootPatience, isRoot: true);
-            ListFolders(deadline: null);
+            Follow(roots.Select(root => new Link(root, Shown(root), 0)).ToList(), isRoot: true);
+            ListFolders(linked: false);
             // The real folders come first and the links behind them, level by level. So a link into the dropped
             // folder finds everything already listed, and the order of the names does not matter.
-            long deadline = Environment.TickCount64 + (long)scan.LinkedBudget.TotalMilliseconds;
             while (_links.Count > 0)
             {
+                _knownServers ??= new(_droppedServers.Concat(scan.Files.ConnectedServers()), StringComparer.OrdinalIgnoreCase);
                 List<Link> links = _links;
                 _links = [];
                 int room = Math.Max(0, scan.MaxLinks - _linksFollowed);
                 _unread.AddRange(links.Skip(room).Select(link => link.Shown));
                 links = links.Take(room).ToList();
                 _linksFollowed += links.Count;
-                Follow(links, scan.LinkPatience, isRoot: false);
-                ListFolders(deadline);
+                Follow(links, isRoot: false);
+                ListFolders(linked: true);
             }
             return new FolderScanResult(Sorted(_media), _skipped, _unread);
         }
 
-        private void ListFolders(long? deadline)
+        private void ListFolders(bool linked)
         {
             while (_folders.TryDequeue(out Folder? folder))
             {
-                if (_silentFolders >= MaxSilentFolders || Environment.TickCount64 > deadline)
-                {
+                Location at = scan.Files.Where(folder.Path);
+                if (GivenUp(at))
+                    NotRead(folder.Shown, folder.Link, LinkProblem.NotConnected);
+                else if (linked && _listingLinked > scan.LinkedBudget)
                     _unread.Add(folder.Shown);
-                    continue;
+                else if (_seenFolders.Add(folder.Identity))
+                {
+                    long start = Stopwatch.GetTimestamp();
+                    if (List(folder, at) && linked)
+                        _listingLinked += Stopwatch.GetElapsedTime(start);
                 }
-                if (_seenFolders.Add(folder.Identity))
-                    List(folder);
             }
         }
 
-        private void List(Folder folder)
+        /// <summary>False when the folder did not answer.</summary>
+        private bool List(Folder folder, Location at)
         {
-            string place = Place(folder.Path);
+            string place = Place(folder.Path, at);
             Exception? fault = null;
-            bool answered = !scan.Patience.IsSilent(place) && scan.Patience.Run<FolderEntry>(place, emit =>
+            bool known = scan.Patience.IsSilent(place); // then there is no wait, and it does not count as one
+            bool answered = !known && scan.Patience.Run<FolderEntry>(place, emit =>
             {
                 try
                 {
@@ -155,11 +175,13 @@ public sealed class FolderScan
 
             if (!answered)
             {
-                _silentFolders++;
+                if (!known)
+                    Waited(at);
                 NotRead(folder.Shown, folder.Link, LinkProblem.NotConnected);
             }
             else if (fault is not null)
                 NotRead(folder.Shown, folder.Link, Reason(fault));
+            return answered;
         }
 
         private void Take(Folder folder, FolderEntry entry)
@@ -174,62 +196,94 @@ public sealed class FolderScan
                 _folders.Enqueue(new Folder(entry.Path, shown, identity, folder.Depth + 1, null, folder.Patience));
         }
 
-        /// <summary>Follow links side by side. Links to one server wait for the first of them, so a server that is
-        /// away takes one thread and does not use up the time of the others.</summary>
-        private void Follow(List<Link> links, TimeSpan patience, bool isRoot)
+        /// <summary>Follow links, each disk and server by itself, so one that is asleep or away does not use up the
+        /// time of the others.</summary>
+        private void Follow(List<Link> links, bool isRoot)
         {
-            var servers = new Dictionary<Link, string?>();
-            if (isRoot)
-                foreach (Link link in links)
-                    servers[link] = NetworkPath.IsNetwork(link.Path) ? Path.GetPathRoot(link.Path) : null;
-            else
-                // Reading a link is quick, but its own folder may be on a server too.
-                scan.Patience.RunAll<(Link, string?)>(
-                    links.Select(link => (link.Path, new Action<Func<(Link, string?), bool>>(
-                        emit => emit((link, scan.Files.Server(link.Path)))))).ToList(),
-                    FollowThreads, found => servers[found.Item1] = found.Item2, patience, cancel);
-
-            var asked = new HashSet<string>(Paths);
-            var first = new List<Link>();
-            var later = new List<Link>();
+            Dictionary<Link, Location> places =
+                Ask(links, link => scan.Files.Where(link.Path), link => scan.Files.Target(link.Path), isRoot);
+            Dictionary<Link, (LinkTarget Target, Exception? Fault)> answers =
+                Ask(links.Where(places.ContainsKey), link => places[link], link =>
+                {
+                    // What the user dropped may lead anywhere.
+                    try { return (scan.Files.Follow(link.Path, server => isRoot || MayAsk(server)), (Exception?)null); }
+                    catch (Exception e) { return (default, e); }
+                }, isRoot);
             foreach (Link link in links)
-                if (!servers.TryGetValue(link, out string? server))
+                if (!answers.TryGetValue(link, out var answer))
                     NoAnswer(link);
-                else if (server is null || asked.Add(server))
-                    first.Add(link);
+                else if (answer.Fault is not null)
+                    NotRead(link.Shown, Name(link), Reason(answer.Fault));
                 else
-                    later.Add(link);
-            // Local links go first: they never wait for a thread that a server holds.
-            first = first.OrderBy(link => servers[link] is not null).ToList();
-
-            foreach (List<Link> round in new[] { first, later })
-            {
-                var ask = round.Where(link => !scan.Patience.IsSilent(servers[link] ?? link.Path)).ToList();
-                var answers = new Dictionary<Link, (LinkTarget Target, Exception? Fault)>();
-                scan.Patience.RunAll<(Link, LinkTarget, Exception?)>(
-                    ask.Select(link => (servers[link] ?? link.Path, new Action<Func<(Link, LinkTarget, Exception?), bool>>(
-                        emit =>
-                        {
-                            try { emit((link, scan.Files.Follow(link.Path), null)); }
-                            catch (Exception e) { emit((link, default, e)); }
-                        }))).ToList(),
-                    FollowThreads, answer => answers[answer.Item1] = (answer.Item2, answer.Item3), patience, cancel);
-                foreach (Link link in round)
-                    if (!answers.TryGetValue(link, out var answer))
-                        NoAnswer(link);
-                    else if (answer.Fault is not null)
-                        NotRead(link.Shown, Name(link), Reason(answer.Fault));
-                    else
-                        Open(link, answer.Target, patience);
-            }
+                    Open(link, answer.Target, isRoot);
         }
 
-        private void Open(Link link, LinkTarget target, TimeSpan patience)
+        /// <summary>Put one question about each link. Those without an answer are missing from the result.</summary>
+        private Dictionary<Link, T> Ask<T>(IEnumerable<Link> links, Func<Link, Location> where, Func<Link, T> question, bool isRoot)
         {
+            var answers = new ConcurrentDictionary<Link, T>();
+            var silent = new ConcurrentBag<Location>();
+            var groups = new ConcurrentQueue<IGrouping<Location, Link>>(
+                links.Distinct().GroupBy(where).Where(group => !GivenUp(group.Key)));
+
+            void Work()
+            {
+                while (groups.TryDequeue(out var group))
+                {
+                    Location at = group.Key;
+                    var jobs = group.Select(link => (Place: Place(link.Path, at), Link: link))
+                        .Where(job => !scan.Patience.IsSilent(job.Place))
+                        .Select(job => (job.Place, new Action<Func<(Link, T), bool>>(emit => emit((job.Link, question(job.Link))))))
+                        .ToList();
+                    try
+                    {
+                        // One thread for a server: the links wait for the first of them.
+                        if (!scan.Patience.RunAll<(Link Link, T Answer)>(jobs, at.IsServer ? 1 : DiskThreads,
+                                found => answers[found.Link] = found.Answer, PatienceFor(at, isRoot), cancel))
+                            silent.Add(at);
+                    }
+                    catch (OperationCanceledException) { return; }
+                }
+            }
+
+            var threads = Enumerable.Range(0, Math.Min(MaxLocations, groups.Count))
+                .Select(_ => new Thread(Work) { IsBackground = true, Name = "Folder links" }).ToList();
+            threads.ForEach(thread => thread.Start());
+            threads.ForEach(thread => thread.Join()); // each ends when its patience does, or at once on cancel
+            cancel.ThrowIfCancellationRequested();
+            foreach (Location at in silent)
+                Waited(at);
+            return new Dictionary<Link, T>(answers);
+        }
+
+        /// <summary>A shortcut inside a dropped folder leads only to servers the user already deals with: that of
+        /// the dropped item, or of a connected network drive.</summary>
+        private bool MayAsk(string server) => server.Length > 0 && _knownServers!.Contains(server);
+
+        private void Know(string path)
+        {
+            if (NetworkPath.Server(scan.Files.Where(path).Root) is { } server)
+                _droppedServers.Add(server);
+        }
+
+        private TimeSpan PatienceFor(Location at, bool isRoot) =>
+            isRoot || !at.IsServer ? scan.RootPatience : scan.LinkPatience;
+
+        private bool GivenUp(Location at) => _waits.GetValueOrDefault(at) >= MaxWaits;
+        private void Waited(Location at) => _waits[at] = _waits.GetValueOrDefault(at) + 1;
+
+        private void Open(Link link, LinkTarget target, bool isRoot)
+        {
+            if (isRoot)
+            {
+                Know(link.Path);
+                Know(target.Path);
+            }
             if (target.Kind == TargetKind.Folder)
             {
                 if (link.Depth <= scan.MaxDepth)
-                    _folders.Enqueue(new Folder(target.Path, link.Shown, target.Identity, link.Depth, Name(link), patience));
+                    _folders.Enqueue(new Folder(target.Path, link.Shown, target.Identity, link.Depth, Name(link),
+                        PatienceFor(scan.Files.Where(target.Path), isRoot)));
             }
             else if (target.Kind == TargetKind.File)
                 // A link may carry the only media name, as in a store that names files by their content.
@@ -239,16 +293,14 @@ public sealed class FolderScan
         /// <summary>A linked video on a silent server stays in the list; playing it asks again.</summary>
         private void NoAnswer(Link link)
         {
-            if (MediaFormats.IsMedia(link.Path))
-                AddFile(link.Path, link.Shown, link.Path);
-            else
-                NotRead(link.Shown, Name(link), LinkProblem.NotConnected);
+            AddFile(link.Path, link.Shown, link.Path, kept: true);
+            NotRead(link.Shown, Name(link), LinkProblem.NotConnected);
         }
 
-        private void AddFile(string path, string shown, string identity)
+        private void AddFile(string path, string shown, string identity, bool kept = false)
         {
             if (MediaFormats.IsMedia(path) && _seenFiles.Add(identity))
-                _media.Add(new ScannedMedia(path, shown));
+                _media.Add(new ScannedMedia(path, shown) { Kept = kept });
         }
 
         private void NotRead(string shown, string? link, LinkProblem problem)
@@ -260,14 +312,14 @@ public sealed class FolderScan
         }
 
         /// <summary>A silent server is silent for all its folders; a silent local folder only for itself.</summary>
-        private static string Place(string path) =>
-            NetworkPath.IsNetwork(path) ? Path.GetPathRoot(path) ?? path : path;
+        private static string Place(string path, Location at) => at.IsServer ? at.Root : path;
 
         private static string Name(Link link) =>
             Path.GetFileName(Path.TrimEndingDirectorySeparator(link.Shown)) is { Length: > 0 } name ? name : link.Shown;
 
         private static LinkProblem Reason(Exception fault) => fault switch
         {
+            ServerNotAskedException => LinkProblem.OtherServer,
             UnauthorizedAccessException => LinkProblem.Denied,
             DriveNotFoundException => LinkProblem.NotConnected, // carries the code of a missing folder
             FileNotFoundException or DirectoryNotFoundException => LinkProblem.Missing,

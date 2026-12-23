@@ -14,7 +14,8 @@ namespace OkPlayer.App.Views;
 // Dropped folders, shortcuts and groups of files as a playlist, and the search over Up Next.
 public sealed partial class PlayerView
 {
-    private readonly FolderDrop _folderDrop = new();
+    private readonly FolderDrop _folderDrop;
+    private readonly QueueSearch _upNextSearch;
 
     /// <summary>Scan what was dropped (see <see cref="FolderScan"/>: recursive, through linked folders), build the
     /// playlist and start the first file. Until there is something to play, the player and its list stay as they
@@ -40,20 +41,21 @@ public sealed partial class PlayerView
             return;
 
         string? left = FolderDrop.Describe(result);
-        // Files kept from an earlier scan are listed, but playback starts with one that is there now.
-        if (result.Media.FirstOrDefault(item => !item.Kept) is not { } first)
+        if (result.First is not { } first)
         {
             ShowToast(left ?? "No media in that folder");
             return;
         }
+        // Files are opened by their real path now; what was saved for the path through a link still counts.
+        _history.AlsoKnownAs(result.Media.Select(item => (item.Path, item.ShownPath)));
         OpenMedia(first.Path); // builds the immediate-folder playlist and handles a failed open via its own catch
         if (_currentPath != first.Path)
             return; // the file wouldn't open (OpenMedia toasted) — don't show a playlist rooted on it
+        _folderDrop.Use();
         if (result.Media.Count > 1) // a single file keeps its own folder as the playlist
         {
             _shuffle = false; // a folder defines a natural order — honor it rather than shuffle it away
             _playlist = new Playlist(result.Media.Select(item => item.Path), first.Path, sort: false) { Repeat = _repeat };
-            UpNextSearch.Text = string.Empty; // the search was for the list before
             RebuildUpNext();
         }
         Vm.Play();
@@ -61,19 +63,19 @@ public sealed partial class PlayerView
             ShowToast(left);
     }
 
-    private bool InUpNextSearch(string path) => _folderDrop.Matches(UpNextSearch.Text, path);
-
     /// <summary>Show the search when there is a list to search, and how much of it matches.</summary>
     private void RefreshUpNextSearch(int count)
     {
         UpNextSearch.Visibility = count > 1 ? Visibility.Visible : Visibility.Collapsed;
-        if (count <= 1)
-            UpNextSearch.Text = string.Empty;
-        else if (!string.IsNullOrWhiteSpace(UpNextSearch.Text))
+        if (!string.IsNullOrWhiteSpace(_upNextSearch.Text))
             UpNextFolderHeader.Text = $"FOUND · {UpNext.Count} OF {count}";
     }
 
-    private void OnUpNextSearchChanged(object sender, TextChangedEventArgs e) => RebuildUpNext();
+    private async void OnUpNextSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        if (await _upNextSearch.Type(UpNextSearch.Text) && !_viewUnloaded)
+            RebuildUpNext();
+    }
 
     private void OnUpNextSearchKeyDown(object sender, KeyRoutedEventArgs e)
     {
