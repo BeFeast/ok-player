@@ -253,14 +253,15 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   access (a classic `repo` token has it); without them, the bridge infers the
   allocation failure from the job. The GitHub run's aggregate job names the same cause
   in its summary and log before it downloads any artifact, and skips the build receipt
-  download when the build never got a runner. A newer push to the pull request cancels both the
-  superseded Forgejo job and its GitHub run.
+  download when the build never got a runner. A newer push to the pull request cancels the
+  superseded Forgejo job. The runner kills a cancelled job, so the bridge keeps a small process
+  beside it, on the polling runner, that outlives the kill and cancels the GitHub run.
 - The downloaded artifact is published again as `macos-player-<commit SHA>` on the
   Forgejo run.
 
-The same job runs on every push to `main`, with the path set compared against the
-previous tip and the bridge branch `mac-ci/main`, so main commits that change the Mac
-build get their own artifact. Main runs queue rather than cancel each other. Started by
+The same job runs on every push to `main`, through the bridge branch `mac-ci/main`. It
+compares the path set with the last commit of `main` that passed a Mac build, not with the
+previous tip, so changes whose own build failed, was cancelled or never ran are still built. Main runs queue rather than cancel each other. Started by
 hand (`workflow_dispatch`), it builds the tip of the chosen branch without the path
 check, through `mac-ci/<branch>`.
 

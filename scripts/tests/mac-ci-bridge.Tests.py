@@ -2,15 +2,19 @@
 """The Forgejo-to-GitHub macOS bridge reports green only for a passed, verified build."""
 import hashlib
 import http.client
+import http.server
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -561,20 +565,42 @@ class AllocationRerunTests(unittest.TestCase):
         passed, report, _, _ = run_bridge(Flaky())
         self.assertTrue(passed, report)
 
+    class TwoAttempts(Recovering):
+        """The artifacts of GitHub run 51423648583, whose second attempt got the lower id."""
+
+        old = {"id": 17705586356, "created_at": "2026-12-23T20:39:00Z", "archive_download_url": "old"}
+        new = {"id": 17705271015, "created_at": "2026-12-23T20:40:44Z", "archive_download_url": "new"}
+        published = (old, new)
+
+        def _current(self):
+            started = "2026-12-23T20:39:19Z" if self.reruns else "2026-12-23T19:51:29Z"
+            return {**super()._current(), "run_started_at": started}
+
+        def artifacts(self, run_id):
+            return [{"name": f"macos-player-{SHA}-100", "expired": False, **artifact}
+                    for artifact in self.published]
+
+        def download(self, url):
+            return artifact_zip(url.encode())
+
     def test_an_older_attempts_artifact_does_not_replace_the_new_one(self):
-        class TwoAttempts(self.Recovering):
-            def artifacts(self, run_id):
-                name = f"macos-player-{SHA}-100"
-                return [{"id": 9, "name": name, "archive_download_url": "new", "expired": False},
-                        {"id": 4, "name": name, "archive_download_url": "old", "expired": False}]
+        for order in ((self.TwoAttempts.old, self.TwoAttempts.new), (self.TwoAttempts.new, self.TwoAttempts.old)):
+            github = self.TwoAttempts()
+            github.published = order
+            with tempfile.TemporaryDirectory() as folder:
+                passed, report, _, _ = run_bridge(github, download_dir=folder)
+                self.assertTrue(passed, report)
+                self.assertEqual((Path(folder) / "ok-player-macos-arm64.zip").read_bytes(), b"new")
 
-            def download(self, url):
-                return artifact_zip(url.encode())
-
+    def test_an_older_attempts_artifact_does_not_stand_in_for_a_missing_one(self):
+        github = self.TwoAttempts()
+        github.published = (self.TwoAttempts.old,)
         with tempfile.TemporaryDirectory() as folder:
-            passed, _, _, _ = run_bridge(TwoAttempts(), download_dir=folder)
-            self.assertTrue(passed)
-            self.assertEqual((Path(folder) / "ok-player-macos-arm64.zip").read_bytes(), b"new")
+            passed, report, _, _ = run_bridge(github, download_dir=folder)
+            self.assertFalse(passed)
+            self.assertEqual(os.listdir(folder), [])
+        self.assertIn("The run's last attempt published no macOS artifact; "
+                      "the one of an earlier attempt does not count.", report)
 
     def test_a_build_or_test_failure_is_never_run_again(self):
         for case in ("build_failure", "artifact_upload_failure_after_build_ran", "bridge_deadline_while_queued"):
@@ -745,6 +771,41 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(self.relevant(head, base=before), "relevant=false")
         self.assertEqual(self.relevant(head, base=self.base), "relevant=true")
 
+    def scope_of_a_push(self, head, before, runs):
+        """What a push to main decides when GitHub lists these passed (branch, commit) runs."""
+        def answer(github, method, path, body=None):
+            if isinstance(runs, Exception):
+                raise runs
+            self.assertIn("status=success", path)
+            return {"workflow_runs": [{"head_branch": name, "head_sha": sha} for name, sha in runs]}
+
+        output = Path(self.scratch.name, "output")
+        output.write_text("")
+        with mock.patch.object(bridge.GitHub, "_json", answer), mock.patch("builtins.print"), \
+                mock.patch.dict(os.environ, {"MAC_CI_GITHUB_TOKEN": "unused"}):
+            bridge.main(["bridge", "scope", "--repo", str(self.repo), "--base", before, "--head", head,
+                         "--built-ref", "mac-ci/main", "--github-output", str(output)])
+        return output.read_text().strip()
+
+    def test_push_is_compared_with_the_last_commit_of_main_that_a_mac_built(self):
+        shared = commit(self.repo, "rust/crates/okp-core/src/lib.rs", "shared\n")
+        before = commit(self.repo, "src/OkPlayer.App/App.xaml.cs", "windows\n")
+        head = commit(self.repo, "src/OkPlayer.App/Main.cs", "windows\n")
+        # The previous tip passed without a build, so the shared change never reached a Mac.
+        main = [(f"mac-ci/main-from-{self.base}", self.base)]
+        self.assertEqual(self.scope_of_a_push(head, before, main), "relevant=true")
+        self.assertEqual(self.scope_of_a_push(head, before, [("mac-ci/main", shared), *main]), "relevant=false")
+
+    def test_a_push_counts_only_whole_builds_of_main(self):
+        shared = commit(self.repo, "rust/crates/okp-core/src/lib.rs", "shared\n")
+        head = commit(self.repo, "docs/notes.md", "docs\n")
+        for runs in ([], bridge.BridgeError("GitHub answered 502"),
+                     [(f"mac-ci/verify/welcome-return/{'0' * 32}-from-{self.base}", shared)],
+                     [(f"mac-ci/pr-7-from-{self.base}", shared)],
+                     [("mac-ci/main", "f" * 40)]):
+            with self.subTest(runs=runs):
+                self.assertEqual(self.scope_of_a_push(head, shared, runs), "relevant=true")
+
     def test_path_set(self):
         needs = [
             "macos/Helpers/okp-jellyfin-keychain.signed", "scripts/build-macos-jellyfin-keychain.sh",
@@ -808,6 +869,92 @@ class GitRemoteTests(unittest.TestCase):
                 self.assertRegex(ref, bridge.BRIDGE_REF)
             with self.assertRaisesRegex(bridge.BridgeError, "fetch main"):
                 bridge.with_base(REF, str(repo), "origin/main", repair)
+
+
+class KilledBridgeTests(unittest.TestCase):
+    """A Forgejo runner cancels a job by killing the step's process group with SIGKILL."""
+
+    def cancelled_after_kill(self, listed_before_kill):
+        """Kill a real bridge like the runner does; the GitHub runs that then get cancelled."""
+        cancelled, asked, killed = [], threading.Event(), threading.Event()
+        listing = threading.Event()
+
+        class GitHubServer(http.server.BaseHTTPRequestHandler):
+            lists = 0
+
+            def answer(self, body):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+            def do_GET(self):
+                run = {"id": 100, "status": "completed" if cancelled else "in_progress",
+                       "conclusion": "cancelled" if cancelled else None, "head_branch": ref,
+                       "head_sha": sha, "event": "push", "html_url": "https://github.example/runs/100"}
+                if "/workflows/" in self.path:
+                    GitHubServer.lists += 1
+                    pushed = GitHubServer.lists > 1
+                    self.answer({"workflow_runs": [run] if pushed and (listed_before_kill or killed.is_set()) else []})
+                    if pushed:
+                        listing.set()
+                elif self.path.endswith("/jobs?per_page=100"):
+                    self.answer({"jobs": []})
+                    asked.set()
+                else:
+                    self.answer(run)
+
+            def do_POST(self):
+                cancelled.append(self.path)
+                self.answer({})
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHubServer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory() as scratch:
+            repo, mirror = Path(scratch, "repo"), Path(scratch, "mirror.git")
+            repo.mkdir()
+            git(repo, "init", "-q")
+            sha = commit(repo, "a.txt", "1\n")
+            ref = f"{REF}-from-{sha}"
+            subprocess.run(["git", "init", "-q", "--bare", str(mirror)], check=True)
+            process = subprocess.Popen(
+                [sys.executable, str(SCRIPT), "run", "--sha", sha, "--ref", REF, "--repo", str(repo),
+                 "--main", sha, "--remote", str(mirror), "--poll-seconds", "1",
+                 "--github-api", f"http://127.0.0.1:{server.server_port}"],
+                env={**os.environ, "MAC_CI_GITHUB_TOKEN": "unused"},
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                self.assertTrue((asked if listed_before_kill else listing).wait(30))
+            finally:
+                os.killpg(process.pid, signal.SIGKILL)
+                killed.set()
+            # The runner waits for the step's output to close before it ends the job.
+            process.communicate(timeout=10)
+            deadline = time.monotonic() + 20
+            while not cancelled and time.monotonic() < deadline:
+                time.sleep(0.05)
+        return cancelled
+
+    def test_the_github_run_of_a_killed_bridge_is_cancelled(self):
+        for listed_before_kill in (True, False):
+            with self.subTest(listed_before_kill=listed_before_kill):
+                self.assertEqual(self.cancelled_after_kill(listed_before_kill),
+                                 ["/repos/BeFeast/ok-player/actions/runs/100/cancel"])
+
+    def test_the_guard_leaves_a_finished_run_alone(self):
+        told = []
+        clock = Clock()
+        subject = bridge.Bridge(FakeGitHub([("completed", "success")], artifact_zip()), FakeRemote(),
+                                out=lambda line: None, sleep=clock.sleep, clock=clock,
+                                tell_guard=lambda **facts: told.append(json.dumps(facts)))
+        self.assertTrue(subject.run(SHA, REF, 3600)[0])
+        args = mock.Mock(github_repo="o/r", github_api="unused", sha=SHA)
+        with mock.patch.object(bridge.GitHub, "_json", side_effect=AssertionError("asked GitHub")):
+            self.assertEqual(bridge.release(args, told, sleep=clock.sleep), 0)
 
 
 class DeadlineAndProgressTests(unittest.TestCase):
@@ -1041,7 +1188,9 @@ class DeadlineAndProgressTests(unittest.TestCase):
         (polling_active, active), (polling_wait, wait) = (
             [int(n) for n in re.findall(r"'(\d+)'", step["env"][name])]
             for name in ("ACTIVE_MINUTES", "MAX_WAIT_MINUTES"))
-        self.assertGreaterEqual(polling_active, sum(limits.values()))
+        # A shard that waits for its Mac while another runs is active time too, and GitHub
+        # lets it wait for 15 minutes.
+        self.assertGreaterEqual(polling_active, sum(limits.values()) + 15)
         self.assertLess(polling_active, polling_wait)
         self.assertEqual((active, wait),
                          (bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES, bridge.DEFAULT_MAX_TIMEOUT_MINUTES))
