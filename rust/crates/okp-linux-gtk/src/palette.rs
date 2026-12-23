@@ -7,9 +7,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{LazyLock, RwLock};
 
+use okp_core::desktop_theme::{DesktopTheme, mix, readable};
 use okp_core::settings::{ResolvedAppearance, ResolvedPalette};
 use serde::Deserialize;
 
@@ -93,6 +94,18 @@ impl Rgb {
     /// Six-digit `#RRGGBB` string for Pango markup.
     pub(crate) fn hex(self) -> String {
         format!("#{:02X}{:02X}{:02X}", self.red, self.green, self.blue)
+    }
+}
+
+impl From<[u8; 3]> for Rgb {
+    fn from([red, green, blue]: [u8; 3]) -> Self {
+        Self { red, green, blue }
+    }
+}
+
+impl From<Rgb> for [u8; 3] {
+    fn from(rgb: Rgb) -> Self {
+        [rgb.red, rgb.green, rgb.blue]
     }
 }
 
@@ -198,7 +211,51 @@ pub(crate) fn palette_color(palette: ResolvedPalette, role: &str) -> Rgb {
             "info" => rgb(0xF1C9F3),
             _ => color(Scheme::Dark, role),
         },
+        ResolvedPalette::DesktopLight => desktop_color(Scheme::Light, role),
+        ResolvedPalette::DesktopDark => desktop_color(Scheme::Dark, role),
     }
+}
+
+static DESKTOP_THEME: RwLock<Option<DesktopTheme>> = RwLock::new(None);
+
+pub(crate) fn set_desktop_theme(theme: Option<DesktopTheme>) {
+    *DESKTOP_THEME
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner()) = theme;
+}
+
+pub(crate) fn desktop_theme() -> Option<DesktopTheme> {
+    DESKTOP_THEME
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+fn desktop_color(scheme: Scheme, role: &str) -> Rgb {
+    let guard = DESKTOP_THEME
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let Some(theme) = guard.as_ref() else {
+        return color(scheme, role);
+    };
+    Rgb::from(match role {
+        "canvas" => theme.canvas,
+        "surface" => theme.surface,
+        "surfaceRaised" => theme.surface_raised,
+        "text" => theme.text,
+        "textMuted" => theme.text_muted,
+        "border" => theme.border,
+        "borderSubtle" => theme.border_subtle,
+        "accent" | "focus" => theme.accent,
+        "onAccent" => theme.on_accent,
+        "selected" => theme.selected,
+        "link" => theme.link,
+        "success" => theme.success,
+        "warning" => theme.warning,
+        "danger" => theme.danger,
+        "info" => theme.info,
+        _ => return color(scheme, role),
+    })
 }
 
 fn encode_palette(palette: ResolvedPalette) -> u8 {
@@ -208,6 +265,8 @@ fn encode_palette(palette: ResolvedPalette) -> u8 {
         ResolvedPalette::Riviera => 2,
         ResolvedPalette::AzureLight => 3,
         ResolvedPalette::Scope => 4,
+        ResolvedPalette::DesktopLight => 5,
+        ResolvedPalette::DesktopDark => 6,
     }
 }
 
@@ -217,6 +276,8 @@ fn decode_palette(value: u8) -> ResolvedPalette {
         2 => ResolvedPalette::Riviera,
         3 => ResolvedPalette::AzureLight,
         4 => ResolvedPalette::Scope,
+        5 => ResolvedPalette::DesktopLight,
+        6 => ResolvedPalette::DesktopDark,
         _ => ResolvedPalette::BeFeastDark,
     }
 }
@@ -278,8 +339,15 @@ pub(crate) fn stage_accent_fg(active: ResolvedPalette) -> Rgb {
         ResolvedPalette::BeFeastLight | ResolvedPalette::Riviera | ResolvedPalette::AzureLight => {
             mix_toward_white(palette_color(active, "accent"), 0.35)
         }
+        // Any hue can arrive here, so lift it as far as the glass needs.
+        ResolvedPalette::DesktopLight | ResolvedPalette::DesktopDark => {
+            readable(palette_color(active, "accent").into(), &[STAGE_GLASS], 4.5).into()
+        }
     }
 }
+
+/// The cinema glass, opaque: `cinema_drawer_bg` without its alpha.
+const STAGE_GLASS: [u8; 3] = [0x11, 0x12, 0x19];
 
 /// Ink on the stage glass: the active palette's own text where it is a dark palette, the
 /// neutral dark scheme's otherwise (a light palette's text is navy).
@@ -361,6 +429,51 @@ pub(crate) fn css_definitions_for(
     css.push_str(&shell_surface_css_for(light_palette, dark_palette));
     css.push_str(&stage_css_for(active));
     css
+}
+
+/// The window surfaces of a desktop theme. The glass over a video stays the neutral one.
+fn desktop_surfaces(theme: &DesktopTheme) -> Vec<(&'static str, String)> {
+    let hex = |color: [u8; 3]| Rgb::from(color).hex();
+    let glass =
+        |[red, green, blue]: [u8; 3], alpha: f64| format!("rgba({red}, {green}, {blue}, {alpha})");
+    let (canvas, text, accent) = (theme.canvas, theme.text, theme.accent);
+    let sidebar_ink = readable(theme.text_muted, &[theme.sidebar, theme.selected], 4.5);
+    let mut surfaces = vec![
+        ("sidebar_top", hex(theme.sidebar)),
+        ("sidebar_mid", hex(theme.sidebar)),
+        ("sidebar_bottom", hex(theme.sidebar)),
+        ("sidebar_border", glass(text, 0.10)),
+        ("sidebar_ink", hex(sidebar_ink)),
+        ("sidebar_active_bg", hex(theme.selected)),
+        ("hero_art_a", hex(mix(canvas, accent, 0.14))),
+        ("hero_art_b", hex(mix(canvas, accent, 0.28))),
+        ("hero_art_c", hex(mix(canvas, accent, 0.06))),
+        ("osc_pill_bg", glass(accent, 0.12)),
+        ("footer_pill_bg", hex(theme.surface_raised)),
+    ];
+    // Over a video the dark shell keeps the neutral glass of every dark palette.
+    let bars = if theme.dark {
+        [
+            ("capsule_bg", glass(STAGE_GLASS, 0.90)),
+            ("osc_glass_bg", glass(STAGE_GLASS, 0.95)),
+            ("drawer_glass_bg", glass(STAGE_GLASS, 0.96)),
+        ]
+    } else {
+        [
+            ("capsule_bg", glass(canvas, 0.94)),
+            ("osc_glass_bg", glass(canvas, 0.96)),
+            ("drawer_glass_bg", glass(canvas, 0.97)),
+        ]
+    };
+    surfaces.extend(bars);
+    let rim = if theme.dark {
+        glass([255; 3], 0.09)
+    } else {
+        glass(text, 0.11)
+    };
+    surfaces.push(("capsule_border", rim.clone()));
+    surfaces.push(("osc_glass_border", rim));
+    surfaces
 }
 
 fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedPalette) -> String {
@@ -482,6 +595,17 @@ fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedP
     let mut css = String::new();
     for (prefix, pairs) in [("okp_light", light), ("okp_dark", dark)] {
         for (name, value) in pairs {
+            let _ = writeln!(css, "        @define-color {prefix}_{name} {value};");
+        }
+    }
+    // Later definitions win, so a desktop theme overrides the defaults written above.
+    if let Some(theme) = desktop_theme() {
+        let prefix = match (light_palette, dark_palette) {
+            (ResolvedPalette::DesktopLight, _) => "okp_light",
+            (_, ResolvedPalette::DesktopDark) => "okp_dark",
+            _ => return css,
+        };
+        for (name, value) in desktop_surfaces(&theme) {
             let _ = writeln!(css, "        @define-color {prefix}_{name} {value};");
         }
     }
