@@ -82,7 +82,8 @@ extension PlayerApp {
     /// bar. `cacheDisplay` then leaves that whole scroll view empty, although it is
     /// on screen, while its clip view still draws. macOS 27 adds no such layer.
     static func listsBehindTitleBar(in view: NSView) -> [NSClipView] {
-        guard !view.isHidden else { return [] }
+        // The clip view is drawn on its own, so nothing invisible above it may lead here.
+        guard !view.isHidden, view.alphaValue > 0, view.layer?.opacity != 0 else { return [] }
         if let scroll = view as? NSScrollView, scroll.subviews.contains(where: { child in
             !child.isHidden && child.layer.map { NSStringFromClass(type(of: $0)) == "CABackdropLayer" } == true
         }) {

@@ -239,6 +239,36 @@ final class HomeWindowResizeTests: XCTestCase {
 }
 
 extension HomeWindowResizeTests {
+    /// A list that is not on screen must never reach a picture for a public report.
+    @MainActor
+    func testCaptureSkipsListsInHiddenOrTransparentViews() throws {
+        let frame = NSRect(x: 0, y: 0, width: 200, height: 100)
+        let backdrop = NSView(frame: frame)
+        backdrop.layer = try XCTUnwrap(NSClassFromString("CABackdropLayer") as? CALayer.Type).init()
+        backdrop.wantsLayer = true
+        let scroll = NSScrollView(frame: frame)
+        scroll.addSubview(backdrop)
+        let page = NSView(frame: frame)
+        page.wantsLayer = true
+        page.addSubview(scroll)
+        let root = NSView(frame: frame)
+        root.addSubview(page)
+        XCTAssertEqual(PlayerApp.listsBehindTitleBar(in: root), [scroll.contentView])
+
+        page.alphaValue = 0
+        XCTAssertEqual(PlayerApp.listsBehindTitleBar(in: root), [], "a transparent page")
+        page.alphaValue = 1
+        page.isHidden = true
+        XCTAssertEqual(PlayerApp.listsBehindTitleBar(in: root), [], "a hidden page")
+        page.isHidden = false
+        scroll.alphaValue = 0
+        XCTAssertEqual(PlayerApp.listsBehindTitleBar(in: root), [], "a transparent list")
+        scroll.alphaValue = 1
+        XCTAssertEqual(PlayerApp.listsBehindTitleBar(in: root), [scroll.contentView])
+        backdrop.isHidden = true
+        XCTAssertEqual(PlayerApp.listsBehindTitleBar(in: root), [], "a list that already draws")
+    }
+
     /// Capture Player Window in Feedback draws Home, not only the row and the footer.
     /// On macOS 26 the list behind the title bar was missing from the picture.
     @MainActor
