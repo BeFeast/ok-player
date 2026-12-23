@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Export Clip. The rules and the export itself are in OkPlayer.Core (ClipExport, ClipExportJob). -->
+<ContentDialog
+    x:Class="OkPlayer.App.Views.ClipExportDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Style="{StaticResource DefaultContentDialogStyle}"
+    Title="Export Clip"
+    PrimaryButtonText="Export&#x2026;"
+    CloseButtonText="Close"
+    DefaultButton="Primary"
+    PrimaryButtonClick="OnExportClick"
+    Closing="OnClosing">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
+        <StackPanel Spacing="12" Padding="0,0,16,0">
+            <TextBlock x:Name="SourceText" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBox x:Name="StartBox" Header="Start" Width="120" TextChanged="OnRangeChanged" />
+                <TextBox x:Name="EndBox" Header="End" Width="120" TextChanged="OnRangeChanged" />
+                <Button x:Name="LoopButton" Content="Use A&#x2013;B loop" VerticalAlignment="Bottom" Click="OnUseLoop" />
+            </StackPanel>
+
+            <RadioButtons x:Name="FormatButtons" Header="Format" MaxColumns="2" SelectedIndex="0"
+                          SelectionChanged="OnFormatChanged">
+                <x:String>Video clip (MP4)</x:String>
+                <x:String>Animated GIF</x:String>
+            </RadioButtons>
+            <CheckBox x:Name="AudioBox" Content="Include audio" IsChecked="True" />
+
+            <TextBlock x:Name="HintText" TextWrapping="Wrap" FontSize="12.5"
+                       AutomationProperties.LiveSetting="Polite" />
+
+            <StackPanel x:Name="ProgressPanel" Spacing="6" Visibility="Collapsed">
+                <TextBlock x:Name="ProgressText" />
+                <ProgressBar x:Name="Meter" Maximum="1" AutomationProperties.Name="Export progress" />
+            </StackPanel>
+
+            <InfoBar x:Name="Outcome" IsOpen="False" IsClosable="False">
+                <InfoBar.ActionButton>
+                    <Button x:Name="RevealButton" Content="Show in Explorer" Click="OnReveal" />
+                </InfoBar.ActionButton>
+            </InfoBar>
+        </StackPanel>
+    </ScrollViewer>
+</ContentDialog>

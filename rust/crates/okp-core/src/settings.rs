@@ -236,6 +236,8 @@ pub enum AppearancePalette {
     Riviera,
     AzureLight,
     Scope,
+    /// Built from the colours of the active desktop theme.
+    Desktop,
     Auto,
 }
 
@@ -252,6 +254,7 @@ impl AppearancePalette {
                 Self::AzureLight
             }
             Some(value) if value.eq_ignore_ascii_case("Scope") => Self::Scope,
+            Some(value) if value.eq_ignore_ascii_case("Desktop") => Self::Desktop,
             Some(value) if value.eq_ignore_ascii_case("Auto") => Self::Auto,
             _ => Self::BeFeast,
         }
@@ -263,6 +266,7 @@ impl AppearancePalette {
             Self::Riviera => "Riviera",
             Self::AzureLight => "AzureLight",
             Self::Scope => "Scope",
+            Self::Desktop => "Desktop",
             Self::Auto => "Auto",
         }
     }
@@ -273,6 +277,7 @@ impl AppearancePalette {
             Self::Riviera => "Riviera",
             Self::AzureLight => "Azure Light",
             Self::Scope => "Scope",
+            Self::Desktop => "Desktop",
             Self::Auto => "Auto",
         }
     }
@@ -287,11 +292,13 @@ pub enum ResolvedPalette {
     Riviera,
     AzureLight,
     Scope,
+    DesktopLight,
+    DesktopDark,
 }
 
 impl ResolvedPalette {
     pub const fn is_dark(self) -> bool {
-        matches!(self, Self::BeFeastDark | Self::Scope)
+        matches!(self, Self::BeFeastDark | Self::Scope | Self::DesktopDark)
     }
 
     pub const fn display_name(self) -> &'static str {
@@ -300,6 +307,7 @@ impl ResolvedPalette {
             Self::Riviera => "Riviera",
             Self::AzureLight => "Azure Light",
             Self::Scope => "Scope",
+            Self::DesktopLight | Self::DesktopDark => "Desktop",
         }
     }
 
@@ -309,6 +317,7 @@ impl ResolvedPalette {
             Self::Riviera => "Riviera teal",
             Self::AzureLight => "Azure blue",
             Self::Scope => "Scope apricot",
+            Self::DesktopLight | Self::DesktopDark => "From your desktop theme",
         }
     }
 }

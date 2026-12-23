@@ -97,6 +97,7 @@ mod compact_mode;
 mod companion_window;
 mod controls;
 mod css;
+mod desktop_theme;
 mod dialogs;
 mod feedback;
 mod file_reveal;
@@ -107,6 +108,7 @@ mod history_view;
 mod home_view;
 mod integration;
 mod jellyfin_view;
+mod jump_ahead;
 mod karaoke;
 mod keyboard;
 mod link_dispatch;
@@ -1122,6 +1124,7 @@ struct Controls {
     chapter_detection: Rc<RefCell<ChapterDetector>>,
     // The last projected Chapters view and the inputs it was projected from.
     chapters_view_cache: RefCell<Option<(ChaptersViewKey, ChaptersView)>>,
+    jump_ahead: jump_ahead::JumpAheadControl,
     // When set, the live poll leaves the side panel alone so the visual smoke
     // hook (`OKP_OPEN_SIDE_PANEL_ON_STARTUP`) can render fixture rows that would
     // otherwise be cleared the moment the poll sees there is no loaded media.
@@ -1149,6 +1152,8 @@ struct PlayerWindowChrome {
     browse_button: gtk::Button,
     /// Toggles the X-Ray (In Focus) cast/scene panel during Jellyfin playback.
     xray_button: gtk::Button,
+    /// Sends the playing YouTube video to Scribe and tells how far its transcript is.
+    scribe_button: gtk::Button,
     /// Opens the Feedback dialog during playback.
     feedback_button: gtk::Button,
     title_box: gtk::Box,

@@ -7713,7 +7713,7 @@ fn windows_installed_tree_assertion_keeps_a_size_floor_under_every_required_file
     // Existence is not enough: the ffmpeg fetch is best-effort, and an
     // interrupted download leaves a present-but-empty file that Test-Path
     // accepts. Each required entry carries a floor, and the floors are compared.
-    for entry in ["OkPlayer.exe", "libmpv-2.dll", "ffmpeg.exe"] {
+    for entry in ["OkPlayer.exe", "libmpv-2.dll", "ffmpeg.exe", "yt-dlp.exe"] {
         assert!(
             assertion.contains(entry),
             "the installed-tree assertion must still require {entry}"
@@ -7725,9 +7725,9 @@ fn windows_installed_tree_assertion_keeps_a_size_floor_under_every_required_file
     );
     assert_eq!(
         assertion.matches("MinBytes = 1MB").count(),
-        2,
-        "both bundled natives - the playback engine and ffmpeg - must carry a \
-         size floor; a zero-byte libmpv-2.dll otherwise passes"
+        3,
+        "all three bundled 1MB+ natives - the playback engine, ffmpeg, and yt-dlp - \
+         must carry a size floor; a zero-byte binary otherwise passes"
     );
     assert!(
         assertion.contains("if ($size -lt $entry.MinBytes) {"),
@@ -12032,6 +12032,36 @@ impl Drop for AppStylesheet {
             gtk::style_context_remove_provider_for_display(&display, &self.0);
         }
     }
+}
+
+/// A mark is drawn on the rail, while the time under the pointer is counted across the seek
+/// scale. When the two differ, hovering a mark names another time and a click lands beside it.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn the_pointer_is_measured_along_the_rail_as_drawn() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let app = test_application();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
+        seek.set_draw_value(false);
+        seek.set_size_request(600, TIMELINE_HEIGHT);
+        seek.add_css_class("okp-seek");
+        let timeline = gtk::Overlay::new();
+        timeline.set_halign(gtk::Align::Center);
+        timeline.set_child(Some(&seek));
+        window.set_child(Some(&timeline));
+        window.present();
+        settle_main_loop(20);
+
+        let rail = timeline_geometry(timeline.width(), TIMELINE_HEIGHT, 0.0, 0.0).trough;
+        let start = seek
+            .compute_point(&timeline, &gtk::graphene::Point::new(0.0, 0.0))
+            .expect("the scale is inside the timeline");
+        assert_eq!(f64::from(start.x()), rail.x);
+        assert_eq!(f64::from(seek.width()), rail.width);
+        window.close();
+    });
 }
 
 /// GTK drops a declaration it cannot parse and only logs a warning, so a web-only property
