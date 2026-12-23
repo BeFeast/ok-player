@@ -26,9 +26,11 @@ public sealed record AccentPalette(
     public AccentRgb TintDark => AccentDark.WithAlpha(0x1F);
     public AccentRgb AbRegion => OverVideo.WithAlpha(0x29);
     public AccentRgb OverVideoTint => OverVideo.WithAlpha(0x1F);
-    // List selection is theme-invariant (one brush for both themes), so it tints off the light accent.
-    public AccentRgb ListSelected => AccentLight.WithAlpha(0x1F);
-    public AccentRgb ListSelectedHover => AccentLight.WithAlpha(0x29);
+    // List selection is theme-invariant (one brush for both themes), so it tints off the light accent unless
+    // the active palette names another base.
+    public AccentRgb? ListAccent { get; init; }
+    public AccentRgb ListSelected => (ListAccent ?? AccentLight).WithAlpha(0x1F);
+    public AccentRgb ListSelectedHover => (ListAccent ?? AccentLight).WithAlpha(0x29);
 
     private static readonly AccentRgb White = new(0xFF, 0xFF, 0xFF, 0xFF);
     private static readonly AccentRgb NearBlack = new(0xFF, 0x1A, 0x1A, 0x1A);

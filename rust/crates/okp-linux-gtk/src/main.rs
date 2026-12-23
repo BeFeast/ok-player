@@ -121,6 +121,7 @@ mod music_scene;
 mod music_view;
 mod native_video;
 mod nfo_title;
+mod now_playing;
 mod osc_bar;
 mod palette;
 mod panels;
@@ -451,6 +452,8 @@ struct PlayerState {
     resolved_url_title: Option<String>,
     resolved_youtube: Option<okp_core::youtube_access::YoutubeVideo>,
     url_posters: Option<okp_session::url_poster::SessionUrlPosters>,
+    /// What the desktop's media controls show beside the title.
+    now_playing: now_playing::NowPlaying,
     /// A frame is ready but page thumbnail fetching has first claim on the poster.
     deferred_url_poster: bool,
     feedback_window: glib::WeakRef<gtk::Window>,
@@ -652,6 +655,8 @@ struct MprisSnapshot {
     source_generation: u64,
     track_id: OwnedObjectPath,
     title: String,
+    artist: Option<String>,
+    album: Option<String>,
     uri: Option<String>,
     art_url: Option<String>,
     tracklist: Vec<MprisTrack>,
@@ -683,6 +688,8 @@ impl Default for MprisSnapshot {
             source_generation: 0,
             track_id: mpris_track_id(),
             title: "OK Player".to_owned(),
+            artist: None,
+            album: None,
             uri: None,
             art_url: None,
             tracklist: Vec::new(),

@@ -155,7 +155,7 @@
         </Storyboard>
     </UserControl.Resources>
 
-    <Grid x:Name="RootGrid" Background="Transparent" AllowDrop="True"
+    <Grid x:Name="RootGrid" Background="{ThemeResource OkWindowTintBrush}" AllowDrop="True"
           PointerMoved="OnRootPointerMoved" PointerPressed="OnRootPointerPressed"
           DragOver="OnDragOver" DragLeave="OnDragLeave" Drop="OnDrop">
 
@@ -542,7 +542,7 @@
 
             <!-- OSC pill — one unified row (play · timeline · time · volume · speed · subs · audio · chapters · shot · fs · …) -->
             <Border VerticalAlignment="Bottom" Margin="16,0,16,18" Padding="18,11" CornerRadius="18"
-                    Background="#C8161619" BorderThickness="0,1,0,0" BorderBrush="#24FFFFFF">
+                    Background="{ThemeResource OkOscFillBrush}" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkOscBorderBrush}">
                 <Border.Shadow><ThemeShadow /></Border.Shadow>
                 <Grid ColumnSpacing="16" VerticalAlignment="Center">
                     <Grid.ColumnDefinitions>

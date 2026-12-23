@@ -9,7 +9,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
     case notListening(String)
     case privateSession(String)
     case pairAgain(String)
-    case signIn(String)
+    case unavailable(String)
     case updateNeeded(String)
     case wrongPlayer
     case other(String)
@@ -22,7 +22,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
         case .notListening(let name): return "\(name) is not taking remotes"
         case .privateSession(let name): return "\(name) is in a Private Session"
         case .pairAgain(let name): return "Pair with \(name) again"
-        case .signIn: return "Sign in on the player"
+        case .unavailable: return "Not available right now"
         case .updateNeeded: return "Update needed"
         case .wrongPlayer: return "A different player answered"
         case .other: return "Something went wrong"
@@ -43,7 +43,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
             return "Remote control comes back when the Private Session ends."
         case .pairAgain:
             return "The player no longer knows this phone."
-        case .signIn(let message), .other(let message): return message
+        case .unavailable(let message), .other(let message): return message
         case .updateNeeded(let name):
             return "\(name) uses a newer remote control version. Update this app."
         case .wrongPlayer:
@@ -57,7 +57,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
         case let fault as PlayerFault:
             switch fault.code {
             case "unpaired": self = .pairAgain(player)
-            case "unavailable": self = .signIn(fault.message)
+            case "unavailable": self = .unavailable(fault.message)
             case "private_session": self = .privateSession(player)
             default: self = .other(fault.message)
             }

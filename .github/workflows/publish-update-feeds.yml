@@ -1,13 +1,16 @@
 name: Update Feeds
 
 # The static home of the OK Player update channels (issues #131 Windows, #162 Linux) and of
-# the signed APT repository (issues #683, #689).
+# the frozen, signed APT repository (issues #683, #689, #1518).
 # Installed builds read their channel manifest from https://befeast.github.io/ok-player/:
 #   - Windows (Velopack SimpleWebSource):   updates/win/releases.win.json
 #   - Legacy Linux AppImage (Velopack):     updates/linux/releases.linux.json
 #   - Legacy Linux .deb self-updater:       updates/linux/deb.linux.json
 #   - Debian/Ubuntu system updater:         apt/ (dists/stable + dists/candidate over a shared
-#                                           pool, signed; scripts/build-apt-repo.sh)
+#                                           pool, signed; scripts/mirror-apt-archive.sh)
+# The signed Linux AppImage beta channel is not served from here and does not depend on this
+# workflow.
+#
 # This workflow is the ONLY writer of that site. It rebuilds the whole site from docs/site plus
 # manifests derived from the newest published release on each track (scripts/build-win-feed.sh and
 # scripts/build-linux-feed.sh) and deploys to GitHub Pages atomically — deploy-pages swaps the
@@ -22,20 +25,16 @@ name: Update Feeds
 #     the Windows release pipeline.
 #   - push to main touching the site or a generator: content redeploy.
 #   - workflow_dispatch: manual redeploy, first-time bootstrap, belt-and-braces re-runs.
-# Every run rebuilds both feeds AND the APT archive from the current source of truth, so
-# overlapping or repeated triggers are harmless; the concurrency group serializes deploys so the
-# last one wins. The APT archive is regenerated the same way for the same reason: it is derived
-# from the published linux-v* releases and from the rolling candidate pointer, so a rebuild
-# reproduces it rather than mutating it, and a version already published keeps its exact pool
-# bytes and checksums. Both suites come out of that one invocation and are signed by one key:
-# there is deliberately no second archive-building step anywhere in this workflow.
+# Every run rebuilds both feeds from the current source of truth, so overlapping or repeated
+# triggers are harmless; the concurrency group serializes deploys so the last one wins.
 #
-# The APT lane needs the archive signing key, which lives in Infisical and is fetched at run
-# time (issue #683) — it is deliberately not a GitHub Actions secret. Only the two Universal
-# Auth client credentials are, and without them this workflow fails instead of deploying an
-# unsigned archive. That means an outage of the secret store blocks the whole Pages deploy,
-# including the JSON feeds, which is the intended trade: apt clients that have already trusted
-# this archive must never be served something unsigned or signed by an unexpected key.
+# The APT archive is frozen (issue #1518). The builder that could reach its signing key is
+# retired and no lane produces new .deb packages, so nothing here builds or signs an archive.
+# It still has to be in every deploy, because leaving it out would delete the repository that
+# installed .deb packages point at. scripts/mirror-apt-archive.sh therefore copies the live
+# archive byte for byte and checks it against the committed public key first. If that check
+# fails the deploy fails and the current site stays up: apt clients are never served an
+# unsigned, altered or missing archive. Everything runs on GitHub-hosted runners.
 
 on:
   release:
@@ -46,12 +45,9 @@ on:
       - 'docs/site/**'
       - 'scripts/build-win-feed.sh'
       - 'scripts/build-linux-feed.sh'
-      - 'scripts/build-apt-repo.sh'
+      - 'scripts/mirror-apt-archive.sh'
       - 'scripts/apt-archive-identity.sh'
-      - 'scripts/verify-apt-repo.sh'
-      # verify-apt-repo.sh sources this helper to read the encoded Version field, so a
-      # change confined to the encoding must rebuild and re-verify the live archive.
-      - 'scripts/linux-package-version.sh'
+      - 'rust/packaging/linux/ok-player-archive-keyring.asc'
       - '.github/workflows/publish-update-feeds.yml'
   workflow_dispatch:
 
@@ -65,50 +61,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The signing key lives in Infisical on the internal network, which GitHub-hosted
-  # runners cannot resolve. Only this job needs it, so only this job runs on the
-  # self-hosted builder; the signed archive travels to the deploy job as an artifact
-  # and no key material ever leaves the internal host.
-  apt-repository:
-    name: Build the signed APT repository
-    runs-on: [self-hosted, mimir]
-    steps:
-      - uses: actions/checkout@v4
-
-      # Fetches the signing key from Infisical into an ephemeral GNUPGHOME, verifies its
-      # fingerprint against the expected one, signs both suites, and publishes only the public
-      # key. One invocation, one key, two suites (issue #689).
-      - name: Build signed APT repository
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
-          INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
-        run: ./scripts/build-apt-repo.sh "${{ github.repository }}" _site
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: apt-repository
-          path: _site
-          retention-days: 1
-          if-no-files-found: error
-
   publish-feeds:
     name: Publish update feeds to GitHub Pages
-    needs: apt-repository
     runs-on: ubuntu-latest
+    # release-windows.yml waits 15 minutes for this run, so a stuck one must end by then.
+    timeout-minutes: 15
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-
-      # The signed archive was produced on the internal builder, the only machine that can
-      # reach the signing key. It has to land in _site before anything inspects or deploys
-      # it: the verifier below reads _site/apt, and the feed builders never create it.
-      - uses: actions/download-artifact@v4
-        with:
-          name: apt-repository
-          path: _site
 
       # Both scripts stage the shared docs/site skeleton idempotently, then write their own
       # updates/<track>/ subtree. Running both into one _site yields the complete site so the
@@ -123,19 +85,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/build-linux-feed.sh "${{ github.repository }}" _site
 
-      # dpkg-dev carries dpkg-scanpackages, which indexes the pool. Installed explicitly rather
-      # than assumed from the runner image, so a base-image change fails here with a clear
-      # message instead of half way through building the archive.
-      - name: Install APT archive tooling
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dpkg-dev gnupg
-
-      # apt itself is the only authority on whether this archive works: it installs from each
-      # suite in turn and proves a stable-only root is never offered a candidate. A missing
-      # container runtime fails the lane rather than skipping the check.
-      - name: Verify the APT repository installs from a clean Debian root
-        run: ./scripts/verify-apt-repo.sh _site/apt
+      # Downloads the archive this site already serves, verifies both suites' signatures and
+      # every checksum, and only then places it in _site/apt. It has no access to a signing key.
+      - name: Carry over the signed APT repository
+        run: ./scripts/mirror-apt-archive.sh _site
 
       # enablement: true creates the Pages site (build type "workflow") on the first run, so no
       # separate admin step is needed. If org policy blocks API enablement, enable it once by

@@ -374,7 +374,7 @@ final class PlayerWindowControllerTests: XCTestCase {
 
     /// Press at `start`, drag through `path` (screen offsets in points) and release.
     private func drag(from start: NSPoint, through path: [CGVector], dispatchThroughWindow: Bool = false,
-                      clickCount: Int = 1) throws {
+                      to target: NSView? = nil, clickCount: Int = 1) throws {
         let screenStart = window.convertPoint(toScreen: start)
         func event(_ type: NSEvent.EventType, _ offset: CGVector) throws -> NSEvent {
             let screen = CGPoint(x: screenStart.x + offset.dx, y: screenStart.y + offset.dy)
@@ -389,9 +389,10 @@ final class PlayerWindowControllerTests: XCTestCase {
             for offset in path { window.sendEvent(try event(.leftMouseDragged, offset)) }
             window.sendEvent(try event(.leftMouseUp, path.last ?? .zero))
         } else {
-            video.mouseDown(with: down)
-            for offset in path { video.mouseDragged(with: try event(.leftMouseDragged, offset)) }
-            video.mouseUp(with: try event(.leftMouseUp, path.last ?? .zero))
+            let view: NSView = target ?? video
+            view.mouseDown(with: down)
+            for offset in path { view.mouseDragged(with: try event(.leftMouseDragged, offset)) }
+            view.mouseUp(with: try event(.leftMouseUp, path.last ?? .zero))
         }
     }
 
@@ -452,6 +453,126 @@ final class PlayerWindowControllerTests: XCTestCase {
         let bar = try XCTUnwrap(browser.tabs)
         bar.superview?.layoutSubtreeIfNeeded()
         try checkBackgroundDrag(bar, x: bar.bounds.midX)
+    }
+
+    func testDraggingThePictureMovesTheWindowAndOnlyAClickOpensIt() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let picture = WindowDragArea.Surface(frame: root.bounds)
+        var opened = 0
+        picture.click = { opened += 1 }
+        root.addSubview(picture)
+        controller.setLibraryVisible(true)
+        window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        let before = window.frame
+        let middle = picture.convert(NSPoint(x: picture.bounds.midX, y: picture.bounds.midY), to: nil)
+        // AppKit routes no mouse events to the views of a window that was never shown.
+        XCTAssertFalse(controller.isDraggableBackground(at: middle))
+        XCTAssertTrue(root.hitTest(try XCTUnwrap(root.superview).convert(middle, from: nil)) === picture)
+        try drag(from: middle, through: [CGVector(dx: 10, dy: -8), CGVector(dx: 30, dy: -20)], to: picture)
+        XCTAssertEqual(window.frame, before.offsetBy(dx: 30, dy: -20))
+        XCTAssertEqual(opened, 0)
+        try drag(from: middle, through: [CGVector(dx: 2, dy: 1)], to: picture)
+        XCTAssertEqual(opened, 1)
+    }
+
+    func testCommandKSearchesWithTheRowHiddenAndOnEveryPage() throws {
+        let browser = BrowserLayout()
+        browser.install(in: try XCTUnwrap(window.contentView), video: video, full: [])
+        browser.tabs.isHidden = true
+        var searches = 0
+        window.onSearch = { searches += 1 }
+        func press(repeating: Bool = false) throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: repeating, keyCode: 40)))
+        }
+        try press()
+        controller.setLibraryVisible(true)
+        try press()
+        try press(repeating: true)
+        XCTAssertEqual(searches, 2)
+    }
+
+    func testReplacedWindowButtonsReturnToTheTopRow() throws {
+        window.styleMask = [.borderless, .resizable]
+        window.styleMask = PlayerWindow.style
+        controller.presentationChanged()
+        let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
+        close.setFrameOrigin(NSPoint(x: 3, y: 1))
+        let center = close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: nil)
+        XCTAssertEqual(window.frame.height - center.y, BrowserToolbar.height / 2, accuracy: 1)
+    }
+
+    func testTrafficLightsReturnToTheRowEachTimeTheChromeReappears() throws {
+        controller.sessionChanged(playing(wide))
+        for animated in [false, true, false] {
+            controller.oscVisibilityChanged(false, animated: animated)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            controller.oscVisibilityChanged(true, animated: animated)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            window.contentView?.superview?.layoutSubtreeIfNeeded()
+            for light in controller.trafficLights {
+                let center = light.convert(NSPoint(x: light.bounds.midX, y: light.bounds.midY), to: nil)
+                XCTAssertEqual(window.frame.height - center.y, BrowserToolbar.height / 2, accuracy: 1)
+            }
+        }
+    }
+
+    func testTrafficLightsStayInTheRowWhenTheTitleChanges() throws {
+        controller.presentationChanged()
+        for title in ["A film", "Another film"] {
+            window.title = title
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            for light in controller.trafficLights {
+                let center = light.convert(NSPoint(x: light.bounds.midX, y: light.bounds.midY), to: nil)
+                XCTAssertEqual(window.frame.height - center.y, BrowserToolbar.height / 2, accuracy: 1)
+            }
+        }
+    }
+
+    func testControlClickOnThePictureAsksForItsMenu() throws {
+        final class Page: NSView {
+            var menus = 0
+            override func rightMouseDown(with event: NSEvent) { menus += 1 }
+        }
+        let page = Page(frame: try XCTUnwrap(window.contentView).bounds)
+        let picture = WindowDragArea.Surface(frame: page.bounds)
+        picture.click = { XCTFail("A Control-click opened the picture") }
+        page.addSubview(picture)
+        window.contentView?.addSubview(page)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 90, y: 90), modifierFlags: .control,
+                                                         timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                         eventNumber: 0, clickCount: 1, pressure: 1))
+            if type == .leftMouseDown { picture.mouseDown(with: event) } else { picture.mouseUp(with: event) }
+        }
+        XCTAssertEqual(page.menus, 1)
+    }
+
+    func testOneEscapeLeavesAnEmptySearchOpenedOverAFilm() {
+        let chrome = BrowserChrome()
+        var returns = 0
+        chrome.searching = true
+        XCTAssertFalse(chrome.cancelEmptySearch(), "a search opened from a page only closes")
+        chrome.searchReturn = { returns += 1 }
+        chrome.searchText = "alien"
+        XCTAssertFalse(chrome.cancelEmptySearch())
+        chrome.searchText = ""
+        XCTAssertTrue(chrome.cancelEmptySearch())
+        XCTAssertFalse(chrome.searching)
+        XCTAssertEqual(returns, 1)
+    }
+
+    func testTrafficLightsSitInTheTopRowAndKeepTheirClicks() throws {
+        let browser = BrowserLayout()
+        browser.install(in: try XCTUnwrap(window.contentView), video: video, full: [])
+        controller.setLibraryVisible(true)
+        browser.tabs.superview?.layoutSubtreeIfNeeded()
+        for light in controller.trafficLights {
+            let center = light.convert(NSPoint(x: light.bounds.midX, y: light.bounds.midY), to: nil)
+            XCTAssertEqual(window.frame.height - center.y, BrowserToolbar.height / 2, accuracy: 1)
+            XCTAssertFalse(controller.isDraggableBackground(at: center))
+        }
     }
 
     @MainActor func testJellyfinMarginInsideScrollViewMovesTheWindowWhileBrowsing() throws {

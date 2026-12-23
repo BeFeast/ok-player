@@ -31,7 +31,7 @@ public sealed partial class MediaInfoCard : UserControl
     private void OnCopyAll(object sender, RoutedEventArgs e) => CopyRequested?.Invoke(this, EventArgs.Empty);
 
     private static readonly SolidColorBrush ActivePill = new(Colors.White);
-    private static readonly SolidColorBrush ActiveText = new(AccentManager.ToColor(AccentPalette.Brand.TextLight)); // light-only card
+    private static SolidColorBrush ActiveText => new(AccentManager.ToColor(AccentManager.PaletteAccent.TextLight)); // light-only card
     private static readonly SolidColorBrush InactiveText = new(Windows.UI.Color.FromArgb(0x80, 0, 0, 0));
     private static readonly SolidColorBrush Transparent = new(Colors.Transparent);
 

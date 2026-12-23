@@ -253,7 +253,7 @@ public final class PlayerLink {
         } catch {
             let problem = note(error, from: client)
             switch problem {
-            case .signIn(let message), .other(let message): notice = message
+            case .unavailable(let message), .other(let message): notice = message
             default: notice = problem.title + "."
             }
         }

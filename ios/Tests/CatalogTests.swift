@@ -52,7 +52,7 @@ final class CatalogTests: XCTestCase {
         fails = true
         await list.reload()
         XCTAssertEqual(list.items.map(\.id), ["a"])
-        XCTAssertEqual(list.problem, .signIn("Sign in to YouTube."))
+        XCTAssertEqual(list.problem, .unavailable("Sign in to YouTube."))
     }
 
     func testAnOldSearchCannotReplaceANewerOne() async {

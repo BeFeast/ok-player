@@ -35,6 +35,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let osc = TransportOverlay()
     let miniPlayer = MiniPlayer()
     let music = CompactMusic()
+    let youTubeChannel = YouTubeChannelLookup()
     /// Local sidecar lyrics view and session sync (Lyrics/).
     let lyrics = LyricsController()
     /// On-demand karaoke button, status strip and session sync (Karaoke/).
@@ -178,7 +179,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let behaviour = PlayerWindowController(contentRect: NSRect(x: 0, y: 0, width: 960, height: 580))
         windowBehaviour = behaviour; window = behaviour.window
         if verification?.control == "title_misaligned" {
-            behaviour.titleChrome.verificationOffset = 5
+            browser.verificationOffset = 5
             osc.verificationTitleOffset = 5
         }
         behaviour.allowVideoFullscreen = verification?.control != "video_fullscreen_disabled"
@@ -259,7 +260,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.upNext.hide()
             return true
         }
-        behaviour.onPinChanged = { [weak self] pinned in self?.pinItem.state = pinned ? .on : .off }
+        behaviour.onPinChanged = { [weak self] pinned in
+            self?.pinItem.state = pinned ? .on : .off
+            self?.browser.chrome.pinned = pinned
+        }
+        behaviour.onLightsMoved = { [weak self] fullscreen in
+            guard let chrome = self?.browser.chrome, chrome.fullscreen != fullscreen else { return }
+            chrome.fullscreen = fullscreen
+        }
         tracks.install(in: osc, over: root)
         osc.onChapters = { [weak self] in self?.upNext.toggle(.chapters) }
         osc.onQueue = { [weak self] in self?.upNext.toggle(.upNext) }
@@ -477,6 +485,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.osc.showArtwork(image, for: source)
             self?.upNext.panel.showArtwork(image, for: source)
             self?.browser.chrome.updateArtwork(image, for: source)
+            if let self, self.shouldRunSystemIntegration { self.system.setStreamArtwork(image, for: source) }
         }
         osc.mediaTitle = { [weak behaviour] in behaviour?.titleChrome.title }
         if shouldRunSystemIntegration {
@@ -1033,6 +1042,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshCommandPopover(batch)
         osc.sessionChanged(snapshot)
         jellyfinLibrary.updatePlaybackThumbnail(snapshot, guestQueue: client.store.playlist.guest == true)
+        updateNowPlayingDetails(snapshot)
         for event in batch.events {
             switch event {
             case .seekDetailsChanged:

@@ -175,7 +175,7 @@ final class FakePlayerTests: XCTestCase {
             _ = try await client.browse(node: "subscriptions")
             XCTFail("expected a failure")
         } catch {
-            XCTAssertEqual(RemoteProblem(error, player: "Desk"), .signIn("Sign in to YouTube in OK Player on the computer."))
+            XCTAssertEqual(RemoteProblem(error, player: "Desk"), .unavailable("Sign in to YouTube in OK Player on the computer."))
         }
     }
 

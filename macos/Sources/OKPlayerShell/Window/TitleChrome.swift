@@ -1,10 +1,8 @@
 import AppKit
 
-/// A transparent overlay for the title. AppKit owns the traffic lights and pin accessory.
+/// Holds the title of the open media. The transport and the tabs show it, so the label stays hidden.
 final class TitleChrome: NSView {
     let label = NSTextField(labelWithString: "OK Player")
-    var verificationOffset: CGFloat = 0
-    weak var pinButton: NSButton?
     var trafficLights: (() -> [NSButton])?
     var onLayout: (() -> Void)?
 
@@ -38,6 +36,7 @@ final class TitleChrome: NSView {
         label.font = .systemFont(ofSize: 13, weight: .semibold)
         label.textColor = NSColor.labelColor
         label.lineBreakMode = .byTruncatingMiddle
+        label.isHidden = true
         addSubview(label)
     }
 
@@ -53,17 +52,12 @@ final class TitleChrome: NSView {
         let lights = trafficLights?().map { $0.convert($0.bounds, to: self) } ?? []
         guard let center = lights.first?.midY else { return }
         let leading = (lights.map(\.maxX).max() ?? 0) + 10
-        let trailing: CGFloat
-        if let pinButton, pinButton.window === window {
-            trailing = pinButton.convert(pinButton.bounds, to: self).minX
-        } else {
-            trailing = bounds.maxX - 44
-        }
+        let trailing = bounds.maxX - 44
         let size = label.intrinsicContentSize
         // Leave room for the cell's text insets and fractional glyph widths.
         let textWidth = ceil(label.attributedStringValue.size().width) + 12
         let width = min(max(size.width, textWidth), max(0, trailing - leading - 8))
-        label.frame = CGRect(x: leading, y: center - size.height / 2 + verificationOffset,
+        label.frame = CGRect(x: leading, y: center - size.height / 2,
                              width: width, height: size.height)
         onLayout?()
     }

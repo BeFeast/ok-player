@@ -101,7 +101,9 @@ jobs:
   build:
     name: Build Apple Silicon app (GitHub-hosted)
     runs-on: macos-26
-    timeout-minutes: 35
+    # Usually 23 to 32 minutes; a slow hosted Mac needed more than 35. The limits in
+    # scripts/mac-ci-bridge.py and macos-pr-check.yml have to leave room for this one.
+    timeout-minutes: 50
     outputs:
       run_verify: ${{ steps.plan.outputs.run_verify }}
       verify_mode: ${{ steps.plan.outputs.mode }}

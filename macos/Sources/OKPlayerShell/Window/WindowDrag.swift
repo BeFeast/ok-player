@@ -13,6 +13,52 @@ struct WindowDragBackground: NSViewRepresentable {
     func updateNSView(_ view: Surface, context: Context) {}
 }
 
+/// A large clickable picture that also moves the window, like the video does.
+/// A SwiftUI button fires on release even after a drag, because the window
+/// travels along and keeps the pointer inside the button.
+struct WindowDragArea: NSViewRepresentable {
+    let click: () -> Void
+
+    final class Surface: NSView {
+        var click: () -> Void = {}
+        private var drag: WindowDrag?
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            drag = nil
+            guard let window else { return }
+            if event.modifierFlags.contains(.control) {
+                // A Control-click asks for the context menu, like a right click.
+                if let press = NSEvent.mouseEvent(with: .rightMouseDown, location: event.locationInWindow,
+                                                  modifierFlags: [], timestamp: event.timestamp,
+                                                  windowNumber: event.windowNumber, context: nil,
+                                                  eventNumber: event.eventNumber, clickCount: 1, pressure: 1) {
+                    rightMouseDown(with: press)
+                }
+                return
+            }
+            drag = WindowDrag(start: WindowDrag.screenPoint(of: event, in: window), frame: window.frame)
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard var current = drag, let window else { return }
+            let allowed = (window as? PlayerWindow)?.canDragByContent() ?? false
+            current.move(window: window, to: WindowDrag.screenPoint(of: event, in: window), allowed: allowed) {}
+            drag = current
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard let finished = drag else { return }
+            drag = nil
+            if !finished.moved, bounds.contains(convert(event.locationInWindow, from: nil)) { click() }
+        }
+    }
+
+    func makeNSView(context: Context) -> Surface { Surface(frame: .zero) }
+    func updateNSView(_ view: Surface, context: Context) { view.click = click }
+}
+
 /// A primary-button press on a player surface that may become a window move (#1012).
 /// The press stays a click until the pointer travels `threshold` points; from
 /// then on the window follows the pointer, and the release is not a click.

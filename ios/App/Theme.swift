@@ -67,7 +67,7 @@ extension RemoteProblem {
         case .notListening: return "powersleep"
         case .privateSession: return "eye.slash"
         case .pairAgain: return "lock.open"
-        case .signIn: return "person.crop.circle.badge.exclamationmark"
+        case .unavailable: return "person.crop.circle.badge.exclamationmark"
         case .updateNeeded: return "arrow.down.app"
         case .wrongPlayer, .other: return "exclamationmark.triangle"
         }

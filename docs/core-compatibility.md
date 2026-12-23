@@ -632,6 +632,12 @@ enum also gains two C-only variants the core never emits — a `None` "not rejec
 outcome is returned by value) and `InvalidArgument` for null or non-UTF-8 input. That boundary
 marshalling is the only thing the seam adds; no domain logic lives there (issue #152).
 
+`OkPlayer.Core.Ffi.PlayerMachine` calls this machine from C# through `okp-ffi`; it is a binding, not a
+port, so there is no second implementation to keep in step. The Windows shell does not use it for
+playback yet. The binding refuses what the flat struct would silently misread: a negative or NaN resume
+point, duration or track id (the ABI reads them as "none"), an enum value outside the declared ones
+(undefined behaviour in Rust), and text with an embedded NUL or a lone surrogate.
+
 - **Sentinels are `Option`/enums, never magic values.** The convention noted for `Playlist`,
   `ChapterMath`, and the rest carries through: "no active media"/"unknown" are `Option`
   (`snapshot.source`, `time_pos`, `duration`, a track `id: Option<i64>` where `None` = off), and

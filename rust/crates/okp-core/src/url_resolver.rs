@@ -56,6 +56,7 @@ pub const OPEN_URL_PLACEHOLDER: &str = "https://example.com/video.mkv";
 pub(crate) const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+#[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_millis(300);
 const STANDBY_MAX_AGE: Duration = Duration::from_secs(180);
 

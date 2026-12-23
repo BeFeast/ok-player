@@ -81,6 +81,8 @@ struct LocalCatalogView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxHeight: 86)
+                    // Take the height of the text, not all of the allowance.
+                    .fixedSize(horizontal: false, vertical: true)
                     .scrollBounceBehavior(.basedOnSize)
                     if !catalog.privateSession {
                         Button("Review Folders", action: catalog.manageFolders).buttonStyle(.link)
@@ -88,11 +90,28 @@ struct LocalCatalogView: View {
                     Button("Refresh", action: catalog.refresh).disabled(catalog.busy)
                 }
             }
-            if rows.isEmpty {
+            if catalog.browsingLink {
+                LinkedFolderView(links: catalog.links, catalog: catalog, play: { play($0, nil) }, enqueue: enqueue)
+            } else if rows.isEmpty && !catalog.showsLinks {
                 empty
             } else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 154, maximum: 240), spacing: 16)],
+                    if catalog.showsLinks {
+                        LinkedFoldersRow(links: catalog.links, catalog: catalog, play: { play($0, nil) })
+                            .padding(.bottom, 14)
+                        if let problem = catalog.links.problem {
+                            Label(problem, systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if !rows.isEmpty {
+                            Text("Videos").font(.headline).accessibilityAddTraits(.isHeader)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if !catalog.busy {
+                            emptyShelf
+                        }
+                    }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 154, maximum: 240), spacing: 16, alignment: .top)],
                               alignment: .leading, spacing: 22) {
                         ForEach(rows) { item in
                             tile(item, showVersion: item.filmHint.map { editions[$0, default: 0] > 1 } ?? false)
@@ -105,6 +124,19 @@ struct LocalCatalogView: View {
             }
         }
         .padding(.horizontal, 20).padding(.vertical, 10)
+    }
+
+    /// Say why a tab is empty right where the way to more films is.
+    private var emptyShelf: some View {
+        VStack(spacing: 8) {
+            Text(catalog.shelf == .movies ? "No movies on this Mac" :
+                 catalog.shelf == .series ? "No series on this Mac" : "No videos on this Mac").font(.title3.bold())
+            Text("Open a linked folder to watch from it, or add it to the library to list its videos here.")
+                .foregroundStyle(PaletteRole.textMuted.swiftUI).multilineTextAlignment(.center)
+            if !catalog.items.isEmpty {
+                Button("Show All Files") { catalog.shelf = .files }.padding(.top, 4)
+            }
+        }.frame(maxWidth: .infinity).padding(.top, 48)
     }
 
     private var empty: some View {
@@ -136,13 +168,13 @@ struct LocalCatalogView: View {
     private func tile(_ item: LocalCatalogItem, showVersion: Bool) -> some View {
         Button { catalog.select(item) } label: {
             VStack(alignment: .leading, spacing: 6) {
-                LocalCover(item: item, catalog: catalog)
+                LocalCover(item: item, catalog: catalog, iconWithoutFrame: item.path.hasPrefix("/Volumes/"))
                 Text(item.title).font(.headline).lineLimit(1)
                 if showVersion {
                     Text(item.filename).font(.caption).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(.secondary)
                 }
-                Text([item.year.map { String($0) }, catalog.mark(for: item)?.label ?? "On this Mac"]
+                Text([item.year.map { String($0) }, item.isOffline ? "Unavailable" : catalog.mark(for: item)?.label ?? catalog.place(of: item)]
                     .compactMap { $0 }.joined(separator: " · "))
                     .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
             }.contentShape(Rectangle())
@@ -166,7 +198,7 @@ struct LocalCatalogView: View {
     private func reveal(_ item: LocalCatalogItem) {
         // Revalidate the grant on the folder worker, just as playback does.
         catalog.open(item) { source in
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: source.location)])
+            LocalFilePath.reveal(source.location)
         }
     }
 
@@ -253,16 +285,18 @@ struct LocalCatalogView: View {
     }
 }
 
-private struct LocalCover: View {
+struct LocalCover: View {
     let item: LocalCatalogItem
     let catalog: LocalCatalog
+    /// Frames are never read from a server, so a film there has no preview to miss.
+    var iconWithoutFrame = false
 
     var body: some View {
         Rectangle().fill(PaletteRole.surfaceRaised.swiftUI)
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .overlay {
                 let preview = catalog.previews[item.path]
-                if catalog.privateSession {
+                if catalog.privateSession || (iconWithoutFrame && preview?.failed == true) {
                     Image(systemName: item.kind == .episode ? "tv" : "film")
                         .font(.title).foregroundStyle(.secondary)
                 } else if let frame = preview?.image {
@@ -303,11 +337,11 @@ private struct CatalogFolders: View {
                 Text(problem).foregroundStyle(PaletteRole.danger.swiftUI)
             }
             if let candidate = catalog.candidateFolder {
-                Text("Online descriptions for \(candidate.lastPathComponent)?").font(.headline)
+                Text("Online descriptions for \(catalog.candidateName ?? candidate.lastPathComponent)?").font(.headline)
                 Text("On request, Cinemeta receives the suggested title only. The year is checked on this Mac. MetaHub receives the matching catalog ID for artwork. Files and paths stay on this Mac.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    Button("Cancel") { catalog.candidateFolder = nil }.keyboardShortcut(.cancelAction)
+                    Button("Cancel", action: catalog.cancelCandidate).keyboardShortcut(.cancelAction)
                     Spacer()
                     HistoryButton("catalog-local", action: { add(candidate, online: false) }) { Text("Keep Local") }
                         .keyboardShortcut(.defaultAction)
@@ -324,7 +358,9 @@ private struct CatalogFolders: View {
                                         Text(verbatim: folder.path).font(.caption)
                                             .fixedSize(horizontal: false, vertical: true)
                                             .textSelection(.enabled).foregroundStyle(.secondary)
-                                        if !folder.available {
+                                        if folder.pending == true {
+                                            Text("Waiting for this disk or server…").foregroundStyle(.secondary)
+                                        } else if !folder.available {
                                             Text("Unavailable").foregroundStyle(PaletteRole.danger.swiftUI)
                                         } else if folder.partial == true {
                                             Text("Only part of this folder could be listed.")
@@ -332,9 +368,15 @@ private struct CatalogFolders: View {
                                             Text(LocalCatalog.partialHelp).font(.caption)
                                                 .fixedSize(horizontal: false, vertical: true)
                                                 .foregroundStyle(.secondary)
-                                            Button("Check Again") { catalog.refresh() }
+                                            Button("Refresh") { catalog.refresh() }
                                                 .controlSize(.small).disabled(catalog.busy)
                                                 .accessibilityIdentifier("catalog.recheck")
+                                        }
+                                        if let skipped = folder.skipped, skipped > 0 {
+                                            Text(skipped == 1 ? "1 subfolder belongs to another user and is skipped."
+                                                 : "\(skipped) subfolders belong to another user and are skipped.")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
                                         }
                                         Toggle("Online descriptions", isOn: Binding(
                                             get: { folder.online },

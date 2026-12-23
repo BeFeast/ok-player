@@ -104,6 +104,9 @@ dotnet test tests\OkPlayer.IntegrationTests\OkPlayer.IntegrationTests.csproj -c 
 # Clean, correct Release build of the shell (guards against a Frankenbuild), optionally launched.
 pwsh .\scripts\run-clean.ps1 -AllowBranch -NoLaunch
 
+# The shared Rust core as native\okp-ffi\okp_ffi.dll; the next app build copies it next to the exe.
+pwsh .\scripts\build-windows-ffi.ps1
+
 # Development package: the Velopack Setup.exe + portable zip (local pack, no upload).
 pwsh .\installer\build-velopack.ps1
 

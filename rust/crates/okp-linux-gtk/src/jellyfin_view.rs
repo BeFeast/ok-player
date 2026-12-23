@@ -405,6 +405,25 @@ impl Drop for PhonePlay {
     }
 }
 
+struct PlayingVideo {
+    stream: String,
+    id: String,
+    credit: Option<String>,
+}
+
+/// Who a film or episode belongs to: "Series · S1 E3", or a film's year.
+fn video_credit(video: &Value) -> Option<String> {
+    let Some(series) = video["series"].as_str().filter(|name| !name.is_empty()) else {
+        return video["year"].as_u64().map(|year| year.to_string());
+    };
+    Some(
+        match (video["season"].as_u64(), video["episode"].as_u64()) {
+            (Some(season), Some(episode)) => format!("{series} · S{season} E{episode}"),
+            _ => series.to_owned(),
+        },
+    )
+}
+
 pub(crate) struct LibrarySurface {
     pub(crate) page: gtk::Box,
     state: Rc<RefCell<PlayerState>>,
@@ -435,6 +454,8 @@ pub(crate) struct LibrarySurface {
     grid: gtk::FlowBox,
     status: gtk::Label,
     model: RefCell<Model>,
+    /// The film or episode this library opened last, for the desktop's media controls.
+    playing: RefCell<Option<PlayingVideo>>,
     /// Bumps on every sign-in, sign-out and navigation; stale replies are dropped.
     epoch: Cell<u64>,
     restored: Cell<bool>,
@@ -666,6 +687,7 @@ impl LibrarySurface {
             grid,
             status,
             model: RefCell::new(Model::default()),
+            playing: RefCell::new(None),
             epoch: Cell::new(0),
             restored: Cell::new(false),
             silent_restoring: Cell::new(false),
@@ -2788,13 +2810,68 @@ impl LibrarySurface {
                 Some(stream) => {
                     if !me.start_at(MediaLane::Video, stream, pos) {
                         failed("OK Player could not start this Jellyfin stream.");
-                    } else if let Some(phone) = &phone {
+                        return;
+                    }
+                    me.note_playing(stream, &id);
+                    if let Some(phone) = &phone {
                         phone.settled.set(true);
                     }
                 }
                 None => failed("Could not open the original file from Jellyfin."),
             }
         });
+    }
+
+    fn note_playing(&self, stream: &str, id: &str) {
+        let (credit, artwork) = {
+            let model = self.model.borrow();
+            let listed = model
+                .path
+                .iter()
+                .rev()
+                .flat_map(|folder| &folder.entries)
+                .chain(&model.overview)
+                .find(|entry| entry["video"]["id"] == id || entry["id"] == id);
+            match listed {
+                Some(entry) => {
+                    let video = Some(&entry["video"])
+                        .filter(|video| video.is_object())
+                        .unwrap_or(entry);
+                    (
+                        video_credit(video),
+                        entry["artwork"] == true || video["artwork"] == true,
+                    )
+                }
+                None => (
+                    model
+                        .home_movies
+                        .iter()
+                        .find(|movie| movie.id == id)
+                        .and_then(|movie| movie.year)
+                        .map(|year| year.to_string()),
+                    false,
+                ),
+            }
+        };
+        if artwork {
+            self.fetch_artwork(vec![id.to_owned()]);
+        }
+        *self.playing.borrow_mut() = Some(PlayingVideo {
+            stream: stream.to_owned(),
+            id: id.to_owned(),
+            credit,
+        });
+    }
+
+    /// The credit line and poster of `stream`, when this library opened it.
+    pub(crate) fn now_playing(
+        &self,
+        stream: &str,
+    ) -> Option<(Option<String>, Option<gdk::Texture>)> {
+        let playing = self.playing.borrow();
+        let playing = playing.as_ref().filter(|video| video.stream == stream)?;
+        let poster = self.model.borrow().textures.get(&playing.id).cloned();
+        Some((playing.credit.clone(), poster))
     }
 
     fn play_song(&self, entry: &Value) {
@@ -3695,6 +3772,19 @@ fn visibility_request(show_adult: bool, private: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_video_is_credited_to_its_series_or_its_year() {
+        let episode = json!({"series":"Space","season":1,"episode":3,"year":2026});
+        assert_eq!(video_credit(&episode).as_deref(), Some("Space · S1 E3"));
+        let special = json!({"series":"Space","year":2026});
+        assert_eq!(video_credit(&special).as_deref(), Some("Space"));
+        assert_eq!(
+            video_credit(&json!({"series":null,"year":1968})).as_deref(),
+            Some("1968")
+        );
+        assert_eq!(video_credit(&json!({"title":"Clip"})), None);
+    }
 
     fn film(id: &str, artwork: bool) -> Value {
         json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
