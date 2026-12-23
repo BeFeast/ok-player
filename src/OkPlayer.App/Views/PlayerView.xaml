@@ -216,6 +216,9 @@
                 <MenuFlyoutItem Text="Open file&#x2026;" Click="OnOpenFromMenu">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8E5;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Jellyfin&#x2026;" Click="OnJellyfinClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F1;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem x:Name="OpenFileLocationItem" Text="Open file location" Click="OnOpenFileLocationClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE838;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -494,13 +497,22 @@
                 <!-- footer -->
                 <Grid Grid.Row="1" Height="42" Padding="24,0" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}"
                       ColumnDefinitions="Auto,*,Auto">
-                    <Button Grid.Column="0" Click="OnHistoryClick" Background="Transparent" BorderThickness="0" Padding="2,4"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE81C;" FontSize="13" />
-                            <TextBlock Text="History" FontSize="12" FontWeight="Medium" />
-                        </StackPanel>
-                    </Button>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="14">
+                        <Button Click="OnHistoryClick" Background="Transparent" BorderThickness="0" Padding="2,4"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE81C;" FontSize="13" />
+                                <TextBlock Text="History" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                        <Button Click="OnJellyfinClick" Background="Transparent" BorderThickness="0" Padding="2,4"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE8F1;" FontSize="13" />
+                                <TextBlock Text="Jellyfin" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
                         <Ellipse Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
                         <TextBlock Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
@@ -764,6 +776,7 @@
                         <Button.Flyout>
                             <MenuFlyout MenuFlyoutPresenterStyle="{StaticResource OkMenuFlyoutPresenterStyle}">
                                 <MenuFlyoutItem Text="Open file&#x2026;" Click="OnOpenFromMenu" />
+                                <MenuFlyoutItem Text="Jellyfin&#x2026;" Click="OnJellyfinClick" />
                                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick" />
                                 <MenuFlyoutItem Text="Export clip/GIF&#x2026;" Click="OnExportClipClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />

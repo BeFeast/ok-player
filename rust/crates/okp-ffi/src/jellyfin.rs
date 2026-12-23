@@ -1,11 +1,12 @@
 //! The shell serializes requests for each client on a background queue.
 
-use okp_core::jellyfin::{Jellyfin, ReportCancellation};
+use okp_core::jellyfin::{Jellyfin, ReportCancellation, mpv_stream};
 use okp_core::seek_preview::{PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH};
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
+const MPV_INVALID_PARAMETER: c_int = -4;
 const FRAME_BYTES: usize = PREVIEW_THUMB_WIDTH * PREVIEW_THUMB_HEIGHT * 4;
 
 pub struct OkpJellyfin {
@@ -155,6 +156,39 @@ pub unsafe extern "C" fn okp_jellyfin_chapter_frame(
     true
 }
 
+/// Let a libmpv engine the shell created open the `okpjellyfin://` locations a
+/// `play` request returns. Call it once for each engine; the protocol lasts until
+/// that engine is destroyed. `okp_session_*` engines already have it.
+///
+/// `add_read_only` is the address of `mpv_stream_cb_add_ro`, so this library does
+/// not need libmpv to load. Returns the mpv error code: 0 on success, -4 (invalid
+/// parameter) for a null argument or an engine that already has the protocol.
+///
+/// A location opens once, within a minute, and only while the client that gave it
+/// is signed in. Freeing that client ends the stream with a read error.
+///
+/// # Safety
+/// `mpv` must be null or a live `mpv_handle*`, and `add_read_only` null or the
+/// `mpv_stream_cb_add_ro` of the libmpv that created it. Do not unload this
+/// library before the engine is destroyed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_add_stream_protocol(
+    mpv: *mut c_void,
+    add_read_only: Option<
+        unsafe extern "C" fn(
+            mpv: *mut c_void,
+            protocol: *const c_char,
+            user_data: *mut c_void,
+            open_fn: unsafe extern "C" fn(*mut c_void, *mut c_char, *mut c_void) -> c_int,
+        ) -> c_int,
+    >,
+) -> c_int {
+    match add_read_only {
+        Some(add) if !mpv.is_null() => unsafe { mpv_stream::register(mpv, add) },
+        _ => MPV_INVALID_PARAMETER,
+    }
+}
+
 /// Discard a client locally. Issue `logout` first for remote sign-out.
 ///
 /// # Safety
@@ -211,6 +245,9 @@ pub extern "C" fn okp_reference_scene_at(seconds: f64, original_audio: bool) -> 
         .and_then(|v| CString::new(v.to_string()).ok())
         .map_or(ptr::null_mut(), CString::into_raw)
 }
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {

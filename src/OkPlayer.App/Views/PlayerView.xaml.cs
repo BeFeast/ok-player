@@ -256,6 +256,7 @@ public sealed partial class PlayerView : UserControl
 
         Vm.Detach();
         Video.Dispose();
+        CloseJellyfin(); // after the engine, which may still read from it
         _mediaInfoWindow?.Close();
         _scribeWindow?.Shutdown();
         _lyricsCts?.Cancel();
@@ -1917,6 +1918,7 @@ public sealed partial class PlayerView : UserControl
         _history.Private = PrivateModeToggle.IsChecked;
         if (_history.Private)
             _scribeWindow?.CancelSending();
+        _jellyfinWindow?.PrivateChanged();
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 

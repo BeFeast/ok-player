@@ -27,8 +27,11 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <ProjectReference Include="..\..\src\OkPlayer.Core\OkPlayer.Core.csproj" />
+    <ProjectReference Include="..\..\src\OkPlayer.Mpv\OkPlayer.Mpv.csproj" />
     <!-- Next to the tests, as it is next to the installed application. -->
     <None Include="$(OkpFfiLibrary)" Condition="Exists('$(OkpFfiLibrary)')" Link="$(OkpFfiFileName)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <!-- For the tests with a real engine, which skip without it. Elsewhere they use the system's libmpv. -->
+    <None Include="..\..\native\libmpv\libmpv-2.dll" Condition="$([MSBuild]::IsOSPlatform('Windows')) And Exists('..\..\native\libmpv\libmpv-2.dll')" Link="libmpv-2.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
 
 </Project>

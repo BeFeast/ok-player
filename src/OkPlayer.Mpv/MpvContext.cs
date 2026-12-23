@@ -60,6 +60,16 @@ public sealed class MpvContext : IDisposable
         _eventThread.Start();
     }
 
+    /// <summary>Let native code add a stream protocol to this engine. <paramref name="register"/> gets the raw
+    /// <c>mpv_handle*</c> and the address of <c>mpv_stream_cb_add_ro</c>, and says whether it succeeded. The engine
+    /// cannot be destroyed meanwhile. Does not wait for the player core, so it is safe on the UI thread.</summary>
+    /// <returns>False also when the engine is down.</returns>
+    public bool AddStreamProtocol(Func<IntPtr, IntPtr, bool> register)
+    {
+        lock (_handleLock)
+            return !IsDown && register(_handle.Value, MpvNative.FunctionAddress("mpv_stream_cb_add_ro"));
+    }
+
     public void RequestLogMessages(MpvLogLevel level)
     {
         string s = level switch
