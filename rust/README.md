@@ -7,7 +7,8 @@ This workspace is the Linux-first foundation for the shared OK Player core.
 - `okp-core` — platform-neutral player logic, parsers, schemas, and state machines.
 - `okp-mpv` — libmpv control/render API wrapper boundary.
 - `okp-linux-gtk` — GTK4/Relm4 Linux shell.
-- `okp-ffi` — future C ABI surface for the WinUI shell.
+- `okp-ffi` — C ABI of the shared core. `scripts/build-windows-ffi.ps1` builds it as `okp_ffi.dll` for the
+  WinUI shell; the macOS app links it with the `live-mpv` feature.
 
 The Windows WinUI app remains in `src/` while Linux and the shared Rust core grow under
 `rust/`.
