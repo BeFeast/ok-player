@@ -43,6 +43,7 @@ on:
       - 'Directory.Packages.props'
       - 'scripts/fetch-natives.ps1'
       - 'scripts/fetch-yt-dlp.ps1'
+      - 'scripts/fetch-deno.ps1'
       - 'scripts/build-windows-ffi.ps1'
       # The C ABI and the locked dependencies. A change to okp-core alone is
       # covered by the nightly run and by the candidate lane.
@@ -172,6 +173,24 @@ jobs:
             throw "yt-dlp.exe ran but did not report a version: $output"
           }
           Write-Host "yt-dlp $output"
+
+      # yt-dlp starts Deno only for a YouTube link, so nothing else here runs it.
+      - name: Assert the bundled Deno runs
+        shell: pwsh
+        run: |
+          $deno = Join-Path $env:LOCALAPPDATA 'OkPlayer\current\deno.exe'
+          $ErrorActionPreference = 'Continue'
+          $output = (& $deno --version 2>&1 |
+            ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($code -ne 0) {
+            throw "deno.exe --version exited with ${code}: $output"
+          }
+          if ($output -notmatch '^deno \d+\.\d+\.\d+') {
+            throw "deno.exe ran but did not report a version: $output"
+          }
+          Write-Host $output.Split([Environment]::NewLine)[0]
 
       # The redirected stdout/stderr below are structurally always empty: this is
       # a WinUI GUI app (WindowsPackageType=None, WindowsAppSDKSelfContained in

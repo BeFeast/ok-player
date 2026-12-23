@@ -138,6 +138,14 @@
       <Link>yt-dlp.exe</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <!-- Bundle deno.exe next to the app (fetched into native/deno/ by scripts/fetch-deno.ps1, gitignored).
+         yt-dlp runs YouTube's JavaScript in it. Conditional so a clone without the native binary still builds;
+         the installer scripts require it. -->
+    <Content Include="$(MSBuildThisFileDirectory)..\..\native\deno\deno.exe"
+             Condition="Exists('$(MSBuildThisFileDirectory)..\..\native\deno\deno.exe')">
+      <Link>deno.exe</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <!-- ship the icon next to the exe too so AppWindow.SetIcon can set the window/taskbar icon at runtime -->
     <Content Include="Assets\OkPlayer.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
