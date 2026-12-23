@@ -334,7 +334,7 @@
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                             <Button x:Name="StateButton" Visibility="Collapsed" Click="OnClearSearchClick" Margin="0,4,0,0"
                                     HorizontalAlignment="Center" CornerRadius="7" Padding="18,8" BorderThickness="0"
-                                    Background="{ThemeResource OkAccentBrush}" Foreground="White">
+                                    Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}">
                                 <TextBlock Text="Clear search" FontSize="12" FontWeight="SemiBold" />
                             </Button>
                         </StackPanel>
