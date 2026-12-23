@@ -252,7 +252,7 @@ final class JellyfinLibrary {
         set {
             // A context menu can outlive the shelf that presented it.
             if let newValue, !containsResult(newValue) && !viewingHistory.contains(newValue)
-                && !containsLookup(newValue) && !containsVideo(newValue) && nextEpisode != newValue { return }
+                && !containsLookup(newValue) && !offered.contains(newValue) && !containsVideo(newValue) && nextEpisode != newValue { return }
             selectedTitle = newValue
         }
     }
@@ -262,6 +262,12 @@ final class JellyfinLibrary {
             versions = []
             failedPlay = nil
             details = nil
+            similar = []
+            keepsPage = false
+            if selectedTitle == nil {
+                trail = []
+                offered = []
+            }
             movieVersions = []
             selectedVersion = nil
             multipleSources = false
@@ -273,6 +279,55 @@ final class JellyfinLibrary {
             }
         }
     }
+    private(set) var similar: [JellyfinTitle] = []
+    // Films offered by the pages opened since the last shelf, and the way back.
+    private var offered: [JellyfinTitle] = []
+    private var trail: [JellyfinTitle] = []
+
+    func loadSimilar(_ item: JellyfinTitle) {
+        guard !previewing, selection == item, similar.isEmpty, !applyingVisibility, user != nil else { return }
+        send(["action": "similar", "id": item.id]) { [weak self, current = revision, epoch = account] reply in
+            guard let self, epoch == account, selection == item else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard current <= revision, let items = reply.items else { return }
+            offered += items.filter { !self.offered.contains($0) }
+            similar = items
+        }
+    }
+
+    func openSimilar(_ item: JellyfinTitle) {
+        guard let from = selection, similar.contains(item) else { return }
+        trail.append(from)
+        selection = item
+    }
+
+    /// Return to the film that led here, then to the shelf.
+    func closeSelection() {
+        if let previous = trail.popLast() { selectedTitle = previous } else { selection = nil }
+    }
+
+    @ObservationIgnored private var keepsPage = false
+
+    /// A trailer is part of reading about the film. Leaving it returns here.
+    func keepPageOnce() { keepsPage = selection != nil }
+
+    @ObservationIgnored private var scouted: (account: Int, ahead: Bool)?
+
+    /// The rest of the library waits while the player or an album plays.
+    func prepareScenes(during status: Status, plentiful: @autoclosure () -> Bool) {
+        let resting = status != .opening && status != .playing && (musicTrack == nil || musicPaused)
+        prepareScenes(ahead: resting && plentiful())
+    }
+
+    /// Let the core work out who is on screen in an open film and, while power
+    /// is plentiful, in the rest of the library ahead of time.
+    func prepareScenes(ahead: Bool) {
+        guard user != nil, !applyingVisibility, !privateSession, !previewing,
+              scouted?.account != account || scouted?.ahead != ahead else { return }
+        scouted = (account, ahead)
+        send(["action": "scout", "library": ahead]) { _ in }
+    }
+
     private(set) var details: MovieDetails?
     private(set) var detailsFailed = false
     private(set) var failedPlay: String?
@@ -1828,7 +1883,8 @@ final class JellyfinLibrary {
             // A pending Play must not replace the movie after returning to it.
             revision += 1
             busy = false
-            if !keepingSelection { selection = nil }
+            if !keepingSelection && !keepsPage { selection = nil }
+            keepsPage = false
         }
     }
 
@@ -2181,7 +2237,7 @@ extension JellyfinLibrary {
         // selection. Keep the original file's ID and its edition pin.
         let selectedCopy = selection == item && copies(for: item).contains { $0.id == item.id }
         guard user != nil, !applyingVisibility, !previewing,
-              selectedCopy || containsResult(item) || viewingHistory.contains(item) ||
+              selectedCopy || containsResult(item) || offered.contains(item) || viewingHistory.contains(item) ||
               containsLookup(item) || containsVideo(item) else { return }
         var request: [String: Any] = ["action": "enqueue", "id": item.id]
         if selection == item, let chosen, let pin = chosen.revision {

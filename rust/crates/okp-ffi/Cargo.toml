@@ -19,5 +19,13 @@ okp-mpv = { path = "../okp-mpv", optional = true }
 okp-session = { path = "../okp-session", optional = true }
 serde_json.workspace = true
 
+# The macOS player shows who is in the scene.
+[target.'cfg(target_os = "macos")'.dependencies]
+okp-core = { path = "../okp-core", features = ["faces"] }
+
+# Workspace tests and lints cover the same code on every system.
+[dev-dependencies]
+okp-core = { path = "../okp-core", features = ["faces"] }
+
 [build-dependencies]
 cbindgen = "0.29"
