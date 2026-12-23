@@ -73,6 +73,29 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 14px;
         }
 
+        /* Hyprland reports every toplevel as tiled, floating ones included, and
+           may draw no border of its own. A window opened over the player keeps
+           its line there, square because the desktop owns the corners. */
+        window.okp-companion-window.tiled:not(.maximized):not(.fullscreen) .okp-window-outline {
+            border-radius: 0;
+            box-shadow: inset 0 0 0 1px alpha(@okp_light_text, 0.45);
+        }
+
+        window.okp-companion-window.is-dark.tiled:not(.maximized):not(.fullscreen) .okp-window-outline {
+            box-shadow: inset 0 0 0 1px alpha(@okp_dark_text, 0.45);
+        }
+
+        window.okp-command-dialog.tiled:not(.maximized):not(.fullscreen),
+        window.okp-native-title.csd.tiled:not(.maximized):not(.fullscreen) {
+            border: 1px solid alpha(@okp_light_text, 0.45);
+            border-radius: 0;
+        }
+
+        window.okp-command-dialog.is-dark.tiled:not(.maximized):not(.fullscreen),
+        window.okp-native-title.csd.is-dark.tiled:not(.maximized):not(.fullscreen) {
+            border-color: alpha(@okp_dark_text, 0.45);
+        }
+
         window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled),
         window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled) .okp-settings-root,
         window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled) .okp-media-info-card,
