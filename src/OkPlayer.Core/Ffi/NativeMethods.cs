@@ -43,6 +43,100 @@ internal static partial class NativeMethods
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static unsafe partial OwnedUtf8Handle okp_library_navigation(byte* json);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial uint okp_update_interval_seconds();
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial uint okp_update_throttle_seconds();
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial FeedbackTextHandle okp_feedback_form(byte* directory, ushort testPort);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial FeedbackTextHandle okp_feedback_submit(
+        byte* directory, ushort testPort, byte* submission);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial FeedbackTextHandle okp_feedback_discard(
+        byte* directory, ushort testPort, byte* token);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_feedback_free(nint response);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_playlist_library_request(byte* configDir, byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial PlaylistPreviewHandle okp_playlist_preview_new();
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_playlist_preview_request(
+        PlaylistPreviewHandle preview, byte* dataDir, byte* url);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_playlist_preview_cancel(PlaylistPreviewHandle preview);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_playlist_preview_free(nint preview);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial JellyfinHandle okp_jellyfin_new();
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_jellyfin_cancel_reports(JellyfinHandle client);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_jellyfin_request(JellyfinHandle client, byte* requestJson);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_jellyfin_free(nint client);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_jellyfin_subtitles(byte* location, int index);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_jellyfin_focus(byte* location, int actor);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_jellyfin_focus_portrait(byte* location, int actor);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static unsafe partial bool okp_jellyfin_chapter_frame(
+        byte* location, double start, double end, byte* pixels, nuint capacity);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_jellyfin_people(byte* location, double seconds);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_local_scene_movie(byte* path);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial OwnedUtf8Handle okp_reference_scene_at(
+        double seconds, [MarshalAs(UnmanagedType.U1)] bool originalAudio);
 }
 
 internal enum OkpCommandKind

@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
 using OkPlayer.Core.Ffi;
 
@@ -18,6 +19,24 @@ public sealed class OkpCoreTests : IDisposable
         Assert.True(OkpCore.TryLoad(out var failure), failure?.ToString());
         Assert.Null(failure);
         OkpCore.EnsureLoaded();
+    }
+
+    [Fact]
+    public void Every_declared_function_is_exported()
+    {
+        var library = OkpCore.Load(RealLibrary, OkpCore.ExpectedAbiVersion);
+        try
+        {
+            var names = typeof(NativeMethods).GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
+                .Select(method => method.Name).Where(name => name.StartsWith("okp_")).ToList();
+
+            Assert.Equal(30, names.Count);
+            Assert.All(names, name => Assert.True(NativeLibrary.TryGetExport(library, name, out _), name));
+        }
+        finally
+        {
+            NativeLibrary.Free(library);
+        }
     }
 
     [Theory]

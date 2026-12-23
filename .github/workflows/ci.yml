@@ -37,6 +37,25 @@ jobs:
       - name: Test
         run: dotnet test tests/OkPlayer.Tests/OkPlayer.Tests.csproj -c Release --logger "console;verbosity=normal"
 
+  core-ffi-tests:
+    name: Core FFI tests (C# bindings against the real okp-ffi)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      # The tests load the library cargo leaves in rust/target/debug. Without it they fail, they do not skip.
+      - name: Build the shared Rust core (okp-ffi)
+        run: cargo build --locked --manifest-path rust/Cargo.toml -p okp-ffi
+
+      - name: Test
+        run: dotnet test tests/OkPlayer.Core.Tests/OkPlayer.Core.Tests.csproj -c Release --logger "console;verbosity=normal"
+
   integration-tests:
     name: Integration tests (real libmpv + render-thread guard)
     runs-on: windows-latest
