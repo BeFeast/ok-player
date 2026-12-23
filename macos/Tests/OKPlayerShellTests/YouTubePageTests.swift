@@ -99,6 +99,29 @@ final class YouTubePageTests: XCTestCase {
         XCTAssertEqual((page.fetches().last?["cookies"] as? [Any])?.count, 0)
     }
 
+    func testAnotherAccountStartsWithoutTheOldFeedOrItsLateCookies() {
+        let page = FakePage()
+        page.holdsFetches = true
+        page.fetchReply = #"{"signed":true,"rotated":[{"name":"SAPISID","value":"new","domain":".youtube.com","path":"/","secure":true,"http_only":true}]}"#
+        var kept = 0
+        let model = YouTubePageModel(service: page, account: YouTubePageAccount(cookies: { [cookie] reply in
+            reply([cookie]) { _ in kept += 1 }
+        }, connect: { $0(true) }), isPrivate: false)
+        model.shown()
+        model.accountReplaced()
+        page.held.forEach { $0() }
+        XCTAssertEqual(kept, 0)
+        XCTAssertEqual(page.requests.filter { $0["op"] as? String == "forget" }.count, 1)
+        XCTAssertFalse(model.signedIn)
+        XCTAssertFalse(model.busy)
+        page.held = []
+        page.fresh = false
+        model.shown()
+        XCTAssertEqual(page.fetches().last?["session"] as? UInt64, 1)
+        page.held.forEach { $0() }
+        XCTAssertEqual(kept, 1)
+    }
+
     func testWatchingReportsEveryFiveSecondsAndTheEnd() {
         let page = FakePage()
         let model = model(page)
@@ -123,15 +146,15 @@ final class YouTubePageTests: XCTestCase {
     func testTheCorePageAnswersAndKeepsAChoice() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        func opened() throws -> YouTubePageModel {
-            let model = YouTubePageModel(service: YouTubePageService(directory: directory.path, privateSession: false),
-                                         account: nil, isPrivate: false)
+        func opened(_ service: YouTubePageService) -> YouTubePageModel {
+            let model = YouTubePageModel(service: service, account: nil, isPrivate: false)
             let shown = expectation(description: "page")
-            model.refresh { shown.fulfill() }
+            model.refresh { _ in shown.fulfill() }
             wait(for: [shown], timeout: 10)
             return model
         }
-        let model = try opened()
+        let service = YouTubePageService(directory: directory.path, privateSession: false)
+        let model = opened(service)
         let page = try XCTUnwrap(model.page)
         XCTAssertEqual(page.title, "For Me")
         XCTAssertTrue(page.writable)
@@ -140,9 +163,10 @@ final class YouTubePageTests: XCTestCase {
         model.set(\.viewMode, "grid")
         model.set(\.durationFilter, "standard10_to30m")
         let saved = expectation(description: "saved")
-        model.refresh { saved.fulfill() }
+        service.send(["op": "undo"]) { _ in saved.fulfill() }
         wait(for: [saved], timeout: 10)
-        let prefs = try XCTUnwrap(opened().page?.prefs)
+        let prefs = try XCTUnwrap(
+            opened(YouTubePageService(directory: directory.path, privateSession: false)).page?.prefs)
         XCTAssertEqual(prefs.viewMode, "grid")
         XCTAssertEqual(prefs.durationFilter, "standard10_to30m")
     }

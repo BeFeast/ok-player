@@ -143,6 +143,8 @@ final class YouTubePageModel {
     @ObservationIgnored private var limit = YouTubePageModel.batch
     @ObservationIgnored private var viewing: UInt64 = 0
     @ObservationIgnored private var loading: UInt64 = 0
+    /// Changes with the private session and the account. The core drops the rest.
+    @ObservationIgnored private var session: UInt64 = 0
     @ObservationIgnored private var visible = false
     @ObservationIgnored private var watched: (url: String, position: Double, duration: Double, finished: Bool)?
 
@@ -171,33 +173,47 @@ final class YouTubePageModel {
 
     func hidden() { visible = false }
 
-    func refresh(then: (() -> Void)? = nil) {
+    func refresh(then: ((YouTubeFeed) -> Void)? = nil) {
         viewing &+= 1
-        let id = viewing
+        let (id, asked) = (viewing, session)
         let hour = Calendar.current.component(.hour, from: Date())
         service.send(["op": "view", "feed": feed, "text": text, "hour": hour, "limit": limit]) { [weak self] data in
-            guard let self, id == viewing else { return }
-            if let next: YouTubeFeed = Self.decode(data) {
-                if page != next { page = next }
-                then?()
-            }
+            guard let self, asked == session, let next: YouTubeFeed = Self.decode(data) else { return }
+            if id == viewing, page != next { page = next }
+            // A newer view, for example of typed text, must not lose this step.
+            then?(next)
         }
     }
 
     func setPrivate(_ value: Bool) {
         guard value != isPrivate else { return }
         isPrivate = value
-        viewing &+= 1
-        loading &+= 1
-        busy = false
-        signedIn = false
+        endSession()
         watched = nil
         feed = "for_me"
         page = nil
         text = ""
         channelFilter = ""
-        service.send(["op": "session", "private": value]) { _ in }
+        service.send(["op": "session", "private": value, "session": session]) { _ in }
         if visible { shown() }
+    }
+
+    func accountReplaced() {
+        endSession()
+        page = nil
+        service.send(["op": "forget", "session": session]) { [weak self] data in
+            let reply: YouTubeReply? = Self.decode(data)
+            if let problem = reply?.error { self?.notify(problem) }
+        }
+        refresh()
+    }
+
+    private func endSession() {
+        session &+= 1
+        viewing &+= 1
+        loading &+= 1
+        busy = false
+        signedIn = false
     }
 
     func open(_ feed: String) {
@@ -205,8 +221,8 @@ final class YouTubePageModel {
         limit = Self.batch
         text = ""
         let remote = isSearch || feed.hasPrefix("channel:")
-        refresh { [weak self] in
-            guard let self, self.feed == feed, !remote, needsAccount, signedIn, page?.loaded == false else { return }
+        refresh { [weak self] page in
+            guard let self, self.feed == feed, !remote, needsAccount, signedIn, !busy, !page.loaded else { return }
             load("subscriptions")
         }
         if remote { load(feed) }
@@ -235,12 +251,13 @@ final class YouTubePageModel {
 
     private func identify(force: Bool = false) {
         guard let account, !isPrivate else { return }
+        let asked = session
         account.cookies { [weak self] cookies, _ in
-            guard let self, !isPrivate else { return }
+            guard let self, asked == session else { return }
             signedIn = !cookies.isEmpty
             guard signedIn, !busy || force else { return }
-            refresh { [weak self] in
-                guard let self, let page else { return }
+            refresh { [weak self] page in
+                guard let self, !busy || force else { return }
                 if force || !page.subscriptionsFresh { load("subscriptions") }
                 else if !page.channelsFresh { load("channels") }
             }
@@ -250,20 +267,21 @@ final class YouTubePageModel {
     private func load(_ feed: String, more: Bool = false) {
         guard let account else { return }
         loading &+= 1
-        let id = loading
+        let (id, asked) = (loading, session)
         busy = true
         let fetch = { [weak self] (cookies: [WebCookie], keep: @escaping ([WebCookie]) -> Void) in
             guard let self, id == loading else { return }
-            service.send(["op": "fetch", "feed": feed, "more": more, "cookies": Self.json(cookies) ?? []]) { [weak self] data in
+            service.send(["op": "fetch", "feed": feed, "more": more, "cookies": Self.json(cookies) ?? [], "session": asked]) { [weak self] data in
+                guard let self, asked == session else { return }
                 let reply: YouTubeReply? = Self.decode(data)
                 if let rotated = reply?.rotated, !rotated.isEmpty { keep(rotated) }
-                guard let self, id == loading else { return }
+                guard id == loading else { return }
                 busy = false
                 if reply?.signedOut == true { signedIn = false }
                 if let problem = reply == nil ? "Could not load YouTube" : reply?.error { notify(problem) }
                 let loaded = reply != nil && reply?.error == nil
-                refresh { [weak self] in
-                    guard let self, loaded, !busy, feed == "subscriptions", !more, page?.channelsFresh == false else { return }
+                refresh { [weak self] page in
+                    guard let self, loaded, !busy, feed == "subscriptions", !more, !page.channelsFresh else { return }
                     load("channels")
                 }
             }

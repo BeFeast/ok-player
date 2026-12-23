@@ -226,6 +226,8 @@ struct YouTubePageView: View {
                      : model.feed.hasPrefix("group:") ? "Add channels to this group from a video’s menu."
                      : "Try another filter or refresh the list.")
                     .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                // The filters can hide a whole page of a list that goes on.
+                if model.canLoadMore { Button("Load More", action: model.showMore).padding(.top, 6) }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }

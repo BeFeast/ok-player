@@ -11,6 +11,8 @@ extension PlayerApp {
         model.play = { [weak self] url in _ = self?.openURLText(url) }
         model.enqueue = { [weak self] card in self?.queueYouTube(card) }
         model.notify = { [weak self] text in self?.statusLayer.show(toast: text) }
+        youTubeAccess.isPrivate = { [weak self] in self?.client?.store.privateSession ?? true }
+        youTubeAccess.onAccountReplaced = { [weak model] in model?.accountReplaced() }
         browser.chrome.youTube = model
     }
 

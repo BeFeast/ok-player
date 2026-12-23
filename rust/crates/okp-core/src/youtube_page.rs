@@ -37,10 +37,10 @@ const MAX_CHANNEL_PAGES: usize = 20;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
-    /// Enter or leave a private session.
-    Session {
-        private: bool,
-    },
+    /// Enter or leave a private session. `session` is the shell's new number.
+    Session { private: bool, session: u64 },
+    /// The account was signed out or replaced: drop everything it showed.
+    Forget { session: u64 },
     /// Everything the page draws.
     View {
         feed: String,
@@ -57,6 +57,8 @@ enum Request {
         more: bool,
         #[serde(default)]
         cookies: Vec<WebCookie>,
+        /// The session the shell asked in. A request from an earlier one is dropped.
+        session: u64,
     },
     Prefs {
         prefs: ViewPrefs,
@@ -113,8 +115,18 @@ struct Model {
     prefs: ViewPrefs,
     private: bool,
     damaged: bool,
-    /// Grows with every private-session change; an older reply is dropped.
+    /// The shell's session number: it changes with the private session and the
+    /// account, and a request or reply of another session is dropped.
     epoch: u64,
+    /// The state file as this page last read or wrote it.
+    revision: Revision,
+}
+
+type Revision = Option<(SystemTime, u64)>;
+
+fn revision(store: &YoutubeManagerStore) -> Revision {
+    let file = std::fs::metadata(store.user_state_path()).ok()?;
+    Some((file.modified().ok()?, file.len()))
 }
 
 pub struct YoutubePage {
@@ -160,6 +172,7 @@ fn source_of(feed: &FeedKind) -> Option<FeedKey> {
 
 impl Model {
     fn open(store: &YoutubeManagerStore, private: bool, epoch: u64) -> Self {
+        let revision = revision(store);
         let loaded = store.load_user_state();
         let damaged = loaded.is_err();
         let state = loaded.unwrap_or_default();
@@ -174,6 +187,7 @@ impl Model {
             private,
             damaged,
             epoch,
+            revision,
         }
     }
 
@@ -186,9 +200,26 @@ impl Model {
         if !self.writable() || !self.manager.is_dirty() {
             return true;
         }
+        // Another copy of the player or a restored backup changed the file: keep
+        // its records too, and never replace one this version cannot read.
+        if revision(store) != self.revision {
+            let merged = store.load_user_state().is_ok_and(|disk| {
+                self.manager
+                    .edit(|state| {
+                        state.merge_from(disk);
+                    })
+                    .is_ok()
+            });
+            if !merged {
+                self.damaged = true;
+                self.manager.set_private_session(true);
+                return false;
+            }
+        }
         let saved = store.save_user_state(self.manager.state(), false).is_ok();
         if saved {
             self.manager.mark_saved();
+            self.revision = revision(store);
         }
         saved
     }
@@ -472,12 +503,20 @@ impl YoutubePage {
             return problem(NOT_VALID);
         };
         match request {
-            Request::Session { private } => {
+            Request::Session { private, session } => {
                 let mut model = self.model();
-                if model.private != private {
-                    *model = Model::open(&self.store, private, model.epoch + 1);
-                }
+                *model = Model::open(&self.store, private, session);
                 json!({})
+            }
+            Request::Forget { session } => {
+                let mut model = self.model();
+                model.epoch = session;
+                model.cache = FeedCache::default();
+                // The saved copy goes even in a private session.
+                match self.store.save_feed_cache(&model.cache, false) {
+                    Ok(_) => json!({}),
+                    Err(_) => problem("Could not clear the saved YouTube feed"),
+                }
             }
             Request::View {
                 feed,
@@ -492,7 +531,8 @@ impl YoutubePage {
                 feed,
                 more,
                 cookies,
-            } => self.fetch(&feed, more, cookies),
+                session,
+            } => self.fetch(&feed, more, cookies, session),
             Request::Prefs { prefs } => {
                 let mut model = self.model();
                 model.prefs = prefs.clone();
@@ -630,7 +670,7 @@ impl YoutubePage {
         self.apply(&mut model, Some(action))
     }
 
-    fn fetch(&self, feed: &str, more: bool, mut cookies: Vec<WebCookie>) -> Value {
+    fn fetch(&self, feed: &str, more: bool, mut cookies: Vec<WebCookie>, epoch: u64) -> Value {
         // `None` is the subscribed-channels list.
         let key = if feed == "channels" {
             None
@@ -640,8 +680,11 @@ impl YoutubePage {
                 None => return problem(NOT_VALID),
             }
         };
-        let (epoch, private, name, token) = {
+        let (private, name, token) = {
             let model = self.model();
+            if model.epoch != epoch {
+                return json!({});
+            }
             let token = key
                 .as_ref()
                 .filter(|_| more)
@@ -654,7 +697,7 @@ impl YoutubePage {
                 Some(FeedKey::Channel(id)) => model.channel_name(id),
                 _ => String::new(),
             };
-            (model.epoch, model.private, name, token)
+            (model.private, name, token)
         };
         // An authenticated search can be recorded in the account's history.
         if private
@@ -683,12 +726,15 @@ impl YoutubePage {
             apply_cookie_updates(&mut cookies, &page.rotated_cookies, unix_now() as u64);
             rotated.extend(page.rotated_cookies.iter().cloned());
             if !self.keep(epoch, key.as_ref(), &page, first) {
-                break;
+                return json!({});
             }
             token = page.continuation;
             if key.is_some() || token.is_none() {
                 break;
             }
+        }
+        if self.model().epoch != epoch {
+            return json!({});
         }
         json!({
             "signed": signed,
@@ -727,7 +773,7 @@ impl YoutubePage {
         }
     }
 
-    /// Store a reply. `false` when the private session changed while it was read.
+    /// Store a reply. `false` when the session changed while it was read.
     fn keep(&self, epoch: u64, key: Option<&FeedKey>, page: &BrowsePage, first: bool) -> bool {
         let mut model = self.model();
         if model.epoch != epoch {

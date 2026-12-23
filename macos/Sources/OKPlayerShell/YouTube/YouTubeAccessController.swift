@@ -11,6 +11,10 @@ final class YouTubeAccessController {
     var dispatch: ((Command) -> DispatchResult)?
     /// The sign-in state changed (Settings shows it).
     var onSignedInChanged: ((Bool) -> Void)?
+    /// The account was signed out, or another sign-in was made.
+    var onAccountReplaced: (() -> Void)?
+    /// The YouTube page reads no account while this is true.
+    var isPrivate: () -> Bool = { false }
     let web: YouTubeWebAccessing
     private var identity: UInt64 = 0
     private var signedOut = false
@@ -113,6 +117,7 @@ final class YouTubeAccessController {
                 guard let self, request == self.identity else { return completion(false) }
                 if signedIn {
                     self.signedOut = false
+                    self.onAccountReplaced?()
                     if forPlayback { self.connectForPlayback() }
                 }
                 self.onSignedInChanged?(signedIn)
@@ -125,6 +130,7 @@ final class YouTubeAccessController {
         identity &+= 1
         signedOut = true
         web.playbackAuthorized = false
+        onAccountReplaced?()
         _ = dispatch?(.youtubeAccess(action: .account(connected: false)))
         web.signOut { [weak self] in
             self?.onSignedInChanged?(false)
@@ -141,17 +147,17 @@ final class YouTubeAccessController {
 
     private func browseCookies(retryEmpty: Bool,
                                _ completion: @escaping ([WebCookie], @escaping ([WebCookie]) -> Void) -> Void) {
-        guard web.playbackAuthorized, !signedOut else { return completion([]) { _ in } }
+        guard web.playbackAuthorized, !signedOut, !isPrivate() else { return completion([]) { _ in } }
         let request = identity
         web.exportCookies { [weak self] cookies in
-            guard let self, request == self.identity else { return completion([]) { _ in } }
+            guard let self, request == self.identity, !self.isPrivate() else { return completion([]) { _ in } }
             guard YouTubeCookies.isSignedIn(cookies) else {
                 // A cold WebKit store may return an empty snapshot.
                 if retryEmpty { self.browseCookies(retryEmpty: false, completion) } else { completion([]) { _ in } }
                 return
             }
             completion(cookies) { [weak self] rotated in
-                guard let self, request == self.identity, !self.signedOut else { return }
+                guard let self, request == self.identity, !self.signedOut, !self.isPrivate() else { return }
                 self.web.store(cookies: rotated) {}
             }
         }

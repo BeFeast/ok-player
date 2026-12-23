@@ -89,7 +89,7 @@ fn a_signed_in_page_lists_subscriptions_and_keeps_the_users_marks() {
     permit.send(()).unwrap();
     let reply = ask(
         &page,
-        json!({"op": "fetch", "feed": "for_me", "cookies": account()}),
+        json!({"op": "fetch", "feed": "for_me", "session": 0, "cookies": account()}),
     );
     assert_eq!(reply["error"], Value::Null);
     assert_eq!(reply["signed"], true);
@@ -132,7 +132,7 @@ fn a_search_never_sends_the_account() {
     permit.send(()).unwrap();
     let reply = ask(
         &page,
-        json!({"op": "fetch", "feed": "search:Kernel", "cookies": account()}),
+        json!({"op": "fetch", "feed": "search:Kernel", "session": 0, "cookies": account()}),
     );
     assert_eq!(reply["signed"], false);
     let sent = requests.recv().unwrap();
@@ -149,7 +149,7 @@ fn a_private_session_reads_no_account_feed_and_writes_nothing() {
     let page = page(dir.path(), true, "http://127.0.0.1:9");
     let reply = ask(
         &page,
-        json!({"op": "fetch", "feed": "subscriptions", "cookies": account()}),
+        json!({"op": "fetch", "feed": "subscriptions", "session": 0, "cookies": account()}),
     );
     assert_eq!(reply["error"], BrowseError::PrivateSession.user_message());
     ask(
@@ -174,14 +174,14 @@ fn a_reply_that_arrives_after_going_private_is_dropped() {
     let read = std::thread::spawn(move || {
         ask(
             &reader,
-            json!({"op": "fetch", "feed": "subscriptions", "cookies": account()}),
+            json!({"op": "fetch", "feed": "subscriptions", "session": 0, "cookies": account()}),
         )
     });
     requests.recv().unwrap();
     // The request is on its way and the page still answers.
-    ask(&page, json!({"op": "session", "private": true}));
+    ask(&page, json!({"op": "session", "private": true, "session": 1}));
     permit.send(()).unwrap();
-    read.join().unwrap();
+    assert_eq!(read.join().unwrap(), json!({}));
     assert_eq!(view(&page, "subscriptions")["total"], 0);
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
@@ -194,7 +194,7 @@ fn watching_to_the_end_takes_the_video_off_the_unwatched_list() {
     permit.send(()).unwrap();
     ask(
         &page,
-        json!({"op": "fetch", "feed": "subscriptions", "cookies": account()}),
+        json!({"op": "fetch", "feed": "subscriptions", "session": 0, "cookies": account()}),
     );
     let reply = ask(
         &page,
@@ -203,4 +203,55 @@ fn watching_to_the_end_takes_the_video_off_the_unwatched_list() {
     );
     assert_eq!(reply["changed"], true);
     assert_eq!(view(&page, "subscriptions")["total"], 0);
+}
+
+#[test]
+fn a_request_queued_before_the_session_changed_never_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nothing listens: a request that started would answer with an error.
+    let page = page(dir.path(), true, "http://127.0.0.1:9");
+    ask(
+        &page,
+        json!({"op": "session", "private": false, "session": 1}),
+    );
+    let late = json!({"op": "fetch", "feed": "search:secret", "session": 0});
+    assert_eq!(ask(&page, late), json!({}));
+}
+
+#[test]
+fn another_account_never_sees_the_feed_of_the_one_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, permit, _requests) = server(vec![reply_with("vidLegacy01")]);
+    let page = page(dir.path(), false, &origin);
+    permit.send(()).unwrap();
+    ask(
+        &page,
+        json!({"op": "fetch", "feed": "subscriptions", "session": 0, "cookies": account()}),
+    );
+    assert_eq!(view(&page, "subscriptions")["total"], 1);
+    ask(&page, json!({"op": "forget", "session": 1}));
+    for page in [&page, &YoutubePage::new(dir.path(), false)] {
+        let shown = view(page, "subscriptions");
+        assert_eq!(shown["total"], 0);
+        assert_eq!(shown["subscriptions_fresh"], false);
+    }
+}
+
+#[test]
+fn a_state_file_changed_elsewhere_is_merged_and_an_unreadable_one_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let topic = |page: &YoutubePage, query: &str| ask(page, json!({"op": "topic", "query": query}));
+    let first = YoutubePage::new(dir.path(), false);
+    let second = YoutubePage::new(dir.path(), false);
+    assert_eq!(topic(&first, "jazz"), json!({}));
+    assert_eq!(topic(&second, "rust kernel"), json!({}));
+    let again = YoutubePage::new(dir.path(), false);
+    for query in ["search:jazz", "search:rust kernel"] {
+        assert_eq!(view(&again, query)["saved_topic"], true);
+    }
+    let file = dir.path().join("youtube-manager.json");
+    std::fs::write(&file, "{\"version\": 99}").unwrap();
+    assert_eq!(topic(&again, "piano")["error"], NOT_SAVED);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"version\": 99}");
+    assert_eq!(view(&again, "for_me")["damaged"], true);
 }
