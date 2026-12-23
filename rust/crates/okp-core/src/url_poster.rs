@@ -48,7 +48,7 @@ pub fn url_poster_path(cache_dir: &Path, original_url: &str) -> PathBuf {
 
 /// Only the strict public-page parser can authorize an alias or a preview.
 /// The resolver's YouTube host hint alone also accepts arbitrary subdomains.
-fn poster_video_id(url: &str) -> Option<String> {
+pub(crate) fn poster_video_id(url: &str) -> Option<String> {
     let video = YoutubeVideo::from_page(url, None, None)?;
     youtube_access::youtube_video_id(&video.page_url)
 }

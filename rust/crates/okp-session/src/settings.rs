@@ -329,6 +329,14 @@ pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
             label: "Clear replay cache",
             page: SettingsPage::Integration,
         },
+        SettingsSearchResult {
+            label: "Remote control · Control from a phone",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
+            label: "Remote control · Player name",
+            page: SettingsPage::Integration,
+        },
     ];
     search_settings_with(text, &controls)
         .into_iter()

@@ -29,6 +29,9 @@ pub(super) enum Shelf {
     // Songs listed by any other directory, such as a playlist. They keep the
     // server's order and, like Music, only authorize the audio handoff.
     Tracks(uuid::Uuid, uuid::Uuid, u32),
+    /// Rows a paired phone was given or chose. Last, so that a row the window
+    /// lists itself always wins.
+    Offered,
 }
 
 struct Page {
@@ -587,6 +590,10 @@ impl Catalogue {
         map
     }
 
+    pub(super) fn offered(&self) -> &[Value] {
+        self.rows(Shelf::Offered)
+    }
+
     fn rows(&self, shelf: Shelf) -> &[Value] {
         self.pages.get(&shelf).map_or(&[], |page| &page.rows)
     }
@@ -762,7 +769,7 @@ impl Catalogue {
         }
         self.title(id).is_ok()
             || self.pages.iter().any(|(shelf, page)| {
-                (matches!(shelf, Shelf::Children(..))
+                (matches!(shelf, Shelf::Children(..) | Shelf::Offered)
                     || matches!(shelf, Shelf::Music(r, p, _) if r == p))
                     && page
                         .rows
@@ -860,7 +867,7 @@ impl Catalogue {
         !self.pages.iter().any(|(shelf, page)| {
             !matches!(
                 shelf,
-                Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..)
+                Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..) | Shelf::Offered
             ) && page.rows.iter().any(|row| row["id"] == id)
         })
     }

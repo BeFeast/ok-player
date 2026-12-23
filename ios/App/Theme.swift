@@ -1,0 +1,98 @@
+import RemoteKit
+import SwiftUI
+import UIKit
+
+extension Color {
+    /// A role of brand/palette.json; follows light and dark.
+    init(_ role: PaletteRole) {
+        self.init(uiColor: UIColor { traits in
+            let value = traits.userInterfaceStyle == .dark ? role.srgb.dark : role.srgb.light
+            return UIColor(red: CGFloat(value >> 16 & 255) / 255, green: CGFloat(value >> 8 & 255) / 255, blue: CGFloat(value & 255) / 255, alpha: 1)
+        })
+    }
+}
+
+enum PlatformIcon {
+    static func name(_ platform: String) -> String {
+        switch platform {
+        case "macos": return "laptopcomputer"
+        case "tvos", "androidtv": return "tv"
+        default: return "desktopcomputer"
+        }
+    }
+}
+
+struct FilledButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline)
+            .foregroundStyle(Color(.onAccent))
+            .padding(.horizontal, 24)
+            .frame(minHeight: 48)
+            .background(Color(.accent), in: Capsule())
+            .opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
+/// A centred icon, a title, a sentence and what the user can do about it.
+struct MessageView<Actions: View>: View {
+    var icon: String
+    var title: String
+    var detail: String
+    @ViewBuilder var actions: Actions
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 44))
+                .foregroundStyle(Color(.link))
+                .padding(.bottom, 4)
+                .accessibilityHidden(true)
+            Text(title).font(.title3.bold()).foregroundStyle(Color(.text))
+            Text(detail).font(.body).foregroundStyle(Color(.textMuted))
+            actions.padding(.top, 12)
+        }
+        .multilineTextAlignment(.center)
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+extension RemoteProblem {
+    var icon: String {
+        switch self {
+        case .localNetworkDenied: return "network.slash"
+        case .noPlayers: return "magnifyingglass"
+        case .unreachable: return "wifi.exclamationmark"
+        case .notListening: return "powersleep"
+        case .privateSession: return "eye.slash"
+        case .pairAgain: return "lock.open"
+        case .unavailable: return "person.crop.circle.badge.exclamationmark"
+        case .updateNeeded: return "arrow.down.app"
+        case .wrongPlayer, .other: return "exclamationmark.triangle"
+        }
+    }
+}
+
+struct ProblemView: View {
+    @Environment(AppModel.self) private var model
+    var problem: RemoteProblem
+    var retry: () -> Void
+
+    var body: some View {
+        MessageView(icon: problem.icon, title: problem.title, detail: problem.detail) {
+            switch problem {
+            case .localNetworkDenied:
+                Button("Open Settings", action: AppModel.openSettings).buttonStyle(FilledButton())
+            case .noPlayers:
+                Button("Add by address") { model.sheet = .addAddress }.buttonStyle(FilledButton())
+            case .pairAgain:
+                Button("Pair again") { model.sheet = .pairAgain }.buttonStyle(FilledButton())
+            case .updateNeeded:
+                EmptyView()
+            default:
+                Button("Try again", action: retry).buttonStyle(FilledButton())
+            }
+        }
+    }
+}

@@ -16,6 +16,7 @@ mod matroska;
 mod mp4;
 mod posters;
 mod queue;
+pub(crate) mod remote;
 mod scenes;
 pub use scenes::{local_scene_movie, scene_at};
 #[cfg(feature = "faces")]
@@ -29,7 +30,7 @@ mod subtitle_audio;
 pub(crate) mod subtitle_lookup;
 mod subtitles;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod transport;
 mod trickplay;
 mod viewing;
@@ -200,6 +201,11 @@ enum Action {
     Similar {
         id: String,
     },
+    /// The listed row behind an id, for a shell that was given only the id.
+    /// It asks nobody and grants nothing new.
+    Row {
+        id: String,
+    },
     /// Name the people in an open film. `library` also prepares the other
     /// films ahead of time. A shell clears it on battery power.
     Scout {
@@ -302,6 +308,7 @@ pub struct Jellyfin {
     page_focus: Option<focus::FocusLease>,
     page_preview: Option<trickplay::PreviewLease>,
     scout: Option<scout::Scout>,
+    remote: remote::Remote,
 }
 
 impl Jellyfin {
@@ -495,6 +502,7 @@ impl Jellyfin {
                         self.comparison = None;
                         self.catalogue = Catalogue::default();
                         self.libraries = libraries::Libraries::default();
+                        self.remote = remote::Remote::default();
                         self.page_preview = None;
                         self.page_focus = None;
                         self.scout = None;
@@ -578,6 +586,7 @@ impl Jellyfin {
                         let (page, identities) = catalogue(
                             server,
                             visibility,
+                            None,
                             false,
                             Some(query.trim()),
                             true,
@@ -692,23 +701,37 @@ impl Jellyfin {
                     ),
                     Action::Resume { browse } => {
                         let (page, identities) =
-                            catalogue(server, visibility, true, None, browse, &self.viewing)?;
+                            catalogue(server, visibility, None, true, None, browse, &self.viewing)?;
                         (Shelf::Resume, browse, page, identities)
                     }
                     Action::Recent { browse } => {
-                        let (page, identities) =
-                            catalogue(server, visibility, false, None, browse, &self.viewing)?;
+                        let (page, identities) = catalogue(
+                            server,
+                            visibility,
+                            None,
+                            false,
+                            None,
+                            browse,
+                            &self.viewing,
+                        )?;
                         (Shelf::Recent, browse, page, identities)
                     }
                     Action::Movies { offset, browse } => {
-                        let (page, identities) =
-                            movies(server, visibility, offset, browse, self.viewing.private)?;
+                        let (page, identities) = movies(
+                            server,
+                            visibility,
+                            None,
+                            offset,
+                            browse,
+                            self.viewing.private,
+                        )?;
                         (Shelf::Movies(offset), browse, page, identities)
                     }
                     Action::Search { query, browse } => {
                         let (page, identities) = catalogue(
                             server,
                             visibility,
+                            None,
                             false,
                             Some(query.trim()),
                             browse,
@@ -808,6 +831,11 @@ impl Jellyfin {
                         let found = similar(server, visibility, &id, self.viewing.private)?;
                         return self.catalogue.relate(&id, found, &self.viewing);
                     }
+                    Action::Row { id } => {
+                        let mut page = json!({"items":[self.catalogue.row(&id)?]});
+                        self.viewing.redact(&mut page);
+                        return Ok(page);
+                    }
                     Action::Scout { library } => {
                         if self.scout.is_none()
                             && let Some(cache) = &self.viewing.posters
@@ -906,6 +934,7 @@ impl Jellyfin {
         self.music = direct::Music::default();
         self.catalogue = Catalogue::default();
         self.libraries = libraries::Libraries::default();
+        self.remote = remote::Remote::default();
         if let Session::Ready(server) = &self.session {
             server.stop_streams();
         }
@@ -933,9 +962,11 @@ fn fields(browse: bool) -> &'static str {
     }
 }
 
+/// `within` limits the search to the contents of one library.
 fn catalogue(
     server: &Server,
     visibility: &Visibility,
+    within: Option<Uuid>,
     resume: bool,
     query: Option<&str>,
     browse: bool,
@@ -956,6 +987,10 @@ fn catalogue(
         ),
         ("fields", fields(browse)),
     ];
+    let within = within.map(|root| root.simple().to_string());
+    if let Some(root) = &within {
+        params.push(("parentId", root));
+    }
     let path = if resume {
         params.push(("mediaTypes", "Video"));
         "/UserItems/Resume"
@@ -1023,6 +1058,7 @@ fn catalogue(
 fn movies(
     server: &Server,
     visibility: &Visibility,
+    within: Option<Uuid>,
     offset: u32,
     browse: bool,
     private: bool,
@@ -1040,21 +1076,24 @@ fn movies(
     {
         return Err(Failure::InvalidRequest);
     }
-    let reply = server.get(
-        "/Items",
-        &[
-            ("recursive", "true"),
-            ("includeItemTypes", "Movie"),
-            ("collapseBoxSetItems", "false"),
-            ("sortBy", "SortName"),
-            ("sortOrder", "Ascending"),
-            ("enableUserData", if private { "false" } else { "true" }),
-            ("enableTotalRecordCount", "true"),
-            ("fields", fields(browse)),
-            ("startIndex", &offset.to_string()),
-            ("limit", &limit.to_string()),
-        ],
-    )?;
+    let (start, count) = (offset.to_string(), limit.to_string());
+    let within = within.map(|root| root.simple().to_string());
+    let mut params = vec![
+        ("recursive", "true"),
+        ("includeItemTypes", "Movie"),
+        ("collapseBoxSetItems", "false"),
+        ("sortBy", "SortName"),
+        ("sortOrder", "Ascending"),
+        ("enableUserData", if private { "false" } else { "true" }),
+        ("enableTotalRecordCount", "true"),
+        ("fields", fields(browse)),
+        ("startIndex", start.as_str()),
+        ("limit", count.as_str()),
+    ];
+    if let Some(root) = &within {
+        params.push(("parentId", root));
+    }
+    let reply = server.get("/Items", &params)?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
     let total = reply["TotalRecordCount"]
         .as_u64()
