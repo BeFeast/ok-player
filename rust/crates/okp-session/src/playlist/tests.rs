@@ -10,6 +10,11 @@ fn local(path: &str) -> PlaylistItem {
     PlaylistItem::Local(PathBuf::from(path))
 }
 
+/// `path` as an M3U entry resolves: on Windows it gains the current drive.
+fn absolute(path: &str) -> PlaylistItem {
+    PlaylistItem::Local(std::path::absolute(path).expect("an absolute path"))
+}
+
 fn clip() -> PlaylistItem {
     PlaylistItem::Url(CLIP.to_owned())
 }
@@ -88,7 +93,7 @@ fn save_m3u_writes_the_live_playlist_in_display_order() {
     assert_eq!(saved.count, 2);
     assert_eq!(
         read_m3u(&saved.path).expect("read the saved playlist"),
-        vec![local("/media/current.mkv"), clip()]
+        vec![absolute("/media/current.mkv"), clip()]
     );
 }
 
@@ -800,7 +805,7 @@ fn saved_queue_skips_a_missing_edition_but_keeps_its_exact_retry_row() {
     worker.join().unwrap();
     let ticket =
         |i: usize| PlaylistItem::Url(prepared["playlistStreams"][i].as_str().unwrap().to_owned());
-    let first = local("/media/current.mkv");
+    let first = absolute("/media/current.mkv");
     let items = [first.clone(), ticket(0), ticket(1), first.clone()];
     let mut playlist = quiet();
     let command = PlaylistAction::OpenSaved {
@@ -900,7 +905,7 @@ fn a_saved_copy_keeps_its_youtube_name_through_open_and_replace() {
     assert_eq!(
         playlist.list.items(),
         [
-            local("/media/intro.mkv"),
+            absolute("/media/intro.mkv"),
             PlaylistItem::Url(NAMED_VIDEO.to_owned()),
             PlaylistItem::Url(EXTRACTOR_TITLED.to_owned()),
             PlaylistItem::Url(PRIVATE_TITLED.to_owned()),
@@ -933,7 +938,7 @@ fn a_saved_copy_keeps_its_youtube_name_through_open_and_replace() {
     assert_eq!(
         reopened.list.items(),
         [
-            local("/media/intro.mkv"),
+            absolute("/media/intro.mkv"),
             PlaylistItem::Url(EXTRACTOR_TITLED.to_owned()),
             PlaylistItem::Url(NAMED_VIDEO.to_owned()),
         ]

@@ -163,6 +163,8 @@ impl Scout {
 /// Playback and the interface always win over these workers. The library has
 /// all day, so macOS keeps it on the efficient cores.
 fn yield_to_playback(library: bool) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = library;
     #[cfg(target_os = "macos")]
     // SAFETY: changes only the calling thread, which this module just started.
     unsafe {
@@ -176,7 +178,6 @@ fn yield_to_playback(library: bool) {
     #[cfg(target_os = "linux")]
     // SAFETY: on Linux a zero id means the calling thread only.
     unsafe {
-        let _ = library;
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 19);
     }
 }

@@ -55,6 +55,21 @@ fn create_headless_decoder() -> Option<Mpv> {
     Some(decoder)
 }
 
+/// What the isolated decoder opens for a verified `file`: the open descriptor itself,
+/// or the original path on Windows, where mpv has no equivalent of `fd://`.
+fn decoder_source(file: &std::fs::File, path: &str) -> String {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        format!("fd://{}", std::os::fd::AsRawFd::as_raw_fd(file))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        path.to_owned()
+    }
+}
+
 /// Produce a 384×216 native-order RGBx frame, or keep the caller's fallback.
 pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
     let source = LocalPoster::discover(path)?;
@@ -64,8 +79,7 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
     // fd:// borrows the verified file. Keep it open until the decoder is
     // destroyed so a replacement at the original path cannot redirect mpv.
     let file = source.open_video()?;
-    #[cfg(unix)]
-    let path = &format!("fd://{}", std::os::fd::AsRawFd::as_raw_fd(&file));
+    let path = &decoder_source(&file, path);
     let mut decoder = create_headless_decoder()?;
     let deadline = Instant::now() + Duration::from_secs(6);
     // A new library item has no playback history. Probe on the isolated
@@ -131,8 +145,7 @@ pub fn decode_frame_at(path: &str, time: f64) -> Option<Vec<u8>> {
         return None;
     }
     let file = LocalPoster::discover(path)?.open_video()?;
-    #[cfg(unix)]
-    let path = &format!("fd://{}", std::os::fd::AsRawFd::as_raw_fd(&file));
+    let path = &decoder_source(&file, path);
     let mut decoder = create_headless_decoder()?;
     let deadline = Instant::now() + Duration::from_secs(6);
     if decoder

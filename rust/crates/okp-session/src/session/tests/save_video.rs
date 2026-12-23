@@ -1,13 +1,18 @@
-//! Fake-engine and fake `yt-dlp` behavioral tests for M31 Save Video.
+//! Fake-engine and fake `yt-dlp` behavioral tests for M31 Save Video. The tests that run
+//! the fake `yt-dlp`, a Python script, need a Unix shebang.
 
 use super::*;
 use crate::protocol::{
-    Command, DispatchResult, Event, HistoryAction, HistoryQuery, HistoryQueryResult, Query,
-    QueryResult, ReplayCacheAction, SaveVideoAction, SaveVideoActionResult, SaveVideoEvent,
-    SaveVideoPhase, SaveVideoView, UrlResolverMode,
+    Command, DispatchResult, Event, Query, QueryResult, SaveVideoAction, SaveVideoActionResult,
+    SaveVideoEvent, SaveVideoView, UrlResolverMode,
+};
+#[cfg(unix)]
+use crate::protocol::{
+    HistoryAction, HistoryQuery, HistoryQueryResult, ReplayCacheAction, SaveVideoPhase,
 };
 use okp_core::media_download::{DownloadJobId, DownloadedMedia};
 use okp_core::replay_cache::ReplayCache;
+#[cfg(unix)]
 use okp_core::save_export::SavedVideoIndex;
 use okp_core::settings_store::SettingsStore;
 use okp_test_fixtures::unique_temp_dir;
@@ -257,6 +262,7 @@ fn stream_manifest_with_tooling_prepares_a_matroska_save() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn yt_dlp_download_reports_progress_publishes_atomically_and_preserves_original_url() {
     let temp = unique_temp_dir("okp-save-video-ytdlp");
@@ -393,6 +399,7 @@ fn yt_dlp_download_reports_progress_publishes_atomically_and_preserves_original_
     assert_eq!(index.saved_path(&final_target.to_string_lossy()), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn cancellation_and_failure_clean_only_owned_partials_and_preserve_unrelated_files() {
     let temp = unique_temp_dir("okp-save-video-cancel-fail");
@@ -525,6 +532,7 @@ fn cancellation_and_failure_clean_only_owned_partials_and_preserve_unrelated_fil
     assert!(!root.join("data/saved-videos.json").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn private_session_saves_file_without_writing_url_mapping_or_touching_cache() {
     let temp = unique_temp_dir("okp-save-video-private");
@@ -693,6 +701,7 @@ fn ready_replay_cache_exports_without_re_downloading_and_preserves_extension() {
     assert_eq!(fs::read(&dest).unwrap(), payload);
 }
 
+#[cfg(unix)]
 #[test]
 fn uncached_direct_url_requires_tooling_and_saves_as_matroska() {
     let temp = unique_temp_dir("okp-save-video-direct");
@@ -774,6 +783,7 @@ fn uncached_direct_url_requires_tooling_and_saves_as_matroska() {
     assert_eq!(fs::read(&target).unwrap(), payload);
 }
 
+#[cfg(unix)]
 #[test]
 fn finalized_extension_mismatch_reuses_staged_media_after_picker_retry() {
     let temp = unique_temp_dir("okp-save-video-finalized-ext");
@@ -844,6 +854,7 @@ fn finalized_extension_mismatch_reuses_staged_media_after_picker_retry() {
     assert_eq!(fs::read(&webm_target).unwrap(), b"completed-webm-bytes");
 }
 
+#[cfg(unix)]
 #[test]
 fn mid_job_private_toggle_suppresses_saved_mapping_while_keeping_file() {
     let temp = unique_temp_dir("okp-save-video-mid-private");
@@ -951,6 +962,7 @@ print("OKP-OUTPUT\t" + json.dumps(out), flush=True)
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn replay_cache_disabled_skips_cache_export_but_still_records_saved_mapping() {
     let temp = unique_temp_dir("okp-save-video-replay-disabled");

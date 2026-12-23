@@ -345,6 +345,11 @@ mod tests {
         PlaylistItem::Local(PathBuf::from(path))
     }
 
+    /// `path` as an M3U entry resolves: on Windows it gains the current drive.
+    fn absolute(path: &str) -> PlaylistItem {
+        PlaylistItem::Local(std::path::absolute(path).expect("an absolute path"))
+    }
+
     fn not_cancelled() -> AtomicBool {
         AtomicBool::new(false)
     }
@@ -478,10 +483,10 @@ mod tests {
         assert_eq!(
             items,
             [
-                local("/media/ep2.mkv"),
+                absolute("/media/ep2.mkv"),
                 PlaylistItem::Url("https://example.test/ep3.mp4".to_owned()),
-                local("/lists/shows/ep1.mp4"),
-                local("/lists/shows/../other/ep4.mkv"),
+                absolute("/lists/shows/ep1.mp4"),
+                absolute("/lists/shows/../other/ep4.mkv"),
             ]
         );
     }

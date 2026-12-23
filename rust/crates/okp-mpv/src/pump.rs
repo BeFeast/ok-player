@@ -934,6 +934,24 @@ fn wayland_presentation_feedback(event: &ffi::mpv_event) -> Option<WaylandPresen
     })
 }
 
+/// The performance counter, which is also the clock libmpv uses on Windows.
+#[cfg(windows)]
+fn monotonic_absolute_ns() -> u64 {
+    use crate::ffi;
+
+    let (mut count, mut frequency) = (0_i64, 0_i64);
+    let read = unsafe {
+        ffi::QueryPerformanceFrequency(&mut frequency) != 0
+            && ffi::QueryPerformanceCounter(&mut count) != 0
+    };
+    if !read || frequency <= 0 {
+        return 0;
+    }
+    let nanoseconds = i128::from(count) * 1_000_000_000 / i128::from(frequency);
+    u64::try_from(nanoseconds).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
 fn monotonic_absolute_ns() -> u64 {
     let mut timestamp = libc::timespec {
         tv_sec: 0,
