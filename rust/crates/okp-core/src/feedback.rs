@@ -444,6 +444,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_test_build_in_the_shells_report_reaches_the_sent_metadata() {
+        let sent = |meta: &str| {
+            let meta: Metadata = serde_json::from_str(meta).unwrap();
+            serde_json::to_value(meta).unwrap()
+        };
+        let published = r#"{"version":"0.11.0","build":"42.7","source":"example","os":"macOS",
+            "os_version":"14","arch":"aarch64","channel":"beta"}"#;
+        assert!(sent(published).get("test_build").is_none());
+        let marked = published.replace('}', r##","test_build":"main 42 (01234567) + #7"}"##);
+        assert_eq!(sent(&marked)["test_build"], "main 42 (01234567) + #7");
+    }
+
     type Request = (String, Vec<u8>);
 
     fn fixture(
