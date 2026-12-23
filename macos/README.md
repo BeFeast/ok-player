@@ -760,6 +760,10 @@ okp-core embeds ([docs/remote-protocol.md](../docs/remote-protocol.md)). It is o
 until **Settings → Integration → Remote Control** turns it on, and it stops during a
 Private Session. `Remote/` holds the Mac side:
 
+The Apple TV app compiles `RemoteProtocol`, `RemoteLink`, `RemoteControl`,
+`RemoteAdvertiser`, `RemoteNetwork` and `RemoteArtworkFile` from this folder too, so
+AppKit and the session's types stay out of those files.
+
 - `RemoteLink` wraps the `okp_remote_*` C ABI
   (`rust/crates/okp-ffi/src/remote.rs`). Server threads read what the shell published
   last and only wake the main queue, which drains commands, plays and pairing codes.

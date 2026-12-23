@@ -1,29 +1,5 @@
 import Foundation
 
-/// What remote control needs from the player. `PlayerApp` implements it over the paths a
-/// click takes; tests stand in for it.
-protocol RemotePlayer: AnyObject {
-    /// Counts opens, so that opening the same address again is still a new source.
-    var remoteOpenCount: UInt64 { get }
-    /// The song of an album, which plays beside the session.
-    var remoteTrack: ObjectIdentifier? { get }
-    var remoteArtwork: RemoteArtworkImage? { get }
-    /// Without `source`, `artwork` and `failedPlay`, which the controller keeps.
-    func remoteState() -> RemoteHostState
-    /// Returns whether the player took it.
-    @discardableResult
-    func run(_ command: PhoneCommand) -> Bool
-    /// Open what the phone chose as if it had been clicked. `wanted` turns false when
-    /// another choice or a stop replaced it; `failed` gets one sentence.
-    func play(_ request: PhonePlay, wanted: @escaping () -> Bool, failed: @escaping (String) -> Void)
-    /// Let the server browse with the library's own client.
-    func shareLibrary(with server: OpaquePointer)
-    /// The player's own YouTube sign-in may be used.
-    var remoteAccountConnected: Bool { get }
-    /// `nil` without a sign-in.
-    func remoteCookies(_ completion: @escaping ([WebCookie]?) -> Void)
-}
-
 /// Runs the shared server while the setting is on, carries what phones ask to the player
 /// and shows the pairing code. Off during a Private Session and once the app quits.
 /// Only one process per settings profile serves phones: a second one finds the profile
@@ -33,6 +9,8 @@ final class RemoteControl {
         var address = "0.0.0.0"
         var port: UInt16 = 44650
         var announces = true
+        var platform = "macos"
+        var features = RemoteFeatures()
         /// Trial runs and tests stay on this Mac: no other address, no announcement,
         /// nothing for the firewall to ask about.
         static let loopback = Options(address: "127.0.0.1", port: 0, announces: false)
@@ -74,6 +52,8 @@ final class RemoteControl {
     private(set) var activity: NSObjectProtocol?
     private var privateSession = false
     private var closed = false
+    /// An app that the system suspends loses its listener. It gives it back in time.
+    private var asleep = false
     private var presence: (name: String, addresses: [String])?
     private var pairing: (id: String, panel: RemotePairingPresenting?)?
     /// The play a phone waits for. Another play or a stop replaces it.
@@ -103,7 +83,8 @@ final class RemoteControl {
         }
         link = RemoteLink(config: RemoteLink.Config(
             directory: configDirectory.appendingPathComponent("remote", isDirectory: true).path,
-            name: name, version: version, address: options.address, port: options.port))
+            name: name, platform: options.platform, version: version, address: options.address, port: options.port,
+            features: options.features))
         link?.onEvent = { [weak self] event in self?.handle(event) }
         reconcile()
     }
@@ -158,13 +139,16 @@ final class RemoteControl {
         reconcile()
     }
 
-    /// The session reported a batch and the player shows it already.
-    func sessionChanged(_ batch: EventBatch) {
+    /// Stops the server while the app is not on screen. The setting stays.
+    func setAsleep(_ value: Bool) {
+        guard value != asleep else { return }
+        asleep = value
+        reconcile()
+    }
+
+    /// The player changed and shows it already. `replaced` is another or no source.
+    func playerChanged(replaced: Bool) {
         guard running, let player else { return }
-        let replaced = batch.events.contains { event in
-            guard case .snapshotChanged(let changes) = event else { return false }
-            return changes.contains { if case .source = $0 { return true } else { return false } }
-        }
         if replaced || player.remoteOpenCount != seenOpens {
             seenOpens = player.remoteOpenCount
             source &+= 1
@@ -208,7 +192,7 @@ final class RemoteControl {
     /// Start, stop or announce again so that what runs is what is wanted.
     private func reconcile() {
         defer { onChange?() }
-        guard let link, settings.enabled, !privateSession, !closed else {
+        guard let link, settings.enabled, !privateSession, !closed, !asleep else {
             stop()
             problem = nil
             retryAt = nil

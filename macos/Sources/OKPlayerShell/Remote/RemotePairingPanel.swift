@@ -1,9 +1,5 @@
 import AppKit
 
-protocol RemotePairingPresenting: AnyObject {
-    func close()
-}
-
 /// The six digits over the player window while a phone pairs. It floats and takes no
 /// focus: whoever holds the phone reads it, and the app in front keeps its keyboard.
 final class RemotePairingPanel: NSObject, RemotePairingPresenting, NSWindowDelegate {
