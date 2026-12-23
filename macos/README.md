@@ -146,7 +146,9 @@ The Swift package (`Package.swift`, no Xcode project) has three targets:
   python3 scripts/generate-macos-icon.py macos/Resources/OKPlayer.icns macos/Resources/WelcomeIcon.png
   ```
 
-- `NSLocalNetworkUsageDescription` explains the local network prompt.
+- `NSLocalNetworkUsageDescription` explains the local network prompt, and
+  `NSBonjourServices` names the one service the app announces (see
+  [Remote control](#remote-control)).
 - **Document types.** `CFBundleDocumentTypes` (a Video and an Audio viewer at rank
   Default, then a Folder viewer for `public.folder` and a Playlist viewer for
   `public.m3u-playlist` at rank Alternate, so Finder offers the app for folders and
@@ -253,14 +255,15 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   access (a classic `repo` token has it); without them, the bridge infers the
   allocation failure from the job. The GitHub run's aggregate job names the same cause
   in its summary and log before it downloads any artifact, and skips the build receipt
-  download when the build never got a runner. A newer push to the pull request cancels both the
-  superseded Forgejo job and its GitHub run.
+  download when the build never got a runner. A newer push to the pull request cancels the
+  superseded Forgejo job. The runner kills a cancelled job, so the bridge keeps a small process
+  beside it, on the polling runner, that outlives the kill and cancels the GitHub run.
 - The downloaded artifact is published again as `macos-player-<commit SHA>` on the
   Forgejo run.
 
-The same job runs on every push to `main`, with the path set compared against the
-previous tip and the bridge branch `mac-ci/main`, so main commits that change the Mac
-build get their own artifact. Main runs queue rather than cancel each other. Started by
+The same job runs on every push to `main`, through the bridge branch `mac-ci/main`. It
+compares the path set with the last commit of `main` that passed a Mac build, not with the
+previous tip, so changes whose own build failed, was cancelled or never ran are still built. Main runs queue rather than cancel each other. Started by
 hand (`workflow_dispatch`), it builds the tip of the chosen branch without the path
 check, through `mac-ci/<branch>`.
 
@@ -750,6 +753,37 @@ session snapshot after every drained batch and keeps no playback state of its ow
   in the Dock menu.
 - **Dock menu.** Play or Pause, Next and Previous, enabled from the snapshot and the
   playlist; Next and Previous step the session playlist.
+
+## Remote control
+
+A paired phone browses and controls the player through the small server that
+okp-core embeds ([docs/remote-protocol.md](../docs/remote-protocol.md)). It is off
+until **Settings → Integration → Remote Control** turns it on, and it stops during a
+Private Session. `Remote/` holds the Mac side:
+
+- `RemoteLink` wraps the `okp_remote_*` C ABI
+  (`rust/crates/okp-ffi/src/remote.rs`). Server threads read what the shell published
+  last and only wake the main queue, which drains commands, plays and pairing codes.
+- `RemoteControl` starts and stops the server with the shared `remote_control` setting,
+  Private Session and quitting. Paired phones are kept in `remote/` beside
+  `settings.json`; a second player process with the same profile says it is in use.
+- `RemotePlayerApp` maps the session snapshot to the phone's state and sends commands
+  along the media keys' routes, so an album that plays owns the transport. A Jellyfin
+  choice goes through `JellyfinLibrary.play` with its title and history, the first
+  version when there are several; a YouTube choice through the open-URL path.
+- `RemoteNetwork` lists the addresses phones may use, without other people's VPNs. The
+  server hangs up on a connection to any other address, so `RemoteNetworkWatch` updates
+  the list on the system's own event, and App Nap is held off while the server runs.
+- `RemoteAdvertiser` registers the server's own port as `_okplayer._tcp` with the
+  system's Bonjour responder. Settings says so when macOS keeps the app off the local
+  network; phones then need the address.
+- Subscriptions use the YouTube sign-in only after **Use for Playback**; signing in for
+  recovery alone does not extend to them. Search never uses the account.
+
+Tests, the smoke and the hosted scenarios listen on `127.0.0.1` with a free port and
+announce nothing. `RemotePlayerEndToEndTests` pairs a loopback phone with the real
+player over the synthetic Jellyfin (`scripts/tests/serve-fake-jellyfin.py`), and the
+`remote-control-settings` scenario does the same through the Settings card.
 
 ## Verification boundary
 

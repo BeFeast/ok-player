@@ -13,8 +13,8 @@ name: macOS PR check
 #
 # The pull request job always runs and gets the same check name, so it can be required:
 # a pull request that touches nothing the Mac build reads passes at once without a
-# build. A push to main uses the same path set, compared with the previous tip, so a
-# main commit that changes the Mac build has a downloadable build of its own. A manual
+# build. A push to main uses the same path set, compared with the last commit of main that
+# passed a Mac build: the previous tip may have passed without one, or failed. A manual
 # run builds the tip of the chosen branch without the path check, for example the main
 # tip when its newest commit changed nothing the Mac build reads.
 #
@@ -85,7 +85,12 @@ jobs:
 
       - name: Does the change touch the macOS build?
         id: scope
-        run: python3 scripts/mac-ci-bridge.py scope --base "$BASE_SHA" --head "$HEAD_SHA" --github-output "$GITHUB_OUTPUT"
+        env:
+          MAC_CI_GITHUB_TOKEN: ${{ secrets.MAC_CI_GITHUB_TOKEN }}
+        run: |
+          built=()
+          if [ "$EVENT_NAME" = push ]; then built=(--built-ref "mac-ci/$BRANCH"); fi
+          python3 scripts/mac-ci-bridge.py scope --base "$BASE_SHA" --head "$HEAD_SHA" "${built[@]}" --github-output "$GITHUB_OUTPUT"
 
       - name: No macOS-relevant change
         if: steps.scope.outputs.relevant != 'true'
@@ -97,9 +102,10 @@ jobs:
           MAC_CI_GITHUB_TOKEN: ${{ secrets.MAC_CI_GITHUB_TOKEN }}
           # The same condition as runs-on: the polling runner or the standard one.
           MAX_WAIT_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '140' || '82' }}
-          # Time the jobs may run, without the queue: the sum of their own limits, or what
-          # fits under the ceiling of the standard runner.
-          ACTIVE_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '90' || '75' }}
+          # Time the jobs may run, without the queue: the sum of their own limits and 15
+          # minutes for a shard that waits for a Mac while another runs, or what fits under
+          # the ceiling of the standard runner.
+          ACTIVE_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '105' || '75' }}
         run: |
           ref="mac-ci/$BRANCH"
           if [ "$EVENT_NAME" = pull_request ]; then ref="mac-ci/pr-$PR_NUMBER"; fi

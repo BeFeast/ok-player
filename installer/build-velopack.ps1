@@ -65,11 +65,17 @@ if (-not (Test-Path $vpk)) { throw "vpk not found. Install it: dotnet tool insta
 # The shared Rust core. The publish below copies the staged library next to the exe.
 & (Join-Path $PSScriptRoot '..\scripts\build-windows-ffi.ps1')
 
+# The pinned yt-dlp.exe and deno.exe, so a package never carries another version left in native\.
+& (Join-Path $PSScriptRoot '..\scripts\fetch-yt-dlp.ps1')
+& (Join-Path $PSScriptRoot '..\scripts\fetch-deno.ps1')
+
 Write-Host "Publishing self-contained Release -> $publishDir"
 if (Test-Path $publishDir) { Remove-Item $publishDir -Recurse -Force }
 dotnet publish $appProj -c Release -r win-x64 -o $publishDir -p:Version=$Version
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
-if (-not (Test-Path (Join-Path $publishDir 'okp_ffi.dll'))) { throw 'The publish output has no okp_ffi.dll.' }
+foreach ($name in @('okp_ffi.dll', 'yt-dlp.exe', 'deno.exe')) {
+  if (-not (Test-Path (Join-Path $publishDir $name))) { throw "The publish output has no $name." }
+}
 
 # GPLv3 §4 and LGPLv3 §4(b). Both texts get a .txt extension because a bare
 # extensionless file opens in nothing on Windows.

@@ -147,6 +147,43 @@ jobs:
           }
           Write-Host $output.Split([Environment]::NewLine)[0]
 
+      # yt-dlp.exe unpacks an embedded Python runtime at every start, so an intact
+      # file can still fail to run. The launch below never opens a YouTube link.
+      - name: Assert the bundled yt-dlp runs
+        shell: pwsh
+        run: |
+          $ytDlp = Join-Path $env:LOCALAPPDATA 'OkPlayer\current\yt-dlp.exe'
+          $ErrorActionPreference = 'Continue'
+          $output = (& $ytDlp --ignore-config --version 2>&1 |
+            ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($code -ne 0) {
+            throw "yt-dlp.exe --version exited with ${code}: $output"
+          }
+          if ($output -notmatch '^\d{4}\.\d{2}\.\d{2}') {
+            throw "yt-dlp.exe ran but did not report a version: $output"
+          }
+          Write-Host "yt-dlp $output"
+
+      # yt-dlp starts Deno only for a YouTube link, so nothing else here runs it.
+      - name: Assert the bundled Deno runs
+        shell: pwsh
+        run: |
+          $deno = Join-Path $env:LOCALAPPDATA 'OkPlayer\current\deno.exe'
+          $ErrorActionPreference = 'Continue'
+          $output = (& $deno --version 2>&1 |
+            ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($code -ne 0) {
+            throw "deno.exe --version exited with ${code}: $output"
+          }
+          if ($output -notmatch '^deno \d+\.\d+\.\d+') {
+            throw "deno.exe ran but did not report a version: $output"
+          }
+          Write-Host $output.Split([Environment]::NewLine)[0]
+
       # The redirected stdout/stderr below are structurally always empty: this is
       # a WinUI GUI app (WindowsPackageType=None, WindowsAppSDKSelfContained in
       # Release) and it writes to neither stream. So the streams cannot name the

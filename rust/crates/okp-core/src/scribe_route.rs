@@ -77,6 +77,22 @@ pub fn server_is_known(server: &str) -> bool {
     })
 }
 
+/// Where a Scribe next to the user's own media server would be: `media.example.org`
+/// gives `https://scribe.example.org`. Only a guess: ask it before offering it.
+#[must_use]
+pub fn server_beside(media_server: &str) -> Option<String> {
+    let uri: Uri = media_server.trim().parse().ok()?;
+    let host = uri.host()?;
+    if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let (_, domain) = host.split_once('.')?;
+    // `example.org` itself has no neighbours that are surely the user's.
+    domain
+        .contains('.')
+        .then(|| format!("https://scribe.{domain}"))
+}
+
 fn private_address(addresses: impl Iterator<Item = IpAddr>) -> Option<Ipv4Addr> {
     addresses
         .filter_map(|address| match address {
@@ -128,6 +144,28 @@ mod tests {
             server_origin("http://scribe.example.org"),
             "http://scribe.example.org"
         );
+    }
+
+    #[test]
+    fn a_neighbour_is_guessed_only_inside_the_users_own_domain() {
+        for media in [
+            "https://media.example.org",
+            "http://media.example.org:8096/jf",
+        ] {
+            assert_eq!(
+                server_beside(media).as_deref(),
+                Some("https://scribe.example.org")
+            );
+        }
+        for media in [
+            "https://example.org",
+            "http://192.168.7.7:8096",
+            "http://[fd00::7]:8096",
+            "http://media:8096",
+            "",
+        ] {
+            assert_eq!(server_beside(media), None, "{media}");
+        }
     }
 
     #[test]

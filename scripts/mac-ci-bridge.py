@@ -13,7 +13,8 @@ GitHub pull request:
 The Forgejo workflow .forgejo/workflows/macos-pr-check.yml calls both on every pull
 request and every push to main, and `run` alone when it is started by hand. A worker
 can call `run` by hand for a Forgejo pull request too; with --forgejo-status the result
-is posted as a commit status on that commit.
+is posted as a commit status on that commit. `run` starts a second process, `release`,
+that cancels the GitHub run when the bridge itself is killed.
 
 Environment:
   MAC_CI_GITHUB_TOKEN  GitHub token able to push branches (including workflow
@@ -86,8 +87,11 @@ BRIDGE_REF = re.compile(r"^mac-ci/[A-Za-z0-9._/-]+$")
 BUILD_JOB = "Build Apple Silicon app (GitHub-hosted)"
 AGGREGATE_JOB = "Aggregate macOS build and verification"
 # Timeout budgets for the GitHub-hosted workflow (.github/workflows/macos-player-preview.yml):
-#   build (50 min) + verify shards (30 min) + aggregate (10 min) = 90 min at most, which
-#   the Forgejo workflow passes for the dedicated polling runner. A usual run needs 60.
+#   build (50 min) + verify shards (30 min) + aggregate (10 min) = 90 min at most, and 15
+#   more: the shards need not start together, and a shard that waits for its Mac counts as
+#   active time while another one runs. The Forgejo workflow passes the 105 for the
+#   dedicated polling runner. A usual run needs about 55: 23 to 32 for the build, 22 to 28
+#   for the longest shard, under one to aggregate.
 # Queue gaps while waiting for macos-26 runners do not count against the active budget,
 # but the hard wall-clock ceiling (82 min) keeps the run inside the 90 minutes a standard
 # Forgejo runner allows, with headroom for checkout and artifact collection. The dedicated
@@ -258,7 +262,35 @@ def changed_paths(repo, base, head):
     return [line for line in result.stdout.splitlines() if line]
 
 
+def last_built(github, repo, ref, head):
+    """The newest commit of `head`'s first-parent history that passed a Mac build through `ref`.
+
+    None when GitHub knows of none. The first-parent history of main is what main was,
+    one push after another.
+    """
+    history = subprocess.run(["git", "-C", repo, "rev-list", "--first-parent", head],
+                             capture_output=True, text=True)
+    if history.returncode != 0:
+        return None
+    # The branch is `ref`, or `ref` with the base commit that `with_base` adds.
+    branch = re.compile(re.escape(ref) + r"(-from-[0-9a-f]{40})?")
+    built = {sha for name, sha in github.passed_runs() if branch.fullmatch(name)}
+    return next((sha for sha in history.stdout.split() if sha in built), None)
+
+
 def scope(args):
+    token = os.environ.get("MAC_CI_GITHUB_TOKEN", "")
+    if args.built_ref and token:
+        # The previous tip may itself have passed without a build, or its build may have
+        # failed or been cancelled; its changes would then never reach a Mac.
+        try:
+            built = last_built(GitHub(args.github_repo, token, args.github_api),
+                               args.repo, args.built_ref, args.head)
+        except BridgeError as error:
+            print(f"Cannot ask GitHub for the last Mac build: {error}")
+            built = None
+        print(f"Last commit that passed a Mac build: {built or 'not known'}")
+        args.base = built or ""
     # A manual run has no base, and a new branch's push event names the zero commit.
     # An empty base must not reach git: `...<head>` diffs against HEAD, which is <head>.
     no_base = args.base in ("", NO_COMMIT)
@@ -329,6 +361,20 @@ class GitHub:
     def _json(self, method, path, body=None):
         raw = self._open(method, f"{self.api}/repos/{self.repo}/{path}", body)
         return json.loads(raw) if raw else {}
+
+    def passed_runs(self):
+        """(branch, commit) of the bridge runs that passed, newest first.
+
+        GitHub's filtered list can lag behind by minutes. Here that only names an older
+        build, which compares more changes, never fewer.
+        """
+        for page in range(1, 4):
+            found = self._json("GET", f"actions/workflows/{Path(WORKFLOW_PATH).name}/runs"
+                                      f"?event=push&status=success&per_page=100&page={page}")
+            runs = found.get("workflow_runs", [])
+            yield from ((run.get("head_branch") or "", run.get("head_sha")) for run in runs)
+            if len(runs) < 100:
+                return
 
     def runs(self, ref, sha):
         # Filtered here, not by GitHub: its filtered lists come from an index that has
@@ -468,12 +514,66 @@ def _jobs_status_summary(jobs):
     return ", ".join(parts)
 
 
+class Guard:
+    """A process that outlives a killed bridge and cancels its GitHub run.
+
+    A Forgejo runner cancels a job by killing the step's whole process group with SIGKILL,
+    and runs no later step. The bridge cannot clean up then, and its GitHub run would keep
+    a Mac busy for an hour. This process is in a session of its own, so the kill misses it,
+    and it holds none of the step's output, so it never keeps the step open. It reads what
+    to cancel from a pipe that only the bridge writes to; the pipe closes when the bridge
+    ends, whatever ended it. In a job container that is removed on cancel it dies as well.
+    """
+
+    def __init__(self, args):
+        self.process = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "release", "--sha", args.sha,
+             "--github-repo", args.github_repo, "--github-api", args.github_api],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, cwd="/", text=True)
+
+    def tell(self, **facts):
+        try:
+            self.process.stdin.write(json.dumps(facts) + "\n")
+            self.process.stdin.flush()
+        except OSError:
+            pass  # Without its guard the bridge still works, and still cleans up itself.
+
+
+def release(args, lines=sys.stdin, sleep=time.sleep):
+    """The guard's side: wait for the bridge to end, then cancel the run it left behind."""
+    facts = {}
+    for line in lines:
+        facts.update(json.loads(line))
+    if facts.get("done") or "ref" not in facts:
+        return 0
+    github = GitHub(args.github_repo, os.environ.get("MAC_CI_GITHUB_TOKEN", ""), args.github_api)
+    ended = 0
+    for _ in range(12):
+        try:
+            # The run may not be listed yet when the bridge is killed right after its push.
+            runs = [github.run(facts["run_id"])] if "run_id" in facts else [
+                run for run in github.runs(facts["ref"], args.sha) if run["id"] not in facts["known"]]
+            going = [run for run in runs if run.get("status") != "completed"]
+            # A rerun that the bridge had just asked for starts a moment after it was asked.
+            ended = ended + 1 if runs and not going else 0
+            if ended == 2:
+                return 0
+            for run in going:
+                github.cancel(run["id"])
+        except BridgeError:
+            pass
+        sleep(10)
+    return 1
+
+
 class Bridge:
     def __init__(self, github, remote, out=print, sleep=time.sleep, clock=time.monotonic,
-                 poll_seconds=30, start_timeout=300, forgejo=None):
+                 poll_seconds=30, start_timeout=300, forgejo=None, tell_guard=lambda **facts: None):
         self.github, self.remote, self.out = github, remote, out
         self.sleep, self.clock, self.poll_seconds = sleep, clock, poll_seconds
         self.start_timeout, self.forgejo = start_timeout, forgejo
+        self.tell_guard = tell_guard
 
     def run(self, sha, ref, timeout_seconds, download_dir=None, *,
             max_timeout_seconds=None, stall_timeout_seconds=None):
@@ -482,6 +582,7 @@ class Bridge:
         self._status(sha, "pending", "Waiting for the GitHub-hosted macOS build")
         try:
             known = {run["id"] for run in self.github.runs(ref, sha)}
+            self.tell_guard(ref=ref, known=sorted(known))
             if self.remote.sha_of(ref) == sha:
                 # A push that changes nothing starts no workflow run.
                 self.remote.delete(ref)
@@ -489,6 +590,7 @@ class Bridge:
             self.out(f"Pushed {head_label(sha)} to the bridge branch {ref}.")
             run = self._wait_for_new_run(ref, sha, known)
             run_id = run["id"]
+            self.tell_guard(run_id=run_id)
             self.out(f"GitHub run: {run['html_url']}")
             report.append(f"GitHub run: {run['html_url']}")
             self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
@@ -539,7 +641,7 @@ class Bridge:
                 finished = True
             if diagnosis and completed:
                 self._print_failure(jobs, diagnosis.quiet_jobs)
-            app_ok, lines = self._collect(run_id, download_dir, diagnosis, expected_sha=sha)
+            app_ok, lines = self._collect(run, download_dir, diagnosis, expected_sha=sha)
             report += lines
             if passed and not app_ok:
                 report.append("The run passed but its artifact has no verified app archive.")
@@ -559,6 +661,7 @@ class Bridge:
                 self._cancel(run_id)
             elif run_id is None and known is not None:
                 self._cancel_unseen(ref, sha, known)
+            self.tell_guard(done=True)
             try:
                 if self.remote.delete_if_at(ref, sha):
                     self.out(f"Deleted the bridge branch {ref}.")
@@ -721,13 +824,21 @@ class Bridge:
         except BridgeError as error:
             self.out(f"warning: could not read the failed job log: {error}")
 
-    def _collect(self, run_id, download_dir, diagnosis=None, expected_sha=None):
+    def _collect(self, run, download_dir, diagnosis=None, expected_sha=None):
         """Download the run's artifact; return (app archive verified, report lines)."""
         lines, verified = [], False
         # A rerun of failed jobs leaves the earlier attempt's artifact under the same name.
-        newest = {a["name"]: a for a in sorted(self.github.artifacts(run_id), key=lambda a: a.get("id") or 0)
-                  if a.get("name", "").startswith(ARTIFACT_PREFIX) and not a.get("expired")}
+        # Only the time tells them apart: artifact ids do not grow with it. In GitHub run
+        # 51423648583 the second attempt's artifact has the lower id.
+        published = sorted((a for a in self.github.artifacts(run["id"])
+                            if a.get("name", "").startswith(ARTIFACT_PREFIX) and not a.get("expired")),
+                           key=lambda a: a.get("created_at") or "")
+        started = run.get("run_started_at") or ""
+        newest = {a["name"]: a for a in published if (a.get("created_at") or started) >= started}
         artifacts = list(newest.values())
+        if published and not artifacts:
+            return False, ["The run's last attempt published no macOS artifact; "
+                           "the one of an earlier attempt does not count."]
         if not artifacts:
             if diagnosis and diagnosis.kind == "runner_allocation":
                 return False, ["The run published no macOS artifact: a job never got a runner."]
@@ -823,8 +934,8 @@ def run(args):
             if args.timeout_minutes == DEFAULT_ACTIVE_TIMEOUT_MINUTES
             else args.timeout_minutes
         )
-    bridge = Bridge(GitHub(args.github_repo, token), GitRemote(args.repo, args.remote),
-                    poll_seconds=args.poll_seconds, forgejo=forgejo)
+    bridge = Bridge(GitHub(args.github_repo, token, args.github_api), GitRemote(args.repo, args.remote),
+                    poll_seconds=args.poll_seconds, forgejo=forgejo, tell_guard=Guard(args).tell)
     passed, report = bridge.run(
         args.sha, ref, args.timeout_minutes * 60, args.download_dir,
         max_timeout_seconds=max_timeout_minutes * 60,
@@ -856,13 +967,15 @@ def main(argv):
     scope_parser.add_argument("--head", required=True)
     scope_parser.add_argument("--repo", default=".")
     scope_parser.add_argument("--github-output", help="append relevant=true|false here")
+    scope_parser.add_argument("--built-ref",
+                              help="compare with the last commit that passed a Mac build through this "
+                                   "bridge branch instead of --base; needs MAC_CI_GITHUB_TOKEN")
     run_parser = commands.add_parser("run", help="build a commit on a GitHub-hosted Mac")
     run_parser.add_argument("--sha", required=True, help="full commit SHA, present in --repo")
     run_parser.add_argument("--ref", required=True, help="bridge branch, for example mac-ci/pr-123")
     run_parser.add_argument("--repo", default=".")
     run_parser.add_argument("--main", default="origin/main",
                             help="Forgejo's main in --repo; a commit outside it becomes a marked test build")
-    run_parser.add_argument("--github-repo", default="BeFeast/ok-player")
     run_parser.add_argument("--remote", help="push URL of the mirror (default: its HTTPS URL)")
     run_parser.add_argument("--download-dir", help="extract the run's artifact here")
     run_parser.add_argument("--timeout-minutes", type=int, default=DEFAULT_ACTIVE_TIMEOUT_MINUTES,
@@ -882,11 +995,18 @@ def main(argv):
     run_parser.add_argument("--without-token", choices=("fail", "skip"), default="fail",
                             help="without MAC_CI_GITHUB_TOKEN: fail (default), or build nothing "
                                  "and exit 0 with a warning")
+    release_parser = commands.add_parser("release", help="started by run: cancel its GitHub run if it is killed")
+    release_parser.add_argument("--sha", required=True)
+    for command in (scope_parser, run_parser, release_parser):
+        command.add_argument("--github-repo", default="BeFeast/ok-player")
+        command.add_argument("--github-api", default="https://api.github.com", help="GitHub REST API base URL")
     args = parser.parse_args(argv[1:])
     # A CI log should show progress while the bridge waits, not only when it exits.
     sys.stdout.reconfigure(line_buffering=True)
     if args.command == "scope":
         return scope(args)
+    if args.command == "release":
+        return release(args)
     args.remote = args.remote or f"https://github.com/{args.github_repo}.git"
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGINT, terminate)

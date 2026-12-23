@@ -1,0 +1,137 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="OkPlayer.App.MusicLibraryWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:OkPlayer.App.ViewModels">
+
+    <Grid x:Name="Root" Background="{ThemeResource OkSettingsWindowBrush}" RowDefinitions="42,Auto,Auto,*">
+        <Grid x:Name="DragRegion" Background="Transparent" />
+
+        <Grid Grid.Row="1" Margin="24,0,24,10" ColumnDefinitions="Auto,*,220,Auto" ColumnSpacing="14">
+            <TextBlock Text="Music" Style="{StaticResource OkSettingsTitleTextStyle}" VerticalAlignment="Center" />
+            <SelectorBar x:Name="ViewBar" Grid.Column="1" VerticalAlignment="Center" SelectionChanged="OnViewChanged">
+                <SelectorBarItem x:Name="AlbumsItem" Text="Albums" IsSelected="True" />
+                <SelectorBarItem x:Name="ArtistsItem" Text="Artists" />
+                <SelectorBarItem x:Name="FoldersItem" Text="Folders" />
+            </SelectorBar>
+            <AutoSuggestBox x:Name="SearchBox" Grid.Column="2" PlaceholderText="Search music" QueryIcon="Find"
+                            AutomationProperties.Name="Search music" VerticalAlignment="Center" TextChanged="OnSearchChanged" />
+            <Button Grid.Column="3" Height="32" Padding="12,0" CornerRadius="7" Content="Music folders" FontSize="12.5">
+                <Button.Flyout>
+                    <Flyout x:Name="FoldersFlyout" Placement="BottomEdgeAlignedRight" Opening="OnFoldersOpening">
+                        <StackPanel Width="340" Spacing="8">
+                            <TextBlock x:Name="PrivateNote" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12.5"
+                                       Foreground="{ThemeResource OkTextSecondaryBrush}"
+                                       Text="Private session: the list of folders cannot be changed." />
+                            <TextBlock x:Name="NoFoldersNote" Text="No folders yet" FontSize="12.5"
+                                       Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                            <ScrollViewer MaxHeight="280" VerticalScrollBarVisibility="Auto">
+                                <StackPanel x:Name="FolderRows" Spacing="4" />
+                            </ScrollViewer>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="AddButton" Content="Add folder&#x2026;" Click="OnAddFolder" CornerRadius="7" FontSize="12.5" />
+                                <Button x:Name="RescanButton" Content="Scan again" Click="OnRescan" CornerRadius="7" FontSize="12.5" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Flyout>
+                </Button.Flyout>
+            </Button>
+        </Grid>
+
+        <StackPanel Grid.Row="2" Margin="24,0,24,0" Spacing="6">
+            <InfoBar x:Name="Notice" IsOpen="False" IsClosable="True" Margin="0,0,0,6" />
+            <InfoBar x:Name="UnreadNotice" IsOpen="False" IsClosable="True" Severity="Warning" Margin="0,0,0,6" />
+            <StackPanel x:Name="ScanPanel" Visibility="Collapsed" Orientation="Horizontal" Spacing="8" Margin="0,0,0,6">
+                <ProgressRing Width="16" Height="16" IsActive="True" />
+                <TextBlock x:Name="ScanText" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+            </StackPanel>
+        </StackPanel>
+
+        <!-- nothing to list: no folder yet, or nothing in them, or nothing found -->
+        <StackPanel x:Name="EmptyPanel" Grid.Row="3" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12" MaxWidth="420"
+                    Visibility="Collapsed">
+            <FontIcon Glyph="&#xE8D6;" FontSize="36" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+            <TextBlock x:Name="EmptyText" TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+            <Button x:Name="EmptyAddButton" Content="Add music folder&#x2026;" Click="OnAddFolder" HorizontalAlignment="Center" CornerRadius="7"
+                    Padding="18,8" FontWeight="SemiBold" BorderThickness="0" Background="{ThemeResource OkAccentBrush}"
+                    Foreground="{ThemeResource OkOnAccentBrush}" />
+        </StackPanel>
+
+        <Grid x:Name="BrowsePanel" Grid.Row="3" ColumnDefinitions="2*,3*" Visibility="Collapsed">
+            <ListView x:Name="GroupList" Padding="16,0,8,16" SelectionMode="Single" SelectionChanged="OnGroupChanged"
+                      ContainerContentChanging="OnGroupShown" AutomationProperties.Name="Library">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="vm:MusicGroupRow">
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12" Padding="0,6">
+                            <Border Width="48" Height="48" CornerRadius="6" Background="{ThemeResource OkSubtleFillStrongBrush}">
+                                <Grid>
+                                    <FontIcon Glyph="{x:Bind Glyph}" FontSize="18" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                    <Image Source="{x:Bind Cover, Mode=OneWay}" Stretch="UniformToFill" />
+                                </Grid>
+                            </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                <TextBlock Text="{x:Bind Title}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                           ToolTipService.ToolTip="{x:Bind Title}" />
+                                <TextBlock Text="{x:Bind Detail}" FontSize="12.5" TextTrimming="CharacterEllipsis"
+                                           Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                            </StackPanel>
+                        </Grid>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+
+            <Grid x:Name="SongsPanel" Grid.Column="1" RowDefinitions="Auto,*" Margin="8,0,0,0">
+                <Grid Margin="16,4,24,14" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="16">
+                    <Border x:Name="CoverFrame" Width="112" Height="112" CornerRadius="8" Background="{ThemeResource OkSubtleFillStrongBrush}">
+                        <Grid>
+                            <FontIcon Glyph="&#xE8D6;" FontSize="34" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                            <Image x:Name="CoverImage" Stretch="UniformToFill" />
+                        </Grid>
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+                        <TextBlock x:Name="SongsTitle" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="SongsDetail" FontSize="12.5" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                        <TextBlock x:Name="SongsSummary" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                    </StackPanel>
+                    <Button Grid.Column="2" Content="Play" Click="OnPlayAll" VerticalAlignment="Center" CornerRadius="7" Padding="22,8"
+                            FontWeight="SemiBold" BorderThickness="0" Background="{ThemeResource OkAccentBrush}"
+                            Foreground="{ThemeResource OkOnAccentBrush}" AutomationProperties.Name="Play all listed songs" />
+                </Grid>
+                <ListView x:Name="SongList" Grid.Row="1" Padding="8,0,16,16" SelectionMode="Single" DoubleTapped="OnSongDoubleTapped"
+                          KeyDown="OnSongKeyDown" AutomationProperties.Name="Songs">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="vm:MusicSongRow">
+                            <Grid ColumnDefinitions="Auto,28,*,Auto" ColumnSpacing="10" Padding="0,4">
+                                <Button Click="OnPlaySong" Tag="{x:Bind Song}" Width="32" Height="32" Padding="0" CornerRadius="16"
+                                        Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="Play from here"
+                                        AutomationProperties.Name="{x:Bind PlayName}">
+                                    <FontIcon Glyph="&#xE768;" FontSize="13" />
+                                </Button>
+                                <TextBlock Grid.Column="1" Text="{x:Bind Number}" FontSize="12.5" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                           Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="1">
+                                    <TextBlock Text="{x:Bind Title}" FontSize="13.5" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{x:Bind Detail}" Visibility="{x:Bind DetailVisibility}" FontSize="12"
+                                               TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                </StackPanel>
+                                <TextBlock Grid.Column="3" Text="{x:Bind Length}" FontSize="12.5" VerticalAlignment="Center"
+                                           Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>

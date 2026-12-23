@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using OkPlayer.Core.Music;
 using OkPlayer.Mpv;
 using OkPlayer.Mpv.Interop;
 
@@ -58,6 +59,14 @@ public static class CoverArtService
         return Task.Run(() => ResolveSidecarAsync(mediaPath), ct);
     }
 
+    /// <summary>Like <see cref="GetSidecarAsync"/>, but an image that is not on this computer counts as missing: opening
+    /// it would download it.</summary>
+    public static Task<string?> GetLocalSidecarAsync(string mediaPath) =>
+        Task.Run(() => ResolveSidecarAsync(mediaPath, localOnly: true));
+
+    /// <summary>Only the picture inside a local file, cached on disk. Reads the file.</summary>
+    public static Task<string?> GetEmbeddedAsync(string mediaPath) => Task.Run(() => Extract(mediaPath, out _));
+
     /// <summary>A cover image sitting next to the media file: a same-named image first (<c>track.flac</c> →
     /// <c>track.jpg</c>), else a well-known folder cover (<c>cover</c>/<c>folder</c>/<c>front</c>/<c>poster</c>/…).
     /// One directory listing, matched case-insensitively (NFS/SMB can be case-sensitive, so don't trust
@@ -69,7 +78,7 @@ public static class CoverArtService
     /// which a magic-byte sniff alone can't guarantee. Returns null when no candidate decodes or the directory
     /// can't be read. All filesystem and decode work runs off the UI thread (callers wrap this in
     /// <see cref="Task.Run"/>), so a network mount can't stall the dispatcher.</summary>
-    private static async Task<string?> ResolveSidecarAsync(string mediaPath)
+    private static async Task<string?> ResolveSidecarAsync(string mediaPath, bool localOnly = false)
     {
         try
         {
@@ -78,8 +87,9 @@ public static class CoverArtService
                 return null;
             string baseName = Path.GetFileNameWithoutExtension(mediaPath);
             var candidates = new List<(int Slot, int Rank, string Path)>(); // Slot: -1 = same-named, else FolderArtNames index
-            foreach (string file in Directory.EnumerateFiles(dir))
+            foreach (FileInfo listed in new DirectoryInfo(dir).EnumerateFiles())
             {
+                string file = Path.Combine(dir, listed.Name);
                 int rank = ArtExtensionRank(Path.GetExtension(file));
                 if (rank < 0)
                     continue;                                           // not a cover-image extension
@@ -88,6 +98,8 @@ public static class CoverArtService
                 int slot = isSameName ? -1 : FolderStemIndex(stem);
                 if (!isSameName && slot < 0)
                     continue;                                           // neither same-name nor a known folder cover
+                if (localOnly && !MusicScanner.IsOnThisComputer(listed))
+                    continue;                                           // before the first read, which would download it
                 if (!HasImageHeader(file))
                     continue;                                           // cheap reject: zero-byte / not a JPEG/PNG/WebP
                 candidates.Add((slot, rank, file));

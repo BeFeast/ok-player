@@ -3,11 +3,10 @@
 
 use super::*;
 use okp_core::url_resolver::UrlResolverMode;
-use std::os::unix::fs::PermissionsExt;
 
 fn player(root: &Path) -> Rc<RefCell<PlayerState>> {
     let executable = root.join("yt-dlp");
-    fs::write(
+    okp_test_fixtures::write_executable(
         &executable,
         r#"#!/bin/sh
 case "$*" in
@@ -30,9 +29,7 @@ case "$*" in
 esac
 exit 1
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut state = PlayerState {
         mpv: Some(Mpv::new().unwrap()),
         history: history::HistoryStore::open_test(root.join("history.json")),

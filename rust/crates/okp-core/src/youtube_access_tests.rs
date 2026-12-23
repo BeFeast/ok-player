@@ -586,7 +586,6 @@ fn only_a_refusal_can_decide_the_pair_on_the_first_response() {
 #[cfg(unix)]
 mod fake_yt_dlp {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A fake `yt-dlp` that logs each run's arguments and answers like YouTube
     /// behind its bot wall: only the remedies the test enables get a stream.
@@ -682,8 +681,7 @@ wall
         fn new() -> Self {
             let root = tempfile::tempdir().expect("tempdir");
             let executable = root.path().join("yt-dlp");
-            fs::write(&executable, SCRIPT).expect("write fake");
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod");
+            okp_test_fixtures::write_executable(&executable, SCRIPT);
             Self { root, executable }
         }
 
@@ -694,9 +692,7 @@ wall
         /// Replaces the default script with a custom one. It logs each run to
         /// `calls.log` next to the executable, like the default script.
         fn write_script(&self, script: &str) {
-            fs::write(&self.executable, script).expect("write fake script");
-            fs::set_permissions(&self.executable, fs::Permissions::from_mode(0o755))
-                .expect("chmod");
+            okp_test_fixtures::write_executable(&self.executable, script);
         }
 
         fn calls(&self) -> Vec<String> {
@@ -1773,7 +1769,6 @@ exit 1
     fn capture_public_vod_probe_falls_back_to_short_probe_when_capture_disallowed() {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Mutex;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1816,8 +1811,7 @@ exit 1
         let script = format!(
             "#!/bin/sh\nprintf '{{\"title\":\"Refused\",\"duration\":30,\"url\":\"http://{addr}/videoplayback\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n"
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, script);
 
         let watch_url = "https://www.youtube.com/watch?v=fixture0001";
         let custom_fmt = resolve_with_recovery(
@@ -1901,8 +1895,6 @@ exit 1
     #[cfg(unix)]
     #[test]
     fn public_open_sets_deno_dir_in_allowed_cache_dir_and_disables_update_check() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("yt-dlp");
         let log = dir.path().join("env.log");
@@ -1910,8 +1902,7 @@ exit 1
             "#!/bin/sh\nprintf 'args=%s|deno=%s|noupdate=%s\\n' \"$*\" \"${{DENO_DIR:-}}\" \"${{DENO_NO_UPDATE_CHECK:-}}\" >> '{}'\nprintf '{{\"title\":\"OK\",\"duration\":30,\"url\":\"http://127.0.0.1:9/v.mp4\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n",
             log.display()
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, script);
 
         let yt_cache = dir.path().join("cache/yt-dlp");
         let deno_cache = dir.path().join("cache/deno");
@@ -1957,8 +1948,6 @@ exit 1
     #[cfg(unix)]
     #[test]
     fn private_and_authenticated_opens_isolate_deno_dir_into_ephemeral_tempdir() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("yt-dlp");
         let log = dir.path().join("env.log");
@@ -1966,8 +1955,7 @@ exit 1
             "#!/bin/sh\nprintf 'args=%s|deno=%s|noupdate=%s\\n' \"$*\" \"${{DENO_DIR:-}}\" \"${{DENO_NO_UPDATE_CHECK:-}}\" >> '{}'\nprintf '{{\"title\":\"OK\",\"duration\":30,\"url\":\"http://127.0.0.1:9/v.mp4\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n",
             log.display()
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, script);
 
         let forbidden_deno = dir.path().join("forbidden-deno");
         let forbidden_yt = dir.path().join("forbidden-yt");
@@ -2051,7 +2039,6 @@ exit 1
     #[test]
     fn standby_batch_worker_resolves_public_vod_without_spawning_new_process_and_falls_back_on_mismatch()
      {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Mutex;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2074,8 +2061,7 @@ esac
 "#,
             spawn_log.display()
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, script);
 
         let yt_cache = dir.path().join("cache/yt-dlp");
         let deno_cache = dir.path().join("cache/deno");
@@ -2268,8 +2254,6 @@ printf '{"title":"%s","duration":20,"url":"http://127.0.0.1:9/v.mp4","vcodec":"a
     #[cfg(unix)]
     #[test]
     fn managed_youtube_video_disables_plugins_without_restricting_other_hosts() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("yt-dlp");
         let log = dir.path().join("args.log");
@@ -2277,8 +2261,7 @@ printf '{"title":"%s","duration":20,"url":"http://127.0.0.1:9/v.mp4","vcodec":"a
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '{{\"title\":\"OK\",\"duration\":20,\"url\":\"http://127.0.0.1:9/v.mp4\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n",
             log.display()
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, script);
 
         let control = Arc::new(ResolveControl::new());
         let _ = resolve_with_recovery(
@@ -2326,8 +2309,6 @@ printf '{"title":"%s","duration":20,"url":"http://127.0.0.1:9/v.mp4","vcodec":"a
     #[test]
     fn private_and_cookies_fail_closed_when_isolated_deno_tempdir_fails_without_touching_shared_cache()
      {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("yt-dlp");
         let call_log = dir.path().join("calls.log");
@@ -2335,8 +2316,7 @@ printf '{"title":"%s","duration":20,"url":"http://127.0.0.1:9/v.mp4","vcodec":"a
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '{{\"title\":\"ShouldNotRun\",\"duration\":10,\"url\":\"http://127.0.0.1:9/v.mp4\"}}\\n'\n",
             call_log.display()
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, script);
 
         let shared_yt = dir.path().join("shared-yt");
         let shared_deno = dir.path().join("shared-deno");
@@ -2396,7 +2376,6 @@ printf '{"title":"%s","duration":20,"url":"http://127.0.0.1:9/v.mp4","vcodec":"a
     #[cfg(unix)]
     #[test]
     fn standby_worker_is_never_used_for_signed_in_cookies_or_private_opens() {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Mutex;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2417,8 +2396,7 @@ esac
 "#,
             spawn_log.display()
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, script);
 
         let yt_cache = dir.path().join("cache/yt-dlp");
         let deno_cache = dir.path().join("cache/deno");
@@ -2493,7 +2471,6 @@ esac
     fn signed_in_capture_isolated_vod_probe_captures_isolated_handoff_and_excludes_private() {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Mutex;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2548,8 +2525,7 @@ esac
         let script = format!(
             "#!/bin/sh\nprintf '{{\"title\":\"Signed\",\"duration\":30,\"filesize\":512,\"url\":\"http://{addr}/videoplayback\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n"
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, script);
 
         let watch_url = "https://www.youtube.com/watch?v=fixture0001";
         let signed = resolve_with_recovery(
@@ -2630,15 +2606,13 @@ esac
         let dir = okp_test_fixtures::unique_temp_dir("okp-standby-nocache");
         let calls_log = dir.path().join("calls.log");
         let fake_yt = dir.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &fake_yt,
             format!(
                 "#!/bin/sh\necho \"$*\" >> '{}'\nprintf '{{\"title\":\"Standby Video\",\"duration\":30,\"url\":\"http://127.0.0.1:9/v.mp4\",\"ext\":\"mp4\"}}'\n",
                 calls_log.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_yt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let format = url_resolver::DEFAULT_YTDL_FORMAT;
         let js_runtime = vec!["--js-runtimes".to_owned(), "deno:/usr/bin/deno".to_owned()];
         // Key with cache_dir = None must include --ignore-config matching resolve_with_recovery.
@@ -2649,8 +2623,7 @@ esac
 
         // A dead standby sitting in SharedStandby must be reaped when checked by a public open.
         let dead_yt = dir.path().join("dead-standby");
-        fs::write(&dead_yt, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&dead_yt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&dead_yt, "#!/bin/sh\nexit 0\n");
         let dead_key =
             public_vod_standby_key(&dead_yt, format, None, None, &js_runtime, &[], false);
         let dead_worker = url_resolver::StandbyYtDlp::spawn(dead_key).unwrap();

@@ -2,7 +2,6 @@
 
 use super::*;
 use okp_core::url_resolver::UrlResolverMode;
-use std::os::unix::fs::PermissionsExt;
 
 const WATCH_SHORT: &str = "https://youtu.be/fixture1407?si=secret";
 const WATCH_CANONICAL: &str = "https://www.youtube.com/watch?v=fixture1407";
@@ -12,8 +11,7 @@ const SIGNED_STREAM: &str = "http://127.0.0.1:9/videoplayback?sig=private";
 fn player_with_fake_yt_dlp(root: &Path, body: &str) -> Rc<RefCell<PlayerState>> {
     let executable = root.join("yt-dlp");
     let script = format!("#!/bin/sh\n{body}\n");
-    fs::write(&executable, script).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    okp_test_fixtures::write_executable(&executable, script);
     let mut state = PlayerState {
         mpv: Some(Mpv::new().unwrap()),
         history: history::HistoryStore::open_test(root.join("history.json")),

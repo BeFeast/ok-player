@@ -3282,18 +3282,15 @@ fn portable_make_default_registers_and_launches_the_appimage() {
         Some(OTHER_LINK_HANDLER)
     );
 
-    use std::os::unix::fs::PermissionsExt;
     let appimage = desktop.path().join(r#"OK Player "$%\`.AppImage"#);
     let output = desktop.path().join("media.out");
-    fs::write(
+    okp_test_fixtures::write_executable(
         &appimage,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$APPIMAGE_EXTRACT_AND_RUN\" \"$@\" > '{}'\n",
             output.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&appimage, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     ensure_media_desktop_entry(Some(&data), None, || {
         media_desktop_launcher(Some(appimage.clone()), true, || {
             panic!("use the outer AppImage")
@@ -7713,7 +7710,13 @@ fn windows_installed_tree_assertion_keeps_a_size_floor_under_every_required_file
     // Existence is not enough: the ffmpeg fetch is best-effort, and an
     // interrupted download leaves a present-but-empty file that Test-Path
     // accepts. Each required entry carries a floor, and the floors are compared.
-    for entry in ["OkPlayer.exe", "libmpv-2.dll", "ffmpeg.exe"] {
+    for entry in [
+        "OkPlayer.exe",
+        "libmpv-2.dll",
+        "ffmpeg.exe",
+        "yt-dlp.exe",
+        "deno.exe",
+    ] {
         assert!(
             assertion.contains(entry),
             "the installed-tree assertion must still require {entry}"
@@ -7725,9 +7728,9 @@ fn windows_installed_tree_assertion_keeps_a_size_floor_under_every_required_file
     );
     assert_eq!(
         assertion.matches("MinBytes = 1MB").count(),
-        2,
-        "both bundled natives - the playback engine and ffmpeg - must carry a \
-         size floor; a zero-byte libmpv-2.dll otherwise passes"
+        4,
+        "all four bundled 1MB+ natives - the playback engine, ffmpeg, yt-dlp, and deno - \
+         must carry a size floor; a zero-byte binary otherwise passes"
     );
     assert!(
         assertion.contains("if ($size -lt $entry.MinBytes) {"),

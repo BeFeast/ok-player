@@ -6,7 +6,6 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,8 +65,7 @@ impl Rig {
         };
         fs::create_dir_all(&dir).unwrap();
         let executable = dir.join("yt-dlp");
-        fs::write(&executable, SCRIPT).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&executable, SCRIPT);
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.set_cookie_dir(dir.join("cookies"));
         if web_view {

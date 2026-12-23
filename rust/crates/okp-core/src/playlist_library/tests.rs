@@ -89,7 +89,6 @@ fn original_and_edited_queue_round_trip_independently() {
 #[test]
 #[cfg(unix)]
 fn opening_the_original_refetches_membership_without_editing_a_saved_copy() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(spec) = ToolSpec::yt_dlp() else {
         return;
     };
@@ -102,8 +101,10 @@ fn opening_the_original_refetches_membership_without_editing_a_saved_copy() {
         let json = serde_json::json!({
             "entries": [{"id": format!("fixture{number:04}"), "title": format!("Song {number}")}]
         });
-        fs::write(&executable, format!("#!/bin/sh\nprintf '%s\\n' '{json}'\n")).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        okp_test_fixtures::write_executable(
+            &executable,
+            format!("#!/bin/sh\nprintf '%s\\n' '{json}'\n"),
+        );
         assert_eq!(tool.installed().as_ref(), Some(&executable));
     };
     let preview = || preview_original(root.path(), MUSIC_LINK, &ResolveControl::new()).unwrap();

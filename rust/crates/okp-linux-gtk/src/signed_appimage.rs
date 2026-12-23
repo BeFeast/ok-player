@@ -509,14 +509,13 @@ mod tests {
         crate::tests::on_gtk_thread(|| {
             let root = tempfile::tempdir().unwrap();
             let helper = root.path().join("okp-updater");
-            std::fs::write(
+            okp_test_fixtures::write_executable(
                 &helper,
                 r#"#!/bin/sh
 [ "$1" = check ] || exit 1
 printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","filename":"fixture","sha256":"expected-digest","size":1,"schema":1,"channel":"beta","platform":"linux-appimage","fingerprint":"fixture","key":"fixture","provenance_sha256":"fixture"}'
 "#,
-            ).unwrap();
-            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            );
             let updates = Rc::new(AppImageUpdates {
                 root: root.path().to_owned(),
                 helper,

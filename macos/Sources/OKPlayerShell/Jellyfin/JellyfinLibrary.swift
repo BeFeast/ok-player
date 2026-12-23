@@ -174,6 +174,11 @@ private final class JellyfinConnection {
         if let handle { okp_session_set_jellyfin(session, handle) }
     }
 
+    /// Phones browse with this client on the server's threads.
+    func share(with server: OpaquePointer) {
+        if let handle { okp_remote_set_jellyfin(server, handle) }
+    }
+
     func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void) {
         let sample = request["action"] as? String == "observe"
         let epoch = lock.withLock { viewingEpoch }
@@ -477,6 +482,8 @@ final class JellyfinLibrary {
     @ObservationIgnored var signInSettled: (() -> Void)?
     /// Lets a session authorize the Jellyfin rows of its restored queue.
     @ObservationIgnored private(set) var authorizeQueue: (OpaquePointer) -> Void = { _ in }
+    /// Lets the remote-control server browse with this library's client.
+    @ObservationIgnored private(set) var shareClient: (OpaquePointer) -> Void = { _ in }
     @ObservationIgnored var editViewingHistory: ((HistoryAction) -> DispatchResult)?
     @ObservationIgnored var libraryVisible: () -> Bool = { false }
     @ObservationIgnored private var viewingDirectory: URL?
@@ -633,6 +640,7 @@ final class JellyfinLibrary {
         self.init(send: connection.send)
         cancelPendingObservations = connection.cancelPendingObservations
         authorizeQueue = connection.authorizeQueue
+        shareClient = connection.share
         sortStore = JellyfinSortStore(defaults: .standard)
     }
     init(send: @escaping Send) { self.send = send }
@@ -1274,8 +1282,11 @@ final class JellyfinLibrary {
     }
 
     func play(_ item: JellyfinTitle, version: JellyfinVersion? = nil, fromStart: Bool = false, chapter: Double? = nil,
-              preview: Bool = false, ready: @escaping (MediaSource, Double) -> Void) {
-        guard !applyingVisibility, !busy, selection == item, user != nil else { return }
+              preview: Bool = false, phone: PhoneChoice? = nil, ready: @escaping (MediaSource, Double) -> Void) {
+        guard !applyingVisibility, !busy, selection == item, user != nil else {
+            phone?.failed("The library is busy. Try again in a moment.")
+            return
+        }
         var request: [String: Any] = ["action": "play", "id": item.id]
         if !privateSession, let path = item.verifiedPath, approvedPaths.contains(path), chapter == nil {
             request["allow_copy"] = true
@@ -1290,10 +1301,18 @@ final class JellyfinLibrary {
         }
         if chapter != nil && (multipleSources || picked?.revision == nil) { return }
         failedPlay = nil
-        start(request) { library, reply in
-            guard library.selection == item else { return }
-            if let versions = reply.versions, !versions.isEmpty {
+        start(request, failed: phone?.failed) { library, reply in
+            guard library.selection == item else { phone?.failed(PhoneChoice.replaced); return }
+            if let versions = reply.versions, let first = versions.first {
+                // A phone has no page to choose on: Direct Play the first one listed.
+                if let phone, version == nil {
+                    library.play(item, version: first, fromStart: fromStart, phone: phone) { source, start in
+                        ready(source, start > 0 || fromStart || library.privateSession ? start : phone.position)
+                    }
+                    return
+                }
                 library.versions = versions
+                phone?.failed("Choose a version on the player.")
                 return
             }
             if !library.privateSession, let path = reply.verifiedPath, path == item.verifiedPath,
@@ -1304,6 +1323,7 @@ final class JellyfinLibrary {
             let source = MediaSource(kind: .url, location: reply.stream ?? "")
             guard source.isJellyfinStream else {
                 library.problem = "Could not open the original file from Jellyfin."
+                phone?.failed("Could not open the original file from Jellyfin.")
                 return
             }
             let start = library.startPosition(reply, item: item, fromStart: fromStart, preview: preview, explicitVersion: version != nil)
@@ -1312,18 +1332,64 @@ final class JellyfinLibrary {
         }
     }
 
-    private func start(_ request: [String: Any], then: @escaping (JellyfinLibrary, JellyfinReply) -> Void) {
+    /// Who waits for a play that no click on this Mac started.
+    struct PhoneChoice {
+        static let replaced = "Something else was chosen on the player."
+        /// The resume point the phone's list showed.
+        var position: Double
+        var failed: (String) -> Void
+    }
+
+    /// Play a row a phone chose by its id as if it had been selected here: the same
+    /// title, history and rules. A page that was open comes back if nothing opens.
+    func playChosen(_ id: String, position: Double, fromStart: Bool, wanted: @escaping () -> Bool,
+                    failed: @escaping (String) -> Void, ready: @escaping (MediaSource, Double) -> Void) {
+        guard user != nil else { failed("Sign in to Jellyfin on the player."); return }
+        guard !applyingVisibility else { failed("The library is still loading. Try again in a moment."); return }
+        send(["action": "row", "id": id]) { [weak self, epoch = account] reply in
+            guard let self else { return }
+            guard wanted() else { failed(PhoneChoice.replaced); return }
+            guard epoch == account, user != nil, !applyingVisibility, let item = reply.items?.first else {
+                failed(reply.error ?? "This list is out of date. Open it again.")
+                return
+            }
+            let page = selectedTitle
+            if page?.id == item.id {
+                // The newest choice wins over a play that is still being prepared.
+                revision += 1
+                busy = false
+            }
+            selectedTitle = item
+            let phone = PhoneChoice(position: position) { [weak self] message in
+                if let self, epoch == account, selectedTitle?.id == item.id, page?.id != item.id { selectedTitle = page }
+                failed(message)
+            }
+            play(item, fromStart: fromStart, phone: phone) { source, start in
+                guard wanted() else { phone.failed(PhoneChoice.replaced); return }
+                ready(source, start)
+            }
+        }
+    }
+
+    private func start(_ request: [String: Any], failed: ((String) -> Void)? = nil,
+                       then: @escaping (JellyfinLibrary, JellyfinReply) -> Void) {
         revision += 1
         busy = true
         problem = nil
         let isPlay = request["action"] as? String == "play"
         let hasSelection = request["selection"] != nil
         send(request) { [weak self, current = revision, epoch = account] reply in
-            guard let self, epoch == account else { return }
-            if reply.expired == true && user != nil { expireSignIn(); problem = reply.error; return }
-            guard current == revision else { return }
+            guard let self, epoch == account else { failed?(PhoneChoice.replaced); return }
+            if reply.expired == true && user != nil {
+                expireSignIn()
+                problem = reply.error
+                failed?(reply.error ?? "Sign in to Jellyfin on the player.")
+                return
+            }
+            guard current == revision else { failed?(PhoneChoice.replaced); return }
             busy = false
             if let error = reply.error {
+                defer { failed?(error) }
                 if reply.expired == true { expireSignIn() }
                 pairing = nil
                 problem = error

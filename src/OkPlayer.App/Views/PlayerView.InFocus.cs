@@ -25,27 +25,21 @@ public sealed partial class PlayerView
 
     private void ToggleInFocus()
     {
-        if (_inFocus is not null)
+        string? path = _currentPath;
+        switch (InFocusToggles.Decide(_inFocus is not null, Vm.HasMedia && path is not null, IsCurrentAudio(), CurrentPage, InMiniPlayer))
         {
-            CloseInFocus();
-            return;
-        }
-        if (!Vm.HasMedia || _currentPath is not { } path)
-        {
-            ShowToast("Open a film first");
-            return;
-        }
-        if (IsCurrentAudio())
-        {
-            ShowToast("In Focus is for video");
-            return;
+            case InFocusToggle.Close: CloseInFocus(); return;
+            case InFocusToggle.NoFilm: ShowToast("Open a film first"); return;
+            case InFocusToggle.NotVideo: ShowToast("In Focus is for video"); return;
+            case InFocusToggle.NotOnVideoPage: ShowToast("Return to the video to use In Focus"); return;
+            case InFocusToggle.MiniPlayer: ShowToast("In Focus doesn't fit the mini player"); return;
         }
         WireInFocus();
         if (_panelOpen)
             TogglePanel(); // the two panels share the right edge
         var session = new InFocusSession(new InFocusCore(), () => _history.Private, Log.Step, FilmPages);
         _inFocus = session;
-        session.Open(new InFocusMedia(path, Vm.Duration), Vm.Position, PlaysOriginalAudio(), InFocusChapters());
+        session.Open(new InFocusMedia(path!, Vm.Duration), Vm.Position, PlaysOriginalAudio(), InFocusChapters());
         InFocusHost.Attach(session);
         InFocusHost.Visibility = Visibility.Visible;
         Vm.PropertyChanged += OnInFocusVmChanged;

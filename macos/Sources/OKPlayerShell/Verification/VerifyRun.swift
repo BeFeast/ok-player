@@ -78,6 +78,7 @@ struct VerificationOptions {
         case "karaoke-stems": "karaoke_cancel_disabled"
         case "karaoke-vocal-blend": "karaoke_blend_disabled"
         case "karaoke-service-settings": "karaoke_service_test_disabled"
+        case "remote-control-settings": "remote_control_switch_disabled"
         case "karaoke-live-progress": "karaoke_live_ws_refused"
         case "karaoke-history": "karaoke_history_badge_hidden"
         case "ok-player-links": "ok_player_link_validation_disabled"
@@ -274,6 +275,8 @@ struct VerificationScenario: Decodable {
         case karaokeServiceUnauthorized = "karaoke_service_unauthorized"
         case karaokeServiceConnected = "karaoke_service_connected"
         case karaokeServiceRemoveToken = "karaoke_service_remove_token"
+        case remoteControlOpen = "remote_control_open", remoteControlEnable = "remote_control_enable"
+        case remoteControlPair = "remote_control_pair", remoteControlRemove = "remote_control_remove"
         case karaokeLiveProgress = "karaoke_live_progress", karaokeLiveCancel = "karaoke_live_cancel"
         case karaokeLiveReady = "karaoke_live_ready", karaokeLiveDrop = "karaoke_live_drop"
         case karaokeHistoryReady = "karaoke_history_ready", karaokeHistoryBadge = "karaoke_history_badge"
@@ -352,6 +355,7 @@ struct VerificationScenario: Decodable {
         case lyricsNotFound = "lyrics_not_found"
         case karaokeProgress = "karaoke_progress", karaokeReady = "karaoke_ready", karaokeFailed = "karaoke_failed"
         case karaokeService = "karaoke_service"
+        case remoteControl = "remote_control"
         case karaokeBlend = "karaoke_blend"
         case karaokeHistory = "karaoke_history"
         case integrationEvidence = "integration_evidence"
@@ -397,6 +401,8 @@ final class VerifyRun {
     var trackChecks: [String: Any] = [:]
     var copiedAboutDiagnostics: String?
     var failures: [String] = []
+    /// What the scenario's own loopback phone was given.
+    var remoteToken = ""
     /// `karaoke-vocal-blend`: whether this engine built the mix graph (false = honest fallback).
     var blendEngineMixes = true
     var welcomeReturnFrame: CGImage?
@@ -524,6 +530,7 @@ final class VerifyRun {
                 else if scenario.id == "karaoke-stems" { try await performKaraokeStep(step) }
                 else if scenario.id == "karaoke-vocal-blend" { try await performKaraokeBlendStep(step) }
                 else if scenario.id == "karaoke-service-settings" { try await performKaraokeServiceStep(step) }
+                else if scenario.id == "remote-control-settings" { try await performRemoteControlStep(step) }
                 else if scenario.id == "karaoke-live-progress" { try await performKaraokeLiveStep(step) }
                 else if scenario.id == "karaoke-history" { try await performKaraokeHistoryStep(step) }
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }

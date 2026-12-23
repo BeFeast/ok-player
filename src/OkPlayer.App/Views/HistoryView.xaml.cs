@@ -41,6 +41,7 @@ public sealed partial class HistoryView : UserControl
     private bool _sawItems;         // distinguishes "first run" (never had history) from "cleared"
     private bool _reloading;        // guards against our own Remove re-triggering a full reload via Changed
     private bool _showMissing;      // only the files that are gone are listed
+    private HistoryLayout _layout;
     private bool _dialogOpen;       // a Find or Remove question is on screen; a second one can't open
 
     public HistoryView()
@@ -55,6 +56,12 @@ public sealed partial class HistoryView : UserControl
             _history.Changed -= OnHistoryChanged;
             _history.AvailabilityChanged -= OnAvailabilityChanged;
         };
+    }
+
+    /// <summary>Room the host needs at the bottom, above the footer.</summary>
+    internal double BottomInset
+    {
+        set => Scroll.Margin = new Thickness(0, 0, 0, value);
     }
 
     private void OnHistoryChanged()
@@ -85,6 +92,7 @@ public sealed partial class HistoryView : UserControl
         _query = string.Empty;
         SearchClear.Visibility = Visibility.Collapsed; // OnSearchChanged is suppressed above, so clear it here
         _showMissing = false;
+        _layout = HistoryLayouts.Of(App.Settings.Current);
 
         Refresh();
         Scroll.ChangeView(null, 0, null, disableAnimation: true);
@@ -116,7 +124,7 @@ public sealed partial class HistoryView : UserControl
             {
                 // Decode to ~thumbnail size, not the poster's native frame size — a long history would
                 // otherwise hold hundreds of full-res bitmaps for 64px rows.
-                try { row.Poster = PosterImage.Load(rec.PosterPath!, decodePixelWidth: 128); }
+                try { row.Poster = PosterImage.Load(rec.PosterPath!, decodePixelWidth: _layout == HistoryLayout.Grid ? 400 : 128); }
                 catch { /* unreadable poster -> gradient */ }
             }
             _allRows.Add((row, HistoryFormat.BucketFor(opened, now)));
@@ -134,6 +142,7 @@ public sealed partial class HistoryView : UserControl
         bool isPrivate = _history.Private;
         string q = _query.Trim();
         RefreshFilter();
+        RefreshLayoutSwitch();
         MissingBar.Visibility = _showMissing && q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         var shown = _allRows.Where(x => !_showMissing || x.Row.IsMissing).ToList();
 
@@ -163,7 +172,7 @@ public sealed partial class HistoryView : UserControl
             }
             ResultsCaption.Text = $"{matches.Count} result{(matches.Count == 1 ? "" : "s")}";
             ResultsCaption.Visibility = Visibility.Visible;
-            GroupsList.ItemsSource = new[] { new HistoryGroup { Header = string.Empty, ShowHeader = false, Rows = matches } };
+            ShowGroups(new[] { new HistoryGroup { Header = string.Empty, ShowHeader = false, Rows = matches } });
         }
         else
         {
@@ -175,12 +184,44 @@ public sealed partial class HistoryView : UserControl
                 if (rows.Count > 0)
                     groups.Add(new HistoryGroup { Header = HistoryFormat.BucketHeader(bucket), ShowHeader = true, Rows = rows });
             }
-            GroupsList.ItemsSource = groups;
+            ShowGroups(groups);
         }
 
         ListPanel.Visibility = Visibility.Visible;
         StateCard.Visibility = Visibility.Collapsed;
         RefreshFooter(isPrivate);
+    }
+
+    /// <summary>Fill the list or the cards, whichever the user chose, and empty the other.</summary>
+    private void ShowGroups(IReadOnlyList<HistoryGroup> groups)
+    {
+        bool grid = _layout == HistoryLayout.Grid;
+        GroupsList.ItemsSource = grid ? null : groups;
+        CardGroupsList.ItemsSource = grid ? groups : null;
+        GroupsList.Visibility = grid ? Visibility.Collapsed : Visibility.Visible;
+        CardGroupsList.Visibility = grid ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void RefreshLayoutSwitch()
+    {
+        bool grid = _layout == HistoryLayout.Grid;
+        LayoutSwitch.Visibility = _allRows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ListLayoutActive.Visibility = grid ? Visibility.Collapsed : Visibility.Visible;
+        GridLayoutActive.Visibility = grid ? Visibility.Visible : Visibility.Collapsed;
+        AutomationProperties.SetItemStatus(ListLayoutButton, grid ? string.Empty : "Selected");
+        AutomationProperties.SetItemStatus(GridLayoutButton, grid ? "Selected" : string.Empty);
+    }
+
+    private void OnListLayoutClick(object sender, RoutedEventArgs e) => SetLayout(HistoryLayout.List);
+    private void OnGridLayoutClick(object sender, RoutedEventArgs e) => SetLayout(HistoryLayout.Grid);
+
+    private void SetLayout(HistoryLayout layout)
+    {
+        if (!HistoryLayouts.Choose(App.Settings, layout))
+            return;
+        _layout = layout;
+        Refresh(); // the posters are decoded for the size they are shown at
+        Scroll.ChangeView(null, 0, null, disableAnimation: true);
     }
 
     /// <summary>The Missing filter is offered while any file is missing; when the last one is found or
@@ -289,21 +330,25 @@ public sealed partial class HistoryView : UserControl
 
     // ---- row interaction ----
 
+    /// <summary>The row an element of the list or the grid belongs to. Both templates put it in Tag:
+    /// ItemsRepeater, unlike ItemsControl, sets no DataContext on a template that uses x:Bind.</summary>
+    private static HistoryRow? RowOf(object sender) => (sender as FrameworkElement)?.Tag as HistoryRow;
+
     private void OnRowPointerEntered(object sender, PointerRoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
+        if (RowOf(sender) is { } row)
             row.Hovered = true;
     }
 
     private void OnRowPointerExited(object sender, PointerRoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
+        if (RowOf(sender) is { } row)
             row.Hovered = false;
     }
 
     private void OnRowTapped(object sender, TappedRoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is not HistoryRow row)
+        if (RowOf(sender) is not { } row)
             return;
         if (row.IsAvailable)
         {
@@ -318,7 +363,7 @@ public sealed partial class HistoryView : UserControl
 
     private void OnRowContextRequested(UIElement sender, ContextRequestedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is not HistoryRow row)
+        if (RowOf(sender) is not { } row)
             return;
         Point pt = e.TryGetPosition(sender, out var p) ? p : new Point(0, 0);
         ShowRowMenu(row, (FrameworkElement)sender, pt);
@@ -327,8 +372,8 @@ public sealed partial class HistoryView : UserControl
 
     private void OnRowMenuClick(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement fe && fe.DataContext is HistoryRow row)
-            ShowRowMenu(row, fe, null);
+        if (RowOf(sender) is { } row)
+            ShowRowMenu(row, (FrameworkElement)sender, null);
     }
 
     /// <summary>The overflow button opens its menu via <see cref="OnRowMenuClick"/> (Click). Swallow the
@@ -418,7 +463,7 @@ public sealed partial class HistoryView : UserControl
 
     private void OnRowFindClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
+        if (RowOf(sender) is { } row)
             _ = FindAsync(row);
     }
 

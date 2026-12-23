@@ -88,7 +88,7 @@ No media library (separate app), no DVD/Blu-ray, no IPTV, no casting/DLNA server
 
 OK Player is built on **mpv / libmpv**, which is copyleft — GPL when built with its full feature set (the standard, hassle-free build). Rather than fight that with an LGPL-only build to chase a permissive license nobody here needs, OK Player is **GPL from the start** — the same choice as [IINA](https://iina.io) (GPLv3) and [mpv.net](https://github.com/mpvnet-player/mpv.net) (GPLv2). You get all of mpv's capabilities with no build gymnastics; the trade-off is standard copyleft — derivatives and distributed binaries stay GPL.
 
-Other dependencies — Windows App SDK / WinUI 3 (MIT, GPL-compatible), GTK4 (LGPL), and yt-dlp (invoked as an external tool, Unlicense) — impose no extra obligations.
+Other dependencies — Windows App SDK / WinUI 3 (MIT, GPL-compatible), GTK4 (LGPL), yt-dlp (invoked as an external tool; Unlicense, and GPL-3.0-or-later as the `yt-dlp.exe` the Windows packages carry), and Deno (MIT; the JavaScript runtime yt-dlp uses for YouTube) — impose no extra obligations.
 
 ---
 

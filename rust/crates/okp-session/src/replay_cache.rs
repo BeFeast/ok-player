@@ -27,9 +27,10 @@ use okp_core::media_download::{
 use okp_core::playlist::PlaylistItem;
 use okp_core::replay_cache::{
     AcquiredReplay, MAX_REPLAY_CACHE_CAPACITY_BYTES, MIN_REPLAY_CACHE_CAPACITY_BYTES,
-    PinnedReplayCandidate, QuarantineVersion, ReplayCache, ReplayCacheLimitOption,
-    ReplayCacheStaging, ReplayCacheStats, ReplayIntegrityVerdict, VerifiedReplay, format_byte_size,
-    replay_cache_limit_options, replay_source_key, verify_pinned_candidate,
+    PinnedReplayCandidate, QuarantineVersion, ReplayCache, ReplayCacheClear,
+    ReplayCacheLimitOption, ReplayCacheStaging, ReplayCacheStats, ReplayIntegrityVerdict,
+    VerifiedReplay, format_byte_size, replay_cache_limit_options, replay_source_key,
+    verify_pinned_candidate,
 };
 use okp_core::replay_handoff::{
     CachedMediaMetadata, PlaybackDemand, ReplayDownloadScheduler, ScheduleAction,
@@ -1104,6 +1105,19 @@ impl SessionReplayCache {
     /// Remove all unpinned owned replay files and abandoned partials without
     /// touching pinned active files, a download in progress, or non-owned files.
     pub fn clear(&mut self) -> Result<String, String> {
+        self.clear_with(ReplayCache::clear_unpinned)
+    }
+
+    /// [`Self::clear`] when no film plays from the cache or is about to: background work
+    /// that still holds a file does not keep it in the cache.
+    pub(crate) fn clear_all(&mut self) -> Result<String, String> {
+        self.clear_with(ReplayCache::clear_all)
+    }
+
+    fn clear_with(
+        &mut self,
+        clear: impl Fn(&ReplayCache) -> std::io::Result<ReplayCacheClear>,
+    ) -> Result<String, String> {
         let had_resumable = self.resumable.take().is_some();
         self.ready_for_handoff = None;
         self.temporarily_rejected_versions.clear();
@@ -1119,7 +1133,7 @@ impl SessionReplayCache {
         let recovered = cache
             .recover_abandoned(cache_owner_alive)
             .map_err(|error| error.to_string())?;
-        let cleared = cache.clear_unpinned().map_err(|error| error.to_string())?;
+        let cleared = clear(cache).map_err(|error| error.to_string())?;
         let removed = cleared.removed + recovered + usize::from(had_resumable);
         let pinned = cleared.retained_pinned;
         let notice = match (removed, pinned) {
@@ -2329,12 +2343,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn clear_keeps_a_running_download() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().expect("cache dir");
         let slow = root.path().join("slow-yt-dlp");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 600\n").unwrap();
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&slow, "#!/bin/sh\nsleep 600\n");
         let mut cache = SessionReplayCache::new(
             Some(root.path().to_path_buf()),
             true,
@@ -2393,12 +2404,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn consecutive_items_whose_probe_fails_are_never_saved_and_report_a_sanitized_status() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::TempDir::new().unwrap();
         let log = root.path().join("runs.txt");
         let fake = root.path().join("fake-yt-dlp");
-        std::fs::write(
+        okp_test_fixtures::write_executable(
             &fake,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
@@ -2406,9 +2415,7 @@ mod tests {
                  exit 1\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut cache = SessionReplayCache::new(
             Some(root.path().to_path_buf()),
             true,
@@ -2539,7 +2546,6 @@ mod tests {
     #[test]
     fn yield_preserves_resumable_partial_resumes_with_continue_and_sets_ready_handoff() {
         use okp_core::replay_handoff::SchedulerConfig;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 
         let root = tempfile::tempdir().unwrap();
@@ -2582,8 +2588,7 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
             marker = marker.display(),
             wav_path = wav_path.display(),
         );
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&fake, script);
 
         let mut cache = cache_with(root.path(), Some(fake.to_str().unwrap()));
         cache.scheduler = ReplayDownloadScheduler::with_config(SchedulerConfig {
@@ -2705,7 +2710,6 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
     #[test]
     fn transient_failure_retries_bounded_and_cleans_staging_and_disarm_blocks_promotion() {
         use okp_core::replay_handoff::SchedulerConfig;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 
         let root = tempfile::tempdir().unwrap();
@@ -2731,8 +2735,7 @@ exit 1
 "#,
             runs_log = runs_log.display()
         );
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&fake, script);
 
         let mut cache = cache_with(root.path(), Some(fake.to_str().unwrap()));
         cache.scheduler = ReplayDownloadScheduler::with_config(SchedulerConfig {
@@ -2780,7 +2783,6 @@ exit 1
     #[cfg(unix)]
     #[test]
     fn v3_red_cancel_download_after_completed_enqueue_never_promotes() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 
         let root = tempfile::tempdir().unwrap();
@@ -2807,8 +2809,7 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
 "#,
             seed = seed_file.display()
         );
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&fake, script);
 
         let mut cache = cache_with(root.path(), Some(fake.to_str().unwrap()));
         let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
