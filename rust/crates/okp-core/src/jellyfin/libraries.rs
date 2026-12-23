@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const MAX_FOLDERS: usize = 65_536;
+/// Shows one search offers from one library.
+const MAX_SERIES: usize = 20;
 
 #[derive(Clone, Copy)]
 struct Folder {
@@ -71,6 +73,17 @@ pub(super) struct Page {
     music: bool,
     #[serde(default)]
     sort: Option<Sort>,
+}
+
+/// The visible roots as entries, in server order.
+pub(super) fn root_entries(visibility: &Visibility) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    visibility
+        .roots()
+        .iter()
+        .filter(|row| id(row).is_some_and(|root| seen.insert(root)))
+        .filter_map(|row| entry(row, true))
+        .collect()
 }
 
 fn id(row: &Value) -> Option<Uuid> {
@@ -225,6 +238,84 @@ impl Libraries {
             roots.push(node);
         }
         Value::Array(roots)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.folders.is_empty()
+    }
+
+    /// A page request for a phone, which repeats a page after a lost reply and
+    /// can share a folder with another phone. It always uses one order per
+    /// folder, so any offset continues the same list. Only an issued folder
+    /// gets one.
+    pub(super) fn continue_at(&mut self, root: Uuid, parent: Uuid, offset: u32) -> Option<Page> {
+        let folder = self.folders.get_mut(&(root, parent))?;
+        let sort = (!folder.ordered).then_some(Sort::Title);
+        folder.next = Some((offset, false, sort));
+        Some(Page {
+            root,
+            parent,
+            offset,
+            music: false,
+            sort,
+        })
+    }
+
+    /// Shows of one issued library whose name matches, each with a grant to
+    /// open it. Under a policy only a show proven to be in that library counts.
+    pub(super) fn find_series(
+        &mut self,
+        server: &Server,
+        visibility: &Visibility,
+        root: Uuid,
+        name: &str,
+    ) -> Result<Vec<Value>, Failure> {
+        let scope = *self
+            .folders
+            .get(&(root, root))
+            .ok_or(Failure::InvalidRequest)?;
+        let parent = root.simple().to_string();
+        let limit = MAX_SERIES.to_string();
+        let reply = server.get(
+            "/Items",
+            &[
+                ("parentId", parent.as_str()),
+                ("recursive", "true"),
+                ("includeItemTypes", "Series"),
+                ("searchTerm", name),
+                ("limit", limit.as_str()),
+                ("enableUserData", "false"),
+                ("fields", "Tags,CustomRating,ParentId"),
+            ],
+        )?;
+        let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+        let rows = &rows[..rows.len().min(MAX_SERIES)];
+        visibility.prepare(server, rows)?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (Some(series), Some(mut node)) = (id(row), entry(row, true)) else {
+                continue;
+            };
+            if row["Type"] != "Series"
+                || self.folders.contains_key(&(series, series))
+                || !visibility.permits(row)
+                || (visibility.restricted() && visibility.proven_root(series) != Some(root))
+            {
+                continue;
+            }
+            if self.folders.len() >= MAX_FOLDERS {
+                return Err(Failure::InvalidReply);
+            }
+            super::posters::project_artwork(row, &mut node);
+            self.folders.entry((root, series)).or_insert(Folder {
+                virtual_parent: scope.virtual_parent || virtual_folder(row),
+                music: false,
+                ordered: true,
+                next: None,
+            });
+            found.push(node);
+        }
+        Ok(found)
     }
 
     pub(super) fn children(

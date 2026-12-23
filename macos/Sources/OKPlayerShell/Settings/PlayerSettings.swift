@@ -8,6 +8,7 @@ final class PlayerSettings {
     /// Settings → Integration → YouTube: the player's own YouTube sign-in (#1117).
     var youTubeAccount: YouTubeAccountModel?
     var jellyfinLibrary: JellyfinLibrary?
+    var remoteControl: RemoteControl?
     private var theme: AppearanceTheme = .auto
     private let appearanceDefaults: UserDefaults
     private(set) var privateSession = false
@@ -218,6 +219,7 @@ final class PlayerSettings {
             made.updates = updates
             made.youTubeAccount = youTubeAccount
             made.jellyfinLibrary = jellyfinLibrary
+            made.remoteControl = remoteControl
             updates.changed = { [weak made] in made?.refreshUpdates() }
             made.search = { [weak self] text in
                 guard case .settingsSearch(let hits)? = self?.client?.query(.settingsSearch(text: text)) else { return [] }

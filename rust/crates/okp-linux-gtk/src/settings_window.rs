@@ -124,6 +124,10 @@ impl SettingsPageBuilder {
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),
                 ));
+                page.append(&crate::remote_control::settings_section(
+                    &self.state,
+                    &self.status_toast,
+                ));
                 page.append(&settings_jellyfin_section(
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),

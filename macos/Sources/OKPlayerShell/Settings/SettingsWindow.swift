@@ -46,6 +46,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var youTubeAccountPane: YouTubeAccountPane?
     var jellyfinLibrary: JellyfinLibrary?
     private(set) var jellyfinPane: JellyfinSettingsPane?
+    var remoteControl: RemoteControl?
+    private(set) var remotePane: RemoteSettingsPane?
     private(set) var replayCacheView: ReplayCacheView = .empty
     private(set) var replayCachePane: ReplayCacheSettingsPane?
     private(set) var karaokeServiceView: KaraokeServiceSnapshot = .empty
@@ -243,6 +245,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         videoPane = nil
         integrationPane = nil
         jellyfinPane = nil
+        remotePane = nil
         replayCachePane = nil
         karaokeServicePane = nil
         resultButtons = hits.map { hit in
@@ -271,11 +274,13 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     }
 
     @objc private func openPage(_ sender: SettingsRailButton) {
-        let showJellyfin = sender.page == .integration && sender.title.hasPrefix("Jellyfin · ")
+        let label = sender.page == .integration ? sender.title : ""
         navigate(to: sender.page)
-        if showJellyfin, let jellyfinPane {
+        let card: NSView? = label.hasPrefix("Jellyfin · ") ? jellyfinPane
+            : label.hasPrefix("Remote control · ") ? remotePane : nil
+        if let card {
             contentView?.layoutSubtreeIfNeeded()
-            sectionsButton.reveal(jellyfinPane)
+            sectionsButton.reveal(card)
         }
     }
 
@@ -306,6 +311,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         videoPane = nil
         integrationPane = nil
         jellyfinPane = nil
+        remotePane = nil
         replayCachePane = nil
         karaokeServicePane = nil
         if destination.available && selectedPage == .appearance {
@@ -394,6 +400,11 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
                 let youTubePane = YouTubeAccountPane(model: youTubeAccount)
                 youTubeAccountPane = youTubePane
                 sections.append(("YouTube", youTubePane))
+            }
+            if let remoteControl {
+                let card = RemoteSettingsPane(remote: remoteControl)
+                remotePane = card
+                sections.append(("Remote Control", card))
             }
             sections += [("Replay Cache", replayPane), ("Karaoke", karaokePane), ("Privacy", integrationCard())]
             content.setRows(sections.map { $0.1 })
