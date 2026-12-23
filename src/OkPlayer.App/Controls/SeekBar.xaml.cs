@@ -157,7 +157,6 @@ public sealed partial class SeekBar : UserControl
     }
 
     private static readonly Color TickColor = Color.FromArgb(0x8C, 0xFF, 0xFF, 0xFF);   // rgba(255,255,255,.55)
-    private static readonly Color CurrentTickColor = AccentManager.ToColor(AccentPalette.Brand.OverVideo); // over-video accent
 
     private void RenderTicks()
     {
@@ -175,7 +174,7 @@ public sealed partial class SeekBar : UserControl
                 Width = 2,
                 Height = 9,
                 CornerRadius = new CornerRadius(1),
-                Background = new SolidColorBrush(i == CurrentChapter ? CurrentTickColor : TickColor),
+                Background = i == CurrentChapter ? AccentManager.OverVideoAccentBrush : new SolidColorBrush(TickColor),
             };
             Canvas.SetLeft(tick, frac * width - 1);
             TickCanvas.Children.Add(tick);

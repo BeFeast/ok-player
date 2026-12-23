@@ -12,9 +12,10 @@
         <media:MicaBackdrop Kind="Base" />
     </Window.SystemBackdrop>
 
-    <!-- Root: no opaque Background, so the MicaBackdrop shows through the inter-card base (the rail and every
-         card paint their own surfaces). MicaBackdrop supplies its own solid fallback when transparency is off. -->
-    <Grid>
+    <!-- Root: the tint is transparent in the BeFeast palette, so the MicaBackdrop shows through the inter-card base
+         (the rail and every card paint their own surfaces); the other palettes paint their canvas here.
+         MicaBackdrop supplies its own solid fallback when transparency is off. -->
+    <Grid Background="{ThemeResource OkWindowTintBrush}">
 
         <Grid.Resources>
             <ResourceDictionary>
@@ -201,22 +202,72 @@
                         <!-- THEME -->
                         <TextBlock Text="THEME" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,10" />
-                        <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3"
-                                Width="240" HorizontalAlignment="Left">
-                            <Grid ColumnDefinitions="*,*,*">
-                                <Button x:Name="ThemeLightBtn" Grid.Column="0" Content="Light" Click="OnThemeLight"
-                                        HorizontalAlignment="Stretch" CornerRadius="6" Padding="0,5" FontSize="12.5"
-                                        Background="Transparent" BorderThickness="0" />
-                                <Button x:Name="ThemeDarkBtn" Grid.Column="1" Content="Dark" Click="OnThemeDark"
-                                        HorizontalAlignment="Stretch" CornerRadius="6" Padding="0,5" FontSize="12.5"
-                                        Background="Transparent" BorderThickness="0" />
-                                <Button x:Name="ThemeAutoBtn" Grid.Column="2" Content="Auto" Click="OnThemeAuto"
-                                        HorizontalAlignment="Stretch" CornerRadius="6" Padding="0,5" FontSize="12.5"
-                                        Background="Transparent" BorderThickness="0" />
-                            </Grid>
-                        </Border>
-                        <TextBlock Text="Auto follows the system &#x2014; dark renders most evenings." FontSize="11.5"
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="PaletteBeFeastBtn" Click="OnPaletteBeFeast" CornerRadius="8"
+                                    Padding="4,8" Width="86" Background="Transparent" BorderThickness="1"
+                                    AutomationProperties.Name="BeFeast theme">
+                                <StackPanel Spacing="6">
+                                    <Border x:Name="PaletteBeFeastSwatch" Width="56" Height="32" CornerRadius="6" BorderThickness="1" />
+                                    <TextBlock Text="BeFeast" FontSize="12" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="PaletteRivieraBtn" Click="OnPaletteRiviera" CornerRadius="8"
+                                    Padding="4,8" Width="86" Background="Transparent" BorderThickness="1"
+                                    AutomationProperties.Name="Riviera theme">
+                                <StackPanel Spacing="6">
+                                    <Border x:Name="PaletteRivieraSwatch" Width="56" Height="32" CornerRadius="6" BorderThickness="1" />
+                                    <TextBlock Text="Riviera" FontSize="12" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="PaletteAzureBtn" Click="OnPaletteAzure" CornerRadius="8"
+                                    Padding="4,8" Width="86" Background="Transparent" BorderThickness="1"
+                                    AutomationProperties.Name="Azure Light theme">
+                                <StackPanel Spacing="6">
+                                    <Border x:Name="PaletteAzureSwatch" Width="56" Height="32" CornerRadius="6" BorderThickness="1" />
+                                    <TextBlock Text="Azure Light" FontSize="12" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="PaletteScopeBtn" Click="OnPaletteScope" CornerRadius="8"
+                                    Padding="4,8" Width="86" Background="Transparent" BorderThickness="1"
+                                    AutomationProperties.Name="Scope theme">
+                                <StackPanel Spacing="6">
+                                    <Border x:Name="PaletteScopeSwatch" Width="56" Height="32" CornerRadius="6" BorderThickness="1" />
+                                    <TextBlock Text="Scope" FontSize="12" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="PaletteAutoBtn" Click="OnPaletteAuto" CornerRadius="8"
+                                    Padding="4,8" Width="86" Background="Transparent" BorderThickness="1"
+                                    AutomationProperties.Name="Auto theme">
+                                <StackPanel Spacing="6">
+                                    <Border x:Name="PaletteAutoSwatch" Width="56" Height="32" CornerRadius="6" BorderThickness="1" />
+                                    <TextBlock Text="Auto" FontSize="12" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                        <TextBlock x:Name="PaletteDetail" FontSize="11.5" TextWrapping="Wrap"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
+
+                        <!-- LIGHT / DARK (BeFeast only) -->
+                        <StackPanel x:Name="ModeSection">
+                            <TextBlock Text="LIGHT OR DARK" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
+                                       Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,24,0,10" />
+                            <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3"
+                                    Width="240" HorizontalAlignment="Left">
+                                <Grid ColumnDefinitions="*,*,*">
+                                    <Button x:Name="ThemeLightBtn" Grid.Column="0" Content="Light" Click="OnThemeLight"
+                                            HorizontalAlignment="Stretch" CornerRadius="6" Padding="0,5" FontSize="12.5"
+                                            Background="Transparent" BorderThickness="0" />
+                                    <Button x:Name="ThemeDarkBtn" Grid.Column="1" Content="Dark" Click="OnThemeDark"
+                                            HorizontalAlignment="Stretch" CornerRadius="6" Padding="0,5" FontSize="12.5"
+                                            Background="Transparent" BorderThickness="0" />
+                                    <Button x:Name="ThemeAutoBtn" Grid.Column="2" Content="System" Click="OnThemeAuto"
+                                            HorizontalAlignment="Stretch" CornerRadius="6" Padding="0,5" FontSize="12.5"
+                                            Background="Transparent" BorderThickness="0" />
+                                </Grid>
+                            </Border>
+                            <TextBlock Text="System follows the Windows light or dark mode." FontSize="11.5"
+                                       Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
+                        </StackPanel>
 
                         <!-- ACCENT -->
                         <TextBlock Text="ACCENT" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
@@ -233,7 +284,7 @@
                                     Background="Transparent" BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
                                 <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                     <Border x:Name="BrandAccentSwatch" Width="18" Height="18" CornerRadius="5" />
-                                    <TextBlock Text="OK Player blue" FontSize="12.5" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="BrandAccentText" Text="OK Player blue" FontSize="12.5" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>

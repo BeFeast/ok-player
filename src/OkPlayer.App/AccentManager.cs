@@ -7,10 +7,10 @@ using Windows.UI.ViewManagement;
 
 namespace OkPlayer.App;
 
-/// <summary>Applies the app palette and the chosen accent to the design-system brushes at runtime. The
-/// surface/text family always comes from <see cref="BrandPalette"/> (the embedded <c>brand/palette.json</c>).
+/// <summary>Applies the chosen palette and accent to the design-system brushes at runtime. The surface/text
+/// family comes from the palette picked in Settings (<see cref="AppearancePalettes"/>).
 /// When <c>AccentSource == "System"</c> the accent follows the Windows personalization accent (and
-/// live-updates when the user changes it); otherwise it is <see cref="AccentPalette.Brand"/>. Works by mutating the shared
+/// live-updates when the user changes it); otherwise it is the palette's own. Works by mutating the shared
 /// <see cref="SolidColorBrush"/> instances in place — the <c>Ok*</c> accent brushes live in
 /// <c>ThemeDictionaries</c>, so changing each instance's <c>.Color</c> propagates to every
 /// <c>{ThemeResource}</c> consumer without rebinding. The colour derivation is the pure, unit-tested
@@ -26,30 +26,61 @@ internal static class AccentManager
     public static void Initialize()
     {
         _dispatcher = DispatcherQueue.GetForCurrentThread();
-        ApplyBrandSurfaces();
-        // The OS accent can change while we run (Settings → Personalization). This fires off-thread.
+        // The OS accent and light/dark mode can change while we run (Settings → Personalization). This fires off-thread.
         _ui.ColorValuesChanged += OnSystemColorsChanged;
         Apply();
     }
 
-    /// <summary>The non-accent themed brushes (surfaces, text, strokes, error). They do not depend on the
-    /// accent source, so they are set once.</summary>
-    private static void ApplyBrandSurfaces()
+    /// <summary>The appearance the current settings resolve to, with Windows' own light/dark mode.</summary>
+    public static ResolvedAppearance Appearance
+        => AppearancePalettes.Resolve(App.Settings.Current, _ui.GetColorValue(UIColorType.Background).R < 0x80);
+
+    /// <summary>The current palette's own accent, whatever the accent source is.</summary>
+    public static AccentPalette PaletteAccent => AppearancePalettes.Accent(Appearance);
+
+    /// <summary>The <see cref="ElementTheme"/> a window root must request: the active palette's side, or
+    /// Default while the appearance follows Windows.</summary>
+    public static ElementTheme RequestedTheme
     {
-        foreach (var (key, color) in BrandPalette.Default.ThemedBrushes(dark: false))
+        get
+        {
+            var appearance = Appearance;
+            if (appearance.FollowsSystem)
+                return ElementTheme.Default;
+            return AppearancePalettes.IsDark(appearance.Active) ? ElementTheme.Dark : ElementTheme.Light;
+        }
+    }
+
+    /// <summary>The non-accent brushes: surfaces, text, strokes, error, the window canvas and the control
+    /// bar's glass.</summary>
+    private static void ApplySurfaces(ResolvedAppearance appearance)
+    {
+        BrandPalette pair = AppearancePalettes.Pair(appearance);
+        foreach (var (key, color) in pair.ThemedBrushes(dark: false))
             if (FindThemed(key, "Light") is { } b) b.Color = ToColor(color);
-        foreach (var (key, color) in BrandPalette.Default.ThemedBrushes(dark: true))
+        foreach (var (key, color) in pair.ThemedBrushes(dark: true))
             if (FindThemed(key, "Dark") is { } b) b.Color = ToColor(color);
+        SetThemed("OkWindowTintBrush",
+            AppearancePalettes.WindowTint(appearance.Light), AppearancePalettes.WindowTint(appearance.Dark));
+
+        AccentRgb glass = AppearancePalettes.OscGlass(appearance.Active);
+        SetFlat("OkOscFillBrush", glass.WithAlpha(0xC8));
+        SetFlat("OkOscCapsuleBrush", glass.WithAlpha(0xE6));
+        SetFlat("OkOscBorderBrush", AppearancePalettes.OscBorder(appearance.Active));
     }
 
     private static void OnSystemColorsChanged(UISettings sender, object args)
-        => _dispatcher?.TryEnqueue(() => { if (App.Settings.Current.AccentSource == "System") Apply(); });
+        => _dispatcher?.TryEnqueue(Apply);
 
-    /// <summary>Push the accent for the current <c>AccentSource</c> into the brush instances. Idempotent;
-    /// safe to call on every <c>Settings.Changed</c>.</summary>
+    /// <summary>Push the current palette and accent into the brush instances. Idempotent; safe to call on
+    /// every <c>Settings.Changed</c>.</summary>
     public static void Apply()
     {
-        AccentPalette p = App.Settings.Current.AccentSource == "System" ? FromSystem() : AccentPalette.Brand;
+        ResolvedAppearance appearance = Appearance;
+        ApplySurfaces(appearance);
+        AccentPalette p = App.Settings.Current.AccentSource == "System"
+            ? FromSystem()
+            : AppearancePalettes.Accent(appearance);
 
         SetThemed("OkAccentBrush", p.AccentLight, p.AccentDark);
         SetThemed("OkAccentTextBrush", p.TextLight, p.TextDark);
@@ -91,6 +122,15 @@ internal static class AccentManager
     internal static Color ToColor(AccentRgb c) => Color.FromArgb(c.A, c.R, c.G, c.B);
 
     // ---- brush lookup (the Ok* accent brushes live in ThemeDictionaries; over-video ones are flat) ----
+
+    /// <summary>The live over-video accent brush, for visuals built in code: it recolours with the palette.</summary>
+    internal static Brush OverVideoAccentBrush
+        => FindFlat(Application.Current.Resources, "OkOverVideoAccentBrush")
+            ?? new SolidColorBrush(ToColor(PaletteAccent.OverVideo));
+
+    /// <summary>The live themed <c>Ok*</c> brush for <paramref name="theme"/>, or null for any other key.</summary>
+    internal static Brush? ThemedBrush(string key, ElementTheme theme)
+        => FindThemed(key, theme == ElementTheme.Dark ? "Dark" : "Light");
 
     private static SolidColorBrush? FindThemed(string key, string themeKey)
     {

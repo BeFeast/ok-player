@@ -12,7 +12,12 @@ namespace OkPlayer.App.Services;
 public sealed class AppSettings
 {
     // Appearance (design band 9 — fully rendered)
-    public string Theme { get; set; } = "Auto";        // "Light" | "Dark" | "Auto"
+    public string Theme { get; set; } = "Auto";        // "Light" | "Dark" | "Auto": the side of the BeFeast palette
+    // Palette choice and the sides Auto remembers (see AppearancePalettes). Null until the user picks one, which
+    // reads as BeFeast, so settings files from before palettes keep their look.
+    public string? Palette { get; set; }               // "BeFeast" | "Riviera" | "AzureLight" | "Scope" | "Auto"
+    public string? LightPalette { get; set; }          // "BeFeast" | "Riviera" | "AzureLight"
+    public string? DarkPalette { get; set; }           // "BeFeast" | "Scope"
     public string AccentSource { get; set; } = BrandAccentSource; // "System" | BrandAccentSource
 
     /// <summary>The stored <see cref="AccentSource"/> value for the app's own palette. The id predates the
@@ -242,6 +247,9 @@ public sealed class SettingsService
         settings.SubtitlePosition = ReadInt(subtitles, "position") ?? settings.SubtitlePosition;
         settings.SubtitleStyle = ReadString(subtitles, "style") ?? settings.SubtitleStyle;
         settings.Theme = ReadString(appearance, "theme") ?? settings.Theme;
+        settings.Palette = ReadString(appearance, "palette");
+        settings.LightPalette = ReadString(appearance, "light_palette");
+        settings.DarkPalette = ReadString(appearance, "dark_palette");
         settings.AccentSource = ReadString(appearance, "accent_source") ?? settings.AccentSource;
         settings.AutoCheckUpdates = ReadBool(updates, "auto_check") ?? settings.AutoCheckUpdates;
         settings.Keybindings = ReadString(advanced, "keybindings") ?? "";
@@ -284,6 +292,9 @@ public sealed class SettingsService
         subtitles["position"] = settings.SubtitlePosition;
         subtitles["style"] = settings.SubtitleStyle;
         appearance["theme"] = settings.Theme;
+        SetOptional(appearance, "palette", settings.Palette);
+        SetOptional(appearance, "light_palette", settings.LightPalette);
+        SetOptional(appearance, "dark_palette", settings.DarkPalette);
         appearance["accent_source"] = settings.AccentSource;
         updates["auto_check"] = settings.AutoCheckUpdates;
         updates["channel"] = ReadString(updates, "channel") == "candidate" ? "candidate" : "public";

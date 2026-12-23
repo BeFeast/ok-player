@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Semantic brushes, themed via ThemeDictionaries (Light / Dark / HighContrast).
      Consume with {ThemeResource ...} so Light/Auto swaps automatically.
-     Light/Dark brushes declared without a Color take it from brand/palette.json at startup, before the first
-     window exists (AccentManager.Initialize: BrandPalette.ThemedBrushes for surfaces/text/strokes/error,
-     AccentPalette for the accent brushes). HighContrast stays on the Windows system colours.
+     Light/Dark brushes declared without a Color take it from the chosen palette, before the first window exists
+     and again on every change (AccentManager.Apply: BrandPalette.ThemedBrushes for surfaces/text/strokes/error,
+     AppearancePalettes.WindowTint for the canvas over Mica, AccentPalette for the accent brushes). HighContrast stays on the Windows system colours.
      NOTE: brushes used OVER the video plane (OSC, toasts, seekbar) live in ScrimBrushes.xaml
      and are theme-invariant. Panels/popovers that slide over video ARE themed (they are >90%
      opaque, so the missing live-blur is imperceptible). -->
@@ -20,6 +20,7 @@
             <SolidColorBrush x:Key="OkSurfaceLayer1Brush" />
             <SolidColorBrush x:Key="OkSurfaceCardBrush" />
             <SolidColorBrush x:Key="OkSettingsWindowBrush" />
+            <SolidColorBrush x:Key="OkWindowTintBrush" />
             <!-- Panels / popovers that float over video (near-opaque) -->
             <SolidColorBrush x:Key="OkPanelOverVideoBrush" />
             <SolidColorBrush x:Key="OkPopoverBrush" />
@@ -53,6 +54,7 @@
             <SolidColorBrush x:Key="OkSurfaceLayer1Brush" />
             <SolidColorBrush x:Key="OkSurfaceCardBrush" />
             <SolidColorBrush x:Key="OkSettingsWindowBrush" />
+            <SolidColorBrush x:Key="OkWindowTintBrush" />
             <SolidColorBrush x:Key="OkPanelOverVideoBrush" />
             <SolidColorBrush x:Key="OkPopoverBrush" />
             <SolidColorBrush x:Key="OkTextPrimaryBrush" />
@@ -80,6 +82,7 @@
             <SolidColorBrush x:Key="OkSurfaceLayer1Brush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="OkSurfaceCardBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="OkSettingsWindowBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="OkWindowTintBrush" Color="Transparent" />
             <SolidColorBrush x:Key="OkPanelOverVideoBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="OkPopoverBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="OkTextPrimaryBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
