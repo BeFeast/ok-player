@@ -73,26 +73,25 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 14px;
         }
 
-        /* Hyprland reports every toplevel as tiled, floating ones included, and
-           may draw no border of its own. A window opened over the player keeps
-           its line there, square because the desktop owns the corners. */
-        window.okp-companion-window.tiled:not(.maximized):not(.fullscreen) .okp-window-outline {
-            border-radius: 0;
+        /* Hyprland reports every window as maximized with tiled edges, floating
+           ones included, and may draw no border of its own. A window opened over
+           the player shares its colours, so it keeps a line there. The corners
+           stay square because the desktop owns them. */
+        window.okp-companion-window.tiled-top:not(.fullscreen) .okp-window-outline {
             box-shadow: inset 0 0 0 1px alpha(@okp_light_text, 0.45);
         }
 
-        window.okp-companion-window.is-dark.tiled:not(.maximized):not(.fullscreen) .okp-window-outline {
+        window.okp-companion-window.is-dark.tiled-top:not(.fullscreen) .okp-window-outline {
             box-shadow: inset 0 0 0 1px alpha(@okp_dark_text, 0.45);
         }
 
-        window.okp-command-dialog.tiled:not(.maximized):not(.fullscreen),
-        window.okp-native-title.csd.tiled:not(.maximized):not(.fullscreen) {
+        window.okp-command-dialog.tiled-top:not(.fullscreen),
+        window.okp-native-title.csd.tiled-top:not(.fullscreen) {
             border: 1px solid alpha(@okp_light_text, 0.45);
-            border-radius: 0;
         }
 
-        window.okp-command-dialog.is-dark.tiled:not(.maximized):not(.fullscreen),
-        window.okp-native-title.csd.is-dark.tiled:not(.maximized):not(.fullscreen) {
+        window.okp-command-dialog.is-dark.tiled-top:not(.fullscreen),
+        window.okp-native-title.csd.is-dark.tiled-top:not(.fullscreen) {
             border-color: alpha(@okp_dark_text, 0.45);
         }
 
