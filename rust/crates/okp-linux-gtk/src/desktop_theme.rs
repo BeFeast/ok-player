@@ -52,8 +52,8 @@ pub(crate) fn on_change(listener: impl Fn() -> glib::ControlFlow + 'static) {
     });
 }
 
-/// Watches the directory that holds `theme/`: a switch replaces `theme/` itself, so a
-/// monitor on the colour file would keep watching a deleted one.
+/// Watches the directory that holds `theme/` and `theme.name`: a switch replaces the first
+/// and rewrites the second, so both are seen from there.
 fn watch(dir: &Path, changed: fn()) -> Option<gio::FileMonitor> {
     if !dir.is_dir() {
         return None;
