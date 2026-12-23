@@ -148,3 +148,130 @@ impl CoverFile {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+
+    fn playing(url: &str) -> (tempfile::TempDir, Rc<RefCell<PlayerState>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut video = okp_core::youtube_access::YoutubeVideo::from_page(PAGE, None, None)
+            .expect("a public page");
+        video.details.channel = Some(" The Channel ".to_owned());
+        let state = PlayerState {
+            history: history::HistoryStore::open_test(dir.path().join("history.json")),
+            current_url: Some(url.to_owned()),
+            resolved_url_title: Some("The Title".to_owned()),
+            resolved_youtube: (url == PAGE).then_some(video),
+            ..PlayerState::default()
+        };
+        (dir, Rc::new(RefCell::new(state)))
+    }
+
+    fn published(state: &Rc<RefCell<PlayerState>>) -> HashMap<String, OwnedValue> {
+        mpris_metadata(&mpris_snapshot_from_state(&state.borrow(), None))
+    }
+
+    fn string(metadata: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+        metadata
+            .get(key)
+            .map(|value| String::try_from(value.clone()).expect("a string"))
+    }
+
+    #[test]
+    fn a_youtube_video_is_published_by_title_channel_and_picture() {
+        let (dir, state) = playing(PAGE);
+        let poster = dir.path().join("poster.jpg");
+        refresh(&state, true, None, poster.to_str());
+        // The user's own cache may hold a picture of this page; the test's one is the fallback.
+        state.borrow_mut().now_playing.details.art_url = Some(local_file_uri(&poster));
+
+        let metadata = published(&state);
+
+        assert_eq!(string(&metadata, "xesam:title").unwrap(), "The Title");
+        assert_eq!(string(&metadata, "xesam:url").unwrap(), PAGE);
+        assert_eq!(
+            string(&metadata, "mpris:artUrl"),
+            Some(local_file_uri(&poster))
+        );
+        let artists = metadata.get("xesam:artist").expect("an artist").clone();
+        assert_eq!(
+            Vec::<String>::try_from(artists).expect("MPRIS wants a list"),
+            ["The Channel"]
+        );
+    }
+
+    #[test]
+    fn a_library_song_is_published_with_its_album_and_without_its_private_address() {
+        let (_dir, state) = playing("okpjellyfin://fixture/Music.audio");
+        let song = MusicChip {
+            title: "Song".into(),
+            artist: "Performer".into(),
+            album: "Album".into(),
+            position: 0.0,
+            duration: 60.0,
+            paused: false,
+            texture: None,
+            key: "remote:fixture".into(),
+        };
+        refresh(&state, true, Some(&song), None);
+
+        let snapshot = mpris_snapshot_from_state(&state.borrow(), None);
+
+        assert_eq!(snapshot.artist.as_deref(), Some("Performer"));
+        assert_eq!(snapshot.album.as_deref(), Some("Album"));
+        assert_eq!(snapshot.uri, None);
+        assert!(snapshot.tracklist.iter().all(|track| track.uri.is_none()));
+        assert_eq!(
+            string(&mpris_metadata(&snapshot), "xesam:album").as_deref(),
+            Some("Album")
+        );
+    }
+
+    #[test]
+    fn a_private_session_names_nothing_even_when_it_starts_mid_video() {
+        let (_dir, state) = playing(PAGE);
+        refresh(&state, true, None, None);
+        state.borrow_mut().private_session = true;
+
+        // Before the next refresh too: the snapshot itself must not use the earlier details.
+        for _ in 0..2 {
+            let snapshot = mpris_snapshot_from_state(&state.borrow(), None);
+            assert!(snapshot.has_media);
+            assert_eq!(snapshot.title, "OK Player");
+            assert_eq!((snapshot.artist, snapshot.album), (None, None));
+            assert_eq!(snapshot.uri, None);
+            assert_eq!(snapshot.art_url, mpris_app_icon_art_url());
+            assert!(snapshot.tracklist.is_empty());
+            refresh(&state, true, None, None);
+        }
+        assert_eq!(state.borrow().now_playing.details, Details::default());
+    }
+
+    #[test]
+    fn a_resume_jump_is_announced_when_title_and_duration_arrive_with_it() {
+        let loading = MprisSnapshot {
+            has_media: true,
+            source_generation: 3,
+            title: PAGE.to_owned(),
+            ..MprisSnapshot::default()
+        };
+        let resumed = MprisSnapshot {
+            position_us: 1_973_000_000,
+            duration_us: Some(5_130_000_000),
+            title: "The Title".to_owned(),
+            ..loading.clone()
+        };
+        assert_eq!(
+            mpris_seeked_position(&loading, &resumed),
+            Some(1_973_000_000)
+        );
+        let other_source = MprisSnapshot {
+            source_generation: 4,
+            ..resumed
+        };
+        assert_eq!(mpris_seeked_position(&loading, &other_source), None);
+    }
+}

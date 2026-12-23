@@ -3699,6 +3699,19 @@ fn visibility_request(show_adult: bool, private: bool) -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_video_is_credited_to_its_series_or_its_year() {
+        let episode = json!({"series":"Space","season":1,"episode":3,"year":2026});
+        assert_eq!(video_credit(&episode).as_deref(), Some("Space · S1 E3"));
+        let special = json!({"series":"Space","year":2026});
+        assert_eq!(video_credit(&special).as_deref(), Some("Space"));
+        assert_eq!(
+            video_credit(&json!({"series":null,"year":1968})).as_deref(),
+            Some("1968")
+        );
+        assert_eq!(video_credit(&json!({"title":"Clip"})), None);
+    }
+
     fn film(id: &str, artwork: bool) -> Value {
         json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
     }
