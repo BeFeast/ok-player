@@ -52,6 +52,9 @@ public static class MediaFormats
     /// video plane to show for it. Subset of <see cref="IsMedia"/>.</summary>
     public static bool IsAudio(string path) => AudioSet.Contains(Path.GetExtension(path));
 
+    /// <summary>True for the audiobook container, <c>.m4b</c> (case-insensitive).</summary>
+    public static bool IsAudiobook(string path) => ".m4b".Equals(Path.GetExtension(path), StringComparison.OrdinalIgnoreCase);
+
     /// <summary>True if the path's extension is an external subtitle file (case-insensitive).</summary>
     public static bool IsSubtitle(string path) => SubSet.Contains(Path.GetExtension(path));
 

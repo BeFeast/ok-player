@@ -222,6 +222,9 @@
                 <MenuFlyoutItem x:Name="OpenFileLocationItem" Text="Open file location" Click="OnOpenFileLocationClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE838;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8D6;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem x:Name="SendToScribeItem" Text="Send to Scribe&#x2026;" Click="OnSendToScribeClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F2;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -864,6 +867,7 @@
                                 <MenuFlyoutItem Text="Screenshot with subtitles" Click="OnScreenshotWithSubsClick" />
                                 <MenuFlyoutItem Text="Copy frame to clipboard" Click="OnCopyFrameClick" />
                                 <MenuFlyoutSeparator />
+                                <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M" />
                                 <MenuFlyoutItem Text="Playlist / Queue" IsEnabled="False" />
                                 <MenuFlyoutItem Text="In Focus" Click="OnInFocusClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}"
                                                 KeyboardAcceleratorTextOverride="Ctrl+Shift+J" />

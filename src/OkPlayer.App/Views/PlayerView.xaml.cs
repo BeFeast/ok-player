@@ -228,6 +228,7 @@ public sealed partial class PlayerView : UserControl
         PanelHideSb.Completed += (_, _) => ChaptersPanel.Visibility = Visibility.Collapsed;
         // Handle keys on the UserControl itself (a Control holds focus reliably, unlike a Grid).
         KeyDown += OnRootKeyDown;
+        KeyDown += OnMusicKeyDown; // after the bindings of the user, which may claim the same keys
         Loaded += OnLoaded;
     }
 
@@ -259,6 +260,7 @@ public sealed partial class PlayerView : UserControl
         CloseJellyfin(); // after the engine, which may still read from it
         _mediaInfoWindow?.Close();
         _scribeWindow?.Shutdown();
+        CloseMusicLibrary();
         _lyricsCts?.Cancel();
         _lyricsCts?.Dispose();
         _lyricsCts = null;
