@@ -99,7 +99,7 @@ final class BrowserShortcutTests: XCTestCase {
     }
 
     @MainActor
-    func testMountedHomeFitsThreeShortcutsOrTheReturnActionAndAlwaysReachesLibraries() throws {
+    func testMountedHomeFitsTheDestinationsAndTheReturnAction() throws {
         _ = NSApplication.shared
         roots = try [folder("films", "A very long server name for a movie collection", "movies"),
                      folder("records", "Studio recordings and live performances", "music"),
@@ -111,7 +111,7 @@ final class BrowserShortcutTests: XCTestCase {
             .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 }
         let host = NSHostingView(rootView: bar)
         host.sizingOptions = []
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 40),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: BrowserToolbar.height),
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
@@ -126,7 +126,7 @@ final class BrowserShortcutTests: XCTestCase {
         }
         func check(_ ids: [String]) throws {
             settle()
-            let frames = try (["source"] + ids + ["actions"]).map { id in
+            let frames = try (ids + ["actions"]).map { id in
                 try XCTUnwrap(controls["browser." + id]?.frame, id)
             }
             for frame in frames {
@@ -136,18 +136,18 @@ final class BrowserShortcutTests: XCTestCase {
             for (left, right) in zip(frames, frames.dropFirst()) {
                 XCTAssertLessThanOrEqual(left.maxX, right.minX)
             }
-            XCTAssertNotNil(controls["browser.libraries"]?.activate)
         }
         chrome.playing = true
         chrome.videoTitle = "A movie with a long title to resume at the same position"
+        let tabs = ["home", "movies", "music", "photos", "history", "library"]
         for width: CGFloat in [440, 700, 1280] {
-            window.setContentSize(CGSize(width: width, height: 40))
+            window.setContentSize(CGSize(width: width, height: BrowserToolbar.height))
+            let places = width < BrowserToolbar.tabsWidth ? ["source"] : tabs
             library.musicSession.canReturn = false
-            try check(["movies", "music", "photos"])
+            try check(places)
             XCTAssertNil(controls["browser.return"])
             library.musicSession.canReturn = true
-            try check(["return"])
-            for kind in ["movies", "music", "photos"] { XCTAssertNil(controls["browser." + kind]) }
+            try check(places + ["return"])
         }
         library.musicSession.canReturn = false
         settle()
@@ -156,7 +156,7 @@ final class BrowserShortcutTests: XCTestCase {
         XCTAssertEqual(chrome.destination, .jellyfin)
         chrome.navigate(to: .home)
         settle()
-        try XCTUnwrap(controls["browser.libraries"]?.activate)()
+        try XCTUnwrap(controls["browser.library"]?.activate)()
         XCTAssertEqual(chrome.destination, .jellyfin)
         XCTAssertNil(library.directory)
     }
