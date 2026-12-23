@@ -208,6 +208,7 @@ final class HomeWindowResizeTests: XCTestCase {
         verifyHome(expanded)
         resize(initial)
         resize(NSSize(width: 1350, height: 810))
+        try verifyScreenshotShowsHome(app, root: root)
 
         // setFrame can force a size that the Auto Layout solver would reject
         // during a live drag. Keep the same, fully mounted canvas and ask the
@@ -238,6 +239,31 @@ final class HomeWindowResizeTests: XCTestCase {
 }
 
 extension HomeWindowResizeTests {
+    /// Capture Player Window in Feedback draws Home, not only the row and the footer.
+    /// On macOS 26 the list behind the title bar was missing from the picture.
+    @MainActor
+    private func verifyScreenshotShowsHome(_ app: PlayerApp, root: NSView) throws {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        root.layoutSubtreeIfNeeded()
+        root.displayIfNeeded()
+        let entry = try XCTUnwrap(app.history.welcome.entries.first)
+        let play = try XCTUnwrap(app.history.shelfBounds["play:\(entry.id)"]?.frame)
+        let shot = try XCTUnwrap(app.feedbackScreenshot())
+        let image = try XCTUnwrap(NSBitmapImageRep(data: shot.png))
+        let scale = CGFloat(image.pixelsWide) / root.bounds.width
+        let shelf = app.history.shelfView.convert(app.history.shelfView.bounds, to: root)
+        let top = root.bounds.height - shelf.maxY
+        var shades: [CGFloat] = []
+        for x in stride(from: play.minX, to: play.maxX, by: 1) {
+            let color = image.colorAt(x: Int((shelf.minX + x) * scale), y: Int((top + play.midY) * scale))
+            if let gray = color?.usingColorSpace(.genericGray) { shades.append(gray.whiteComponent) }
+        }
+        print("HOME screenshot lists=\(PlayerApp.listsBehindTitleBar(in: app.history.welcomeView).count) " +
+              "play=\(play) shades=\(shades.min() ?? -1)...\(shades.max() ?? -1)")
+        // The label and its button stand out from each other; a bare canvas is one shade.
+        XCTAssertGreaterThan(try XCTUnwrap(shades.max()) - XCTUnwrap(shades.min()), 0.3)
+    }
+
     @MainActor
     func testHomeEdgeDragsResizeInsteadOfMovingTheWindow() throws {
         _ = NSApplication.shared
