@@ -763,6 +763,9 @@ Private Session. `Remote/` holds the Mac side:
   along the media keys' routes, so an album that plays owns the transport. A Jellyfin
   choice goes through `JellyfinLibrary.play` with its title and history, the first
   version when there are several; a YouTube choice through the open-URL path.
+- `RemoteNetwork` lists the addresses phones may use, without other people's VPNs. The
+  server hangs up on a connection to any other address, so `RemoteNetworkWatch` updates
+  the list on the system's own event, and App Nap is held off while the server runs.
 - `RemoteAdvertiser` registers the server's own port as `_okplayer._tcp` with the
   system's Bonjour responder. Settings says so when macOS keeps the app off the local
   network; phones then need the address.

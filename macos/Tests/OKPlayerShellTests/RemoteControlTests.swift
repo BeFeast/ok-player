@@ -223,6 +223,44 @@ final class RemoteControlTests: XCTestCase {
         try await wait("the second player takes over") { second.tick(); return second.running }
     }
 
+    /// The server hangs up on a connection whose own address is not listed, so a list from
+    /// before a Wi-Fi change or a sleep would lock every phone out.
+    func testAChangedAddressIsOfferedAtOnceAndNotOnlyAtTheNextLook() throws {
+        var current = ["192.168.7.9"]
+        var changed: (() -> Void)?
+        var watches = 0
+        remote.addresses = { current }
+        remote.watchNetwork = { report in
+            watches += 1
+            changed = report
+            return NSObject()
+        }
+        XCTAssertNil(remote.activity)
+        remote.setEnabled(true)
+        XCTAssertNotNil(remote.activity, "a covered window must not nap while phones may ask")
+        let port = try XCTUnwrap(remote.port)
+        func offered() -> [String] {
+            guard case .on(_, let addresses) = remote.status else { return [] }
+            return addresses
+        }
+        XCTAssertEqual(offered(), ["192.168.7.9:\(port)"])
+        current = []
+        changed?()
+        XCTAssertEqual(offered(), [], "asleep or between two networks")
+        current = ["10.0.0.4", "100.64.0.7"]
+        changed?()
+        XCTAssertEqual(offered(), ["10.0.0.4:\(port)", "100.64.0.7:\(port)"])
+
+        remote.setEnabled(false)
+        XCTAssertNil(remote.activity)
+        remote.setEnabled(true)
+        XCTAssertEqual(watches, 2, "one watch for each run")
+    }
+
+    func testTheSystemAcceptsTheAddressWatch() {
+        XCTAssertNotNil(RemoteNetworkWatch {})
+    }
+
     func testCookiesAreReadOnlyForAConnectedAccount() {
         remote.setEnabled(true)
         remote.tick()

@@ -55,6 +55,8 @@ final class RemoteControl {
     var onChange: (() -> Void)?
     var presentPairing: (PairingPrompt, @escaping () -> Void) -> RemotePairingPresenting? = { _, _ in nil }
     var addresses: () -> [String] = RemoteNetwork.addresses
+    /// Reports each change of this Mac's addresses for as long as its result lives.
+    var watchNetwork: (@escaping () -> Void) -> AnyObject? = { RemoteNetworkWatch(onChange: $0) }
     var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     private(set) var settings = RemoteSettings()
@@ -67,6 +69,9 @@ final class RemoteControl {
     private var problem: String?
     private var retryAt: TimeInterval?
     private var timer: Timer?
+    private var networkWatch: AnyObject?
+    /// Keeps App Nap from slowing the main queue while phones may ask. The Mac still sleeps.
+    private(set) var activity: NSObjectProtocol?
     private var privateSession = false
     private var closed = false
     private var presence: (name: String, addresses: [String])?
@@ -217,6 +222,14 @@ final class RemoteControl {
             return
         }
         if let retryAt, clock() < retryAt { return }
+        // The server refuses a connection on an address that is not listed, so the list
+        // follows every change at once; the timer is only a second look.
+        if networkWatch == nil {
+            networkWatch = watchNetwork { [weak self] in
+                self?.refreshPresence()
+                self?.onChange?()
+            }
+        }
         // The first request must not be answered from an old picture.
         refreshPresence()
         publish()
@@ -225,6 +238,8 @@ final class RemoteControl {
         switch link.start() {
         case .success:
             running = true
+            activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                             reason: "A phone can control the player")
             problem = nil
             retryAt = nil
             advertise()
@@ -240,6 +255,9 @@ final class RemoteControl {
         failedPlay = nil
         fullscreenIntent = nil
         advertiser = nil
+        networkWatch = nil
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
         presence = nil
         cookieRequest += 1
         cookiesAt = nil

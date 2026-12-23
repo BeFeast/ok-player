@@ -44,3 +44,28 @@ enum RemoteNetwork {
         return name.flatMap { $0.isEmpty ? nil : $0 } ?? "OK Player"
     }
 }
+
+/// Tells when an IPv4 address of this Mac comes or goes: another Wi-Fi, waking up, a
+/// tunnel. `onChange` runs on the main queue.
+final class RemoteNetworkWatch {
+    private var store: SCDynamicStore?
+    private let onChange: () -> Void
+
+    init?(onChange: @escaping () -> Void) {
+        self.onChange = onChange
+        var context = SCDynamicStoreContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                            retain: nil, release: nil, copyDescription: nil)
+        guard let store = SCDynamicStoreCreate(nil, "OKPlayer.Remote" as CFString, { _, _, info in
+            guard let info else { return }
+            Unmanaged<RemoteNetworkWatch>.fromOpaque(info).takeUnretainedValue().onChange()
+        }, &context) else { return nil }
+        let everyInterface = SCDynamicStoreKeyCreateNetworkInterfaceEntity(
+            nil, kSCDynamicStoreDomainState, kSCCompAnyRegex, kSCEntNetIPv4)
+        guard SCDynamicStoreSetNotificationKeys(store, nil, [everyInterface] as CFArray),
+              SCDynamicStoreSetDispatchQueue(store, .main) else { return nil }
+        self.store = store
+    }
+
+    // Released on the main queue, where it is also called: nothing comes later.
+    deinit { if let store { SCDynamicStoreSetDispatchQueue(store, nil) } }
+}
