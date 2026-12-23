@@ -23,10 +23,12 @@ func json(_ text: String, status: Int = 200, peer: PlayerAddress? = nil) -> HTTP
     HTTPReply(response: HTTPResponse(status: status, body: Data(text.utf8)), peer: peer)
 }
 
-func infoJSON(id: String = "p1", name: String = "Desk", paired: Bool, protocolVersion: Int = 1, session: String? = "s1", now: Int = 100) -> String {
+func infoJSON(id: String = "p1", name: String = "Desk", paired: Bool, protocolVersion: Int = 1, session: String? = "s1", now: Int = 100,
+              capabilities: String? = #"["browse"]"#) -> String {
     #"{"protocol":\#(protocolVersion),"id":"\#(id)","name":"\#(name)","platform":"linux","version":"1","paired":\#(paired),"#
         + (session.map { #""session":{"id":"\#($0)","now":\#(now)},"# } ?? "")
-        + #""capabilities":["browse"],"addresses":[{"host":"10.0.0.2","port":44650,"kind":"lan"}]}"#
+        + (capabilities.map { #""capabilities":\#($0),"# } ?? "")
+        + #""addresses":[{"host":"10.0.0.2","port":44650,"kind":"lan"}]}"#
 }
 
 func stateJSON(_ status: String = "playing", position: Double = 10, volume: Int = 80) -> String {

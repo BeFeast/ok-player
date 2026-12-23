@@ -147,6 +147,35 @@ final class LinkTests: XCTestCase {
         link.suspend()
     }
 
+    /// Whether volume and full screen are offered for a player with these capabilities.
+    private func controls(_ capabilities: String?) async -> [Bool] {
+        let link = link(ScriptedTransport { request, _ in
+            request.target == "/v1/info" ? json(infoJSON(paired: isSigned(request), capabilities: capabilities)) : json(stateJSON())
+        }, pace: 60)
+        link.choose(desk)
+        let connected = await eventually { link.phase == .connected }
+        XCTAssertTrue(connected)
+        link.suspend()
+        return [link.controlsVolume, link.controlsFullscreen]
+    }
+
+    func testAPlayerWithoutVolumeOffersNoSliderAndNoMute() async {
+        let offered = await controls(#"["play","transport","fullscreen"]"#)
+        XCTAssertEqual(offered, [false, true])
+    }
+
+    func testAPlayerWithoutFullscreenOffersNoFullscreenButton() async {
+        let offered = await controls(#"["play","transport","volume"]"#)
+        XCTAssertEqual(offered, [true, false])
+    }
+
+    func testAPlayerThatReportsNoCapabilitiesKeepsAllControls() async {
+        let offered = await controls(nil)
+        XCTAssertEqual(offered, [true, true])
+        let none = await controls("[]")
+        XCTAssertEqual(none, [false, false], "an empty list is an answer")
+    }
+
     func testARefusedActionBecomesANotice() async {
         let transport = ScriptedTransport { request, _ in
             request.target == "/v1/command" ? json(#"{"error":{"code":"idle","message":"Nothing is playing."}}"#, status: 409) : Self.healthy(request)

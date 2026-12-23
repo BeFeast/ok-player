@@ -54,7 +54,7 @@ struct NowPlayingView: View {
             Group {
                 Scrubber(state: state)
                 transport(state)
-                volume(state)
+                if link.controlsVolume { volume(state) }
                 footer(state)
             }
             .disabled(link.phase != .connected)
@@ -126,8 +126,10 @@ struct NowPlayingView: View {
 
     private func footer(_ state: PlayerState) -> some View {
         HStack(spacing: 12) {
-            wide(state.fullscreen ? "Exit full screen" : "Full screen",
-                 state.fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") { link.send(.fullscreen(!state.fullscreen)) }
+            if link.controlsFullscreen {
+                wide(state.fullscreen ? "Exit full screen" : "Full screen",
+                     state.fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") { link.send(.fullscreen(!state.fullscreen)) }
+            }
             wide("Stop", "stop.fill") {
                 link.send(.stop)
                 dismiss()

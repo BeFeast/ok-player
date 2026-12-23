@@ -71,6 +71,11 @@ public final class PlayerLink {
     public var volume: Int { volumeDraft ?? Int((state?.volume ?? 0).rounded()) }
     /// Where playback is now. It stands still while the player is lost, because nobody knows whether it goes on.
     public func position(at now: Date) -> Double { clock?.position(at: lostAt.map { min($0, now) } ?? now) ?? 0 }
+    /// Volume and mute, or full screen, can be set from here. An Apple TV has neither.
+    public var controlsVolume: Bool { offers("volume") }
+    public var controlsFullscreen: Bool { offers("fullscreen") }
+    /// A player that does not say what it can do keeps every control.
+    private func offers(_ capability: String) -> Bool { info?.capabilities?.contains(capability) ?? true }
     public var hasItem: Bool { state?.item != nil && state?.status != .idle }
 
     // MARK: Choosing and life cycle

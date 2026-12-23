@@ -453,7 +453,9 @@ class Player:
         info = {"protocol": 1, "id": self.id, "name": self.options.name, "platform": self.options.platform,
                 "version": "0.0.0-fake", "auth": ["code"], "fingerprint": None, "paired": paired,
                 "session": {"id": self.session, "now": self.now()},
-                "capabilities": ["browse", "search", "play", "transport", "volume", "fullscreen"]}
+                "capabilities": ["browse", "search", "play", "transport"]}
+        if self.options.platform != "tvos":  # An Apple TV leaves these to its own remote.
+            info["capabilities"] += ["volume", "fullscreen"]
         if paired:
             kind = "overlay" if host and ipaddress.ip_address(host) in OVERLAY else "lan"
             info["addresses"] = [{"host": host, "port": self.port, "kind": kind}] if host else []
