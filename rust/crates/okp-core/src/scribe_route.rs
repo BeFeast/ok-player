@@ -58,6 +58,19 @@ impl ScribeRoute {
     }
 }
 
+/// Whether the server name leads anywhere. Blocking: it asks the system resolver.
+#[must_use]
+pub fn server_is_known(server: &str) -> bool {
+    server.parse::<Uri>().is_ok_and(|uri| {
+        let port = uri.port_u16().unwrap_or(443);
+        uri.host().is_some_and(|host| {
+            (host, port)
+                .to_socket_addrs()
+                .is_ok_and(|mut addresses| addresses.next().is_some())
+        })
+    })
+}
+
 fn private_address(addresses: impl Iterator<Item = IpAddr>) -> Option<Ipv4Addr> {
     addresses
         .filter_map(|address| match address {

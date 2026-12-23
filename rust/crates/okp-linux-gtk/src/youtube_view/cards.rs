@@ -649,11 +649,55 @@ impl YoutubeView {
             }
         });
         actions.append(&more);
+        let secondary = gtk::GestureClick::new();
+        secondary.set_button(gdk::BUTTON_SECONDARY);
+        let menu = more.downgrade();
+        secondary.connect_pressed(move |_, _, _, _| {
+            if let Some(menu) = menu.upgrade() {
+                menu.popup();
+            }
+        });
+        tile.add_controller(secondary);
         tile
+    }
+    fn send_to_scribe(&self, video: &FeedVideo) {
+        let Some(player) = self.player.upgrade() else {
+            return;
+        };
+        send_video_to_scribe(
+            &self.window,
+            &player,
+            &self.toast,
+            ScribeVideo {
+                page: video.watch_url(),
+                title: video.title.clone(),
+                duration: video.duration_seconds.map(f64::from),
+            },
+            true,
+        );
     }
     fn card_menu(self: &Rc<Self>, body: &gtk::Box, v: &FeedVideo, index: usize) {
         let m = self.data.borrow();
         let state = m.manager.state();
+        let video = v.clone();
+        let scribe = self.action("Send to Scribe…", "", move |view| {
+            view.send_to_scribe(&video)
+        });
+        let private = self
+            .player
+            .upgrade()
+            .is_some_and(|player| player.borrow().private_session);
+        scribe.set_sensitive(
+            !private
+                && v.duration_seconds.is_some()
+                && !(v.is_live || v.is_upcoming_premiere || v.is_members_only),
+        );
+        scribe.set_tooltip_text(Some(if private {
+            "Nothing is sent to Scribe in a private session"
+        } else {
+            "Transcribe this video with your Scribe server"
+        }));
+        body.append(&scribe);
         if let Some(id) = v.channel_id.clone() {
             let name = v
                 .channel_name
