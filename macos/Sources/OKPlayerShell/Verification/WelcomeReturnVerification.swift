@@ -87,6 +87,7 @@ extension VerifyRun {
         app.window.displayIfNeeded()
         let width = Int((root.bounds.width * 2).rounded())
         let height = Int((root.bounds.height * 2).rounded())
+        await probeHome(name, root: root)
         let compositor = await captureCompositor(width: width, height: height)
         let videoVisible = !video.isHiddenOrHasHiddenAncestor && !video.videoLayer.isHidden
         // AppKit cannot cache a CAOpenGLLayer. When the WindowServer cannot
