@@ -434,6 +434,7 @@ pub(crate) fn resolve_live_appearance(
             _ => gtk_or_portal_dark_theme(),
         },
     };
+    let desktop_dark = crate::desktop_theme::current().map(|theme| theme.dark);
     if let Some(override_palette) = env_palette_override() {
         return match override_palette {
             okp_core::settings::AppearancePalette::BeFeast => {
@@ -480,7 +481,10 @@ pub(crate) fn resolve_live_appearance(
                     active: okp_core::settings::ResolvedPalette::Scope,
                 }
             }
-            okp_core::settings::AppearancePalette::Auto => settings.resolve_appearance(system_dark),
+            okp_core::settings::AppearancePalette::Desktop
+            | okp_core::settings::AppearancePalette::Auto => {
+                settings.resolve_appearance(system_dark, desktop_dark)
+            }
         };
     }
     let effective_dark = match settings_theme_override()
@@ -495,7 +499,7 @@ pub(crate) fn resolve_live_appearance(
         AppearanceTheme::Dark => true,
         AppearanceTheme::Auto => system_dark,
     };
-    let resolved = settings.resolve_appearance(effective_dark);
+    let resolved = settings.resolve_appearance(effective_dark, desktop_dark);
     if settings.appearance_palette() == okp_core::settings::AppearancePalette::BeFeast
         && let Some(theme_override) = settings_theme_override()
     {
@@ -610,6 +614,15 @@ pub(crate) fn watch_system_settings_theme(window: &gtk::Window, state: Rc<RefCel
             }
         });
     }
+    let weak_window = window.downgrade();
+    let desktop_state = Rc::clone(&state);
+    crate::desktop_theme::on_change(move || {
+        let Some(window) = weak_window.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        apply_appearance_everywhere(&desktop_state, Some(&window));
+        glib::ControlFlow::Continue
+    });
     ensure_portal_color_scheme_watcher(window, state);
 }
 
