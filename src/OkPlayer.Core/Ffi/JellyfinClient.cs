@@ -31,6 +31,9 @@ public sealed class JellyfinClient : IDisposable
         _handle = NativeMethods.okp_jellyfin_new();
     }
 
+    /// <summary>For <see cref="Session.SetJellyfin"/>, which may overlap a request.</summary>
+    internal JellyfinHandle Handle => _handle;
+
     /// <summary>Carry out one action and wait for the server, so stay off the UI thread. A failure is part
     /// of the reply: see <see cref="JellyfinReply.Error"/>.</summary>
     /// <param name="request">A JSON object with an <c>action</c> and its fields, as

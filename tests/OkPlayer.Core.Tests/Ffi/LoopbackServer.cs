@@ -5,10 +5,19 @@ using System.Text;
 
 namespace OkPlayer.Core.Tests.Ffi;
 
-internal sealed record HttpCall(string Method, string Target, string Authorization, byte[] Body);
+internal sealed record HttpCall(string Method, string Target, string Authorization, byte[] Body, string Range = "");
 
-internal sealed record HttpAnswer(int Status, byte[] Body)
+internal sealed record HttpAnswer(int Status, byte[] Body, string Headers = "")
 {
+    /// <summary>The part of a file the call asks for.</summary>
+    public static HttpAnswer Part(HttpCall call, byte[] file)
+    {
+        var range = call.Range["bytes=".Length..].Split('-');
+        var (first, last) = (int.Parse(range[0]), Math.Min(int.Parse(range[1]), file.Length - 1));
+        return new HttpAnswer(206, file[first..(last + 1)],
+            $"Content-Range: bytes {first}-{last}/{file.Length}\r\nETag: \"file\"\r\n");
+    }
+
     public static HttpAnswer Json(string body, int status = 200) => new(status, Encoding.UTF8.GetBytes(body));
 }
 
@@ -59,7 +68,7 @@ internal sealed class LoopbackServer : IDisposable
             Calls.Enqueue(call);
             var answer = _answer(call);
             stream.Write(Encoding.ASCII.GetBytes(
-                $"HTTP/1.1 {answer.Status} Test\r\nContent-Length: {answer.Body.Length}\r\nConnection: close\r\n\r\n"));
+                $"HTTP/1.1 {answer.Status} Test\r\nContent-Length: {answer.Body.Length}\r\n{answer.Headers}Connection: close\r\n\r\n"));
             stream.Write(answer.Body);
         }
     }
@@ -81,6 +90,7 @@ internal sealed class LoopbackServer : IDisposable
                 StringComparer.OrdinalIgnoreCase);
         var body = new byte[int.Parse(headers.GetValueOrDefault("Content-Length", "0"))];
         stream.ReadExactly(body);
-        return new HttpCall(request[0], request[1], headers.GetValueOrDefault("Authorization", ""), body);
+        return new HttpCall(request[0], request[1], headers.GetValueOrDefault("Authorization", ""), body,
+            headers.GetValueOrDefault("Range", ""));
     }
 }
