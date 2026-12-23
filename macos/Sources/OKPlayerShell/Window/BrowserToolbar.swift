@@ -32,8 +32,13 @@ struct BrowserToolbar: View {
             let room = width - extras
             let wide = width >= Self.tabsWidth && room >= 660
             let tabs = wide && !model.nowPlaying
-            HStack(spacing: 10) {
-                if showsBack { icon("Back", "chevron.left", model.back).padding(.leading, model.fullscreen ? 0 : 8) }
+            // The smallest window holds every control only with tighter gaps.
+            let gap: CGFloat = width < 500 && extras >= 188 ? 4 : 10
+            HStack(spacing: gap) {
+                if showsBack {
+                    icon("Back", "chevron.left", model.back).historyBounds("browser.back")
+                        .padding(.leading, model.fullscreen ? 0 : 8)
+                }
                 if tabs {
                     destinations(showsSources: width >= 1080 && room >= 1045).padding(.leading, showsBack ? 6 : 18)
                 } else {
@@ -56,7 +61,7 @@ struct BrowserToolbar: View {
                     icon("Disable Always on Top", "pin.fill", model.togglePin)
                         .historyBounds("browser.pin", action: model.togglePin)
                 }
-                HStack(spacing: 10) {
+                HStack(spacing: gap) {
                     search(field: width >= 980 && room >= 830)
                     menu
                     if overVideo { icon("Close Media", "xmark", model.close) }
