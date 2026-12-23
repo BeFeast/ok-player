@@ -336,6 +336,11 @@ fn the_state_follows_the_source_and_never_quotes_an_address() {
     let view = host_state(&state, &mpris);
     assert_eq!((view.status, view.position), (PlaybackStatus::Opening, 0.0));
     assert_eq!(view.title, None);
+    // A file on this computer is never announced as a stream.
+    state.current_file = Some(PathBuf::from("/films/Part 2.mkv"));
+    let view = host_state(&state, &mpris);
+    assert_eq!(view.title.as_deref(), Some("Part 2.mkv"));
+    state.current_file = None;
 
     state.media_load_state = network_media::MediaLoadState::Failed;
     let mut diagnostic =

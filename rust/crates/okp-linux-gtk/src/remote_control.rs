@@ -482,6 +482,11 @@ fn host_state(state: &PlayerState, mpris: &Mutex<MprisSnapshot>) -> HostState {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
         }),
+        // A file has its name before the poll has seen it open.
+        title: state
+            .current_file
+            .is_some()
+            .then(|| current_media_title(state)),
         source: state.source_generation,
         volume: if muted {
             state.volume_state.remembered_nonzero()
