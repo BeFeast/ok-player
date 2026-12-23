@@ -394,6 +394,16 @@ fn grouped_cards<'a>(
         .collect()
 }
 
+/// Whether the user took this row off Home and has not watched it since.
+pub(super) fn dismissed(hides: &crate::watch_activity::RemoteDismissals, row: &Value) -> bool {
+    let Some(id) = row["remoteID"].as_str() else {
+        return false;
+    };
+    let key = row["seriesID"].as_str().unwrap_or(id);
+    let when = row["lastPlayed"].as_i64().unwrap_or_default();
+    hides.history_hidden(id, when) || hides.shelf_hidden(key, when)
+}
+
 impl Catalogue {
     pub(super) fn update(
         &mut self,
@@ -603,14 +613,7 @@ impl Catalogue {
     /// ID before filtering so a completion supersedes a stale resume point.
     pub(super) fn home(&self, viewing: &Viewing) -> Value {
         let hides = viewing.home_dismissals().unwrap_or_default();
-        let hidden = |row: &Value| {
-            let Some(id) = row["remoteID"].as_str() else {
-                return false;
-            };
-            let key = row["seriesID"].as_str().unwrap_or(id);
-            let when = row["lastPlayed"].as_i64().unwrap_or_default();
-            hides.history_hidden(id, when) || hides.shelf_hidden(key, when)
-        };
+        let hidden = |row: &Value| dismissed(&hides, row);
         let mut candidates: Vec<_> = self
             .rows(Shelf::History)
             .iter()

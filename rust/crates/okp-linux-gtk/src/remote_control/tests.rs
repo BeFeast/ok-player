@@ -302,6 +302,50 @@ fn settings_turn_it_on_and_take_a_phone_away() {
 }
 
 #[test]
+fn what_was_opened_privately_stays_unnamed_after_the_session() {
+    let mut source = PrivateSource::default();
+    source.follow(false, 3);
+    source.follow(true, 3);
+    // It was open before the session, so the phone has seen it already.
+    assert!(!source.is(3));
+    source.follow(true, 4);
+    source.follow(false, 4);
+    assert!(source.is(4));
+    source.follow(false, 5);
+    assert!(!source.is(5));
+
+    let mut state = PlayerState {
+        current_url: Some("https://example.com/private.mkv".into()),
+        source_generation: 4,
+        media_load_state: network_media::MediaLoadState::Playing,
+        ..PlayerState::default()
+    };
+    let mpris = Mutex::new(MprisSnapshot {
+        has_media: true,
+        source_generation: 4,
+        title: "Private film".into(),
+        art_url: Some("file:///covers/private.jpg".into()),
+        ..MprisSnapshot::default()
+    });
+    publish(&state, "Desk", &mpris);
+    assert_eq!(
+        state.remote.host.state().title.as_deref(),
+        Some("Private film")
+    );
+    state.remote.private_source = PrivateSource {
+        before: None,
+        opened: Some(4),
+    };
+    publish(&state, "Desk", &mpris);
+    let shown = state.remote.host.state();
+    assert_eq!(shown.status, PlaybackStatus::Playing);
+    assert_eq!(
+        (shown.title, shown.media, shown.item, shown.artwork),
+        (None, None, None, None)
+    );
+}
+
+#[test]
 fn the_state_follows_the_source_and_never_quotes_an_address() {
     let mut state = PlayerState::default();
     let mpris = Mutex::new(MprisSnapshot::default());

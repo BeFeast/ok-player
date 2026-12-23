@@ -34,6 +34,14 @@ pub(super) fn peer_allowed(peer: IpAddr) -> bool {
     peer.is_loopback() || peer.is_link_local() || address_kind(peer).is_some()
 }
 
+/// Whether a connection came in on a network the player offers to phones.
+pub(super) fn own_allowed(own: IpAddr, offered: impl FnOnce() -> Vec<Ipv4Addr>) -> bool {
+    let IpAddr::V4(own) = own.to_canonical() else {
+        return own.is_loopback();
+    };
+    own.is_loopback() || own.is_link_local() || offered().contains(&own)
+}
+
 /// A page on the internet can point its own name at this machine. Only names
 /// that public DNS cannot hold are accepted.
 pub(super) fn host_allowed(host: &str) -> bool {
@@ -99,6 +107,23 @@ mod tests {
             "fd00::1",
         ] {
             assert!(!peer_allowed(peer.parse().unwrap()), "{peer}");
+        }
+    }
+
+    #[test]
+    fn a_network_the_player_does_not_offer_gets_no_answer() {
+        let offered = || vec!["192.168.4.5".parse().unwrap()];
+        for own in [
+            "127.0.0.1",
+            "::1",
+            "169.254.7.7",
+            "192.168.4.5",
+            "::ffff:192.168.4.5",
+        ] {
+            assert!(own_allowed(own.parse().unwrap(), offered), "{own}");
+        }
+        for own in ["10.8.0.2", "192.168.4.6", "100.64.0.1", "2001:db8::1"] {
+            assert!(!own_allowed(own.parse().unwrap(), offered), "{own}");
         }
     }
 

@@ -442,6 +442,32 @@ fn a_command_runs_once_and_the_reply_already_shows_it() {
     let first = player.get("/v1/state", &token).json();
     assert_eq!(first["item"]["title"], "Network stream");
     assert!(!first.to_string().contains("secret"));
+    // A stream without a name goes by the end of its link in the player.
+    for (link, title, shown) in [
+        (
+            "https://example.com/live?token=secret",
+            "live?token=secret",
+            "Network stream",
+        ),
+        (
+            "https://example.com/live?secret",
+            "live?secret",
+            "Network stream",
+        ),
+        (
+            "https://example.com/live?token=secret",
+            "Where are we?",
+            "Where are we?",
+        ),
+    ] {
+        {
+            let mut state = player.shell.state.lock().unwrap();
+            state.media = Some(link.into());
+            state.title = Some(title.into());
+        }
+        let state = player.get("/v1/state", &token).json();
+        assert_eq!(state["item"]["title"], shown);
+    }
     let send = |id: &str, action: &str, value: Value| {
         player.post(
             "/v1/command",
@@ -511,7 +537,7 @@ fn a_private_session_answers_nobody_and_closing_cuts_everyone() {
 fn silent_connections_cannot_take_unlimited_places() {
     let player = Player::start();
     let port = player.server.port();
-    let held: Vec<_> = (0..16)
+    let held: Vec<_> = (0..4)
         .map(|_| {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             stream.write_all(b"G").unwrap();
@@ -601,6 +627,16 @@ type Calls = std::thread::JoinHandle<Vec<crate::jellyfin::tests::Request>>;
 
 /// A signed-in client under a policy, as the shell leaves it.
 fn library(hidden: &[u128], roots: Vec<Value>, replies: Replies) -> (Arc<Mutex<Jellyfin>>, Calls) {
+    library_with(hidden, roots, replies, &Value::Null)
+}
+
+/// The same with the directories of the player's own history.
+fn library_with(
+    hidden: &[u128],
+    roots: Vec<Value>,
+    replies: Replies,
+    viewing: &Value,
+) -> (Arc<Mutex<Jellyfin>>, Calls) {
     let login = json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(21)},
         "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"});
     let count = roots.len();
@@ -616,10 +652,12 @@ fn library(hidden: &[u128], roots: Vec<Value>, replies: Replies) -> (Arc<Mutex<J
         json!({"action":"login","server":address,"username":"a","password":"b"}),
     );
     let hidden: Vec<_> = hidden.iter().copied().map(hex).collect();
-    window(
-        &mut client,
-        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":hidden}),
-    );
+    let mut policy = json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":hidden});
+    if !viewing.is_null() {
+        policy["viewing"] = viewing.clone();
+        policy["private_session"] = false.into();
+    }
+    window(&mut client, policy);
     (Arc::new(Mutex::new(client)), calls)
 }
 
@@ -929,6 +967,39 @@ fn the_players_visibility_policy_hides_the_same_titles_from_a_phone() {
 }
 
 #[test]
+fn what_the_user_took_off_home_is_not_offered_to_the_phone() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut film = row(1, 11, "Watched", "Movie");
+    film["UserData"] = json!({"PlaybackPositionTicks":6_000_000_000_u64,
+        "LastPlayedDate":"2026-12-01T00:00:00Z"});
+    let (client, calls) = library_with(
+        &[],
+        vec![root(1, "Films", "movies")],
+        vec![page(vec![film.clone()], 1), page(vec![film], 1)],
+        &json!({"directory":directory.path(),"data_directory":directory.path()}),
+    );
+    let listed = client.lock().unwrap().remote_continue().unwrap().rows;
+    let mut history = crate::history::History::default();
+    assert!(history.remote_dismissals.set_hidden(
+        listed[0]["remoteID"].as_str().unwrap(),
+        listed[0]["lastPlayed"].as_i64().unwrap(),
+        false,
+        true,
+    ));
+    std::fs::write(
+        directory.path().join("history.json"),
+        serde_json::to_vec(&history).unwrap(),
+    )
+    .unwrap();
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(client);
+    let token = player.pair(CLIENT);
+    let page = player.get("/v1/browse?node=jellyfin.continue", &token);
+    assert_eq!((page.status, titles(&page.json()).len()), (200, 0));
+    calls.join().unwrap();
+}
+
+#[test]
 fn film_libraries_stay_apart_and_the_main_one_leads() {
     let watched = |parent: u128, n: u128, name: &str, kind: &str, date: &str| {
         let mut row = row(parent, n, name, kind);
@@ -1046,6 +1117,9 @@ fn subscriptions_use_the_sign_in_and_search_never_does() {
     assert_eq!(feed["layout"], "videos");
     assert_eq!(feed["next"], "4qmFsgLegacyNext");
     assert!(!titles(&feed).contains(&"Album premiere"));
+    // A cursor the player never gave out does not reach the account.
+    let made_up = "/v1/browse?node=youtube.subscriptions&cursor=4qmFsgMadeUp";
+    assert_eq!(player.get(made_up, &token).code(), "not_found");
     let item = &feed["items"][0];
     assert_eq!(item["title"], "Kernel scheduling deep dive");
     assert_eq!(item["subtitle"], "Dev Channel · 3 days ago");

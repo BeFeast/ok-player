@@ -5,7 +5,8 @@
 use super::libraries::{self, Libraries};
 use super::visibility::Visibility;
 use super::{
-    Catalogue, Failure, Jellyfin, Scope, Server, Session, Shelf, catalogue, movies, posters,
+    Catalogue, Failure, Jellyfin, Scope, Server, Session, Shelf, catalogue, discover, movies,
+    posters,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -58,6 +59,8 @@ impl Jellyfin {
                     catalogue(server, policy, Some(*root), true, None, true, &me.viewing)?;
                 rows.extend(page["items"].as_array().cloned().unwrap_or_default());
             }
+            let hides = me.viewing.home_dismissals().unwrap_or_default();
+            rows.retain(|row| !discover::dismissed(&hides, row));
             if within.len() > 1 {
                 rows.sort_by_key(|row| Reverse(row["lastPlayed"].as_u64()));
             }

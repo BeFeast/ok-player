@@ -17,6 +17,7 @@ use uuid::Uuid;
 /// Titles kept for page headings and for what plays now.
 const MAX_KNOWN: usize = 4096;
 const MAX_QUERY: usize = 200;
+const MAX_CURSORS: usize = 256;
 
 pub(super) enum Node {
     Top,
@@ -91,6 +92,9 @@ struct KnownItems {
 struct YoutubeSession {
     supplied: Vec<WebCookie>,
     live: Vec<WebCookie>,
+    /// Pages this server offered. YouTube reads a cursor as a request of its
+    /// own, and one a phone made up would run with the owner's account.
+    offered: VecDeque<String>,
 }
 
 pub(super) struct RemoteCatalogue {
@@ -405,6 +409,10 @@ impl RemoteCatalogue {
             if session.supplied != supplied {
                 session.live.clone_from(&supplied);
                 session.supplied.clone_from(&supplied);
+                session.offered.clear();
+            }
+            if cursor.is_some_and(|cursor| !session.offered.iter().any(|page| page == cursor)) {
+                return Err(stale());
             }
             session.live.clone()
         };
@@ -414,6 +422,14 @@ impl RemoteCatalogue {
             .map_err(youtube_error)?;
         let mut session = self.youtube_session();
         if session.supplied == supplied {
+            if let Some(next) = &page.continuation
+                && !session.offered.contains(next)
+            {
+                session.offered.push_back(next.clone());
+                if session.offered.len() > MAX_CURSORS {
+                    session.offered.pop_front();
+                }
+            }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()

@@ -6,7 +6,7 @@ use super::player::Player;
 use super::{DEFAULT_PORT, RemoteHost, RemoteProfile, api, net};
 use crate::youtube_browse::YoutubeBrowseClient;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 const MAX_CONNECTIONS: usize = 32;
 /// One device cannot take every place.
 const MAX_PER_PEER: usize = 16;
+/// Devices that never showed a token get a few places each and half of all
+/// together, so that they cannot keep a paired phone out.
+const MAX_PER_STRANGER: usize = 4;
+const MAX_STRANGERS: usize = 16;
+const MAX_KNOWN: usize = 64;
 
 pub struct RemoteOptions {
     /// Every interface by default. The peer address is checked per connection.
@@ -56,6 +61,8 @@ pub(super) struct Shared {
 struct Connections {
     next: u64,
     open: HashMap<u64, (IpAddr, TcpStream)>,
+    /// Where a paired phone last asked from, oldest first.
+    known: VecDeque<IpAddr>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -75,6 +82,18 @@ impl Shared {
     pub(super) fn state(&self) -> Value {
         self.player
             .state(&self.host.state(), &self.catalogue, self.now())
+    }
+
+    /// A paired phone asked from this address.
+    fn recognize(&self, peer: IpAddr) {
+        let mut connections = self.connections();
+        if connections.known.contains(&peer) {
+            return;
+        }
+        if connections.known.len() >= MAX_KNOWN {
+            connections.known.pop_front();
+        }
+        connections.known.push_back(peer);
     }
 
     fn connections(&self) -> MutexGuard<'_, Connections> {
@@ -185,19 +204,36 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
         if !net::peer_allowed(peer.ip()) || shared.host.private_session() {
             continue;
         }
+        // The listener is on every interface. A network whose address is not
+        // offered to phones, an office VPN for one, gets no answer either.
+        if !stream
+            .local_addr()
+            .is_ok_and(|own| net::own_allowed(own.ip(), || shared.host.addresses()))
+        {
+            continue;
+        }
         admit(stream, peer.ip(), shared);
     }
+}
+
+/// Whether a device gets one more connection, given the peers of the open ones.
+fn has_place(open: &[IpAddr], known: &VecDeque<IpAddr>, peer: IpAddr) -> bool {
+    let from_peer = open.iter().filter(|address| **address == peer).count();
+    if known.contains(&peer) {
+        return open.len() < MAX_CONNECTIONS && from_peer < MAX_PER_PEER;
+    }
+    let strangers = open
+        .iter()
+        .filter(|address| !known.contains(address))
+        .count();
+    from_peer < MAX_PER_STRANGER && strangers < MAX_STRANGERS
 }
 
 fn admit(mut stream: TcpStream, peer: IpAddr, shared: &Arc<Shared>) {
     let mut connections = shared.connections();
     connections.workers.retain(|worker| !worker.is_finished());
-    let from_peer = connections
-        .open
-        .values()
-        .filter(|(address, _)| *address == peer)
-        .count();
-    let full = connections.open.len() >= MAX_CONNECTIONS || from_peer >= MAX_PER_PEER;
+    let open: Vec<_> = connections.open.values().map(|(peer, _)| *peer).collect();
+    let full = !has_place(&open, &connections.known, peer);
     let Some(own) = stream.try_clone().ok().filter(|_| !full) else {
         // Without a wait: this is the thread that accepts everyone else.
         drop(connections);
@@ -218,7 +254,7 @@ fn admit(mut stream: TcpStream, peer: IpAddr, shared: &Arc<Shared>) {
                 shared: &serving,
                 id,
             };
-            serve(&mut stream, &serving);
+            serve(&mut stream, peer, &serving);
         });
     match worker {
         Ok(worker) => connections.workers.push(worker),
@@ -238,14 +274,48 @@ impl Drop for Open<'_> {
     }
 }
 
-fn serve(stream: &mut TcpStream, shared: &Shared) {
+fn serve(stream: &mut TcpStream, peer: IpAddr, shared: &Shared) {
     let reply = match http::read(stream) {
-        Ok(request) => api::handle(shared, &request),
+        Ok(request) => {
+            let phone = api::phone(shared, &request);
+            if phone.is_some() {
+                shared.recognize(peer);
+            }
+            api::handle(shared, &request, phone)
+        }
         Err(ReadError::Refused(error)) => Err(error),
         Err(ReadError::Gone) => return,
     };
     // A private session that began meanwhile must not leak what was asked.
     if !shared.stopping() && !shared.host.private_session() {
         http::write(stream, &reply);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_without_a_token_cannot_keep_a_paired_phone_out() {
+        let phone = IpAddr::from([192, 168, 4, 5]);
+        let stranger = |n: u8| IpAddr::from([192, 168, 4, 100 + n]);
+        let known = VecDeque::from([phone]);
+        let mut open = Vec::new();
+        // Strangers take all they can get, each and together.
+        for n in 0..8 {
+            while has_place(&open, &known, stranger(n)) {
+                open.push(stranger(n));
+            }
+        }
+        assert_eq!(open.len(), MAX_STRANGERS);
+        assert_eq!(
+            open.iter().filter(|peer| **peer == stranger(0)).count(),
+            MAX_PER_STRANGER
+        );
+        while has_place(&open, &known, phone) {
+            open.push(phone);
+        }
+        assert_eq!(open.len(), MAX_STRANGERS + MAX_PER_PEER);
     }
 }

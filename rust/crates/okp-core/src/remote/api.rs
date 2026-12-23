@@ -18,7 +18,19 @@ const MAX_SECONDS: f64 = 1_000_000.0;
 const MAX_PICTURE_FILE: u64 = 16 * 1024 * 1024;
 const PICTURE_SIDE: u32 = 640;
 
-pub(super) fn handle(shared: &Shared, request: &Request) -> Result<Reply, ApiError> {
+/// The paired phone that sent this, if any.
+pub(super) fn phone(shared: &Shared, request: &Request) -> Option<String> {
+    request
+        .header("authorization")
+        .and_then(bearer)
+        .and_then(|token| shared.profile.authorize(token))
+}
+
+pub(super) fn handle(
+    shared: &Shared,
+    request: &Request,
+    phone: Option<String>,
+) -> Result<Reply, ApiError> {
     if request.header("origin").is_some() {
         return Err(ApiError::new(
             403,
@@ -41,10 +53,6 @@ pub(super) fn handle(shared: &Shared, request: &Request) -> Result<Reply, ApiErr
             "The player accepts only JSON.",
         ));
     }
-    let phone = request
-        .header("authorization")
-        .and_then(bearer)
-        .and_then(|token| shared.profile.authorize(token));
     match request.path.as_str() {
         "/v1/info" => {
             only(request, "GET")?;
@@ -215,7 +223,7 @@ fn pair(shared: &Shared, body: PairBody) -> Result<Reply, ApiError> {
                     ..ApiError::new(
                         429,
                         "pairing_locked",
-                        "Too many attempts to pair. Try again in a minute.",
+                        "Too many attempts to pair. Try again later.",
                     )
                 },
             })?;

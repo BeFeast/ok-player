@@ -16,7 +16,11 @@ time, and a client ignores the ones it does not know.
 - It accepts connections only from loopback, private IPv4 ranges
   (10/8, 172.16/12, 192.168/16), link-local 169.254/16 and the shared range
   100.64/10 that overlay networks use. Any other peer is dropped without a
-  reply. The address decides who may knock, never who is trusted.
+  reply. So is a connection that came in on an address the player does not
+  offer to phones, for example an office VPN. The address decides who may knock,
+  never who is trusted.
+- Devices that have not shown a token get four connections each and sixteen
+  together, so that they cannot keep a paired phone out.
 - Default port: 44650/tcp on IPv4. If it is taken, the system picks a free one.
   The phone always uses the advertised or last reported port.
 
@@ -69,7 +73,8 @@ above gives 400 `bad_request`, 405 `method`, 411 `length_required` or 413
 A wrong code gives 403 `wrong_code` with `attempts_left`. After five wrong codes
 or 60 seconds the pairing is gone: 410 `pairing_expired`. While another phone is
 pairing: 409 `pairing_busy`. Three pairings in a row that nobody confirmed lock
-pairing for 60 seconds: 429 `pairing_locked` with `retry_after` in seconds.
+pairing for 60 seconds: 429 `pairing_locked` with `retry_after` in seconds. Every
+further lock is twice as long, up to an hour, until a phone has paired.
 
 `POST /v1/pair/cancel` `{"pairing_id":"…"}` → 200 `{}`. The code leaves the
 player's screen and another phone can pair at once. A cancelled pairing still
@@ -145,7 +150,8 @@ a choice. `continue` covers the main film library and the shows.
 An item: `id` (opaque), `type` (`folder` or `video`), `source`, `title`, and when known
 `subtitle`, `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
 `list`, `posters` (2:3) or `videos` (16:9). `next` is a cursor for the following
-page or null. An `artwork` that starts with `/` is read from the player with the
+page or null; only cursors the player gave out are accepted for account feeds.
+An `artwork` that starts with `/` is read from the player with the
 token. One that starts with `https://` is a public picture the phone loads itself.
 
 A source that needs a sign-in on the player still has its folder; opening it

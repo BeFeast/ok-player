@@ -145,6 +145,29 @@ impl Running {
     }
 }
 
+/// Which source was opened in a Private Session. It can play on after the
+/// session ends, and stays unnamed until another one is opened.
+#[derive(Default)]
+struct PrivateSource {
+    /// The source the session began with, which was open before.
+    before: Option<u64>,
+    opened: Option<u64>,
+}
+
+impl PrivateSource {
+    fn follow(&mut self, private: bool, source: u64) {
+        if !private {
+            self.before = None;
+        } else if *self.before.get_or_insert(source) != source {
+            self.opened = Some(source);
+        }
+    }
+
+    fn is(&self, source: u64) -> bool {
+        self.opened == Some(source)
+    }
+}
+
 /// Lives in `PlayerState`. The main loop reconciles it with the settings.
 pub(crate) struct RemoteControl {
     host: Arc<Host>,
@@ -156,6 +179,7 @@ pub(crate) struct RemoteControl {
     dialog: Option<PairingDialog>,
     /// The play a phone waits for. Another play or a stop replaces it.
     wanted_play: Option<String>,
+    private_source: PrivateSource,
     closed: bool,
     port: u16,
     /// Tests keep off the system bus and the network.
@@ -179,6 +203,7 @@ impl Default for RemoteControl {
             retry_after: None,
             dialog: None,
             wanted_play: None,
+            private_source: PrivateSource::default(),
             closed: false,
             port: remote::DEFAULT_PORT,
             announce: true,
@@ -403,6 +428,8 @@ fn tick(
 ) {
     {
         let mut state = state.borrow_mut();
+        let (private, source) = (state.private_session, state.source_generation);
+        state.remote.private_source.follow(private, source);
         let enabled = state.settings.remote_control_enabled();
         if !enabled && state.remote.running.is_none() && state.remote.problem.is_none() {
             return;
@@ -458,6 +485,13 @@ fn publish(state: &PlayerState, name: &str, mpris: &Mutex<MprisSnapshot>) {
         let library = state.library.upgrade()?;
         library.playing_item(stream)
     });
+    if state.remote.private_source.is(playing.source) {
+        playing.title = None;
+        playing.media = None;
+        playing.item = None;
+        playing.artwork = None;
+        playing.message = None;
+    }
     let cookies = (!state.private_session
         && state.settings.youtube_cookies_source()
             == okp_core::settings::YoutubeCookiesSource::File)

@@ -5,7 +5,9 @@ use std::time::Duration;
 pub(super) const LIFETIME: Duration = Duration::from_secs(60);
 const ATTEMPTS: u32 = 5;
 const MAX_UNCONFIRMED: u32 = 3;
+/// Doubles with every lock in a row, or a patient device could guess for weeks.
 const LOCKOUT: Duration = Duration::from_secs(60);
+const MAX_LOCKOUT: Duration = Duration::from_secs(60 * 60);
 
 pub(super) struct Active {
     pub(super) id: String,
@@ -21,6 +23,8 @@ pub(super) struct Active {
 pub(super) struct Pairing {
     active: Option<Active>,
     unconfirmed: u32,
+    /// Locks since a phone last paired.
+    locks: u32,
     locked_until: Option<Duration>,
 }
 
@@ -89,6 +93,7 @@ impl Pairing {
             .ok_or(ConfirmError::Expired)?;
         if same_secret(active.code.as_bytes(), code.trim().as_bytes()) {
             self.unconfirmed = 0;
+            self.locks = 0;
             return self.active.take().ok_or(ConfirmError::Expired);
         }
         active.attempts_left -= 1;
@@ -134,7 +139,9 @@ impl Pairing {
         self.unconfirmed += 1;
         if self.unconfirmed >= MAX_UNCONFIRMED {
             self.unconfirmed = 0;
-            self.locked_until = Some(ended + LOCKOUT);
+            let lockout = LOCKOUT.saturating_mul(1 << self.locks.min(6));
+            self.locks += 1;
+            self.locked_until = Some(ended + lockout.min(MAX_LOCKOUT));
         }
     }
 }
@@ -230,6 +237,30 @@ mod tests {
             Err(StartError::Locked { retry_after: 1 })
         );
         start(&mut pairing, "b", 130).unwrap();
+    }
+
+    #[test]
+    fn every_lock_in_a_row_is_longer_until_a_phone_pairs() {
+        let mut pairing = Pairing::default();
+        let mut now = 0;
+        let mut lock = |pairing: &mut Pairing| {
+            for _ in 0..3 {
+                let (id, _) = start(pairing, "a", now).unwrap();
+                assert!(pairing.cancel(&id, at(now)));
+            }
+            let Err(StartError::Locked { retry_after }) = start(pairing, "a", now) else {
+                panic!("three unconfirmed pairings lock");
+            };
+            now += retry_after;
+            (retry_after, now)
+        };
+        for expected in [60, 120, 240, 480, 960, 1920, 3600, 3600] {
+            assert_eq!(lock(&mut pairing).0, expected);
+        }
+        let (_, open) = lock(&mut pairing);
+        let (id, code) = start(&mut pairing, "a", open).unwrap();
+        pairing.confirm(&id, &code, at(open)).unwrap();
+        assert_eq!(lock(&mut pairing).0, 60);
     }
 
     #[test]
