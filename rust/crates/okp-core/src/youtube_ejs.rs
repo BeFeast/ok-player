@@ -2170,8 +2170,7 @@ exit 127
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).unwrap();
             }
-            fs::write(path, content).unwrap();
-            fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+            okp_test_fixtures::write_executable(path, content);
         }
 
         const TEST_LIB_JS: &str = "const lib = { helper: (x) => 'p:' + x };\n";

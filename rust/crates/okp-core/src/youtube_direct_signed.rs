@@ -1623,7 +1623,6 @@ mod tests {
         use super::*;
         use std::io::{BufRead, BufReader, ErrorKind, Write};
         use std::net::TcpListener;
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::thread;
@@ -1632,8 +1631,7 @@ mod tests {
             let yt_dlp = root.join("yt-dlp/current/yt-dlp");
             let solver = root.join("yt-dlp/current/_internal/yt_dlp_ejs/yt/solver");
             fs::create_dir_all(&solver).unwrap();
-            fs::write(&yt_dlp, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(&yt_dlp, fs::Permissions::from_mode(0o755)).unwrap();
+            okp_test_fixtures::write_executable(&yt_dlp, "#!/bin/sh\nexit 0\n");
             fs::write(solver.join("lib.min.js"), "const lib = 1;\n").unwrap();
             fs::write(solver.join("core.min.js"), "const core = 1;\n").unwrap();
 
@@ -1673,8 +1671,7 @@ for line in sys.stdin:
                 "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'deno 2.9.9'; exit 0; fi\nfor a in \"$@\"; do last=\"$a\"; done\nexec python3 '{}' \"$last\"\n",
                 worker_py.display()
             );
-            fs::write(&fake_deno, shim).unwrap();
-            fs::set_permissions(&fake_deno, fs::Permissions::from_mode(0o755)).unwrap();
+            okp_test_fixtures::write_executable(&fake_deno, shim);
 
             let broker = EjsBroker::start(&yt_dlp, &fake_deno, Some(cache_dir)).unwrap();
             assert!(broker.wait_worker_ready_for_test());

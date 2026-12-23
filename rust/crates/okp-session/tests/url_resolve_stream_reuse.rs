@@ -8,7 +8,6 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
@@ -87,8 +86,7 @@ impl Rig {
              {{\"url\":\"{base}&itag=251\",\"vcodec\":\"none\",\"acodec\":\"opus\"}}]}}\\n'\n"
         );
         let executable = dir.join("yt-dlp");
-        fs::write(&executable, script).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&executable, script);
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver
             .configure(

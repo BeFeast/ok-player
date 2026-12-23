@@ -4,10 +4,8 @@
 //! stands in for the real tool.
 #![cfg(unix)]
 
-use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,8 +21,7 @@ const DIRECT: &str = "https://cdn.example.test/clip.mp4";
 
 fn fake_yt_dlp(dir: &Path, script: &str) -> PathBuf {
     let path = dir.join("yt-dlp");
-    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    okp_test_fixtures::write_executable(&path, format!("#!/bin/sh\n{script}\n"));
     path
 }
 

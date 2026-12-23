@@ -3501,7 +3501,7 @@ mod tests {
     fn resolve_with_fake_yt_dlp_handles_success_timeout_and_cancellation() {
         let root = tempfile::tempdir().expect("tempdir");
         let fake = root.path().join("fake-yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &fake,
             r#"#!/bin/sh
 case "$*" in
@@ -3520,9 +3520,7 @@ case "$*" in
 esac
 exit 1
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let control = Arc::new(ResolveControl::new());
         let ok = resolve_with_yt_dlp(
@@ -3587,8 +3585,10 @@ exit 1
         let payload = root.path().join("metadata.json");
         fs::write(&payload, json).unwrap();
         let fake = root.path().join("fake-yt-dlp");
-        fs::write(&fake, format!("#!/bin/sh\ncat '{}'\n", payload.display())).unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(
+            &fake,
+            format!("#!/bin/sh\ncat '{}'\n", payload.display()),
+        );
 
         let resolved = resolve_with_yt_dlp(
             &fake,
@@ -3688,7 +3688,7 @@ exit 1
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("standby-yt-dlp");
         let pid_file = dir.path().join("standby.pid");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &script,
             format!(
                 r#"#!/bin/sh
@@ -3703,9 +3703,7 @@ fi
 "#,
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let key = StandbyKey {
             executable: script.clone(),
@@ -3734,12 +3732,10 @@ fi
 
         // Dropping an unconsumed standby must terminate the child process promptly.
         let unconsumed_script = dir.path().join("sleeper");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &unconsumed_script,
             format!("#!/bin/sh\necho $$ > '{}'\nsleep 30\n", pid_file.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&unconsumed_script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let sleeper_key = StandbyKey {
             executable: unconsumed_script,
             args: vec![],
@@ -3769,7 +3765,7 @@ fi
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("slow-standby");
         let pid_file = dir.path().join("slow.pid");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &script,
             format!(
                 r#"#!/bin/sh
@@ -3779,9 +3775,7 @@ sleep 30
 "#,
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let key = StandbyKey {
             executable: script,

@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
+use okp_test_fixtures::write_executable;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -762,15 +762,6 @@ impl XvfbFixture {
         fs::read_to_string(self.root.join(format!("{name}-evidence.txt")))
             .expect("Xvfb evidence should be captured")
     }
-}
-
-fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("fake executable should be written");
-    let mut permissions = fs::metadata(path)
-        .expect("fake executable metadata should be readable")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).expect("fake executable should be executable");
 }
 
 /// Like the real one, it answers only once the server of this session is up. A probe that
