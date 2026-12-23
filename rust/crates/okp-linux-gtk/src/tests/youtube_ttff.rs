@@ -4,7 +4,6 @@
 use super::*;
 use okp_core::url_resolver::UrlResolverMode;
 use okp_session::status::UrlOpenStep;
-use std::os::unix::fs::PermissionsExt;
 
 const WATCH: &str = "https://www.youtube.com/watch?v=fixture1250";
 
@@ -13,8 +12,7 @@ fn player_with_fake_yt_dlp(root: &Path, body: &str) -> Rc<RefCell<PlayerState>> 
     let script = format!(
         "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\nprintf '%s\\n' \"$*\" >> calls\n{body}\n"
     );
-    fs::write(&executable, script).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    okp_test_fixtures::write_executable(&executable, script);
     let mut state = PlayerState {
         mpv: Some(Mpv::new().unwrap()),
         history: history::HistoryStore::open_test(root.join("history.json")),

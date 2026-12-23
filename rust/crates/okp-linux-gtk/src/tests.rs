@@ -3282,18 +3282,15 @@ fn portable_make_default_registers_and_launches_the_appimage() {
         Some(OTHER_LINK_HANDLER)
     );
 
-    use std::os::unix::fs::PermissionsExt;
     let appimage = desktop.path().join(r#"OK Player "$%\`.AppImage"#);
     let output = desktop.path().join("media.out");
-    fs::write(
+    okp_test_fixtures::write_executable(
         &appimage,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$APPIMAGE_EXTRACT_AND_RUN\" \"$@\" > '{}'\n",
             output.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&appimage, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     ensure_media_desktop_entry(Some(&data), None, || {
         media_desktop_launcher(Some(appimage.clone()), true, || {
             panic!("use the outer AppImage")

@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
+use okp_test_fixtures::write_executable;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -111,13 +111,4 @@ fn numeric_generations(out: &Path) -> Vec<u64> {
 
 fn repository_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
-}
-
-fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("write executable");
-    let mut permissions = fs::metadata(path)
-        .expect("executable metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).expect("set executable permissions");
 }

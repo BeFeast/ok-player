@@ -60,6 +60,39 @@ pub fn unique_temp_dir(prefix: &str) -> TempDir {
         .expect("temporary fixture directory should be created")
 }
 
+/// Write a script or program that the test starts afterwards, and make it executable.
+///
+/// Linux refuses to start a file that any process holds open for writing ("Text file busy").
+/// With `fs::write` that process can be a stranger: a child that another test thread forks
+/// while the file is open inherits the handle and keeps it until its own exec, however long
+/// that takes on a loaded machine. Here a child process does the writing, so this process
+/// never has a write handle to pass on, and the file can be started as soon as this returns.
+#[track_caller]
+pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
+    let contents = contents.as_ref();
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", r#"cat >"$1" && chmod 755 "$1""#, "sh"])
+            .arg(path)
+            // Some tests narrow PATH to their own fakes.
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("start the writer of a test executable");
+        let sent = writer.stdin.take().expect("piped").write_all(contents);
+        let status = writer.wait().expect("wait for the writer");
+        assert!(
+            sent.is_ok() && status.success(),
+            "could not write {}: {sent:?}, {status}",
+            path.display()
+        );
+    }
+    #[cfg(not(unix))]
+    fs::write(path, contents).expect("write a test executable");
+}
+
 /// Output from a real Velopack pack invocation used by packaging contract
 /// tests. Dropping the fixture removes its temporary package tree.
 #[derive(Debug)]
@@ -193,6 +226,52 @@ mod tests {
         assert!(
             name.starts_with("okp-fixtures-selftest-"),
             "unexpected name: {name}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_written_executable_starts_while_other_threads_are_forking() {
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let dir = unique_temp_dir("okp-fixtures-busy");
+        // Long enough to write that several forks fall into it.
+        let mut script = b"#!/bin/sh\nexit 0\n".to_vec();
+        script.resize(8 << 20, b'\n');
+        let done = AtomicBool::new(false);
+        let busy = std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let mut child = Command::new("/bin/sh");
+                        child.args(["-c", "exit 0"]);
+                        // A child waiting for a CPU between fork and exec.
+                        unsafe {
+                            child.pre_exec(|| {
+                                std::thread::sleep(Duration::from_millis(20));
+                                Ok(())
+                            });
+                        }
+                        child.status().expect("start a bystander");
+                    }
+                });
+            }
+            let busy: Vec<_> = (0..10)
+                .filter_map(|round| {
+                    let path = dir.path().join(format!("tool-{round}"));
+                    write_executable(&path, &script);
+                    Command::new(&path).status().err()
+                })
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            busy
+        });
+        assert!(
+            busy.is_empty(),
+            "{} of 10 did not start: {busy:?}",
+            busy.len()
         );
     }
 

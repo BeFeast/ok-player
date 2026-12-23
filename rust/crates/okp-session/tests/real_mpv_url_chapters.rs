@@ -9,7 +9,6 @@ mod common;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::thread;
 
@@ -75,8 +74,7 @@ fn serve(body: Vec<u8>) -> u16 {
 
 fn fake_yt_dlp(dir: &Path, json: &str) -> String {
     let path = dir.join("yt-dlp");
-    fs::write(&path, format!("#!/bin/sh\ncat <<'JSON'\n{json}\nJSON\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    okp_test_fixtures::write_executable(&path, format!("#!/bin/sh\ncat <<'JSON'\n{json}\nJSON\n"));
     path.to_string_lossy().into_owned()
 }
 
@@ -189,8 +187,7 @@ done
 exit 1
 "#
     );
-    fs::write(&tool, script).unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    okp_test_fixtures::write_executable(&tool, script);
     let session = Session::new(&headless_config(root.path())).unwrap();
     assert_eq!(
         session.dispatch(&Command::ConfigureUrlResolver {

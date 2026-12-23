@@ -50,12 +50,8 @@ where
 
 #[cfg(unix)]
 fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    fs::write(&path, body).expect("write fake ffmpeg script");
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
+    okp_test_fixtures::write_executable(&path, body);
     path
 }
 

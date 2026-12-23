@@ -1,6 +1,5 @@
 use super::*;
 use okp_core::url_resolver::UrlResolverMode;
-use std::os::unix::fs::PermissionsExt;
 
 const PAGE: &str = "https://music.youtube.com/playlist?list=PLfixture&si=discard";
 const WATCH: &str = "https://music.youtube.com/watch?v=fixture0007&list=PLfixture";
@@ -15,7 +14,7 @@ fn player(root: &Path) -> Rc<RefCell<PlayerState>> {
         serde_json::json!({"entries":entries}).to_string(),
     )
     .unwrap();
-    fs::write(
+    okp_test_fixtures::write_executable(
         &executable,
         r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -27,9 +26,7 @@ case "$*" in
     *) exit 2 ;;
 esac
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut state = PlayerState {
         mpv: Some(Mpv::new().unwrap()),
         history: history::HistoryStore::open_test(root.join("history.json")),

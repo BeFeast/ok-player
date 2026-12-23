@@ -3680,12 +3680,11 @@ mod tests {
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
 
     const ACCOUNT_PAGE: &str = "https://youtu.be/fixture0001";
 
     fn connected_resolver(exe: &Path) -> SessionUrlResolver {
-        fs::write(
+        okp_test_fixtures::write_executable(
             exe,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -3699,9 +3698,7 @@ if [ -f refuse ]; then
 fi
 printf '{"title":"Requested","duration":50,"url":"http://127.0.0.1:9/movie.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.configure_access(true, false);
         resolver.config.managed_executable = Some(exe.to_path_buf());
@@ -3883,7 +3880,7 @@ printf '{"title":"Requested","duration":50,"url":"http://127.0.0.1:9/movie.mp4?e
              .youtube.com\tTRUE\t/\tTRUE\t4102444800\tSAPISID\tfixture\n",
         )
         .unwrap();
-        fs::write(
+        okp_test_fixtures::write_executable(
             &exe,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -3905,9 +3902,7 @@ case "$*" in
     ;;
 esac
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.configure_access(false, false);
         resolver.config.managed_executable = Some(exe.to_path_buf());
@@ -4185,8 +4180,7 @@ esac
             (&runtime.executable_path(), "#!/bin/sh\nexit 1\n"),
         ] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, body).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            okp_test_fixtures::write_executable(path, body);
         }
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable.clone());
@@ -4319,7 +4313,7 @@ esac
     fn guest_can_open_first_and_full_result_supplies_metadata_and_fallback() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-guest-race");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -4327,9 +4321,7 @@ echo 1 >> invocations
 while [ ! -f proceed ]; do sleep 0.02; done
 printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800","chapters":[{"start_time":0,"title":"Opening"}]}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         let stream = guest_fixture(url, 206);
@@ -4386,16 +4378,14 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
     fn queue_and_dialog_prefetches_keep_separate_slots() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-queue-prefetch-slots");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 while [ ! -f proceed ]; do sleep 0.02; done
 printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let dialog = "https://www.youtube.com/watch?v=fixture0001";
         let queued = "https://www.youtube.com/watch?v=fixture0002";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
@@ -4451,7 +4441,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
     fn queue_prefetch_waits_until_the_current_open_settles() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-queue-prefetch-settled");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -4460,9 +4450,7 @@ printf '%s\n' "$url" >> calls
 while [ ! -f proceed ]; do sleep 0.02; done
 printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let calls = || fs::read_to_string(directory.path().join("calls")).unwrap_or_default();
         let current = "https://www.youtube.com/watch?v=fixture0001";
         let queued = "https://www.youtube.com/watch?v=fixture0002";
@@ -4508,7 +4496,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
     fn an_open_adopts_an_unfinished_queue_prefetch() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-queue-prefetch-unfinished");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -4519,9 +4507,7 @@ if [ ! -f first ]; then
 fi
 printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let calls = || fs::read_to_string(directory.path().join("calls")).unwrap_or_default();
         let second = "https://www.youtube.com/watch?v=fixture0002";
         let third = "https://www.youtube.com/watch?v=fixture0003";
@@ -4558,16 +4544,14 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
     fn an_open_that_adopts_a_prefetch_still_races_the_guest_stream() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-guest-race-prefetch");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 while [ ! -f proceed ]; do sleep 0.02; done
 printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable.clone());
@@ -4621,12 +4605,10 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
     fn a_failed_dialog_extractor_does_not_discard_a_ready_guest_stream() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-early-error");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             "#!/bin/sh\necho 'ERROR: network unavailable' >&2\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable.clone());
         let url = "https://www.youtube.com/watch?v=fixture0001";
@@ -4656,8 +4638,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
     fn replacing_or_dismissing_a_dialog_drops_the_early_guest_lookup() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-dialog-guest");
         let executable = directory.path().join("yt-dlp");
-        fs::write(&executable, "#!/bin/sh\nexec sleep 8\n").unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&executable, "#!/bin/sh\nexec sleep 8\n");
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable);
         let (sent, started) = mpsc::channel();
@@ -4708,7 +4689,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
     fn a_guest_stream_the_engine_cannot_open_falls_back_to_the_racing_extractor() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-guest-fallback");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -4716,9 +4697,7 @@ echo 1 >> invocations
 while [ ! -f proceed ]; do sleep 0.02; done
 printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         let stream = guest_fixture(url, 206);
@@ -4757,7 +4736,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
     fn refused_guest_stream_adopts_in_flight_racing_extractor_without_restarting() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-carried-race");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -4765,9 +4744,7 @@ echo 1 >> invocations
 while [ ! -f proceed ]; do sleep 0.02; done
 printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         let stream = guest_fixture(url, 503);
@@ -4805,7 +4782,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         for poll_first in [false, true] {
             let directory = okp_test_fixtures::unique_temp_dir("okp-carried-progress");
             let executable = directory.path().join("yt-dlp");
-            fs::write(
+            okp_test_fixtures::write_executable(
                 &executable,
                 r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -4818,9 +4795,7 @@ case "$*" in
     exit 1 ;;
 esac
 "#,
-            )
-            .unwrap();
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let url = "https://www.youtube.com/watch?v=fixture0001";
             let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
             let stream = guest_fixture(url, 503);
@@ -4877,8 +4852,7 @@ esac
     fn a_guest_queue_cannot_publish_an_inflight_public_prefetch() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-private-prefetch");
         let executable = directory.path().join("yt-dlp");
-        fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&executable, "#!/bin/sh\nexit 1\n");
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable);
         resolver.prefetch(Some("https://www.youtube.com/watch?v=fixture0001"));
@@ -4892,7 +4866,7 @@ esac
     fn a_completed_prefetch_continues_at_verification_without_repeating_public_attempts() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-prefetch-verification");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -4900,9 +4874,7 @@ echo 1 >> invocations
 echo 'ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot. Use --cookies' >&2
 exit 1
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable.clone());
         resolver.web_view = true;
@@ -4949,16 +4921,14 @@ exit 1
     fn completed_prefetch_warms_stream_cache() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-prefetch-warm");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 echo 1 >> invocations
 printf '{"title":"Prefetched","duration":50,"url":"http://127.0.0.1:9/pre.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable.clone());
@@ -5040,12 +5010,10 @@ printf '{"title":"Prefetched","duration":50,"url":"http://127.0.0.1:9/pre.mp4?ex
     fn extractor_failure_waits_for_the_guest_and_a_refused_guest_stream_reopens() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-guest-race-extractor-error");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             "#!/bin/sh\necho 'ERROR: extractor failed' >&2\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         for (status, refused) in [(206, false), (503, true)] {
             let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
@@ -5092,7 +5060,7 @@ printf '{"title":"Prefetched","duration":50,"url":"http://127.0.0.1:9/pre.mp4?ex
     fn refusal_retry_recovers_via_ephemeral_guest_when_extractor_hits_bot_wall() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-refusal-botwall-guest");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -5105,9 +5073,7 @@ case "$*" in
 esac
 printf '{"title":"Initial","duration":50,"url":"http://127.0.0.1:9/initial.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         let guest_stream = guest_fixture(url, 206);
@@ -5142,7 +5108,7 @@ printf '{"title":"Initial","duration":50,"url":"http://127.0.0.1:9/initial.mp4?e
     fn private_session_recovers_via_ephemeral_guest_without_cookies_or_cache() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-private-ephemeral-guest");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -5150,9 +5116,7 @@ printf '%s\n' "$*" >> invocations
 echo 'ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot.' >&2
 exit 1
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.set_external_cookies(Some(youtube_access::ExternalCookies::Browser(
@@ -5200,15 +5164,13 @@ exit 1
     fn private_session_never_falls_back_to_shared_guest_when_ephemeral_absent() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-private-no-shared-guest");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 echo 'ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot.' >&2
 exit 1
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.set_private(true);
@@ -5239,7 +5201,7 @@ exit 1
     fn take_refused_on_guest_stream_hands_off_to_racing_extractor() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-guest-refused-handoff");
         let executable = directory.path().join("yt-dlp");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &executable,
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
@@ -5247,9 +5209,7 @@ echo 1 >> invocations
 while [ ! -f proceed ]; do sleep 0.02; done
 printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         let stream = guest_fixture(url, 403);
@@ -5345,8 +5305,7 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
         );
         let exe = tool.executable_path();
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, "#!/bin/sh\nexit 0\n");
 
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.set_cache_dir(Some(cache_root.clone()));
@@ -5506,8 +5465,7 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
         ] {
             let exe = tool.executable_path();
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            fs::write(&exe, body).unwrap();
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            okp_test_fixtures::write_executable(&exe, body);
             let state_dir = match spec {
                 managed_tools::Packaging::ZipDir { .. } => exe.parent().unwrap().parent().unwrap(),
                 _ => exe.parent().unwrap(),
@@ -5580,8 +5538,7 @@ done
 "#,
             log = batch_log.display()
         );
-        fs::write(&mac_exe, batch_script).unwrap();
-        fs::set_permissions(&mac_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&mac_exe, batch_script);
         enabled.config.managed_executable = Some(mac_exe.clone());
         enabled.managed = vec![mac_yt, deno_tool];
         enabled.maybe_replenish_standby();
@@ -5625,9 +5582,8 @@ done
         let deno_exe = deno_tool.executable_path();
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::create_dir_all(deno_exe.parent().unwrap()).unwrap();
-        fs::write(&deno_exe, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&deno_exe, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(
+        okp_test_fixtures::write_executable(&deno_exe, "#!/bin/sh\nexit 0\n");
+        okp_test_fixtures::write_executable(
             &exe,
             format!(
                 r#"#!/bin/sh
@@ -5647,9 +5603,7 @@ esac
 "#,
                 log = calls_log.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.set_prewarm_managed_tools(true);
@@ -5718,9 +5672,8 @@ esac
         let deno_exe = deno_tool.executable_path();
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::create_dir_all(deno_exe.parent().unwrap()).unwrap();
-        fs::write(&deno_exe, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&deno_exe, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(
+        okp_test_fixtures::write_executable(&deno_exe, "#!/bin/sh\nexit 0\n");
+        okp_test_fixtures::write_executable(
             &exe,
             format!(
                 r#"#!/bin/sh
@@ -5732,9 +5685,7 @@ sleep 30
                 pid = pid_file.display(),
                 state = state_file.display(),
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.set_prewarm_managed_tools(true);
@@ -5812,8 +5763,7 @@ sleep 30
         ] {
             let exe = tool.executable_path();
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            fs::write(&exe, body).unwrap();
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            okp_test_fixtures::write_executable(&exe, body);
             let state_dir = match spec {
                 managed_tools::Packaging::ZipDir { .. } => exe.parent().unwrap().parent().unwrap(),
                 _ => exe.parent().unwrap(),
@@ -5890,12 +5840,10 @@ sleep 30
         fs::create_dir_all(deno_exe.parent().unwrap()).unwrap();
         fs::write(solver_dir.join("lib.min.js"), lib_js).unwrap();
         fs::write(solver_dir.join("core.min.js"), core_js).unwrap();
-        fs::write(
+        okp_test_fixtures::write_executable(
             &yt_exe,
             "#!/bin/sh\nprintf '{\"title\":\"EJS\",\"duration\":15,\"height\":1080,\"url\":\"http://127.0.0.1:9/v.mp4\"}\\n'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&yt_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let worker_py = root.join("fake-worker.py");
         let wlog_str = worker_log
@@ -5957,16 +5905,14 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
                 worker_py.display()
             )
         };
-        fs::write(
+        okp_test_fixtures::write_executable(
             &deno_exe,
             format!(
                 "#!/bin/sh\n{dlog}if [ \"$1\" = \"--version\" ]; then\n  echo \"deno 2.0.0-test\"\n  exit 0\nfi\n{run_action}\n",
                 dlog = dlog_str,
                 run_action = run_action
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&deno_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let now = unix_now();
         for (spec, tool) in [
@@ -6371,15 +6317,13 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
 
     #[cfg(unix)]
     fn write_logging_yt_dlp_stub(exe: &Path, log_path: &Path) {
-        fs::write(
+        okp_test_fixtures::write_executable(
             exe,
             format!(
                 "#!/bin/sh\nprintf 'RUN:%s\\n' \"$*\" >> '{}'\nprintf '{{\"title\":\"FALLBACK\",\"duration\":60,\"height\":1080,\"url\":\"http://127.0.0.1:9/v.mp4\"}}\\n'\n",
                 log_path.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     #[cfg(unix)]
