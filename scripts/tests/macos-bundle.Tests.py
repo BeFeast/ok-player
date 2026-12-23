@@ -158,6 +158,8 @@ class InfoPlistTests(unittest.TestCase):
         self.assertEqual(info["CFBundleIconFile"], ICON.name)
         self.assertEqual(info["LSMinimumSystemVersion"], "14.0")
         self.assertTrue(info["NSLocalNetworkUsageDescription"].strip())
+        # Without it macOS refuses to announce the remote-control server.
+        self.assertEqual(info["NSBonjourServices"], ["_okplayer._tcp"])
         self.assertEqual((info["CFBundleShortVersionString"], info["CFBundleVersion"]), ("2.0.0", "1.3"))
 
     def test_the_template_carries_no_document_types(self):
