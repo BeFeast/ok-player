@@ -731,4 +731,67 @@ mod tests {
             assert!(ink >= 7.0, "{active:?} stage ink {ink:.2}:1");
         }
     }
+
+    /// The value GTK uses for a colour name: the last definition wins.
+    fn defined<'a>(css: &'a str, name: &str) -> &'a str {
+        let prefix = format!("@define-color {name} ");
+        css.lines()
+            .filter_map(|line| line.trim().strip_prefix(prefix.as_str()))
+            .next_back()
+            .unwrap_or_else(|| panic!("{name} is not defined"))
+            .trim_end_matches(';')
+    }
+
+    /// One test, because the desktop theme is shared by the whole process.
+    #[test]
+    fn a_desktop_theme_colours_the_window_and_only_when_chosen() {
+        let load = |background: &str, foreground: &str, accent: &str| {
+            let theme = DesktopTheme::from_omarchy_colors(&format!(
+                "background = \"{background}\"\nforeground = \"{foreground}\"\naccent = \"{accent}\""
+            ));
+            assert!(theme.is_some());
+            set_desktop_theme(theme);
+        };
+
+        load("#1a1b26", "#a9b1d6", "#7aa2f7");
+        let dark = css_definitions_for(
+            ResolvedPalette::AzureLight,
+            ResolvedPalette::DesktopDark,
+            ResolvedPalette::DesktopDark,
+        );
+        assert_eq!(defined(&dark, "okp_dark_canvas"), "#1A1B26");
+        assert_eq!(defined(&dark, "okp_dark_accent"), "#7AA2F7");
+        assert_eq!(defined(&dark, "okp_stage_accent"), "#7AA2F7");
+        assert_eq!(defined(&dark, "okp_light_canvas"), "#F1F7FF");
+        assert_eq!(defined(&dark, "okp_light_sidebar_top"), "#EAF3FD");
+
+        // A switch to a light theme changes the same palette without a new choice.
+        load("#faf4ed", "#575279", "#56949f");
+        let light = css_definitions_for(
+            ResolvedPalette::DesktopLight,
+            ResolvedPalette::Scope,
+            ResolvedPalette::DesktopLight,
+        );
+        assert_eq!(defined(&light, "okp_light_canvas"), "#FAF4ED");
+        assert_eq!(
+            defined(&light, "okp_light_capsule_bg"),
+            "rgba(250, 244, 237, 0.94)"
+        );
+        assert_ne!(defined(&light, "okp_light_sidebar_top"), "#F1F5FA");
+        assert_eq!(defined(&light, "okp_dark_canvas"), "#23152F");
+        let glass = contrast(
+            stage_accent_fg(ResolvedPalette::DesktopLight),
+            STAGE_GLASS.into(),
+        );
+        assert!(glass >= 4.5, "accent on the video glass {glass:.2}");
+
+        // The other palettes ignore the desktop theme.
+        let azure = css_definitions_for(
+            ResolvedPalette::AzureLight,
+            ResolvedPalette::Scope,
+            ResolvedPalette::AzureLight,
+        );
+        assert_eq!(defined(&azure, "okp_light_sidebar_top"), "#EAF3FD");
+        set_desktop_theme(None);
+    }
 }

@@ -1,7 +1,7 @@
 //! Reads the active Omarchy theme and tells open windows when it changes.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -46,16 +46,25 @@ pub(crate) fn on_change(listener: impl Fn() -> glib::ControlFlow + 'static) {
         if !monitors.is_empty() {
             return;
         }
-        for dir in current_dirs().into_iter().filter(|dir| dir.is_dir()) {
-            let Ok(monitor) = gio::File::for_path(&dir)
-                .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
-            else {
-                continue;
-            };
-            monitor.connect_changed(|_, _, _, _| schedule_reload());
-            monitors.push(monitor);
-        }
+        monitors.extend(
+            current_dirs()
+                .iter()
+                .filter_map(|dir| watch(dir, schedule_reload)),
+        );
     });
+}
+
+/// Watches the directory that holds `theme/`: a switch replaces `theme/` itself, so a
+/// monitor on the colour file would keep watching a deleted one.
+fn watch(dir: &Path, changed: fn()) -> Option<gio::FileMonitor> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let monitor = gio::File::for_path(dir)
+        .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+        .ok()?;
+    monitor.connect_changed(move |_, _, _, _| changed());
+    Some(monitor)
 }
 
 fn schedule_reload() {
@@ -80,4 +89,69 @@ fn schedule_reload() {
             list.retain(|kept| !finished.iter().any(|done| Rc::ptr_eq(kept, done)));
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::Instant;
+
+    thread_local! {
+        static CHANGES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn wait_for_change(context: &glib::MainContext) -> bool {
+        CHANGES.set(0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while CHANGES.get() == 0 && Instant::now() < deadline {
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        CHANGES.get() > 0
+    }
+
+    /// The order of file operations `omarchy-theme-set` uses.
+    fn switch_theme(current: &Path, name: &str) {
+        let next = current.join("next-theme");
+        fs::create_dir(&next).unwrap();
+        fs::write(next.join("colors.toml"), name).unwrap();
+        let theme = current.join("theme");
+        if theme.exists() {
+            fs::remove_dir_all(&theme).unwrap();
+        }
+        fs::rename(&next, &theme).unwrap();
+        fs::write(current.join("theme.name"), name).unwrap();
+    }
+
+    #[test]
+    fn every_theme_switch_is_noticed_not_only_the_first() {
+        let current = tempfile::tempdir().unwrap();
+        switch_theme(current.path(), "first");
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let _monitor = watch(current.path(), || CHANGES.set(CHANGES.get() + 1))
+                    .expect("an existing directory can be watched");
+                for name in ["second", "third"] {
+                    // Drain what the previous switch left behind.
+                    let quiet = Instant::now() + Duration::from_millis(300);
+                    while Instant::now() < quiet {
+                        if !context.iteration(false) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    switch_theme(current.path(), name);
+                    assert!(wait_for_change(&context), "the switch to {name} was missed");
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_desktop_without_a_theme_directory_is_not_watched() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(watch(&home.path().join("missing"), || {}).is_none());
+    }
 }

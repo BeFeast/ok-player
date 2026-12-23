@@ -3099,4 +3099,36 @@ mod tests {
             ResolvedPalette::Scope
         );
     }
+
+    #[test]
+    fn desktop_palette_survives_a_restart_and_follows_the_desktop_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut store = SettingsStore::open_at(path.clone());
+        store.set_appearance_palette(AppearancePalette::AzureLight);
+        store.set_appearance_palette(AppearancePalette::Desktop);
+        store.save().unwrap();
+
+        let store = SettingsStore::open_at(path);
+        assert_eq!(store.appearance_palette(), AppearancePalette::Desktop);
+        // The theme decides light or dark, not the colour scheme the system reports.
+        for system_dark in [false, true] {
+            assert_eq!(
+                store.resolve_appearance(system_dark, Some(false)).active,
+                ResolvedPalette::DesktopLight
+            );
+            let dark = store.resolve_appearance(system_dark, Some(true));
+            assert_eq!(dark.active, ResolvedPalette::DesktopDark);
+            assert!(dark.is_dark());
+        }
+        // Without a desktop theme the palettes chosen before stay in use.
+        assert_eq!(
+            store.resolve_appearance(false, None).active,
+            ResolvedPalette::AzureLight
+        );
+        assert_eq!(
+            store.resolve_appearance(true, None).active,
+            ResolvedPalette::Scope
+        );
+    }
 }

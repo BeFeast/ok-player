@@ -224,3 +224,135 @@ fn display_name(folder: &str) -> Option<String> {
         .collect();
     (!words.is_empty()).then(|| words.join(" ").chars().take(48).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LATTE: &str = r##"
+mode = "light"
+accent = "#1e66f5"
+selection = "#ccd0da"
+background = "#eff1f5"
+foreground = "#4c4f69"
+light_foreground = "#5c5f77"
+red = "#d20f39"
+yellow = "#df8e1d"
+green = "#40a02b"
+cyan = "#179299"
+"##;
+    const TOKYO: &str = r##"
+mode = "dark"
+accent = "#7aa2f7"
+selection = "#292e42"
+background = "#1a1b26"
+foreground = "#a9b1d6"
+light_foreground = "#b4bee6"
+red = "#f7768e"
+yellow = "#e0af68"
+green = "#9ece6a"
+cyan = "#449dab"
+"##;
+    /// Dim text, a muddy accent and no red at all.
+    const HARSH: &str = r##"
+accent = "#78824b"
+selection = "#c0c0c0"
+background = "#222222"
+foreground = "#777777"
+light_foreground = "#555555"
+red = "#50f872"
+yellow = "#333333"
+green = "#2a2a2a"
+cyan = "#222222"
+"##;
+
+    fn theme(colors: &str) -> DesktopTheme {
+        DesktopTheme::from_omarchy_colors(colors).expect("a complete theme")
+    }
+
+    #[test]
+    fn the_theme_supplies_background_and_accent() {
+        let light = theme(LATTE);
+        assert!(!light.dark);
+        assert_eq!(light.canvas, [0xef, 0xf1, 0xf5]);
+        let dark = theme(TOKYO);
+        assert!(dark.dark);
+        assert_eq!(dark.canvas, [0x1a, 0x1b, 0x26]);
+        assert_eq!(dark.accent, [0x7a, 0xa2, 0xf7]);
+        assert_eq!(dark.on_accent, dark.canvas);
+    }
+
+    #[test]
+    fn text_and_controls_stay_readable_whatever_the_theme_says() {
+        for (name, colors) in [("latte", LATTE), ("tokyo", TOKYO), ("harsh", HARSH)] {
+            let theme = theme(colors);
+            assert!(contrast(theme.text, theme.canvas) >= 7.0, "{name} text");
+            assert!(
+                contrast(theme.on_accent, theme.accent) >= 4.5,
+                "{name} label on a filled button"
+            );
+            for (role, color) in [
+                ("text", theme.text),
+                ("muted", theme.text_muted),
+                ("link", theme.link),
+                ("success", theme.success),
+                ("warning", theme.warning),
+                ("danger", theme.danger),
+                ("info", theme.info),
+            ] {
+                for surface in [
+                    theme.canvas,
+                    theme.surface,
+                    theme.surface_raised,
+                    theme.selected,
+                ] {
+                    let ratio = contrast(color, surface);
+                    assert!(ratio >= 4.5, "{name} {role} {ratio:.2} on {surface:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn danger_is_red_even_when_the_theme_has_no_red() {
+        let [red, green, blue] = theme(HARSH).danger;
+        assert!(red > green && red > blue, "{red} {green} {blue}");
+    }
+
+    #[test]
+    fn an_incomplete_or_broken_theme_is_not_offered() {
+        assert_eq!(DesktopTheme::from_omarchy_colors(""), None);
+        for broken in [
+            LATTE.replace("accent", "other"),
+            LATTE.replace("#eff1f5", "#eff1"),
+            LATTE.replace("\"#4c4f69\"", "4"),
+            format!("[colors]\n{LATTE}"),
+        ] {
+            assert_eq!(DesktopTheme::from_omarchy_colors(&broken), None, "{broken}");
+        }
+    }
+
+    #[test]
+    fn loading_follows_a_switch_and_reports_the_moment_without_a_theme() {
+        let current = tempfile::tempdir().unwrap();
+        let dir = current.path().join("theme");
+        assert_eq!(DesktopTheme::load_omarchy(current.path()), None);
+
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("colors.toml"), LATTE).unwrap();
+        std::fs::write(current.path().join("theme.name"), "catppuccin-latte\n").unwrap();
+        let light = DesktopTheme::load_omarchy(current.path()).unwrap();
+        assert_eq!(light.name.as_deref(), Some("Catppuccin Latte"));
+        assert!(!light.dark);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(DesktopTheme::load_omarchy(current.path()), None);
+
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("colors.toml"), TOKYO).unwrap();
+        std::fs::write(current.path().join("theme.name"), "tokyo-night\n").unwrap();
+        let dark = DesktopTheme::load_omarchy(current.path()).unwrap();
+        assert_eq!(dark.name.as_deref(), Some("Tokyo Night"));
+        assert!(dark.dark);
+    }
+}
