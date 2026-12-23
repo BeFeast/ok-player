@@ -38,6 +38,38 @@ pub const fn project(has_media: bool, surface_suppressed: bool, revealed: bool) 
     }
 }
 
+/// Tells a hand on the pointer from a pointer that merely rests over the window.
+///
+/// A toolkit repeats the motion event with unchanged coordinates whenever the
+/// layout under a resting pointer changes, which during playback is about every
+/// clock tick. Counting those as activity restarts the hide delay forever.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PointerActivity {
+    last: Option<(f64, f64)>,
+}
+
+impl PointerActivity {
+    /// Distance from the last counted position that counts as a movement.
+    const MIN_TRAVEL: f64 = 1.0;
+
+    /// Whether a motion event at this position is activity. A held button always
+    /// is: the controls must not disappear in the middle of a drag.
+    pub fn moved(&mut self, x: f64, y: f64, button_held: bool) -> bool {
+        let travelled = self
+            .last
+            .is_none_or(|(last_x, last_y)| (x - last_x).hypot(y - last_y) >= Self::MIN_TRAVEL);
+        if travelled {
+            self.last = Some((x, y));
+        }
+        travelled || button_held
+    }
+
+    /// The pointer left the window; its next position is activity wherever it is.
+    pub fn left(&mut self) {
+        self.last = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
