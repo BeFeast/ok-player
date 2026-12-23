@@ -29,6 +29,9 @@ pub(super) enum Shelf {
     // Songs listed by any other directory, such as a playlist. They keep the
     // server's order and, like Music, only authorize the audio handoff.
     Tracks(uuid::Uuid, uuid::Uuid, u32),
+    /// Rows a paired phone was given or chose. Last, so that a row the window
+    /// lists itself always wins.
+    Offered,
 }
 
 struct Page {
@@ -391,6 +394,16 @@ fn grouped_cards<'a>(
         .collect()
 }
 
+/// Whether the user took this row off Home and has not watched it since.
+pub(super) fn dismissed(hides: &crate::watch_activity::RemoteDismissals, row: &Value) -> bool {
+    let Some(id) = row["remoteID"].as_str() else {
+        return false;
+    };
+    let key = row["seriesID"].as_str().unwrap_or(id);
+    let when = row["lastPlayed"].as_i64().unwrap_or_default();
+    hides.history_hidden(id, when) || hides.shelf_hidden(key, when)
+}
+
 impl Catalogue {
     pub(super) fn update(
         &mut self,
@@ -587,6 +600,10 @@ impl Catalogue {
         map
     }
 
+    pub(super) fn offered(&self) -> &[Value] {
+        self.rows(Shelf::Offered)
+    }
+
     fn rows(&self, shelf: Shelf) -> &[Value] {
         self.pages.get(&shelf).map_or(&[], |page| &page.rows)
     }
@@ -596,14 +613,7 @@ impl Catalogue {
     /// ID before filtering so a completion supersedes a stale resume point.
     pub(super) fn home(&self, viewing: &Viewing) -> Value {
         let hides = viewing.home_dismissals().unwrap_or_default();
-        let hidden = |row: &Value| {
-            let Some(id) = row["remoteID"].as_str() else {
-                return false;
-            };
-            let key = row["seriesID"].as_str().unwrap_or(id);
-            let when = row["lastPlayed"].as_i64().unwrap_or_default();
-            hides.history_hidden(id, when) || hides.shelf_hidden(key, when)
-        };
+        let hidden = |row: &Value| dismissed(&hides, row);
         let mut candidates: Vec<_> = self
             .rows(Shelf::History)
             .iter()
@@ -762,7 +772,7 @@ impl Catalogue {
         }
         self.title(id).is_ok()
             || self.pages.iter().any(|(shelf, page)| {
-                (matches!(shelf, Shelf::Children(..))
+                (matches!(shelf, Shelf::Children(..) | Shelf::Offered)
                     || matches!(shelf, Shelf::Music(r, p, _) if r == p))
                     && page
                         .rows
@@ -860,7 +870,7 @@ impl Catalogue {
         !self.pages.iter().any(|(shelf, page)| {
             !matches!(
                 shelf,
-                Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..)
+                Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..) | Shelf::Offered
             ) && page.rows.iter().any(|row| row["id"] == id)
         })
     }

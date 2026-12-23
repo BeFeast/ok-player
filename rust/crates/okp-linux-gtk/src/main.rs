@@ -130,6 +130,7 @@ mod panels;
 mod playback;
 mod playlist_ops;
 mod presentation;
+mod remote_control;
 mod replay_cache;
 mod save_video;
 mod screenshots;
@@ -431,6 +432,8 @@ struct PlayerState {
     storyboard_timeline: Option<Arc<okp_core::youtube_storyboard_timeline::StoryboardTimeline>>,
     chapters_snapshot: Vec<Chapter>,
     private_session: bool,
+    /// The server for paired phones and its settings row.
+    remote: remote_control::RemoteControl,
     progress_reporter: progress_report::ProgressReporter,
     scribe_subtitles: scribe_subtitles::ScribeSubtitleState,
     history: history::HistoryStore,

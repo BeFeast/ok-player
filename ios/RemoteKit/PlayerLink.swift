@@ -1,0 +1,265 @@
+import Foundation
+import Observation
+
+/// A state and when it arrived; moves the position itself between two polls.
+public struct PlaybackClock: Equatable, Sendable {
+    public var state: PlayerState
+    public var receivedAt: Date
+
+    public init(state: PlayerState, receivedAt: Date) {
+        self.state = state
+        self.receivedAt = receivedAt
+    }
+
+    public func position(at now: Date) -> Double {
+        let moved = state.status == .playing ? max(0, now.timeIntervalSince(receivedAt)) : 0
+        let position = max(0, state.position + moved)
+        guard let duration = state.duration, duration > 0 else { return position }
+        return min(position, duration)
+    }
+}
+
+public enum LinkPhase: Equatable, Sendable {
+    case noPlayer
+    case connecting
+    case connected
+    case needsPairing
+    case lost(RemoteProblem)
+}
+
+/// The connection to the chosen player: finds it, follows its state once a
+/// second, sends commands, and comes back by itself after a loss.
+@MainActor @Observable
+public final class PlayerLink {
+    public typealias Sleep = @Sendable (TimeInterval) async throws -> Void
+
+    public private(set) var player: RememberedPlayer?
+    public private(set) var phase = LinkPhase.noPlayer
+    public private(set) var info: PlayerInfo?
+    public private(set) var clock: PlaybackClock?
+    /// Grows with every new connection, so screens know when to load again.
+    public private(set) var connections = 0
+    /// The last refused action, one sentence.
+    public var notice: String?
+    /// The volume under the user's finger, ahead of what the player reports.
+    private var volumeDraft: Int?
+
+    /// When the player was last heard before a loss.
+    private var lostAt: Date?
+
+    @ObservationIgnored private let memory: PlayerMemory
+    @ObservationIgnored private let tokens: TokenStore
+    @ObservationIgnored private let transport: Transport
+    @ObservationIgnored private let sleep: Sleep
+    @ObservationIgnored private var discovered: [String: PlayerEndpoint] = [:]
+    @ObservationIgnored private var client: PlayerClient?
+    @ObservationIgnored private var loop: Task<Void, Never>?
+    @ObservationIgnored private var lastCommand: Task<Void, Never>?
+    @ObservationIgnored private var volumeTask: Task<Void, Never>?
+    /// Changes when a command starts and ends; a poll that overlaps one is stale.
+    @ObservationIgnored private var epoch = 0
+
+    public init(memory: PlayerMemory, tokens: TokenStore, transport: Transport = NetworkTransport(),
+                sleep: @escaping Sleep = { try await Task.sleep(for: .seconds($0)) }) {
+        self.memory = memory
+        self.tokens = tokens
+        self.transport = transport
+        self.sleep = sleep
+    }
+
+    public var state: PlayerState? { clock?.state }
+    public var volume: Int { volumeDraft ?? Int((state?.volume ?? 0).rounded()) }
+    /// Where playback is now. It stands still while the player is lost, because nobody knows whether it goes on.
+    public func position(at now: Date) -> Double { clock?.position(at: lostAt.map { min($0, now) } ?? now) ?? 0 }
+    /// Volume and mute, or full screen, can be set from here. An Apple TV has neither.
+    public var controlsVolume: Bool { offers("volume") }
+    public var controlsFullscreen: Bool { offers("fullscreen") }
+    /// A player that does not say what it can do keeps every control.
+    private func offers(_ capability: String) -> Bool { info?.capabilities?.contains(capability) ?? true }
+    public var hasItem: Bool { state?.item != nil && state?.status != .idle }
+
+    // MARK: Choosing and life cycle
+
+    public func choose(_ player: RememberedPlayer?) {
+        if player?.id != self.player?.id {
+            clock = nil
+            info = nil
+            lostAt = nil
+            notice = nil
+        }
+        memory.chosenID = player?.id
+        self.player = player
+        resume()
+    }
+
+    /// Starts over at once: on launch, on return to the foreground, on the user's Try again.
+    public func resume() {
+        suspend()
+        guard let player else { phase = .noPlayer; return }
+        if phase == .noPlayer || phase == .needsPairing { phase = .connecting }
+        loop = Task { [weak self] in await self?.follow(player) }
+    }
+
+    /// The app went to the background. The last state stays on screen for the return.
+    public func suspend() {
+        loop?.cancel()
+        loop = nil
+        client = nil
+        if phase == .connected { phase = .connecting }
+    }
+
+    /// New Bonjour results. A lost player that shows up is dialled without waiting.
+    public func setDiscovered(_ players: [DiscoveredPlayer]) {
+        let before = player.flatMap { discovered[$0.id] }
+        discovered = Dictionary(players.map { ($0.id, $0.endpoint) }, uniquingKeysWith: { first, _ in first })
+        guard loop != nil, let player, let now = discovered[player.id], now != before, case .lost = phase else { return }
+        resume()
+    }
+
+    public func endpoints(for player: RememberedPlayer) -> [PlayerEndpoint] {
+        PlayerRace.candidates(discovered: discovered[player.id], remembered: player.addresses)
+    }
+
+    private func follow(_ chosen: RememberedPlayer) async {
+        var schedule = ReconnectSchedule()
+        while !Task.isCancelled {
+            guard let token = tokens.token(for: chosen.id) else { phase = .needsPairing; return }
+            var wasConnected = false
+            do {
+                let client = try await connect(self.player ?? chosen, token: token)
+                wasConnected = true
+                schedule.reset()
+                while true {
+                    try await sleep(1)
+                    let started = epoch
+                    let state = try await client.state()
+                    try Task.checkCancellation()
+                    if started == epoch { clock = PlaybackClock(state: state, receivedAt: Date()) }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                client = nil
+                let problem = RemoteProblem(error, player: self.player?.name ?? chosen.name)
+                if case .pairAgain = problem { phase = .needsPairing; return }
+                // A drop is tried again at once, before the user hears about it.
+                if wasConnected { phase = .connecting; continue }
+                if lostAt == nil { lostAt = clock?.receivedAt }
+                phase = .lost(problem)
+                try? await sleep(schedule.next())
+            }
+        }
+    }
+
+    private func connect(_ player: RememberedPlayer, token: String) async throws -> PlayerClient {
+        let client = try await PlayerClient.paired(with: player, at: endpoints(for: player), token: token, phone: memory.clientID, transport: transport)
+        let (info, peer) = try await client.info()
+        guard info.id == player.id else { throw RemoteProblem.wrongPlayer }
+        guard info.paired else { throw RemoteProblem.pairAgain(info.name) }
+        let state = try await client.state()
+        try Task.checkCancellation()
+        let updated = player.updated(from: info, answeredAt: peer)
+        memory.save(updated)
+        self.player = updated
+        self.info = info
+        self.client = client
+        clock = PlaybackClock(state: state, receivedAt: Date())
+        lostAt = nil
+        connections += 1
+        phase = .connected
+        return client
+    }
+
+    // MARK: Library
+
+    public func browse(node: String?, cursor: String? = nil) async throws -> BrowsePage {
+        try await ask { try await $0.browse(node: node, cursor: cursor) }
+    }
+
+    public func search(source: String, text: String, cursor: String? = nil) async throws -> BrowsePage {
+        try await ask { try await $0.search(source: source, text: text, cursor: cursor) }
+    }
+
+    public func artwork(path: String) async throws -> Data { try await ask { try await $0.artwork(path: path) } }
+
+    private func ask<T>(_ call: (PlayerClient) async throws -> T) async throws -> T {
+        guard let client else { throw RemoteProblem.unreachable(player?.name ?? "the player") }
+        do { return try await call(client) } catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            throw note(error, from: client)
+        }
+    }
+
+    /// A refused signature means pairing again, whichever call found out.
+    private func note(_ error: Error, from asked: PlayerClient) -> RemoteProblem {
+        let problem = RemoteProblem(error, player: player?.name ?? "the player")
+        if case .pairAgain = problem, client?.signer === asked.signer {
+            suspend()
+            phase = .needsPairing
+        }
+        return problem
+    }
+
+    // MARK: Commands
+
+    public func send(_ action: PlayerAction) {
+        // Shown at once, otherwise the slider jumps back until the reply.
+        if case .seek(let seconds) = action, var moved = clock {
+            moved.state.position = seconds
+            moved.receivedAt = Date()
+            clock = moved
+        }
+        let command = PlayerCommand(action)
+        enqueue { try await $0.command(command) }
+    }
+
+    public func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
+        let request = PlayRequest(item: item.id, start: start)
+        enqueue { try await $0.play(request) }
+    }
+
+    /// Only the newest value is sent while an earlier one is on its way.
+    public func setVolume(_ level: Int) {
+        volumeDraft = min(max(level, 0), 100)
+        guard volumeTask == nil else { return }
+        volumeTask = Task {
+            var sent: Int?
+            while let wanted = volumeDraft, wanted != sent {
+                sent = wanted
+                let command = PlayerCommand(.volume(wanted))
+                await execute { try await $0.command(command) }
+            }
+            volumeDraft = nil
+            volumeTask = nil
+        }
+    }
+
+    /// Actions run in the order they were tapped.
+    private func enqueue(_ call: @escaping (PlayerClient) async throws -> PlayerState) {
+        let earlier = lastCommand
+        lastCommand = Task {
+            await earlier?.value
+            await execute(call)
+        }
+    }
+
+    private func execute(_ call: (PlayerClient) async throws -> PlayerState) async {
+        guard let client else {
+            notice = "Not connected to \(player?.name ?? "a player")."
+            return
+        }
+        epoch += 1
+        defer { epoch += 1 }
+        do {
+            let state = try await call(client)
+            guard self.client?.endpoint == client.endpoint else { return }
+            clock = PlaybackClock(state: state, receivedAt: Date())
+            notice = nil
+        } catch {
+            let problem = note(error, from: client)
+            switch problem {
+            case .unavailable(let message), .other(let message): notice = message
+            default: notice = problem.title + "."
+            }
+        }
+    }
+}
