@@ -238,6 +238,13 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         let items = try XCTUnwrap(movies?.json["items"] as? [[String: Any]])
         let film = try XCTUnwrap(items.first { $0["title"] as? String == "Last Local" })
 
+        let found = await phone.get("/v1/search?source=jellyfin&q=midnight")
+        let show = try XCTUnwrap((found?.json["items"] as? [[String: Any]])?.first)
+        XCTAssertEqual(show["title"] as? String, "Midnight Line")
+        XCTAssertEqual(show["subtitle"] as? String, "TV show")
+        let seasons = await phone.get("/v1/browse?node=\(try XCTUnwrap(show["id"] as? String))")
+        XCTAssertEqual((seasons?.json["items"] as? [[String: Any]])?.first?["title"] as? String, "Season 1")
+
         app.navigation.browse(.library)
         let answer = await phone.post("/v1/play", ["id": "a", "item": try XCTUnwrap(film["id"]), "start": "resume"])
         XCTAssertEqual(answer?["status"], "opening")
