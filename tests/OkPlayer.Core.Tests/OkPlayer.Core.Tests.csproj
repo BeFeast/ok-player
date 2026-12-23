@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Tests of the C# bindings against the real okp-ffi library. Build it first, in rust/:
+         cargo build -p okp-ffi
+       Without it this project still builds, and every test that needs the core fails and says so.
+       Set OkpFfiLibrary to test a library from somewhere else, such as a release build. -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <OkpFfiFileName>libokp_ffi.so</OkpFfiFileName>
+    <OkpFfiFileName Condition="$([MSBuild]::IsOSPlatform('Windows'))">okp_ffi.dll</OkpFfiFileName>
+    <OkpFfiFileName Condition="$([MSBuild]::IsOSPlatform('OSX'))">libokp_ffi.dylib</OkpFfiFileName>
+    <OkpCargoTarget>$(CARGO_TARGET_DIR)</OkpCargoTarget>
+    <OkpCargoTarget Condition="'$(OkpCargoTarget)' == ''">$(MSBuildThisFileDirectory)../../rust/target</OkpCargoTarget>
+    <OkpFfiLibrary Condition="'$(OkpFfiLibrary)' == ''">$(OkpCargoTarget)/debug/$(OkpFfiFileName)</OkpFfiLibrary>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+    <ProjectReference Include="..\..\src\OkPlayer.Core\OkPlayer.Core.csproj" />
+    <!-- Next to the tests, as it is next to the installed application. -->
+    <None Include="$(OkpFfiLibrary)" Condition="Exists('$(OkpFfiLibrary)')" Link="$(OkpFfiFileName)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+</Project>

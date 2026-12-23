@@ -128,13 +128,16 @@ jobs:
       - name: APT repository generator policy tests
         run: ./scripts/tests/apt-repo-generator.Tests.sh
 
+      - name: Signed APT archive carry-over tests
+        run: ./scripts/tests/mirror-apt-archive.Tests.sh
+
       - name: Candidate GTK binary resolution stays correct
         run: ./scripts/tests/candidate-gtk-binary.Tests.sh
 
       - name: Candidate packaging-mode boundary stays container+required
         run: ./scripts/tests/candidate-packaging-mode.Tests.sh
 
-      - name: Feeds workflow keeps the signed-archive handoff intact
+      - name: Feeds workflow runs on hosted runners and deploys the whole site
         run: ./scripts/tests/feeds-workflow.Tests.sh
 
       - name: Container ownership handoff stays runtime-agnostic

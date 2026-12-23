@@ -4,7 +4,8 @@
   Build the OK Player Velopack release (auto-updating Setup.exe + portable zip) from a self-contained
   Release publish.
 .DESCRIPTION
-  Publishes the app self-contained for win-x64, stages LICENSE.txt + LICENSE.LGPL-3.0.txt +
+  Builds the shared Rust core (okp_ffi.dll) and publishes the app self-contained for win-x64, stages
+  LICENSE.txt + LICENSE.LGPL-3.0.txt +
   THIRD-PARTY-NOTICES.md + README next
   to it, then runs `vpk pack` to produce the Velopack artifacts in artifacts\releases:
     - OkPlayer-win-Setup.exe      the auto-updating installer users download once
@@ -61,10 +62,14 @@ $vpk = (Get-Command vpk -ErrorAction SilentlyContinue)?.Source
 if (-not $vpk) { $vpk = Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe' }
 if (-not (Test-Path $vpk)) { throw "vpk not found. Install it: dotnet tool install -g vpk --version 1.2.0" }
 
+# The shared Rust core. The publish below copies the staged library next to the exe.
+& (Join-Path $PSScriptRoot '..\scripts\build-windows-ffi.ps1')
+
 Write-Host "Publishing self-contained Release -> $publishDir"
 if (Test-Path $publishDir) { Remove-Item $publishDir -Recurse -Force }
 dotnet publish $appProj -c Release -r win-x64 -o $publishDir -p:Version=$Version
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
+if (-not (Test-Path (Join-Path $publishDir 'okp_ffi.dll'))) { throw 'The publish output has no okp_ffi.dll.' }
 
 # GPLv3 §4 and LGPLv3 §4(b). Both texts get a .txt extension because a bare
 # extensionless file opens in nothing on Windows.

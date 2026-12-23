@@ -916,6 +916,7 @@ fn next_shuffle_value(seed: &mut u64) -> u64 {
 }
 
 /// Prefix of the History key of a local path that is not valid UTF-8 (#1056).
+#[cfg(unix)]
 const ENCODED_PATH_KEY_PREFIX: &str = "file://";
 
 /// How History shows `key`: the key itself, or, for a path that is not valid UTF-8, the
