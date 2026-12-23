@@ -945,6 +945,14 @@ pub(crate) const SHELL_CSS: &str = "
             background: rgba(34, 44, 62, 0.85);
             border-color: rgba(255, 255, 255, 0.45);
         }
+        .okp-scribe-dot { min-width: 9px; min-height: 9px; border-radius: 999px; background: #3cba6e; }
+        .okp-scribe-dot.is-failed { background: #e5605e; }
+        .okp-scribe-menu { padding: 12px 8px 8px; }
+        .okp-scribe-menu-title { margin: 0 9px; font-size: 14px; font-weight: 700; color: #ffffff; }
+        .okp-scribe-menu-detail { margin: 0 9px; font-size: 12.5px; color: rgba(235, 240, 248, 0.72); }
+        .okp-scribe-menu separator { margin: 8px 9px 4px; background: rgba(255, 255, 255, 0.14); }
+        button.okp-scribe-menu-row { padding: 7px 9px; border-radius: 7px; border: none; box-shadow: none; background: transparent; color: #eef2f7; font-size: 13px; }
+        button.okp-scribe-menu-row:hover, button.okp-scribe-menu-row:focus-visible { background: alpha(@okp_dark_accent, 0.24); }
         .okp-xray-panel {
             padding: 14px;
             border-radius: 14px;
