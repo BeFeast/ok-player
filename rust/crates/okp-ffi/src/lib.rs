@@ -47,6 +47,9 @@ mod volume_entry;
 #[cfg(feature = "live-mpv")]
 pub use volume_entry::*;
 
+mod youtube;
+pub use youtube::*;
+
 #[cfg(feature = "live-mpv")]
 mod signed_updates;
 #[cfg(feature = "live-mpv")]
@@ -58,8 +61,6 @@ mod library_navigation;
 pub use library_navigation::*;
 mod playlist_library;
 pub use playlist_library::*;
-mod youtube;
-pub use youtube::*;
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
