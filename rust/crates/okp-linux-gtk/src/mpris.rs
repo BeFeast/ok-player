@@ -319,6 +319,8 @@ pub(crate) fn mpris_invalidated_properties(
     if previous.has_media != next.has_media
         || previous.track_id != next.track_id
         || previous.title != next.title
+        || previous.artist != next.artist
+        || previous.album != next.album
         || previous.uri != next.uri
         || previous.art_url != next.art_url
         || previous.duration_us != next.duration_us
@@ -435,6 +437,7 @@ pub(crate) fn mpris_snapshot_from_state(
         .map(secs_to_mpris_us);
     let (tracklist, current_track_id) = mpris_tracklist_from_state(state, duration_us);
     let track_id = current_track_id.clone().unwrap_or_else(mpris_track_id);
+    let details = (has_media && !state.private_session).then_some(&state.now_playing.details);
 
     MprisSnapshot {
         has_media,
@@ -454,6 +457,8 @@ pub(crate) fn mpris_snapshot_from_state(
         source_generation: state.source_generation,
         track_id,
         title,
+        artist: details.and_then(|details| details.artist.clone()),
+        album: details.and_then(|details| details.album.clone()),
         uri,
         art_url: has_media.then_some(art_url).flatten(),
         tracklist,
@@ -505,6 +510,11 @@ pub(crate) fn mpris_tracklist_from_state(
 }
 
 pub(crate) fn mpris_tracklist_items_from_state(state: &PlayerState) -> Vec<PlaylistItem> {
+    // The queue names what plays, so a private session keeps it to itself.
+    if state.private_session {
+        return Vec::new();
+    }
+
     if !state.playlist.list().is_empty() {
         return state.playlist.list().items().to_vec();
     }
@@ -594,8 +604,13 @@ pub(crate) fn mpris_playlist_item_hash(item: &PlaylistItem) -> u64 {
 pub(crate) fn mpris_playlist_item_uri(item: &PlaylistItem) -> Option<String> {
     match item {
         PlaylistItem::Local(path) => Some(local_file_uri(path)),
-        PlaylistItem::Url(url) => Some(url.clone()),
+        PlaylistItem::Url(url) => mpris_public_url(url),
     }
+}
+
+/// A library stream's address means nothing outside this process.
+fn mpris_public_url(url: &str) -> Option<String> {
+    (!okp_core::jellyfin::is_direct_play(url)).then(|| url.to_owned())
 }
 
 pub(crate) fn mpris_playlist_item_art_url(item: &PlaylistItem) -> Option<String> {
@@ -608,21 +623,27 @@ pub(crate) fn mpris_playlist_item_art_url(item: &PlaylistItem) -> Option<String>
 pub(crate) fn mpris_title_uri_and_art(
     state: &PlayerState,
 ) -> (String, Option<String>, Option<String>) {
+    // The desktop shows this on the lock screen too: a private session is not named there.
+    if state.private_session {
+        return ("OK Player".to_owned(), None, mpris_app_icon_art_url());
+    }
+
+    let details_art = || state.now_playing.details.art_url.clone();
     if let Some(path) = state.current_file.as_ref() {
         let title = current_media_title(state);
         let uri = local_file_uri(path);
-        let art_url = mpris_local_art_url(path);
+        let art_url = mpris_sidecar_art_url(path)
+            .or_else(|| mpris_embedded_art_url(path))
+            .or_else(details_art)
+            .or_else(mpris_app_icon_art_url);
         return (title, Some(uri), art_url);
     }
 
     if let Some(url) = state.current_url.as_ref() {
         return (
-            state
-                .playlist
-                .entry_title(&PlaylistItem::Url(url.clone()))
-                .unwrap_or_else(|| url.to_owned()),
-            Some(url.to_owned()),
-            mpris_app_icon_art_url(),
+            current_media_title(state),
+            mpris_public_url(url),
+            details_art().or_else(mpris_app_icon_art_url),
         );
     }
 
@@ -911,13 +932,26 @@ pub(crate) fn secs_to_mpris_us(seconds: f64) -> i64 {
 }
 
 pub(crate) fn mpris_metadata(snapshot: &MprisSnapshot) -> HashMap<String, OwnedValue> {
-    mpris_metadata_map(
+    let mut metadata = mpris_metadata_map(
         snapshot.track_id.clone(),
         &snapshot.title,
         snapshot.uri.as_deref(),
         snapshot.duration_us,
         snapshot.art_url.as_deref(),
-    )
+    );
+    if let Some(artist) = snapshot.artist.as_deref() {
+        metadata.insert(
+            "xesam:artist".to_owned(),
+            Value::from(vec![artist]).try_into().expect("artist value"),
+        );
+    }
+    if let Some(album) = snapshot.album.as_deref() {
+        metadata.insert(
+            "xesam:album".to_owned(),
+            Value::from(album).try_into().expect("album value"),
+        );
+    }
+    metadata
 }
 
 pub(crate) fn mpris_track_metadata(track: &MprisTrack) -> HashMap<String, OwnedValue> {
