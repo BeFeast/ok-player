@@ -213,6 +213,7 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         jellyfinLibrary.musicSession.onTransportChange = { [weak self] in
             guard let self else { return }
             self.commands.invalidate()
+            self.prepareScenes()
             if self.system.isStarted { self.system.refreshTransport() }
         }
         commands.connect(

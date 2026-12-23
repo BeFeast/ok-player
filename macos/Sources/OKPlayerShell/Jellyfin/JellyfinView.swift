@@ -285,7 +285,7 @@ struct JellyfinView: View {
     }
 
     private func goBack() {
-        if library.selection != nil { library.selection = nil }
+        if library.selection != nil { library.closeSelection() }
         else if library.directory != nil { library.backToParent() }
         else if !library.query.isEmpty || !library.searchTerm.isEmpty {
             searching = false

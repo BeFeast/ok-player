@@ -325,3 +325,102 @@ fn movie_page_is_read_only_scoped_and_revalidates_track_choices() {
     assert!(initial_tracks(uri).is_empty());
     assert_eq!(calls.join().unwrap().len(), 8);
 }
+
+#[test]
+fn a_film_page_offers_only_real_trailers_and_the_studios() {
+    let mut movie = film();
+    movie["Studios"] = json!([{"Name":"North"},{"Name":" "},{"Name":"South"}]);
+    movie["RemoteTrailers"] = json!([
+        {"Url":"https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=private","Name":"First"},
+        {"Url":"https://youtu.be/aqz-KE-bpKQ"},
+        {"Url":"https://media.example.org/private.mp4"},
+        {"Url":"javascript:alert(1)"},
+        {"Name":"No address"}
+    ]);
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, playback_info(EDITION), ""),
+        page(json!([movie])),
+    ]);
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"details","id":ID}));
+    assert_eq!(
+        reply["details"]["trailers"],
+        json!([{"video":"aqz-KE-bpKQ","name":"First",
+            "url":"https://www.youtube.com/watch?v=aqz-KE-bpKQ"}]),
+        "{reply}"
+    );
+    assert_eq!(reply["details"]["studios"], json!(["North", "South"]));
+    drop(client);
+    calls.join().unwrap();
+}
+
+#[test]
+fn similar_films_can_be_opened_and_lead_back_to_the_first_one() {
+    const OTHER: &str = "00000000000000000000000000000051";
+    const COPY: &str = "00000000000000000000000000000052";
+    const THIRD: &str = "00000000000000000000000000000053";
+    let named = |id: &str, name: &str, imdb: &str| json!({"Id":id,"Type":"Movie","Name":name,"ProviderIds":{"Imdb":imdb}});
+    let mut hidden = named(ACTOR, "Hidden", "tt0000009");
+    hidden["Tags"] = json!(["Adult"]);
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        page(json!([
+            {"Id":ID,"Type":"Movie","Name":"A Night at Sea"},
+            named(OTHER, "Sky", "tt0000001"), named(COPY, "Sky", "tt0000001"), hidden,
+            {"Id":EDITION,"Type":"Episode","Name":"Pilot"}
+        ])),
+        page(json!([named(THIRD, "Ground", "tt0000002")])),
+        page(json!([])),
+    ]);
+    let mut client = signed_in(&address);
+    let mut similar = |id: &str| request(&mut client, json!({"action":"similar","id":id}));
+    let titles = |reply: &Value| -> Vec<String> {
+        reply["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .map(|row| row["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Nothing that was not offered may be asked about.
+    assert!(similar(OTHER)["error"].is_string());
+    assert_eq!(titles(&similar(ID)), ["Sky"]);
+    assert_eq!(titles(&similar(OTHER)), ["Ground"]);
+    assert!(similar(ACTOR)["error"].is_string());
+    // Back to the first film: its page is still authorized.
+    assert_eq!(similar(ID)["items"], json!([]));
+    drop(client);
+    let calls = calls.join().unwrap();
+    assert!(calls[2].line.contains(&format!("/Items/{ID}/Similar?")));
+}
+
+#[cfg(feature = "faces")]
+#[test]
+fn an_open_film_names_the_displayed_cast_member_and_says_why_it_cannot() {
+    use super::super::{Session, focus as films, people_on_screen, scout::Scenes};
+    let (client, uri, reader, calls) = start(vec![page(json!([film()]))]);
+    let Session::Ready(server) = &client.session else {
+        panic!("signed out");
+    };
+    assert!(focus(&uri, None).is_some());
+    let state = |seconds| people_on_screen(&uri, seconds).unwrap();
+    assert_eq!(state(30.), json!({"visible":[],"state":"preparing"}));
+    let wanted = films::wanted(server).unwrap();
+    films::offline(&wanted);
+    assert_eq!(state(30.)["state"], "offline");
+    let scenes: Scenes = serde_json::from_value(json!({
+        "schema":1, "interval":10.0, "people":[EDITION, ACTOR], "frames":[[3,[0,1]]]
+    }))
+    .unwrap();
+    films::prepared(&wanted, Some(Arc::new(scenes)));
+    // Ada is second in the displayed cast. The other person is not in it.
+    assert_eq!(state(30.), json!({"visible":[1],"state":"ready"}));
+    assert_eq!(state(29.9), json!({"visible":[],"state":"ready"}));
+    assert!(films::wanted(server).is_none());
+    drop(reader);
+    assert!(people_on_screen(&uri, 30.).is_none());
+    calls.join().unwrap();
+}
