@@ -29,7 +29,8 @@ internal static class NativeMemory
 
     private static long ResidentBytes()
     {
-        GC.Collect();
+        // What the runtime itself allocated for the steps must not count, so make it give that back.
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         using var process = Process.GetCurrentProcess();
         return process.WorkingSet64;
     }

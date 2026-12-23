@@ -97,7 +97,7 @@ public static class Log
 
     /// <summary>Route an mpv log message (from <c>MpvContext.LogMessageReceived</c>) into the file.</summary>
     public static void Mpv(string level, string prefix, string text)
-        => Write("MPV", $"[{level}] {prefix}: {text.TrimEnd()}");
+        => Write("MPV", $"[{level}] {prefix}: {OkPlayer.Core.YouTubeErrors.RedactStreamAddresses(text.TrimEnd())}");
 
     private static void Write(string level, string msg)
     {

@@ -23,7 +23,7 @@ internal static class CoreJson
         }
         catch (JsonException e)
         {
-            throw new ArgumentException("A required value is missing.", parameter, e);
+            throw new ArgumentException("A required value is missing or not a defined one.", parameter, e);
         }
     }
 
@@ -68,3 +68,7 @@ internal sealed class StrictStringConverter : JsonConverter<string>
         writer.WriteStringValue(value);
     }
 }
+
+/// <summary>Enum values as snake_case names. A number is not one of them, in either direction.</summary>
+internal sealed class SnakeCaseEnumConverter<T>()
+    : JsonStringEnumConverter<T>(JsonNamingPolicy.SnakeCaseLower, allowIntegerValues: false) where T : struct, Enum;

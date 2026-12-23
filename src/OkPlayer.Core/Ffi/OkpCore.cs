@@ -48,6 +48,24 @@ public static class OkpCore
         }
     }
 
+    /// <summary>Whether the core was built with the <c>live-mpv</c> feature: playback, music, the local
+    /// catalog, posters, subtitle services, scene and picture search, signed updates.</summary>
+    /// <exception cref="OkpCoreException">The core cannot be used at all.</exception>
+    public static bool HasLiveMpv => ExportsLiveMpv(Library.Value);
+
+    /// <summary>Load the core and require <see cref="HasLiveMpv"/>.</summary>
+    /// <exception cref="OkpCoreException">The core cannot be used, or has no <c>live-mpv</c>.</exception>
+    public static void EnsureLiveMpv()
+    {
+        if (!HasLiveMpv)
+            throw new OkpCoreException(OkpCoreFailure.LiveMpvMissing,
+                $"The shared core library {LibraryFileName} was built without the live-mpv feature.");
+    }
+
+    // The feature adds all of its exports or none, so one stands for the rest.
+    private static bool ExportsLiveMpv(nint library) =>
+        NativeLibrary.TryGetExport(library, nameof(LiveMpvMethods.okp_session_new), out _);
+
     private static nint LoadAndRegister()
     {
         // Only the application directory: the system search path could supply somebody else's file.

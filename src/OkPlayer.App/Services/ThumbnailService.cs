@@ -105,6 +105,29 @@ public sealed class ThumbnailService : IDisposable
         }
     }
 
+    /// <summary>Forget the current file and release its engine, for media without seek previews: the previous
+    /// file's frames must not appear on the new timeline. Always returns false ("not ready").</summary>
+    public async Task<bool> CloseAsync()
+    {
+        _fileKey = "0"; // at once, so no cached frame of the previous file is served while the gate is busy
+        try { await _gate.WaitAsync(_shutdown.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return false; }
+        catch (ObjectDisposedException) { return false; }
+        try
+        {
+            _fileKey = "0"; // an open that was in flight has just set its own
+            _generation++;
+            lock (_bucketsLock)
+                _cachedBuckets = new();
+            await Task.Run(TeardownEngine).ConfigureAwait(false);
+            return false;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     /// <summary>Produce (or reuse) a thumbnail near <paramref name="timeSeconds"/>; returns a PNG path or null.
     /// <paramref name="isStale"/>, if it returns true once the gate is held, skips the (expensive) seek.</summary>
     public Task<string?> GetThumbnailAsync(double timeSeconds) => GetThumbnailAsync(timeSeconds, null);
