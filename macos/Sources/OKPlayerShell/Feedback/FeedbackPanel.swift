@@ -111,7 +111,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             build: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
             source: bundle.object(forInfoDictionaryKey: "OKPSourceSHA") as? String ?? "unknown",
             os: "macOS", osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-            arch: architecture, channel: revision.contains("-beta") ? "beta" : "preview")
+            arch: architecture, channel: revision.contains("-beta") ? "beta" : "preview",
+            testBuild: TestBuild(bundle: bundle)?.summary)
         let playback = app.client?.store.snapshot.status ?? .idle
         let size = app.window.contentView?.bounds.size ?? .zero
         diagnostics = form.draft?.report.diagnostics ?? .init(

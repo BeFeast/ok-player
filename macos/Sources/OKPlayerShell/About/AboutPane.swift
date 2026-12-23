@@ -33,11 +33,16 @@ final class AboutPane: NSView {
         let build = diagnostics.app.first { $0.name == "Build" }?.value ?? "Unavailable"
         let identity = label("\(version) · Build \(build)", size: 13, weight: .medium)
         let byline = label("Open-source media player by Oleg Kossoy", muted: true)
-        let header = NSStackView(views: [mark, name, identity, byline])
+        let test = diagnostics.testBuild.map { [TestBuildMark($0, centered: true)] } ?? []
+        let header = NSStackView(views: [mark, name, identity] + test + [byline])
         header.orientation = .vertical
         header.alignment = .centerX
         header.spacing = 4
         header.setCustomSpacing(0, after: mark)
+        for note in test {
+            header.setCustomSpacing(8, after: identity)
+            header.setCustomSpacing(8, after: note)
+        }
         mark.setAccessibilityElement(false)
         mark.widthAnchor.constraint(equalToConstant: 96).isActive = true
         mark.heightAnchor.constraint(equalToConstant: 72).isActive = true
