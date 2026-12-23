@@ -29,6 +29,9 @@ if (Test-Path $publishDir) { Remove-Item $publishDir -Recurse -Force }
 if (Test-Path $releases) { Remove-Item $releases -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $publishDir, $releases | Out-Null
 
+# The shared Rust core. The publish below copies the staged library next to the exe.
+& (Join-Path $PSScriptRoot '..\scripts\build-windows-ffi.ps1')
+
 $publishArgs = @(
   'publish', $appProj,
   '-c', 'Release',
@@ -39,6 +42,7 @@ $publishArgs = @(
 )
 dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
+if (-not (Test-Path (Join-Path $publishDir 'okp_ffi.dll'))) { throw 'The publish output has no okp_ffi.dll.' }
 
 Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $publishDir 'LICENSE.txt') -Force
 Copy-Item (Join-Path $repo 'THIRD-PARTY-NOTICES.md') $publishDir -Force
@@ -61,4 +65,12 @@ if ($LASTEXITCODE -ne 0) { throw "vpk pack failed ($LASTEXITCODE)" }
 
 $feed = Join-Path $releases 'releases.win-candidate.json'
 if (-not (Test-Path $feed)) { throw 'Velopack did not produce releases.win-candidate.json.' }
+
+# This lane never installs what it packs, so look inside the package itself.
+$full = @(Get-ChildItem $releases -Filter '*-full.nupkg')
+if ($full.Count -ne 1) { throw "Expected one full package, found $($full.Count)." }
+$zip = [System.IO.Compression.ZipFile]::OpenRead($full[0].FullName)
+try { $bundled = @($zip.Entries | Where-Object { $_.Name -eq 'okp_ffi.dll' -and $_.Length -gt 0 }) }
+finally { $zip.Dispose() }
+if ($bundled.Count -ne 1) { throw "$($full[0].Name) does not contain okp_ffi.dll." }
 Write-Host "Windows candidate package set written to $releases"

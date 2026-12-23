@@ -115,6 +115,13 @@
       <Link>libmpv-2.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <!-- Bundle the shared Rust core next to the exe (built into native/okp-ffi/ by scripts/build-windows-ffi.ps1,
+         gitignored). Conditional so a clone without Rust still builds; the installer scripts require it. -->
+    <Content Include="$(MSBuildThisFileDirectory)..\..\native\okp-ffi\okp_ffi.dll"
+             Condition="Exists('$(MSBuildThisFileDirectory)..\..\native\okp-ffi\okp_ffi.dll')">
+      <Link>okp_ffi.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <!-- Bundle ffmpeg.exe next to the app (fetched into native/ffmpeg/, gitignored). Used for media processing:
          subtitle-sync audio clips today, cut/convert/remux later. Conditional so a clone without the native
          binary still builds (the feature degrades to unavailable until you run scripts/fetch-natives.ps1). -->
