@@ -321,7 +321,13 @@ impl SettingsStore {
         }
     }
 
-    pub fn resolve_appearance(&self, system_dark: bool) -> ResolvedAppearance {
+    /// `desktop_dark` is whether the active desktop theme is dark, `None` when the
+    /// desktop offers no theme to follow.
+    pub fn resolve_appearance(
+        &self,
+        system_dark: bool,
+        desktop_dark: Option<bool>,
+    ) -> ResolvedAppearance {
         let palette = self.appearance_palette();
         let light_palette = self.appearance_light_palette();
         let dark_palette = self.appearance_dark_palette();
@@ -356,6 +362,27 @@ impl SettingsStore {
                 light_palette,
                 dark_palette: ResolvedPalette::Scope,
                 active: ResolvedPalette::Scope,
+            },
+            AppearancePalette::Desktop => match desktop_dark {
+                Some(true) => ResolvedAppearance {
+                    light_palette,
+                    dark_palette: ResolvedPalette::DesktopDark,
+                    active: ResolvedPalette::DesktopDark,
+                },
+                Some(false) => ResolvedAppearance {
+                    light_palette: ResolvedPalette::DesktopLight,
+                    dark_palette,
+                    active: ResolvedPalette::DesktopLight,
+                },
+                None => ResolvedAppearance {
+                    light_palette,
+                    dark_palette,
+                    active: if system_dark {
+                        dark_palette
+                    } else {
+                        light_palette
+                    },
+                },
             },
             AppearancePalette::Auto => ResolvedAppearance {
                 light_palette,
@@ -679,7 +706,7 @@ impl SettingsStore {
                     self.dirty = true;
                 }
             }
-            AppearancePalette::Auto => {}
+            AppearancePalette::Desktop | AppearancePalette::Auto => {}
         }
     }
 
@@ -3032,27 +3059,27 @@ mod tests {
         let mut store = SettingsStore::open_at(path.clone());
         assert_eq!(store.appearance_palette(), AppearancePalette::BeFeast);
         assert_eq!(
-            store.resolve_appearance(false).active,
+            store.resolve_appearance(false, None).active,
             ResolvedPalette::BeFeastLight
         );
         assert_eq!(
-            store.resolve_appearance(true).active,
+            store.resolve_appearance(true, None).active,
             ResolvedPalette::BeFeastDark
         );
 
         // Opt-in Riviera remembers Riviera for Light and pairs Scope for Dark in Auto.
         store.set_appearance_palette(AppearancePalette::Riviera);
         assert_eq!(
-            store.resolve_appearance(true).active,
+            store.resolve_appearance(true, None).active,
             ResolvedPalette::Riviera
         );
         store.set_appearance_palette(AppearancePalette::Auto);
         assert_eq!(
-            store.resolve_appearance(false).active,
+            store.resolve_appearance(false, None).active,
             ResolvedPalette::Riviera
         );
         assert_eq!(
-            store.resolve_appearance(true).active,
+            store.resolve_appearance(true, None).active,
             ResolvedPalette::Scope
         );
 
@@ -3064,11 +3091,11 @@ mod tests {
         let reloaded = SettingsStore::open_at(path);
         assert_eq!(reloaded.appearance_palette(), AppearancePalette::Auto);
         assert_eq!(
-            reloaded.resolve_appearance(false).active,
+            reloaded.resolve_appearance(false, None).active,
             ResolvedPalette::AzureLight
         );
         assert_eq!(
-            reloaded.resolve_appearance(true).active,
+            reloaded.resolve_appearance(true, None).active,
             ResolvedPalette::Scope
         );
     }
