@@ -2467,7 +2467,9 @@ dependencies = [
  "okp-core",
  "okp-mpv",
  "okp-session",
+ "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
