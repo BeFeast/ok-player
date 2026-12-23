@@ -1,0 +1,99 @@
+package com.befeast.okplayer.tv
+
+import android.content.Context
+import androidx.annotation.OptIn
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/** One Media3 player for each presentation of the session. It follows the session and not the
+ * screen, because Compose stops drawing before an app in the background is told to let go. */
+class VideoPlayer(private val context: Context, private val session: Session, private val scope: CoroutineScope) {
+    var player by mutableStateOf<ExoPlayer?>(null); private set
+    private var opening: Job? = null
+
+    init {
+        session.onPresentation = { request ->
+            release()
+            if (request != null) opening = scope.launch { open(request) }
+        }
+    }
+
+    private fun release() {
+        opening?.cancel()
+        opening = null
+        player?.release()
+        player = null
+    }
+
+    @OptIn(UnstableApi::class)
+    private suspend fun open(request: Presentation) {
+        val url = session.stream(request) ?: return
+        val player = ExoPlayer.Builder(context)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true,
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(30_000)
+            .build()
+        this.player = player
+        // A phone may already move or pause a video that is still opening.
+        val transport = PlayerTransport(player)
+        player.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() = session.showing(request)
+            override fun onEvents(player: Player, events: Player.Events) = session.onPlaybackChange()
+            override fun onPlayerError(error: PlaybackException) = stop(request, Failure.STREAM)
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) session.closeVideo(request)
+            }
+        })
+        player.setMediaItem(
+            MediaItem.Builder().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).build(),
+            (request.start * 1000).toLong(),
+        )
+        player.playWhenReady = true
+        player.prepare()
+        session.attach(transport, request)
+        var waited = 0
+        while (waited < TIMEOUT_SECONDS) {
+            delay(1_000)
+            val waiting = session.phase == Phase.LOADING || player.playbackState == Player.STATE_BUFFERING
+            waited = if (waiting) waited + 1 else 0
+        }
+        stop(request, Failure.TIMEOUT)
+    }
+
+    private fun stop(request: Presentation, why: Failure) {
+        if (session.presentation !== request) return
+        session.fail(request, why)
+        release()
+    }
+
+    private class PlayerTransport(private val player: ExoPlayer) : Transport {
+        // Already the target while Media3 seeks.
+        override val position get() = player.currentPosition.coerceAtLeast(0) / 1000.0
+        override val duration get() = player.duration.takeIf { it != C.TIME_UNSET && it > 0 }?.let { it / 1000.0 }
+        override val paused get() = !player.playWhenReady
+        override fun pause(on: Boolean) {
+            player.playWhenReady = !on
+        }
+        override fun seek(seconds: Double) = player.seekTo((seconds * 1000).toLong())
+    }
+
+    private companion object {
+        const val TIMEOUT_SECONDS = 45
+    }
+}

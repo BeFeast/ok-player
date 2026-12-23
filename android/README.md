@@ -1,0 +1,77 @@
+# OK Player for Android TV
+
+An early version that plays films and episodes from Jellyfin and takes commands from the
+iPhone app OK Player Remote ([docs/remote-protocol.md](../docs/remote-protocol.md)). It uses
+the desktop player's Rust core: the Jellyfin client, the rules about libraries and the server
+for phones are the same code. The model is the [Apple TV app](../tvos/README.md).
+
+## Use
+
+1. Open **OK Player**, type the address of the Jellyfin server and choose **Quick Connect**.
+   Enter the code in Jellyfin under your profile. A sign-in over HTTPS is kept, encrypted with
+   a key from the Android Keystore. One over plain HTTP, allowed only at a private address,
+   lasts until the app's process ends.
+2. Choose a library and a film. Media3's controls answer to the TV remote. **Back** returns
+   to the same row.
+3. For the phone, open **Phone remote** at the top and turn it on. It is off by default.
+
+## Phone remote
+
+The server and its announcement live in a foreground service, so they answer while the app is
+closed, and come back after a restart of the TV and after an update. Turning the switch off
+ends the service. Pairing shows a six-digit code over the whole screen.
+
+A choice on a paired phone, or a phone that asks to pair, brings the closed app to the front.
+Android 10 and later allow that only with the permission **Display over other apps**, which the
+user gives in Settings. Nothing is drawn over other apps. Without it the page says so, the phone
+is told to open the app first, and a request to pair ends at once. Some TVs have no settings
+screen for the permission; then only a computer with adb can give it:
+
+```sh
+adb shell appops set com.befeast.okplayer.tv SYSTEM_ALERT_WINDOW allow
+```
+
+- There is no YouTube here, and the TV keeps its own volume. The app reports that in
+  `capabilities`, and answers such a command with the unchanged state.
+- Only private and overlay (100.64/10) addresses are offered. A VPN tunnel with another
+  address and a mobile operator's network are not.
+- The list of phones holds a digest of each token in the app's private, never backed up files.
+- The app never turns a sleeping TV on.
+
+## Playback
+
+The core's loopback HLS stream for Apple TV serves here too, so Media3 never sees the server's
+address or token. The server sends H.264 up to 1080p with stereo AAC and remuxes or converts
+when the file is something else. Direct Play would need a new reader for ranges and a list of
+what each box decodes. Leaving the app closes the video. Playback is not reported to Jellyfin,
+and there are no subtitles yet.
+
+## Build
+
+JDK 17, an Android SDK with platform 34 and build tools 34.0.0, an NDK (28 is tested) and the
+workspace Rust toolchain:
+
+```sh
+rustup target add armv7-linux-androideabi i686-linux-android
+export ANDROID_HOME=… ANDROID_NDK_HOME=…
+android/build.sh debug     # unit tests, and packages for a TV emulator
+android/build.sh release   # 32-bit ARM, which TV boxes run
+```
+
+`cpp/bridge.c` is the whole JNI layer over `okp-ffi`; it compiles against the generated header.
+A release is signed when `OKP_ANDROID_KEYSTORE` and `OKP_ANDROID_KEYSTORE_PASS` name the
+keystore and a file with its password. An update must have the same key.
+`generate-artwork.py` recreates the banner and the icon.
+
+## Check
+
+`verify-remote.py` runs the whole way on a TV emulator: sign-in with the arrows, pairing, play
+from a closed app with and without the permission, transport, a reboot, and the switch. The
+steps on the TV are in `tvtest/`. The emulator's core is built with the feature
+`loopback-fixtures`, which keeps a sign-in at the synthetic server; a release has it not.
+
+```sh
+android/verify-remote.py --serial emulator-5554 --pictures "$pictures" \
+    --app android/app/build/outputs/apk/debug/app-debug.apk \
+    --test android/tvtest/build/outputs/apk/debug/tvtest-debug.apk
+```
