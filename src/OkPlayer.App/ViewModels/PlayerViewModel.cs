@@ -384,7 +384,7 @@ public partial class PlayerViewModel : ObservableObject
                 string? codec = e.GetPropertyString($"track-list/{i}/codec");
                 if (!string.IsNullOrEmpty(channels)) parts.Add(channels!);
                 if (!string.IsNullOrEmpty(codec)) parts.Add(codec!.ToUpperInvariant());
-                auds.Add(new TrackInfo { Id = id, Selected = selected, Label = Check(selected) + string.Join($" {Glyph(0x00B7)} ", parts) });
+                auds.Add(new TrackInfo { Id = id, Selected = selected, External = external, Label = Check(selected) + string.Join($" {Glyph(0x00B7)} ", parts) });
             }
         }
         return (!anyPrimary, secondarySid == "no");
