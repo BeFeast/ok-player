@@ -59,6 +59,8 @@ extension PlayerApp: RemotePlayer {
             }
             return panel
         }
+        // Screenshots of the hosted checks are kept: they never show this Mac's network.
+        if isTrial { remote.addresses = { ["192.168.0.10"] } }
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         remote.connect(configDirectory: URL(fileURLWithPath: config.configDir, isDirectory: true),
                        cacheDirectory: URL(fileURLWithPath: config.cacheDir, isDirectory: true),
