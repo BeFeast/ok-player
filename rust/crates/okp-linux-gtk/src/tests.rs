@@ -10095,6 +10095,60 @@ fn companion_frames_leave_the_content_clickable_and_reserve_wayland_shadows() {
     });
 }
 
+/// Hyprland marks every toplevel, floating ones included, as maximized with tiled edges.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn windows_over_the_player_keep_their_outline_on_hyprland() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let app = test_application();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            ..PlayerState::default()
+        }));
+        open_settings_window(&parent, Rc::clone(&state), Rc::new(StatusToast::new()));
+        settle_main_loop(20);
+        let window = existing_companion_window(&state, CompanionWindowKind::Settings).unwrap();
+        let content = window.child().unwrap();
+        let line = descendants_with_class(&content, "okp-window-outline").remove(0);
+        let drawn = || {
+            settle_main_loop(4);
+            let snapshot = gtk::Snapshot::new();
+            content.snapshot_child(&line, &snapshot);
+            snapshot.to_node().is_some()
+        };
+        window.add_css_class("maximized");
+        assert!(!drawn(), "a maximized window needs no outline");
+        window.add_css_class("tiled-top");
+        for (theme, other) in [("is-light", "is-dark"), ("is-dark", "is-light")] {
+            window.add_css_class(theme);
+            window.remove_css_class(other);
+            assert!(drawn(), "{theme} Settings lost its outline");
+        }
+        window.add_css_class("fullscreen");
+        assert!(!drawn(), "a fullscreen window needs no outline");
+        window.destroy();
+        parent.destroy();
+
+        let dialog = gtk::Window::new();
+        dialog.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+        window_frame::command(&dialog);
+        dialog.add_css_class("maximized");
+        dialog.present();
+        // Widget coordinates start inside the border, so it lies at negative ones.
+        let border = || {
+            settle_main_loop(10);
+            -dialog.compute_bounds(&dialog).unwrap().x()
+        };
+        assert_eq!(border(), 0.0, "a maximized dialog needs no border");
+        dialog.add_css_class("tiled-top");
+        assert_eq!(border(), 1.0, "the dialog lost its border");
+        dialog.destroy();
+    });
+}
+
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn resize_handles_pick_corners_before_edges_and_preserve_nearby_controls() {
