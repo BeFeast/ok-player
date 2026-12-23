@@ -49,6 +49,43 @@ public static class NetworkPath
         return rootDriveType(root) == DriveType.Network; // only a mapped network drive bypasses File.Exists
     }
 
+    /// <summary>The server a path names, from its text alone: null for a local path, and empty for a device path
+    /// that may lead anywhere (<c>\\?\GLOBALROOT\…</c>).</summary>
+    internal static string? Server(string path)
+    {
+        string p = path.Replace('/', '\\');
+        if (p.StartsWith(@"\??\", StringComparison.Ordinal))
+            return string.Empty;
+        if (!p.StartsWith(@"\\", StringComparison.Ordinal))
+            return null;
+        p = p[2..];
+        if (p.StartsWith(@"?\", StringComparison.Ordinal) || p.StartsWith(@".\", StringComparison.Ordinal))
+        {
+            p = p[2..];
+            if ((p.Length >= 2 && char.IsAsciiLetter(p[0]) && p[1] == ':') ||
+                p.StartsWith("Volume{", StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (!p.StartsWith(@"UNC\", StringComparison.OrdinalIgnoreCase))
+                return string.Empty;
+            p = p[4..];
+        }
+        return p.Split('\\')[0];
+    }
+
+    /// <summary>The path in the extended-length form, which has no limit of 260 characters. Expects a full path.</summary>
+    internal static string Extended(string path) =>
+        path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal) ? path
+        : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..]
+        : @"\\?\" + path;
+
+    /// <summary>The usual form of an extended-length path. A volume without a letter has no other form.</summary>
+    internal static string Plain(string path)
+    {
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            return @"\\" + path[8..];
+        return path.StartsWith(@"\\?\", StringComparison.Ordinal) && path.Length > 5 && path[5] == ':' ? path[4..] : path;
+    }
+
     private static DriveType? ProbeRootDriveType(string root)
     {
         try { return new DriveInfo(root).DriveType; }
