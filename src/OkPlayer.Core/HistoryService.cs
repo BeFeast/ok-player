@@ -91,6 +91,10 @@ public sealed class HistoryService
     /// refresh instead of showing stale entries.</summary>
     public event Action? Changed;
 
+    /// <summary>The viewer deleted all history (<see cref="Clear"/>), also when this list was empty. For history
+    /// that is kept elsewhere.</summary>
+    public event Action? Cleared;
+
     /// <summary>Raised on a background thread when a look at the disk changed an
     /// <see cref="Availability"/> answer.</summary>
     public event Action? AvailabilityChanged
@@ -511,6 +515,13 @@ public sealed class HistoryService
     /// <summary>Wipe all watch history (resume positions, recents, bookmarks, user chapters). Returns
     /// the number of file records removed. Persists the empty store so it survives restart.</summary>
     public int Clear()
+    {
+        int removed = ClearRecords();
+        Cleared?.Invoke();
+        return removed;
+    }
+
+    private int ClearRecords()
     {
         int removed;
         lock (_lock)

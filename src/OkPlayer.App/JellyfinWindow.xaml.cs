@@ -36,6 +36,7 @@ public sealed partial class JellyfinWindow : Window
     private bool _busy;
     private bool _canRetryRestore;
     private bool _closed;
+    private bool _showingSync;                             // the switch moves because the state did
 
     /// <summary>Something is ready to play.</summary>
     public event Action<JellyfinPlayback>? PlayRequested;
@@ -56,6 +57,7 @@ public sealed partial class JellyfinWindow : Window
         ApplyTheme();
         App.Settings.Changed += ApplyTheme;
         _browser.Changed += Sync;
+        _service.ViewingChanged += Sync;
         _posters.Loaded += OnPosterLoaded;
         Root.KeyDown += OnRootKeyDown;
         Root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnRootPointerPressed), handledEventsToo: true);
@@ -64,6 +66,7 @@ public sealed partial class JellyfinWindow : Window
             _closed = true;
             App.Settings.Changed -= ApplyTheme;
             _browser.Changed -= Sync;
+            _service.ViewingChanged -= Sync;
             _posters.Loaded -= OnPosterLoaded;
             _browser.Dispose();
             _posters.Dispose();
@@ -126,6 +129,66 @@ public sealed partial class JellyfinWindow : Window
 
     private async void OnRefresh(object sender, RoutedEventArgs e) => await RunAsync(_service.RefreshAsync);
 
+    private async void OnSyncToggled(object sender, RoutedEventArgs e)
+    {
+        if (_showingSync)
+            return;
+        bool enable = SyncSwitch.IsOn;
+        ShowSync(); // the switch shows what is saved, not what was clicked
+        object? scope = _service.ConsentScope;
+        if (!enable)
+        {
+            await SetSyncAsync(false, scope);
+            return;
+        }
+        var dialog = new ContentDialog
+        {
+            Title = JellyfinText.SyncTitle, Content = new TextBlock { Text = JellyfinText.SyncDetail, TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = "Allow", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme,
+        };
+        try
+        {
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && !_closed)
+                await SetSyncAsync(true, scope);
+        }
+        catch (COMException)
+        {
+            // Another dialog is open.
+        }
+    }
+
+    private async void OnRetrySaving(object sender, RoutedEventArgs e) => await SetSyncAsync(false, _service.ConsentScope);
+
+    /// <summary>Not through <see cref="RunAsync"/>: stopping must not wait for another account action.</summary>
+    private async Task SetSyncAsync(bool enabled, object? scope)
+    {
+        try
+        {
+            await _service.SetSyncAsync(enabled, scope);
+        }
+        catch (OperationCanceledException)
+        {
+            // Signed out meanwhile.
+        }
+        catch (JellyfinException e)
+        {
+            _error = e.Message;
+            Sync();
+        }
+    }
+
+    private void ShowSync()
+    {
+        _showingSync = true;
+        SyncSwitch.IsOn = _service.SyncEnabled;
+        _showingSync = false;
+        SyncSwitch.IsEnabled = _service.CanChangeSync && !_service.RevokePending;
+        SyncSummary.Text = _service.ReportingSummary;
+        RetrySavingButton.Visibility = Show(_service.RevokePending);
+        RetrySavingButton.IsEnabled = _service.CanChangeSync;
+    }
+
     /// <summary>One account action at a time. Its failure becomes the notice.</summary>
     private async Task RunAsync(Func<Task> action)
     {
@@ -185,6 +248,7 @@ public sealed partial class JellyfinWindow : Window
             return;
         }
         AccountItem.Text = $"Signed in as {_service.User}";
+        ShowSync();
         SyncPage(_browser.Current);
     }
 

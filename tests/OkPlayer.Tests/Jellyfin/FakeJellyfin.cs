@@ -38,6 +38,11 @@ internal sealed class FakeJellyfin
         }),
         ["play"] = _ => $$"""{"stream":"{{Stream}}","canResume":true}""",
         ["logout"] = _ => "{}",
+        ["observe"] = _ => """{"saved":true}""",
+        ["consent"] = request => $$"""{"sync":{{(request.GetProperty("enabled").GetBoolean() ? "true" : "false")}}}""",
+        ["history"] = _ => Home([Video("a1", "Half seen", position: 900)], [Video("a2", "Fresh")]),
+        ["clearviewing"] = _ => """{"home":{"continuing":[],"recent":[]}}""",
+        ["retainviewing"] = _ => """{"home":{"continuing":[],"recent":[]}}""",
     };
 
     private readonly Lock _gate = new();
@@ -45,6 +50,9 @@ internal sealed class FakeJellyfin
 
     public int Opened { get; private set; }
     public int Closed { get; private set; }
+
+    /// <summary>How many requests had come when reports were cancelled, for each time.</summary>
+    public List<int> Cancelled { get; } = [];
     public OkpCoreException? CoreFailure { get; set; }
 
     public Func<JsonElement, string> this[string action]
@@ -73,6 +81,9 @@ internal sealed class FakeJellyfin
 
     public static string Items(params string[] videos) => $$"""{"items":[{{string.Join(',', videos)}}]}""";
 
+    public static string Home(string[] continuing, string[] recent) =>
+        $$$"""{"items":[],"home":{"continuing":[{{{string.Join(',', continuing)}}}],"recent":[{{{string.Join(',', recent)}}}]}}""";
+
     public static string Folder(string id, string title, string kind) =>
         $$"""{"id":"{{id}}","title":"{{title}}","kind":"{{kind}}","folder":true,"collection":null,"artwork":true}""";
 
@@ -100,6 +111,12 @@ internal sealed class FakeJellyfin
             var body = JsonDocument.Parse(owner._answers[Action(json)](json)).RootElement;
             var failure = body.Deserialize(JellyfinJson.Default.JellyfinFailure)!;
             return new JellyfinReply(body, failure.Error, failure.Expired, failure.ServerChanged);
+        }
+
+        public void CancelReports()
+        {
+            lock (owner._gate)
+                owner.Cancelled.Add(owner._requests.Count);
         }
 
         public void Dispose()
@@ -141,11 +158,13 @@ internal sealed class MemoryStore : IJellyfinSessionStore
 /// <summary>A service over <see cref="FakeJellyfin"/>, with everything a test may switch.</summary>
 internal sealed class JellyfinFixture : IDisposable
 {
-    public JellyfinFixture() => Service = new JellyfinService(Core.Connect, Store, () => Private, line =>
-    {
-        lock (Log)
-            Log.Add(line);
-    });
+    /// <param name="history">Where the viewing history goes, or null for none.</param>
+    public JellyfinFixture(JellyfinHistoryPlace? history = null) => Service = new JellyfinService(
+        Core.Connect, Store, () => Private, line =>
+        {
+            lock (Log)
+                Log.Add(line);
+        }, history);
 
     public FakeJellyfin Core { get; } = new();
     public MemoryStore Store { get; } = new();

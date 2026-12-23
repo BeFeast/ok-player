@@ -38,7 +38,7 @@
             <TextBlock Text="Connecting to Jellyfin&#x2026;" Foreground="{ThemeResource OkTextSecondaryBrush}" />
         </StackPanel>
 
-        <Grid x:Name="BrowsePanel" Grid.Row="2" RowDefinitions="Auto,Auto,*" Visibility="Collapsed">
+        <Grid x:Name="BrowsePanel" Grid.Row="2" RowDefinitions="Auto,Auto,Auto,*" Visibility="Collapsed">
             <Grid Margin="24,0,24,10" ColumnDefinitions="Auto,*,240,Auto" ColumnSpacing="10">
                 <Button x:Name="BackButton" Click="OnBack" Width="32" Height="32" Padding="0" CornerRadius="8"
                         ToolTipService.ToolTip="Back" AutomationProperties.Name="Back">
@@ -63,7 +63,16 @@
             </Grid>
             <TextBlock x:Name="PlaybackNote" Grid.Row="1" Margin="24,0,24,10" TextWrapping="Wrap" FontSize="12.5"
                        Foreground="{ThemeResource OkTextSecondaryBrush}" Visibility="Collapsed" />
-            <ListView x:Name="Rows" Grid.Row="2" Padding="16,0,16,16" SelectionMode="None" IsItemClickEnabled="True"
+            <Grid Grid.Row="2" Margin="24,0,24,10" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
+                <TextBlock x:Name="SyncSummary" TextWrapping="Wrap" FontSize="12.5" VerticalAlignment="Center"
+                           Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                <Button x:Name="RetrySavingButton" Grid.Column="1" Content="Retry Saving" Click="OnRetrySaving"
+                        VerticalAlignment="Center" CornerRadius="7" Visibility="Collapsed" />
+                <ToggleSwitch x:Name="SyncSwitch" Grid.Column="2" OnContent="Sync playback progress"
+                              OffContent="Sync playback progress" AutomationProperties.Name="Sync playback progress"
+                              VerticalAlignment="Center" Toggled="OnSyncToggled" />
+            </Grid>
+            <ListView x:Name="Rows" Grid.Row="3" Padding="16,0,16,16" SelectionMode="None" IsItemClickEnabled="True"
                       ItemClick="OnRowClick" ContainerContentChanging="OnRowShown">
                 <ListView.ItemContainerStyle>
                     <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">

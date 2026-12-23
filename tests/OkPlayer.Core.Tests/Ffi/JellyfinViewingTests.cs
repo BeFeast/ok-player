@@ -1,0 +1,209 @@
+using System.Diagnostics;
+using System.Text.Json;
+using OkPlayer.Core.Jellyfin;
+
+namespace OkPlayer.Core.Tests.Ffi;
+
+/// <summary>The place in a film through the real library: kept on disk, found by the next start, and told to a small
+/// server on this computer only with consent. A new <see cref="JellyfinService"/> stands for a restarted player.</summary>
+public sealed class JellyfinViewingTests : IDisposable
+{
+    private const string Film = "51d0a6ed629f4ef78fbe19b4c451952b";
+    private const double Length = 7200;
+    private const string Stopped = "/Sessions/Playing/Stopped";
+    private static readonly byte[] File = new byte[1000];
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
+
+    private readonly string _directory = Directory.CreateTempSubdirectory("okp-place").FullName;
+    private readonly ManualResetEventSlim _alive = new(initialState: true); // reset: the server does not answer
+    private readonly List<JellyfinService> _players = [];
+    private readonly LoopbackServer _server;
+    private bool _private;
+
+    public JellyfinViewingTests() => _server = new LoopbackServer(call =>
+    {
+        _alive.Wait(TimeSpan.FromSeconds(60));
+        return Answer(call);
+    });
+
+    public void Dispose()
+    {
+        _alive.Set();
+        foreach (var player in _players)
+            player.Shutdown(Limit);
+        _server.Dispose();
+        Directory.Delete(_directory, recursive: true);
+    }
+
+    private static HttpAnswer Answer(HttpCall call) => call.Target switch
+    {
+        "/Users/AuthenticateByName" => HttpAnswer.Json(
+            $$"""{"User":{"Name":"Ada","Id":"{{Film}}"},"AccessToken":"private-token","ServerId":"{{Film}}"}"""),
+        "/Sessions/Logout" or Stopped => HttpAnswer.Json("", 204),
+        $"/Items/{Film}/PlaybackInfo" => HttpAnswer.Json(
+            """
+            {"MediaSources":[{"Id":"edition1","Protocol":"File","SupportsDirectPlay":true,"Container":"mkv",
+            "RunTimeTicks":72000000000,"Size":1000}]}
+            """),
+        $"/UserItems/{Film}/UserData" => HttpAnswer.Json(UserData),
+        var target when target.StartsWith("/Videos/") => HttpAnswer.Part(call, File),
+        var target when target.Contains("Views") => HttpAnswer.Json("""{"Items":[]}"""),
+        var target when target.Contains("Items") => HttpAnswer.Json(
+            $$"""{"Items":[{"Id":"{{Film}}","Name":"Night","Type":"Movie","RunTimeTicks":72000000000,"UserData":{{UserData}}}]}"""),
+        _ => HttpAnswer.Json("", 404),
+    };
+
+    private const string UserData =
+        $$"""{"ItemId":"{{Film}}","PlaybackPositionTicks":0,"PlayCount":0,"Played":false,"LastPlayedDate":null}""";
+
+    private async Task<JellyfinService> StartAsync()
+    {
+        var player = new JellyfinService(() => new CoreJellyfinTransport(), new NoStore(), () => _private, _ => { },
+            new JellyfinHistoryPlace(_directory, () => 0));
+        _players.Add(player);
+        await player.SignInAsync(_server.Address, "Ada", "p", remember: false);
+        return player;
+    }
+
+    private static async Task<JellyfinPlayback> OpenAsync(JellyfinService player)
+    {
+        var film = (await player.RecentAsync()).Single();
+        var playback = (await player.PlayAsync(film)).Playback!;
+        player.Watch(playback);
+        return playback;
+    }
+
+    private IEnumerable<HttpCall> Reports => _server.Calls.Where(call => call.Target.Contains("/Playing"));
+
+    [Fact]
+    public async Task A_restarted_player_finds_the_place_and_the_server_hears_nothing()
+    {
+        var player = await StartAsync();
+        Assert.Equal(0, (await OpenAsync(player)).Start);
+        player.Observe(1800, Length, playing: true);
+        player.Observe(1834.5, Length, playing: true);
+        player.StopWatching();
+        player.Shutdown(Limit);
+
+        var restarted = await StartAsync();
+        Assert.Equal(1834.5, (await OpenAsync(restarted)).Start);
+        Assert.Equal(1834.5, (await restarted.HomeAsync())!.Continuing.Single().Position);
+        Assert.False(restarted.SyncEnabled);
+        Assert.Empty(Reports);
+    }
+
+    [Fact]
+    public async Task With_consent_the_server_is_told_and_the_consent_is_remembered()
+    {
+        var player = await StartAsync();
+        await player.SetSyncAsync(true, player.ConsentScope);
+        player.Shutdown(Limit);
+
+        player = await StartAsync();
+        Assert.True(player.SyncEnabled);
+        await OpenAsync(player);
+        player.Observe(1800, Length, playing: true);
+        player.Shutdown(Limit);
+
+        var report = JsonDocument.Parse(Reports.Single().Body).RootElement;
+        Assert.Equal(Film, report.GetProperty("ItemId").GetString());
+        Assert.Equal(18_000_000_000, report.GetProperty("PositionTicks").GetInt64());
+    }
+
+    [Fact]
+    public async Task Consent_taken_back_during_a_film_keeps_the_place_here_only()
+    {
+        var player = await StartAsync();
+        await player.SetSyncAsync(true, player.ConsentScope);
+        await OpenAsync(player);
+        player.Observe(1800, Length, playing: true);
+        await player.SetSyncAsync(false, player.ConsentScope);
+        player.Shutdown(Limit);
+
+        Assert.Empty(Reports);
+        player = await StartAsync();
+        Assert.False(player.SyncEnabled);
+        Assert.Equal(1800, (await OpenAsync(player)).Start);
+    }
+
+    [Fact]
+    public async Task A_private_session_during_a_film_leaves_the_old_place_and_tells_nobody()
+    {
+        var player = await StartAsync();
+        await player.SetSyncAsync(true, player.ConsentScope);
+        await OpenAsync(player);
+        player.Observe(1800, Length, playing: true);
+        await player.RecentAsync(); // the first place is on disk
+        _private = true;
+        await player.PrivateChangedAsync();
+        player.Observe(5000, Length, playing: true);
+        player.StopWatching();
+        Assert.Equal(0, (await OpenAsync(player)).Start);
+        player.Observe(6000, Length, playing: true);
+        player.Shutdown(Limit);
+
+        Assert.Empty(Reports);
+        _private = false;
+        Assert.Equal(1800, (await OpenAsync(await StartAsync())).Start);
+    }
+
+    [Fact]
+    public async Task A_server_that_died_neither_holds_up_closing_nor_costs_the_place()
+    {
+        var player = await StartAsync();
+        await player.SetSyncAsync(true, player.ConsentScope);
+        await OpenAsync(player);
+        player.Observe(1800, Length, playing: true);
+        player.Observe(1900, Length, playing: true);
+        _alive.Reset();
+        var clock = Stopwatch.StartNew();
+        player.Shutdown(TimeSpan.FromSeconds(2));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(6), $"Closing took {clock.Elapsed}.");
+
+        _alive.Set();
+        Assert.Equal(1900, (await OpenAsync(await StartAsync())).Start);
+    }
+
+    [Fact]
+    public async Task Only_a_film_seen_to_its_end_starts_over()
+    {
+        var player = await StartAsync();
+        await OpenAsync(player);
+        player.Observe(3600, Length, playing: true);
+        player.ReachedEnd(); // the connection broke
+        player.StopWatching();
+        Assert.Equal(3600, (await OpenAsync(player)).Start);
+        player.Observe(Length - 0.5, Length, playing: true);
+        player.ReachedEnd();
+        Assert.Equal(0, (await OpenAsync(player)).Start);
+        Assert.Empty((await player.HomeAsync())!.Continuing);
+    }
+
+    [Fact]
+    public async Task Signing_out_keeps_the_place_and_clearing_deletes_it()
+    {
+        var player = await StartAsync();
+        await OpenAsync(player);
+        player.Observe(1800, Length, playing: true);
+        await player.SignOutAsync();
+        player.Shutdown(Limit);
+        player = await StartAsync();
+        Assert.Equal(1800, (await OpenAsync(player)).Start);
+        await player.ClearViewingAsync();
+        Assert.Equal(0, (await OpenAsync(player)).Start);
+        player.Observe(900, Length, playing: true);
+        player.Shutdown(Limit);
+
+        await player.ClearViewingAsync(); // signed out now
+        Assert.Equal(0, (await OpenAsync(await StartAsync())).Start);
+    }
+
+    private sealed class NoStore : IJellyfinSessionStore
+    {
+        public JellyfinSavedSession? Load() => null;
+
+        public bool Save(JellyfinSavedSession session) => false;
+
+        public bool Forget() => true;
+    }
+}
