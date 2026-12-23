@@ -146,8 +146,7 @@ public final class PlayerLink {
     }
 
     private func connect(_ player: RememberedPlayer, token: String) async throws -> PlayerClient {
-        let winner = try await PlayerRace.run(endpoints(for: player), expected: player.id, name: player.name, transport: transport)
-        let client = PlayerClient(endpoint: winner.endpoint, token: token, transport: transport)
+        let client = try await PlayerClient.paired(with: player, at: endpoints(for: player), token: token, phone: memory.clientID, transport: transport)
         let (info, peer) = try await client.info()
         guard info.id == player.id else { throw RemoteProblem.wrongPlayer }
         guard info.paired else { throw RemoteProblem.pairAgain(info.name) }
@@ -185,10 +184,10 @@ public final class PlayerLink {
         }
     }
 
-    /// A refused token means pairing again, whichever call found out.
+    /// A refused signature means pairing again, whichever call found out.
     private func note(_ error: Error, from asked: PlayerClient) -> RemoteProblem {
         let problem = RemoteProblem(error, player: player?.name ?? "the player")
-        if case .pairAgain = problem, client?.endpoint == asked.endpoint, client?.token == asked.token {
+        if case .pairAgain = problem, client?.signer === asked.signer {
             suspend()
             phase = .needsPairing
         }

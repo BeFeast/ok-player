@@ -23,14 +23,41 @@ func json(_ text: String, status: Int = 200, peer: PlayerAddress? = nil) -> HTTP
     HTTPReply(response: HTTPResponse(status: status, body: Data(text.utf8)), peer: peer)
 }
 
-func infoJSON(id: String = "p1", name: String = "Desk", paired: Bool, protocolVersion: Int = 1) -> String {
+func infoJSON(id: String = "p1", name: String = "Desk", paired: Bool, protocolVersion: Int = 1, session: String? = "s1", now: Int = 100) -> String {
     #"{"protocol":\#(protocolVersion),"id":"\#(id)","name":"\#(name)","platform":"linux","version":"1","paired":\#(paired),"#
-        + #""capabilities":["browse"],"addresses":[{"host":"192.0.2.10","port":44650,"kind":"lan"}]}"#
+        + (session.map { #""session":{"id":"\#($0)","now":\#(now)},"# } ?? "")
+        + #""capabilities":["browse"],"addresses":[{"host":"10.0.0.2","port":44650,"kind":"lan"}]}"#
 }
 
 func stateJSON(_ status: String = "playing", position: Double = 10, volume: Int = 80) -> String {
     #"{"revision":1,"status":"\#(status)","item":{"title":"Film"},"position":\#(position),"duration":100,"volume":\#(volume),"#
         + #""muted":false,"fullscreen":false,"can":{"seek":true},"message":null}"#
+}
+
+let staleJSON = #"{"error":{"code":"stale","message":"This request is out of date. Try again."}}"#
+
+/// The parts of `OKPlayer <phone>.<session>.<at>.<nonce>.<mac>`.
+struct Signature {
+    var phone, session, nonce, header: String
+    var at: Int64
+
+    init?(_ request: HTTPRequest) {
+        guard let header = request.authorization, header.hasPrefix("OKPlayer ") else { return nil }
+        let parts = header.dropFirst("OKPlayer ".count).split(separator: ".").map(String.init)
+        guard parts.count == 5, let at = Int64(parts[2]) else { return nil }
+        (phone, session, nonce, self.header, self.at) = (parts[0], parts[1], parts[3], header, at)
+    }
+}
+
+/// Whether the request is signed with `token` for player `p1`.
+func isSigned(_ request: HTTPRequest, token: String = "secret") -> Bool {
+    guard let signature = Signature(request), let signer = try? signer(token: token, phone: signature.phone) else { return false }
+    return signer.header(for: request, session: signature.session, at: signature.at, nonce: signature.nonce) == signature.header
+}
+
+func signer(token: String = "secret", phone: String = "phone", now: Int64 = 100,
+            clock: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) throws -> Signer {
+    try Signer(phone: phone, token: token, player: PlayerInfo(id: "p1", name: "Desk", session: .init(id: "s1", now: now)), clock: clock)
 }
 
 /// A counter tests can bump from any thread.

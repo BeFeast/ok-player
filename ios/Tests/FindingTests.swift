@@ -27,7 +27,7 @@ final class FindingTests: XCTestCase {
         }
         let winner = try await PlayerRace.run([first, second], expected: "p1", name: "Desk", transport: transport)
         XCTAssertEqual(winner.endpoint, second)
-        XCTAssertTrue(transport.requests.allSatisfy { $0.request.token == nil }, "the race must not send a token")
+        XCTAssertTrue(transport.requests.allSatisfy { $0.request.authorization == nil }, "the race must not sign")
     }
 
     func testAHangingAddressDoesNotDelayTheWinner() async throws {
@@ -61,10 +61,40 @@ final class FindingTests: XCTestCase {
     func testReportedAddressesReplaceOldOnesButTypedOnesStay() {
         let known = RememberedPlayer(id: "p1", name: "Old", addresses: [
             PlayerAddress(host: "192.0.2.1", port: 1, kind: "lan"), PlayerAddress(host: "desk.example", port: 5, kind: "manual")])
-        let info = PlayerInfo(id: "p1", name: "Desk", addresses: [PlayerAddress(host: "192.0.2.2", port: 9, kind: "lan")])
-        let updated = known.updated(from: info, answeredAt: PlayerAddress(host: "192.0.2.2", port: 9))
-        XCTAssertEqual(updated.addresses.map(\.host), ["192.0.2.2", "desk.example"])
+        let info = PlayerInfo(id: "p1", name: "Desk", addresses: [PlayerAddress(host: "10.0.0.2", port: 9, kind: "lan")])
+        let updated = known.updated(from: info, answeredAt: PlayerAddress(host: "10.0.0.2", port: 9))
+        XCTAssertEqual(updated.addresses.map(\.host), ["10.0.0.2", "desk.example"])
         XCTAssertEqual(updated.name, "Desk")
+    }
+
+    func testOnlyHomeAndOverlayAddressesAreTakenFromAReply() {
+        let hosts = ["10.0.0.2", "172.16.0.1", "172.31.255.255", "192.168.1.2", "100.64.0.1", "100.127.0.1"]
+        let bad = ["8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.63.0.1", "100.128.0.1", "127.0.0.1", "169.254.1.1",
+                   "0.0.0.0", "desk.example", "10.1", "010.0.0.1", "10.0.0.256", "10.0.0.1.", "10.0.0.1.2", "::1", ""]
+        func reported(_ hosts: [String]) -> [PlayerAddress] {
+            hosts.compactMap { PlayerAddress(host: $0, port: 9, kind: "manual").reported }
+        }
+        XCTAssertEqual(reported(hosts).map(\.host), hosts)
+        XCTAssertEqual(reported(hosts).map(\.kind), ["lan", "lan", "lan", "lan", "overlay", "overlay"])
+        XCTAssertEqual(reported(bad), [])
+        XCTAssertNil(PlayerAddress(host: "10.0.0.2", port: 0).reported)
+    }
+
+    func testAReplyCannotStoreAnInternetOrManualAddress() {
+        let info = PlayerInfo(id: "p1", name: "Desk", addresses: [
+            PlayerAddress(host: "8.8.8.8", port: 1, kind: "lan"), PlayerAddress(host: "evil.example", port: 1, kind: "manual"),
+            PlayerAddress(host: "10.0.0.2", port: 1, kind: "manual"), PlayerAddress(host: "100.64.0.2", port: 1)])
+        let updated = RememberedPlayer(id: "p1", name: "Desk").updated(from: info, answeredAt: nil)
+        XCTAssertEqual(updated.addresses, [PlayerAddress(host: "10.0.0.2", port: 1, kind: "lan"), PlayerAddress(host: "100.64.0.2", port: 1, kind: "overlay")])
+    }
+
+    func testAReplyCannotChangeOrPushOutTypedAddresses() {
+        let typed = [PlayerAddress(host: "10.0.0.2", port: 5, kind: "manual"), PlayerAddress(host: "203.0.113.5", port: 5, kind: "manual")]
+        let many = (1...20).map { PlayerAddress(host: "10.0.0.\($0)", port: 9, kind: "lan") } + [PlayerAddress(host: "10.0.0.2", port: 5, kind: "lan")]
+        let updated = RememberedPlayer(id: "p1", name: "Desk", addresses: typed)
+            .updated(from: PlayerInfo(id: "p1", name: "Desk", addresses: many), answeredAt: nil)
+        XCTAssertEqual(updated.addresses.filter { $0.kind == "manual" }, typed)
+        XCTAssertEqual(updated.addresses.count, RememberedPlayer.addressLimit)
     }
 
     func testReconnectWaitsGrowThenStayAndReset() {

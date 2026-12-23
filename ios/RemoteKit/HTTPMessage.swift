@@ -12,13 +12,14 @@ public struct HTTPRequest: Equatable, Sendable {
 
     public var method: String
     public var target: String
-    public var token: String?
+    /// A signature. It has a space, so it is checked apart from the target.
+    public var authorization: String?
     public var body: Data?
 
-    public init(method: String = "GET", target: String, token: String? = nil, body: Data? = nil) {
+    public init(method: String = "GET", target: String, authorization: String? = nil, body: Data? = nil) {
         self.method = method
         self.target = target
-        self.token = token
+        self.authorization = authorization
         self.body = body
     }
 
@@ -36,11 +37,11 @@ public struct HTTPRequest: Equatable, Sendable {
 
     public func encoded() throws -> Data {
         // A target can come from the player (artwork), so it must not be able to add header lines.
-        guard target.hasPrefix("/"), !target.hasPrefix("//"), Self.isPlain(target), Self.isPlain(token ?? "") else {
+        guard target.hasPrefix("/"), !target.hasPrefix("//"), Self.isPlain(target), Self.isPlain((authorization ?? "").replacingOccurrences(of: " ", with: "")) else {
             throw HTTPError.badTarget
         }
         var head = "\(method) \(target) HTTP/1.1\r\nHost: okplayer.local\r\nAccept: */*\r\nConnection: close\r\n"
-        if let token { head += "Authorization: Bearer \(token)\r\n" }
+        if let authorization { head += "Authorization: \(authorization)\r\n" }
         if let body { head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\n" }
         let data = Data((head + "\r\n").utf8) + (body ?? Data())
         guard data.count <= Self.sizeLimit else { throw HTTPError.tooLarge }

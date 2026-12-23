@@ -94,7 +94,8 @@ public final class Pairing {
     /// A typed address can lead to a player this phone already knows; then a new code is not needed.
     private func alreadyPaired(_ winner: PlayerRace.Winner) async throws -> RememberedPlayer? {
         guard let token = tokens.token(for: winner.info.id) else { return nil }
-        let (info, _) = try await PlayerClient(endpoint: winner.endpoint, token: token, transport: transport).info()
+        let signer = try Signer(phone: memory.clientID, token: token, player: winner.info)
+        let (info, _) = try await PlayerClient(endpoint: winner.endpoint, signer: signer, transport: transport).info()
         guard info.paired, info.id == winner.info.id else { return nil }
         return remember(info, winner)
     }
@@ -111,6 +112,14 @@ public final class Pairing {
         PlayerClient(endpoint: winner.endpoint, transport: transport)
     }
 
+    /// A lock lasts from a minute to an hour.
+    static func wait(_ seconds: Double?) -> String {
+        guard let seconds, seconds > 0 else { return "Try again later." }
+        let whole = Int(min(seconds, 24 * 3600).rounded(.up))
+        let (count, unit) = whole < 60 ? (whole, "second") : ((whole + 59) / 60, "minute")
+        return "Try again in \(count) \(unit)\(count == 1 ? "" : "s")."
+    }
+
     private func end(_ error: Error) {
         guard !(error is CancellationError) else { return }
         if let fault = error as? PlayerFault {
@@ -120,7 +129,7 @@ public final class Pairing {
             case "pairing_busy":
                 phase = .failed(title: "Another phone is pairing", detail: "Wait a minute, then try again.")
             case "pairing_locked":
-                phase = .failed(title: "Pairing is paused", detail: "Too many codes were not used. Wait a minute, then try again.")
+                phase = .failed(title: "Pairing is paused", detail: "Too many codes were not used. \(Self.wait(fault.retryAfter))")
             default: phase = .failed(title: "Pairing did not work", detail: fault.message)
             }
         } else if error is KeychainTokens.Failure {

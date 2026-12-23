@@ -50,6 +50,10 @@ final class FakePlayerTests: XCTestCase {
         return player
     }
 
+    private func client(_ player: RememberedPlayer) async throws -> PlayerClient {
+        try await .paired(with: player, at: [endpoint], token: XCTUnwrap(tokens.token(for: player.id)), phone: memory.clientID)
+    }
+
     func testPairBrowsePlayAndControl() async throws {
         let player = try await pair()
         XCTAssertEqual(player.addresses.map(\.host), ["127.0.0.1"])
@@ -97,7 +101,7 @@ final class FakePlayerTests: XCTestCase {
 
     func testARepeatedCommandRunsOnce() async throws {
         let player = try await pair()
-        let client = PlayerClient(endpoint: endpoint, token: tokens.token(for: player.id))
+        let client = try await client(player)
         let film = try await client.browse(node: "movies").items[0]
         _ = try await client.play(PlayRequest(item: film.id, start: .beginning))
         _ = try await client.command(PlayerCommand(.pause))
@@ -130,6 +134,16 @@ final class FakePlayerTests: XCTestCase {
         XCTAssertEqual(title, "Another phone is pairing")
     }
 
+    func testALockedPairingSaysHowLong() async throws {
+        for _ in 0..<3 {
+            let other = PlayerClient(endpoint: endpoint)
+            try await other.cancelPairing(try await other.pair(clientID: "other", clientName: "Other phone").pairingID)
+        }
+        let pairing = Pairing(name: "Desk", expected: nil, candidates: [endpoint], memory: memory, tokens: tokens)
+        await pairing.start(clientName: "Test phone")
+        XCTAssertEqual(pairing.phase, .failed(title: "Pairing is paused", detail: "Too many codes were not used. Try again in 1 minute."))
+    }
+
     func testLeavingTheCodeScreenLetsAnotherPhonePair() async throws {
         let pairing = Pairing(name: "Desk", expected: nil, candidates: [endpoint], memory: memory, tokens: tokens)
         await pairing.start(clientName: "Test phone")
@@ -145,17 +159,47 @@ final class FakePlayerTests: XCTestCase {
         await pairing.type("123456")
         await pairing.cancel()
         guard case .done(let player) = pairing.phase else { return XCTFail("\(pairing.phase)") }
-        let info = try await PlayerClient(endpoint: endpoint, token: tokens.token(for: player.id)).info().info
+        let info = try await client(player).info().info
         XCTAssertTrue(info.paired)
     }
 
     func testUnpairingEndsTheToken() async throws {
         let player = try await pair()
-        let client = PlayerClient(endpoint: endpoint, token: tokens.token(for: player.id))
+        let client = try await client(player)
         try await client.unpair()
         let info = try await client.info().info
         XCTAssertFalse(info.paired)
         XCTAssertTrue(info.addresses.isEmpty)
+    }
+
+    func testAPlayerThatStartedAgainStillKnowsThePhone() async throws {
+        stop()
+        let file = FileManager.default.temporaryDirectory.appending(path: "phones-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await launch(["--keep", file.path])
+        let client = try await client(try await pair())
+        _ = try await client.state()
+        guard case .address(_, let port)? = endpoint else { return XCTFail("no port") }
+        stop()
+        try await launch(["--keep", file.path, "--port", "\(port)"])
+        let state = try await client.state()
+        XCTAssertEqual(state.status, .idle)
+    }
+
+    func testThePlayerRefusesATokenAndARepeatedSignature() async throws {
+        let player = try await pair()
+        let token = try XCTUnwrap(tokens.token(for: player.id))
+        let transport = NetworkTransport()
+        func status(_ request: HTTPRequest) async throws -> Int {
+            try await transport.send(request, to: endpoint, timeout: 5, bodyLimit: 100_000).response.status
+        }
+        let bearer = try await status(HTTPRequest(target: "/v1/state", authorization: "Bearer \(token)"))
+        XCTAssertEqual(bearer, 401)
+        let info = try await PlayerClient(endpoint: endpoint).info().info
+        let request = try Signer(phone: memory.clientID, token: token, player: info).sign(HTTPRequest(target: "/v1/state"))
+        let first = try await status(request)
+        let second = try await status(request)
+        XCTAssertEqual([first, second], [200, 401])
     }
 
     func testAKnownPlayerAtATypedAddressNeedsNoNewCode() async throws {
@@ -170,7 +214,7 @@ final class FakePlayerTests: XCTestCase {
         stop()
         try await launch(["--youtube-signed-out"])
         let player = try await pair()
-        let client = PlayerClient(endpoint: endpoint, token: tokens.token(for: player.id))
+        let client = try await client(player)
         do {
             _ = try await client.browse(node: "subscriptions")
             XCTFail("expected a failure")

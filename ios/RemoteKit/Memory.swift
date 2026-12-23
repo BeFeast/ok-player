@@ -18,15 +18,18 @@ public struct RememberedPlayer: Codable, Hashable, Identifiable, Sendable {
 
     /// Takes over what the player just reported. Reported addresses replace old
     /// ones, because a player knows where it listens; typed ones stay, since the
-    /// player cannot know every name that leads to it.
+    /// player cannot know every name that leads to it, and nothing it reports
+    /// can change them or push them out.
     public func updated(from info: PlayerInfo, answeredAt peer: PlayerAddress?) -> RememberedPlayer {
-        var list = info.addresses
-        func add(_ address: PlayerAddress) {
-            if !list.contains(where: { $0.host == address.host }) { list.append(address) }
+        let typed = addresses.filter { $0.kind == "manual" }.prefix(Self.addressLimit)
+        let reported = info.addresses.compactMap(\.reported)
+        var list: [PlayerAddress] = []
+        for address in reported + [peer].compactMap({ $0 }) + (reported.isEmpty ? addresses.filter { $0.kind != "manual" } : [])
+        where !list.contains(where: { $0.host == address.host }) && !typed.contains(where: { $0.host == address.host && $0.port == address.port }) {
+            list.append(address)
         }
-        if let peer { add(peer) }
-        addresses.filter { info.addresses.isEmpty || $0.kind == "manual" }.forEach(add)
-        return RememberedPlayer(id: id, name: info.name, platform: info.platform, addresses: Array(list.prefix(Self.addressLimit)))
+        return RememberedPlayer(id: id, name: info.name, platform: info.platform,
+                                addresses: Array(list.prefix(Self.addressLimit - typed.count)) + typed)
     }
 }
 

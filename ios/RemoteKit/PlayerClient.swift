@@ -6,17 +6,29 @@ public struct PlayerClient: Sendable {
     static let artworkLimit = 8 * 1024 * 1024
 
     public let endpoint: PlayerEndpoint
-    public let token: String?
+    /// Nil for the calls that need no pairing.
+    let signer: Signer?
     let transport: Transport
 
-    public init(endpoint: PlayerEndpoint, token: String? = nil, transport: Transport = NetworkTransport()) {
+    public init(endpoint: PlayerEndpoint, transport: Transport = NetworkTransport()) {
+        self.init(endpoint: endpoint, signer: nil, transport: transport)
+    }
+
+    init(endpoint: PlayerEndpoint, signer: Signer?, transport: Transport) {
         self.endpoint = endpoint
-        self.token = token
+        self.signer = signer
         self.transport = transport
     }
 
+    /// Finds a paired player and signs for it. `phone` is the id this phone paired with.
+    public static func paired(with player: RememberedPlayer, at endpoints: [PlayerEndpoint], token: String, phone: String,
+                              transport: Transport = NetworkTransport()) async throws -> PlayerClient {
+        let winner = try await PlayerRace.run(endpoints, expected: player.id, name: player.name, transport: transport)
+        return PlayerClient(endpoint: winner.endpoint, signer: try Signer(phone: phone, token: token, player: winner.info), transport: transport)
+    }
+
     public func info(timeout: TimeInterval = 4) async throws -> (info: PlayerInfo, peer: PlayerAddress?) {
-        let reply = try await send(HTTPRequest(target: "/v1/info", token: token), timeout: timeout)
+        let reply = try await send(HTTPRequest(target: "/v1/info"), timeout: timeout)
         return (try decode(reply.response.body), reply.peer)
     }
 
@@ -33,7 +45,7 @@ public struct PlayerClient: Sendable {
     /// `path` is the `artwork` value the player gave, for example `/v1/artwork?id=…`.
     public func artwork(path: String) async throws -> Data {
         guard path.hasPrefix("/v1/artwork?") else { throw HTTPError.badTarget }
-        return try await send(HTTPRequest(target: path, token: token), timeout: 20, limit: Self.artworkLimit).response.body
+        return try await send(HTTPRequest(target: path), timeout: 20, limit: Self.artworkLimit).response.body
     }
 
     public func command(_ command: PlayerCommand) async throws -> PlayerState {
@@ -61,7 +73,7 @@ public struct PlayerClient: Sendable {
     public func unpair() async throws { try await tell("/v1/unpair", [String: String]()) }
 
     private func tell(_ path: String, _ body: [String: String]) async throws {
-        _ = try await send(HTTPRequest(method: "POST", target: path, token: token, body: try JSONEncoder().encode(body)), timeout: 5)
+        _ = try await send(HTTPRequest(method: "POST", target: path, body: try JSONEncoder().encode(body)), timeout: 5)
     }
 
     /// The body carries an id the player remembers, so sending it again is safe.
@@ -73,15 +85,24 @@ public struct PlayerClient: Sendable {
     }
 
     private func get<T: Decodable>(_ target: String, timeout: TimeInterval) async throws -> T {
-        try decode(try await send(HTTPRequest(target: target, token: token), timeout: timeout).response.body)
+        try decode(try await send(HTTPRequest(target: target), timeout: timeout).response.body)
     }
 
     private func post<Body: Encodable, T: Decodable>(_ path: String, _ body: Body, timeout: TimeInterval) async throws -> T {
-        let request = HTTPRequest(method: "POST", target: path, token: token, body: try JSONEncoder().encode(body))
+        let request = HTTPRequest(method: "POST", target: path, body: try JSONEncoder().encode(body))
         return try decode(try await send(request, timeout: timeout).response.body)
     }
 
     private func send(_ request: HTTPRequest, timeout: TimeInterval, limit: Int = jsonLimit) async throws -> HTTPReply {
+        guard let signer else { return try await exchange(request, timeout: timeout, limit: limit) }
+        do { return try await exchange(signer.sign(request), timeout: timeout, limit: limit) } catch let fault as PlayerFault where fault.isStale {
+            // The player started again or the clocks drifted apart. It did not run the request.
+            try signer.renew(from: try await PlayerClient(endpoint: endpoint, transport: transport).info().info)
+            return try await exchange(signer.sign(request), timeout: timeout, limit: limit)
+        }
+    }
+
+    private func exchange(_ request: HTTPRequest, timeout: TimeInterval, limit: Int) async throws -> HTTPReply {
         let reply = try await transport.send(request, to: endpoint, timeout: timeout, bodyLimit: limit)
         guard (200..<300).contains(reply.response.status) else {
             throw PlayerFault(status: reply.response.status, body: reply.response.body)

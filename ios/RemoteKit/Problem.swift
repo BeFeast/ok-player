@@ -45,7 +45,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
             return "The player no longer knows this phone."
         case .unavailable(let message), .other(let message): return message
         case .updateNeeded(let name):
-            return "\(name) uses a newer remote control version. Update this app."
+            return "\(name) and this app have different versions of remote control. Update both."
         case .wrongPlayer:
             return "Another OK Player now uses this address."
         }

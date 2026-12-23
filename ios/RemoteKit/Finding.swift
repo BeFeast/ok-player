@@ -132,7 +132,7 @@ public enum PlayerRace {
     }
 
     /// `expected` nil accepts any player (a typed address before pairing).
-    /// The token is not sent here: an address may belong to someone else by now.
+    /// Nothing is signed here: an address may belong to someone else by now.
     public static func run(_ endpoints: [PlayerEndpoint], expected: String?, name: String, transport: Transport) async throws -> Winner {
         try await withThrowingTaskGroup(of: Result<Winner, Error>.self) { group in
             for endpoint in endpoints {
@@ -140,7 +140,8 @@ public enum PlayerRace {
                     do {
                         let (info, peer) = try await PlayerClient(endpoint: endpoint, transport: transport).info()
                         if let expected, info.id != expected { return .failure(RemoteProblem.wrongPlayer) }
-                        guard info.protocolVersion == supportedProtocol else { return .failure(RemoteProblem.updateNeeded(info.name)) }
+                        // Without a session the player cannot check signatures, and the token is never sent instead.
+                        guard info.protocolVersion == supportedProtocol, info.session != nil else { return .failure(RemoteProblem.updateNeeded(info.name)) }
                         return .success(Winner(endpoint: endpoint, info: info, peer: peer))
                     } catch { return .failure(error) }
                 }

@@ -4,10 +4,10 @@ import XCTest
 final class MessageTests: XCTestCase {
     private func text(_ request: HTTPRequest) throws -> String { String(decoding: try request.encoded(), as: UTF8.self) }
 
-    func testRequestCarriesTheFixedHostTokenAndLength() throws {
-        let get = try text(HTTPRequest(target: "/v1/state", token: "abc"))
+    func testRequestCarriesTheFixedHostSignatureAndLength() throws {
+        let get = try text(HTTPRequest(target: "/v1/state", authorization: "OKPlayer a.b.1.c.d"))
         XCTAssertTrue(get.hasPrefix("GET /v1/state HTTP/1.1\r\nHost: okplayer.local\r\n"))
-        XCTAssertTrue(get.contains("\r\nAuthorization: Bearer abc\r\n"))
+        XCTAssertTrue(get.contains("\r\nAuthorization: OKPlayer a.b.1.c.d\r\n"))
         XCTAssertFalse(get.lowercased().contains("origin"))
         let post = try text(HTTPRequest(method: "POST", target: "/v1/pair", body: Data("{}".utf8)))
         XCTAssertTrue(post.contains("\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"))
@@ -22,6 +22,7 @@ final class MessageTests: XCTestCase {
         for target in ["/v1/artwork?id=1\r\nX: y", "/a b", "//other/x", "http://other/"] {
             XCTAssertThrowsError(try HTTPRequest(target: target).encoded(), target)
         }
+        XCTAssertThrowsError(try HTTPRequest(target: "/", authorization: "OKPlayer a\r\nX: y").encoded())
     }
 
     func testRequestAboveTheProtocolLimitIsRefused() {
@@ -80,6 +81,8 @@ final class MessageTests: XCTestCase {
         let beside = PlayerFault(status: 403, body: Data(#"{"error":{"code":"wrong_code","message":"No."},"attempts_left":2}"#.utf8))
         XCTAssertEqual(inside.attemptsLeft, 3)
         XCTAssertEqual(beside.attemptsLeft, 2)
+        let locked = PlayerFault(status: 429, body: Data(#"{"error":{"code":"pairing_locked","message":"No.","retry_after":1920}}"#.utf8))
+        XCTAssertEqual(locked.retryAfter, 1920)
         XCTAssertEqual(PlayerFault(status: 500, body: Data("oops".utf8)).code, "http_500")
     }
 }

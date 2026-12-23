@@ -17,9 +17,49 @@ public struct PlayerAddress: Codable, Hashable, Sendable {
         self.port = port
         self.kind = kind
     }
+
+    /// An address from a reply, if it is one a player in a home or overlay
+    /// network can have. The kind is worked out here: a reply must not be able
+    /// to store an internet address, or one that counts as typed by the user.
+    var reported: PlayerAddress? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false).compactMap { part in
+            UInt8(part).flatMap { String($0) == part ? $0 : nil }
+        }
+        guard parts.count == 4, parts.map(String.init).joined(separator: ".") == host, port > 0 else { return nil }
+        switch (parts[0], parts[1]) {
+        case (10, _), (172, 16...31), (192, 168): return PlayerAddress(host: host, port: port, kind: "lan")
+        case (100, 64...127): return PlayerAddress(host: host, port: port, kind: "overlay")
+        default: return nil
+        }
+    }
 }
 
 public struct PlayerInfo: Decodable, Equatable, Sendable {
+    /// One run of the player's server and the time on its clock, for signatures.
+    public struct Session: Decodable, Equatable, Sendable {
+        public var id: String
+        public var now: Int64
+        public var receivedAt: ContinuousClock.Instant
+
+        enum CodingKeys: String, CodingKey { case id, now }
+
+        public init(id: String, now: Int64, receivedAt: ContinuousClock.Instant = .now) {
+            self.id = id
+            self.now = now
+            self.receivedAt = receivedAt
+        }
+
+        public init(from decoder: Decoder) throws {
+            let box = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(id: try box.decode(String.self, forKey: .id), now: try box.decode(Int64.self, forKey: .now))
+            let plain = id.utf8.allSatisfy { $0 == 0x2D || $0 == 0x5F || (0x30...0x39).contains($0) || (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) }
+            // The limit on the time leaves room to add to it.
+            guard plain, (1...64).contains(id.utf8.count), (0...(1 << 53)).contains(now) else {
+                throw DecodingError.dataCorruptedError(forKey: .id, in: box, debugDescription: "Not a session")
+            }
+        }
+    }
+
     public var protocolVersion: Int
     public var id: String
     public var name: String
@@ -28,14 +68,17 @@ public struct PlayerInfo: Decodable, Equatable, Sendable {
     public var paired: Bool
     public var capabilities: Set<String>
     public var addresses: [PlayerAddress]
+    /// Missing in a player from before signed requests.
+    public var session: Session?
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case id, name, platform, version, paired, capabilities, addresses
+        case id, name, platform, version, paired, capabilities, addresses, session
     }
 
     public init(id: String, name: String, platform: String = "", version: String = "", paired: Bool = false,
-                capabilities: Set<String> = [], addresses: [PlayerAddress] = [], protocolVersion: Int = supportedProtocol) {
+                capabilities: Set<String> = [], addresses: [PlayerAddress] = [], session: Session? = nil,
+                protocolVersion: Int = supportedProtocol) {
         self.protocolVersion = protocolVersion
         self.id = id
         self.name = name
@@ -44,6 +87,7 @@ public struct PlayerInfo: Decodable, Equatable, Sendable {
         self.paired = paired
         self.capabilities = capabilities
         self.addresses = addresses
+        self.session = session
     }
 
     public init(from decoder: Decoder) throws {
@@ -56,6 +100,7 @@ public struct PlayerInfo: Decodable, Equatable, Sendable {
         paired = try box.decodeIfPresent(Bool.self, forKey: .paired) ?? false
         capabilities = Set(try box.decodeIfPresent([String].self, forKey: .capabilities) ?? [])
         addresses = try box.decodeIfPresent([PlayerAddress].self, forKey: .addresses) ?? []
+        session = try box.decodeIfPresent(Session.self, forKey: .session)
     }
 }
 
@@ -299,24 +344,30 @@ public struct PlayerFault: Error, Equatable, Sendable {
     public var code: String
     public var message: String
     public var attemptsLeft: Int?
+    /// Seconds until the player wants to be asked again.
+    public var retryAfter: Double?
 
-    public init(status: Int, code: String, message: String, attemptsLeft: Int? = nil) {
+    public init(status: Int, code: String, message: String, attemptsLeft: Int? = nil, retryAfter: Double? = nil) {
         self.status = status
         self.code = code
         self.message = message
         self.attemptsLeft = attemptsLeft
+        self.retryAfter = retryAfter
     }
+
+    /// A good signature for another session or time. The phone is still paired.
+    var isStale: Bool { status == 401 && code == "stale" }
 
     /// The contract does not say whether `attempts_left` sits inside `error` or beside it, so both are read.
     init(status: Int, body: Data) {
         struct Reply: Decodable {
-            struct Inner: Decodable { var code: String?; var message: String?; var attempts_left: Int? }
+            struct Inner: Decodable { var code: String?; var message: String?; var attempts_left: Int?; var retry_after: Double? }
             var error: Inner?
             var attempts_left: Int?
         }
         let reply = try? JSONDecoder().decode(Reply.self, from: body)
         self.init(status: status, code: reply?.error?.code ?? "http_\(status)",
                   message: reply?.error?.message ?? "The player answered with an error (\(status)).",
-                  attemptsLeft: reply?.error?.attempts_left ?? reply?.attempts_left)
+                  attemptsLeft: reply?.error?.attempts_left ?? reply?.attempts_left, retryAfter: reply?.error?.retry_after)
     }
 }

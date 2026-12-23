@@ -109,11 +109,10 @@ final class AppModel {
 
     func forget(_ player: RememberedPlayer) {
         if let token = tokens.token(for: player.id) {
-            let endpoints = link.endpoints(for: player)
+            let (endpoints, phone) = (link.endpoints(for: player), memory.clientID)
             // Best effort: a player that is off keeps the phone in its list until it is removed there.
             Task {
-                guard let winner = try? await PlayerRace.run(endpoints, expected: player.id, name: player.name, transport: NetworkTransport()) else { return }
-                try? await PlayerClient(endpoint: winner.endpoint, token: token).unpair()
+                try? await PlayerClient.paired(with: player, at: endpoints, token: token, phone: phone).unpair()
             }
         }
         tokens.remove(player.id)

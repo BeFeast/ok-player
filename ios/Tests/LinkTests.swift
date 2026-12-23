@@ -11,7 +11,7 @@ final class LinkTests: XCTestCase {
     }
 
     private nonisolated static func healthy(_ request: HTTPRequest) -> HTTPReply {
-        request.target == "/v1/info" ? json(infoJSON(paired: request.token == "secret")) : json(stateJSON())
+        request.target == "/v1/info" ? json(infoJSON(paired: isSigned(request))) : json(stateJSON())
     }
 
     func testConnectsAndReadsInfoAndStateAgainAfterTheForeground() async {
@@ -92,12 +92,14 @@ final class LinkTests: XCTestCase {
             if request.target == "/v1/command", commands.next() == 1 { throw ConnectionFailure.closed }
             return json(stateJSON("paused"))
         }
-        let client = PlayerClient(endpoint: .address(host: "192.0.2.10", port: 1), token: "secret", transport: transport)
+        let client = PlayerClient(endpoint: .address(host: "192.0.2.10", port: 1), signer: try signer(), transport: transport)
         let state = try await client.command(PlayerCommand(.pause))
         XCTAssertEqual(state.status, .paused)
         let bodies = transport.requests.map(\.request.body)
         XCTAssertEqual(bodies.count, 2)
         XCTAssertEqual(bodies[0], bodies[1])
+        XCTAssertTrue(transport.requests.allSatisfy { isSigned($0.request) })
+        XCTAssertEqual(Set(transport.requests.compactMap { Signature($0.request)?.nonce }).count, 2, "each attempt needs its own nonce")
     }
 
     func testAPollThatOverlapsACommandIsIgnored() async {

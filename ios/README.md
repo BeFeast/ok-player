@@ -32,6 +32,7 @@ It listens on loopback, is announced on this Mac only, prints the pairing code a
 ## Good to know
 
 - Requests go over `NWConnection`, because App Transport Security blocks cleartext `URLSession` requests to the overlay range 100.64.0.0/10. Only public `https` pictures use `URLSession`.
-- The phone first asks every known address who it is, without the token, and sends the token only to the address that answered with the expected player id.
+- The token never leaves the phone after pairing. The phone asks every known address who it is, and signs its requests to the one that answered with the expected player id (`Signer.swift`). A player that sends no `session` needs an update; there is no fallback to the token.
+- Of the addresses a player reports, only private and overlay IPv4 ones are remembered. Typed ones stay as they are.
 - A Private Session stops the player's server, so the phone cannot tell it from a closed player. The message names both.
 - Tokens are in the Keychain of this phone only; players and addresses are in UserDefaults.

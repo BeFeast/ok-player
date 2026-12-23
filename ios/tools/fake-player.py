@@ -11,6 +11,7 @@ videos. Python 3 standard library only.
 The pairing code is printed. Without --keep every restart forgets the paired phones.
 """
 import argparse
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -31,6 +32,8 @@ from pathlib import Path
 
 REQUEST_LIMIT = 64 * 1024
 PAGE = 18
+WINDOW = 30  # seconds a signature may be off, either way
+SIGNATURE = re.compile(r"(?i:OKPlayer) ([\w-]{1,64})\.([\w-]{1,64})\.(\d{1,18})\.([\w-]{16,64})\.([\w-]{1,64})", re.ASCII)
 OVERLAY = ipaddress.ip_network("100.64.0.0/10")
 PRIVATE = [ipaddress.ip_network(text) for text in
            ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")] + [OVERLAY]
@@ -246,7 +249,8 @@ class Player:
         self.id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "fake-player/" + options.name))
         self.keep = Path(options.keep) if options.keep else None
         self.tokens = json.loads(self.keep.read_text()) if self.keep and self.keep.exists() else {}
-        self.pairing, self.unconfirmed, self.locked_until = None, 0, 0
+        self.pairing, self.unconfirmed, self.locked_until, self.lock_time = None, 0, 0, 60
+        self.session, self.started, self.seen = secrets.token_urlsafe(16), time.monotonic(), {}
         self.answered = {}
         self.port = options.port
         self.item, self.status, self.base, self.since = None, "idle", 0.0, 0.0
@@ -351,11 +355,35 @@ class Player:
 
     # --- pairing
 
-    def paired(self, header):
-        token = header[7:] if header and header.startswith("Bearer ") else ""
-        digest = hashlib.sha256(token.encode()).hexdigest()
+    def now(self):
+        return int(time.monotonic() - self.started)
+
+    def phone(self, header, method, target, body):
+        """The client id of the paired phone that signed this, or None."""
+        if header is None:
+            return None
+        if header.lower().startswith("bearer"):
+            print("Refused a token that was sent as it is.", flush=True)
+            raise Refused(401, "unpaired", "Sign the request instead of sending the token.")
+        match = SIGNATURE.fullmatch(header)
+        if not match:
+            return None
+        client, session, at, nonce, mac = match.groups()
+        text = "\n".join(["okplayer-1", self.id, session, str(int(at)), nonce, method, target, hashlib.sha256(body).hexdigest()])
         with self.lock:
-            return bool(token) and any(hmac.compare_digest(digest, known) for known in self.tokens)
+            key = next((key for key, phone in self.tokens.items() if phone["client"] == client), None)
+            if not key:
+                return None
+            expected = base64.urlsafe_b64encode(hmac.digest(bytes.fromhex(key), text.encode(), "sha256")).rstrip(b"=")
+            if not hmac.compare_digest(expected, mac.encode()):
+                return None
+            now = self.now()
+            self.seen = {used: when for used, when in self.seen.items() if when + WINDOW >= now}
+            if session != self.session or abs(int(at) - now) > WINDOW or (client, nonce) in self.seen:
+                print("Stale signature.", flush=True)
+                raise Refused(401, "stale", "This request is out of date. Try again.")
+            self.seen[client, nonce] = int(at)
+            return client
 
     def drop_old_pairing(self):
         if self.pairing and time.monotonic() > self.pairing["until"]:
@@ -365,7 +393,8 @@ class Player:
         self.pairing = None
         self.unconfirmed += 1
         if self.unconfirmed >= 3:
-            self.unconfirmed, self.locked_until = 0, time.monotonic() + 60
+            self.unconfirmed, self.locked_until = 0, time.monotonic() + self.lock_time
+            self.lock_time = min(self.lock_time * 2, 3600)
 
     def pair(self, body):
         client, name = body.get("client_id"), body.get("client_name")
@@ -374,7 +403,7 @@ class Player:
         with self.lock:
             self.drop_old_pairing()
             if time.monotonic() < self.locked_until:
-                raise Refused(429, "pairing_locked", "Wait a minute before pairing again.")
+                raise Refused(429, "pairing_locked", "Too many codes were not used.", retry_after=math.ceil(self.locked_until - time.monotonic()))
             if self.pairing and self.pairing["client"] != client:
                 raise Refused(409, "pairing_busy", "Another phone is pairing now.")
             if self.pairing:
@@ -401,7 +430,7 @@ class Player:
             self.tokens[hashlib.sha256(token.encode()).hexdigest()] = {"client": self.pairing["client"], "name": self.pairing["name"]}
             if self.keep:
                 self.keep.write_text(json.dumps(self.tokens))
-            self.pairing, self.unconfirmed = None, 0
+            self.pairing, self.unconfirmed, self.lock_time = None, 0, 60
             print("Paired.", flush=True)
             return {"token": token, "player": self.info(True)}
 
@@ -412,9 +441,9 @@ class Player:
                 print("Pairing cancelled.", flush=True)
             return {}
 
-    def unpair(self, header):
+    def unpair(self, phone):
         with self.lock:
-            self.tokens.pop(hashlib.sha256(header[7:].encode()).hexdigest(), None)
+            self.tokens = {k: v for k, v in self.tokens.items() if v["client"] != phone}
             if self.keep:
                 self.keep.write_text(json.dumps(self.tokens))
             print("Unpaired.", flush=True)
@@ -423,6 +452,7 @@ class Player:
     def info(self, paired, host=None):
         info = {"protocol": 1, "id": self.id, "name": self.options.name, "platform": self.options.platform,
                 "version": "0.0.0-fake", "auth": ["code"], "fingerprint": None, "paired": paired,
+                "session": {"id": self.session, "now": self.now()},
                 "capabilities": ["browse", "search", "play", "transport", "volume", "fullscreen"]}
         if paired:
             kind = "overlay" if host and ipaddress.ip_address(host) in OVERLAY else "lan"
@@ -481,7 +511,8 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
             raise Refused(415, "content_type", "Only JSON is accepted.")
         try:
-            body = json.loads(self.rfile.read(int(length)))
+            self.raw = self.rfile.read(int(length))
+            body = json.loads(self.raw)
         except ValueError:
             body = None
         if not isinstance(body, dict):
@@ -496,23 +527,24 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         query = dict(urllib.parse.parse_qsl(url.query))
         call = (method, url.path)
+        self.raw = b""
         body = self.read_body() if method == "POST" else None
-        paired = player.paired(self.headers.get("Authorization"))
+        phone = player.phone(self.headers.get("Authorization"), method, self.path, self.raw)
         if call == ("GET", "/v1/info"):
-            return 200, player.info(paired, self.connection.getsockname()[0])
+            return 200, player.info(phone is not None, self.connection.getsockname()[0])
         if call == ("POST", "/v1/pair"):
             return 202, player.pair(body)
         if call == ("POST", "/v1/pair/confirm"):
             return 200, player.confirm(body)
         if call == ("POST", "/v1/pair/cancel"):
             return 200, player.cancel(body)
-        if not paired:
+        if phone is None:
             raise Refused(401, "unpaired", "Pair this phone again.")
         if call == ("GET", "/v1/state"):
             with player.lock:
                 return 200, player.state()
         if call == ("POST", "/v1/unpair"):
-            return 200, player.unpair(self.headers["Authorization"])
+            return 200, player.unpair(phone)
         if call == ("POST", "/v1/command"):
             return 200, player.command(body)
         if call == ("POST", "/v1/play"):
