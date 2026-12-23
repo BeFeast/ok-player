@@ -50,7 +50,7 @@ final class BrowserSourceMenuTests: XCTestCase {
         let menu = try XCTUnwrap(button.menu)
         let steps: [(String, PlayerSection, Bool)] = [
             ("On My Mac", .library, true), ("History", .history, true),
-            ("Playlists", .library, false), ("Jellyfin", .library, false), ("Home", .home, false),
+            ("Playlists", .library, false), ("YouTube", .library, false), ("Jellyfin", .library, false), ("Home", .home, false),
         ]
         for (title, section, local) in steps {
             let item = try XCTUnwrap(menu.item(withTitle: title))

@@ -58,6 +58,8 @@ mod library_navigation;
 pub use library_navigation::*;
 mod playlist_library;
 pub use playlist_library::*;
+mod youtube;
+pub use youtube::*;
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;

@@ -132,6 +132,7 @@ pub mod youtube_direct_signed;
 pub mod youtube_ejs;
 pub mod youtube_manager;
 pub mod youtube_open;
+pub mod youtube_page;
 pub mod youtube_ranker;
 pub mod youtube_signing;
 pub mod youtube_storyboard;

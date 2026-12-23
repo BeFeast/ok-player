@@ -132,6 +132,39 @@ final class YouTubeAccessController {
         }
     }
 
+    /// The account for the YouTube page: only one connected for playback, and
+    /// empty otherwise. The second value keeps cookies YouTube rotated, unless
+    /// the account was changed or signed out meanwhile.
+    func browseCookies(_ completion: @escaping ([WebCookie], @escaping ([WebCookie]) -> Void) -> Void) {
+        browseCookies(retryEmpty: true, completion)
+    }
+
+    private func browseCookies(retryEmpty: Bool,
+                               _ completion: @escaping ([WebCookie], @escaping ([WebCookie]) -> Void) -> Void) {
+        guard web.playbackAuthorized, !signedOut else { return completion([]) { _ in } }
+        let request = identity
+        web.exportCookies { [weak self] cookies in
+            guard let self, request == self.identity else { return completion([]) { _ in } }
+            guard YouTubeCookies.isSignedIn(cookies) else {
+                // A cold WebKit store may return an empty snapshot.
+                if retryEmpty { self.browseCookies(retryEmpty: false, completion) } else { completion([]) { _ in } }
+                return
+            }
+            completion(cookies) { [weak self] rotated in
+                guard let self, request == self.identity, !self.signedOut else { return }
+                self.web.store(cookies: rotated) {}
+            }
+        }
+    }
+
+    /// The page's own Connect button, also for a sign-in made for recovery only.
+    func connectForBrowsing(completion: @escaping (Bool) -> Void) {
+        signIn(forPlayback: true) { [weak self] signedIn in
+            if let self, signedIn, !self.web.playbackAuthorized { self.connectForPlayback() }
+            completion(signedIn)
+        }
+    }
+
     func checkSignedIn(completion: @escaping (Bool) -> Void) {
         web.exportCookies { cookies in completion(YouTubeCookies.isSignedIn(cookies)) }
     }
