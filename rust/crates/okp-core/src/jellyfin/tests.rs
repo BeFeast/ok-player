@@ -31,8 +31,8 @@ const CODE: &str = r#"{"Authenticated":false,"Secret":"private-secret","Code":"1
 /// which takes seconds on a busy disk or CPU, so this stays far above that.
 const SERVER_WAIT: Duration = Duration::from_secs(60);
 
-struct Request {
-    line: String,
+pub(super) struct Request {
+    pub(super) line: String,
     auth: String,
     range: String,
     validator: String,
@@ -94,7 +94,7 @@ fn serve_with_headers(
     serve_with_hook(replies, |_| {})
 }
 
-fn serve_with_hook(
+pub(super) fn serve_with_hook(
     replies: Vec<(u16, Vec<u8>, &'static str)>,
     before_response: impl FnMut(&Request) + Send + 'static,
 ) -> (String, thread::JoinHandle<Vec<Request>>) {

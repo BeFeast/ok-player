@@ -31,6 +31,7 @@ use okp_core::jellyfin::{self, ClipSource};
 use serde::{Deserialize, Serialize};
 use tempfile::TempPath;
 
+use crate::clip_stream::{self, ClipStream};
 use crate::protocol::{SessionSnapshot, SourceKind, Status};
 
 /// Called from the export worker whenever it has news for [`SessionClipExport::poll`].
@@ -221,6 +222,10 @@ pub struct ClipExportSource {
     pub local_path: Option<PathBuf>,
     /// Online location. A live Jellyfin reader can grant export of a verified original.
     pub url: Option<String>,
+    /// Where the player reads an online video from, when a clip can be cut from it.
+    pub stream: Option<ClipStream>,
+    /// Why a clip cannot be cut from this online source, when that is known.
+    pub refusal: Option<&'static str>,
     /// The media has loaded (playing, paused or ended), so its duration is known.
     pub loaded: bool,
     pub duration: Option<f64>,
@@ -248,6 +253,8 @@ impl ClipExportSource {
         Self {
             local_path,
             url,
+            stream: None,
+            refusal: None,
             loaded,
             duration: snapshot.duration,
             position: snapshot.time_pos,
@@ -497,6 +504,8 @@ impl SessionClipExport {
                     .url
                     .as_deref()
                     .map(|url| ClipSource::unavailable_reason(url).into())
+            } else if let Some(refusal) = source.refusal.filter(|_| source.local_path.is_none()) {
+                Some(refusal.to_owned())
             } else {
                 source_eligibility.reason()
             },
@@ -660,7 +669,13 @@ impl SessionClipExport {
         let (source_path, remote) = if let Some(path) = source.local_path.clone() {
             (path, None)
         } else {
-            let Some(movie) = source.url.as_deref().and_then(ClipSource::current) else {
+            let Some(movie) = source
+                .url
+                .as_deref()
+                .and_then(ClipSource::current)
+                .map(RemoteSource::Jellyfin)
+                .or_else(|| source.stream.clone().map(RemoteSource::Stream))
+            else {
                 return ClipExportActionResult::Rejected {
                     reason: "Playback changed. Reopen Export Clip.".into(),
                 };
@@ -964,6 +979,7 @@ fn source_kind_for(source: &ClipExportSource) -> ClipExportSourceKind {
             .as_deref()
             .and_then(ClipSource::current)
             .is_some()
+        || source.stream.is_some()
     {
         let duration_seconds = if source.loaded {
             source
@@ -987,7 +1003,12 @@ fn source_display_title(source: &ClipExportSource) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        return Some(strip_extension(title));
+        // A page title is not a file name: "Me vs. You" has no extension.
+        return Some(if source.stream.is_some() {
+            title.to_owned()
+        } else {
+            strip_extension(title)
+        });
     }
     if let Some(path) = source.local_path.as_ref() {
         return Some(
@@ -1013,9 +1034,39 @@ fn strip_extension(title: &str) -> String {
         .to_owned()
 }
 
+enum RemoteSource {
+    Jellyfin(ClipSource),
+    Stream(ClipStream),
+}
+
+impl RemoteSource {
+    /// The container of the staged local file.
+    fn demuxer(&self) -> &'static str {
+        match self {
+            Self::Jellyfin(movie) => movie.demuxer(),
+            Self::Stream(_) => "matroska",
+        }
+    }
+
+    /// A single online stream may be sound only.
+    fn has_video(&self) -> bool {
+        match self {
+            Self::Jellyfin(_) => true,
+            Self::Stream(stream) => stream.has_separate_audio(),
+        }
+    }
+
+    fn has_audio(&self) -> bool {
+        match self {
+            Self::Jellyfin(movie) => movie.has_embedded_audio(),
+            Self::Stream(stream) => stream.has_separate_audio(),
+        }
+    }
+}
+
 struct ExportPlan {
     source: PathBuf,
-    remote: Option<(ClipSource, tempfile::NamedTempFile)>,
+    remote: Option<(RemoteSource, tempfile::NamedTempFile)>,
     transport_origin: Option<f64>,
     selection: ClipExportSelection,
     format: ClipExportFormat,
@@ -1025,9 +1076,11 @@ struct ExportPlan {
 
 impl ExportPlan {
     fn revoked(&self) -> bool {
-        self.remote
-            .as_ref()
-            .is_some_and(|(movie, _)| !movie.is_current())
+        self.remote.as_ref().is_some_and(|(movie, _)| match movie {
+            RemoteSource::Jellyfin(movie) => !movie.is_current(),
+            // Its addresses stay valid after the player moves on.
+            RemoteSource::Stream(_) => false,
+        })
     }
 
     fn local_input(&self, mut args: Vec<String>) -> Vec<String> {
@@ -1036,7 +1089,9 @@ impl ExportPlan {
                 // A truncated transport excerpt must not silently export an
                 // audio-only movie or lose audio known to exist on the server.
                 for arg in &mut args {
-                    if arg == "0:v:0?" || (arg == "0:a:0?" && movie.has_embedded_audio()) {
+                    if (arg == "0:v:0?" && movie.has_video())
+                        || (arg == "0:a:0?" && movie.has_audio())
+                    {
                         arg.pop();
                     }
                 }
@@ -1048,6 +1103,14 @@ impl ExportPlan {
                 let after = args.iter().position(|s| s == "-i").expect("clip input") + 2;
                 let start = origin + self.selection.start_seconds;
                 args.splice(after..after, ["-ss".to_owned(), format!("{start:.6}")]);
+                // The joined parts of an online video start at its beginning and
+                // then jump to the clip. A GIF's constant frame rate would fill
+                // that jump with thousands of frames, all held for the palette.
+                if matches!(movie, RemoteSource::Stream(_))
+                    && let Some(filter) = args.iter_mut().find(|arg| arg.starts_with("fps="))
+                {
+                    filter.insert_str(0, &format!("trim=start={start:.6},"));
+                }
             }
             // Pin the demuxer so an untrusted playlist disguised as a video
             // cannot reach other files or the network.
@@ -1095,8 +1158,20 @@ impl ExportPlan {
         control: &Arc<ExportControl>,
         progress: impl Fn(String, Option<f64>),
     ) -> Result<Option<clip_export::ClipInputColor>, WorkerError> {
-        let Some((movie, file)) = &self.remote else {
+        let Some((remote, file)) = &self.remote else {
             return self.input_color(ffmpeg, control);
+        };
+        let movie = match remote {
+            RemoteSource::Jellyfin(movie) => movie,
+            RemoteSource::Stream(stream) => {
+                progress("Downloading the selection…".into(), None);
+                self.stage_stream(stream, ffmpeg, preview, control)?;
+                // Probe before the origin is known: the probe has no seek to move.
+                let color = self.input_color(ffmpeg, control)?;
+                // The staged packets keep the player's timeline.
+                self.transport_origin = Some(0.0);
+                return Ok(color);
+            }
         };
         let mut out = file.reopen().map_err(|_| {
             WorkerError::Failed("Could not open temporary storage for the clip.".into())
@@ -1155,6 +1230,44 @@ impl ExportPlan {
             .map_err(|message| WorkerError::Failed(message.into()))?
             .transport_origin;
         probe.ok_or_else(|| WorkerError::Failed("Could not verify the source format.".into()))?
+    }
+
+    fn stage_stream(
+        &self,
+        stream: &ClipStream,
+        ffmpeg: &Path,
+        preview: bool,
+        control: &Arc<ExportControl>,
+    ) -> Result<(), WorkerError> {
+        const FAILED: &str =
+            "Could not download this part of the video. Reopen the video and try again.";
+        let start = self.selection.start_seconds;
+        let end = if preview {
+            (start + 1.).min(self.selection.end_seconds)
+        } else {
+            self.selection.end_seconds
+        };
+        let failed = || WorkerError::Failed(FAILED.into());
+        let (args, inputs) = stream
+            .stage_args(start, end, &self.source, &|| control.is_cancelled())
+            .map_err(|error| match error.kind() {
+                _ if control.is_cancelled() => WorkerError::Cancelled,
+                io::ErrorKind::Unsupported => WorkerError::Failed(clip_stream::PLAYLIST.into()),
+                io::ErrorKind::StorageFull => {
+                    WorkerError::Failed("Not enough space to prepare the clip.".into())
+                }
+                _ => failed(),
+            })?;
+        // The user gets one message for every way a download can break.
+        run_probe(ffmpeg, &args, control).map_err(|error| match error {
+            WorkerError::Cancelled => WorkerError::Cancelled,
+            WorkerError::Failed(_) => failed(),
+        })?;
+        if inputs.are_complete() {
+            Ok(())
+        } else {
+            Err(failed())
+        }
     }
 
     fn encode(

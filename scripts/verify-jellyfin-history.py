@@ -300,6 +300,13 @@ class Libraries(History):
             self.record("details")
             self.reply({"Items": [movie], "TotalRecordCount": 1})
             return
+        # The film page asks for its shelf of similar films once. The only film
+        # here has none, so the page must stay without that shelf.
+        if (viewer and uri.path == f"/Items/{movie['Id']}/Similar" and args.get("limit") == "16"
+                and args.get("enableUserData") == "true" and args.keys() <= {"limit", "enableUserData", "fields"}):
+            self.record("similar")
+            self.reply({"Items": [], "TotalRecordCount": 0})
+            return
         if viewer and uri.path == f"/Items/{self.studio['Id']}/Ancestors" and not args:
             self.record("studio-ancestry")
             self.reply([self.vinyl])
@@ -380,7 +387,7 @@ class Libraries(History):
         return navigation == [
             "Viewer/login", "Viewer/views", "Viewer/Vinyl", "Viewer/studio-ancestry", "Viewer/Studio",
             "Viewer/Night Shift@0", "Viewer/Night Shift@36", "Viewer/Live Sessions", "Viewer/On Stage",
-            "Viewer/Cinema", "Viewer/edition", "Viewer/details",
+            "Viewer/Cinema", "Viewer/edition", "Viewer/details", "Viewer/similar",
             "Viewer/renamed", "Viewer/private-Vinyl", "Viewer/studio-ancestry", "Viewer/logout",
             "Guest/login", "Guest/views", "Guest/Cinema", "Guest/logout",
         ]

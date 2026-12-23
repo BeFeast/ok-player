@@ -59,9 +59,9 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// Injectable reveal hook so tests can observe reveal without launching Finder.
     var revealFile: ((URL) -> Void)?
     /// Negative control hook used only by hosted verification.
-    var ignoreStreamGuardForVerification = false {
+    var blockSourceForVerification = false {
         didSet {
-            if oldValue != ignoreStreamGuardForVerification {
+            if oldValue != blockSourceForVerification {
                 apply(currentView)
             }
         }
@@ -348,7 +348,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     private func apply(_ view: ClipExportView) {
         currentView = view
-        let effectiveEligible = view.sourceEligible || ignoreStreamGuardForVerification
+        let effectiveEligible = view.sourceEligible && !blockSourceForVerification
         let activeJob = view.job.state.isActive
 
         let title = view.sourceTitle ?? "No media"
@@ -470,9 +470,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         cancelExportButton.isHidden = !activeJob
         cancelExportButton.isEnabled = view.job.canCancel
         exportButton.isHidden = activeJob
-        exportButton.isEnabled = ignoreStreamGuardForVerification
-            ? !activeJob
-            : (view.rangeReady && controlsEnabled && (!video || editor.ready))
+        exportButton.isEnabled = view.rangeReady && controlsEnabled && (!video || editor.ready)
         exportButton.alphaValue = exportButton.isEnabled ? 1.0 : 0.45
         closeButton.isEnabled = !activeJob
 

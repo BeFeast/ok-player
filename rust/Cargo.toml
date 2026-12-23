@@ -24,6 +24,29 @@ debug = "line-tables-only"
 [profile.test]
 debug = "line-tables-only"
 
+# The inference library carries every operator it knows. Size matters more here:
+# its fast kernels are in tract-linalg, which keeps the normal optimization.
+[profile.release.package.tract-core]
+opt-level = "s"
+
+[profile.release.package.tract-data]
+opt-level = "s"
+
+[profile.release.package.tract-extra]
+opt-level = "s"
+
+[profile.release.package.tract-hir]
+opt-level = "s"
+
+[profile.release.package.tract-nnef]
+opt-level = "s"
+
+[profile.release.package.tract-onnx]
+opt-level = "s"
+
+[profile.release.package.tract-onnx-opl]
+opt-level = "s"
+
 [workspace.dependencies]
 async-io = "2.6.0"
 cc = "1.2.54"
