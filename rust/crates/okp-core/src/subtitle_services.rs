@@ -110,6 +110,11 @@ enum Action {
         token: String,
         id: u64,
     },
+    /// Does this server answer as Scribe and let the user in? Sends no media.
+    Check {
+        server: String,
+        token: String,
+    },
     Save,
 }
 
@@ -561,6 +566,10 @@ impl SubtitleServices {
                 }
                 return job_reply(&client.get(&format!("/jobs/{id}"))?, Some(id));
             }
+            (media, Action::Check { server, token }) => {
+                let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
+                return client.check();
+            }
             _ => return Err(INVALID),
         };
         let reply = preview.describe()?;
@@ -936,6 +945,19 @@ impl Scribe {
             .map_err(|_| "Could not reach Scribe on the trusted network.")?;
         verify_lan_identity(response)?;
         Ok(agent)
+    }
+
+    fn check(&self) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Identity {
+            authenticated: bool,
+        }
+        let me: Identity =
+            serde_json::from_slice(&self.get("/api/auth/me")?).map_err(|_| BAD_REPLY)?;
+        if !me.authenticated {
+            return Err("Scribe denied access. Check the token.");
+        }
+        Ok(json!({"origin": self.base}))
     }
 
     fn get(&self, path: &str) -> Result<Vec<u8>> {
