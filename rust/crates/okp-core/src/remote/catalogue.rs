@@ -1,0 +1,570 @@
+//! What a phone can browse: nodes over the player's Jellyfin session and the
+//! YouTube manager's read-only client. Ids are opaque to the phone.
+use super::http::ApiError;
+use super::{PlayMedia, RemoteHost, YoutubeAccount};
+use crate::jellyfin::Jellyfin;
+use crate::jellyfin::remote::{RemoteFailure, RemotePage};
+use crate::youtube_access::WebCookie;
+use crate::youtube_browse::{
+    BrowseError, BrowseIdentity, BrowsePage, FeedVideo, YoutubeBrowseClient, is_video_id,
+};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+/// Titles kept for page headings and for what plays now.
+const MAX_KNOWN: usize = 4096;
+const MAX_QUERY: usize = 200;
+
+pub(super) enum Node {
+    Top,
+    Continue,
+    /// One film library, or the main one.
+    Movies(Option<Uuid>),
+    Shows,
+    Folder {
+        root: Uuid,
+        parent: Uuid,
+    },
+    Subscriptions,
+}
+
+impl Node {
+    pub(super) fn parse(text: Option<&str>) -> Option<Self> {
+        let Some(text) = text else {
+            return Some(Self::Top);
+        };
+        Some(match text {
+            "jellyfin.continue" => Self::Continue,
+            "jellyfin.movies" => Self::Movies(None),
+            "jellyfin.shows" => Self::Shows,
+            "youtube.subscriptions" => Self::Subscriptions,
+            _ if text.starts_with("jellyfin.movies.") => {
+                let library = text.strip_prefix("jellyfin.movies.")?;
+                Self::Movies(Some(Uuid::try_parse(library).ok()?))
+            }
+            _ => {
+                let (root, parent) = text.strip_prefix("jellyfin.folder.")?.split_once('.')?;
+                Self::Folder {
+                    root: Uuid::try_parse(root).ok()?,
+                    parent: Uuid::try_parse(parent).ok()?,
+                }
+            }
+        })
+    }
+}
+
+fn folder_id(root: Uuid, parent: Uuid) -> String {
+    format!("jellyfin.folder.{}.{}", root.simple(), parent.simple())
+}
+
+fn movies_id(library: Uuid) -> String {
+    format!("jellyfin.movies.{}", library.simple())
+}
+
+pub(super) fn jellyfin_video_id(item: Uuid) -> String {
+    format!("jellyfin.video.{}", item.simple())
+}
+
+pub(super) fn youtube_video_id(video: &str) -> String {
+    format!("youtube.video.{video}")
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Known {
+    pub(super) title: String,
+    pub(super) subtitle: Option<String>,
+    pub(super) artwork: Option<String>,
+}
+
+#[derive(Default)]
+struct KnownItems {
+    items: HashMap<String, Known>,
+    order: VecDeque<String>,
+}
+
+/// The cookies of the shell's sign-in, plus the rotations YouTube made during
+/// this session. The shell's own store is never written from here.
+#[derive(Default)]
+struct YoutubeSession {
+    supplied: Vec<WebCookie>,
+    live: Vec<WebCookie>,
+}
+
+pub(super) struct RemoteCatalogue {
+    youtube: YoutubeBrowseClient,
+    session: Mutex<YoutubeSession>,
+    known: Mutex<KnownItems>,
+    /// One phone request at a time queues for the Jellyfin client, which the
+    /// window needs as well. A burst of posters then cannot shut it out.
+    turn: Mutex<()>,
+}
+
+pub(super) struct Chosen {
+    pub(super) title: String,
+    pub(super) media: PlayMedia,
+}
+
+impl RemoteCatalogue {
+    pub(super) fn new(youtube: YoutubeBrowseClient) -> Self {
+        Self {
+            youtube,
+            session: Mutex::default(),
+            known: Mutex::default(),
+            turn: Mutex::default(),
+        }
+    }
+
+    pub(super) fn browse(
+        &self,
+        host: &dyn RemoteHost,
+        node: Node,
+        cursor: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        match node {
+            // Signed out or not, every source keeps its folder.
+            Node::Top => Ok(self.top(
+                &self
+                    .jellyfin(host, Jellyfin::remote_movie_libraries)
+                    .unwrap_or_default(),
+            )),
+            Node::Continue => {
+                let page = self.jellyfin(host, |client| client.remote_continue())?;
+                Ok(self.videos("Continue watching", "list", page, true))
+            }
+            Node::Movies(library) => {
+                let offset = offset(cursor)?;
+                let title = library
+                    .and_then(|library| self.known(&movies_id(library)))
+                    .map_or_else(|| "Movies".to_owned(), |known| known.title);
+                let page = self.jellyfin(host, |client| client.remote_movies(library, offset))?;
+                Ok(self.videos(&title, "posters", page, true))
+            }
+            Node::Shows => self.shows(host, cursor),
+            Node::Folder { root, parent } => {
+                let title = self
+                    .known(&folder_id(root, parent))
+                    .map_or_else(|| "Jellyfin".to_owned(), |known| known.title);
+                self.folder(host, &title, root, parent, cursor)
+            }
+            Node::Subscriptions => self.subscriptions(host, cursor),
+        }
+    }
+
+    /// The main film library keeps one id whatever the server calls it. Others
+    /// stand beside it, never mixed into it.
+    fn top(&self, films: &[Value]) -> Value {
+        let folder = |id: &str, source: &str, role: &str, title: &str| json!({"id":id,"type":"folder","source":source,"role":role,"title":title});
+        let mut items = vec![folder(
+            "jellyfin.continue",
+            "jellyfin",
+            "continue",
+            "Continue watching",
+        )];
+        let main = films
+            .first()
+            .filter(|_| films.len() > 1)
+            .and_then(|main| main["title"].as_str())
+            .unwrap_or("Movies");
+        items.push(folder("jellyfin.movies", "jellyfin", "movies", main));
+        items.extend(films.iter().skip(1).filter_map(|film| {
+            let library = Uuid::try_parse(film["id"].as_str()?).ok()?;
+            Some(folder(
+                &movies_id(library),
+                "jellyfin",
+                "movies",
+                film["title"].as_str()?,
+            ))
+        }));
+        items.push(folder("jellyfin.shows", "jellyfin", "shows", "TV shows"));
+        items.push(folder(
+            "youtube.subscriptions",
+            "youtube",
+            "subscriptions",
+            "Subscriptions",
+        ));
+        self.page("OK Player", "list", items, None)
+    }
+
+    pub(super) fn search(
+        &self,
+        host: &dyn RemoteHost,
+        source: &str,
+        query: &str,
+        cursor: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let query = query.trim();
+        if query.is_empty() || query.chars().count() > MAX_QUERY {
+            return Err(ApiError::bad_request());
+        }
+        match source {
+            "jellyfin" => {
+                let page = self.jellyfin(host, |client| client.remote_search(query))?;
+                Ok(self.videos(query, "list", page, true))
+            }
+            "youtube" => {
+                // Never with the account: a signed search can end up in its history.
+                let page = self
+                    .youtube
+                    .search_youtube(BrowseIdentity::SignedOut, query, cursor)
+                    .map_err(youtube_error)?;
+                Ok(self.youtube_page(query, page))
+            }
+            _ => Err(ApiError::bad_request()),
+        }
+    }
+
+    /// A picture of a library item. Other pictures are public links.
+    pub(super) fn artwork(&self, host: &dyn RemoteHost, item: Uuid) -> Result<Vec<u8>, ApiError> {
+        self.jellyfin(host, |client| client.remote_artwork(item))
+            .map_err(|error| match error.status {
+                404 => no_picture(),
+                _ => error,
+            })
+    }
+
+    /// Turn an id the phone sent back into something the shell can open.
+    pub(super) fn choose(&self, host: &dyn RemoteHost, id: &str) -> Result<Chosen, ApiError> {
+        if let Some(item) = id
+            .strip_prefix("jellyfin.video.")
+            .and_then(|item| Uuid::try_parse(item).ok())
+        {
+            let row = self.jellyfin(host, |client| client.remote_adopt(item))?;
+            // The client looks rows up by the server's own spelling of the id.
+            let item = row["id"].as_str().ok_or_else(stale)?.to_owned();
+            return Ok(Chosen {
+                title: row["title"].as_str().unwrap_or_default().to_owned(),
+                media: PlayMedia::Jellyfin {
+                    item,
+                    position: row["position"].as_f64().unwrap_or(0.0),
+                },
+            });
+        }
+        if let Some(video) = id
+            .strip_prefix("youtube.video.")
+            .filter(|video| is_video_id(video))
+        {
+            let video = FeedVideo {
+                video_id: video.to_owned(),
+                ..FeedVideo::default()
+            };
+            return Ok(Chosen {
+                title: self
+                    .known(id)
+                    .map_or_else(|| "YouTube video".to_owned(), |known| known.title),
+                media: PlayMedia::Youtube {
+                    url: video.watch_url(),
+                },
+            });
+        }
+        Err(stale())
+    }
+
+    pub(super) fn known(&self, id: &str) -> Option<Known> {
+        self.known_items().items.get(id).cloned()
+    }
+
+    fn known_items(&self) -> MutexGuard<'_, KnownItems> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn remember(&self, item: &Value) {
+        let (Some(id), Some(title)) = (item["id"].as_str(), item["title"].as_str()) else {
+            return;
+        };
+        let text = |key: &str| item[key].as_str().map(str::to_owned);
+        let known = Known {
+            title: title.to_owned(),
+            subtitle: text("subtitle"),
+            artwork: text("artwork"),
+        };
+        let mut store = self.known_items();
+        if store.items.insert(id.to_owned(), known).is_none() {
+            store.order.push_back(id.to_owned());
+            if store.order.len() > MAX_KNOWN
+                && let Some(oldest) = store.order.pop_front()
+            {
+                store.items.remove(&oldest);
+            }
+        }
+    }
+
+    fn jellyfin<T>(
+        &self,
+        host: &dyn RemoteHost,
+        work: impl FnOnce(&mut Jellyfin) -> Result<T, RemoteFailure>,
+    ) -> Result<T, ApiError> {
+        let client = host.jellyfin().ok_or_else(signed_out)?;
+        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = match client.lock() {
+            Ok(mut client) => work(&mut client),
+            Err(_) => return Err(unavailable("Jellyfin is unavailable.")),
+        };
+        // The lock is not fair. Give a waiting window the time to take it.
+        std::thread::sleep(Duration::from_millis(1));
+        drop(turn);
+        result.map_err(|failure| match failure {
+            RemoteFailure::SignedOut => signed_out(),
+            RemoteFailure::Unknown => stale(),
+            RemoteFailure::Unavailable(message) => unavailable(message),
+        })
+    }
+
+    fn page(&self, title: &str, layout: &str, items: Vec<Value>, next: Option<String>) -> Value {
+        for item in &items {
+            self.remember(item);
+        }
+        json!({"title":title,"layout":layout,"next":next,"items":items})
+    }
+
+    fn videos(&self, title: &str, layout: &str, page: RemotePage, name_series: bool) -> Value {
+        let items = page
+            .rows
+            .iter()
+            .filter_map(|row| video(row, name_series))
+            .collect();
+        self.page(title, layout, items, page.next.map(|next| next.to_string()))
+    }
+
+    fn shows(&self, host: &dyn RemoteHost, cursor: Option<&str>) -> Result<Value, ApiError> {
+        let roots = self.jellyfin(host, |client| client.remote_roots("tvshows"))?;
+        let ids: Vec<_> = roots
+            .iter()
+            .filter_map(|root| Uuid::try_parse(root["id"].as_str()?).ok())
+            .collect();
+        // A single library needs no page of its own.
+        if let [root] = ids[..] {
+            return self.folder(host, "TV shows", root, root, cursor);
+        }
+        let items = roots
+            .iter()
+            .zip(ids)
+            .map(|(entry, root)| folder(entry, root, root))
+            .collect();
+        Ok(self.page("TV shows", "list", items, None))
+    }
+
+    fn folder(
+        &self,
+        host: &dyn RemoteHost,
+        title: &str,
+        root: Uuid,
+        parent: Uuid,
+        cursor: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let offset = offset(cursor)?;
+        let page = self.jellyfin(host, |client| client.remote_children(root, parent, offset))?;
+        let mut episodes = false;
+        let items = page
+            .rows
+            .iter()
+            .filter_map(|entry| {
+                if entry["folder"] == true {
+                    let child = Uuid::try_parse(entry["id"].as_str()?).ok()?;
+                    // Music has its own rules in the player and is not offered.
+                    return matches!(
+                        entry["kind"].as_str(),
+                        Some("Series" | "Season" | "Folder" | "BoxSet")
+                    )
+                    .then(|| folder(entry, root, child));
+                }
+                episodes |= entry["video"]["kind"] == "Episode";
+                video(&entry["video"], false)
+            })
+            .collect();
+        let layout = if episodes { "videos" } else { "posters" };
+        Ok(self.page(title, layout, items, page.next.map(|next| next.to_string())))
+    }
+
+    fn subscriptions(
+        &self,
+        host: &dyn RemoteHost,
+        cursor: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let supplied = match host.youtube_account() {
+            YoutubeAccount::Private => return Err(youtube_error(BrowseError::PrivateSession)),
+            YoutubeAccount::SignedOut => return Err(youtube_error(BrowseError::SignInRequired)),
+            YoutubeAccount::Cookies(cookies) => cookies,
+        };
+        let live = {
+            let mut session = self.youtube_session();
+            if session.supplied != supplied {
+                session.live.clone_from(&supplied);
+                session.supplied.clone_from(&supplied);
+            }
+            session.live.clone()
+        };
+        let page = self
+            .youtube
+            .fetch_subscriptions(BrowseIdentity::Account(&live), cursor)
+            .map_err(youtube_error)?;
+        let mut session = self.youtube_session();
+        if session.supplied == supplied {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            crate::youtube_signing::apply_cookie_updates(
+                &mut session.live,
+                &page.rotated_cookies,
+                now,
+            );
+        }
+        drop(session);
+        Ok(self.youtube_page("Subscriptions", page))
+    }
+
+    fn youtube_session(&self) -> MutexGuard<'_, YoutubeSession> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn youtube_page(&self, title: &str, page: BrowsePage) -> Value {
+        let items = page
+            .videos
+            .iter()
+            // A premiere that has not started has nothing to play.
+            .filter(|video| !video.is_upcoming_premiere && is_video_id(&video.video_id))
+            .map(youtube_video)
+            .collect();
+        self.page(title, "videos", items, page.continuation)
+    }
+}
+
+fn offset(cursor: Option<&str>) -> Result<u32, ApiError> {
+    cursor.map_or(Ok(0), |cursor| {
+        cursor.parse().map_err(|_| ApiError::bad_request())
+    })
+}
+
+pub(super) fn library_artwork(item: Uuid) -> String {
+    format!("/v1/artwork?id=jellyfin.{}", item.simple())
+}
+
+fn folder(entry: &Value, root: Uuid, id: Uuid) -> Value {
+    let mut item = Map::new();
+    item.insert("id".into(), folder_id(root, id).into());
+    item.insert("type".into(), "folder".into());
+    item.insert("source".into(), "jellyfin".into());
+    item.insert("title".into(), entry["title"].clone());
+    if entry["artwork"] == true {
+        item.insert("artwork".into(), library_artwork(id).into());
+    }
+    Value::Object(item)
+}
+
+/// A library row the way the contract shows it. `name_series` is for lists
+/// that mix shows. Inside a season the heading already says it.
+fn video(row: &Value, name_series: bool) -> Option<Value> {
+    let id = Uuid::try_parse(row["id"].as_str()?).ok()?;
+    let mut item = Map::new();
+    item.insert("id".into(), jellyfin_video_id(id).into());
+    item.insert("type".into(), "video".into());
+    item.insert("source".into(), "jellyfin".into());
+    item.insert("title".into(), row["title"].as_str()?.into());
+    let subtitle = if row["kind"] == "Episode" {
+        let number = match (row["season"].as_u64(), row["episode"].as_u64()) {
+            (Some(season), Some(episode)) => Some(format!("S{season} E{episode}")),
+            (None, Some(episode)) => Some(format!("Episode {episode}")),
+            _ => None,
+        };
+        let series = row["series"]
+            .as_str()
+            .filter(|_| name_series)
+            .map(str::to_owned);
+        let parts: Vec<_> = series.into_iter().chain(number).collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    } else {
+        row["year"].as_u64().map(|year| year.to_string())
+    };
+    if let Some(subtitle) = subtitle {
+        item.insert("subtitle".into(), subtitle.into());
+    }
+    let positive = |key: &str| {
+        row[key]
+            .as_f64()
+            .filter(|value| value.is_finite() && *value > 0.0)
+    };
+    if let Some(duration) = positive("duration") {
+        item.insert("duration".into(), duration.into());
+    }
+    if let Some(progress) = positive("progress") {
+        item.insert("progress".into(), progress.min(1.0).into());
+    }
+    if row["artwork"] == true && row["posterHidden"] != true {
+        item.insert("artwork".into(), library_artwork(id).into());
+    }
+    Some(Value::Object(item))
+}
+
+fn youtube_video(video: &FeedVideo) -> Value {
+    let mut item = Map::new();
+    item.insert("id".into(), youtube_video_id(&video.video_id).into());
+    item.insert("type".into(), "video".into());
+    item.insert("source".into(), "youtube".into());
+    item.insert("title".into(), video.title.clone().into());
+    let when = if video.is_live {
+        Some("Live")
+    } else {
+        video.published_text.as_deref()
+    };
+    let parts: Vec<_> = video
+        .channel_name
+        .as_deref()
+        .into_iter()
+        .chain(when)
+        .collect();
+    if !parts.is_empty() {
+        item.insert("subtitle".into(), parts.join(" · ").into());
+    }
+    if let Some(duration) = video.duration_seconds.filter(|seconds| *seconds > 0) {
+        item.insert("duration".into(), f64::from(duration).into());
+    }
+    if let Some(percent) = video.yt_watched_percent.filter(|percent| *percent > 0) {
+        item.insert(
+            "progress".into(),
+            (f64::from(percent.min(100)) / 100.0).into(),
+        );
+    }
+    if let Some(picture) = video
+        .thumbnail_url
+        .as_deref()
+        .filter(|url| url.starts_with("https://"))
+    {
+        item.insert("artwork".into(), picture.into());
+    }
+    Value::Object(item)
+}
+
+fn unavailable(message: &str) -> ApiError {
+    ApiError::new(503, "unavailable", message)
+}
+
+fn signed_out() -> ApiError {
+    unavailable("Sign in to Jellyfin on the player.")
+}
+
+fn stale() -> ApiError {
+    ApiError::new(404, "not_found", "This list is out of date. Open it again.")
+}
+
+pub(super) fn no_picture() -> ApiError {
+    ApiError::new(404, "not_found", "There is no picture.")
+}
+
+fn youtube_error(error: BrowseError) -> ApiError {
+    match error {
+        BrowseError::PrivateSession => {
+            unavailable("Subscriptions are off during a Private Session on the player.")
+        }
+        BrowseError::SignInRequired => {
+            unavailable("Sign in to YouTube on the player to see subscriptions.")
+        }
+        BrowseError::SessionExpired { .. } => {
+            unavailable("The YouTube sign-in on the player has expired. Sign in there again.")
+        }
+        BrowseError::InvalidRequest(_) => ApiError::bad_request(),
+        other => unavailable(other.user_message()),
+    }
+}
