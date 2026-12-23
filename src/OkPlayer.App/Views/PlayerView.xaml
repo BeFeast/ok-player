@@ -190,6 +190,10 @@
                 <MenuFlyoutItem Text="Chapters" Click="OnChaptersClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8FD;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="In Focus" Click="OnInFocusClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}"
+                                KeyboardAcceleratorTextOverride="Ctrl+Shift+J">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE716;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutSubItem Text="Window">
                     <MenuFlyoutSubItem.Icon><FontIcon Glyph="&#xE740;" /></MenuFlyoutSubItem.Icon>
                     <MenuFlyoutItem Text="Fullscreen" Click="OnFullscreenClick" />
@@ -769,6 +773,8 @@
                                 <MenuFlyoutItem Text="Copy frame to clipboard" Click="OnCopyFrameClick" />
                                 <MenuFlyoutSeparator />
                                 <MenuFlyoutItem Text="Playlist / Queue" IsEnabled="False" />
+                                <MenuFlyoutItem Text="In Focus" Click="OnInFocusClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}"
+                                                KeyboardAcceleratorTextOverride="Ctrl+Shift+J" />
                                 <MenuFlyoutItem Text="Mini player" Click="OnMiniPlayerClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="Media info&#x2026;" Click="OnMediaInfoClick" />
                                 <MenuFlyoutItem Text="Settings&#x2026;" Click="OnSettingsClick" />
@@ -1045,6 +1051,10 @@
                 </Border>
             </Grid>
         </Grid>
+
+        <!-- In Focus, clear of the caption buttons (top) and the control bar (bottom) -->
+        <views:InFocusPanel x:Name="InFocusHost" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Top"
+                            Width="302" MaxHeight="560" Margin="0,52,14,100" />
 
         <!-- Shown while a file/URL is opening (until file-loaded or an error). Critical for slow network
              sources, which would otherwise sit on the welcome screen with no feedback. -->
