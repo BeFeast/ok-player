@@ -38,9 +38,14 @@ const MAX_CHANNEL_PAGES: usize = 20;
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     /// Enter or leave a private session. `session` is the shell's new number.
-    Session { private: bool, session: u64 },
+    Session {
+        private: bool,
+        session: u64,
+    },
     /// The account was signed out or replaced: drop everything it showed.
-    Forget { session: u64 },
+    Forget {
+        session: u64,
+    },
     /// Everything the page draws.
     View {
         feed: String,

@@ -179,7 +179,10 @@ fn a_reply_that_arrives_after_going_private_is_dropped() {
     });
     requests.recv().unwrap();
     // The request is on its way and the page still answers.
-    ask(&page, json!({"op": "session", "private": true, "session": 1}));
+    ask(
+        &page,
+        json!({"op": "session", "private": true, "session": 1}),
+    );
     permit.send(()).unwrap();
     assert_eq!(read.join().unwrap(), json!({}));
     assert_eq!(view(&page, "subscriptions")["total"], 0);
