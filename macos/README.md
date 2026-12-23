@@ -245,7 +245,7 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   that ran no step, with or without GitHub's arm64 capacity notice), the bridge
   deadline, a failed build, test or verification step, or a failed artifact upload
   after the build ran. When a missing runner is the only cause, the bridge has GitHub
-  run the failed jobs again, up to twice while the time allows, and keeps the jobs that
+  run the failed jobs again, up to five times while the time allows, and keeps the jobs that
   passed. Otherwise the check stays red until the same commit completes the build and
   every verification shard in one run. Reading GitHub's notices needs **Checks** read
   access (a classic `repo` token has it); without them, the bridge infers the
