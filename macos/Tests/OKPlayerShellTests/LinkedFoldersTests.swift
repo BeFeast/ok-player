@@ -282,6 +282,7 @@ final class LinkedFoldersTests: XCTestCase {
         catalog.setPrivate(false)
         catalog.refresh()
         XCTAssertTrue(try XCTUnwrap(catalog.folderWarning).contains("Waiting for: /Volumes/Disk"))
+        catalog.select(catalog.items.first)
         var opened = 0
         catalog.open(try XCTUnwrap(catalog.items.first)) { _ in opened += 1 }
         XCTAssertEqual(opened, 0)
@@ -292,6 +293,7 @@ final class LinkedFoldersTests: XCTestCase {
         try await wait("the folder is listed without Refresh") { catalog.folders.first?.available == true }
         XCTAssertEqual(scans, 2)
         XCTAssertNil(catalog.folderWarning)
+        XCTAssertEqual(catalog.selection?.available, true, "The open card stays and follows its disk")
 
         awake = false
         catalog.open(try XCTUnwrap(catalog.items.first)) { _ in XCTFail("The user moved on") }
