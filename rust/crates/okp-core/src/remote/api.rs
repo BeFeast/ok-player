@@ -4,6 +4,7 @@ use super::http::{ApiError, Reply, Request};
 use super::pairing::{ConfirmError, StartError, random_bytes};
 use super::player::{current_picture, wait_for};
 use super::server::Shared;
+use super::signed::Signature;
 use super::{Command, PROTOCOL_VERSION, PairingPrompt, PlayRequest, address_kind, net, pairing};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::de::DeserializeOwned;
@@ -18,18 +19,29 @@ const MAX_SECONDS: f64 = 1_000_000.0;
 const MAX_PICTURE_FILE: u64 = 16 * 1024 * 1024;
 const PICTURE_SIDE: u32 = 640;
 
-/// The paired phone that sent this, if any.
-pub(super) fn phone(shared: &Shared, request: &Request) -> Option<String> {
-    request
-        .header("authorization")
-        .and_then(bearer)
-        .and_then(|token| shared.profile.authorize(token))
+/// The paired phone that sent this, if any. An error means a phone the player
+/// knows, whose signature is not for now.
+pub(super) fn phone(shared: &Shared, request: &Request) -> Result<Option<String>, ApiError> {
+    let Some(header) = request.header("authorization") else {
+        return Ok(None);
+    };
+    let Some(signature) = Signature::parse(header) else {
+        return Ok(bearer(header).and_then(|token| shared.profile.authorize(token)));
+    };
+    let player = shared.profile.player_id();
+    let phone = shared.profile.verify(signature.phone, |key| {
+        signature.matches(key, &player, request)
+    });
+    if phone.is_some() {
+        shared.session.accept(&signature, shared.now())?;
+    }
+    Ok(phone)
 }
 
 pub(super) fn handle(
     shared: &Shared,
     request: &Request,
-    phone: Option<String>,
+    phone: Result<Option<String>, ApiError>,
 ) -> Result<Reply, ApiError> {
     if request.header("origin").is_some() {
         return Err(ApiError::new(
@@ -53,6 +65,7 @@ pub(super) fn handle(
             "The player accepts only JSON.",
         ));
     }
+    let phone = phone?;
     match request.path.as_str() {
         "/v1/info" => {
             only(request, "GET")?;
@@ -177,6 +190,7 @@ fn info(shared: &Shared, paired: bool) -> Value {
         "auth": ["code"],
         "fingerprint": null,
         "paired": paired,
+        "session": {"id":shared.session.id,"now":shared.now().as_secs()},
         "capabilities": ["browse","search","play","transport","volume","fullscreen"],
     });
     if paired {

@@ -60,6 +60,8 @@ pub(super) enum Reply {
 
 pub(super) struct Request {
     pub(super) method: String,
+    /// As it was sent, for the signature.
+    pub(super) target: String,
     pub(super) path: String,
     query: Vec<(String, String)>,
     headers: Vec<(String, String)>,
@@ -217,6 +219,7 @@ fn parse_head(head: &[u8]) -> Result<(Request, usize), ApiError> {
     Ok((
         Request {
             method: method.to_owned(),
+            target: target.to_owned(),
             path: path.to_owned(),
             query,
             headers,

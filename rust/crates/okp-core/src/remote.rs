@@ -15,6 +15,7 @@ mod pairing;
 mod player;
 mod profile;
 mod server;
+mod signed;
 #[cfg(test)]
 mod tests;
 

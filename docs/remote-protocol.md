@@ -46,15 +46,39 @@ HTTP/1.1 with JSON bodies in UTF-8, one request per connection. Every body has a
 | Any `Origin` header (a web page is calling) | 403 `origin` |
 | `Host` is not an IP address, `localhost` or a `.local` name (DNS rebinding) | 403 `host` |
 | A POST without `Content-Type: application/json` | 415 `content_type` |
-| No valid `Authorization: Bearer <token>`, except on `info` and `pair…` | 401 `unpaired` |
+| No valid `Authorization`, except on `info` and `pair…` | 401 `unpaired` |
+| A valid signature for another session or time, or one used before | 401 `stale` |
 
 The phone sends `Host: okplayer.local` whatever address it dialled. There are no
 CORS headers and no GET changes anything.
 
 Traffic is not encrypted in version 1: a listener on the same network can read
-it and copy a token. An overlay network encrypts its own part of the way.
+it, and a token if it records the pairing itself. An overlay network encrypts its own part of the way.
 `fingerprint` in `info` is reserved for the TLS key a later version pins during
 pairing.
+
+### Signed requests
+
+A device can announce a player's `id`, so the phone never sends its token to
+whoever answers. It signs each request instead:
+
+`Authorization: OKPlayer <client_id>.<session>.<at>.<nonce>.<mac>`
+
+- `session` is `session.id` from `info`, and `at` is the player's clock in whole
+  seconds: `session.now` plus the time since that reply. The player accepts 30
+  seconds either way.
+- `nonce` is new for every request, also for a repeated one: 16 to 64 characters
+  of `A-Z a-z 0-9 - _`.
+- `mac` is base64url without padding of HMAC-SHA-256. The key is the 32 bytes of
+  SHA-256 of the token's text. The message is these lines joined with `\n`:
+  `okplayer-1`, the player's `id`, `session`, `at`, `nonce`, the method, the
+  target exactly as sent with its query, and the lowercase hex SHA-256 of the
+  body (of nothing for a GET).
+
+After 401 `stale` the phone asks `info` again and signs once more. The player
+still accepts `Authorization: Bearer <token>` until every installed app signs. A
+phone that can sign never falls back to it: a player without `session` in `info`
+needs an update.
 
 Errors: `{"error":{"code":"unpaired","message":"Pair this phone again."}}`. The
 message is one plain sentence that can be shown as it is. Extra fields such as
@@ -89,6 +113,7 @@ with the phone's name, and the user can remove a phone in Settings.
 ```json
 {"protocol":1,"id":"<uuid>","name":"Desk","platform":"linux","version":"0.11.0",
  "auth":["code"],"fingerprint":null,"paired":true,
+ "session":{"id":"…","now":86},
  "capabilities":["browse","search","play","transport","volume","fullscreen"],
  "addresses":[{"host":"192.0.2.10","port":44650,"kind":"lan"},
               {"host":"100.64.0.10","port":44650,"kind":"overlay"}]}

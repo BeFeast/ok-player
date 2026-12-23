@@ -363,6 +363,78 @@ fn pairing_gives_one_phone_a_token_that_removal_takes_back() {
 }
 
 #[test]
+fn a_signed_request_proves_the_phone_without_its_token() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::Digest;
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    player.at(500);
+    let info = player.get("/v1/info", "").json();
+    assert_eq!(info["session"]["now"], 500);
+    let sign = |token: &str, nonce: &str, at: u64, method: &str, target: &str, body: &str| {
+        let text = format!(
+            "okplayer-1\n{}\n{}\n{at}\n{nonce}\n{method}\n{target}\n{}",
+            info["id"].as_str().unwrap(),
+            info["session"]["id"].as_str().unwrap(),
+            crate::sha256sums::sha256_hex(body.as_bytes()),
+        );
+        let mac = signed::hmac(&sha2::Sha256::digest(token.as_bytes()), text.as_bytes());
+        format!(
+            "OKPlayer {CLIENT}.{}.{at}.{nonce}.{}",
+            info["session"]["id"].as_str().unwrap(),
+            URL_SAFE_NO_PAD.encode(mac)
+        )
+    };
+    let send = |header: &str, method: &str, target: &str, body: &str| {
+        let kind = if method == "POST" {
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            )
+        } else {
+            String::new()
+        };
+        let request = format!(
+            "{method} {target} HTTP/1.1\r\nHost: okplayer.local\r\nAuthorization: {header}\r\n{kind}\r\n{body}"
+        );
+        let answer = exchange(player.server.port(), request.as_bytes()).unwrap();
+        let code = answer.json()["error"]["code"].clone();
+        (answer.status, code)
+    };
+    let fine = (200, Value::Null);
+    let refused = |code: &str| (401, json!(code));
+
+    let state = sign(&token, "nonce-nonce-0001", 500, "GET", "/v1/state", "");
+    assert_eq!(send(&state, "GET", "/v1/state", ""), fine);
+    // Whoever recorded it can neither repeat it nor use it for anything else.
+    assert_eq!(send(&state, "GET", "/v1/state", ""), refused("stale"));
+    assert_eq!(send(&state, "GET", "/v1/browse", ""), refused("unpaired"));
+    let quiet = r#"{"id":"a","action":"volume","value":5}"#;
+    let loud = r#"{"id":"a","action":"volume","value":9}"#;
+    let command = sign(
+        &token,
+        "nonce-nonce-0002",
+        500,
+        "POST",
+        "/v1/command",
+        quiet,
+    );
+    assert_eq!(
+        send(&command, "POST", "/v1/command", loud),
+        refused("unpaired")
+    );
+    assert_eq!(send(&command, "POST", "/v1/command", quiet), fine);
+    let old = sign(&token, "nonce-nonce-0003", 469, "GET", "/v1/state", "");
+    assert_eq!(send(&old, "GET", "/v1/state", ""), refused("stale"));
+    let foreign = sign("guess", "nonce-nonce-0004", 500, "GET", "/v1/state", "");
+    assert_eq!(send(&foreign, "GET", "/v1/state", ""), refused("unpaired"));
+    // A removed phone is out, whatever it signs.
+    assert!(player.profile.remove(CLIENT).unwrap());
+    let late = sign(&token, "nonce-nonce-0005", 500, "GET", "/v1/state", "");
+    assert_eq!(send(&late, "GET", "/v1/state", ""), refused("unpaired"));
+}
+
+#[test]
 fn pairing_expires_runs_out_of_attempts_and_locks() {
     let player = Player::start();
     // Expired.

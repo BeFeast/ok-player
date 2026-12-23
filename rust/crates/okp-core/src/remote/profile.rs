@@ -180,12 +180,23 @@ impl RemoteProfile {
     /// The id of the phone this token belongs to.
     pub(super) fn authorize(&self, token: &str) -> Option<String> {
         let digest = digest(token);
+        self.find(|stored| same_secret(stored.token_sha256.as_bytes(), digest.as_bytes()))
+    }
+
+    /// The same phone, if `signed` accepts its key: the token's SHA-256.
+    pub(super) fn verify(&self, id: &str, signed: impl Fn(&[u8]) -> bool) -> Option<String> {
+        self.find(|stored| {
+            stored.phone.id == id && unhex(&stored.token_sha256).is_some_and(|key| signed(&key))
+        })
+    }
+
+    fn find(&self, matches: impl Fn(&StoredPhone) -> bool) -> Option<String> {
         let now = unix_now();
         let mut document = self.lock();
         // Look at every entry, whichever one matches.
         let mut found = None;
         for (index, stored) in document.phones.iter().enumerate() {
-            if same_secret(stored.token_sha256.as_bytes(), digest.as_bytes()) {
+            if matches(stored) {
                 found = Some(index);
             }
         }
@@ -206,6 +217,17 @@ impl RemoteProfile {
 
 fn digest(token: &str) -> String {
     crate::sha256sums::sha256_hex(token.as_bytes())
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits: Option<Vec<_>> = text.chars().map(|digit| digit.to_digit(16)).collect();
+    let digits = digits.filter(|digits| digits.len() == 64)?;
+    Some(
+        digits
+            .chunks(2)
+            .map(|pair| (pair[0] * 16 + pair[1]) as u8)
+            .collect(),
+    )
 }
 
 fn unix_now() -> u64 {

@@ -3,6 +3,7 @@ use super::catalogue::RemoteCatalogue;
 use super::http::{self, ApiError, ReadError};
 use super::pairing::Pairing;
 use super::player::Player;
+use super::signed::Session;
 use super::{DEFAULT_PORT, RemoteHost, RemoteProfile, api, net};
 use crate::youtube_browse::YoutubeBrowseClient;
 use serde_json::Value;
@@ -50,6 +51,7 @@ pub(super) struct Shared {
     pub(super) profile: Arc<RemoteProfile>,
     pub(super) catalogue: RemoteCatalogue,
     pub(super) player: Player,
+    pub(super) session: Session,
     pub(super) port: u16,
     pairing: Mutex<Pairing>,
     clock: Arc<dyn Fn() -> Duration + Send + Sync>,
@@ -126,6 +128,7 @@ impl RemoteServer {
             profile,
             catalogue: RemoteCatalogue::new(options.youtube),
             player: Player::default(),
+            session: Session::new(),
             port: listener.local_addr()?.port(),
             pairing: Mutex::default(),
             clock: options.clock,
@@ -278,7 +281,7 @@ fn serve(stream: &mut TcpStream, peer: IpAddr, shared: &Shared) {
     let reply = match http::read(stream) {
         Ok(request) => {
             let phone = api::phone(shared, &request);
-            if phone.is_some() {
+            if matches!(phone, Ok(Some(_))) {
                 shared.recognize(peer);
             }
             api::handle(shared, &request, phone)
