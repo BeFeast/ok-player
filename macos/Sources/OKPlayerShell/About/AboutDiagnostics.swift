@@ -25,6 +25,7 @@ struct AboutDiagnostics {
 
     let name: String
     let version: String?
+    let testBuild: TestBuild?
     let app: [Row]
     let engine: [Row]
     let host: [Row]
@@ -36,6 +37,7 @@ struct AboutDiagnostics {
         func info(_ key: String) -> String? { bundle.object(forInfoDictionaryKey: key) as? String }
         name = info("CFBundleName") ?? "OK Player"
         version = updates?.version ?? info("CFBundleShortVersionString")
+        testBuild = TestBuild(bundle: bundle)
         app = [
             Row("Version", version),
             Row("Channel", info("OKPReleaseChannel")),
@@ -43,7 +45,7 @@ struct AboutDiagnostics {
             Row("Build", updates?.build ?? info("CFBundleVersion")),
             Row("Revision", info("OKPSourceRevision")),
             Row("License", info("OKPLicense")),
-        ]
+        ] + (testBuild.map { [Row("Based on", $0.base), Row("Repairs", $0.repairs.joined(separator: ", "))] } ?? [])
         engine = [
             Row("libmpv", runtime?.mpvVersion),
             Row("FFmpeg", runtime?.ffmpegVersion),
