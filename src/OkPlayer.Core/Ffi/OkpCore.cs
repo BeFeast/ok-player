@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
@@ -28,7 +29,7 @@ public static class OkpCore
 
     /// <summary>Whether the core can be used; <paramref name="failure"/> says why not. For a caller that
     /// has a managed path to fall back to.</summary>
-    public static bool TryLoad(out OkpCoreException? failure)
+    public static bool TryLoad([NotNullWhen(false)] out OkpCoreException? failure)
     {
         try
         {

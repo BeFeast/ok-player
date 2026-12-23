@@ -43,13 +43,20 @@ public class LibraryNavigationTests
         Assert.Null(LibraryNavigation.Compute([new(" ", "Music")], [], ""));
 
     [Fact]
+    public void Text_that_would_change_on_the_way_is_refused()
+    {
+        Assert.Throws<ArgumentException>("libraries", () => LibraryNavigation.Compute([new("\ud800", "Music")], [], ""));
+        Assert.Throws<ArgumentException>("libraries", () => LibraryNavigation.Compute([], [], "\udc00"));
+    }
+
+    [Fact]
     public unsafe void The_library_itself_refuses_null_bad_utf8_and_malformed_json()
     {
         OkpCore.EnsureLoaded();
 
         using var forNull = NativeMethods.okp_library_navigation(null);
         Assert.True(forNull.IsInvalid);
-        Assert.Throws<InvalidOperationException>(() => forNull.Read());
+        Assert.Equal(OkpCoreFailure.InvalidResponse, Assert.Throws<OkpCoreException>(() => forNull.Read()).Failure);
         foreach (var input in new byte[][] { [0xFF, 0], [(byte)'{', 0], [(byte)'{', (byte)'}', 0] })
         {
             fixed (byte* json = input)
