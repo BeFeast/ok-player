@@ -970,8 +970,43 @@ class DeadlineAndProgressTests(unittest.TestCase):
         self.assertGreaterEqual(bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES, 75)
         self.assertGreater(bridge.DEFAULT_MAX_TIMEOUT_MINUTES, bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES)
         self.assertLessEqual(bridge.DEFAULT_MAX_TIMEOUT_MINUTES + 5, wf_timeout)
-        self.assertGreaterEqual(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, 35)
         self.assertLess(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, bridge.DEFAULT_MAX_TIMEOUT_MINUTES)
+
+        # The bridge must not give up on a run that every job limit on GitHub still allows.
+        mirror = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())
+        limits = {name: job["timeout-minutes"] for name, job in mirror["jobs"].items()}
+        self.assertGreater(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, max(limits.values()))
+        step = next(s for s in workflow["jobs"]["bridge"]["steps"] if "ACTIVE_MINUTES" in s.get("env", {}))
+        self.assertIn('--timeout-minutes "$ACTIVE_MINUTES"', step["run"])
+        (polling_active, active), (polling_wait, wait) = (
+            [int(n) for n in re.findall(r"'(\d+)'", step["env"][name])]
+            for name in ("ACTIVE_MINUTES", "MAX_WAIT_MINUTES"))
+        self.assertGreaterEqual(polling_active, sum(limits.values()))
+        self.assertLess(polling_active, polling_wait)
+        self.assertEqual((active, wait),
+                         (bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES, bridge.DEFAULT_MAX_TIMEOUT_MINUTES))
+
+    def test_a_slow_build_is_not_taken_for_a_stalled_one(self):
+        # The build is one step that shows no progress. GitHub run 51283032373 was still in
+        # it after 34 minutes, on a machine slower than usual.
+        clock = Clock()
+
+        class SlowBuildGitHub(FakeGitHub):
+            def _current(self):
+                self.states = [("completed", "success") if clock.now >= 45 * 60 else ("in_progress", None)]
+                return super()._current()
+
+            def jobs(self, run_id):
+                return [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress", "conclusion": None,
+                         "runner_id": 10, "steps": [{"name": "Build app", "status": "in_progress",
+                                                     "conclusion": None}]}]
+
+        github, lines = SlowBuildGitHub([("in_progress", None)], artifact_zip()), []
+        subject = bridge.Bridge(github, FakeRemote(), out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 90 * 60, max_timeout_seconds=140 * 60)
+        self.assertTrue(passed, report)
+        self.assertEqual(github.cancelled, [])
 
 
 if __name__ == "__main__":

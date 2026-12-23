@@ -85,15 +85,17 @@ BRIDGE_REF = re.compile(r"^mac-ci/[A-Za-z0-9._/-]+$")
 BUILD_JOB = "Build Apple Silicon app (GitHub-hosted)"
 AGGREGATE_JOB = "Aggregate macOS build and verification"
 # Timeout budgets for the GitHub-hosted workflow (.github/workflows/macos-player-preview.yml):
-#   build (35 min) + verify shards (30 min) + aggregate (10 min) = 75 min active budget.
+#   build (50 min) + verify shards (30 min) + aggregate (10 min) = 90 min at most, which
+#   the Forgejo workflow passes for the dedicated polling runner. A usual run needs 60.
 # Queue gaps while waiting for macos-26 runners do not count against the active budget,
 # but the hard wall-clock ceiling (82 min) keeps the run inside the 90 minutes a standard
 # Forgejo runner allows, with headroom for checkout and artifact collection. The dedicated
 # polling runner allows more; the Forgejo workflow passes its ceiling.
-# A run with zero job/step state changes for 35 min is cancelled as stalled.
+# A run with zero job/step state changes for 55 min is cancelled as stalled. The whole
+# build is one step, so this has to be longer than the build job may take.
 DEFAULT_ACTIVE_TIMEOUT_MINUTES = 75
 DEFAULT_MAX_TIMEOUT_MINUTES = 82
-DEFAULT_STALL_TIMEOUT_MINUTES = 35
+DEFAULT_STALL_TIMEOUT_MINUTES = 55
 # GitHub gives up on a job that waited 15 minutes for a macos-26 runner. The bridge has
 # the failed jobs run again while what they still need fits: a verify shard, or the build
 # and the shards after it.
