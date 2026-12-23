@@ -760,6 +760,13 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         titleChrome.needsLayout = true
     }
 
+    /// Hiding or showing the lights makes AppKit lay out its title bar again,
+    /// partly on the next turn of the run loop.
+    private func settleTrafficLights() {
+        placeTrafficLights()
+        DispatchQueue.main.async { [weak self] in self?.placeTrafficLights() }
+    }
+
     /// AppKit may replace the buttons when the window changes its style.
     private func watchCloseButton() {
         let close = window.standardWindowButton(.closeButton)
@@ -829,9 +836,11 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
                 view.alphaValue = show ? 1 : 0
                 view.isHidden = !show
             }
+            settleTrafficLights()
             setSubtitleTitleVisible(showTitle)
             return
         }
+        settleTrafficLights()
         if showTitle { setSubtitleTitleVisible(true) }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.18
@@ -839,6 +848,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         }, completionHandler: { [weak self] in
             guard let self, self.chromeChanges == change else { return }
             for (view, show) in views where !show { view.isHidden = true }
+            self.settleTrafficLights()
             if !showTitle { self.setSubtitleTitleVisible(false) }
         })
     }

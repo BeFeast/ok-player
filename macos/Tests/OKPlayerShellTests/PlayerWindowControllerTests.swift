@@ -503,6 +503,21 @@ final class PlayerWindowControllerTests: XCTestCase {
         XCTAssertEqual(window.frame.height - center.y, BrowserToolbar.height / 2, accuracy: 1)
     }
 
+    func testTrafficLightsReturnToTheRowEachTimeTheChromeReappears() throws {
+        controller.sessionChanged(playing(wide))
+        for animated in [false, true, false] {
+            controller.oscVisibilityChanged(false, animated: animated)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            controller.oscVisibilityChanged(true, animated: animated)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            window.contentView?.superview?.layoutSubtreeIfNeeded()
+            for light in controller.trafficLights {
+                let center = light.convert(NSPoint(x: light.bounds.midX, y: light.bounds.midY), to: nil)
+                XCTAssertEqual(window.frame.height - center.y, BrowserToolbar.height / 2, accuracy: 1)
+            }
+        }
+    }
+
     func testControlClickOnThePictureAsksForItsMenu() throws {
         final class Page: NSView {
             var menus = 0

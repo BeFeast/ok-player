@@ -296,7 +296,11 @@ extension VerifyRun {
                     ? viewVisible(detail) && titleRect.minY >= detailRect.maxY
                         && titleRect.midX < app.osc.playButton.convert(app.osc.playButton.bounds, to: root).midX
                     : titleRect.minX <= root.bounds.minX && titleRect.maxX >= root.bounds.maxX
-                if !chromeVisible || !lights.allSatisfy(viewVisible) || !placed || offset > 1 {
+                // The lights must return to the row each time the chrome reappears.
+                let row = app.browser.tabs.convert(app.browser.tabs.bounds, to: root)
+                let lightOffset = lightRects.map { abs($0.midY - row.midY) }.max() ?? .infinity
+                facts["lights_row_offset_points"] = lightOffset.isFinite ? lightOffset : nil
+                if !chromeVisible || !lights.allSatisfy(viewVisible) || !placed || offset > 1 || lightOffset > 1 {
                     failures.append("window_chrome:alignment:\(name)")
                 }
             } else if chromeVisible || lights.contains(where: viewVisible) ||
@@ -377,9 +381,19 @@ extension VerifyRun {
         if options.scenarioID == "window-chrome", expected != .welcome {
             // The fixture paints a red marker at the video's top-left. Sample
             // it above the native buttons, well inside the rounded corner.
-            let pixel = bitmap.colorAt(x: 46, y: 10)?.usingColorSpace(.sRGB)
-            let videoAtTop = pixel.map { $0.redComponent > 0.6 && max($0.greenComponent, $0.blueComponent) < 0.35 }
-                ?? false
+            // While the top row shows, its scrim darkens the marker. With
+            // Reduce Transparency or Increase Contrast the row is solid black.
+            let workspace = NSWorkspace.shared
+            let solid = workspace.accessibilityDisplayShouldReduceTransparency
+                || workspace.accessibilityDisplayShouldIncreaseContrast
+            let covered = viewVisible(app.browser.tabs)
+            let videoAtTop = bitmap.colorAt(x: 46, y: 10)?.usingColorSpace(.sRGB).map { pixel in
+                let other = max(pixel.greenComponent, pixel.blueComponent)
+                if covered && solid { return max(pixel.redComponent, other) < 0.1 && sameFrame(videoRect, root.bounds) }
+                if covered { return pixel.redComponent > 0.25 && pixel.redComponent > 3 * other }
+                return pixel.redComponent > 0.6 && other < 0.35
+            } ?? false
+            facts["top_row_over_video"] = covered ? (solid ? "solid" : "scrim") : "hidden"
             facts["video_visible_at_top_edge"] = videoAtTop
             if !videoAtTop { failures.append("window_chrome:top_edge:\(name)") }
         }
