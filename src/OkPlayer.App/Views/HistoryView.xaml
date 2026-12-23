@@ -16,7 +16,7 @@
 
         <ScrollViewer Grid.Row="0" x:Name="Scroll" VerticalScrollBarVisibility="Auto"
                       HorizontalScrollMode="Disabled" ZoomMode="Disabled" Padding="0">
-            <StackPanel MaxWidth="792" HorizontalAlignment="Center" Padding="26,30,26,40">
+            <StackPanel MaxWidth="792" HorizontalAlignment="Stretch" Padding="26,30,26,40">
 
                 <!-- header: back + title + search -->
                 <Grid ColumnDefinitions="Auto,*,Auto" MinHeight="44" ColumnSpacing="11">

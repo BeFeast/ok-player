@@ -44,6 +44,17 @@
             <SolidColorBrush x:Key="OkAccentSelectionFillBrush" />
             <SolidColorBrush x:Key="OkAccentTintBrush" />
             <SolidColorBrush x:Key="OkOnAccentBrush" />
+            <!-- WinUI standard-control accent overrides (mutated in place by AccentManager; omitted from HighContrast) -->
+            <SolidColorBrush x:Key="AccentFillColorDefaultBrush" />
+            <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" />
+            <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" />
+            <SolidColorBrush x:Key="AccentFillColorSelectedTextBackgroundBrush" />
+            <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" />
+            <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" />
+            <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" />
+            <SolidColorBrush x:Key="TextOnAccentFillColorPrimaryBrush" />
+            <SolidColorBrush x:Key="TextOnAccentFillColorSecondaryBrush" />
+            <SolidColorBrush x:Key="TextControlBorderBrushFocused" />
             <!-- Status -->
             <SolidColorBrush x:Key="OkErrorBrush" />
         </ResourceDictionary>
@@ -73,6 +84,16 @@
             <SolidColorBrush x:Key="OkAccentSelectionFillBrush" />
             <SolidColorBrush x:Key="OkAccentTintBrush" />
             <SolidColorBrush x:Key="OkOnAccentBrush" />
+            <SolidColorBrush x:Key="AccentFillColorDefaultBrush" />
+            <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" />
+            <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" />
+            <SolidColorBrush x:Key="AccentFillColorSelectedTextBackgroundBrush" />
+            <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" />
+            <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" />
+            <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" />
+            <SolidColorBrush x:Key="TextOnAccentFillColorPrimaryBrush" />
+            <SolidColorBrush x:Key="TextOnAccentFillColorSecondaryBrush" />
+            <SolidColorBrush x:Key="TextControlBorderBrushFocused" />
             <SolidColorBrush x:Key="OkErrorBrush" />
         </ResourceDictionary>
 

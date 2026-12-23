@@ -116,7 +116,7 @@ public sealed partial class HistoryView : UserControl
                 StateKind = state.Kind,
                 StateLabel = state.Label,
                 Percent = state.Percent,
-                PlaceholderGradient = PosterGradient(_allRows.Count),
+                PlaceholderGradient = AccentManager.PosterPlaceholderBrush(_allRows.Count),
                 AllowFind = !_history.Private,
                 Availability = _history.Availability(path),
             };
@@ -538,33 +538,4 @@ public sealed partial class HistoryView : UserControl
         catch (Exception ex) { Log.Exception("history: remove missing files", ex); } // e.g. another dialog is open
         finally { _dialogOpen = false; }
     }
-
-    // Soft light placeholder gradients (same band-04 palette as the welcome shelf) so a row without a
-    // poster still reads as a clean card on the light Mica shell rather than a black block.
-    private static readonly (string A, string B)[] PosterPalette =
-    {
-        ("#FFE7EEF4", "#FFCFDCE8"), ("#FFE6EEEB", "#FFCEDED7"), ("#FFEFE9E2", "#FFDBD0C4"),
-        ("#FFEAEAF2", "#FFD3D3E4"), ("#FFEDEAE6", "#FFD8D0C6"),
-    };
-
-    private static Brush PosterGradient(int index)
-    {
-        var (a, b) = PosterPalette[index % PosterPalette.Length];
-        return new LinearGradientBrush
-        {
-            StartPoint = new Point(0.1, 0),
-            EndPoint = new Point(0.9, 1),
-            GradientStops =
-            {
-                new GradientStop { Color = Hex(a), Offset = 0 },
-                new GradientStop { Color = Hex(b), Offset = 1 },
-            },
-        };
-    }
-
-    private static Windows.UI.Color Hex(string s)
-        => Windows.UI.Color.FromArgb(0xFF,
-            Convert.ToByte(s.Substring(3, 2), 16),
-            Convert.ToByte(s.Substring(5, 2), 16),
-            Convert.ToByte(s.Substring(7, 2), 16));
 }

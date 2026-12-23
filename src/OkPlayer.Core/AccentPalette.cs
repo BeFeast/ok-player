@@ -32,6 +32,30 @@ public sealed record AccentPalette(
     public AccentRgb ListSelected => (ListAccent ?? AccentLight).WithAlpha(0x1F);
     public AccentRgb ListSelectedHover => (ListAccent ?? AccentLight).WithAlpha(0x29);
 
+    /// <summary>WinUI 3 standard-control accent brush keys and their colours for Light or Dark theme
+    /// dictionaries (HighContrast stays untouched on Windows system colours). Keeps ToggleSwitch, CheckBox,
+    /// RadioButton, SelectorBar, focused TextBox/PasswordBox, and primary ContentDialog/AccentButton controls
+    /// aligned with the active palette accent — or with the Windows system accent when built via
+    /// <see cref="FromSystem"/>.</summary>
+    public IEnumerable<(string Key, AccentRgb Color)> WinUiAccentBrushes(bool dark)
+    {
+        AccentRgb accent = dark ? AccentDark : AccentLight;
+        AccentRgb text = dark ? TextDark : TextLight;
+        AccentRgb secondaryText = dark ? SecondaryDark : SecondaryLight;
+        AccentRgb onAccent = dark ? OnAccentDark : OnAccentLight;
+
+        yield return ("AccentFillColorDefaultBrush", accent);
+        yield return ("AccentFillColorSecondaryBrush", accent.WithAlpha(0xE6));
+        yield return ("AccentFillColorTertiaryBrush", accent.WithAlpha(0xCC));
+        yield return ("AccentFillColorSelectedTextBackgroundBrush", accent);
+        yield return ("AccentTextFillColorPrimaryBrush", text);
+        yield return ("AccentTextFillColorSecondaryBrush", secondaryText);
+        yield return ("AccentTextFillColorTertiaryBrush", text.WithAlpha(0xCC));
+        yield return ("TextOnAccentFillColorPrimaryBrush", onAccent);
+        yield return ("TextOnAccentFillColorSecondaryBrush", onAccent.WithAlpha(0xB3));
+        yield return ("TextControlBorderBrushFocused", accent);
+    }
+
     private static readonly AccentRgb White = new(0xFF, 0xFF, 0xFF, 0xFF);
     private static readonly AccentRgb NearBlack = new(0xFF, 0x1A, 0x1A, 0x1A);
 
