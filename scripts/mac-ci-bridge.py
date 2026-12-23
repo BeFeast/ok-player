@@ -98,8 +98,10 @@ DEFAULT_MAX_TIMEOUT_MINUTES = 82
 DEFAULT_STALL_TIMEOUT_MINUTES = 55
 # GitHub gives up on a job that waited 15 minutes for a macos-26 runner. The bridge has
 # the failed jobs run again while what they still need fits: a verify shard, or the build
-# and the shards after it.
-MAX_ALLOCATION_RERUNS = 2
+# and the shards after it. The time is the real limit: on the polling runner it is enough
+# to ask for the build for well over an hour. The count only stops a run that GitHub
+# refuses at once every time.
+MAX_ALLOCATION_RERUNS = 5
 SHARD_RERUN_MINUTES = 30
 BUILD_RERUN_MINUTES = 55
 QUEUED_STATUSES = ("queued", "waiting", "pending", "requested")

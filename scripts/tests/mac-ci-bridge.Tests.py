@@ -464,6 +464,39 @@ class AllocationRerunTests(unittest.TestCase):
         self.assertIn("Conclusion: success", report)
         self.assertFalse(any(line.startswith("Cause:") for line in report), report)
 
+    def test_a_build_refused_for_an_hour_is_still_asked_for_until_the_time_runs_out(self):
+        # GitHub run 51306459405 was refused three times in 50 minutes, and the bridge gave
+        # up with 90 of its 140 minutes left.
+        clock = Clock()
+
+        class RefusedEveryQuarter(self.Recovering):
+            def __init__(self, refusals):
+                super().__init__("allocation_with_capacity_annotation")
+                self.refusals, self.asked = refusals, [0.0]
+
+            def _current(self):
+                attempt = len(self.asked)
+                if clock.now < self.asked[-1] + 15 * 60:
+                    return {**self._run(100, "queued"), "run_attempt": attempt}
+                outcome = "failure" if attempt <= self.refusals else "success"
+                return {**self._run(100, "completed", outcome), "run_attempt": attempt}
+
+            def rerun_failed(self, run_id):
+                super().rerun_failed(run_id)
+                self.asked.append(clock.now)
+
+        for refusals in (4, 99):
+            with self.subTest(refusals=refusals):
+                clock.now = 0.0
+                github = RefusedEveryQuarter(refusals)
+                subject = bridge.Bridge(github, FakeRemote(), out=lambda line: None, sleep=clock.sleep,
+                                        clock=clock, poll_seconds=30, start_timeout=300)
+                passed, report = subject.run(SHA, REF, 90 * 60, max_timeout_seconds=140 * 60)
+                self.assertEqual(passed, refusals == 4, report)
+                self.assertGreaterEqual(len(github.reruns), 4)
+                # The last request still left the time a build and its shards need.
+                self.assertLessEqual(github.asked[-1], (140 - bridge.BUILD_RERUN_MINUTES) * 60)
+
     def test_a_rerun_that_github_took_despite_an_error_is_followed(self):
         github = self.Recovering(refuses=True)
         passed, report, _, _ = run_bridge(github)
