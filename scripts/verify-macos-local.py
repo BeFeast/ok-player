@@ -1897,6 +1897,10 @@ def http_fixture(video, enabled):
             thread.join()
 
 
+# The second part of a test build's number starts here; see generate-macos-info-plist.py.
+TEST_BUILD = 1_000_000
+
+
 @contextmanager
 def feedback_fixture(folder, appearance):
     requests = []
@@ -1921,7 +1925,12 @@ def feedback_fixture(folder, appearance):
                 assert parts["text"].decode() == f"OK Player verifier — {appearance}"
                 assert parts["kind"] == b"bug" and UUID(parts["install_id"].decode()).version == 4
                 meta = json.loads(parts["meta"])
-                assert set(meta) == {"version", "build", "source", "os", "os_version", "arch", "channel"}
+                fields = {"version", "build", "source", "os", "os_version", "arch", "channel"}
+                # Every build but one of main is a test build and says what it is made of.
+                if int(meta["build"].partition(".")[2]) >= TEST_BUILD:
+                    fields.add("test_build")
+                    assert meta["test_build"].strip()
+                assert set(meta) == fields
                 assert meta["os"] == "macOS" and meta["arch"] == "aarch64" and len(meta["source"]) == 40
                 assert json.loads(parts["log"])["playback"] == "paused"
                 assert parts["screenshot"].startswith(b"\x89PNG\r\n\x1a\n")
