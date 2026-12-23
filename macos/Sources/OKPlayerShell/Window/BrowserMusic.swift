@@ -29,7 +29,7 @@ final class BrowserMusic {
         host = panel
         let bar = panel.heightAnchor.constraint(equalToConstant: Self.height)
         collapsed = bar
-        expanded = panel.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 46)
+        expanded = panel.topAnchor.constraint(equalTo: root.topAnchor, constant: BrowserToolbar.height)
         NSLayoutConstraint.activate([
             panel.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             panel.leadingAnchor.constraint(equalTo: root.leadingAnchor),
