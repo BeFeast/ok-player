@@ -37,7 +37,7 @@ public sealed class AlbumCovers<T>(Func<string, Task<string?>> beside, Func<stri
     public Task<T?> BesideAsync(MusicGroup album) => BesideAsync(Of(album));
 
     /// <summary>The picture of the album the user opened, also from inside its first song.</summary>
-    /// <param name="stillOpen">Asked again after each wait.</param>
+    /// <param name="stillOpen">Asked after the waits, right before the song is opened.</param>
     public async Task<T?> OpenAsync(MusicGroup album, Func<bool> stillOpen)
     {
         Album found = Of(album);
@@ -46,8 +46,6 @@ public sealed class AlbumCovers<T>(Func<string, Task<string?>> beside, Func<stri
         if (found.LookedInside || !MayTakeFrom(found.First))
             return found.Picture;
         await Settle();
-        if (!stillOpen())
-            return null;
         await _insideGate.WaitAsync();
         try
         {
