@@ -97,6 +97,7 @@ mod compact_mode;
 mod companion_window;
 mod controls;
 mod css;
+mod desktop_theme;
 mod dialogs;
 mod feedback;
 mod file_reveal;

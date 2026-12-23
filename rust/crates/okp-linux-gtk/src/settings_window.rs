@@ -411,14 +411,20 @@ pub(crate) fn open_settings_window_at_page(
     );
 }
 
-pub(crate) fn apply_settings_window_theme(window: &gtk::Window, theme: AppearanceTheme) {
-    let dark = match settings_theme_override().unwrap_or(theme) {
-        AppearanceTheme::Light => false,
-        AppearanceTheme::Dark => true,
-        AppearanceTheme::Auto => gtk::Settings::default()
-            .map(|settings| settings.is_gtk_application_prefer_dark_theme())
-            .unwrap_or(false),
-    };
+/// Light or dark as the player itself is: the palette decides, not the system alone.
+pub(crate) fn apply_settings_window_theme(
+    window: &gtk::Window,
+    settings: &settings::SettingsStore,
+) {
+    apply_dark_and_contrast_classes(window, resolve_live_appearance(settings).is_dark());
+}
+
+/// For a window GTK paints in its own theme: our controls in it follow GTK, not the
+/// player's palette, or their text would be light on GTK's light background. GTK's own
+/// text colour answers for every way a desktop can ask for a dark theme.
+pub(crate) fn apply_native_window_theme(window: &gtk::Window) {
+    let ink = window.color();
+    let dark = (ink.red() + ink.green() + ink.blue()) / 3.0 > 0.5;
     apply_dark_and_contrast_classes(window, dark);
 }
 
@@ -434,6 +440,7 @@ pub(crate) fn resolve_live_appearance(
             _ => gtk_or_portal_dark_theme(),
         },
     };
+    let desktop_dark = crate::desktop_theme::current().map(|theme| theme.dark);
     if let Some(override_palette) = env_palette_override() {
         return match override_palette {
             okp_core::settings::AppearancePalette::BeFeast => {
@@ -480,7 +487,10 @@ pub(crate) fn resolve_live_appearance(
                     active: okp_core::settings::ResolvedPalette::Scope,
                 }
             }
-            okp_core::settings::AppearancePalette::Auto => settings.resolve_appearance(system_dark),
+            okp_core::settings::AppearancePalette::Desktop
+            | okp_core::settings::AppearancePalette::Auto => {
+                settings.resolve_appearance(system_dark, desktop_dark)
+            }
         };
     }
     let effective_dark = match settings_theme_override()
@@ -495,7 +505,7 @@ pub(crate) fn resolve_live_appearance(
         AppearanceTheme::Dark => true,
         AppearanceTheme::Auto => system_dark,
     };
-    let resolved = settings.resolve_appearance(effective_dark);
+    let resolved = settings.resolve_appearance(effective_dark, desktop_dark);
     if settings.appearance_palette() == okp_core::settings::AppearancePalette::BeFeast
         && let Some(theme_override) = settings_theme_override()
     {
@@ -610,6 +620,15 @@ pub(crate) fn watch_system_settings_theme(window: &gtk::Window, state: Rc<RefCel
             }
         });
     }
+    let weak_window = window.downgrade();
+    let desktop_state = Rc::clone(&state);
+    crate::desktop_theme::on_change(move || {
+        let Some(window) = weak_window.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        apply_appearance_everywhere(&desktop_state, Some(&window));
+        glib::ControlFlow::Continue
+    });
     ensure_portal_color_scheme_watcher(window, state);
 }
 

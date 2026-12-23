@@ -109,7 +109,7 @@ pub(crate) const SHELL_CSS: &str = "
         .is-dark button.okp-video-dock-body:hover { background: alpha(@okp_dark_text, 0.07); }
         .okp-video-dock-thumb { border-radius: 6px; }
         .is-light .okp-video-dock-thumb { background: alpha(@okp_light_accent, 0.10); color: @okp_light_link; }
-        .is-dark .okp-video-dock-thumb { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_accent; }
+        .is-dark .okp-video-dock-thumb { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_accent_fg; }
         .okp-video-dock-title { font-size: 13.5px; font-weight: 650; }
         .okp-video-dock-detail { font-size: 12px; font-feature-settings: 'tnum'; }
         .is-light .okp-video-dock-title { color: @okp_light_text; }
@@ -190,7 +190,7 @@ pub(crate) const SHELL_CSS: &str = "
         }
         .is-light progressbar.okp-lead-progress trough { background: alpha(@okp_light_text, 0.16); }
         .is-dark progressbar.okp-lead-progress trough { background: alpha(@okp_dark_text, 0.22); }
-        .is-light progressbar.okp-lead-progress progress { background: @okp_light_accent; }
+        .is-light progressbar.okp-lead-progress progress { background: @okp_stage_accent; }
         .is-dark progressbar.okp-lead-progress progress { background: @okp_dark_accent; }
         .okp-lead-actions { margin-top: 12px; }
         button.okp-lead-primary {
@@ -226,14 +226,15 @@ pub(crate) const SHELL_CSS: &str = "
             background: transparent; box-shadow: none; font-size: 12.5px; font-weight: 600;
         }
         .is-light button.okp-home-section-link { color: @okp_light_link; }
-        .is-dark button.okp-home-section-link { color: @okp_dark_accent; }
+        .is-dark button.okp-home-section-link { color: @okp_dark_accent_fg; }
         .is-light button.okp-home-section-link:hover { background: alpha(@okp_light_text, 0.06); }
         .is-dark button.okp-home-section-link:hover { background: alpha(@okp_dark_text, 0.08); }
         flowbox.okp-recent-tiles, flowbox.okp-recent-tiles > flowboxchild,
         flowbox.okp-continue-cards, flowbox.okp-continue-cards > flowboxchild,
         flowbox.okp-start-libraries, flowbox.okp-start-libraries > flowboxchild,
         flowbox.okp-start-keys, flowbox.okp-start-keys > flowboxchild,
-        flowbox.okp-history-rows, flowbox.okp-history-rows > flowboxchild {
+        flowbox.okp-history-rows, flowbox.okp-history-rows > flowboxchild,
+        flowbox.okp-palette-swatches, flowbox.okp-palette-swatches > flowboxchild {
             background: transparent; padding: 0; border: none; outline: none;
         }
         button.okp-continue-card {
@@ -377,14 +378,14 @@ pub(crate) const SHELL_CSS: &str = "
             background: transparent; color: @okp_light_link; box-shadow: inset 0 0 0 1px alpha(@okp_light_accent, 0.40);
         }
         .is-dark button.okp-studio-sidebar-row.okp-studio-sidebar-open.is-secondary {
-            background: transparent; color: @okp_dark_accent; box-shadow: inset 0 0 0 1px alpha(@okp_dark_accent, 0.42);
+            background: transparent; color: @okp_dark_accent_fg; box-shadow: inset 0 0 0 1px alpha(@okp_dark_accent, 0.42);
         }
         .is-light button.okp-studio-sidebar-row.okp-studio-sidebar-open.is-secondary:hover { background: alpha(@okp_light_accent, 0.08); }
         .is-dark button.okp-studio-sidebar-row.okp-studio-sidebar-open.is-secondary:hover { background: alpha(@okp_dark_accent, 0.12); }
         .okp-studio-sidebar-section { padding-top: 16px; }
         menubutton.okp-browse-menu-button > button { min-height: 30px; padding: 0 10px 0 10px; border-radius: 999px; }
         .is-light menubutton.okp-browse-menu-button > button { background: alpha(@okp_light_accent, 0.12); color: @okp_light_link; }
-        .is-dark menubutton.okp-browse-menu-button > button { background: alpha(@okp_dark_accent, 0.16); color: @okp_dark_accent; }
+        .is-dark menubutton.okp-browse-menu-button > button { background: alpha(@okp_dark_accent, 0.16); color: @okp_dark_accent_fg; }
         .is-light menubutton.okp-browse-menu-button > button:hover { background: alpha(@okp_light_accent, 0.20); }
         .is-dark menubutton.okp-browse-menu-button > button:hover { background: alpha(@okp_dark_accent, 0.26); }
 
@@ -444,7 +445,7 @@ pub(crate) const SHELL_CSS: &str = "
             background: transparent; box-shadow: none; transition: background-color 140ms ease;
         }
         .okp-now-next-more { font-size: 12.5px; margin-top: 8px; }
-        .is-dark .okp-now-eyebrow, .is-dark .okp-now-next-heading { color: @okp_dark_accent; }
+        .is-dark .okp-now-eyebrow, .is-dark .okp-now-next-heading { color: @okp_dark_accent_fg; }
         .is-light .okp-now-eyebrow, .is-light .okp-now-next-heading { color: @okp_light_link; }
         .is-dark .okp-now-text .okp-now-artist { color: alpha(@okp_dark_text, 0.86); }
         .is-light .okp-now-text .okp-now-artist { color: alpha(@okp_light_text, 0.80); }
@@ -559,7 +560,7 @@ pub(crate) const SHELL_CSS: &str = "
         }
         .is-dark button.okp-topbar-private {
             background: alpha(@okp_dark_accent, 0.18);
-            color: @okp_dark_accent;
+            color: @okp_dark_accent_fg;
         }
         .is-light button.okp-topbar-private:hover { background: alpha(@okp_light_accent, 0.18); }
         .is-dark button.okp-topbar-private:hover { background: alpha(@okp_dark_accent, 0.26); }
@@ -584,7 +585,7 @@ pub(crate) const SHELL_CSS: &str = "
         .is-dark button.okp-topbar-feedback {
             background: alpha(@okp_dark_accent, 0.20);
             border-color: alpha(@okp_dark_accent, 0.36);
-            color: @okp_dark_accent;
+            color: @okp_dark_accent_fg;
         }
         .is-light button.okp-topbar-feedback:hover {
             background: alpha(@okp_light_accent, 0.22);
@@ -912,7 +913,7 @@ pub(crate) const SHELL_CSS: &str = "
         .is-dark .yt-filters { border-color: @okp_dark_border_subtle; }
         .is-dark .yt-footer { border-color: @okp_dark_border_subtle; color: @okp_dark_text_muted; }
         .is-dark .yt-heading, .is-dark .yt-note, .is-dark .yt-hint, .is-dark .yt-count { color: @okp_dark_text_muted; }
-        .is-dark .yt-why, .is-dark .yt-banner, .is-dark .yt-thumb { color: @okp_dark_accent; background: alpha(@okp_dark_accent, 0.09); }
+        .is-dark .yt-why, .is-dark .yt-banner, .is-dark .yt-thumb { color: @okp_dark_accent_fg; background: alpha(@okp_dark_accent, 0.09); }
         .is-dark .yt-thumb progressbar progress { background: @okp_dark_accent; }
         .is-dark .yt-thumb progressbar trough { background: @okp_dark_border; }
         .is-dark .yt-badge { background: alpha(@okp_dark_text, 0.92); color: @okp_dark_canvas; }
@@ -920,9 +921,9 @@ pub(crate) const SHELL_CSS: &str = "
         .is-dark .yt-card.is-selected, .is-dark entry.yt-search:focus-within { border-color: @okp_dark_accent; box-shadow: 0 0 0 1px @okp_dark_accent; }
         .is-dark button.yt-button, .is-dark menubutton.yt-menu > button { color: @okp_dark_text; }
         .is-dark .yt-actions button.yt-button, .is-dark .yt-actions menubutton.yt-menu > button, .is-dark .yt-filters button.yt-button, .is-dark .yt-filters menubutton.yt-menu > button { border-color: @okp_dark_border_subtle; background: alpha(@okp_dark_text, 0.025); }
-        .is-dark button.yt-button.yt-global, .is-dark button.yt-button.yt-channel:hover { color: @okp_dark_accent; }
-        .is-dark button.yt-button:hover, .is-dark menubutton.yt-menu > button:hover { background: alpha(@okp_dark_accent, 0.13); color: @okp_dark_accent; }
-        .is-dark button.yt-button.is-selected, .is-dark menubutton.yt-menu.is-selected > button { background: alpha(@okp_dark_accent, 0.11); color: @okp_dark_accent; }
+        .is-dark button.yt-button.yt-global, .is-dark button.yt-button.yt-channel:hover { color: @okp_dark_accent_fg; }
+        .is-dark button.yt-button:hover, .is-dark menubutton.yt-menu > button:hover { background: alpha(@okp_dark_accent, 0.13); color: @okp_dark_accent_fg; }
+        .is-dark button.yt-button.is-selected, .is-dark menubutton.yt-menu.is-selected > button { background: alpha(@okp_dark_accent, 0.11); color: @okp_dark_accent_fg; }
         .is-dark button.yt-button.yt-choice.is-selected { border-color: alpha(@okp_dark_accent, 0.65); }
         .is-dark button.yt-button.yt-tab.is-selected { background: transparent; color: @okp_dark_text; border-bottom-color: @okp_dark_accent; }
         .is-dark .yt-actions button.yt-button.yt-play { background: @okp_dark_accent; color: @okp_dark_on_accent; }

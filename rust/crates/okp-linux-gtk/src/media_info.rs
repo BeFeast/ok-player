@@ -326,7 +326,7 @@ pub(crate) fn show_media_info_window(
         "Media Information",
     );
     window.add_css_class("okp-media-info-window");
-    apply_settings_window_theme(&window, state.borrow().settings.appearance_theme());
+    apply_settings_window_theme(&window, &state.borrow().settings);
     watch_system_settings_theme(&window, Rc::clone(state));
 
     let card = gtk::Box::new(gtk::Orientation::Vertical, 0);

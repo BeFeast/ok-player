@@ -48,7 +48,6 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         width: parent.width().max(0) as u32,
         height: parent.height().max(0) as u32,
     };
-    let appearance = source.settings.appearance_theme();
     drop(source);
 
     let window = gtk::Window::builder()
@@ -60,7 +59,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         .build();
     window_frame::native_title(&window);
     state.borrow().feedback_window.set(Some(&window));
-    apply_settings_window_theme(&window, appearance);
+    apply_native_window_theme(&window);
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     body.set_margin_top(16);
@@ -628,6 +627,46 @@ mod tests {
         let area = fit_frame((960.0, 1000.0), (1920.0, 1080.0));
         assert_eq!((area.x(), area.width()), (0.0, 960.0));
         assert_eq!((area.y(), area.height()), (230.0, 540.0));
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_diagnostics_label_is_light_only_where_gtk_paints_the_window_dark() {
+        use okp_core::settings::{ResolvedAppearance, ResolvedPalette};
+
+        crate::tests::on_gtk_thread(|| {
+            let _css = crate::tests::AppStylesheet::install();
+            let gtk_settings = gtk::Settings::default().expect("a test display");
+            let before = gtk_settings.is_gtk_application_prefer_dark_theme();
+            let is_light = |ink: gdk::RGBA| (ink.red() + ink.green() + ink.blue()) / 3.0 > 0.5;
+            for gtk_dark in [false, true] {
+                gtk_settings.set_gtk_application_prefer_dark_theme(gtk_dark);
+                for active in [ResolvedPalette::AzureLight, ResolvedPalette::Scope] {
+                    crate::palette::set_active_appearance(ResolvedAppearance {
+                        light_palette: ResolvedPalette::AzureLight,
+                        dark_palette: ResolvedPalette::Scope,
+                        active,
+                    });
+                    let window = gtk::Window::new();
+                    let diagnostics = gtk::CheckButton::with_label("Include private diagnostics");
+                    window.set_child(Some(&diagnostics));
+                    window_frame::native_title(&window);
+                    let gtk_ink = is_light(window.color());
+                    assert_eq!(gtk_ink, gtk_dark, "GTK paints the window as asked");
+
+                    apply_native_window_theme(&window);
+                    window.present();
+                    crate::tests::settle_main_loop(20);
+                    assert_eq!(
+                        is_light(diagnostics.color()),
+                        gtk_ink,
+                        "GTK dark {gtk_dark}, palette {active:?}"
+                    );
+                    window.destroy();
+                }
+            }
+            gtk_settings.set_gtk_application_prefer_dark_theme(before);
+        });
     }
 
     #[test]
