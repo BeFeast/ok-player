@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn a_failing_save_is_reported_once_and_the_change_is_kept() {
         let mut history = ShellHistory::open_path(
-            PathBuf::from("/dev/null/history.json"),
+            super::super::store::unwritable_path(),
             HistoryRetention::Forever,
         );
         let movie = local("/media/movie.mkv");
@@ -506,7 +506,7 @@ mod tests {
         assert!(!history.commit_trashed(&movie, false).unwrap());
 
         let mut failing = ShellHistory::open_path(
-            PathBuf::from("/dev/null/history.json"),
+            super::super::store::unwritable_path(),
             HistoryRetention::Forever,
         );
         record(&mut failing, &movie, 120.0);
@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn a_failed_waited_write_is_saved_again_by_the_timed_save() {
         let mut history = ShellHistory::open_path(
-            PathBuf::from("/dev/null/history.json"),
+            super::super::store::unwritable_path(),
             HistoryRetention::Forever,
         );
         let movie = local("/media/movie.mkv");

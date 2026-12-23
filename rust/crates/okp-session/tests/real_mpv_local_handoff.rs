@@ -1,3 +1,7 @@
+//! Cached playback hand-off over the real libmpv engine. The fake `yt-dlp` here is a
+//! shell script.
+#![cfg(unix)]
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};

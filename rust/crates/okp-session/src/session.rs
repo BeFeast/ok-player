@@ -11217,15 +11217,16 @@ mod tests {
 
     #[test]
     fn a_config_needs_absolute_directories_and_the_current_schema() {
+        let root = if cfg!(windows) { "C:/" } else { "/" };
         let mut config = SessionConfig {
             schema_version: SCHEMA_VERSION,
             app: okp_core::app::AppIdentity {
                 name: "OK Player".to_owned(),
                 platform: okp_core::app::Platform::MacOs,
             },
-            data_dir: "/data".into(),
+            data_dir: format!("{root}data").into(),
             config_dir: "relative/config".into(),
-            cache_dir: "/cache".into(),
+            cache_dir: format!("{root}cache").into(),
             hwdec: None,
             mpv_options: Vec::new(),
             shell_commands: Vec::new(),
@@ -11234,7 +11235,7 @@ mod tests {
             validate_config(&config),
             Err("config_dir must be an absolute path".to_owned())
         );
-        config.config_dir = "/config".into();
+        config.config_dir = format!("{root}config").into();
         assert_eq!(validate_config(&config), Ok(()));
         config.schema_version = 2;
         assert!(validate_config(&config).is_err());
@@ -13712,7 +13713,9 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicU64, AtomicUsize};
 
-        use crate::replay_cache::{ReplayCacheSourceState, ReplayCacheStatusKind};
+        use crate::replay_cache::ReplayCacheSourceState;
+        #[cfg(unix)]
+        use crate::replay_cache::ReplayCacheStatusKind;
 
         struct TestDir(PathBuf);
 
@@ -14182,7 +14185,6 @@ printf 'OKP-META\t%s\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_live\tnon
             assert_eq!(session.dispatch(&command), DispatchResult::Applied {});
         }
 
-        #[cfg(unix)]
         fn play_loaded(handle: &FakeState, request_id: i64) {
             handle.publish_for_loads(
                 |obs| {
@@ -15156,6 +15158,7 @@ exit 1
             assert!(lock(&handle.forwarded).len() >= 4);
         }
 
+        #[cfg(unix)]
         #[test]
         fn policy_isolation_taints_generation_and_overrides_playing_cached_view() {
             let root = TestDir::new();

@@ -23,6 +23,7 @@ struct StreamInfo {
     cancel_fn: unsafe extern "C" fn(*mut c_void),
 }
 
+#[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
 unsafe extern "C" {
     fn mpv_stream_cb_add_ro(
         ctx: *mut mpv_handle,

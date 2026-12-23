@@ -1650,7 +1650,7 @@ fn spawn_grouped(
             Ok(())
         });
     }
-    let mut child = okp_core::process_spawn::spawn(command).map_err(|error| {
+    let child = okp_core::process_spawn::spawn(command).map_err(|error| {
         if matches!(
             error.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
@@ -1662,10 +1662,14 @@ fn spawn_grouped(
     })?;
     #[cfg(unix)]
     if control.register(child.id()).is_err() {
+        let mut child = child;
         let _ = child.kill();
         let _ = child.wait();
         return Err(ProcessFailure::Io);
     }
+    // Without process groups `monitor_child` stops the child through its handle.
+    #[cfg(not(unix))]
+    let _ = control;
     Ok(child)
 }
 

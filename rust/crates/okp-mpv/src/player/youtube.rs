@@ -24,6 +24,7 @@ struct StreamInfo {
     cancel_fn: unsafe extern "C" fn(*mut c_void),
 }
 
+#[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
 unsafe extern "C" {
     // Identical #[repr(C)] StreamInfo layout to sibling stream_cb protocol registration.
     #[allow(clashing_extern_declarations)]
