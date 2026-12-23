@@ -106,24 +106,26 @@ public class YouTubeResolverTests
 
     // ---- finding yt-dlp ----
 
-    [Fact]
-    public void The_managed_tools_folder_wins_then_the_bundled_tool_then_path()
+    [Theory]
+    [InlineData("yt-dlp.exe")]
+    [InlineData("deno.exe")]
+    public void The_managed_tools_folder_wins_then_the_bundled_tool_then_path(string toolName)
     {
         string root = Path.GetFullPath("tool-root");
         string app = Path.Combine(root, "app"), data = Path.Combine(root, "data"), bin = Path.Combine(root, "bin");
-        string bundled = Path.Combine(app, "yt-dlp.exe");
-        string managed = Path.Combine(data, "OkPlayer", "tools", "yt-dlp.exe");
-        string onPath = Path.Combine(bin, "yt-dlp.exe");
+        string bundled = Path.Combine(app, toolName);
+        string managed = Path.Combine(data, "OkPlayer", "tools", toolName);
+        string onPath = Path.Combine(bin, toolName);
         string path = "relative" + Path.PathSeparator + Path.PathSeparator + "." + Path.PathSeparator + bin;
-        string? Find(params string[] present) => YouTubeResolver.FindTool("yt-dlp.exe", app, data, path, present.Contains);
+        string? Find(params string[] present) => YouTubeResolver.FindTool(toolName, app, data, path, present.Contains);
 
         Assert.Equal(managed, Find(onPath, bundled, managed));
         Assert.Equal(bundled, Find(onPath, bundled));
         Assert.Equal(onPath, Find(onPath));
         Assert.Null(Find());
-        // The current folder may hold a downloaded yt-dlp.exe: relative PATH entries are never used.
-        Assert.Null(YouTubeResolver.FindTool("yt-dlp.exe", app, "", path, candidate => !Path.IsPathFullyQualified(candidate)));
-        Assert.Null(YouTubeResolver.FindTool("yt-dlp.exe", app, data, null, _ => false));
+        // The current folder may hold a downloaded binary: relative PATH entries are never used.
+        Assert.Null(YouTubeResolver.FindTool(toolName, app, "", path, candidate => !Path.IsPathFullyQualified(candidate)));
+        Assert.Null(YouTubeResolver.FindTool(toolName, app, data, null, _ => false));
     }
 
     // ---- error classification and privacy ----
