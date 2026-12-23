@@ -78,6 +78,8 @@ struct Player {
     profile: Arc<RemoteProfile>,
     server: RemoteServer,
     seconds: Arc<AtomicU64>,
+    /// Who got which token.
+    phones: Mutex<Vec<(String, String)>>,
     _directory: tempfile::TempDir,
 }
 
@@ -140,6 +142,7 @@ impl Player {
             profile,
             server,
             seconds,
+            phones: Mutex::default(),
             _directory: directory,
         }
     }
@@ -148,17 +151,31 @@ impl Player {
         self.seconds.store(seconds, Ordering::Release);
     }
 
+    /// The header line of the phone that has this token, or nothing without one.
+    fn authorization(&self, token: &str, method: &str, target: &str, body: &str) -> String {
+        if token.is_empty() {
+            return String::new();
+        }
+        let info = b"GET /v1/info HTTP/1.1\r\nHost: okplayer.local\r\n\r\n";
+        let info = exchange(self.server.port(), info).unwrap().json();
+        let phones = self.phones.lock().unwrap();
+        let phone = phones.iter().find(|(known, _)| known == token);
+        let phone = phone.map_or(CLIENT, |(_, phone)| phone);
+        let value = phone_authorization(&info, phone, token, method, target, body.as_bytes());
+        format!("Authorization: {value}\r\n")
+    }
+
     fn get(&self, target: &str, token: &str) -> Answer {
-        let request = format!(
-            "GET {target} HTTP/1.1\r\nHost: okplayer.local\r\nAuthorization: Bearer {token}\r\n\r\n"
-        );
+        let auth = self.authorization(token, "GET", target, "");
+        let request = format!("GET {target} HTTP/1.1\r\nHost: okplayer.local\r\n{auth}\r\n");
         exchange(self.server.port(), request.as_bytes()).unwrap()
     }
 
     fn post(&self, target: &str, token: &str, body: &Value) -> Answer {
         let body = body.to_string();
+        let auth = self.authorization(token, "POST", target, &body);
         let request = format!(
-            "POST {target} HTTP/1.1\r\nHost: okplayer.local\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST {target} HTTP/1.1\r\nHost: okplayer.local\r\n{auth}Content-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         exchange(self.server.port(), request.as_bytes()).unwrap()
@@ -209,7 +226,10 @@ impl Player {
         assert_eq!(self.ask(client).status, 202);
         let reply = self.confirm(&self.code());
         assert_eq!(reply.status, 200);
-        reply.json()["token"].as_str().unwrap().to_owned()
+        let token = reply.json()["token"].as_str().unwrap().to_owned();
+        let known = (token.clone(), client.to_owned());
+        self.phones.lock().unwrap().push(known);
+        token
     }
 }
 
@@ -222,7 +242,8 @@ fn every_check_of_the_contract_refuses_with_its_own_code() {
         let answer = exchange(port, request.as_bytes()).unwrap();
         (answer.status, answer.code())
     };
-    let auth = format!("Authorization: Bearer {token}\r\n");
+    let sign = |target| player.authorization(&token, "GET", target, "");
+    let (auth, command, nothing) = (sign("/v1/state"), sign("/v1/command"), sign("/v1/nothing"));
     for (request, status, code) in [
         (
             format!("GET /v1/state HTTP/1.1\r\nHost: okplayer.local\r\nOrigin: null\r\n{auth}\r\n"),
@@ -271,6 +292,14 @@ fn every_check_of_the_contract_refuses_with_its_own_code() {
             401,
             "unpaired",
         ),
+        // The right token, but sent instead of a signature.
+        (
+            format!(
+                "GET /v1/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+            401,
+            "unpaired",
+        ),
         (
             format!(
                 "POST /v1/command HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
@@ -307,12 +336,12 @@ fn every_check_of_the_contract_refuses_with_its_own_code() {
         ),
         ("nonsense\r\n\r\n".into(), 400, "bad_request"),
         (
-            format!("GET /v1/command HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n"),
+            format!("GET /v1/command HTTP/1.1\r\nHost: localhost\r\n{command}\r\n"),
             405,
             "method",
         ),
         (
-            format!("GET /v1/nothing HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n"),
+            format!("GET /v1/nothing HTTP/1.1\r\nHost: localhost\r\n{nothing}\r\n"),
             404,
             "not_found",
         ),

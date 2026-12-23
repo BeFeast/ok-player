@@ -188,7 +188,7 @@ final class RemotePlayerEndToEndTests: XCTestCase {
 
     private func pair() async throws -> LoopbackPhone {
         let port = try XCTUnwrap(app.remote.port)
-        let asked = await LoopbackPhone(port: port).post("/v1/pair", ["client_id": UUID().uuidString, "client_name": "Phone"])
+        let asked = await LoopbackPhone(port: port).post("/v1/pair", ["client_id": LoopbackPhone.client, "client_name": "Phone"])
         try await wait("the code shows") { app.remote.pairingPanel != nil }
         let panel = try XCTUnwrap(app.remote.pairingPanel as? RemotePairingPanel)
         XCTAssertFalse(panel.window.isVisible)

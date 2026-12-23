@@ -30,7 +30,7 @@ extension VerifyRun {
         case .remoteControlPair:
             guard let phone = remotePhone else { return }
             let pane = try remotePane()
-            let asked = await phone.post("/v1/pair", ["client_id": UUID().uuidString.lowercased(),
+            let asked = await phone.post("/v1/pair", ["client_id": LoopbackPhone.client,
                                                       "client_name": "Verifier Phone"])
             try await wait("the pairing code shows over the player") { self.pairingPanel != nil }
             guard let asked, asked.status == 202, let pairing = asked["pairing_id"], let panel = pairingPanel else {

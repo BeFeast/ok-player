@@ -76,9 +76,9 @@ whoever answers. It signs each request instead:
   body (of nothing for a GET).
 
 After 401 `stale` the phone asks `info` again and signs once more. The player
-still accepts `Authorization: Bearer <token>` until every installed app signs. A
-phone that can sign never falls back to it: a player without `session` in `info`
-needs an update.
+accepts nothing but a signature: the token itself, sent as
+`Authorization: Bearer <token>`, gives 401 `unpaired`. A phone never falls back
+to it: a player without `session` in `info` needs an update.
 
 Errors: `{"error":{"code":"unpaired","message":"Pair this phone again."}}`. The
 message is one plain sentence that can be shown as it is. Extra fields such as

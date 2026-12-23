@@ -51,8 +51,27 @@ impl Fixture {
         state.remote.running.as_ref().unwrap().server.port()
     }
 
-    /// Ask from another thread while the main loop runs, like a real phone.
+    /// Ask like a real phone, which signs once it has a token.
     fn ask(&self, method: &str, path: &str, token: &str, body: &str) -> (u16, serde_json::Value) {
+        let auth = if token.is_empty() {
+            String::new()
+        } else {
+            let (_, info) = self.send("GET", "/v1/info", "", "");
+            let value = okp_core::remote::phone_authorization(
+                &info,
+                "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01",
+                token,
+                method,
+                path,
+                body.as_bytes(),
+            );
+            format!("Authorization: {value}\r\n")
+        };
+        self.send(method, path, &auth, body)
+    }
+
+    /// From another thread while the main loop runs.
+    fn send(&self, method: &str, path: &str, auth: &str, body: &str) -> (u16, serde_json::Value) {
         let port = self.port();
         let kind = if method == "POST" {
             "Content-Type: application/json\r\n"
@@ -60,7 +79,7 @@ impl Fixture {
             ""
         };
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: okplayer.local\r\nAuthorization: Bearer {token}\r\n{kind}Content-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: okplayer.local\r\n{auth}{kind}Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let phone = thread::spawn(move || {
