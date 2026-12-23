@@ -46,6 +46,9 @@ mod volume_entry;
 #[cfg(feature = "live-mpv")]
 pub use volume_entry::*;
 
+mod youtube;
+pub use youtube::*;
+
 #[cfg(feature = "live-mpv")]
 mod signed_updates;
 #[cfg(feature = "live-mpv")]

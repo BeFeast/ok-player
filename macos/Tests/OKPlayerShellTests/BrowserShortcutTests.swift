@@ -139,7 +139,7 @@ final class BrowserShortcutTests: XCTestCase {
         }
         chrome.playing = true
         chrome.videoTitle = "A movie with a long title to resume at the same position"
-        let tabs = ["home", "movies", "music", "photos", "history", "library"]
+        let tabs = ["home", "youtube", "movies", "music", "photos", "history", "library"]
         for width: CGFloat in [440, 700, 1280] {
             window.setContentSize(CGSize(width: width, height: BrowserToolbar.height))
             let places = width < BrowserToolbar.tabsWidth ? ["source"] : tabs
@@ -207,7 +207,7 @@ final class BrowserShortcutTests: XCTestCase {
                     library.musicSession.canReturn = returns
                     chrome.pinned = pinned
                     chrome.isPrivate = isPrivate
-                    for width: CGFloat in [440, 700, 860, 980, 1080, 1100, 1140, 1197, 1280] {
+                    for width: CGFloat in [440, 700, 860, 950, 980, 1070, 1100, 1140, 1170, 1197, 1280] {
                         window.setContentSize(CGSize(width: width, height: BrowserToolbar.height))
                         settle()
                         let place = "\(section?.rawValue ?? "Video") \(source) \(returns) \(pinned) \(isPrivate) \(width)"
