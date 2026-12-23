@@ -74,6 +74,9 @@ public sealed class HistoryService
     private Dictionary<string, FileRecord> _records = new(StringComparer.OrdinalIgnoreCase);
     private readonly MissingFiles _files; // which remembered files are gone, found out in the background
 
+    // Other paths of files, through links, under which something may be saved. Not persisted.
+    private readonly Dictionary<string, string> _alsoKnownAs = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// Private (incognito) session: when true, no new playback data is recorded — <see cref="Record"/>,
     /// <see cref="SetPoster"/>, <see cref="AddBookmark"/> and the user-chapter writes all become no-ops,
@@ -168,7 +171,52 @@ public sealed class HistoryService
         if (string.IsNullOrEmpty(path))
             return null;
         lock (_lock)
-            return _records.TryGetValue(path, out var r) ? r : null;
+            return Find(path);
+    }
+
+    /// <summary>Say that files were reached through links before (or from Explorer still are). What was saved under
+    /// <c>Shown</c> then counts for <c>Path</c> too, unless <c>Path</c> was played later. The old entry stays.</summary>
+    public void AlsoKnownAs(IEnumerable<(string Path, string Shown)> files)
+    {
+        lock (_lock)
+            foreach (var (path, shown) in files)
+                if (!string.Equals(path, shown, StringComparison.OrdinalIgnoreCase) && _records.ContainsKey(shown))
+                    _alsoKnownAs[path] = shown;
+    }
+
+    private FileRecord? Find(string path)
+    {
+        _records.TryGetValue(path, out var own);
+        return Other(path, own) ?? own;
+    }
+
+    /// <summary>The entry under the path through a link, when it is newer than the file's own.</summary>
+    private FileRecord? Other(string path, FileRecord? own) =>
+        _alsoKnownAs.TryGetValue(path, out string? shown) && _records.TryGetValue(shown, out var other) &&
+        (own is null || string.CompareOrdinal(other.LastOpenedUtc, own.LastOpenedUtc) > 0) ? other : null;
+
+    /// <summary>The file's own entry for a change, or null when nothing is saved. An entry from the path through a
+    /// link is taken over first, with the marks of both.</summary>
+    private FileRecord? Own(string path)
+    {
+        _records.TryGetValue(path, out var own);
+        if (Other(path, own) is { } other)
+        {
+            var taken = JsonSerializer.Deserialize<FileRecord>(JsonSerializer.Serialize(other, JsonOpts), JsonOpts)!;
+            if (own is not null)
+            {
+                taken.PosterPath = own.PosterPath ?? taken.PosterPath;
+                taken.SubtitleId ??= own.SubtitleId;
+                taken.AudioId ??= own.AudioId;
+                taken.Bookmarks.AddRange(own.Bookmarks.Where(b => !taken.Bookmarks.Any(t => Math.Abs(t - b) < 0.5)));
+                taken.Bookmarks.Sort();
+                taken.UserChapters.AddRange(own.UserChapters.Where(c => !taken.UserChapters.Any(t => Math.Abs(t.Time - c.Time) < 0.5)));
+                taken.UserChapters.Sort((a, b) => a.Time.CompareTo(b.Time));
+            }
+            _records[path] = own = taken;
+        }
+        _alsoKnownAs.Remove(path);
+        return own;
     }
 
     /// <summary>Record the latest position/duration for a local file (creates the entry if needed).
@@ -236,14 +284,14 @@ public sealed class HistoryService
     public IReadOnlyList<double> GetBookmarks(string path)
     {
         lock (_lock)
-            return _records.TryGetValue(path, out var r) ? r.Bookmarks.ToList() : new List<double>();
+            return Find(path) is { } r ? r.Bookmarks.ToList() : new List<double>();
     }
 
     public void RemoveBookmark(string path, double time)
     {
         lock (_lock)
         {
-            if (_records.TryGetValue(path, out var r))
+            if (Own(path) is { } r)
                 r.Bookmarks.RemoveAll(b => Math.Abs(b - time) < 0.01);
         }
         Save();
@@ -277,7 +325,7 @@ public sealed class HistoryService
     {
         lock (_lock)
         {
-            if (_records.TryGetValue(path, out var r) &&
+            if (Own(path) is { } r &&
                 r.UserChapters.FirstOrDefault(c => Math.Abs(c.Time - time) < 0.01) is { } mark)
                 mark.Title = title;
         }
@@ -288,7 +336,7 @@ public sealed class HistoryService
     {
         lock (_lock)
         {
-            if (_records.TryGetValue(path, out var r))
+            if (Own(path) is { } r)
                 r.UserChapters.RemoveAll(c => Math.Abs(c.Time - time) < 0.01);
         }
         Save();
@@ -298,7 +346,7 @@ public sealed class HistoryService
     public IReadOnlyList<ChapterMark> GetUserChapters(string path)
     {
         lock (_lock)
-            return _records.TryGetValue(path, out var r)
+            return Find(path) is { } r
                 ? r.UserChapters.Select(c => new ChapterMark { Time = c.Time, Title = c.Title }).ToList()
                 : new List<ChapterMark>();
     }
@@ -486,7 +534,10 @@ public sealed class HistoryService
             return false;
         bool removed;
         lock (_lock)
+        {
+            _alsoKnownAs.Remove(path);
             removed = _records.Remove(path);
+        }
         if (removed)
         {
             Save();
@@ -526,7 +577,7 @@ public sealed class HistoryService
 
     private FileRecord GetOrCreate(string path)
     {
-        if (!_records.TryGetValue(path, out var r))
+        if (Own(path) is not { } r)
         {
             r = new FileRecord();
             _records[path] = r;
