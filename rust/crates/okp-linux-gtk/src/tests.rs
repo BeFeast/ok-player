@@ -7713,7 +7713,7 @@ fn windows_installed_tree_assertion_keeps_a_size_floor_under_every_required_file
     // Existence is not enough: the ffmpeg fetch is best-effort, and an
     // interrupted download leaves a present-but-empty file that Test-Path
     // accepts. Each required entry carries a floor, and the floors are compared.
-    for entry in ["OkPlayer.exe", "libmpv-2.dll", "ffmpeg.exe"] {
+    for entry in ["OkPlayer.exe", "libmpv-2.dll", "ffmpeg.exe", "yt-dlp.exe"] {
         assert!(
             assertion.contains(entry),
             "the installed-tree assertion must still require {entry}"
@@ -7725,9 +7725,9 @@ fn windows_installed_tree_assertion_keeps_a_size_floor_under_every_required_file
     );
     assert_eq!(
         assertion.matches("MinBytes = 1MB").count(),
-        2,
-        "both bundled natives - the playback engine and ffmpeg - must carry a \
-         size floor; a zero-byte libmpv-2.dll otherwise passes"
+        3,
+        "all three bundled 1MB+ natives - the playback engine, ffmpeg, and yt-dlp - \
+         must carry a size floor; a zero-byte binary otherwise passes"
     );
     assert!(
         assertion.contains("if ($size -lt $entry.MinBytes) {"),
