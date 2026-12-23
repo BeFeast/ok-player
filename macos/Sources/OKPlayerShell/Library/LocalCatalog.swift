@@ -19,11 +19,13 @@ struct LocalCatalogItem: Decodable, Identifiable, Equatable {
 struct LocalCatalogFolder: Decodable, Identifiable, Equatable {
     let path: String
     let online, available: Bool
+    /// The disk or server has not answered yet.
+    var pending: Bool? = nil
     var partial: Bool? = nil
     /// Subfolders that belong to another user of this Mac.
     var skipped: Int? = nil
     var id: String { path }
-    var name: String { URL(fileURLWithPath: path).lastPathComponent }
+    var name: String { path.split(separator: "/").last.map(String.init) ?? path }
 }
 
 struct LocalCatalogDetails: Decodable {
@@ -36,11 +38,13 @@ struct LocalCatalogReply: Decodable {
     var error: String?
     var folders: [LocalCatalogFolder]?
     var items: [LocalCatalogItem]?
-    var partial, available: Bool?
+    var partial, available, pending: Bool?
     var details: LocalCatalogDetails?
     var links: [LocalLink]?
     // One level of a linked folder.
     var target: String?
+    /// Why it did not open: missing, denied, offline or unsupported.
+    var reason: String?
     var directory: Bool?
     var subfolders: [LocalSubfolder]?
 }
@@ -87,6 +91,14 @@ private final class LocalCatalogAccess {
         }
     }
 
+    /// Reply when a folder that was too slow has answered.
+    func settle(_ path: String, reply: @escaping () -> Void) {
+        browsing.async { [self] in
+            _ = execute(["action": "settle", "path": path])
+            DispatchQueue.main.async(execute: reply)
+        }
+    }
+
     private func execute(_ request: [String: Any]) -> LocalCatalogReply {
         let failure = LocalCatalogReply(error: "Could not read the folder list.")
         guard let handle, let bytes = try? JSONSerialization.data(withJSONObject: request),
@@ -130,7 +142,14 @@ final class LocalCatalog {
     private(set) var folders: [LocalCatalogFolder] = []
     private(set) var items: [LocalCatalogItem] = []
     private(set) var privateSession = true
-    private(set) var busy = false
+    private(set) var busy = false {
+        didSet { if !busy, rescanNeeded { DispatchQueue.main.async { [weak self] in self?.rescan() } } }
+    }
+    @ObservationIgnored private var rescanNeeded = false
+    @ObservationIgnored private var settling: [String: [() -> Void]] = [:]
+    /// Counts what the user opened or selected, so a late disk never starts a
+    /// video after they moved on.
+    @ObservationIgnored private var attempt = 0
     private(set) var partial = false
     private(set) var problem: String?
     private(set) var selection: LocalCatalogItem?
@@ -159,7 +178,11 @@ final class LocalCatalog {
     private var marks: [String: LibraryMark] = [:]
     var query = ""
     var shelf = Shelf.all {
-        didSet { if shelf != oldValue { links.close() } }
+        didSet {
+            guard shelf != oldValue else { return }
+            attempt += 1
+            links.close()
+        }
     }
     var year: Int?
     // Library owns its poster references independently of History.
@@ -169,19 +192,22 @@ final class LocalCatalog {
     var affectedFolders: [LocalCatalogFolder] { folders.filter { !$0.available || $0.partial == true } }
 
     let links: LinkedFolders
+    typealias Settle = (String, @escaping () -> Void) -> Void
     @ObservationIgnored private let send: Send
+    @ObservationIgnored private let settle: Settle
     @ObservationIgnored private let privacyChanged: (Bool) -> Void
     @ObservationIgnored private var revision = 0
 
     convenience init(configDirectory: URL, cacheDirectory: URL? = nil, sharing history: HistoryPosters? = nil) {
         let access = LocalCatalogAccess(directory: configDirectory)
         let directory = cacheDirectory?.appendingPathComponent("local-posters-v1", isDirectory: true)
-        self.init(send: access.send, browse: access.browse, privacyChanged: access.setPrivate,
+        self.init(send: access.send, browse: access.browse, settle: access.settle, privacyChanged: access.setPrivate,
                   posters: HistoryPosters(directory: directory, diskLimit: 256, sharing: history))
     }
 
     init(send: @escaping Send,
          browse: @escaping LinkedFolders.Browse = { _, reply in reply(LocalCatalogReply(error: "Unavailable")) },
+         settle: @escaping Settle = { _, _ in },
          privacyChanged: @escaping (Bool) -> Void = { _ in },
          posters: HistoryPosters = HistoryPosters()) {
         self.posters = posters
@@ -190,6 +216,7 @@ final class LocalCatalog {
             await posters.image(path: path, duration: duration, privateSession: false, retry: retry)
         }
         self.send = send
+        self.settle = settle
         self.privacyChanged = privacyChanged
         posters.setPrivate(true)
         links.itemsChanged = { [weak self] in self?.refreshHistory() }
@@ -200,6 +227,8 @@ final class LocalCatalog {
         privacyChanged(enabled)
         revision &+= 1
         privateSession = enabled
+        rescanNeeded = false
+        attempt += 1
         marks = [:]
         busy = false
         selection = nil
@@ -387,11 +416,28 @@ final class LocalCatalog {
     /// The row leads to linked folders from every tab. Their videos stay out of
     /// the tabs, the filters and search until the folder is added.
     var showsLinks: Bool { year == nil && query.isEmpty && !links.cards.isEmpty }
-    var browsingLink: Bool { !links.levels.isEmpty }
+    /// A search or a year is about the library, so its results come first. The
+    /// open folder is there again when they are cleared.
+    var browsingLink: Bool { year == nil && query.isEmpty && !links.levels.isEmpty }
 
     func refresh() {
         links.reload()
         guard !busy else { return }
+        update(["action": "scan"])
+    }
+
+    /// Run once the folder answers. One wait per folder, however many ask.
+    private func whenSettled(_ path: String, _ then: @escaping () -> Void) {
+        guard settling[path] == nil else { settling[path]?.append(then); return }
+        settling[path] = [then]
+        settle(path) { [weak self] in
+            self?.settling.removeValue(forKey: path)?.forEach { $0() }
+        }
+    }
+
+    private func rescan() {
+        guard rescanNeeded, !busy else { return }
+        rescanNeeded = false
         update(["action": "scan"])
     }
 
@@ -449,12 +495,24 @@ final class LocalCatalog {
             reloadVisiblePreviews(cacheCleared: removed)
             partial = reply.partial == true
             loaded = true
-            if let selection, !rows.contains(selection) { select(nil) }
+            // The same file may only have changed its state.
+            if let selection, !rows.contains(selection) {
+                if let row = rows.first(where: { $0.path == selection.path }) { self.selection = row } else { select(nil) }
+            }
+            for root in roots where root.pending == true {
+                whenSettled(root.path) { [weak self] in
+                    guard let self, current == revision else { return }
+                    rescanNeeded = true
+                    DispatchQueue.main.async { [weak self] in self?.rescan() }
+                }
+            }
             if let year, !rows.contains(where: { $0.year == year }) { self.year = nil }
         }
     }
 
     private static let accessHelp = "Reconnect the drive if needed. In System Settings → Privacy & Security → Files & Folders, allow OK Player access, then click Refresh."
+
+    static let pendingHelp = "This disk or server has not answered yet. Its videos are listed as soon as it does."
 
     /// A readable folder whose scan skipped something (#1218). This is not an
     /// access refusal for the folder itself, so it never points at Files & Folders.
@@ -464,10 +522,13 @@ final class LocalCatalog {
         let affected = affectedFolders
         guard partial || !affected.isEmpty else { return nil }
         guard !privateSession else { return "Some folders could not be fully listed. End Private Session to review folders." }
-        let paths = affected.map { ($0.available ? "Incomplete scan: " : "Unavailable: ") + $0.path }
+        let paths = affected.map {
+            ($0.pending == true ? "Waiting for: " : $0.available ? "Incomplete scan: " : "Unavailable: ") + $0.path
+        }
         let summary = paths.isEmpty ? "Some folders could not be fully listed." : paths.joined(separator: "\n")
         var help: [String] = []
-        if affected.contains(where: { !$0.available }) { help.append(Self.accessHelp) }
+        if affected.contains(where: { $0.pending == true }) { help.append(Self.pendingHelp) }
+        if affected.contains(where: { !$0.available && $0.pending != true }) { help.append(Self.accessHelp) }
         if affected.contains(where: { $0.available }) || affected.isEmpty { help.append(Self.partialHelp) }
         return ([summary] + help).joined(separator: "\n")
     }
@@ -483,6 +544,7 @@ final class LocalCatalog {
 
     func select(_ item: LocalCatalogItem?) {
         if let item, !items.contains(item) { return }
+        attempt += 1
         selection = item
         details = nil
     }
@@ -511,11 +573,21 @@ final class LocalCatalog {
         guard !busy, items.contains(item) else { return }
         busy = true
         problem = nil
-        send(["action": "check", "path": item.path]) { [weak self, current = revision] reply in
+        attempt += 1
+        send(["action": "check", "path": item.path]) { [weak self, current = revision, asked = attempt] reply in
             guard let self, current == revision else { return }
             busy = false
             guard reply.available == true, items.contains(item) else {
                 let grant = folders.first { item.path.hasPrefix($0.path + "/") }
+                if reply.pending == true, let grant {
+                    problem = "Waiting for \(grant.name). The video opens when it answers."
+                    whenSettled(grant.path) { [weak self] in
+                        guard let self, asked == attempt, current == revision else { return }
+                        problem = nil
+                        open(item, perform: perform)
+                    }
+                    return
+                }
                 problem = folderProblem(reply.error ?? "This file is unavailable.", path: grant?.path)
                 return
             }

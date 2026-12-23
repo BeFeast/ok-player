@@ -58,11 +58,10 @@ private struct LinkCardView: View {
         .contextMenu {
             Button(card.isVideo ? "Watch Now" : "Open", action: activate).disabled(card.state != .ready)
             if !card.isVideo, !card.inLibrary, !catalog.privateSession {
-                Button("Add to Library…") { catalog.addLinked(card.target, name: card.link.name) }.disabled(card.state != .ready)
+                Button("Add to Library…") { catalog.addLinked(card.target, name: card.link.name) }
+                    .disabled(card.state != .ready || catalog.busy)
             }
-            Button("Show Link in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: card.link.path)])
-            }
+            Button("Show Link in Finder") { LocalFilePath.reveal(card.link.path) }
         }
     }
 
@@ -91,7 +90,7 @@ struct LinkedFolderView: View {
                     Text("In Library").foregroundStyle(.secondary)
                 } else if !catalog.privateSession {
                     Button("Add to Library…") { catalog.addLinked(links.levels.last?.path, name: links.levels.last?.name) }
-                        .disabled(links.loading || links.problem != nil)
+                        .disabled(links.loading || links.problem != nil || catalog.busy)
                         .accessibilityIdentifier("catalog.link-add")
                 }
             }
@@ -100,7 +99,7 @@ struct LinkedFolderView: View {
                 Text(verbatim: links.levels.count == 1 ? "\(links.opened?.link.path ?? "") → \(level.path)" : level.path)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
             }
-            if let problem = links.problem {
+            if let problem = links.problem ?? (links.partial ? "Some items in this folder could not be read." : nil) {
                 HStack {
                     Label(problem, systemImage: "exclamationmark.triangle")
                     Button("Retry", action: links.reload).buttonStyle(.link)
@@ -132,7 +131,7 @@ struct LinkedFolderView: View {
                             ForEach(links.items) { item in tile(item) }
                         }
                     }
-                    if !links.loading, links.problem == nil, links.subfolders.isEmpty, links.items.isEmpty {
+                    if !links.loading, links.problem == nil, !links.partial, links.subfolders.isEmpty, links.items.isEmpty {
                         Text("No videos in this folder").foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity).padding(.top, 40)
                     }
@@ -165,9 +164,7 @@ struct LinkedFolderView: View {
         .contextMenu {
             Button("Watch Now") { links.confirm(item.path, perform: play) }
             if let enqueue { Button("Play Next") { links.confirm(item.path, perform: enqueue) } }
-            Button("Show in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
-            }
+            Button("Show in Finder") { links.confirm(item.path) { LocalFilePath.reveal($0.location) } }
             Button("Copy Path") { LocalFilePath.copy(item.source) }
         }
     }

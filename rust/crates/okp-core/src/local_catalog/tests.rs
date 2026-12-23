@@ -288,16 +288,138 @@ fn a_folder_keeps_its_grant_when_the_system_renumbers_its_volume() {
     assert!(!folder.available());
 }
 
+fn impatient() -> Probe {
+    Probe {
+        patience: Duration::from_millis(100),
+        ..Probe::default()
+    }
+}
+
 #[test]
 fn a_silent_server_costs_one_wait_and_never_a_second_thread() {
-    let probe = Probe::default();
+    let probe = impatient();
+    let server = Path::new("/server");
     let (release, held) = mpsc::channel::<()>();
-    assert!(!probe.answer(Path::new("/server"), move || held.recv().is_err()));
-    let start = std::time::Instant::now();
-    assert!(!probe.answer(Path::new("/server"), || panic!("asked twice")));
-    assert!(start.elapsed() < Duration::from_secs(1));
-    assert!(probe.answer(Path::new("/local"), || true));
+    let silent = probe.answer(server, move || held.recv().is_ok());
+    assert_eq!(silent, Answer::Silent);
+    let (ask, asked) = mpsc::channel();
+    let again = probe.answer(server, move || ask.send(()).is_ok());
+    assert_eq!(again, Answer::Silent);
+    // The unused question is dropped at once. A second thread would send.
+    assert!(asked.recv().is_err(), "a second thread asked");
+    assert_eq!(probe.answer(Path::new("/local"), || true), Answer::Yes);
     drop(release);
+}
+
+#[test]
+fn a_disk_that_wakes_up_late_is_reported_and_its_answer_is_kept() {
+    let probe = impatient();
+    let disk = Path::new("/disk");
+    let (wake, asleep) = mpsc::channel::<()>();
+    let early = probe.answer(disk, move || asleep.recv().is_ok());
+    assert_eq!(early, Answer::Silent);
+    let (tell, told) = mpsc::channel();
+    let waiting = probe.clone();
+    std::thread::spawn(move || {
+        waiting.settle(Path::new("/disk"));
+        tell.send(())
+    });
+    assert!(told.recv_timeout(Duration::from_millis(100)).is_err());
+    wake.send(()).unwrap();
+    told.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The next scan uses the answer that came late and does not wait again.
+    assert_eq!(probe.answer(disk, || false), Answer::Yes);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_silent_server_does_not_hold_the_folder_around_it() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (root, other) = (base.join("Films"), base.join("Other"));
+    fs::create_dir_all(root.join("Local")).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(root.join("Film.2020.mkv"), []).unwrap();
+    for (name, target) in [
+        ("Again", root.join("Local")),
+        ("Other", other.clone()),
+        ("Silent", other.clone()),
+        ("Silent.2021.mkv", other.clone()),
+        ("Gone", base.join("nothing")),
+    ] {
+        symlink(target, root.join(name)).unwrap();
+    }
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let follow = links::Follow::new(Duration::from_millis(300), move |link| {
+        let name = link.file_name().unwrap().to_str().unwrap();
+        if name.starts_with("Silent") {
+            let _ = held.lock().unwrap().recv();
+            return links::Target::Unknown;
+        }
+        match link.canonicalize() {
+            Ok(path) => links::Target::Folder(path),
+            Err(_) => links::Target::Other,
+        }
+    });
+    let (tell, told) = mpsc::channel();
+    let folder = root.clone();
+    std::thread::spawn(move || tell.send(links::browse(&folder, &follow)));
+    let level = told
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the folder must be listed without the silent server");
+    let paths = |key: &str| -> Vec<PathBuf> {
+        serde_json::from_value(
+            level[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["path"].clone())
+                .collect(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        paths("subfolders"),
+        [root.join("Local"), other, root.join("Silent")]
+    );
+    assert_eq!(
+        paths("items"),
+        [root.join("Film.2020.mkv"), root.join("Silent.2021.mkv")]
+    );
+    assert_eq!(level["partial"], false);
+    drop(release);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupted_scan_keeps_the_videos_it_could_not_reach() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("videos");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("clip.mov"), []).unwrap();
+    let mode = |bits| fs::set_permissions(&root, fs::Permissions::from_mode(bits)).unwrap();
+    let folders = [Folder::create(&root, false).unwrap()];
+    let mut seen = HashMap::new();
+    let mut scan = || Scan::snapshot(&folders, &Probe::default(), &mut seen);
+    assert_eq!(scan()["items"][0]["available"], true);
+    mode(0o000);
+    if fs::read_dir(&root).is_ok() {
+        return; // Root ignores permissions.
+    }
+    let refused = links::browse(&root, &links::Follow::default());
+    let (first, second) = (scan(), scan());
+    mode(0o700);
+    assert_eq!(refused["reason"], "denied");
+    for interrupted in [first, second] {
+        assert_eq!(interrupted["partial"], true);
+        assert_eq!(interrupted["items"][0]["filename"], "clip.mov");
+        assert_eq!(interrupted["items"][0]["available"], false);
+    }
+    fs::remove_file(root.join("clip.mov")).unwrap();
+    assert_eq!(scan()["items"], json!([]), "a complete scan is the truth");
 }
 
 #[cfg(unix)]

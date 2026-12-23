@@ -198,7 +198,7 @@ struct LocalCatalogView: View {
     private func reveal(_ item: LocalCatalogItem) {
         // Revalidate the grant on the folder worker, just as playback does.
         catalog.open(item) { source in
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: source.location)])
+            LocalFilePath.reveal(source.location)
         }
     }
 
@@ -358,7 +358,9 @@ private struct CatalogFolders: View {
                                         Text(verbatim: folder.path).font(.caption)
                                             .fixedSize(horizontal: false, vertical: true)
                                             .textSelection(.enabled).foregroundStyle(.secondary)
-                                        if !folder.available {
+                                        if folder.pending == true {
+                                            Text("Waiting for this disk or server…").foregroundStyle(.secondary)
+                                        } else if !folder.available {
                                             Text("Unavailable").foregroundStyle(PaletteRole.danger.swiftUI)
                                         } else if folder.partial == true {
                                             Text("Only part of this folder could be listed.")

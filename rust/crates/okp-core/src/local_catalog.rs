@@ -8,8 +8,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 pub(crate) mod identity;
 mod links;
@@ -22,6 +22,7 @@ const MAX_VIDEOS: usize = 20_000;
 const SETTINGS: &str = "library-folders.json";
 const READ_FAILURE: &str = "Could not read the folder list. It has not been changed.";
 const NO_ACCESS: &str = "This folder is unavailable. Check access and add it again.";
+const WAITING: &str = "This disk or server has not answered yet.";
 const PRIVATE: &str =
     "Folder settings and online descriptions are unavailable in a private session.";
 
@@ -261,39 +262,92 @@ fn is_mount_point(path: &Path, device: u64) -> bool {
         .is_none_or(|parent| parent.dev() != device)
 }
 
-/// A mounted server that went away can hold a file system call for minutes.
-/// Ask from a separate thread, and keep one unanswered question per folder.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Yes,
+    No,
+    /// Nothing yet. The question stays open and its answer is kept.
+    Silent,
+}
+
+#[derive(Default)]
+struct Asked {
+    waiting: HashSet<PathBuf>,
+    late: HashMap<PathBuf, (bool, Instant)>,
+}
+
+/// A mounted server that went away can hold a file system call for minutes,
+/// and a sleeping disk for many seconds. Ask from a separate thread, and keep
+/// one unanswered question per folder.
+#[derive(Clone)]
 struct Probe {
-    waiting: Arc<Mutex<HashSet<PathBuf>>>,
+    patience: Duration,
+    asked: Arc<(Mutex<Asked>, Condvar)>,
+}
+
+impl Default for Probe {
+    fn default() -> Self {
+        Self {
+            patience: Duration::from_secs(3),
+            asked: Arc::default(),
+        }
+    }
 }
 
 impl Probe {
-    const PATIENCE: Duration = Duration::from_secs(3);
+    /// How long an answer that came too late still counts.
+    const FRESH: Duration = Duration::from_secs(30);
 
-    fn available(&self, folder: &Folder) -> bool {
+    fn lock(&self) -> MutexGuard<'_, Asked> {
+        self.asked.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn available(&self, folder: &Folder) -> Answer {
         self.answer(&folder.path, {
             let folder = folder.clone();
             move || folder.available()
         })
     }
 
-    fn answer(&self, path: &Path, ask: impl FnOnce() -> bool + Send + 'static) -> bool {
-        let lock = |set: &Mutex<HashSet<PathBuf>>,
-                    change: &dyn Fn(&mut HashSet<PathBuf>) -> bool| {
-            change(&mut set.lock().unwrap_or_else(PoisonError::into_inner))
-        };
-        if !lock(&self.waiting, &|set| set.insert(path.into())) {
-            return false;
+    fn answer(&self, path: &Path, ask: impl FnOnce() -> bool + Send + 'static) -> Answer {
+        let result = |yes| if yes { Answer::Yes } else { Answer::No };
+        {
+            let mut asked = self.lock();
+            if let Some((yes, at)) = asked.late.remove(path)
+                && at.elapsed() < Self::FRESH
+            {
+                return result(yes);
+            }
+            if !asked.waiting.insert(path.into()) {
+                return Answer::Silent;
+            }
         }
         let (sender, receiver) = mpsc::channel();
-        let (waiting, key) = (Arc::clone(&self.waiting), path.to_path_buf());
+        let (probe, key) = (self.clone(), path.to_path_buf());
         std::thread::spawn(move || {
-            let result = ask();
-            lock(&waiting, &|set| set.remove(&key));
-            let _ = sender.send(result);
+            let yes = ask();
+            let mut asked = probe.lock();
+            asked.waiting.remove(&key);
+            if sender.send(yes).is_err() {
+                asked.late.insert(key, (yes, Instant::now()));
+            }
+            probe.asked.1.notify_all();
         });
-        receiver.recv_timeout(Self::PATIENCE).unwrap_or(false)
+        receiver
+            .recv_timeout(self.patience)
+            .map_or(Answer::Silent, result)
+    }
+
+    /// Return once the open question about this folder is answered.
+    fn settle(&self, path: &Path) {
+        let mut asked = self.lock();
+        while asked.waiting.contains(path) {
+            asked = self
+                .asked
+                .1
+                .wait(asked)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
@@ -341,8 +395,12 @@ impl Grants {
             .iter()
             .find(|f| path.starts_with(&f.path))
             .ok_or(NO_ACCESS)?;
+        match probe.available(folder) {
+            Answer::Yes => {}
+            Answer::No => return Err(NO_ACCESS),
+            Answer::Silent => return Err(WAITING),
+        }
         if media_formats::in_macos_package(path)
-            || !probe.available(folder)
             || !path.canonicalize().is_ok_and(|p| p == path)
             || !path.is_file()
             || !media_formats::is_folder_media(path)
@@ -427,6 +485,7 @@ fn item(path: &Path, online: bool) -> Option<Item> {
     if !media_formats::is_folder_media(path) || media_formats::is_audio(path) {
         return None;
     }
+    path.to_str()?;
     let filename = path.file_name()?.to_str()?.to_owned();
     let stem = path.file_stem()?.to_str()?;
     let name = identify(stem);
@@ -480,13 +539,20 @@ struct Scan {
     links: Vec<links::Link>,
     /// Subfolders of another user. There is nothing to retry or allow.
     skipped: usize,
+    /// Directories that were not read to the end.
+    unread: Vec<PathBuf>,
     partial: bool,
 }
 
 impl Scan {
+    fn miss(&mut self, directory: &Path) {
+        self.partial = true;
+        self.unread.push(directory.into());
+    }
+
     fn visit(&mut self, folder: &Folder, directory: &Path, depth: usize) {
         if depth > 64 || !directory.canonicalize().is_ok_and(|p| p == directory) {
-            self.partial = true;
+            self.miss(directory);
             return;
         }
         let entries = match fs::read_dir(directory) {
@@ -499,18 +565,18 @@ impl Scan {
                 return;
             }
             Err(_) => {
-                self.partial = true;
+                self.miss(directory);
                 return;
             }
         };
         for entry in entries {
             if self.remaining == 0 || self.items.len() >= MAX_VIDEOS {
-                self.partial = true;
+                self.miss(directory);
                 return;
             }
             self.remaining -= 1;
             let Ok(entry) = entry else {
-                self.partial = true;
+                self.miss(directory);
                 continue;
             };
             let path = entry.path();
@@ -518,7 +584,7 @@ impl Scan {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
-                self.partial = true;
+                self.miss(directory);
                 continue;
             };
             // Never descend into links, including cycles and links out of the
@@ -540,7 +606,8 @@ impl Scan {
     }
 
     /// Videos last seen in a folder stay listed, marked unavailable, while its
-    /// drive or server is away. The listing is kept in memory only.
+    /// drive or server is away, or when this scan could not read their part of
+    /// it. The listing is kept in memory only.
     fn snapshot(
         folders: &[Folder],
         probe: &Probe,
@@ -557,20 +624,32 @@ impl Scan {
             .map(|folder| {
                 scan.partial = false;
                 scan.skipped = 0;
-                let available = probe.available(folder);
-                if available {
+                scan.unread.clear();
+                let answer = probe.available(folder);
+                let mut lost = seen.remove(&folder.path).unwrap_or_default();
+                let mut known = Vec::new();
+                if answer == Answer::Yes {
                     let start = scan.items.len();
                     scan.visit(folder, &folder.path, 0);
-                    seen.insert(folder.path.clone(), scan.items[start..].to_vec());
-                } else if let Some(items) = seen.get(&folder.path) {
-                    scan.items.extend(items.iter().cloned().map(|item| Item {
-                        available: false,
-                        ..item
-                    }));
+                    let found: HashSet<_> = scan.items[start..].iter().map(|i| &i.path).collect();
+                    lost.retain(|item| {
+                        scan.unread
+                            .iter()
+                            .any(|unread| item.path.starts_with(unread))
+                            && !found.contains(&item.path)
+                    });
+                    known = scan.items[start..].to_vec();
                 }
+                scan.items.extend(lost.iter().cloned().map(|item| Item {
+                    available: false,
+                    ..item
+                }));
+                known.append(&mut lost);
+                seen.insert(folder.path.clone(), known);
                 any_partial |= scan.partial;
                 json!({"path":folder.path, "online":folder.online,
-                       "available":available, "partial":scan.partial, "skipped":scan.skipped})
+                       "available":answer == Answer::Yes, "pending":answer == Answer::Silent,
+                       "partial":scan.partial, "skipped":scan.skipped})
             })
             .collect();
         scan.items.sort_unstable_by(|a, b| {
@@ -608,6 +687,10 @@ enum Request {
     Browse {
         path: PathBuf,
     },
+    /// Return when a pending folder has answered, however long that takes.
+    Settle {
+        path: PathBuf,
+    },
 }
 
 /// One immutable profile location per instance. Serialize requests on a
@@ -616,6 +699,7 @@ pub struct LocalCatalog {
     file: PathBuf,
     epoch: AtomicU64,
     probe: Probe,
+    follow: links::Follow,
     seen: Mutex<HashMap<PathBuf, Vec<Item>>>,
 }
 
@@ -625,6 +709,7 @@ impl LocalCatalog {
             file: config_dir.join(SETTINGS),
             epoch: AtomicU64::new(1),
             probe: Probe::default(),
+            follow: links::Follow::default(),
             seen: Mutex::default(),
         })
     }
@@ -638,7 +723,7 @@ impl LocalCatalog {
 
     pub fn request(&self, bytes: &[u8]) -> Value {
         self.process(bytes)
-            .unwrap_or_else(|error| json!({"error":error}))
+            .unwrap_or_else(|error| json!({"error":error, "pending":error == WAITING}))
     }
 
     fn snapshot(&self, folders: &[Folder]) -> Value {
@@ -649,8 +734,13 @@ impl LocalCatalog {
     fn process(&self, bytes: &[u8]) -> Result<Value, &'static str> {
         let command: Request = serde_json::from_slice(bytes).map_err(|_| NO_ACCESS)?;
         // Touches no settings, so it may run beside a scan.
-        if let Request::Browse { path } = &command {
-            return links::browse(path);
+        match &command {
+            Request::Browse { path } => return Ok(links::browse(path, &self.follow)),
+            Request::Settle { path } => {
+                self.probe.settle(path);
+                return Ok(json!({}));
+            }
+            _ => {}
         }
         let epoch = self.epoch.load(Ordering::Acquire);
         let permitted = || epoch & 1 == 0 && epoch == self.epoch.load(Ordering::Acquire);
@@ -661,7 +751,7 @@ impl LocalCatalog {
                 grants.checked_folder(&path, &self.probe)?;
                 return Ok(json!({"available":true}));
             }
-            Request::Browse { .. } => return Err(NO_ACCESS),
+            Request::Browse { .. } | Request::Settle { .. } => return Err(NO_ACCESS),
             _ if !permitted() => return Err(PRIVATE),
             Request::Add { path, online } => {
                 let folder = Folder::create(&path, online)?;
