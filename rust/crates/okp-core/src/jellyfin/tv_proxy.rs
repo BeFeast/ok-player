@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ureq::http::{Response, Uri};
 use uuid::Uuid;
@@ -21,7 +21,17 @@ const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_ROUTES: usize = 32768;
 type Get = dyn Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure> + Send + Sync;
 
+/// Milliseconds the server took to answer, first request of each kind.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(super) struct Times {
+    master: Option<u64>,
+    playlist: Option<u64>,
+    init: Option<u64>,
+    segment: Option<u64>,
+}
+
 pub(super) struct Proxy {
+    times: Arc<Mutex<Times>>,
     url: String,
     done: Arc<AtomicBool>,
     listener: thread::Thread,
@@ -32,6 +42,7 @@ impl Proxy {
         origin: &str,
         item: Uuid,
         master: &str,
+        start: f64,
         get: impl Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure>
         + Send
         + Sync
@@ -58,7 +69,15 @@ impl Proxy {
             routes: Mutex::new(routes),
             done: done.clone(),
             get: Box::new(get),
+            start: if start.is_finite() {
+                start.max(0.0)
+            } else {
+                0.0
+            },
+            first: Mutex::default(),
+            times: Arc::default(),
         });
+        let times = Arc::clone(&session.times);
         let worker = thread::Builder::new()
             .name("tv-hls".into())
             .spawn(move || {
@@ -87,6 +106,7 @@ impl Proxy {
             })
             .map_err(|_| Failure::Unavailable)?;
         Ok(Self {
+            times,
             url,
             done,
             listener: worker.thread().clone(),
@@ -95,6 +115,10 @@ impl Proxy {
 
     pub(super) fn url(&self) -> &str {
         &self.url
+    }
+
+    pub(super) fn times(&self) -> Times {
+        *self.times.lock().unwrap()
     }
 }
 
@@ -207,15 +231,58 @@ impl Routes {
         Ok(key)
     }
 
+    /// The local name and server path of the segment AVPlayer reads first to open at
+    /// `start`, unless that is the first one of the video. It goes back by one target
+    /// duration, seen with tvOS 27.
+    fn first_read(&self, playlist: &str, start: f64) -> Option<(String, String)> {
+        let target = playlist
+            .lines()
+            .find_map(|line| line.strip_prefix("#EXT-X-TARGETDURATION:"))?;
+        let start = start - target.parse::<f64>().ok()?;
+        let (mut end, mut index) = (0.0, 0);
+        for line in playlist.lines() {
+            if let Some(length) = line.strip_prefix("#EXTINF:") {
+                end += length.split(',').next()?.parse::<f64>().ok()?;
+            } else if !line.starts_with('#') {
+                if end > start {
+                    let path = self.paths.get(line).filter(|_| index > 0)?;
+                    return Some((line.to_owned(), path.clone()));
+                }
+                index += 1;
+            }
+        }
+        None
+    }
+
     fn rewrite(&mut self, input: &str) -> Result<String, Failure> {
-        let mut lines = input.lines();
+        // Jellyfin breaks lines with CRLF on some systems.
+        let mut lines = input
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .peekable();
         if lines.next() != Some("#EXTM3U") {
             return Err(Failure::InvalidReply);
         }
         let mut result = String::from("#EXTM3U\n");
-        for line in lines.map(str::trim).filter(|s| !s.is_empty()) {
+        while let Some(line) = lines.next() {
             if !line.starts_with('#') {
                 result.push_str(&self.register(line, false)?);
+            } else if line.starts_with("#EXT-X-STREAM-INF:")
+                && lines.peek().is_some_and(|url| {
+                    url.to_ascii_lowercase()
+                        .contains("allowvideostreamcopy=false")
+                })
+            {
+                // Next to a copied HDR film the server lists an encoded SDR one of the
+                // same bandwidth. A screen without HDR asks for that one from the start.
+                lines.next();
+                continue;
+            } else if let Some((before, rest)) = line.split_once(",SUPPLEMENTAL-CODECS=\"") {
+                // The base layer is played, so the Dolby Vision label has nothing to match.
+                let (_, after) = rest.split_once('"').ok_or(Failure::InvalidReply)?;
+                result.push_str(before);
+                result.push_str(after);
             } else if !line.starts_with("#EXT") || line.starts_with("#EXT-X-IMAGE-STREAM-INF:") {
                 // Jellyfin advertises optional Trickplay thumbnails in the
                 // master. They have their own authenticated playlist outside
@@ -246,7 +313,23 @@ impl Routes {
     }
 }
 
+/// The segment playback starts in, asked for ahead of AVPlayer.
+#[derive(Default)]
+enum First {
+    #[default]
+    Unknown,
+    /// Its local name and its path on the server.
+    Listed(String, String),
+    /// The server answered. The body still streams.
+    Waiting(String, Response<ureq::Body>),
+    Spent,
+}
+
 struct Session {
+    /// Seconds from the start of the video.
+    start: f64,
+    first: Mutex<First>,
+    times: Arc<Mutex<Times>>,
     routes: Mutex<Routes>,
     done: Arc<AtomicBool>,
     get: Box<Get>,
@@ -257,6 +340,10 @@ fn reject(stream: &mut TcpStream, code: &str) -> io::Result<()> {
         stream,
         "HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
+}
+
+fn millis(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn valid_range(range: &str) -> bool {
@@ -271,6 +358,49 @@ fn valid_range(range: &str) -> bool {
 }
 
 impl Session {
+    fn fetch(
+        &self,
+        name: &str,
+        path: &str,
+        range: Option<&str>,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        let asked = Instant::now();
+        let init = path.contains("/hls1/main/-1.");
+        if init {
+            // The header alone makes Jellyfin encode or copy from 0:00 and begin again for
+            // the segment that is wanted. Asked for that one first, it writes both.
+            let mut first = self.first.lock().unwrap();
+            if let First::Listed(..) = &*first
+                && let First::Listed(name, path) = std::mem::replace(&mut *first, First::Spent)
+                && let Ok(response) = (self.get)(&path, None)
+            {
+                self.times.lock().unwrap().segment = Some(millis(asked));
+                *first = First::Waiting(name, response);
+            }
+        } else if range.is_none() {
+            let mut first = self.first.lock().unwrap();
+            if matches!(&*first, First::Waiting(waiting, _) if waiting == name)
+                && let First::Waiting(_, response) = std::mem::replace(&mut *first, First::Spent)
+            {
+                return Ok(response);
+            }
+        }
+        let asked = Instant::now();
+        let response = (self.get)(path, range);
+        let mut times = self.times.lock().unwrap();
+        let time = if name.ends_with("/master.m3u8") {
+            &mut times.master
+        } else if name.ends_with(".m3u8") {
+            &mut times.playlist
+        } else if init {
+            &mut times.init
+        } else {
+            &mut times.segment
+        };
+        time.get_or_insert(millis(asked));
+        response
+    }
+
     fn serve(&self, mut stream: TcpStream) -> io::Result<()> {
         // Darwin can inherit O_NONBLOCK from the listening socket. The worker
         // reads the HTTP request with a timeout even when accept precedes GET.
@@ -313,7 +443,7 @@ impl Session {
         }
         let playlist = name.ends_with(".m3u8");
         let range = if playlist { None } else { range.as_deref() };
-        let Ok(response) = (self.get)(&path, range) else {
+        let Ok(response) = self.fetch(name, &path, range) else {
             return reject(&mut stream, "502 Bad Gateway");
         };
         match response.status().as_u16() {
@@ -332,10 +462,30 @@ impl Session {
             if body.len() as u64 > MAX_MANIFEST {
                 return reject(&mut stream, "502 Bad Gateway");
             }
-            let result = self.routes.lock().unwrap().rewrite(&body);
-            let Ok(data) = result else {
+            let mut routes = self.routes.lock().unwrap();
+            let Ok(mut data) = routes.rewrite(&body) else {
+                drop(routes);
                 return reject(&mut stream, "502 Bad Gateway");
             };
+            if self.start > 0.0 {
+                if name.ends_with("/master.m3u8") {
+                    // AVPlayer opens there. Seeking after it has opened makes the server
+                    // begin twice.
+                    let line = format!(
+                        "#EXTM3U\n#EXT-X-START:TIME-OFFSET={:.3},PRECISE=YES",
+                        self.start
+                    );
+                    data = data.replacen("#EXTM3U", &line, 1);
+                } else if data.contains("#EXT-X-MAP:")
+                    && let Some((name, path)) = routes.first_read(&data, self.start)
+                {
+                    let mut first = self.first.lock().unwrap();
+                    if matches!(*first, First::Unknown) {
+                        *first = First::Listed(name, path);
+                    }
+                }
+            }
+            drop(routes);
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -409,7 +559,7 @@ mod tests {
         let (notify, stopped) = mpsc::channel();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let proxy = Proxy::start(ORIGIN, id, &master, move |path, range| {
+        let proxy = Proxy::start(ORIGIN, id, &master, 0.0, move |path, range| {
             seen.lock().unwrap().push((path.to_owned(), range.map(str::to_owned)));
             let reply = Response::builder().header("Set-Cookie", "secret");
             Ok(if path.contains("master.m3u8") {
@@ -487,6 +637,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
+            0.0,
             move |path, _| {
                 sent.send(path.to_owned()).unwrap();
                 let data = if path.ends_with("master.m3u8") {
@@ -518,6 +669,109 @@ mod tests {
                 format!("/Videos/{id}/master.m3u8"),
                 format!("/Videos/{id}/main.m3u8?MediaSourceId=film"),
             ]
+        );
+    }
+
+    /// What Jellyfin 12.4 answers for a copied HDR film.
+    fn film(path: &str) -> &'static str {
+        if path.contains("master.m3u8") {
+            concat!(
+                "#EXTM3U\r\n",
+                "#EXT-X-STREAM-INF:BANDWIDTH=20640000,AVERAGE-BANDWIDTH=20640000,VIDEO-RANGE=PQ,",
+                "CODECS=\"hvc1.2.4.L153.B0,ec-3\",SUPPLEMENTAL-CODECS=\"dvh1.08.06/db1p\",",
+                "RESOLUTION=3840x2160,FRAME-RATE=23.976\r\n",
+                "main.m3u8?VideoCodec=h264,hevc&hevc-rangetype=SDR,HDR10&ApiKey=secret\r\n",
+                "#EXT-X-STREAM-INF:BANDWIDTH=20640000,VIDEO-RANGE=SDR,CODECS=\"avc1.640033,ec-3\"\r\n",
+                "main.m3u8?VideoCodec=h264&AllowVideoStreamCopy=false\r\n"
+            )
+        } else if path.contains("main.m3u8") {
+            concat!(
+                "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:11\n",
+                "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"hls1/main/-1.mp4?a=1&runtimeTicks=0\"\n",
+                "#EXTINF:10.500000, nodesc\nhls1/main/0.mp4?a=1&runtimeTicks=0\n",
+                "#EXTINF:6.000000, nodesc\nhls1/main/1.mp4?a=1&runtimeTicks=105000000\n",
+                "#EXTINF:6.000000, nodesc\nhls1/main/2.mp4?a=1&runtimeTicks=165000000\n#EXT-X-ENDLIST\n"
+            )
+        } else if path.contains("/-1.mp4") {
+            "init"
+        } else {
+            "part"
+        }
+    }
+
+    type Asked = Arc<Mutex<Vec<String>>>;
+
+    fn play_film(start: f64) -> (Proxy, Uri, Asked) {
+        let id = Uuid::new_v4();
+        let asked = Asked::default();
+        let seen = Arc::clone(&asked);
+        let master = format!("/Videos/{id}/master.m3u8");
+        let get = move |path: &str, _: Option<&str>| {
+            let name = path.split('?').next().unwrap().rsplit('/').next().unwrap();
+            seen.lock().unwrap().push(name.to_owned());
+            Ok(Response::new(ureq::Body::builder().data(film(path))))
+        };
+        let proxy = Proxy::start(ORIGIN, id, &master, start, get, || {}).unwrap();
+        let url = proxy.url().parse().unwrap();
+        (proxy, url, asked)
+    }
+
+    #[test]
+    fn an_hdr_copy_keeps_its_labels_and_loses_the_encoded_twin() {
+        let (_proxy, url, _) = play_film(0.0);
+        let master = load(&url, url.path(), "");
+        let line = "#EXT-X-STREAM-INF:BANDWIDTH=20640000,AVERAGE-BANDWIDTH=20640000,VIDEO-RANGE=PQ,\
+            CODECS=\"hvc1.2.4.L153.B0,ec-3\",RESOLUTION=3840x2160,FRAME-RATE=23.976";
+        assert!(master.lines().any(|found| found == line), "{master}");
+        assert_eq!(master.matches("#EXT-X-STREAM-INF").count(), 1);
+        assert!(!master.contains("SDR") && !master.contains("secret"));
+        assert!(!master.contains("EXT-X-START"));
+    }
+
+    #[test]
+    fn resuming_starts_the_server_once_at_the_right_segment() {
+        let (proxy, url, asked) = play_film(22.0);
+        let master = load(&url, url.path(), "");
+        assert!(master.contains("#EXTM3U\n#EXT-X-START:TIME-OFFSET=22.000,PRECISE=YES\n"));
+        let list = load(&url, master.lines().last().unwrap(), "");
+        let init = list
+            .split("URI=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let parts: Vec<_> = list.lines().filter(|l| l.starts_with('/')).collect();
+        assert!(load(&url, init, "").ends_with("init"));
+        // 22 s less the target duration of 11 s is in the second segment.
+        // AVPlayer's own request gets the answer that already waits, once.
+        assert!(load(&url, parts[1], "").ends_with("part"));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["master.m3u8", "main.m3u8", "1.mp4", "-1.mp4"]
+        );
+        assert!(load(&url, parts[1], "").ends_with("part"));
+        assert_eq!(asked.lock().unwrap().last().unwrap(), "1.mp4");
+        let times = proxy.times();
+        assert!(times.master.is_some() && times.playlist.is_some());
+        assert!(times.init.is_some() && times.segment.is_some());
+
+        let (_proxy, url, asked) = play_film(0.0);
+        let master = load(&url, url.path(), "");
+        let list = load(&url, master.lines().last().unwrap(), "");
+        let init = list
+            .split("URI=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        load(&url, init, "");
+        assert_eq!(asked.lock().unwrap().last().unwrap(), "-1.mp4");
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            3,
+            "from the start nothing is asked ahead"
         );
     }
 
@@ -575,6 +829,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
+            0.0,
             |_, _| {
                 Ok(Response::builder()
                     .status(302)

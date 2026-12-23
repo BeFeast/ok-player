@@ -452,29 +452,30 @@ impl Server {
         Ok(response.into_body().into_reader())
     }
 
-    /// Request a finite HLS presentation. Only the server can decide whether to
-    /// copy compatible streams or transcode them to the advertised profile.
+    /// Request a finite HLS presentation, and tell whether the picture should
+    /// come as it is. The server has the last word and encodes if it must.
     pub(super) fn tv_stream(
         self: &Arc<Self>,
         item: Uuid,
-    ) -> Result<super::tv_proxy::Proxy, Failure> {
+        start: f64,
+        hdr: bool,
+        safe: bool,
+    ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
         let info = self.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
-        let source = info["MediaSources"]
+        let (source, id) = info["MediaSources"]
             .as_array()
             .ok_or(Failure::InvalidReply)?
             .iter()
             .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
-            .find_map(super::direct::file_source_id)
+            .find_map(|s| super::direct::file_source_id(s).map(|id| (s, id)))
             .ok_or(Failure::Denied)?;
+        let format = super::tv_format::choose(source, hdr, safe);
         let session = Uuid::new_v4().simple();
         let device = self.device_id;
         let master = format!(
-            "/Videos/{}/master.m3u8?MediaSourceId={source}&DeviceId={device}&PlaySessionId={session}\
-             &VideoCodec=h264&AudioCodec=aac&VideoBitrate=12000000&AudioBitrate=192000\
-             &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts\
-             &SegmentLength=4&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=true\
-             &MaxVideoBitDepth=8&EnableAutoStreamCopy=true",
-            item.simple()
+            "/Videos/{}/master.m3u8?MediaSourceId={id}&DeviceId={device}&PlaySessionId={session}&{}",
+            item.simple(),
+            format.query
         );
         let reader = Arc::clone(self);
         let owner = Arc::clone(self);
@@ -482,6 +483,7 @@ impl Server {
             self.origin(),
             item,
             &master,
+            start,
             move |path, range| reader.tv_resource(path, range),
             move || {
                 // Scope cancellation to this player even when a new session
@@ -495,6 +497,7 @@ impl Server {
                     .call();
             },
         )
+        .map(|stream| (stream, format.copies_video))
     }
 
     fn tv_resource(
