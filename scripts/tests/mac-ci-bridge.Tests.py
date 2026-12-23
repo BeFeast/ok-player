@@ -104,12 +104,6 @@ class FakeRemote:
         self.events.append(("push", sha, ref))
         self.refs[ref] = sha
 
-    def main_sha(self, main):
-        return "c" * 40
-
-    def advance(self, sha, ref):
-        self.refs[ref] = sha
-
     def delete(self, ref):
         self.events.append(("delete", ref))
         self.refs.pop(ref, None)
@@ -788,33 +782,20 @@ class GitRemoteTests(unittest.TestCase):
             self.assertTrue(remote.delete_if_at(REF, second))
             self.assertIsNone(remote.sha_of(REF))
 
-    def test_main_travels_with_the_commit_and_never_moves_back(self):
+    def test_the_branch_names_the_commit_of_main_the_build_stands_on(self):
         with tempfile.TemporaryDirectory() as scratch:
-            repo, mirror = Path(scratch, "repo"), Path(scratch, "mirror.git")
-            repo.mkdir()
-            git(repo, "init", "-q", "-b", "main")
-            older = commit(repo, "a.txt", "1\n")
+            repo = Path(scratch)
+            git(repo, "init", "-q", "-b", "trunk")
+            base = commit(repo, "a.txt", "1\n")
+            repair = commit(repo, "b.txt", "1\n")
+            git(repo, "checkout", "-q", "-B", "main", base)
             newer = commit(repo, "a.txt", "2\n")
-            subprocess.run(["git", "init", "-q", "--bare", str(mirror)], check=True)
-            remote = bridge.GitRemote(str(repo), str(mirror))
-            self.assertEqual(remote.main_sha("main"), newer)
-            remote.advance(older, bridge.BASE_REF)
-            remote.advance(newer, bridge.BASE_REF)
-            remote.advance(older, bridge.BASE_REF)
-            self.assertEqual(remote.sha_of(bridge.BASE_REF), newer)
+            named = [bridge.with_base(REF, str(repo), "main", sha) for sha in (repair, base, newer)]
+            self.assertEqual(named, [f"{REF}-from-{sha}" for sha in (base, base, newer)])
+            for ref in named:
+                self.assertRegex(ref, bridge.BRIDGE_REF)
             with self.assertRaisesRegex(bridge.BridgeError, "fetch main"):
-                remote.main_sha("origin/main")
-            with self.assertRaisesRegex(bridge.BridgeError, "failed"):
-                bridge.GitRemote(str(repo), str(Path(scratch, "absent"))).advance(newer, bridge.BASE_REF)
-
-    def test_the_run_starts_only_after_main_is_on_the_mirror(self):
-        class Ordered(FakeRemote):
-            def push(self, sha, ref):
-                assert self.refs.get(bridge.BASE_REF) == "c" * 40
-                super().push(sha, ref)
-
-        passed, *_ = run_bridge(FakeGitHub([("completed", "success")], artifact_zip()), remote=Ordered())
-        self.assertTrue(passed)
+                bridge.with_base(REF, str(repo), "origin/main", repair)
 
 
 class DeadlineAndProgressTests(unittest.TestCase):

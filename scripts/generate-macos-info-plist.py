@@ -80,16 +80,22 @@ def git(repo, *args):
     return result.stdout.strip()
 
 
-def test_build(repo, main):
-    """Return None for a commit of main, else (base commit, what the build carries on top of it)."""
+def fork_point(repo, main, head="HEAD"):
+    """Return the newest commit on the first-parent line of main that head holds."""
     try:
         line = git(repo, "rev-list", "--first-parent", main, "--").splitlines()
     except VersionError:
         raise VersionError(f"{main} is not in the clone; fetch main, or name it with --main") from None
-    held = set(git(repo, "rev-list", "HEAD").splitlines())
+    held = set(git(repo, "rev-list", head, "--").splitlines())
     base = next((commit for commit in line if commit in held), None)
     if base is None:
-        raise VersionError(f"HEAD shares no commit with {main}")
+        raise VersionError(f"{head} shares no commit with {main}")
+    return base
+
+
+def test_build(repo, main):
+    """Return None for a commit of main, else (base commit, what the build carries on top of it)."""
+    base = fork_point(repo, main)
     if base == git(repo, "rev-parse", "HEAD"):
         return None
     carried, others = [], 0

@@ -277,10 +277,13 @@ jobs:
         shell: bash
         env:
           OKP_MACOS_BUILD_NUMBER: ${{ github.run_number }}
-          # The bridge brings Forgejo's main along; the mirror's own main can be days behind.
-          OKP_MACOS_MAIN_REF: ${{ github.event_name == 'push' && 'origin/mac-ci-base' || 'origin/main' }}
         run: |
           set -Eeuo pipefail
+          # The bridge names the commit of Forgejo's main this one stands on in its branch;
+          # the mirror's own main can be days behind.
+          if [[ "$GITHUB_REF_NAME" =~ ^mac-ci/.*-from-([0-9a-f]{40})$ ]]; then
+            export OKP_MACOS_MAIN_REF="${BASH_REMATCH[1]}"
+          fi
           bash scripts/build-macos-preview.sh
 
       - name: Check bundled libraries, rpaths and signature
