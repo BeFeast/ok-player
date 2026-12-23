@@ -3,7 +3,10 @@ set -Eeuo pipefail
 # Build with the existing Apple SDK and a caller-supplied app-local runtime.
 #
 # Optional inputs:
-#   OKP_MACOS_BUILD_NUMBER  CI run number, the second part of CFBundleVersion (default 0)
+#   OKP_MACOS_BUILD_NUMBER  CI run number, the second part of CFBundleVersion (default 0);
+#                           a test build adds 1000000 to it
+#   OKP_MACOS_MAIN_REF      the main a commit must be on not to be marked as a test build
+#                           (default origin/main; fetch it first)
 #   OKP_CODESIGN_IDENTITY, OKP_CODESIGN_KEYCHAIN
 #                           the identity scripts/macos-signing-identity.sh import chose;
 #                           without them the app is signed ad hoc
@@ -93,7 +96,7 @@ relocate "$app/Contents/MacOS/ok-player"
 cp "$frameworks/"*.dylib "$app/Contents/Frameworks/"
 
 python3 "$root/scripts/generate-macos-info-plist.py" "$package/Info.plist" "$app/Contents/Info.plist" \
-  --repo "$root" --build-number "${OKP_MACOS_BUILD_NUMBER:-0}" \
+  --repo "$root" --build-number "${OKP_MACOS_BUILD_NUMBER:-0}" --main "${OKP_MACOS_MAIN_REF:-origin/main}" \
   --document-types "$work/document-types.plist" | tee "$output/version.txt"
 plutil -insert OKPPackageKind -string "ZIP preview" "$app/Contents/Info.plist"
 plutil -insert OKPUpdateSigningMode -string "$signing_mode" "$app/Contents/Info.plist"
