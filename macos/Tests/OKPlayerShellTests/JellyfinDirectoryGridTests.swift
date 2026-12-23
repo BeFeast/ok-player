@@ -124,8 +124,15 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         library.selection = nil
         XCTAssertTrue(library.directory === page)
 
-        page.anchor = "clip17"
+        // Back builds the list anew with its position already set, as in the app.
+        // SwiftUI may ignore a position written into a list that is on screen.
+        try XCTUnwrap(controls["entry:clip3"]?.activate)()
         render()
+        XCTAssertEqual(library.directory?.node.id, "clip3")
+        page.anchor = "clip17"
+        library.backToParent()
+        render()
+        XCTAssertTrue(library.directory === page)
         let before = try XCTUnwrap(controls["directory.art:clip17"]?.frame)
         XCTAssertTrue(host.bounds.intersects(before))
         page.filter = "Nested"

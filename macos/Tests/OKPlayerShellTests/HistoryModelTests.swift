@@ -166,13 +166,15 @@ final class HistoryModelTests: XCTestCase {
 
     @MainActor
     private func mountedShelf(width: CGFloat, height: CGFloat, count: Int,
-                              studio: ColorScheme? = nil, azure: Bool = false) throws -> ([HistoryEntry], [String: HistoryControl]) {
+                              studio: ColorScheme? = nil, azure: Bool = false,
+                              title: String = "A live concert recording with a long title that wraps across lines",
+                              inspect: (NSView) throws -> Void = { _ in }) throws -> ([HistoryEntry], [String: HistoryControl]) {
         _ = NSApplication.shared
         let sample = try HistoryFixtures.localEntry()
         let entries = (0..<count).map { index in
             var entry = sample
             entry.source.location = "Clip \(index).mkv"
-            entry.title = index == 0 ? "A live concert recording with a long title that wraps across lines" : "Encore"
+            entry.title = index == 0 ? title : "Encore"
             entry.karaoke = index == 0
             return entry
         }
@@ -207,6 +209,7 @@ final class HistoryModelTests: XCTestCase {
             window.displayIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         } while (controls["drop-target"] == nil || entries.contains { controls[$0.id] == nil }) && Date() < deadline
+        try inspect(host)
         return (entries, controls)
     }
 
@@ -278,6 +281,39 @@ final class HistoryModelTests: XCTestCase {
                 XCTAssertTrue(viewport.contains(point))
                 XCTAssertGreaterThan(point.y, poster.maxY)
                 XCTAssertLessThan(min(point.x - viewport.minX, viewport.maxX - point.x), 16)
+            }
+        }
+    }
+
+    /// The artwork runs behind the top row (card 31). A press on the row must
+    /// not reach it, and below the row a drag moves the window.
+    @MainActor
+    func testHomeArtworkDragsTheWindowBelowTheTopRowAndKeepsItsTextClearOfIt() throws {
+        func areas(_ view: NSView) -> [WindowDragArea.Surface] {
+            (view as? WindowDragArea.Surface).map { [$0] } ?? view.subviews.flatMap(areas)
+        }
+        for scheme in [ColorScheme.light, .dark] {
+            for width: CGFloat in [440, 700, 1000, 1197] {
+                for title in ["Test clip long", "A live concert recording with a long title that wraps across lines"] {
+                    var artwork = CGRect.zero
+                    let (_, controls) = try mountedShelf(width: width, height: 673, count: 3, studio: scheme,
+                                                         azure: true, title: title) { host in
+                        let found = areas(host)
+                        XCTAssertEqual(found.count, 1)
+                        let area = try XCTUnwrap(found.first)
+                        artwork = area.convert(area.bounds, to: host)
+                        let opens = opened.count
+                        area.click()
+                        XCTAssertEqual(opened.count, opens + 1)
+                    }
+                    let place = "\(title), \(scheme), \(width)"
+                    let poster = try XCTUnwrap(controls["featured-preview"]?.frame)
+                    XCTAssertEqual(poster.minY, 0, accuracy: 1, place)
+                    XCTAssertEqual(artwork.minY, BrowserToolbar.height, accuracy: 1, place)
+                    XCTAssertEqual(artwork.maxY, poster.maxY, accuracy: 1, place)
+                    let heading = try XCTUnwrap(controls["shelf-heading"]?.frame)
+                    XCTAssertGreaterThanOrEqual(heading.minY, BrowserToolbar.height, place)
+                }
             }
         }
     }

@@ -99,7 +99,7 @@ final class BrowserShortcutTests: XCTestCase {
     }
 
     @MainActor
-    func testMountedHomeFitsThreeShortcutsOrTheReturnActionAndAlwaysReachesLibraries() throws {
+    func testMountedHomeFitsTheDestinationsAndTheReturnAction() throws {
         _ = NSApplication.shared
         roots = try [folder("films", "A very long server name for a movie collection", "movies"),
                      folder("records", "Studio recordings and live performances", "music"),
@@ -111,7 +111,7 @@ final class BrowserShortcutTests: XCTestCase {
             .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 }
         let host = NSHostingView(rootView: bar)
         host.sizingOptions = []
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 40),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: BrowserToolbar.height),
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
@@ -126,7 +126,7 @@ final class BrowserShortcutTests: XCTestCase {
         }
         func check(_ ids: [String]) throws {
             settle()
-            let frames = try (["source"] + ids + ["actions"]).map { id in
+            let frames = try (ids + ["actions"]).map { id in
                 try XCTUnwrap(controls["browser." + id]?.frame, id)
             }
             for frame in frames {
@@ -136,18 +136,18 @@ final class BrowserShortcutTests: XCTestCase {
             for (left, right) in zip(frames, frames.dropFirst()) {
                 XCTAssertLessThanOrEqual(left.maxX, right.minX)
             }
-            XCTAssertNotNil(controls["browser.libraries"]?.activate)
         }
         chrome.playing = true
         chrome.videoTitle = "A movie with a long title to resume at the same position"
+        let tabs = ["home", "movies", "music", "photos", "history", "library"]
         for width: CGFloat in [440, 700, 1280] {
-            window.setContentSize(CGSize(width: width, height: 40))
+            window.setContentSize(CGSize(width: width, height: BrowserToolbar.height))
+            let places = width < BrowserToolbar.tabsWidth ? ["source"] : tabs
             library.musicSession.canReturn = false
-            try check(["movies", "music", "photos"])
+            try check(places)
             XCTAssertNil(controls["browser.return"])
             library.musicSession.canReturn = true
-            try check(["return"])
-            for kind in ["movies", "music", "photos"] { XCTAssertNil(controls["browser." + kind]) }
+            try check(places + ["return"])
         }
         library.musicSession.canReturn = false
         settle()
@@ -156,8 +156,139 @@ final class BrowserShortcutTests: XCTestCase {
         XCTAssertEqual(chrome.destination, .jellyfin)
         chrome.navigate(to: .home)
         settle()
-        try XCTUnwrap(controls["browser.libraries"]?.activate)()
+        try XCTUnwrap(controls["browser.library"]?.activate)()
         XCTAssertEqual(chrome.destination, .jellyfin)
         XCTAssertNil(library.directory)
+    }
+
+    @MainActor
+    private func mount(_ chrome: BrowserChrome, _ body: (NSWindow, NSView, () -> Void, () -> [String: HistoryControl]) throws -> Void) rethrows {
+        _ = NSApplication.shared
+        var controls: [String: HistoryControl] = [:]
+        let host = NSHostingView(rootView: BrowserToolbar(model: chrome)
+            .coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: BrowserToolbar.height),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        try body(window, host, {
+            let deadline = Date().addingTimeInterval(0.12)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while Date() < deadline
+        }, { controls })
+    }
+
+    private func sourceMenu(in view: NSView) -> BrowserSourceButton? {
+        (view as? BrowserSourceButton) ?? view.subviews.lazy.compactMap { self.sourceMenu(in: $0) }.first
+    }
+
+    private func threeCollections() throws -> [JellyfinNode] {
+        try [folder("films", "Movies", "movies"), folder("records", "Music", "music"), folder("photos", "Photos", "photos")]
+    }
+
+    @MainActor
+    func testTheRowNeverRunsUnderTheWindowButtonsOrPastTheEdge() throws {
+        roots = try threeCollections()
+        let chrome = connect()
+        chrome.playing = true
+        chrome.videoTitle = "A song with a long title to resume at the same position"
+        try mount(chrome) { window, host, settle, controls in
+            for (section, source) in [(PlayerSection?.some(.home), BrowserDestination.jellyfin), (.library, .local),
+                                      (.library, .playlists), (nil, .jellyfin)] {
+                chrome.selected = section
+                chrome.librarySource = source
+                for (returns, pinned, isPrivate) in [(false, false, false), (true, false, false), (true, true, true)] {
+                    library.musicSession.canReturn = returns
+                    chrome.pinned = pinned
+                    chrome.isPrivate = isPrivate
+                    for width: CGFloat in [440, 700, 860, 980, 1080, 1100, 1140, 1197, 1280] {
+                        window.setContentSize(CGSize(width: width, height: BrowserToolbar.height))
+                        settle()
+                        let place = "\(section?.rawValue ?? "Video") \(source) \(returns) \(pinned) \(isPrivate) \(width)"
+                        let shown = controls().filter { !["browser.search", "browser.menu"].contains($0.key) }
+                        XCTAssertNotNil(shown["browser.actions"], place)
+                        XCTAssertEqual(shown["browser.return"] != nil, returns, place)
+                        XCTAssertEqual(shown["browser.pin"] != nil, pinned, place)
+                        let frames = shown.values.map(\.frame).sorted { $0.minX < $1.minX }
+                        XCTAssertGreaterThanOrEqual(try XCTUnwrap(frames.first).minX, 84, place)
+                        XCTAssertLessThanOrEqual(try XCTUnwrap(frames.last).maxX, width, place)
+                        for (left, right) in zip(frames, frames.dropFirst()) {
+                            XCTAssertLessThanOrEqual(left.maxX, right.minX + 0.5, place)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testTheNarrowMenuOpensEachCollectionAndReadsWhiteOverVideo() throws {
+        roots = try threeCollections()
+        let chrome = connect()
+        try mount(chrome) { window, host, settle, _ in
+            window.appearance = NSAppearance(named: .aqua)
+            for width: CGFloat in [440, 700] {
+                window.setContentSize(CGSize(width: width, height: BrowserToolbar.height))
+                for root in roots {
+                    chrome.navigate(to: .home)
+                    settle()
+                    let menu = try XCTUnwrap(sourceMenu(in: host)?.menu)
+                    let item = try XCTUnwrap(menu.item(withTitle: root.title))
+                    menu.performActionForItem(at: menu.index(of: item))
+                    XCTAssertTrue(library.directory?.node === root)
+                }
+                chrome.selected = nil
+                settle()
+                let button = try XCTUnwrap(sourceMenu(in: host))
+                let bitmap = try XCTUnwrap(button.bitmapImageRepForCachingDisplay(in: button.bounds))
+                button.cacheDisplay(in: button.bounds, to: bitmap)
+                var ink = 0, dark = 0
+                for x in 0..<bitmap.pixelsWide {
+                    for y in 0..<bitmap.pixelsHigh {
+                        guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.alphaComponent > 0.6 else { continue }
+                        ink += 1
+                        if color.brightnessComponent < 0.6 { dark += 1 }
+                    }
+                }
+                XCTAssertGreaterThan(ink, 40)
+                XCTAssertLessThan(Double(dark), Double(ink) * 0.1)
+            }
+        }
+    }
+
+    @MainActor
+    func testAPrivateSessionStillReachesJellyfinFromTheLibrary() throws {
+        roots = try threeCollections()
+        let chrome = connect()
+        chrome.isPrivate = true
+        chrome.openLibrarySection()
+        XCTAssertEqual(chrome.destination, .jellyfin)
+        chrome.navigate(to: .local)
+        try mount(chrome) { window, _, settle, controls in
+            window.setContentSize(CGSize(width: 1280, height: BrowserToolbar.height))
+            settle()
+            try XCTUnwrap(controls()["browser.source.Jellyfin"]?.activate)()
+        }
+        XCTAssertEqual(chrome.destination, .jellyfin)
+    }
+
+    @MainActor
+    func testFullscreenHidesThePinItCannotUse() throws {
+        let chrome = BrowserChrome()
+        chrome.pinned = true
+        try mount(chrome) { window, _, settle, controls in
+            window.setContentSize(CGSize(width: 1280, height: BrowserToolbar.height))
+            settle()
+            XCTAssertNotNil(controls()["browser.pin"])
+            chrome.fullscreen = true
+            settle()
+            XCTAssertNil(controls()["browser.pin"])
+        }
     }
 }

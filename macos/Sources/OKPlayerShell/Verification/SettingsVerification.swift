@@ -143,15 +143,13 @@ extension VerifyRun {
         try await wait("Space reaches the native player responder after Settings") {
             self.snapshot.status == .paused
         }
-        // Player III gives the OSC its own themed surface. Only the ink drawn
-        // directly over the movie (such as the pin) must stay in the video palette.
+        // Player III gives the OSC its own themed surface.
         guard let chrome = app.windowBehaviour else { throw VerifyError("Player chrome disappeared") }
         let player: NSAppearance.Name = options.appearance == "light" ? .aqua : .darkAqua
         let panel = app.osc.panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
-        let pin = chrome.isPinned ? PaletteRole.link.overVideo : PaletteRole.onAccent.overVideo
         checkSettings(settingsAppearance(app.window) == player && settingsAppearance(settings) == player
                       && panel == (Riviera.enabled ? player : .darkAqua)
-                      && chrome.titleChrome.overVideo && chrome.pinButton.contentTintColor == pin,
+                      && chrome.titleChrome.overVideo,
                       "fixed_over_video_appearance")
     }
 

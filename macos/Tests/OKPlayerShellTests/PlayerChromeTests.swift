@@ -4,19 +4,16 @@ import XCTest
 
 final class PlayerChromeTests: XCTestCase {
     func testVideoNavigationContrastOverBlackAndWhiteFrames() throws {
-        // Bound the sRGB composite even if the blur contributes no contrast.
+        // White controls sit on one dark scrim in either appearance.
         func linear(_ value: Double) -> Double {
             value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
         }
-        for dark in [false, true] {
-            let tint = try XCTUnwrap(VideoNavigation.controlTint(dark: dark).usingColorSpace(.sRGB))
-            let alpha = Double(tint.alphaComponent)
-            XCTAssertLessThan(alpha, 1)
-            let ink = dark ? 1.0 : 0.0
-            for frame in [0.0, 1.0] {
-                let background = linear(Double(tint.redComponent) * alpha + frame * (1 - alpha))
-                XCTAssertGreaterThanOrEqual((max(ink, background) + 0.05) / (min(ink, background) + 0.05), 4.5)
-            }
+        let scrim = try XCTUnwrap(VideoNavigation.scrim.usingColorSpace(.sRGB))
+        let alpha = Double(scrim.alphaComponent)
+        XCTAssertLessThan(alpha, 1)
+        for frame in [0.0, 1.0] {
+            let background = linear(Double(scrim.redComponent) * alpha + frame * (1 - alpha))
+            XCTAssertGreaterThanOrEqual(1.05 / (background + 0.05), 4.5)
         }
     }
 
