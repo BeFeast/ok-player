@@ -19,7 +19,11 @@ public sealed partial class MediaInfoCard : UserControl
     public MediaInfoCard()
     {
         InitializeComponent();
-        DataContextChanged += (_, _) => UpdateTabs();
+        DataContextChanged += (_, _) =>
+        {
+            UpdateTabs();
+            VideoDetails.Show(Vm?.VideoDetails);
+        };
         UpdateTabs();
     }
 

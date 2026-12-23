@@ -24,7 +24,7 @@ public sealed partial class PlayerView
     {
         // Claim a generation: anything the user opens while the scan runs wins over it. (_openGeneration is
         // UI-thread-only and bumped by OpenMedia/CloseFile; the continuations resume on the UI thread.)
-        int gen = ++_openGeneration;
+        int gen = _opens.NextGeneration();
         var cancel = new CancellationTokenSource();
         Task<FolderScanResult?> scan = _folderDrop.ScanAsync(paths, cancel.Token);
         for (int waits = 1; await Task.WhenAny(scan, Task.Delay(250)) != scan; waits++)
