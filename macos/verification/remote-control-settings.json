@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "remote-control-settings",
+  "fixture": "01-h264-1080p24-tone.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "remote_control_open"},
+    {"action": "remote_control_enable"},
+    {"action": "remote_control_pair"},
+    {"action": "capture", "name": "remote-control-paired", "expect": "remote_control"},
+    {"action": "remote_control_remove"}
+  ]
+}
