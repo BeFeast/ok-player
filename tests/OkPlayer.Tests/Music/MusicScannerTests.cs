@@ -70,12 +70,11 @@ public sealed class MusicScannerTests : MusicFiles
         Assert.Single(shallow.Scan([At("a/x"), At("a")]).Tracks);
     }
 
-    [Fact]
+    [FolderLinkFact]
     public void A_link_back_up_does_not_repeat_the_songs()
     {
         Write("a/x/1.mp3");
-        if (!Link(At("a/x/back"), At("a")))
-            return; // this account may not make links
+        Assert.True(Link(At("a/x/back"), At("a")));
         Assert.True(Directory.Exists(At("a/x/back/x")));
         MusicScan scan = Scan(At("a"));
         Directory.Delete(At("a/x/back")); // the link alone: deleting a tree with a junction in it takes more rights
@@ -84,7 +83,7 @@ public sealed class MusicScannerTests : MusicFiles
     }
 
     /// <summary>A junction on Windows, which needs no rights, and a symbolic link elsewhere.</summary>
-    private static bool Link(string link, string target)
+    internal static bool Link(string link, string target)
     {
         if (!OperatingSystem.IsWindows())
             return Directory.CreateSymbolicLink(link, target).Exists;
@@ -206,5 +205,50 @@ public sealed class MusicScannerTests : MusicFiles
         using var cancel = new CancellationTokenSource();
         Assert.ThrowsAny<OperationCanceledException>(() =>
             new MusicScanner().Scan([At("a")], found: _ => cancel.Cancel(), cancel: cancel.Token));
+    }
+
+    [WindowsFact]
+    public void Whether_a_file_is_on_this_computer_reaches_its_song()
+    {
+        string cloud = Write("a/1.flac", Flac("TITLE=Cloud"));
+        Write("a/2.flac", Flac("TITLE=Here"));
+        MusicScan before = Scan(At("a"));
+        Assert.All(new MusicLibrary(before.Tracks).Songs, song => Assert.True(song.OnThisComputer));
+        File.SetAttributes(cloud, FileAttributes.Offline);
+        // Its tags are known from before; that does not make it a local file.
+        MusicScan now = new MusicScanner().Scan([At("a")], before);
+        Assert.Equal([("Cloud", false), ("Here", true)], new MusicLibrary(now.Tracks).Songs.Select(song => (song.Title, song.OnThisComputer)));
+    }
+
+    [WindowsFact]
+    public void A_picture_that_is_only_in_the_cloud_is_told_from_one_that_is_here()
+    {
+        string cloud = Write("a/cover.jpg"), here = Write("a/folder.jpg");
+        File.SetAttributes(cloud, FileAttributes.Offline);
+        Assert.Equal([("cover.jpg", false), ("folder.jpg", true)], new DirectoryInfo(At("a")).EnumerateFiles().OrderBy(file => file.Name)
+            .Select(file => (file.Name, MusicScanner.IsOnThisComputer(file))));
+        Assert.False(MusicScanner.IsOnThisComputer(cloud));
+        Assert.True(MusicScanner.IsOnThisComputer(here));
+        Assert.False(MusicScanner.IsOnThisComputer(At("a/gone.jpg")));
+        File.SetAttributes(cloud, FileAttributes.Normal);
+    }
+}
+
+/// <summary>A fact about links to folders; skipped where this account may not make them.</summary>
+public sealed class FolderLinkFactAttribute : FactAttribute
+{
+    public FolderLinkFactAttribute()
+    {
+        string folder = Directory.CreateTempSubdirectory("okplayer-link-").FullName;
+        string link = Path.Combine(folder, "link");
+        try
+        {
+            if (!MusicScannerTests.Link(link, Directory.CreateDirectory(Path.Combine(folder, "target")).FullName))
+                Skip = "Links to folders are not allowed here";
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Skip = "Links to folders are not allowed here"; }
+        if (Directory.Exists(link))
+            Directory.Delete(link); // the link alone
+        Directory.Delete(folder, recursive: true);
     }
 }

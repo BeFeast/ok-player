@@ -206,6 +206,21 @@ public sealed class MusicLibraryTests : MusicFiles
         Assert.Equal(At("m/A/b.flac"), playlist.PeekNext);
     }
 
+    [Theory]
+    [InlineData("book.m4b", false)]
+    [InlineData("BOOK.M4B", false)]
+    [InlineData("song.m4a", true)]
+    [InlineData("song.mp3", true)]
+    [InlineData("song.flac", true)]
+    public void An_audiobook_goes_on_from_its_place_and_a_song_starts_over(string name, bool fromStart)
+    {
+        Write("m/A/0.flac");
+        Write($"m/A/{name}");
+        var songs = Library(At("m")).Songs;
+        MusicQueue queue = MusicQueue.From(songs, songs.Single(song => song.Path == At($"m/A/{name}")))!;
+        Assert.Equal(fromStart, queue.FromStart); // the chosen one decides, not the first of the list
+    }
+
     [Fact]
     public void Nothing_to_play_is_no_queue()
     {

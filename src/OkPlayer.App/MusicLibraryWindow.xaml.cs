@@ -2,12 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core.Music;
@@ -21,7 +21,7 @@ public sealed partial class MusicLibraryWindow : Window
 {
     private readonly MusicCatalog _music;
     private readonly DispatcherQueueTimer _progress, _typing;
-    private readonly SemaphoreSlim _coverGate = new(3); // covers read at the same time
+    private readonly AlbumCovers<ImageSource> _covers;
     private IReadOnlyList<MusicSong> _songs = []; // as listed on the right: this is what Play queues
     private MusicLibrary? _shown;
     private bool _filling, _closed;
@@ -32,6 +32,8 @@ public sealed partial class MusicLibraryWindow : Window
     public MusicLibraryWindow(MusicCatalog music)
     {
         _music = music;
+        _covers = new AlbumCovers<ImageSource>(CoverArtService.GetLocalSidecarAsync, CoverArtService.GetEmbeddedAsync,
+            path => PosterImage.Load(path, 224), () => _music.Folders.ReadOnly);
         InitializeComponent();
         Title = "Music";
         ExtendsContentIntoTitleBar = true;
@@ -54,6 +56,7 @@ public sealed partial class MusicLibraryWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            _covers.Close();
             _progress.Stop();
             _typing.Stop();
             App.Settings.Changed -= ApplyTheme;
@@ -121,7 +124,10 @@ public sealed partial class MusicLibraryWindow : Window
         MusicView view = CurrentView;
         string? chosen = (GroupList.SelectedItem as MusicGroupRow)?.Group.Id;
         string glyph = view switch { MusicView.Artists => "\uE77B", MusicView.Folders => "\uE8B7", _ => "\uE93C" };
-        var rows = _shown.Groups(view, SearchBox.Text).Select(group => new MusicGroupRow(group, glyph)).ToList();
+        var rows = _shown.Groups(view, SearchBox.Text).Select(group => new MusicGroupRow(group, glyph)
+        {
+            Cover = view == MusicView.Albums ? _covers.Known(group) : null,
+        }).ToList();
         _filling = true;
         GroupList.ItemsSource = rows;
         GroupList.SelectedItem = rows.Find(row => row.Group.Id == chosen);
@@ -191,35 +197,26 @@ public sealed partial class MusicLibraryWindow : Window
             return;
         row.CoverAsked = true;
         // Only a picture beside the songs: taking one out of a file needs an engine, too much for every row.
-        await _coverGate.WaitAsync();
-        try
-        {
-            if (!_closed && await CoverArtService.GetSidecarAsync(row.Group.Songs[0].Path) is { } path && !_closed)
-                SetCover(row, path);
-        }
+        try { SetCover(row, await _covers.BesideAsync(row.Group)); }
         catch (Exception ex) { Log.Exception("music cover", ex); }
-        finally { _coverGate.Release(); }
     }
 
     /// <summary>The cover of the open album, also from inside its first file. That one is cached on disk, so not in a
     /// private session.</summary>
     private async Task LoadLargeCoverAsync(MusicGroupRow row)
     {
-        try
-        {
-            string first = row.Group.Songs[0].Path;
-            string? path = _music.Folders.ReadOnly
-                ? await CoverArtService.GetSidecarAsync(first)
-                : await CoverArtService.GetAsync(first);
-            if (path is not null && !_closed)
-                SetCover(row, path);
-        }
+        try { SetCover(row, await _covers.OpenAsync(row.Group, () => IsOpen(row.Group))); }
         catch (Exception ex) { Log.Exception("music cover", ex); }
     }
 
-    private void SetCover(MusicGroupRow row, string path)
+    private bool IsOpen(MusicGroup album) =>
+        !_closed && CurrentView == MusicView.Albums && (GroupList.SelectedItem as MusicGroupRow)?.Group.Id == album.Id;
+
+    private void SetCover(MusicGroupRow row, ImageSource? cover)
     {
-        row.Cover ??= PosterImage.Load(path, 224);
+        if (cover is null || _closed)
+            return;
+        row.Cover ??= cover;
         if (ReferenceEquals(GroupList.SelectedItem, row))
             CoverImage.Source = row.Cover;
     }

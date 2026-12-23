@@ -67,7 +67,7 @@ public sealed partial class PlayerView
             _musicWindow?.Notify("This song cannot be opened. Its folder may be away, or the file was moved.");
             return;
         }
-        OpenMedia(queue.First, fromStart: true);
+        OpenMedia(queue.First, fromStart: queue.FromStart);
         if (_currentPath != queue.First)
             return; // it did not open, and the user has been told
         // In place of the list of the file's folder that OpenMedia made. An album has an order, so it is not shuffled.

@@ -16,6 +16,9 @@ public sealed record MusicTrack(string Path, string Root)
     public long Size { get; init; }
     public DateTime ModifiedUtc { get; init; }
 
+    /// <summary>False for a file that is only in the cloud: reading it would download it.</summary>
+    public bool OnThisComputer { get; init; } = true;
+
     public string Folder => System.IO.Path.GetDirectoryName(Path) ?? Root;
 }
 
@@ -37,6 +40,18 @@ public sealed class MusicScanner
 
     // OneDrive and similar: reading the content would download the file.
     private const FileAttributes NotOnThisComputer = FileAttributes.Offline | (FileAttributes)0x00400000 | (FileAttributes)0x00040000;
+
+    private static bool IsOnThisComputer(FileAttributes attributes) => (attributes & NotOnThisComputer) == 0;
+
+    /// <summary>Whether a listed file can be read without downloading it.</summary>
+    public static bool IsOnThisComputer(FileSystemInfo file) => IsOnThisComputer(file.Attributes);
+
+    /// <summary>Whether a file can be read now without downloading it. False when it is gone.</summary>
+    public static bool IsOnThisComputer(string path)
+    {
+        try { return IsOnThisComputer(File.GetAttributes(path)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
 
     internal int MaxDepth { get; init; } = DefaultMaxDepth;
 
@@ -118,11 +133,11 @@ public sealed class MusicScanner
             long size = 0;
             DateTime modified = default;
             bool local = true;
-            try { (size, modified, local) = (file.Length, file.LastWriteTimeUtc, (file.Attributes & NotOnThisComputer) == 0); }
+            try { (size, modified, local) = (file.Length, file.LastWriteTimeUtc, IsOnThisComputer(file)); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* gone or locked: its name is enough */ }
             files[file.FullName] = new MusicTrack(file.FullName, root)
             {
-                Size = size, ModifiedUtc = modified, Tags = local ? MusicTags.None : MusicTags.NotRead,
+                Size = size, ModifiedUtc = modified, OnThisComputer = local, Tags = local ? MusicTags.None : MusicTags.NotRead,
             };
             found?.Invoke(files.Count);
         }

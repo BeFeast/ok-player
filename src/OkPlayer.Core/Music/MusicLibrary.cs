@@ -16,6 +16,12 @@ public sealed record MusicSong(
 {
     private readonly string _search = string.Join('\n', Title, Artist, Album, AlbumArtist, Folder, System.IO.Path.GetFileName(Path));
 
+    /// <summary>False for a file that is only in the cloud: reading it would download it.</summary>
+    public bool OnThisComputer { get; init; } = true;
+
+    internal long Size { get; init; }
+    internal DateTime ModifiedUtc { get; init; }
+
     internal bool Matches(string[] words) =>
         Array.TrueForAll(words, word => _search.Contains(word, StringComparison.OrdinalIgnoreCase));
 }
@@ -39,6 +45,10 @@ public sealed record MusicGroup(string Id, string Title, string Detail, IReadOnl
 public sealed record MusicQueue(IReadOnlyList<string> Paths, int Start)
 {
     public string First => Paths[Start];
+
+    /// <summary>A song starts at its beginning, as in the other players. An audiobook goes on from its saved place,
+    /// which playing from the beginning would overwrite.</summary>
+    public bool FromStart => !MediaFormats.IsAudiobook(First);
 
     /// <summary>The songs as listed, from <paramref name="start"/> or from the top. Songs before the chosen one stay
     /// in the queue, so Previous reaches them. Null when there is nothing to play or the chosen one is not listed.</summary>
@@ -164,7 +174,10 @@ public sealed class MusicLibrary
                 var (number, name) = ParseFileName(Path.GetFileNameWithoutExtension(track.Path));
                 return new MusicSong(track.Path, track.Tags.Title ?? name, track.Tags.Artist ?? artist, title, artist,
                     ShownFolder(track), track.Tags.Number ?? number, track.Tags.Disc ?? DiscOf(track) ?? 1,
-                    track.Tags.Year ?? year, track.Tags.Duration);
+                    track.Tags.Year ?? year, track.Tags.Duration)
+                {
+                    OnThisComputer = track.OnThisComputer, Size = track.Size, ModifiedUtc = track.ModifiedUtc,
+                };
             })
             .OrderBy(song => song.Disc)
             .ThenBy(song => song.Number ?? int.MaxValue)
