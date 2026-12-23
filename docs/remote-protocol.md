@@ -11,7 +11,8 @@ time, and a client ignores the ones it does not know.
 ## Reach
 
 - The server is off until the user turns on **Remote control** in Settings. It
-  stops, and its advertisement is withdrawn, during a Private Session.
+  stops, and its advertisement is withdrawn, during a Private Session. To the
+  phone that looks the same as a closed player, on purpose.
 - It accepts connections only from loopback, private IPv4 ranges
   (10/8, 172.16/12, 192.168/16), link-local 169.254/16 and the shared range
   100.64/10 that overlay networks use. Any other peer is dropped without a
@@ -41,7 +42,7 @@ HTTP/1.1 with JSON bodies in UTF-8, one request per connection. Every body has a
 | Any `Origin` header (a web page is calling) | 403 `origin` |
 | `Host` is not an IP address, `localhost` or a `.local` name (DNS rebinding) | 403 `host` |
 | A POST without `Content-Type: application/json` | 415 `content_type` |
-| No valid `Authorization: Bearer <token>`, except on `info` and `pair` | 401 `unpaired` |
+| No valid `Authorization: Bearer <token>`, except on `info` and `pair…` | 401 `unpaired` |
 
 The phone sends `Host: okplayer.local` whatever address it dialled. There are no
 CORS headers and no GET changes anything.
@@ -52,7 +53,9 @@ it and copy a token. An overlay network encrypts its own part of the way.
 pairing.
 
 Errors: `{"error":{"code":"unpaired","message":"Pair this phone again."}}`. The
-message is one plain sentence that can be shown as it is.
+message is one plain sentence that can be shown as it is. Extra fields such as
+`attempts_left` and `retry_after` sit inside `error`. An id the player does not
+know, or no longer knows, gives 404 `not_found`.
 
 ## Pairing
 
@@ -64,10 +67,15 @@ message is one plain sentence that can be shown as it is.
 A wrong code gives 403 `wrong_code` with `attempts_left`. After five wrong codes
 or 60 seconds the pairing is gone: 410 `pairing_expired`. While another phone is
 pairing: 409 `pairing_busy`. Three pairings in a row that nobody confirmed lock
-pairing for 60 seconds: 429 `pairing_locked`.
+pairing for 60 seconds: 429 `pairing_locked` with `retry_after`.
+
+`POST /v1/pair/cancel` `{"pairing_id":"…"}` → 200 `{}`. The code leaves the
+player's screen and another phone can pair at once. A cancelled pairing still
+counts as one that nobody confirmed.
 
 The token is 256 random bits, one per phone. The player stores only its SHA-256
 with the phone's name, and the user can remove a phone in Settings.
+`POST /v1/unpair` with the token → 200 `{}` removes the calling phone.
 
 ## `GET /v1/info`
 
@@ -79,7 +87,8 @@ with the phone's name, and the user can remove a phone in Settings.
               {"host":"100.64.0.10","port":44650,"kind":"overlay"}]}
 ```
 
-`addresses` is present only for a paired phone. `id` is random, made once per
+Without a token, or with one the player does not know, the reply is still 200 with
+`"paired":false`. `addresses` is present only for a paired phone. `id` is random, made once per
 player profile.
 
 ## `GET /v1/state`
