@@ -68,6 +68,7 @@ public sealed class JellyfinBrowser : IDisposable
     {
         (_service, _canPlay) = (service, canPlay);
         _service.Changed += Restart;
+        _service.ViewingSaved += RefreshShelves;
         if (_service.User is not null)
             Restart();
     }
@@ -179,7 +180,11 @@ public sealed class JellyfinBrowser : IDisposable
     public const string PlaybackUnavailable =
         "OK Player can browse Jellyfin here but cannot play from it. Reinstalling OK Player may help.";
 
-    public void Dispose() => _service.Changed -= Restart;
+    public void Dispose()
+    {
+        _service.Changed -= Restart;
+        _service.ViewingSaved -= RefreshShelves;
+    }
 
     private static JellyfinPage NewHome() => new(JellyfinPageKind.Home, "Home");
 
@@ -212,7 +217,38 @@ public sealed class JellyfinBrowser : IDisposable
         Changed?.Invoke();
         var recent = (await _service.RecentAsync()).Select(JellyfinEntry.Of).ToArray();
         page.Sections = Shelves(("Libraries", _service.Libraries), ("Continue watching", resume), ("Recently added", recent));
+        Changed?.Invoke();
+        await ShowPlacesAsync(page);
     });
+
+    /// <summary>Put the places kept on this computer on the shelves, which so far say what the server knows.</summary>
+    private async Task ShowPlacesAsync(JellyfinPage page)
+    {
+        if (await _service.HomeAsync() is { } home)
+            page.Sections = Shelves(("Libraries", _service.Libraries),
+                ("Continue watching", [.. home.Continuing.Select(JellyfinEntry.Of)]),
+                ("Recently added", [.. home.Recent.Select(JellyfinEntry.Of)]));
+    }
+
+    /// <summary>A film was stopped. Home shows it at its new place, also when it is covered by another page.</summary>
+    private void RefreshShelves()
+    {
+        if (_pages[0] is { Loading: false } home)
+            Background = RefreshAsync(home);
+
+        async Task RefreshAsync(JellyfinPage page)
+        {
+            try
+            {
+                await ShowPlacesAsync(page);
+                Changed?.Invoke();
+            }
+            catch (Exception e) when (e is JellyfinException or OperationCanceledException)
+            {
+                // The shelves stay as they are.
+            }
+        }
+    }
 
     private static JellyfinSection[] Shelves(params (string Title, IReadOnlyList<JellyfinEntry> Entries)[] shelves) =>
         [.. shelves.Where(shelf => shelf.Entries.Count > 0).Select(shelf => new JellyfinSection(shelf.Title, shelf.Entries))];

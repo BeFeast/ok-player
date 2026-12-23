@@ -31,6 +31,18 @@ public sealed class JellyfinContractTests
         AssertJson("""{"action":"recent","browse":true}""", JellyfinRequests.Recent);
         AssertJson("""{"action":"credential"}""", JellyfinRequests.Credential);
         AssertJson("""{"action":"logout"}""", JellyfinRequests.Logout);
+        AssertJson("""
+            {"action":"visibility","show_adult":false,"private_libraries":[],"private_session":false,"libraries":true,
+             "viewing":{"directory":"/a","retention_days":30}}
+            """, JellyfinRequests.Visibility(privateSession: false, "/a", 30));
+        AssertJson("""{"action":"visibility","show_adult":false,"private_libraries":[],"private_session":true,"libraries":true}""",
+            JellyfinRequests.Visibility(privateSession: true, "/a", 30));
+        AssertJson("""{"action":"observe","stream":"s","position":1.5,"duration":10,"playing":true,"stopped":false,"finished":false}""",
+            JellyfinRequests.Observe("s", 1.5, 10, playing: true, stopped: false, finished: false));
+        AssertJson("""{"action":"consent","enabled":true}""", JellyfinRequests.Consent(true));
+        AssertJson("""{"action":"retainviewing","days":7}""", JellyfinRequests.RetainViewing(7));
+        AssertJson("""{"action":"history"}""", JellyfinRequests.History);
+        AssertJson("""{"action":"clearviewing"}""", JellyfinRequests.ClearViewing);
     }
 
     [Fact]

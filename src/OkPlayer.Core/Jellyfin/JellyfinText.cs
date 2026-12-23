@@ -3,6 +3,12 @@ namespace OkPlayer.Core.Jellyfin;
 /// <summary>Words for a row of a Jellyfin library.</summary>
 public static class JellyfinText
 {
+    /// <summary>The question before the server is told about viewing, as on macOS.</summary>
+    public const string SyncTitle = "Share playback progress with Jellyfin?";
+    public const string SyncDetail =
+        "When you stop watching, OK Player will send your position and watched status to this Jellyfin profile for " +
+        "verified single editions. Private sessions and short replays are excluded.";
+
     /// <summary>The line under the title: series and episode or year, length, and whether it was seen.</summary>
     public static string Detail(JellyfinEntry entry)
     {

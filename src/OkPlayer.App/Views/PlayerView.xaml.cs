@@ -209,6 +209,7 @@ public sealed partial class PlayerView : UserControl
         LyricsList.ItemsSource = _lyrics;
         // "Clear history" / retention prune can fire from the Settings window — refresh when it does.
         _history.Changed += OnHistoryChanged;
+        _history.Cleared += OnHistoryCleared;
         Vm.EndReached += OnEndReached; // auto-advance the folder playlist when a file plays out
         Vm.LoadFailed += OnLoadFailed; // tear down the loading spinner if an open fails (e.g. a dead URL)
         Vm.MetadataChanged += () =>
@@ -246,6 +247,7 @@ public sealed partial class PlayerView : UserControl
         _toastTimer.Stop();
         _loadWatchdog.Stop();
         _history.Changed -= OnHistoryChanged;
+        _history.Cleared -= OnHistoryCleared;
         App.Settings.Changed -= OnSettingsChanged;
         App.Updates.Changed -= OnUpdateStateChanged;
         Vm.PropertyChanged -= OnVmPropertyChanged;
@@ -254,6 +256,7 @@ public sealed partial class PlayerView : UserControl
         Vm.LoadFailed -= OnLoadFailed;
         try { SaveProgress(); }
         catch (Exception ex) { Log.Exception("player shutdown: save progress", ex); }
+        _jellyfin?.StopWatching(); // saved while the engine stops; CloseJellyfin waits for it
 
         Vm.Detach();
         Video.Dispose();
@@ -568,6 +571,7 @@ public sealed partial class PlayerView : UserControl
 
     private void OnLoadFailed()
     {
+        _jellyfin?.StopWatching(); // a film that breaks is not a film watched to the end
         _navigation.Closed();
         _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
         _loadWatchdog.Stop();
@@ -727,6 +731,7 @@ public sealed partial class PlayerView : UserControl
                 RevealChrome();     // paused: reveal now; "hide when paused" (Settings) lets the idle timer hide it
             else
                 ResetIdleTimer();   // playing: allow auto-hide
+            _jellyfin?.SetPlaying(!Vm.IsPaused);
         }
         else if (e.PropertyName == nameof(PlayerViewModel.CurrentChapterIndex))
         {
@@ -760,6 +765,8 @@ public sealed partial class PlayerView : UserControl
         else if (e.PropertyName == nameof(PlayerViewModel.Position))
         {
             UpdateLyricHighlight(); // advance the synced-lyrics highlight (no-op unless the overlay is open + timed)
+            if (Vm.HasMedia) // else it is the playhead of the previous file
+                _jellyfin?.Observe(Vm.Position, Vm.Duration, !Vm.IsPaused);
         }
         else if (e.PropertyName == nameof(PlayerViewModel.SubDelayMs))
         {
@@ -960,6 +967,7 @@ public sealed partial class PlayerView : UserControl
         RefreshHomeLead(); // Play or Resume depends on a setting
         if (Vm.IsPaused)
             RevealChrome();
+        _ = RunJellyfinAsync(jellyfin => jellyfin.RetentionChangedAsync());
     }
 
     private void ReloadShortcutBindings()
@@ -1484,6 +1492,7 @@ public sealed partial class PlayerView : UserControl
         }
         _opens.CancelLookup();
         SaveProgress();          // persist the outgoing file's position before we unload it
+        _jellyfin?.StopWatching();
         if (_panelOpen)
             TogglePanel();       // collapse the side panel — its chapters/bookmarks/up-next are now empty
         Vm.CloseFile();          // stop mpv + clear title/tracks/chapters; flips HasMedia → ApplyMediaPresence → Welcome
@@ -1938,6 +1947,7 @@ public sealed partial class PlayerView : UserControl
         _history.Private = PrivateModeToggle.IsChecked;
         if (_history.Private)
             _scribeWindow?.CancelSending();
+        _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
@@ -2911,6 +2921,7 @@ public sealed partial class PlayerView : UserControl
                 Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
+            _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
@@ -3464,6 +3475,7 @@ public sealed partial class PlayerView : UserControl
         // opening another file) loaded a fresh file at position 0 — that stale event must neither skip a file
         // nor mark anything watched. A real EOF leaves position at (≈) duration.
         bool atRealEof = Vm.Duration > 0 && Vm.Position >= Vm.Duration - 1.0;
+        _jellyfin?.ReachedEnd(); // it asks the same about its own film
         if (atRealEof)
         {
             _reachedEnd = true;

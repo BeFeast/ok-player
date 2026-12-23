@@ -14,6 +14,8 @@ internal static class JellyfinRequests
     public const string Logout = """{"action":"logout"}""";
     public const string Resume = """{"action":"resume","browse":true}""";
     public const string Recent = """{"action":"recent","browse":true}""";
+    public const string History = """{"action":"history"}""";
+    public const string ClearViewing = """{"action":"clearviewing"}""";
 
     public static string Login(string server, string username, string password) => new JsonObject
     {
@@ -26,11 +28,34 @@ internal static class JellyfinRequests
     }.ToJsonString();
 
     /// <summary>The content policy. The core browses a restored sign-in only after it, and lists the libraries.</summary>
-    public static string Visibility(bool privateSession) => new JsonObject
+    /// <param name="directory">Where the core keeps the viewing history, or null for none.</param>
+    /// <param name="retentionDays">0 keeps it forever.</param>
+    public static string Visibility(bool privateSession, string? directory = null, int retentionDays = 0)
     {
-        ["action"] = "visibility", ["show_adult"] = false, ["private_libraries"] = new JsonArray(),
-        ["private_session"] = privateSession, ["libraries"] = true,
-    }.ToJsonString();
+        var request = new JsonObject
+        {
+            ["action"] = "visibility", ["show_adult"] = false, ["private_libraries"] = new JsonArray(),
+            ["private_session"] = privateSession, ["libraries"] = true,
+        };
+        if (directory is not null && !privateSession)
+            request["viewing"] = new JsonObject { ["directory"] = directory, ["retention_days"] = retentionDays };
+        return request.ToJsonString();
+    }
+
+    /// <summary>What the player does with an open stream.</summary>
+    public static string Observe(string stream, double position, double duration, bool playing, bool stopped, bool finished) =>
+        new JsonObject
+        {
+            ["action"] = "observe", ["stream"] = stream, ["position"] = position, ["duration"] = duration,
+            ["playing"] = playing, ["stopped"] = stopped, ["finished"] = finished,
+        }.ToJsonString();
+
+    /// <summary>Whether the core may tell the server about viewing. The core keeps the answer for each account.</summary>
+    public static string Consent(bool enabled) =>
+        new JsonObject { ["action"] = "consent", ["enabled"] = enabled }.ToJsonString();
+
+    public static string RetainViewing(int days) =>
+        new JsonObject { ["action"] = "retainviewing", ["days"] = days }.ToJsonString();
 
     public static string Children(string root, string parent, long offset) => new JsonObject
     {
@@ -79,9 +104,25 @@ public sealed record JellyfinVersion(string Id, string Label);
 
 internal sealed record JellyfinUserReply(string User);
 
-internal sealed record JellyfinLibrariesReply(IReadOnlyList<JellyfinEntry> Libraries);
+/// <param name="Viewing">The core keeps a viewing history for this account.</param>
+/// <param name="Writable">It can be saved.</param>
+/// <param name="Sync">The viewer agreed to tell the server.</param>
+/// <param name="RevokePending">The viewer took that back, but it could not be saved.</param>
+internal sealed record JellyfinLibrariesReply(
+    IReadOnlyList<JellyfinEntry> Libraries, bool Viewing = false, bool Writable = false, bool Sync = false,
+    bool RevokePending = false);
 
 internal sealed record JellyfinItemsReply(IReadOnlyList<JellyfinVideo> Items);
+
+/// <summary>The shelves of the home page with the places kept on this computer.</summary>
+public sealed record JellyfinHome(IReadOnlyList<JellyfinVideo> Continuing, IReadOnlyList<JellyfinVideo> Recent);
+
+internal sealed record JellyfinHistoryReply(JellyfinHome Home);
+
+/// <param name="Reported">False when the server was not told, because the file or its place there changed.</param>
+internal sealed record JellyfinObserveReply(bool Saved = false, bool? Reported = null);
+
+internal sealed record JellyfinConsentReply(bool Sync = false, bool RevokePending = false);
 
 /// <param name="NextOffset">Where the next page starts, or null after the last one.</param>
 internal sealed record JellyfinChildrenReply(IReadOnlyList<JellyfinEntry> Entries, long? NextOffset = null);
@@ -93,8 +134,11 @@ internal sealed record JellyfinCredentialReply(string Server, string Credential)
     public override string ToString() => nameof(JellyfinCredentialReply);
 }
 
+/// <param name="ResumeAt">Where the viewer stopped in this very file, in seconds. The core sets it when it keeps a
+/// viewing history.</param>
 internal sealed record JellyfinPlayReply(
-    string? Stream = null, bool CanResume = false, IReadOnlyList<JellyfinVersion>? Versions = null)
+    string? Stream = null, bool CanResume = false, IReadOnlyList<JellyfinVersion>? Versions = null,
+    double? ResumeAt = null)
 {
     public override string ToString() => nameof(JellyfinPlayReply);
 }
@@ -122,5 +166,8 @@ public sealed record JellyfinSavedSession(string Server, string Credential)
 [JsonSerializable(typeof(JellyfinImagesReply))]
 [JsonSerializable(typeof(JellyfinCredentialReply))]
 [JsonSerializable(typeof(JellyfinPlayReply))]
+[JsonSerializable(typeof(JellyfinHistoryReply))]
+[JsonSerializable(typeof(JellyfinObserveReply))]
+[JsonSerializable(typeof(JellyfinConsentReply))]
 [JsonSerializable(typeof(JellyfinSavedSession))]
 internal sealed partial class JellyfinContract : JsonSerializerContext;
