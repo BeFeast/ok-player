@@ -37,6 +37,7 @@ $sharedGates = @(
   'Install the packaged application',
   'Assert the installed tree is complete',
   'Assert the bundled ffmpeg runs',
+  'Assert the bundled yt-dlp runs',
   'Arm crash-dump collection for the installed app',
   'Launch the installed application',
   "Collect the installed app's own diagnostics"

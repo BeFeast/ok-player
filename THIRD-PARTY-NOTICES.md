@@ -400,6 +400,16 @@ libraries. The optional `org.freedesktop.Platform.codecs-extra` extension can
 replace those runtime libraries with the expanded codec build; the extension is
 distributed and licensed independently by Freedesktop/Flathub.
 
+## yt-dlp
+
+- **Project:** yt-dlp — <https://github.com/yt-dlp/yt-dlp>
+- **Component bundled:** the official `yt-dlp.exe` release binary, in the Windows packages only. OK
+  Player runs it as a separate program to play YouTube links. The version is pinned in
+  `scripts/fetch-yt-dlp.ps1`.
+- **License:** yt-dlp itself is released under the Unlicense. The executable also contains a Python
+  runtime and GPLv3+ licensed code, so the combined work is GPL-3.0-or-later. The licences of its
+  components: <https://github.com/yt-dlp/yt-dlp/blob/master/THIRD_PARTY_LICENSES.txt>
+
 ## libass
 
 - **Project:** libass — <https://github.com/libass/libass>
@@ -537,4 +547,5 @@ OK Player's source is at <https://github.com/BeFeast/ok-player>. The correspondi
 bundled GPL components (mpv, FFmpeg) is available from the upstream projects linked above; mpv's
 Windows builds and their build scripts are published at <https://github.com/zhongfly/mpv-winbuild>
 and <https://sourceforge.net/projects/mpv-player-windows/>, and the standalone `ffmpeg.exe` build
-and its build scripts at <https://github.com/BtbN/FFmpeg-Builds>.
+and its build scripts at <https://github.com/BtbN/FFmpeg-Builds>. The source and build scripts of
+`yt-dlp.exe` are at <https://github.com/yt-dlp/yt-dlp>.

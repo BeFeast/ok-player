@@ -130,6 +130,14 @@
       <Link>ffmpeg.exe</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <!-- Bundle yt-dlp.exe next to the app (fetched into native/yt-dlp/ by scripts/fetch-yt-dlp.ps1, gitignored).
+         Used to play YouTube links. Conditional so a clone without the native binary still builds; the installer
+         scripts require it. -->
+    <Content Include="$(MSBuildThisFileDirectory)..\..\native\yt-dlp\yt-dlp.exe"
+             Condition="Exists('$(MSBuildThisFileDirectory)..\..\native\yt-dlp\yt-dlp.exe')">
+      <Link>yt-dlp.exe</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <!-- ship the icon next to the exe too so AppWindow.SetIcon can set the window/taskbar icon at runtime -->
     <Content Include="Assets\OkPlayer.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

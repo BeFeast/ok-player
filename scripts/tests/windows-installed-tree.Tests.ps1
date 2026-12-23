@@ -23,6 +23,7 @@ $plausibleSizes = @{
     'libmpv-2.dll'             = 4MB
     'okp_ffi.dll'              = 4MB
     'ffmpeg.exe'               = 4MB
+    'yt-dlp.exe'               = 4MB
     'LICENSE.txt'              = 32KB
     'LICENSE.LGPL-3.0.txt'     = 7KB
     'THIRD-PARTY-NOTICES.md'   = 4KB
@@ -32,6 +33,7 @@ $allFiles = @(
     'libmpv-2.dll',
     'okp_ffi.dll',
     'ffmpeg.exe',
+    'yt-dlp.exe',
     'LICENSE.txt',
     'LICENSE.LGPL-3.0.txt',
     'THIRD-PARTY-NOTICES.md'
@@ -125,6 +127,9 @@ try {
     Assert-Rejects -Label 'a tree without ffmpeg is rejected' `
         -Root (New-InstallRoot -Name 'no-ffmpeg' -Omit @('ffmpeg.exe')) `
         -Expected @('ffmpeg.exe', 'missing')
+    Assert-Rejects -Label 'a tree without yt-dlp is rejected' `
+        -Root (New-InstallRoot -Name 'no-yt-dlp' -Omit @('yt-dlp.exe')) `
+        -Expected @('yt-dlp.exe', 'missing')
     Assert-Rejects -Label 'a tree without the application is rejected' `
         -Root (New-InstallRoot -Name 'no-exe' -Omit @('OkPlayer.exe')) `
         -Expected @('OkPlayer.exe', 'missing')
@@ -157,6 +162,9 @@ try {
     Assert-Rejects -Label 'a zero-byte ffmpeg is rejected' `
         -Root (New-InstallRoot -Name 'empty-ffmpeg' -Truncate @{ 'ffmpeg.exe' = 0 }) `
         -Expected @('ffmpeg.exe', 'truncated')
+    Assert-Rejects -Label 'a zero-byte yt-dlp is rejected' `
+        -Root (New-InstallRoot -Name 'empty-yt-dlp' -Truncate @{ 'yt-dlp.exe' = 0 }) `
+        -Expected @('yt-dlp.exe', 'truncated')
     Assert-Rejects -Label 'a zero-byte application is rejected' `
         -Root (New-InstallRoot -Name 'empty-exe' -Truncate @{ 'OkPlayer.exe' = 0 }) `
         -Expected @('OkPlayer.exe', 'truncated')

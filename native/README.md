@@ -15,6 +15,8 @@ native/
 │  └─ okp_ffi.dll          # the shared Rust core, built from rust/crates/okp-ffi by scripts/build-windows-ffi.ps1
 ├─ ffmpeg/
 │  └─ ffmpeg.exe           # GPL win64 static build (~140 MB) — media processing (sync clips, cut/convert)
+├─ yt-dlp/
+│  └─ yt-dlp.exe           # pinned release (~23 MB) — resolves YouTube links
 └─ angle/                   # libEGL.dll, libGLESv2.dll, d3dcompiler_47.dll (provenance TBD — see render notes)
 ```
 
@@ -25,6 +27,8 @@ native/
 - **ffmpeg** — `ffmpeg-*-win64-gpl.zip` (static) from <https://github.com/BtbN/FFmpeg-Builds>. GPL build,
   matching OK Player's license. Bundled by `OkPlayer.App` next to the exe; used by `FfmpegRunner` for media
   processing. Only `ffmpeg.exe` is taken (not ffprobe/ffplay) — media inspection goes through libmpv.
+- **yt-dlp** — `yt-dlp.exe` from <https://github.com/yt-dlp/yt-dlp/releases>. The version and its SHA-256 are
+  pinned in `scripts/fetch-yt-dlp.ps1`, which refuses any other file. Bundled by `OkPlayer.App` next to the exe.
 - **ANGLE** — see the render pipeline notes; ANGLE ships with the Windows App SDK runtime and/or
   is supplied by the GL binding layer.
 

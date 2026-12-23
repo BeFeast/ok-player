@@ -32,7 +32,7 @@ Set-StrictMode -Version Latest
 # Relative paths that must exist under the installed root, with the reason each
 # one can silently go missing and the floor its size must clear. Observed sizes
 # on a real installed tree: OkPlayer.exe ~310 KB, libmpv-2.dll ~113 MB,
-# okp_ffi.dll ~5.7 MB, ffmpeg.exe ~138 MB.
+# okp_ffi.dll ~5.7 MB, ffmpeg.exe ~138 MB, yt-dlp.exe ~23 MB.
 $required = @(
     @{
         Path     = 'OkPlayer.exe'
@@ -55,6 +55,11 @@ $required = @(
         Reason   = 'media processing (subtitle auto-sync); fetch-natives.ps1 treats the ffmpeg download as best-effort, so a failed fetch ships an installer without it'
     },
     @{
+        Path     = 'yt-dlp.exe'
+        MinBytes = 1MB
+        Reason   = 'YouTube links; bundled by a Condition="Exists(...)" Content item, so a publish that ran without scripts/fetch-yt-dlp.ps1 ships an installer that cannot play them'
+    },
+    @{
         Path     = 'LICENSE.txt'
         MinBytes = 1KB
         Reason   = "the application's own GPL-3.0-or-later terms; GPLv3 section 4 requires them to accompany the package"
@@ -67,7 +72,7 @@ $required = @(
     @{
         Path     = 'THIRD-PARTY-NOTICES.md'
         MinBytes = 1KB
-        Reason   = 'the notices for the bundled libmpv, FFmpeg and managed runtime, including where to obtain their source'
+        Reason   = 'the notices for the bundled libmpv, FFmpeg, yt-dlp and managed runtime, including where to obtain their source'
     }
 )
 
