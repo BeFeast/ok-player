@@ -254,6 +254,7 @@ public sealed partial class PlayerView : UserControl
         _lyricsCts?.Cancel();
         _lyricsCts?.Dispose();
         _lyricsCts = null;
+        _clipDialog?.Stop();
 
         // The two independent decoders cancel their pending waits and drain off the UI thread.
         // Their gate holders use ConfigureAwait(false), so neither needs this dispatcher to exit.
@@ -2551,6 +2552,33 @@ public sealed partial class PlayerView : UserControl
     // ---- overflow ----  (the volume control owns its own mute / drag / scroll / type interactions)
 
     private void OnAbLoopClick(object sender, RoutedEventArgs e) => Vm.ToggleAbLoop();
+
+    private ClipExportDialog? _clipDialog;
+
+    /// <summary>Export a stretch of the open local file. The dialog keeps the file, the loop and the playhead of
+    /// this moment, so playback can move on.</summary>
+    private async void OnExportClipClick(object sender, RoutedEventArgs e)
+    {
+        if (_clipDialog is not null || !Vm.HasMedia || _currentPath is not { } path)
+            return;
+        if (OkPlayer.Core.ClipExport.SourceProblem(path, Vm.Duration, FfmpegRunner.IsAvailable) is { } problem)
+        {
+            ShowToast(problem);
+            return;
+        }
+        try
+        {
+            _clipDialog = new ClipExportDialog(path, Vm.Duration, Vm.Position, Vm.AbLoopA, Vm.AbLoopB)
+            {
+                XamlRoot = XamlRoot,
+                RequestedTheme = ActualTheme,
+            };
+            await _clipDialog.ShowAsync();
+        }
+        catch (Exception ex) { Log.Warn($"export clip: the dialog did not open ({ex.GetType().Name})"); } // e.g. another dialog is open
+        finally { _clipDialog = null; }
+    }
+
     private void OnOpenFromMenu(object sender, RoutedEventArgs e) => OpenFileRequested?.Invoke(this, EventArgs.Empty);
 
     /// <summary>Reveal the current file in Explorer (selected). Local files only — URLs/streams have no
@@ -2561,6 +2589,7 @@ public sealed partial class PlayerView : UserControl
     // streams aren't on disk, so exclude them here too (Greptile P2).
     private void OnContextMenuOpening(object sender, object e)
     {
+        ExportClipItem.IsEnabled = Vm.HasMedia && OkPlayer.Core.ClipExport.IsLocalFile(_currentPath);
         OpenFileLocationItem.IsEnabled =
             _currentPath is { } path && !path.Contains("://", StringComparison.Ordinal);
     }
