@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use okp_core::scribe_route::{ScribeRoute, server_is_known, server_origin};
-use okp_core::subtitle_services::{CANCELED, SubtitleServices};
+use okp_core::subtitle_services::{CANCELED, ServerAnswer, SubtitleServices, ask_server};
 use okp_core::youtube_access::YoutubeVideo;
 use okp_session::transcription_audio::TranscriptionAudioTools;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 /// How long the server field rests before the address is checked.
 const CHECK_DELAY: Duration = Duration::from_millis(600);
 const JOB_POLL: Duration = Duration::from_secs(5);
+const PRIVATE_POLL: Duration = Duration::from_millis(500);
 /// Three hours: a long video is transcribed well within it.
 const JOB_POLLS: usize = 2160;
 mod button;
@@ -38,10 +39,13 @@ pub(crate) struct ScribeSendRuntime {
 }
 
 impl ScribeSendRuntime {
-    /// A private session sends nothing: stop a fetch or an unfinished upload.
+    /// A private session sends nothing: stop a fetch or an unfinished upload. A job that
+    /// Scribe already has is only not asked about until the session ends.
     pub(crate) fn stop(&self) {
         for dialog in &self.dialogs {
-            dialog.cancel_sending();
+            if dialog.sending.get() {
+                dialog.cancel_sending();
+            }
         }
     }
 
@@ -63,10 +67,7 @@ pub(crate) fn shutdown_scribe_send(
     if runtime.dialogs.is_empty() {
         return None;
     }
-    runtime
-        .dialogs
-        .iter()
-        .for_each(|dialog| dialog.cancel_sending());
+    runtime.dialogs.iter().for_each(|dialog| dialog.shut());
     let services: Vec<_> = runtime
         .dialogs
         .iter()
@@ -102,6 +103,10 @@ struct ScribeSendDialog {
     cancel: Arc<AtomicBool>,
     /// This attempt was canceled; only the next Send clears it.
     canceled: Cell<bool>,
+    /// The window is gone or the player quits: follow nothing any more.
+    shut: Cell<bool>,
+    /// Scribe has the audio but made no transcript of it; it can be sent again.
+    failed: Cell<bool>,
     config_dir: Option<PathBuf>,
     connection: gtk::Box,
     server: gtk::Entry,
@@ -143,6 +148,11 @@ impl ScribeSendDialog {
         self.cancel.store(true, Ordering::Release);
     }
 
+    fn shut(&self) {
+        self.shut.set(true);
+        self.cancel_sending();
+    }
+
     fn check_canceled(&self) -> Result<(), String> {
         if self.canceled.get() {
             return Err(CANCELED.to_owned());
@@ -160,7 +170,13 @@ impl ScribeSendDialog {
         self.connection.set_visible(!self.busy() && !sent);
         self.progress_box.set_visible(self.busy());
         self.stop.set_visible(sending);
-        self.send.set_visible(!self.busy() && !sent);
+        self.send
+            .set_visible(!self.busy() && (!sent || self.failed.get()));
+        self.send.set_label(if self.failed.get() {
+            "Try Again"
+        } else {
+            "Send"
+        });
         self.send
             .set_sensitive(!self.server.text().trim().is_empty());
         self.open.set_visible(sent);
@@ -187,8 +203,9 @@ impl ScribeSendDialog {
         self.sync();
     }
 
-    /// Ask the typed server, before anything is sent, whether it answers and lets the user in.
-    async fn check_server(&self, private: bool) {
+    /// Ask the typed server, before anything is sent, whether it answers. The token stays
+    /// here: only Send shows it, to the address that was typed to the end.
+    async fn check_server(&self, state: &Rc<RefCell<PlayerState>>) {
         let turn = self.check.get() + 1;
         self.check.set(turn);
         self.checked.set_text("");
@@ -196,7 +213,12 @@ impl ScribeSendDialog {
             return;
         }
         glib::timeout_future(CHECK_DELAY).await;
-        let current = || self.check.get() == turn && !self.busy() && self.link.borrow().is_none();
+        let current = || {
+            self.check.get() == turn
+                && !self.busy()
+                && self.link.borrow().is_none()
+                && !is_private(state)
+        };
         if !current() {
             return;
         }
@@ -210,18 +232,21 @@ impl ScribeSendDialog {
             return;
         }
         let answer = if known {
-            let access = self.access_to(server).await;
+            let ip = self.trusted_ip(&server).await;
             if !current() {
                 return;
             }
-            self.request(private, access.action("check", json!({})))
+            // Not through the window's services: a silent server must not hold up Send.
+            gtk::gio::spawn_blocking(move || ask_server(&server, ip))
                 .await
+                .unwrap_or(Err(INTERRUPTED))
         } else {
-            Err("No server answers at this address. Check the spelling.".to_owned())
+            Err("No server answers at this address. Check the spelling.")
         };
         if current() {
-            self.checked.set_text(&match answer {
-                Ok(_) => "✓ Scribe answers. You can send.".to_owned(),
+            self.checked.set_text(match answer {
+                Ok(ServerAnswer::Trusted) => "✓ Scribe answers. You can send.",
+                Ok(ServerAnswer::WantsToken) => "This server asks for an access token.",
                 Err(message) => message,
             });
         }
@@ -252,26 +277,27 @@ impl ScribeSendDialog {
         if self.server.text() != server {
             self.server.set_text(&server);
         }
-        self.access_to(server).await
-    }
-
-    async fn access_to(&self, server: String) -> Access {
         let token = self.token.text().trim().to_owned();
         let ip = if token.is_empty() {
-            let saved = self.config_dir.as_deref().and_then(ScribeRoute::load);
-            let route = saved
-                .filter(|route| route.server == server)
-                .unwrap_or_else(|| ScribeRoute {
-                    server: server.clone(),
-                    ip: String::new(),
-                });
-            gtk::gio::spawn_blocking(move || route.trusted_ip())
-                .await
-                .unwrap_or_default()
+            self.trusted_ip(&server).await
         } else {
             None
         };
         Access { server, token, ip }
+    }
+
+    /// The private address of the server, if it has one.
+    async fn trusted_ip(&self, server: &str) -> Option<std::net::Ipv4Addr> {
+        let saved = self.config_dir.as_deref().and_then(ScribeRoute::load);
+        let route = saved
+            .filter(|route| route.server == server)
+            .unwrap_or_else(|| ScribeRoute {
+                server: server.to_owned(),
+                ip: String::new(),
+            });
+        gtk::gio::spawn_blocking(move || route.trusted_ip())
+            .await
+            .unwrap_or_default()
     }
 }
 
@@ -403,7 +429,7 @@ pub(crate) fn send_video_to_scribe(
     let ready = config_dir
         .as_deref()
         .and_then(ScribeRoute::load)
-        .is_some_and(|route| !route.ip.is_empty());
+        .is_some_and(|route| route.trusts_this_network());
     let dialog = build(parent, page, &title, duration, services, config_dir);
     show(&dialog, state, status_toast, window || !ready);
     if ready {
@@ -559,6 +585,8 @@ fn build(
         services: Arc::new(Mutex::new(services)),
         cancel,
         canceled: Cell::new(false),
+        shut: Cell::new(false),
+        failed: Cell::new(false),
         config_dir,
         connection,
         server,
@@ -590,16 +618,13 @@ fn connect(
 ) {
     let changed = Rc::downgrade(dialog);
     let check_state = Rc::downgrade(state);
-    let typed = Rc::new(move || {
+    dialog.server.connect_changed(move |_| {
         let (Some(dialog), Some(state)) = (changed.upgrade(), check_state.upgrade()) else {
             return;
         };
         dialog.sync();
-        glib::spawn_future_local(async move { dialog.check_server(is_private(&state)).await });
+        glib::spawn_future_local(async move { dialog.check_server(&state).await });
     });
-    let server_typed = Rc::clone(&typed);
-    dialog.server.connect_changed(move |_| server_typed());
-    dialog.token.connect_changed(move |_| typed());
 
     let sender = Rc::downgrade(dialog);
     let send_state = Rc::downgrade(state);
@@ -612,6 +637,8 @@ fn connect(
             return;
         }
         dialog.canceled.set(false);
+        dialog.failed.set(false);
+        dialog.link.replace(None);
         dialog.sending.set(true);
         dialog.banner.set_visible(false);
         dialog.step("Checking the video…");
@@ -680,7 +707,12 @@ fn connect(
             }
             dialog.load.set_sensitive(true);
             if !dialog.window.is_visible() {
-                toast.show(&dialog.banner_title.text());
+                let (title, detail) = (dialog.banner_title.text(), dialog.banner_detail.text());
+                toast.show(&if detail.is_empty() {
+                    title.to_string()
+                } else {
+                    format!("{title}: {detail}")
+                });
             }
         });
     });
@@ -703,7 +735,7 @@ fn connect(
     let destroyed = Rc::downgrade(dialog);
     dialog.window.connect_destroy(move |_| {
         if let Some(dialog) = destroyed.upgrade() {
-            dialog.cancel_sending();
+            dialog.shut();
         }
     });
 
@@ -753,7 +785,7 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
         .await?;
 
     dialog.step("Sending the audio to Scribe…");
-    let mut job = dialog
+    let job = dialog
         .request(
             is_private(state),
             access.action("upload", json!({"audio": ""})),
@@ -768,14 +800,33 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
     dialog.origin.replace(origin.clone());
     dialog.link.replace(Some(format!("{origin}/#/jobs/{id}")));
     dialog.open.set_label(&format!("Open Job #{id}"));
+    // The core keeps a job whose Cancel came after the whole upload.
+    let late = dialog.canceled.replace(false);
     dialog.notice(
         "accent",
-        "Sent to Scribe",
+        if late {
+            "Scribe already has this video"
+        } else {
+            "Sent to Scribe"
+        },
         "You can close this window. Scribe keeps working and the transcript appears in its library.",
     );
+    follow(dialog, state, &access, origin, id, job).await
+}
+
+/// Follow an accepted job until Scribe has the transcript.
+async fn follow(
+    dialog: &ScribeSendDialog,
+    state: &Rc<RefCell<PlayerState>>,
+    access: &Access,
+    origin: String,
+    id: u64,
+    mut job: Value,
+) -> Result<(), String> {
     for _ in 0..JOB_POLLS {
         let status = job["status"].as_str().unwrap_or_default();
         if status == "failed" {
+            dialog.failed.set(true);
             return Err(format!("Scribe job {id} failed. Check it in Scribe."));
         }
         if let Some(transcript) = job["transcript"].as_u64() {
@@ -789,12 +840,16 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
             return Ok(());
         }
         if status == "done" {
-            dialog.notice("accent", "Scribe finished this video", "");
-            return Ok(());
+            dialog.failed.set(true);
+            return Err(format!("Scribe job {id} ended without a transcript."));
         }
         dialog.step(&format!("Scribe job {id}: {status}…"));
         glib::timeout_future(JOB_POLL).await;
-        if dialog.canceled.get() || is_private(state) {
+        // A private session asks nothing; the job is followed again when it ends.
+        while is_private(state) && !dialog.shut.get() {
+            glib::timeout_future(PRIVATE_POLL).await;
+        }
+        if dialog.shut.get() {
             return Ok(());
         }
         // A dropped connection does not end the job; ask again on the next turn.
@@ -1037,6 +1092,65 @@ mod tests {
         found
     }
 
+    /// Press the row with this text in the button's menu.
+    fn press_row(popover: &gtk::Popover, text: &str) {
+        fn find(widget: &gtk::Widget, text: &str) -> Option<gtk::Button> {
+            if let Some(button) = widget.downcast_ref::<gtk::Button>()
+                && labels(widget).iter().any(|label| label == text)
+            {
+                return Some(button.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                if let Some(found) = find(&widget, text) {
+                    return Some(found);
+                }
+                child = widget.next_sibling();
+            }
+            None
+        }
+        find(popover.upcast_ref(), text)
+            .unwrap_or_else(|| panic!("no row {text}"))
+            .emit_clicked();
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn one_press_goes_only_to_a_remembered_server_on_the_private_network() {
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            for (ip, one_press) in [("192.168.7.7", true), ("", false), ("8.8.8.8", false)] {
+                let config = tempfile::tempdir().unwrap();
+                let route = ScribeRoute {
+                    server: "https://scribe.invalid".to_owned(),
+                    ip: ip.to_owned(),
+                };
+                route.save(config.path()).unwrap();
+                let state = Rc::new(RefCell::new(PlayerState {
+                    settings: settings::SettingsStore::open_at(config.path().join("settings.json")),
+                    ..PlayerState::default()
+                }));
+                let video = ScribeVideo {
+                    page: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+                    title: "A talk".to_owned(),
+                    duration: Some(19.0),
+                };
+                let toast = Rc::new(StatusToast::new());
+                send_video_to_scribe(&parent, &state, &toast, video, false);
+                let dialog = state.borrow().scribe_send.dialogs[0].clone();
+                assert_eq!(dialog.sending.get(), one_press, "{ip:?}");
+                assert_eq!(dialog.window.is_visible(), !one_press, "{ip:?}");
+                assert_eq!(dialog.server.text(), "https://scribe.invalid");
+                // Stopped before the main loop runs: no audio is fetched here.
+                dialog.shut();
+                run_until(|| !dialog.sending.get());
+                dialog.window.destroy();
+            }
+            parent.close();
+        });
+    }
+
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
     fn the_button_over_the_video_sends_cancels_and_offers_the_transcript() {
@@ -1052,6 +1166,7 @@ mod tests {
             let says = |text: &str| labels(button.upcast_ref()).contains(&text.to_owned());
             let offers = |text: &str| labels(popover.upcast_ref()).contains(&text.to_owned());
             assert!(button.is_visible() && says("Transcribe"));
+            assert!(!button.is_sensitive(), "no length yet, or a live stream");
 
             let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let seen = Arc::clone(&fetches);
@@ -1076,7 +1191,7 @@ mod tests {
                     button.emit_clicked();
                 }
                 run_until(|| offers("Cancel Sending"));
-                dialog.cancel_sending();
+                press_row(&popover, "Cancel Sending");
                 run_until(|| !dialog.sending.get() && says("Transcribe"));
                 run_until(|| !popover.is_visible());
                 if attempt == 1 {
@@ -1094,6 +1209,10 @@ mod tests {
                 .replace(Some("https://scribe.invalid/#/jobs/5".to_owned()));
             dialog.open.set_label("Open Job #5");
             run_until(|| says("Transcribing…"));
+            // A private session pauses the questions about this job; it does not give it up.
+            set_private_session(&mut state.borrow_mut(), true);
+            set_private_session(&mut state.borrow_mut(), false);
+            assert!(!dialog.canceled.get() && dialog.watching.get());
             button.emit_clicked();
             assert!(offers("Open Job #5") && offers("Open Scribe Queue"));
             assert!(!offers("Show as Subtitles"));
@@ -1106,6 +1225,25 @@ mod tests {
             assert!(dialog.window.is_visible());
             assert_eq!(state.borrow().scribe_send.dialogs.len(), 1);
             assert_eq!(fetches.load(Ordering::Acquire), 2);
+
+            // A job without a transcript can be sent again.
+            dialog.window.close();
+            dialog.transcript.set(None);
+            dialog.failed.set(true);
+            dialog.notice(
+                "danger",
+                "Scribe did not finish this video",
+                "Job 5 failed.",
+            );
+            run_until(|| says("Open in Scribe"));
+            // Its window is hidden, so ask the button itself.
+            assert!(dialog.send.get_visible());
+            button.emit_clicked();
+            press_row(&popover, "Try Again");
+            run_until(|| fetches.load(Ordering::Acquire) == 3);
+            assert!(dialog.link.borrow().is_none());
+            dialog.cancel_sending();
+            run_until(|| !dialog.sending.get());
 
             state.borrow_mut().current_url = Some("https://example.org/film.mp4".to_owned());
             run_until(|| !button.is_visible());

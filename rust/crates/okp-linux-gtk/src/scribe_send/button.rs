@@ -61,7 +61,7 @@ struct ScribeButton {
     state: Weak<RefCell<PlayerState>>,
     toast: Rc<StatusToast>,
     /// What the open popover shows, so that it is rebuilt only when that changed.
-    shown: RefCell<Option<(String, Stage, String, String)>>,
+    shown: RefCell<Option<(*const ScribeSendDialog, Stage, String, String)>>,
 }
 
 /// Bring the Transcribe button over the video to life.
@@ -156,9 +156,17 @@ impl ScribeButton {
         let Some(state) = self.state.upgrade() else {
             return;
         };
-        let (page, private) = {
+        let (page, private, timed) = {
             let state = state.borrow();
-            (current_youtube_page(&state), state.private_session)
+            let duration = state
+                .mpv
+                .as_ref()
+                .and_then(|mpv| mpv.observed_playback_state().duration);
+            (
+                current_youtube_page(&state),
+                state.private_session,
+                okp_core::network_media::duration_is_known(duration),
+            )
         };
         if self.button.is_visible() != page.is_some() {
             self.button.set_visible(page.is_some());
@@ -168,9 +176,12 @@ impl ScribeButton {
             return;
         }
         let stage = Stage::of(self.dialog().as_deref());
-        self.button.set_sensitive(!private || stage != Stage::Idle);
+        self.button
+            .set_sensitive(stage != Stage::Idle || (!private && timed));
         self.button.set_tooltip_text(Some(if private {
             "Nothing is sent to Scribe in a private session"
+        } else if !timed {
+            "Live streams cannot be sent to Scribe"
         } else {
             "Transcribe this video with your Scribe server"
         }));
@@ -215,7 +226,7 @@ impl ScribeButton {
                 dialog.banner_detail.text().to_string(),
             ),
         };
-        let now = (dialog.page.clone(), stage, title.clone(), detail.clone());
+        let now = (Rc::as_ptr(&dialog), stage, title.clone(), detail.clone());
         if self.shown.borrow().as_ref() == Some(&now) && self.popover.child().is_some() {
             return;
         }
@@ -256,6 +267,9 @@ impl ScribeButton {
             Stage::Working | Stage::Ready | Stage::Finished => {
                 if stage == Stage::Ready {
                     self.row(&body, "Show as Subtitles", &dialog, press(&dialog.load));
+                }
+                if dialog.failed.get() {
+                    self.row(&body, "Try Again", &dialog, press(&dialog.send));
                 }
                 let open = dialog.open.label().unwrap_or_default();
                 self.row(&body, &open, &dialog, press(&dialog.open));

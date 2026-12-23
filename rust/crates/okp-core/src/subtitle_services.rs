@@ -33,6 +33,8 @@ const TIMING: &str = "Expected Scribe segments.json with timed text in seconds."
 const NO_CUES: &str = "No readable timed subtitles were found.";
 const SERVER: &str = "Enter the HTTPS origin of your Scribe server, without a path or credentials.";
 const BAD_REPLY: &str = "Unexpected Scribe response. Check your server address.";
+const UNREACHABLE: &str = "Could not reach Scribe. Check the server and connection.";
+const PRIVATE_ADDRESS: &str = "Check the private network address for this Scribe server.";
 const TOO_LARGE: &str = "The subtitle file exceeds 8 MiB.";
 const SAVE_FAILED: &str =
     "Could not save subtitles beside the media. Check folder permissions and available space.";
@@ -109,11 +111,6 @@ enum Action {
         server: String,
         token: String,
         id: u64,
-    },
-    /// Does this server answer as Scribe and let the user in? Sends no media.
-    Check {
-        server: String,
-        token: String,
     },
     Save,
 }
@@ -566,10 +563,6 @@ impl SubtitleServices {
                 }
                 return job_reply(&client.get(&format!("/jobs/{id}"))?, Some(id));
             }
-            (media, Action::Check { server, token }) => {
-                let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
-                return client.check();
-            }
             _ => return Err(INVALID),
         };
         let reply = preview.describe()?;
@@ -848,6 +841,63 @@ struct Scribe {
     lan: Option<crate::jellyfin::lan::LanResolver>,
 }
 
+/// What a server says before anything is sent to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServerAnswer {
+    /// The private network is enough.
+    Trusted,
+    /// Something answers there and lets nobody in without a token.
+    WantsToken,
+}
+
+/// Ask who the user is on `server`. The request carries no token, so an address that is
+/// still being typed learns nothing. Blocking, and independent of any window.
+pub fn ask_server(server: &str, trusted_ip: Option<std::net::Ipv4Addr>) -> Result<ServerAnswer> {
+    let (base, uri) = https_origin(server)?;
+    let lan = match trusted_ip {
+        Some(ip) => {
+            Some(crate::jellyfin::lan::LanResolver::pinned(&uri, ip).ok_or(PRIVATE_ADDRESS)?)
+        }
+        None => None,
+    };
+    let trusted = lan.is_some();
+    let client = Scribe {
+        base,
+        auth: None,
+        lan,
+    };
+    // A pinned agent has already verified that the server trusts this network.
+    let agent = client.agent(8)?;
+    if trusted {
+        return Ok(ServerAnswer::Trusted);
+    }
+    let reply = agent
+        .get(format!("{}/api/auth/me", client.base))
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|_| UNREACHABLE)?;
+    match reply.status().as_u16() {
+        401 | 403 => Ok(ServerAnswer::WantsToken),
+        _ => Err(BAD_REPLY),
+    }
+}
+
+fn https_origin(server: &str) -> Result<(String, Uri)> {
+    let base = server.trim().trim_end_matches('/');
+    let uri = base.parse::<Uri>().map_err(|_| SERVER)?;
+    let authority = uri.authority().ok_or(SERVER)?;
+    let host = authority.host();
+    if (uri.scheme_str() != Some("https") && !plain_http_for_tests())
+        || host.is_empty()
+        || base.contains(['\\', '@', '?', '#', '%'])
+        || uri.path() != "/"
+        || (authority.as_str() != host && authority.port_u16().is_none_or(|port| port == 0))
+    {
+        return Err(SERVER);
+    }
+    Ok((base.to_owned(), uri))
+}
+
 impl Scribe {
     fn new(
         media: Option<&Path>,
@@ -859,22 +909,11 @@ impl Scribe {
         if private {
             return Err(PROTECTED);
         }
-        let base = server.trim().trim_end_matches('/');
-        let uri = base.parse::<Uri>().map_err(|_| SERVER)?;
-        let authority = uri.authority().ok_or(SERVER)?;
-        let host = authority.host();
-        if (uri.scheme_str() != Some("https") && !plain_http_for_tests())
-            || host.is_empty()
-            || base.contains(['\\', '@', '?', '#', '%'])
-            || uri.path() != "/"
-            || (authority.as_str() != host && authority.port_u16().is_none_or(|port| port == 0))
-        {
-            return Err(SERVER);
-        }
+        let (base, uri) = https_origin(server)?;
         // Only local files have a sidecar destination. A Direct Play stream
         // never enters the sidecar state machine or the Scribe request.
         let base = if let Some(media) = media {
-            let mut state = ScribeSubtitleState::new(ScribeSubtitleConfig::supported(base));
+            let mut state = ScribeSubtitleState::new(ScribeSubtitleConfig::supported(&base));
             state
                 .begin(ScribeSubtitleContext {
                     private_session: private,
@@ -883,15 +922,14 @@ impl Scribe {
                 .map_err(|error| error.message())?;
             state.network_endpoint(private).ok_or(PROTECTED)?.to_owned()
         } else {
-            base.to_owned()
+            base
         };
         let token = token.trim();
         if let Some(ip) = trusted_ip {
             if !token.is_empty() {
                 return Err("Choose either trusted network access or a Scribe token.");
             }
-            let lan = crate::jellyfin::lan::LanResolver::pinned(&uri, ip)
-                .ok_or("Check the private network address for this Scribe server.")?;
+            let lan = crate::jellyfin::lan::LanResolver::pinned(&uri, ip).ok_or(PRIVATE_ADDRESS)?;
             return Ok(Self {
                 base,
                 auth: None,
@@ -947,19 +985,6 @@ impl Scribe {
         Ok(agent)
     }
 
-    fn check(&self) -> Result<Value> {
-        #[derive(Deserialize)]
-        struct Identity {
-            authenticated: bool,
-        }
-        let me: Identity =
-            serde_json::from_slice(&self.get("/api/auth/me")?).map_err(|_| BAD_REPLY)?;
-        if !me.authenticated {
-            return Err("Scribe denied access. Check the token.");
-        }
-        Ok(json!({"origin": self.base}))
-    }
-
     fn get(&self, path: &str) -> Result<Vec<u8>> {
         let mut request = self
             .agent(25)?
@@ -1009,8 +1034,10 @@ impl Scribe {
             request = request.header("Authorization", auth.clone());
         }
         let reply = request.send(ureq::SendBody::from_reader(&mut body));
-        // A stopped body never completes the upload, so Scribe creates no job.
-        if cancel.load(Ordering::Acquire) {
+        // A stopped body never completes the upload, so Scribe creates no job. A Cancel that
+        // came after the whole body is too late: the job exists and must not be lost.
+        let accepted = matches!(&reply, Ok(reply) if matches!(reply.status().as_u16(), 200 | 201));
+        if cancel.load(Ordering::Acquire) && !accepted {
             return Err(CANCELED);
         }
         Self::read(reply)
@@ -1019,8 +1046,7 @@ impl Scribe {
     fn read(
         reply: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<Vec<u8>> {
-        let reply =
-            reply.map_err(|_| "Could not reach Scribe. Check the server and connection.")?;
+        let reply = reply.map_err(|_| UNREACHABLE)?;
         match reply.status().as_u16() {
             200 | 201 => bounded(reply.into_body().into_reader(), BAD_REPLY),
             300..=399 => Err("Use the final Scribe server address. Redirects are disabled."),
@@ -1815,6 +1841,15 @@ mod youtube_transcription_tests {
 
     impl FakeScribe {
         fn start(reply: &'static str) -> Self {
+            Self::answering("201 Created", reply, || {})
+        }
+
+        /// Reads a whole request, runs `received`, then answers.
+        fn answering(
+            status: &'static str,
+            reply: &'static str,
+            before_reply: impl Fn() + Send + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let received = Arc::new(Mutex::new(Vec::new()));
@@ -1849,9 +1884,10 @@ mod youtube_transcription_tests {
                         body,
                     });
                     if complete {
+                        before_reply();
                         let _ = write!(
                             stream,
-                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                             reply.len()
                         );
                     }
@@ -1906,38 +1942,57 @@ mod youtube_transcription_tests {
             .expect("a public video page")
     }
 
-    #[test]
-    fn a_server_check_asks_only_who_the_user_is() {
-        let check = |origin: &str| json!({"action":"check", "server":origin, "token":"fixture"});
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut client = window(&calls, &Arc::default());
+    fn ask(origin: &str) -> Result<ServerAnswer> {
+        PLAIN_HTTP.with(|allowed| allowed.set(true));
+        let answer = ask_server(origin, None);
+        PLAIN_HTTP.with(|allowed| allowed.set(false));
+        answer
+    }
 
-        let scribe = FakeScribe::start(r#"{"authenticated":true,"kind":"machine"}"#);
-        let reply = send(&mut client, check(&scribe.origin));
-        assert_eq!(reply, json!({"origin":scribe.origin}));
+    #[test]
+    fn asking_a_server_never_shows_it_a_token() {
+        let scribe = FakeScribe::answering("401 Unauthorized", "{}", || {});
+        assert_eq!(ask(&scribe.origin), Ok(ServerAnswer::WantsToken));
         let received = scribe.received.lock().unwrap();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].line, "GET /api/auth/me HTTP/1.1");
+        assert!(
+            !received[0]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization")
+        );
         assert!(received[0].body.is_empty());
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "no audio is fetched");
 
-        for (answer, message) in [
-            (
-                r#"{"authenticated":false}"#,
-                "Scribe denied access. Check the token.",
-            ),
-            ("<html>Another site</html>", BAD_REPLY),
-        ] {
-            let other = FakeScribe::start(answer);
-            assert_eq!(send(&mut client, check(&other.origin))["error"], message);
-        }
+        let other = FakeScribe::answering("200 OK", "<html>Another site</html>", || {});
+        assert_eq!(ask(&other.origin), Err(BAD_REPLY));
+        assert_eq!(ask_server(&scribe.origin, None), Err(SERVER), "HTTPS only");
+    }
 
-        // A private session does not even ask.
-        let mut private = check(&scribe.origin);
-        private["private"] = json!(true);
-        drop(received);
-        assert_eq!(send(&mut client, private)["error"], PROTECTED);
-        assert_eq!(scribe.requests(), 1);
+    #[test]
+    fn a_cancel_after_the_whole_upload_keeps_the_job() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = window(&calls, &Arc::default());
+        let cancel = client.cancel_flag();
+        // The server has read the whole body when the user presses Cancel.
+        let scribe = FakeScribe::answering(
+            "201 Created",
+            r#"{"job_id":5,"status":"queued"}"#,
+            move || cancel.store(true, Ordering::Release),
+        );
+        send(&mut client, prepare(&scribe.origin));
+        send(&mut client, json!({"action":"extract"}));
+        assert_eq!(send(&mut client, upload(&scribe.origin))["job"], 5);
+
+        // A refusal after the same late Cancel is still only a cancel.
+        let mut client = window(&calls, &Arc::default());
+        let cancel = client.cancel_flag();
+        let scribe = FakeScribe::answering("503 Unavailable", "{}", move || {
+            cancel.store(true, Ordering::Release);
+        });
+        send(&mut client, prepare(&scribe.origin));
+        send(&mut client, json!({"action":"extract"}));
+        assert_eq!(send(&mut client, upload(&scribe.origin))["error"], CANCELED);
     }
 
     #[test]

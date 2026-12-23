@@ -810,16 +810,16 @@ mod tests {
             ] {
                 assert!(!scribe(&refused).is_sensitive());
             }
-            let asks = || {
-                gtk::Window::list_toplevels().into_iter().any(|window| {
-                    window
-                        .downcast::<gtk::Window>()
-                        .is_ok_and(|window| window.title().as_deref() == Some("Send to Scribe"))
-                })
+            let asked = || {
+                gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|window| window.downcast::<gtk::Window>().ok())
+                    .filter(|window| window.title().as_deref() == Some("Send to Scribe"))
+                    .count()
             };
-            assert!(!asks());
+            let before = asked();
             scribe(&video).emit_clicked();
-            assert!(asks(), "the first send asks for the server");
+            assert_eq!(asked(), before + 1, "the first send asks for the server");
             assert!(
                 state.borrow().current_url.is_none(),
                 "nothing starts to play"

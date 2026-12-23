@@ -35,6 +35,12 @@ impl ScribeRoute {
         route.server.starts_with("https://").then_some(route)
     }
 
+    /// The server let this private network in before, so it needs no token now.
+    #[must_use]
+    pub fn trusts_this_network(&self) -> bool {
+        self.ip.parse().is_ok_and(|ip: Ipv4Addr| ip.is_private())
+    }
+
     /// Remember the server after it accepted an upload.
     pub fn save(&self, directory: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(directory)?;
