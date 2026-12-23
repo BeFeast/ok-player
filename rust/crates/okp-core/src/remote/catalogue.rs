@@ -21,9 +21,13 @@ const MAX_QUERY: usize = 200;
 pub(super) enum Node {
     Top,
     Continue,
-    Movies,
+    /// One film library, or the main one.
+    Movies(Option<Uuid>),
     Shows,
-    Folder { root: Uuid, parent: Uuid },
+    Folder {
+        root: Uuid,
+        parent: Uuid,
+    },
     Subscriptions,
 }
 
@@ -34,9 +38,13 @@ impl Node {
         };
         Some(match text {
             "jellyfin.continue" => Self::Continue,
-            "jellyfin.movies" => Self::Movies,
+            "jellyfin.movies" => Self::Movies(None),
             "jellyfin.shows" => Self::Shows,
             "youtube.subscriptions" => Self::Subscriptions,
+            _ if text.starts_with("jellyfin.movies.") => {
+                let library = text.strip_prefix("jellyfin.movies.")?;
+                Self::Movies(Some(Uuid::try_parse(library).ok()?))
+            }
             _ => {
                 let (root, parent) = text.strip_prefix("jellyfin.folder.")?.split_once('.')?;
                 Self::Folder {
@@ -50,6 +58,10 @@ impl Node {
 
 fn folder_id(root: Uuid, parent: Uuid) -> String {
     format!("jellyfin.folder.{}.{}", root.simple(), parent.simple())
+}
+
+fn movies_id(library: Uuid) -> String {
+    format!("jellyfin.movies.{}", library.simple())
 }
 
 pub(super) fn jellyfin_video_id(item: Uuid) -> String {
@@ -112,15 +124,23 @@ impl RemoteCatalogue {
         cursor: Option<&str>,
     ) -> Result<Value, ApiError> {
         match node {
-            Node::Top => Ok(top()),
+            // Signed out or not, every source keeps its folder.
+            Node::Top => Ok(self.top(
+                &self
+                    .jellyfin(host, Jellyfin::remote_movie_libraries)
+                    .unwrap_or_default(),
+            )),
             Node::Continue => {
                 let page = self.jellyfin(host, |client| client.remote_continue())?;
                 Ok(self.videos("Continue watching", "list", page, true))
             }
-            Node::Movies => {
+            Node::Movies(library) => {
                 let offset = offset(cursor)?;
-                let page = self.jellyfin(host, |client| client.remote_movies(offset))?;
-                Ok(self.videos("Movies", "posters", page, true))
+                let title = library
+                    .and_then(|library| self.known(&movies_id(library)))
+                    .map_or_else(|| "Movies".to_owned(), |known| known.title);
+                let page = self.jellyfin(host, |client| client.remote_movies(library, offset))?;
+                Ok(self.videos(&title, "posters", page, true))
             }
             Node::Shows => self.shows(host, cursor),
             Node::Folder { root, parent } => {
@@ -131,6 +151,41 @@ impl RemoteCatalogue {
             }
             Node::Subscriptions => self.subscriptions(host, cursor),
         }
+    }
+
+    /// The main film library keeps one id whatever the server calls it. Others
+    /// stand beside it, never mixed into it.
+    fn top(&self, films: &[Value]) -> Value {
+        let folder = |id: &str, source: &str, role: &str, title: &str| json!({"id":id,"type":"folder","source":source,"role":role,"title":title});
+        let mut items = vec![folder(
+            "jellyfin.continue",
+            "jellyfin",
+            "continue",
+            "Continue watching",
+        )];
+        let main = films
+            .first()
+            .filter(|_| films.len() > 1)
+            .and_then(|main| main["title"].as_str())
+            .unwrap_or("Movies");
+        items.push(folder("jellyfin.movies", "jellyfin", "movies", main));
+        items.extend(films.iter().skip(1).filter_map(|film| {
+            let library = Uuid::try_parse(film["id"].as_str()?).ok()?;
+            Some(folder(
+                &movies_id(library),
+                "jellyfin",
+                "movies",
+                film["title"].as_str()?,
+            ))
+        }));
+        items.push(folder("jellyfin.shows", "jellyfin", "shows", "TV shows"));
+        items.push(folder(
+            "youtube.subscriptions",
+            "youtube",
+            "subscriptions",
+            "Subscriptions",
+        ));
+        self.page("OK Player", "list", items, None)
     }
 
     pub(super) fn search(
@@ -375,16 +430,6 @@ impl RemoteCatalogue {
             .collect();
         self.page(title, "videos", items, page.continuation)
     }
-}
-
-fn top() -> Value {
-    let folder = |id: &str, source: &str, role: &str, title: &str| json!({"id":id,"type":"folder","source":source,"role":role,"title":title});
-    json!({"title":"OK Player","layout":"list","next":null,"items":[
-        folder("jellyfin.continue", "jellyfin", "continue", "Continue watching"),
-        folder("jellyfin.movies", "jellyfin", "movies", "Movies"),
-        folder("jellyfin.shows", "jellyfin", "shows", "TV shows"),
-        folder("youtube.subscriptions", "youtube", "subscriptions", "Subscriptions"),
-    ]})
 }
 
 fn offset(cursor: Option<&str>) -> Result<u32, ApiError> {

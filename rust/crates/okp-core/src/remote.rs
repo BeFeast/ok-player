@@ -93,6 +93,9 @@ pub struct HostState {
     pub title: Option<String>,
     /// The URL or path that plays, used to find the item in the catalogue.
     pub media: Option<String>,
+    /// The Jellyfin item that plays, if the shell knows it. Needed only where
+    /// `media` alone does not lead to it.
+    pub item: Option<String>,
     /// A picture file for the current item.
     pub artwork: Option<PathBuf>,
     /// Changes whenever another source is opened or the source is closed.

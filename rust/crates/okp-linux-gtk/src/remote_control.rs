@@ -453,7 +453,11 @@ fn tick(
 
 /// Hand the server threads a fresh picture of the player.
 fn publish(state: &PlayerState, name: &str, mpris: &Mutex<MprisSnapshot>) {
-    let playing = host_state(state, mpris);
+    let mut playing = host_state(state, mpris);
+    playing.item = state.current_url.as_deref().and_then(|stream| {
+        let library = state.library.upgrade()?;
+        library.playing_item(stream)
+    });
     let cookies = (!state.private_session
         && state.settings.youtube_cookies_source()
             == okp_core::settings::YoutubeCookiesSource::File)

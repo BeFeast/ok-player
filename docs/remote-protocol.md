@@ -138,6 +138,10 @@ source needs no new phone app.
  {"id":"…","type":"folder","source":"youtube","role":"subscriptions","title":"Subscriptions"}]}
 ```
 
+Several folders can share a role. A player with more than one film library lists
+each as its own `movies` folder, the main one first, and the phone offers them as
+a choice. `continue` covers the main film library and the shows.
+
 An item: `id` (opaque), `type` (`folder` or `video`), `source`, `title`, and when known
 `subtitle`, `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
 `list`, `posters` (2:3) or `videos` (16:9). `next` is a cursor for the following

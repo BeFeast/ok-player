@@ -9,6 +9,7 @@ use super::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -47,14 +48,43 @@ impl Jellyfin {
                     next: None,
                 });
             }
-            let (page, _) = catalogue(server, policy, true, None, true, &me.viewing)?;
-            me.offer(page, None)
+            // A row over the main films and the shows. Films of other libraries
+            // are found where the user looks for them, not on the first screen.
+            let mut within: Vec<_> = library_ids(policy, "movies").into_iter().take(1).collect();
+            within.extend(library_ids(policy, "tvshows"));
+            let mut rows = Vec::new();
+            for root in &within {
+                let (page, _) =
+                    catalogue(server, policy, Some(*root), true, None, true, &me.viewing)?;
+                rows.extend(page["items"].as_array().cloned().unwrap_or_default());
+            }
+            if within.len() > 1 {
+                rows.sort_by_key(|row| Reverse(row["lastPlayed"].as_u64()));
+            }
+            me.offer(json!({"items":rows}), None)
         })
     }
 
-    pub(crate) fn remote_movies(&mut self, offset: u32) -> Result<RemotePage, RemoteFailure> {
+    /// The visible film libraries, the main one first.
+    pub(crate) fn remote_movie_libraries(&mut self) -> Result<Vec<Value>, RemoteFailure> {
+        self.remote(|_, _, policy| Ok(library_roots(policy, "movies")))
+    }
+
+    /// Films of one library, or of the main one.
+    pub(crate) fn remote_movies(
+        &mut self,
+        library: Option<Uuid>,
+        offset: u32,
+    ) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
-            let (page, _) = movies(server, policy, offset, true, me.viewing.private)?;
+            let known = library_ids(policy, "movies");
+            let within = match library {
+                Some(root) if !known.contains(&root) => return Err(Failure::InvalidRequest),
+                Some(root) => Some(root),
+                // Without a film library, films anywhere are better than none.
+                None => known.first().copied(),
+            };
+            let (page, _) = movies(server, policy, within, offset, true, me.viewing.private)?;
             let next = page["page"]["next"]
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok());
@@ -64,8 +94,15 @@ impl Jellyfin {
 
     pub(crate) fn remote_search(&mut self, query: &str) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
-            let (page, _) =
-                catalogue(server, policy, false, Some(query.trim()), true, &me.viewing)?;
+            let (page, _) = catalogue(
+                server,
+                policy,
+                None,
+                false,
+                Some(query.trim()),
+                true,
+                &me.viewing,
+            )?;
             me.offer(page, None)
         })
     }
@@ -73,15 +110,8 @@ impl Jellyfin {
     /// The visible library roots of one collection type, in server order.
     pub(crate) fn remote_roots(&mut self, collection: &str) -> Result<Vec<Value>, RemoteFailure> {
         self.remote(|me, _, policy| {
-            let roots = me.remote.libraries.issue(policy);
-            Ok(roots
-                .into_iter()
-                .filter(|root| {
-                    root["collection"]
-                        .as_str()
-                        .is_some_and(|kind| kind.eq_ignore_ascii_case(collection))
-                })
-                .collect())
+            me.remote.libraries.issue(policy);
+            Ok(library_roots(policy, collection))
         })
     }
 
@@ -235,6 +265,34 @@ impl Jellyfin {
     }
 }
 
+/// The visible libraries of one collection type, in server order, but one that
+/// carries the plain name of its kind comes first: that is the main one.
+fn library_roots(policy: &Visibility, collection: &str) -> Vec<Value> {
+    let mut roots: Vec<_> = libraries::root_entries(policy)
+        .into_iter()
+        .filter(|root| {
+            root["collection"]
+                .as_str()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case(collection))
+        })
+        .collect();
+    if collection == "movies" {
+        roots.sort_by_key(|root| {
+            !root["title"]
+                .as_str()
+                .is_some_and(|title| title.trim().eq_ignore_ascii_case("movies"))
+        });
+    }
+    roots
+}
+
+fn library_ids(policy: &Visibility, collection: &str) -> Vec<Uuid> {
+    library_roots(policy, collection)
+        .iter()
+        .filter_map(|root| Uuid::try_parse(root["id"].as_str()?).ok())
+        .collect()
+}
+
 impl From<Failure> for RemoteFailure {
     fn from(failure: Failure) -> Self {
         match failure {
@@ -246,11 +304,10 @@ impl From<Failure> for RemoteFailure {
 }
 
 impl Libraries {
-    /// Grant the visible roots once per policy, and return them.
-    fn issue(&mut self, policy: &Visibility) -> Vec<Value> {
+    /// Grant the visible roots once per policy.
+    fn issue(&mut self, policy: &Visibility) {
         if self.is_empty() {
             self.load(policy);
         }
-        libraries::root_entries(policy)
     }
 }

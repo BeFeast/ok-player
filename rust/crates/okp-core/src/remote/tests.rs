@@ -847,6 +847,103 @@ fn the_players_visibility_policy_hides_the_same_titles_from_a_phone() {
     calls.join().unwrap();
 }
 
+#[test]
+fn film_libraries_stay_apart_and_the_main_one_leads() {
+    let watched = |parent: u128, n: u128, name: &str, kind: &str, date: &str| {
+        let mut row = row(parent, n, name, kind);
+        row["UserData"] = json!({"PlaybackPositionTicks":6_000_000_000_u64,"LastPlayedDate":date});
+        row
+    };
+    let mut poster = watched(2, 11, "Main film", "Movie", "2026-01-02T00:00:00Z");
+    poster["ImageTags"] = json!({"Primary":"tag"});
+    poster["ProductionYear"] = 2013.into();
+    let (client, calls) = library(
+        &[],
+        vec![
+            root(1, "Lectures", "movies"),
+            root(2, "Movies", "movies"),
+            root(3, "Series", "tvshows"),
+        ],
+        vec![
+            page(vec![poster.clone()], 1),
+            page(vec![row(1, 12, "Lecture", "Movie")], 1),
+            page(vec![poster], 1),
+            page(
+                vec![watched(3, 13, "Newest", "Episode", "2026-01-03T00:00:00Z")],
+                1,
+            ),
+        ],
+    );
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(client);
+    let token = player.pair(CLIENT);
+    let open = |id: &str| player.get(&format!("/v1/browse?node={id}"), &token);
+
+    let top = player.get("/v1/browse", &token).json();
+    let films: Vec<_> = top["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["role"] == "movies")
+        .map(|item| {
+            (
+                item["title"].as_str().unwrap(),
+                item["id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let lectures = format!("jellyfin.movies.{}", hex(1));
+    assert_eq!(
+        films,
+        [
+            ("Movies", "jellyfin.movies"),
+            ("Lectures", lectures.as_str())
+        ]
+    );
+    assert_eq!(titles(&open("jellyfin.movies").json()), ["Main film"]);
+    let other = open(&lectures).json();
+    assert_eq!(
+        (titles(&other), &other["title"]),
+        (vec!["Lecture"], &json!("Lectures"))
+    );
+    // A library of another kind is not opened by a made-up id.
+    let forged = open(&format!("jellyfin.movies.{}", hex(3)));
+    assert_eq!(forged.code(), "not_found");
+    assert_eq!(
+        titles(&open("jellyfin.continue").json()),
+        ["Newest", "Main film"]
+    );
+
+    // The shell names the item behind a location that says nothing.
+    *player.shell.state.lock().unwrap() = HostState {
+        status: PlaybackStatus::Playing,
+        title: Some("Main film".into()),
+        media: Some("okpjellyfin://opaque".into()),
+        item: Some(hex(11)),
+        ..HostState::default()
+    };
+    let playing = player.get("/v1/state", &token).json()["item"].clone();
+    assert_eq!(playing["subtitle"], "2013");
+    assert_eq!(
+        playing["artwork"],
+        format!("/v1/artwork?id=jellyfin.{}", hex(11))
+    );
+
+    let lines: Vec<_> = calls
+        .join()
+        .unwrap()
+        .into_iter()
+        .map(|call| call.line)
+        .collect();
+    for (line, library) in lines[2..].iter().zip([2, 1, 2, 3]) {
+        assert!(
+            line.contains(&format!("parentId={}", hex(library))),
+            "{line}"
+        );
+    }
+    assert!(lines[4].contains("/UserItems/Resume"));
+}
+
 // ---- YouTube ---------------------------------------------------------------
 
 #[test]

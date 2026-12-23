@@ -586,6 +586,7 @@ impl Jellyfin {
                         let (page, identities) = catalogue(
                             server,
                             visibility,
+                            None,
                             false,
                             Some(query.trim()),
                             true,
@@ -700,23 +701,37 @@ impl Jellyfin {
                     ),
                     Action::Resume { browse } => {
                         let (page, identities) =
-                            catalogue(server, visibility, true, None, browse, &self.viewing)?;
+                            catalogue(server, visibility, None, true, None, browse, &self.viewing)?;
                         (Shelf::Resume, browse, page, identities)
                     }
                     Action::Recent { browse } => {
-                        let (page, identities) =
-                            catalogue(server, visibility, false, None, browse, &self.viewing)?;
+                        let (page, identities) = catalogue(
+                            server,
+                            visibility,
+                            None,
+                            false,
+                            None,
+                            browse,
+                            &self.viewing,
+                        )?;
                         (Shelf::Recent, browse, page, identities)
                     }
                     Action::Movies { offset, browse } => {
-                        let (page, identities) =
-                            movies(server, visibility, offset, browse, self.viewing.private)?;
+                        let (page, identities) = movies(
+                            server,
+                            visibility,
+                            None,
+                            offset,
+                            browse,
+                            self.viewing.private,
+                        )?;
                         (Shelf::Movies(offset), browse, page, identities)
                     }
                     Action::Search { query, browse } => {
                         let (page, identities) = catalogue(
                             server,
                             visibility,
+                            None,
                             false,
                             Some(query.trim()),
                             browse,
@@ -947,9 +962,11 @@ fn fields(browse: bool) -> &'static str {
     }
 }
 
+/// `within` limits the search to the contents of one library.
 fn catalogue(
     server: &Server,
     visibility: &Visibility,
+    within: Option<Uuid>,
     resume: bool,
     query: Option<&str>,
     browse: bool,
@@ -970,6 +987,10 @@ fn catalogue(
         ),
         ("fields", fields(browse)),
     ];
+    let within = within.map(|root| root.simple().to_string());
+    if let Some(root) = &within {
+        params.push(("parentId", root));
+    }
     let path = if resume {
         params.push(("mediaTypes", "Video"));
         "/UserItems/Resume"
@@ -1037,6 +1058,7 @@ fn catalogue(
 fn movies(
     server: &Server,
     visibility: &Visibility,
+    within: Option<Uuid>,
     offset: u32,
     browse: bool,
     private: bool,
@@ -1054,21 +1076,24 @@ fn movies(
     {
         return Err(Failure::InvalidRequest);
     }
-    let reply = server.get(
-        "/Items",
-        &[
-            ("recursive", "true"),
-            ("includeItemTypes", "Movie"),
-            ("collapseBoxSetItems", "false"),
-            ("sortBy", "SortName"),
-            ("sortOrder", "Ascending"),
-            ("enableUserData", if private { "false" } else { "true" }),
-            ("enableTotalRecordCount", "true"),
-            ("fields", fields(browse)),
-            ("startIndex", &offset.to_string()),
-            ("limit", &limit.to_string()),
-        ],
-    )?;
+    let (start, count) = (offset.to_string(), limit.to_string());
+    let within = within.map(|root| root.simple().to_string());
+    let mut params = vec![
+        ("recursive", "true"),
+        ("includeItemTypes", "Movie"),
+        ("collapseBoxSetItems", "false"),
+        ("sortBy", "SortName"),
+        ("sortOrder", "Ascending"),
+        ("enableUserData", if private { "false" } else { "true" }),
+        ("enableTotalRecordCount", "true"),
+        ("fields", fields(browse)),
+        ("startIndex", start.as_str()),
+        ("limit", count.as_str()),
+    ];
+    if let Some(root) = &within {
+        params.push(("parentId", root));
+    }
+    let reply = server.get("/Items", &params)?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
     let total = reply["TotalRecordCount"]
         .as_u64()

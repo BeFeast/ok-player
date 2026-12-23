@@ -183,9 +183,11 @@ fn describe(state: &HostState, catalogue: &RemoteCatalogue) -> Value {
 
 fn current(state: &HostState, catalogue: &RemoteCatalogue) -> Known {
     let (id, artwork) = state
-        .media
+        .item
         .as_deref()
-        .and_then(identify)
+        .and_then(|item| uuid::Uuid::try_parse(item).ok())
+        .map(|item| (jellyfin_video_id(item), Some(library_artwork(item))))
+        .or_else(|| state.media.as_deref().and_then(identify))
         .unwrap_or_default();
     let mut known = catalogue.known(&id).unwrap_or_default();
     known.artwork = known.artwork.or(artwork).or_else(|| {

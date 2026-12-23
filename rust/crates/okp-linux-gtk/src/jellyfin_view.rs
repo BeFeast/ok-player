@@ -2863,6 +2863,13 @@ impl LibrarySurface {
         });
     }
 
+    /// The item behind `stream`, when this library opened it.
+    pub(crate) fn playing_item(&self, stream: &str) -> Option<String> {
+        let playing = self.playing.borrow();
+        let playing = playing.as_ref().filter(|video| video.stream == stream)?;
+        Some(playing.id.clone())
+    }
+
     /// The credit line and poster of `stream`, when this library opened it.
     pub(crate) fn now_playing(
         &self,
