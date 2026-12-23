@@ -14,11 +14,12 @@ public class YouTubeResolverTests
         return link!;
     }
 
-    private static YouTubeResolver Resolver(YouTubeResolver.ToolRunner run, string? tool = "yt-dlp.exe")
-        => new(() => tool, run, Soon);
+    private static YouTubeResolver Resolver(YouTubeResolver.ToolRunner run, string? tool = "yt-dlp.exe", string? runtime = "deno.exe")
+        => new(() => tool, () => runtime, run, Soon);
 
-    private static async Task<YouTubeResolveException> FailureAsync(YouTubeResolver.ToolRunner run, string? tool = "yt-dlp.exe")
-        => await Assert.ThrowsAsync<YouTubeResolveException>(() => Resolver(run, tool).ResolveAsync(Link()));
+    private static async Task<YouTubeResolveException> FailureAsync(
+        YouTubeResolver.ToolRunner run, string? tool = "yt-dlp.exe", string? runtime = "deno.exe")
+        => await Assert.ThrowsAsync<YouTubeResolveException>(() => Resolver(run, tool, runtime).ResolveAsync(Link()));
 
     // ---- running yt-dlp ----
 
@@ -91,7 +92,7 @@ public class YouTubeResolverTests
         Assert.Equal(YouTubeErrorKind.BadMetadata, (await FailureAsync((_, _, _, _) => throw new InvalidDataException())).Kind);
         var blocked = await FailureAsync((_, _, _, _) => throw new Win32Exception(5, @"C:\Users\Anna\yt-dlp.exe denied"));
         Assert.Equal(YouTubeErrorKind.ToolBlocked, blocked.Kind);
-        Assert.DoesNotContain("Anna", blocked.Message + blocked.LogDetail);
+        Assert.DoesNotContain("Anna", blocked.ToString());
     }
 
     [Fact]
@@ -114,15 +115,15 @@ public class YouTubeResolverTests
         string managed = Path.Combine(data, "OkPlayer", "tools", "yt-dlp.exe");
         string onPath = Path.Combine(bin, "yt-dlp.exe");
         string path = "relative" + Path.PathSeparator + Path.PathSeparator + "." + Path.PathSeparator + bin;
-        string? Find(params string[] present) => YouTubeResolver.FindTool(app, data, path, present.Contains);
+        string? Find(params string[] present) => YouTubeResolver.FindTool("yt-dlp.exe", app, data, path, present.Contains);
 
         Assert.Equal(bundled, Find(onPath, managed, bundled));
         Assert.Equal(managed, Find(onPath, managed));
         Assert.Equal(onPath, Find(onPath));
         Assert.Null(Find());
         // The current folder may hold a downloaded yt-dlp.exe: relative PATH entries are never used.
-        Assert.Null(YouTubeResolver.FindTool(app, "", path, candidate => !Path.IsPathFullyQualified(candidate)));
-        Assert.Null(YouTubeResolver.FindTool(app, data, null, _ => false));
+        Assert.Null(YouTubeResolver.FindTool("yt-dlp.exe", app, "", path, candidate => !Path.IsPathFullyQualified(candidate)));
+        Assert.Null(YouTubeResolver.FindTool("yt-dlp.exe", app, data, null, _ => false));
     }
 
     // ---- error classification and privacy ----
@@ -137,6 +138,7 @@ public class YouTubeResolverTests
     [InlineData("ERROR: [youtube] x: The uploader has not made this video available. This video is not available in your country", YouTubeErrorKind.Unavailable)]
     [InlineData("ERROR: [youtube] x: Unable to download webpage: [Errno 11001] getaddrinfo failed; update yt-dlp with yt-dlp -U", YouTubeErrorKind.Network)]
     [InlineData("ERROR: [youtube] x: Unable to extract initial player response; please report this issue", YouTubeErrorKind.Outdated)]
+    [InlineData("Usage: yt-dlp.exe [OPTIONS] URL\n\nyt-dlp.exe: error: no such option: --js-runtimes", YouTubeErrorKind.Outdated)]
     [InlineData("ERROR: something new", YouTubeErrorKind.Failed)]
     [InlineData("", YouTubeErrorKind.Failed)]
     public async Task Stderr_maps_to_an_actionable_error(string stderr, YouTubeErrorKind expected)
@@ -148,36 +150,65 @@ public class YouTubeResolverTests
     }
 
     [Theory]
-    [InlineData(@"ERROR: could not read C:\Users\Anna Maria de Luca\cookies.txt SECRET")]
-    [InlineData(@"ERROR: could not read 'C:/Users/SECRET/cookies.txt'")]
-    [InlineData("ERROR: could not read /home/SECRET/cookies.txt")]
-    [InlineData(@"ERROR: could not read \\nas\SECRET\cookies.txt")]
-    [InlineData(@"ERROR: could not read %USERPROFILE%\SECRET.txt")]
-    [InlineData("ERROR: bad request {'Cookie': 'SID=SECRET; HSID=SECRET'}")]
-    [InlineData("ERROR: bad request Authorization: Bearer SECRET")]
-    [InlineData("ERROR: bad option --password SECRET")]
-    [InlineData("ERROR: HTTP Error 403 https://rr3.googlevideo.com/videoplayback?expire=1&sig=SECRET")]
-    [InlineData("ERROR: https://user:SECRET@www.youtube.com/watch?v=x")]
-    [InlineData("ERROR: https://user:SECRET@www.youtube.com/live failed")]
-    [InlineData("ERROR: po_token=SECRET rejected")]
-    [InlineData("ERROR: visitor AOq0QJ8wRQIgSECRETabcdefghij123456 rejected")]
-    [InlineData("ERROR: failed\nTraceback SECRET")]
-    public void Private_data_reaches_neither_the_user_nor_the_log(string stderr)
+    [InlineData("ERROR: [youtube] dQw4w9WgXcQ: Video unavailable", "Unavailable")]
+    [InlineData("ERROR: [youtube] dQw4w9WgXcQ: Private video", "PrivateVideo")]
+    [InlineData(@"ERROR: could not read C:\Users\Anna Maria\cookies.txt dQw4w9WgXcQ", "Failed")]
+    [InlineData("ERROR: https://user:SECRET@www.youtube.com/watch?v=dQw4w9WgXcQ&sig=SECRET", "Failed")]
+    public void The_log_names_only_the_kind_of_failure(string stderr, string kind)
     {
-        var error = YouTubeErrors.FromStderr(stderr);
-        Assert.DoesNotContain("SECRET", error.LogDetail);
-        Assert.DoesNotContain("Luca", error.LogDetail);
-        Assert.DoesNotContain("SECRET", error.ToString());
+        var error = YouTubeErrors.FromStderr(stderr, hasRuntime: true);
+        Assert.Equal("youtube open failed: " + kind, YouTubeErrors.LogLine(error));
+        foreach (string secret in new[] { "dQw4w9WgXcQ", "Anna", "SECRET" })
+            Assert.DoesNotContain(secret, error.ToString());
     }
 
     [Fact]
-    public void The_log_keeps_the_readable_part_of_the_reason()
+    public void An_unexpected_error_is_logged_by_type()
+        => Assert.Equal("youtube open failed: IOException",
+            YouTubeErrors.LogLine(new IOException("https://www.youtube.com/watch?v=dQw4w9WgXcQ")));
+
+    // ---- the JavaScript runtime ----
+
+    [Theory]
+    [InlineData("ERROR: [youtube] x: Requested format is not available. Use --list-formats for a list of available formats", YouTubeErrorKind.Outdated)]
+    [InlineData("ERROR: [youtube] x: No video formats found!", YouTubeErrorKind.Unavailable)]
+    public async Task Missing_formats_are_blamed_on_a_missing_deno(string stderr, YouTubeErrorKind withDeno)
     {
-        Assert.Equal("[youtube] dQw4w9WgXcQ: Video unavailable",
-            YouTubeErrors.FromStderr("ERROR: [youtube] dQw4w9WgXcQ: Video unavailable").LogDetail);
-        Assert.Equal("Unable to open [address] after 3 attempts",
-            YouTubeErrors.Redact("ERROR: Unable to open https://media.test/v?sig=SECRET after 3 attempts"));
-        Assert.Equal(201, YouTubeErrors.Redact(string.Concat(Enumerable.Repeat("word ", 100))).Length);
+        YouTubeResolver.ToolRunner run = (_, _, _, _) => Task.FromResult(new ToolOutput(1, "", stderr));
+
+        var error = await FailureAsync(run, runtime: null);
+        Assert.Equal(YouTubeErrorKind.RuntimeMissing, error.Kind);
+        Assert.Contains("Deno", error.Title);
+        Assert.Contains("deno.exe", error.Message);
+
+        Assert.Equal(withDeno, (await FailureAsync(run)).Kind);
+    }
+
+    [Theory]
+    [InlineData("ERROR: [youtube] x: Video unavailable", YouTubeErrorKind.Unavailable)]
+    [InlineData("ERROR: [youtube] x: Private video", YouTubeErrorKind.PrivateVideo)]
+    [InlineData("ERROR: [youtube] x: getaddrinfo failed", YouTubeErrorKind.Network)]
+    public async Task Other_failures_keep_their_cause_without_deno(string stderr, YouTubeErrorKind expected)
+        => Assert.Equal(expected, (await FailureAsync(
+            (_, _, _, _) => Task.FromResult(new ToolOutput(1, "", stderr)), runtime: null)).Kind);
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(@"C:\Program Files\Deno\deno.exe")]
+    public async Task Every_run_names_the_deno_that_was_found(string? runtime)
+    {
+        var runs = new List<IReadOnlyList<string>>();
+        await FailureAsync((_, arguments, _, _) =>
+        {
+            runs.Add(arguments);
+            return Task.FromResult(new ToolOutput(1, "", "ERROR: [youtube] x: Sign in to confirm you're not a bot"));
+        }, runtime: runtime);
+        Assert.Equal(2, runs.Count);
+        foreach (var run in runs)
+        {
+            int at = run.ToList().IndexOf("--js-runtimes");
+            Assert.Equal(runtime is null ? null : "deno:" + runtime, at < 0 ? null : run[at + 1]);
+        }
     }
 
     [Fact]
@@ -193,13 +224,17 @@ public class YouTubeResolverTests
 
     // ---- the real process runner, with the system shell as the tool ----
 
+    // Never the system temp folder itself: the runner removes old run folders from its root.
+    private static readonly string OwnTempRoot = Path.Combine(Path.GetTempPath(), "okplayer-test-runs");
+
     private static Task<ToolOutput> ShellAsync(
-        string windows, string unix, TimeSpan timeout, int maxOutput = 1 << 20, CancellationToken cancellation = default)
+        string windows, string unix, TimeSpan timeout, int maxOutput = 1 << 20, CancellationToken cancellation = default,
+        string? tempRoot = null)
         => OperatingSystem.IsWindows()
             ? BoundedProcess.RunAsync(
                 Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
-                new[] { "-NoProfile", "-NonInteractive", "-Command", windows }, timeout, maxOutput, cancellation)
-            : BoundedProcess.RunAsync("/bin/sh", new[] { "-c", unix }, timeout, maxOutput, cancellation);
+                new[] { "-NoProfile", "-NonInteractive", "-Command", windows }, timeout, maxOutput, tempRoot ?? OwnTempRoot, cancellation)
+            : BoundedProcess.RunAsync("/bin/sh", new[] { "-c", unix }, timeout, maxOutput, tempRoot ?? OwnTempRoot, cancellation);
 
     [Fact]
     public async Task Both_streams_and_the_exit_code_are_captured()
@@ -239,10 +274,69 @@ public class YouTubeResolverTests
         await File.WriteAllTextAsync(notAProgram, "not a program");
         try
         {
-            var resolver = new YouTubeResolver(() => notAProgram, BoundedProcess.RunAsync, Soon);
+            var resolver = new YouTubeResolver(() => notAProgram, () => null, BoundedProcess.RunAsync, Soon);
             var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link()));
             Assert.Equal(YouTubeErrorKind.ToolBlocked, error.Kind);
         }
         finally { File.Delete(notAProgram); }
     }
+
+    // ---- the temp folder of a run ----
+
+    private static async Task InTempRootAsync(Func<string, Task> test)
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"okplayer-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try { await test(root); }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    // Like the single-file yt-dlp: unpack into the temp folder, keep a file open, and get no chance to clean up.
+    private const string UnpackOnWindows =
+        "$d = New-Item -ItemType Directory (Join-Path ([IO.Path]::GetTempPath()) '_MEI1'); "
+        + "$f = [IO.File]::Create((Join-Path $d.FullName 'python.dll')); ";
+    private const string UnpackOnUnix = "mkdir \"$TMPDIR/_MEI1\"; exec 3>\"$TMPDIR/_MEI1/python.dll\"; ";
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task A_killed_tool_leaves_nothing_in_the_temp_folder(bool cancelled) => InTempRootAsync(async root =>
+    {
+        using var cancel = new CancellationTokenSource();
+        Task<ToolOutput> run = ShellAsync(UnpackOnWindows + "Start-Sleep 60", UnpackOnUnix + "sleep 60",
+            cancelled ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(8), cancellation: cancel.Token, tempRoot: root);
+        while (!run.IsCompleted && Directory.GetFiles(root, "python.dll", SearchOption.AllDirectories).Length == 0)
+            await Task.Delay(50);
+        Assert.False(run.IsCompleted, "the tool was not unpacked in time");
+
+        if (cancelled)
+            cancel.Cancel();
+        Exception error = (await Record.ExceptionAsync(() => run))!;
+        Assert.Equal(cancelled, error is OperationCanceledException);
+        Assert.Equal(!cancelled, error is TimeoutException);
+        Assert.Empty(Directory.GetFileSystemEntries(root));
+    });
+
+    [Fact]
+    public Task A_finished_tool_leaves_nothing_either() => InTempRootAsync(async root =>
+    {
+        ToolOutput output = await ShellAsync(UnpackOnWindows + "[Console]::Out.Write($d.FullName)",
+            UnpackOnUnix + "printf %s \"$TMPDIR/_MEI1\"", Soon, tempRoot: root);
+        Assert.StartsWith(root, output.StandardOutput);
+        Assert.Empty(Directory.GetFileSystemEntries(root));
+    });
+
+    [Fact]
+    public Task Only_run_folders_of_an_earlier_crash_are_removed() => InTempRootAsync(async root =>
+    {
+        string crashed = Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N"))).FullName;
+        string running = Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N"))).FullName;
+        string foreign = Directory.CreateDirectory(Path.Combine(root, "somebody-elses-folder")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(crashed, "python.dll"), "x");
+        Directory.SetLastWriteTimeUtc(crashed, DateTime.UtcNow.AddHours(-2));
+        Directory.SetLastWriteTimeUtc(foreign, DateTime.UtcNow.AddHours(-2));
+
+        await ShellAsync("exit 0", "exit 0", Soon, tempRoot: root);
+        Assert.Equal(new[] { foreign, running }.Order(), Directory.GetFileSystemEntries(root).Order());
+    });
 }

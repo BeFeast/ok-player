@@ -77,7 +77,8 @@ public sealed partial class PlayerView : UserControl
     public ObservableCollection<BookmarkEntry> Bookmarks { get; } = new();
     private int _previewToken; // ignores stale async thumbnail results
     private bool _viewUnloaded; // Closed and Unloaded share one terminal shutdown
-    private int _openGeneration;      // bumps per file open; a stale chapter-warm pass bails on mismatch
+    private OkPlayer.Core.OpenTracker _opens => Vm.Opens;
+    private int _openGeneration => _opens.Generation; // bumps per file open; a stale chapter-warm pass bails on mismatch
     private bool _chapterWarmBusy;     // a chapter-thumbnail warm pass is running (single-flight)
     private bool _chapterWarmDirty;    // the chapter set changed (or a retry is wanted) — re-walk it
     private int _timelineWarmGen = -1; // the open generation a coarse seek-preview warm is already running for
@@ -231,9 +232,9 @@ public sealed partial class PlayerView : UserControl
     {
         if (_viewUnloaded) return;
         _viewUnloaded = true;
-        CancelYouTubeOpen();
+        _opens.CancelLookup();
         Log.Step("player shutdown: stopping timers and saving progress");
-        _openGeneration++;
+        _opens.NextGeneration();
         _previewToken++;
         _saveTimer.Stop();
         _idleTimer.Stop();
@@ -1463,6 +1464,7 @@ public sealed partial class PlayerView : UserControl
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
             return;
         }
+        _opens.CancelLookup();
         SaveProgress();          // persist the outgoing file's position before we unload it
         if (_panelOpen)
             TogglePanel();       // collapse the side panel — its chapters/bookmarks/up-next are now empty
@@ -1472,7 +1474,7 @@ public sealed partial class PlayerView : UserControl
         _explicitResume = null;
         _resumeTarget = -1;
         _resumeSubId = _resumeAudioId = null;
-        _openGeneration++;       // invalidate any in-flight chapter/thumbnail warm for the closed file
+        _opens.NextGeneration(); // invalidate any in-flight chapter/thumbnail warm for the closed file
         CloseLyrics();           // back to the welcome surface — drop the lyrics overlay…
         ResetLyricsData();       // …and the loaded sheet
         _loading = false;        // a close during a slow playlist/file open owns the loading state: drop the spinner…
@@ -2750,7 +2752,7 @@ public sealed partial class PlayerView : UserControl
         }
         if (youTube is not null)
             pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
-        CancelYouTubeOpen();
+        _opens.CancelLookup();
         if (!pathOrUrl.Contains("://") &&
             (pathOrUrl.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) ||
              pathOrUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)))
@@ -2766,6 +2768,7 @@ public sealed partial class PlayerView : UserControl
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
             _youTubeVideo = null;
+            _opens.Accept(engineIsWaiting: youTube is not null);
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
@@ -2780,7 +2783,7 @@ public sealed partial class PlayerView : UserControl
             _explicitResume = null; // a launch resume belongs only to its launch file (the two launch paths set it
                                     // again right after this call); clearing here drops a stale value if that file
                                     // never reported a Duration, so the next normal open isn't force-seeked.
-            _openGeneration++;     // invalidate any in-flight chapter-warm pass for the previous file
+            _opens.NextGeneration(); // invalidate any in-flight chapter-warm pass for the previous file
             _panelTabUserChosen = false; // a new file re-defaults the panel tab (audio -> Up Next, video -> Chapters)
             ResetLyricsData();     // drop the prior file's lyrics; an open overlay reloads when the new tags arrive
             // resume only when the user keeps that on (Settings -> Playback) and didn't ask to start over
@@ -2808,7 +2811,7 @@ public sealed partial class PlayerView : UserControl
             UpdatePlaylist(pathOrUrl);        // (re)build the folder-as-playlist around this file
             _ = LoadNfoTitleAsync(pathOrUrl); // prefer a curated title from a local .nfo sidecar (Kodi/Jellyfin)
             if (youTube is not null)
-                _ = PlayYouTubeAsync(youTube, _openGeneration);
+                _ = PlayYouTubeAsync(youTube);
         }
         catch (Exception)
         {
@@ -3035,7 +3038,7 @@ public sealed partial class PlayerView : UserControl
         _loadWatchdog.Stop();
         _loadWatchdog.Start();
         ApplyMediaPresence();
-        int gen = ++_openGeneration; // a newer open (file/folder/another playlist) supersedes this load
+        int gen = _opens.NextGeneration(); // a newer open (file/folder/another playlist) supersedes this load
 
         System.Collections.Generic.List<string> valid;
         try
@@ -3372,7 +3375,7 @@ public sealed partial class PlayerView : UserControl
         // else meanwhile, that newer action must win — claim a generation up front and bail if it's superseded,
         // so a slow scan can't silently replace whatever is playing by the time it finishes. (_openGeneration is
         // UI-thread-only and bumped by OpenMedia/CloseFile; the continuation resumes on the UI thread.)
-        int gen = ++_openGeneration;
+        int gen = _opens.NextGeneration(); // a YouTube lookup goes on: the folder may hold no media
         var media = await Task.Run(() => OkPlayer.Core.FolderScan.MediaFiles(folderPath));
         if (gen != _openGeneration)
             return; // a newer open/drop took over while we were scanning — don't clobber it
@@ -3465,7 +3468,7 @@ public sealed partial class PlayerView : UserControl
             {
                 var uri = await data.GetWebLinkAsync();
                 if (uri is not null)
-                    return uri.ToString();
+                    return OkPlayer.Core.YouTubeLink.DroppedAddress(uri);
             }
         }
         catch { /* fall through to text */ }

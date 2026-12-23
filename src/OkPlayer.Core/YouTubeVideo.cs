@@ -44,6 +44,7 @@ public sealed record YouTubeVideo
 public static class YouTubeMetadata
 {
     private const int MaxLabelLength = 300;
+    private const double MaxDuration = 366 * 24 * 3600; // a longer one is not real, and would overflow a TimeSpan
     private const int MaxDescriptionLength = 5000; // YouTube's own limit
 
     private static readonly HashSet<string> NonMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -61,7 +62,7 @@ public static class YouTubeMetadata
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
-            throw new YouTubeResolveException(YouTubeErrorKind.BadMetadata, "unreadable JSON metadata");
+            throw new YouTubeResolveException(YouTubeErrorKind.BadMetadata);
         }
     }
 
@@ -71,7 +72,7 @@ public static class YouTubeMetadata
     private static YouTubeVideo Read(JsonElement entry, YouTubeLink link)
     {
         Streams streams = PickStreams(entry)
-            ?? throw new YouTubeResolveException(YouTubeErrorKind.BadMetadata, "no playable stream in the metadata");
+            ?? throw new YouTubeResolveException(YouTubeErrorKind.BadMetadata);
         bool live = Bool(entry, "is_live") || Text(entry, "live_status") == "is_live";
         var video = new YouTubeVideo
         {
@@ -81,7 +82,7 @@ public static class YouTubeMetadata
             UserAgent = Header(streams.Source, "User-Agent") ?? Header(entry, "User-Agent"),
             Referrer = Header(streams.Source, "Referer") ?? Header(entry, "Referer"),
             Title = Label(Text(entry, "title")),
-            Duration = !live && Number(entry, "duration") is double d and > 0 ? d : null,
+            Duration = !live && Number(entry, "duration") is double d and > 0 and <= MaxDuration ? d : null,
             IsLive = live,
         };
         // yt-dlp may answer with another video (a trailer in place of a paid film). It plays, but its page

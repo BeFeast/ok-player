@@ -160,6 +160,25 @@ public class YouTubeMetadataTests
         Assert.Null(video.Description);
     }
 
+    [Theory]
+    [InlineData("1e13")]
+    [InlineData("1e300")]
+    [InlineData("31622401")] // a second over 366 days
+    [InlineData("-5")]
+    public void An_impossible_duration_is_left_out_of_the_details(string duration)
+    {
+        YouTubeVideo video = Parse($$"""{ {{Combined}}, "duration": {{duration}} }""");
+        Assert.Null(video.Duration);
+        Assert.DoesNotContain(VideoDetails.For(video.WatchUrl, video)!.Facts, f => f.Label == "Duration");
+    }
+
+    [Fact]
+    public void A_very_long_video_keeps_its_duration()
+    {
+        YouTubeVideo video = Parse($$"""{ {{Combined}}, "duration": 2146500 }"""); // 596 hours
+        Assert.Contains(("Duration", "596:15:00"), VideoDetails.For(video.WatchUrl, video)!.Facts);
+    }
+
     [Fact]
     public void Live_video_has_no_duration_or_chapters()
     {

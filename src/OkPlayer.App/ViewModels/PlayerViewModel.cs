@@ -208,6 +208,9 @@ public partial class PlayerViewModel : ObservableObject
         _dispatcher = null;
     }
 
+    /// <summary>Which open the player is serving. The view drives it.</summary>
+    public OkPlayer.Core.OpenTracker Opens { get; } = new();
+
     // ---- engine events (raised on the pump thread) ----
 
     private void OnFileLoaded(object? sender, System.EventArgs e)
@@ -220,6 +223,8 @@ public partial class PlayerViewModel : ObservableObject
         var chapters = ReadChapters();
         _dispatcher?.TryEnqueue(() =>
         {
+            if (Opens.EngineIsWaiting)
+                return; // the previous file, reported after a YouTube lookup replaced it
             _awaitingSeek = false;
             HasMedia = true;
             ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff);
@@ -287,6 +292,8 @@ public partial class PlayerViewModel : ObservableObject
             return; // EOF holds the last frame (keep-open); only a real failure clears to the empty state
         _dispatcher?.TryEnqueue(() =>
         {
+            if (Opens.EngineIsWaiting)
+                return; // the previous file failed; the lookup that replaced it still runs
             HasMedia = false;
             MediaTitle = string.Empty;
             _nfoTitle = null; // so a late media-title after the failure can't restore the dead file's .nfo title

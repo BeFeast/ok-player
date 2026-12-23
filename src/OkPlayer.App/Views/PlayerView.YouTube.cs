@@ -12,23 +12,16 @@ namespace OkPlayer.App.Views;
 public sealed partial class PlayerView
 {
     private readonly YouTubeResolver _youTubeResolver = new();
-    private CancellationTokenSource? _youTubeOpen; // the lookup in flight, or null
-    private YouTubeVideo? _youTubeVideo;           // the video the engine was last given, or null
+    private YouTubeVideo? _youTubeVideo; // the video the engine was last given, or null
 
     private static bool IsYouTube(string path) => YouTubeLink.Classify(path, out _) != YouTubeLinkKind.NotYouTube;
-
-    private void CancelYouTubeOpen()
-    {
-        _youTubeOpen?.Cancel();
-        _youTubeOpen = null;
-    }
 
     /// <summary>Drop a lookup the user no longer waits for and return to the welcome screen.</summary>
     private void AbandonYouTubeOpen()
     {
-        if (_youTubeOpen is null)
+        if (!_opens.LookupInFlight)
             return;
-        CancelYouTubeOpen();
+        _opens.CancelLookup();
         _currentPath = null;
         _loading = false;
         ApplyMediaPresence();
@@ -42,17 +35,17 @@ public sealed partial class PlayerView
         engine.CommandAsync("stop");
     }
 
-    private async Task PlayYouTubeAsync(YouTubeLink link, int generation)
+    private async Task PlayYouTubeAsync(YouTubeLink link)
     {
         _loadWatchdog.Stop(); // the lookup has its own deadline; the watchdog covers the engine's part
-        using var open = new CancellationTokenSource();
-        _youTubeOpen = open;
+        using CancellationTokenSource open = _opens.BeginLookup();
         try
         {
             // Off the UI thread: looking for yt-dlp touches the disk, and PATH may name a dead network share.
             YouTubeVideo video = await Task.Run(() => _youTubeResolver.ResolveAsync(link, open.Token), open.Token);
-            if (!IsCurrentOpen(open, generation) || Video.Engine is not { } engine)
+            if (!IsCurrentOpen(open) || Video.Engine is not { } engine)
                 return;
+            _opens.SourceFound();
             engine.CommandAsync(YouTubeLoad.Command(video));
             _youTubeVideo = video;
             _loadWatchdog.Start();
@@ -60,30 +53,27 @@ public sealed partial class PlayerView
         catch (OperationCanceledException) { /* superseded, closed or shutting down */ }
         catch (YouTubeResolveException ex)
         {
-            Log.Step($"youtube open failed: {ex.Kind} {ex.LogDetail}");
-            if (IsCurrentOpen(open, generation))
+            Log.Step(YouTubeErrors.LogLine(ex));
+            if (IsCurrentOpen(open))
                 await FailYouTubeOpenAsync(ex.Title, ex.Message);
         }
         catch (Exception ex)
         {
-            // Only the type: an engine error message quotes the whole command with its signed addresses.
-            Log.Step("youtube open failed: " + ex.GetType().Name);
-            if (IsCurrentOpen(open, generation))
+            Log.Step(YouTubeErrors.LogLine(ex));
+            if (IsCurrentOpen(open))
                 await FailYouTubeOpenAsync(YouTubeErrors.Title(YouTubeErrorKind.Failed), YouTubeErrors.Message(YouTubeErrorKind.Failed));
         }
         finally
         {
-            if (ReferenceEquals(_youTubeOpen, open))
-                _youTubeOpen = null;
+            _opens.EndLookup(open);
         }
     }
 
-    private bool IsCurrentOpen(CancellationTokenSource open, int generation)
-        => !_viewUnloaded && ReferenceEquals(_youTubeOpen, open) && generation == _openGeneration;
+    private bool IsCurrentOpen(CancellationTokenSource open) => !_viewUnloaded && _opens.IsCurrent(open);
 
     private async Task FailYouTubeOpenAsync(string title, string message)
     {
-        _youTubeOpen = null;
+        _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
         _loading = false;
         ApplyMediaPresence();
         var dialog = new ContentDialog

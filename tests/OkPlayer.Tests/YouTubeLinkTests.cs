@@ -20,6 +20,11 @@ public class YouTubeLinkTests
     [InlineData("https://www.youtube.com/live/dQw4w9WgXcQ?feature=share")]
     [InlineData("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM")]
     [InlineData("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ")]
+    // punctuation that is legal unescaped in a parameter the player drops
+    [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ&ab_channel=It'sMe")]
+    [InlineData("https://www.youtube.com/watch?ab_channel=Name(Official)&v=dQw4w9WgXcQ")]
+    [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ&ab_channel=Yahoo!*$;x")]
+    [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ&x=$(calc)")]
     public void Every_spelling_of_a_video_becomes_one_watch_url(string text)
     {
         Assert.Equal(YouTubeLinkKind.Video, YouTubeLink.Classify(text, out var link));
@@ -50,7 +55,8 @@ public class YouTubeLinkTests
     [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ\n--exec=calc.exe")]
     [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ&x= --exec calc.exe")]
     [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ;calc.exe")]
-    [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ&x=$(calc)")]
+    [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ$(calc)")]
+    [InlineData("https://www.youtube.com/watch?v=dQw4w9W(XcQ")]
     [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ&x=`calc`")]
     [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ|calc")]
     [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ\"&calc")]
@@ -78,4 +84,18 @@ public class YouTubeLinkTests
         Assert.Equal(YouTubeLinkKind.Refused, YouTubeLink.Classify(text, out var link));
         Assert.Null(link);
     }
+
+    [Theory]
+    [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ&ab_channel=Some%20One")]
+    [InlineData("https://www.youtube.com/watch?v=dQw4w9WgXcQ&ab_channel=A%7CB%22C")]
+    public void A_dropped_link_with_an_escaped_parameter_still_opens(string address)
+    {
+        Assert.Equal(YouTubeLinkKind.Video, YouTubeLink.Classify(YouTubeLink.DroppedAddress(new Uri(address)), out var link));
+        Assert.Equal(Watch, link!.WatchUrl);
+    }
+
+    [Fact]
+    public void Other_dropped_links_keep_their_readable_form()
+        => Assert.Equal("https://example.com/my movie.mkv",
+            YouTubeLink.DroppedAddress(new Uri("https://example.com/my%20movie.mkv")));
 }

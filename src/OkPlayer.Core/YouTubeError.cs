@@ -9,6 +9,7 @@ public enum YouTubeErrorKind
 {
     ToolMissing,
     ToolBlocked,
+    RuntimeMissing,
     BotCheck,
     SignInRequired,
     PrivateVideo,
@@ -21,27 +22,19 @@ public enum YouTubeErrorKind
 }
 
 /// <summary>Why a YouTube link could not be opened. <see cref="Exception.Message"/> is fixed wording for the
-/// user and never quotes yt-dlp: its stderr can carry cookies, signed addresses and local paths.
-/// <see cref="LogDetail"/> is the redacted reason for the application log.</summary>
+/// user and never quotes yt-dlp: its stderr names the video and can carry cookies, signed addresses and local
+/// paths. The exception does not keep that text, so it cannot reach a log either.</summary>
 public sealed class YouTubeResolveException : Exception
 {
-    public YouTubeResolveException(YouTubeErrorKind kind, string? extractorText = null)
-        : base(YouTubeErrors.Message(kind))
-    {
-        Kind = kind;
-        LogDetail = YouTubeErrors.Redact(extractorText);
-    }
+    public YouTubeResolveException(YouTubeErrorKind kind) : base(YouTubeErrors.Message(kind)) => Kind = kind;
 
     public YouTubeErrorKind Kind { get; }
     public string Title => YouTubeErrors.Title(Kind);
-    public string LogDetail { get; }
 }
 
 /// <summary>Classifies yt-dlp failures and keeps private data out of messages and logs.</summary>
 public static class YouTubeErrors
 {
-    private const int MaxDetailLength = 200;
-
     // Checked top to bottom: a private video also says "sign in", and yt-dlp appends its update advice to
     // many unrelated errors, so the specific verdicts come first.
     private static readonly (YouTubeErrorKind Kind, string[] Needles)[] Verdicts =
@@ -65,32 +58,41 @@ public static class YouTubeErrors
         {
             "video unavailable", "video is unavailable", "video is not available", "not available in your country",
             "has been removed", "has been terminated", "no longer available", "this live event will begin",
-            "premieres in", "no video formats found",
+            "premieres in",
+        }),
+        (YouTubeErrorKind.RuntimeMissing, new[]
+        {
+            "requested format is not available", "no video formats found",
         }),
         (YouTubeErrorKind.Outdated, new[]
         {
             "nsig extraction failed", "unable to extract", "sabr", "http error 403", "requested format is not available",
-            "update yt-dlp", "yt-dlp -u",
+            "update yt-dlp", "yt-dlp -u", "no such option",
         }),
+        (YouTubeErrorKind.Unavailable, new[] { "no video formats found" }),
     };
 
-    public static YouTubeResolveException FromStderr(string stderr)
+    /// <param name="hasRuntime">Whether yt-dlp had a JavaScript runtime. Without one it cannot unlock the
+    /// formats of many videos, and missing formats then say nothing about the video or the yt-dlp version.</param>
+    public static YouTubeResolveException FromStderr(string stderr, bool hasRuntime)
     {
         string[] lines = stderr.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         // Only yt-dlp's own verdict counts: a warning about age-restricted formats is not a sign-in gate.
         string[] errors = lines.Where(l => l.StartsWith("ERROR:", StringComparison.Ordinal)).ToArray();
         string verdict = string.Join('\n', errors.Length > 0 ? errors : lines);
         YouTubeErrorKind kind = Verdicts
+            .Where(v => !(hasRuntime && v.Kind == YouTubeErrorKind.RuntimeMissing))
             .Where(v => v.Needles.Any(n => verdict.Contains(n, StringComparison.OrdinalIgnoreCase)))
             .Select(v => (YouTubeErrorKind?)v.Kind)
             .FirstOrDefault() ?? YouTubeErrorKind.Failed;
-        return new YouTubeResolveException(kind, errors.FirstOrDefault() ?? lines.FirstOrDefault());
+        return new YouTubeResolveException(kind);
     }
 
     public static string Title(YouTubeErrorKind kind) => kind switch
     {
         YouTubeErrorKind.ToolMissing => "yt-dlp is not installed",
         YouTubeErrorKind.ToolBlocked => "yt-dlp could not start",
+        YouTubeErrorKind.RuntimeMissing => "Deno is not installed",
         YouTubeErrorKind.BotCheck => "YouTube asked for a bot check",
         YouTubeErrorKind.SignInRequired => "Sign-in required",
         YouTubeErrorKind.PrivateVideo => "Private video",
@@ -104,9 +106,11 @@ public static class YouTubeErrors
     public static string Message(YouTubeErrorKind kind) => kind switch
     {
         YouTubeErrorKind.ToolMissing =>
-            @"YouTube links need yt-dlp. Put yt-dlp.exe in %LOCALAPPDATA%\OkPlayer\tools or add it to PATH, then try again.",
+            @"YouTube links need yt-dlp, and many videos also need Deno. Put yt-dlp.exe and deno.exe in %LOCALAPPDATA%\OkPlayer\tools or add them to PATH, then try again.",
         YouTubeErrorKind.ToolBlocked =>
             "Windows did not let yt-dlp run. Check that the file is complete and not blocked by security software.",
+        YouTubeErrorKind.RuntimeMissing =>
+            @"yt-dlp needs Deno, a JavaScript runtime, to read this YouTube video. Put deno.exe in %LOCALAPPDATA%\OkPlayer\tools or add it to PATH, then try again.",
         YouTubeErrorKind.BotCheck =>
             "YouTube wants to confirm that this network is not a bot. Try again later.",
         YouTubeErrorKind.SignInRequired =>
@@ -121,37 +125,13 @@ public static class YouTubeErrors
         _ => "yt-dlp could not open this video. Try again, or update yt-dlp.",
     };
 
-    /// <summary>The first line of extractor text without anything private. Deliberately blunt: everything from
-    /// a private header, an option or a local path to the end of the line is cut, because values may contain
-    /// spaces; addresses, <c>key=value</c> pairs and long tokens are replaced.</summary>
-    public static string Redact(string? text)
-    {
-        string line = (text ?? string.Empty).Split('\n', '\r')[0].Trim();
-        if (line.StartsWith("ERROR:", StringComparison.Ordinal))
-            line = line["ERROR:".Length..].Trim();
-        line = Address.Replace(line, "[address]");
-        Match tail = PrivateTail.Match(line);
-        if (tail.Success)
-            line = line[..tail.Index] + "[redacted]";
-        line = string.Join(' ', line.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(RedactWord));
-        return line.Length <= MaxDetailLength ? line : line[..MaxDetailLength] + "…";
-    }
+    /// <summary>What a failed open leaves in the application log: the kind of failure and nothing else. Any
+    /// detail could name the video, also in a private session, or quote a signed address.</summary>
+    public static string LogLine(Exception error)
+        => "youtube open failed: " + (error is YouTubeResolveException known ? known.Kind.ToString() : error.GetType().Name);
 
     /// <summary>Hide signed stream addresses in an engine log line; everything else stays readable.</summary>
     public static string RedactStreamAddresses(string text) => StreamAddress.Replace(text, "[stream address]");
-
-    private static string RedactWord(string word)
-        => word.Contains('=') || word.Contains('\\') || (word.Length >= 24 && word.Any(char.IsAsciiDigit)) ? "[redacted]" : word;
-
-    private static readonly Regex Address = new(@"\b[a-z][a-z0-9+.\-]*://[^\s""'<>]+",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex PrivateTail = new(
-        @"[""']?\b(?:set-cookie|cookie|(?:proxy-)?authorization|x-goog-[a-z\-]+|x-youtube-[a-z\-]+)[""']?\s*:"
-        + @"|\b(?:bearer|basic)\s+\S"
-        + @"|--[a-z]"
-        + @"|[""'(]*(?:[a-z]:[\\/]|\\\\|~[\\/]|%[a-z]+%|(?<![^\s""'(=])/[a-z])",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static readonly Regex StreamAddress = new(
         @"edl://.*|https?://[^\s/]*googlevideo\.com\S*",

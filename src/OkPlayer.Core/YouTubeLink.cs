@@ -22,7 +22,10 @@ public enum YouTubeLinkKind
 public sealed record YouTubeLink
 {
     private const int VideoIdLength = 11;
-    private const string UnsafeCharacters = "\"'`<>|;$(){}[]^!*\\";
+
+    // Never valid unescaped in a web address. The legal punctuation ' ( ) ! * $ ; stays allowed: channel names
+    // carry it in parameters that are dropped anyway, and in the id itself it is refused.
+    private const string UnsafeCharacters = "\"`<>|{}[]^\\";
 
     private YouTubeLink(string videoId) => VideoId = videoId;
 
@@ -44,6 +47,11 @@ public sealed record YouTubeLink
         link = new YouTubeLink(id);
         return YouTubeLinkKind.Video;
     }
+
+    /// <summary>The text of a dropped link. <see cref="Uri.ToString"/> unescapes it, and a space or a quote from
+    /// another parameter would then make a good YouTube link look unsafe.</summary>
+    public static string DroppedAddress(Uri uri)
+        => uri.IsAbsoluteUri && IsYouTubeHost(uri.Host) ? uri.AbsoluteUri : uri.ToString();
 
     private static bool IsYouTubeHost(string host)
     {

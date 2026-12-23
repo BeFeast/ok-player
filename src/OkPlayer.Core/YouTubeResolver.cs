@@ -27,14 +27,16 @@ public sealed class YouTubeResolver
     private const string FallbackClients = "tv,visionos,android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless";
 
     private readonly Func<string?> _findTool;
+    private readonly Func<string?> _findRuntime;
     private readonly ToolRunner _run;
     private readonly TimeSpan _timeout;
 
-    public YouTubeResolver() : this(FindTool, BoundedProcess.RunAsync, DefaultTimeout) { }
+    public YouTubeResolver() : this(() => Find("yt-dlp.exe"), () => Find("deno.exe"), BoundedProcess.RunAsync, DefaultTimeout) { }
 
-    internal YouTubeResolver(Func<string?> findTool, ToolRunner run, TimeSpan timeout)
+    internal YouTubeResolver(Func<string?> findTool, Func<string?> findRuntime, ToolRunner run, TimeSpan timeout)
     {
         _findTool = findTool;
+        _findRuntime = findRuntime;
         _run = run;
         _timeout = timeout;
     }
@@ -45,20 +47,22 @@ public sealed class YouTubeResolver
     {
         cancellation.ThrowIfCancellationRequested();
         string tool = _findTool() ?? throw new YouTubeResolveException(YouTubeErrorKind.ToolMissing);
+        string? runtime = _findRuntime();
         try
         {
-            return await ResolveOnceAsync(tool, Arguments(link), link, cancellation).ConfigureAwait(false);
+            return await ResolveOnceAsync(tool, Arguments(link, runtime), runtime is not null, link, cancellation).ConfigureAwait(false);
         }
         catch (YouTubeResolveException ex) when (ex.Kind == YouTubeErrorKind.BotCheck)
         {
             return await ResolveOnceAsync(
-                tool, Arguments(link, "--extractor-args", "youtube:player_client=" + FallbackClients), link, cancellation)
+                tool, Arguments(link, runtime, "--extractor-args", "youtube:player_client=" + FallbackClients),
+                runtime is not null, link, cancellation)
                 .ConfigureAwait(false);
         }
     }
 
     private async Task<YouTubeVideo> ResolveOnceAsync(
-        string tool, IReadOnlyList<string> arguments, YouTubeLink link, CancellationToken cancellation)
+        string tool, IReadOnlyList<string> arguments, bool hasRuntime, YouTubeLink link, CancellationToken cancellation)
     {
         ToolOutput output;
         try
@@ -71,37 +75,40 @@ public sealed class YouTubeResolver
         }
         catch (InvalidDataException)
         {
-            throw new YouTubeResolveException(YouTubeErrorKind.BadMetadata, "too much metadata");
+            throw new YouTubeResolveException(YouTubeErrorKind.BadMetadata);
         }
         catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            throw new YouTubeResolveException(YouTubeErrorKind.ToolBlocked, ex.GetType().Name);
+            throw new YouTubeResolveException(YouTubeErrorKind.ToolBlocked);
         }
         return output.ExitCode == 0
             ? YouTubeMetadata.Parse(output.StandardOutput, link)
-            : throw YouTubeErrors.FromStderr(output.StandardError);
+            : throw YouTubeErrors.FromStderr(output.StandardError, hasRuntime);
     }
 
     /// <summary>The yt-dlp arguments for one link. The user's own yt-dlp configuration is ignored: it can
-    /// change the output or run commands.</summary>
-    private static IReadOnlyList<string> Arguments(YouTubeLink link, params string[] extra) => new List<string>
+    /// change the output or run commands. yt-dlp does not know the player's
+    /// own tools folder, so the Deno found there is named.</summary>
+    private static IReadOnlyList<string> Arguments(YouTubeLink link, string? runtime, params string[] extra) => new List<string>
     {
         "--ignore-config", "--no-playlist", "--no-warnings", "--skip-download", "--dump-single-json",
         "--socket-timeout", "15",
         "--format", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
-    }.Concat(extra).Append("--").Append(link.WatchUrl).ToArray();
+    }.Concat(runtime is null ? Array.Empty<string>() : new[] { "--js-runtimes", "deno:" + runtime })
+        .Concat(extra).Append("--").Append(link.WatchUrl).ToArray();
 
-    private static string? FindTool() => FindTool(
+    private static string? Find(string name) => FindTool(
+        name,
         AppContext.BaseDirectory,
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         Environment.GetEnvironmentVariable("PATH"),
         File.Exists);
 
-    /// <summary>yt-dlp next to the app, then the player's own tools folder, then PATH. Relative PATH entries
-    /// are skipped, so a yt-dlp.exe lying in the current folder is never run.</summary>
-    internal static string? FindTool(string appFolder, string localAppData, string? path, Func<string, bool> exists)
+    /// <summary>The tool next to the app, then the player's own tools folder, then PATH. Relative PATH entries
+    /// are skipped, so a program lying in the current folder is never run.</summary>
+    internal static string? FindTool(
+        string name, string appFolder, string localAppData, string? path, Func<string, bool> exists)
     {
-        const string name = "yt-dlp.exe";
         var folders = new List<string> { appFolder };
         if (localAppData.Length > 0)
             folders.Add(Path.Combine(localAppData, "OkPlayer", "tools"));
@@ -126,14 +133,38 @@ internal static class BoundedProcess
     private const int MaxOutputBytes = 64 * 1024 * 1024;
     private const int MaxErrorBytes = 64 * 1024;
 
+    // Longer than any run may take, so the folder of a run in another player window is left alone.
+    private static readonly TimeSpan AbandonedAfter = TimeSpan.FromHours(1);
+    private static readonly string TempRoot = Path.Combine(Path.GetTempPath(), "OkPlayer-tools");
+
     public static Task<ToolOutput> RunAsync(
         string executable, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellation)
-        => RunAsync(executable, arguments, timeout, MaxOutputBytes, cancellation);
+        => RunAsync(executable, arguments, timeout, MaxOutputBytes, TempRoot, cancellation);
 
     /// <exception cref="TimeoutException">The deadline passed; the process tree was killed.</exception>
     /// <exception cref="InvalidDataException">The tool printed more than <paramref name="maxOutputBytes"/>.</exception>
     internal static async Task<ToolOutput> RunAsync(
-        string executable, IReadOnlyList<string> arguments, TimeSpan timeout, int maxOutputBytes, CancellationToken cancellation)
+        string executable, IReadOnlyList<string> arguments, TimeSpan timeout, int maxOutputBytes, string tempRoot,
+        CancellationToken cancellation)
+    {
+        // The single-file yt-dlp unpacks itself into the temp folder and cleans up only when it ends by itself.
+        // With a folder of its own, a killed run can be cleaned up here.
+        RemoveAbandoned(tempRoot);
+        string temp = Path.Combine(tempRoot, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        try
+        {
+            return await RunInAsync(temp, executable, arguments, timeout, maxOutputBytes, cancellation).ConfigureAwait(false);
+        }
+        finally
+        {
+            await RemoveAsync(temp).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<ToolOutput> RunInAsync(
+        string temp, string executable, IReadOnlyList<string> arguments, TimeSpan timeout, int maxOutputBytes,
+        CancellationToken cancellation)
     {
         var start = new ProcessStartInfo
         {
@@ -145,6 +176,8 @@ internal static class BoundedProcess
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
+        foreach (string variable in new[] { "TEMP", "TMP", "TMPDIR" })
+            start.Environment[variable] = temp;
         foreach (string argument in arguments)
             start.ArgumentList.Add(argument); // never a command line built by hand
 
@@ -194,6 +227,42 @@ internal static class BoundedProcess
             }
         }
         return (kept.ToArray(), truncated);
+    }
+
+    // Windows refuses to delete the files of a killed process until the process is really gone.
+    private static async Task RemoveAsync(string folder)
+    {
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            try
+            {
+                Directory.Delete(folder, recursive: true);
+                return;
+            }
+            catch (DirectoryNotFoundException) { return; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                await Task.Delay(100).ConfigureAwait(false);
+            }
+        }
+        // Still held, e.g. by a virus scan: RemoveAbandoned gets it in a later run.
+    }
+
+    // What a run leaves when the player itself exits or crashes in the middle of it.
+    private static void RemoveAbandoned(string tempRoot)
+    {
+        if (!Directory.Exists(tempRoot))
+            return;
+        foreach (string folder in Directory.GetDirectories(tempRoot))
+        {
+            try
+            {
+                if (Guid.TryParseExact(Path.GetFileName(folder), "N", out _) // never a folder this class did not name
+                    && DateTime.UtcNow - Directory.GetLastWriteTimeUtc(folder) > AbandonedAfter)
+                    Directory.Delete(folder, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* the next run tries again */ }
+        }
     }
 
     private static void Kill(Process process)
