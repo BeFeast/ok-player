@@ -464,6 +464,39 @@ class AllocationRerunTests(unittest.TestCase):
         self.assertIn("Conclusion: success", report)
         self.assertFalse(any(line.startswith("Cause:") for line in report), report)
 
+    def test_a_build_refused_for_an_hour_is_still_asked_for_until_the_time_runs_out(self):
+        # GitHub run 51306459405 was refused three times in 50 minutes, and the bridge gave
+        # up with 90 of its 140 minutes left.
+        clock = Clock()
+
+        class RefusedEveryQuarter(self.Recovering):
+            def __init__(self, refusals):
+                super().__init__("allocation_with_capacity_annotation")
+                self.refusals, self.asked = refusals, [0.0]
+
+            def _current(self):
+                attempt = len(self.asked)
+                if clock.now < self.asked[-1] + 15 * 60:
+                    return {**self._run(100, "queued"), "run_attempt": attempt}
+                outcome = "failure" if attempt <= self.refusals else "success"
+                return {**self._run(100, "completed", outcome), "run_attempt": attempt}
+
+            def rerun_failed(self, run_id):
+                super().rerun_failed(run_id)
+                self.asked.append(clock.now)
+
+        for refusals in (4, 99):
+            with self.subTest(refusals=refusals):
+                clock.now = 0.0
+                github = RefusedEveryQuarter(refusals)
+                subject = bridge.Bridge(github, FakeRemote(), out=lambda line: None, sleep=clock.sleep,
+                                        clock=clock, poll_seconds=30, start_timeout=300)
+                passed, report = subject.run(SHA, REF, 90 * 60, max_timeout_seconds=140 * 60)
+                self.assertEqual(passed, refusals == 4, report)
+                self.assertGreaterEqual(len(github.reruns), 4)
+                # The last request still left the time a build and its shards need.
+                self.assertLessEqual(github.asked[-1], (140 - bridge.BUILD_RERUN_MINUTES) * 60)
+
     def test_a_rerun_that_github_took_despite_an_error_is_followed(self):
         github = self.Recovering(refuses=True)
         passed, report, _, _ = run_bridge(github)
@@ -970,8 +1003,43 @@ class DeadlineAndProgressTests(unittest.TestCase):
         self.assertGreaterEqual(bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES, 75)
         self.assertGreater(bridge.DEFAULT_MAX_TIMEOUT_MINUTES, bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES)
         self.assertLessEqual(bridge.DEFAULT_MAX_TIMEOUT_MINUTES + 5, wf_timeout)
-        self.assertGreaterEqual(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, 35)
         self.assertLess(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, bridge.DEFAULT_MAX_TIMEOUT_MINUTES)
+
+        # The bridge must not give up on a run that every job limit on GitHub still allows.
+        mirror = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())
+        limits = {name: job["timeout-minutes"] for name, job in mirror["jobs"].items()}
+        self.assertGreater(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, max(limits.values()))
+        step = next(s for s in workflow["jobs"]["bridge"]["steps"] if "ACTIVE_MINUTES" in s.get("env", {}))
+        self.assertIn('--timeout-minutes "$ACTIVE_MINUTES"', step["run"])
+        (polling_active, active), (polling_wait, wait) = (
+            [int(n) for n in re.findall(r"'(\d+)'", step["env"][name])]
+            for name in ("ACTIVE_MINUTES", "MAX_WAIT_MINUTES"))
+        self.assertGreaterEqual(polling_active, sum(limits.values()))
+        self.assertLess(polling_active, polling_wait)
+        self.assertEqual((active, wait),
+                         (bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES, bridge.DEFAULT_MAX_TIMEOUT_MINUTES))
+
+    def test_a_slow_build_is_not_taken_for_a_stalled_one(self):
+        # The build is one step that shows no progress. GitHub run 51283032373 was still in
+        # it after 34 minutes, on a machine slower than usual.
+        clock = Clock()
+
+        class SlowBuildGitHub(FakeGitHub):
+            def _current(self):
+                self.states = [("completed", "success") if clock.now >= 45 * 60 else ("in_progress", None)]
+                return super()._current()
+
+            def jobs(self, run_id):
+                return [{"id": 1, "name": bridge.BUILD_JOB, "status": "in_progress", "conclusion": None,
+                         "runner_id": 10, "steps": [{"name": "Build app", "status": "in_progress",
+                                                     "conclusion": None}]}]
+
+        github, lines = SlowBuildGitHub([("in_progress", None)], artifact_zip()), []
+        subject = bridge.Bridge(github, FakeRemote(), out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 90 * 60, max_timeout_seconds=140 * 60)
+        self.assertTrue(passed, report)
+        self.assertEqual(github.cancelled, [])
 
 
 if __name__ == "__main__":
