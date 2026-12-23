@@ -1880,6 +1880,22 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
+        button.okp-jump-ahead {
+            min-height: 0;
+            padding: 11px 18px;
+            border-radius: 10px;
+            background: rgba(22, 22, 25, 0.82);
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+            color: #ffffff;
+            font-size: 14px;
+            font-weight: 600;
+        }
+
+        button.okp-jump-ahead:hover {
+            background: rgba(48, 48, 54, 0.92);
+        }
+
         .okp-status-toast-thumbnail {
             min-width: 64px;
             min-height: 36px;
@@ -2013,6 +2029,13 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-timeline-rail {
             min-width: 48px;
             min-height: 20px;
+        }
+
+        /* The drawn rail is inset by half a thumb. The theme's wider padding put the time under
+           the pointer up to six pixels away from the mark it stood on. */
+        scale.okp-seek {
+            padding-left: 6px;
+            padding-right: 6px;
         }
 
         scale.okp-seek trough {
