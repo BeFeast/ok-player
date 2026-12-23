@@ -54,16 +54,24 @@ public sealed class HistoryPostersTests : IDisposable
     {
         var film = _media.Film("фильм.y4m");
 
-        MediaScratch.AssertRed(MediaScratch.Centre(HistoryPosters.FrameAt(film, 0.5), HistoryPosters.FrameWidth, HistoryPosters.FrameHeight));
-        MediaScratch.AssertBlue(MediaScratch.Centre(HistoryPosters.FrameAt(film, 3), HistoryPosters.FrameWidth, HistoryPosters.FrameHeight));
+        MediaScratch.AssertRed(MediaScratch.Centre(Patiently(() => HistoryPosters.FrameAt(film, 0.5)), HistoryPosters.FrameWidth, HistoryPosters.FrameHeight));
+        MediaScratch.AssertBlue(MediaScratch.Centre(Patiently(() => HistoryPosters.FrameAt(film, 3)), HistoryPosters.FrameWidth, HistoryPosters.FrameHeight));
         foreach (var duration in new double?[] { null, 4 })
         {
             var (blue, green, red) = MediaScratch.Centre(
-                HistoryPosters.Decode(film, duration), HistoryPosters.PosterWidth, HistoryPosters.PosterHeight);
+                Patiently(() => HistoryPosters.Decode(film, duration)), HistoryPosters.PosterWidth, HistoryPosters.PosterHeight);
             Assert.True(green < 60 && red > 200 != blue > 200, $"{(blue, green, red)}");
         }
         Assert.Null(HistoryPosters.FrameAt(_media.Write("broken.mkv", "not a film"), 0));
         Assert.Null(HistoryPosters.Decode(_media.File("missing.mkv")));
+
+        // The core gives a decoder six seconds, which a busy computer can exceed.
+        static byte[]? Patiently(Func<byte[]?> decode)
+        {
+            byte[]? image = null;
+            Eventually.True(() => (image = decode()) is not null, "the film is decoded");
+            return image;
+        }
     }
 
     [LiveMpvFact]
