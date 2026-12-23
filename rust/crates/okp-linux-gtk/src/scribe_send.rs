@@ -10,7 +10,7 @@ use super::*;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use okp_core::scribe_route::{ScribeRoute, server_is_known, server_origin};
+use okp_core::scribe_route::{ScribeRoute, server_beside, server_is_known, server_origin};
 use okp_core::subtitle_services::{CANCELED, ServerAnswer, SubtitleServices, ask_server};
 use okp_core::youtube_access::YoutubeVideo;
 use okp_session::transcription_audio::TranscriptionAudioTools;
@@ -252,6 +252,36 @@ impl ScribeSendDialog {
         }
     }
 
+    /// On a device that never sent anything, look for a Scribe next to the user's Jellyfin
+    /// server on the private network. The user still presses Send.
+    async fn find_server(&self, state: &Rc<RefCell<PlayerState>>, media_server: Option<String>) {
+        let Some(server) = media_server.as_deref().and_then(server_beside) else {
+            return;
+        };
+        let Some(ip) = self.trusted_ip(&server).await else {
+            return;
+        };
+        if is_private(state) {
+            return;
+        }
+        let asked = server.clone();
+        let answer = gtk::gio::spawn_blocking(move || ask_server(&asked, Some(ip)))
+            .await
+            .unwrap_or(Err(INTERRUPTED));
+        self.offer_server(&server, answer);
+    }
+
+    /// Fill in a found server, unless the user is already typing one.
+    fn offer_server(&self, server: &str, answer: Result<ServerAnswer, &'static str>) {
+        if answer == Ok(ServerAnswer::Trusted)
+            && self.server.text().is_empty()
+            && self.window.is_visible()
+        {
+            self.server.set_text(server);
+            self.send.grab_focus();
+        }
+    }
+
     /// One call to the core, off the main loop.
     async fn request(&self, private: bool, mut action: Value) -> Result<Value, String> {
         action["youtube"] = true.into();
@@ -456,6 +486,11 @@ fn show(
     dialog.window.present();
     if dialog.server.text().is_empty() {
         dialog.server.grab_focus();
+        let (dialog, state) = (Rc::clone(dialog), Rc::clone(state));
+        glib::spawn_future_local(async move {
+            let media_server = jellyfin_view::LibrarySurface::saved_session_server();
+            dialog.find_server(&state, media_server).await;
+        });
     } else {
         dialog.send.grab_focus();
     }
@@ -1112,6 +1147,31 @@ mod tests {
         find(popover.upcast_ref(), text)
             .unwrap_or_else(|| panic!("no row {text}"))
             .emit_clicked();
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_found_server_fills_only_an_empty_field_and_sends_nothing() {
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let dialog = open_window(&parent, &state, "", Box::new(|_, _, _| Err("unused")));
+            let found = "https://scribe.invalid";
+            for refused in [Ok(ServerAnswer::WantsToken), Err("silent")] {
+                dialog.offer_server(found, refused);
+                assert_eq!(dialog.server.text(), "");
+            }
+            dialog.offer_server(found, Ok(ServerAnswer::Trusted));
+            assert_eq!(dialog.server.text(), found);
+            assert!(dialog.send.is_sensitive() && !dialog.sending.get());
+
+            dialog.server.set_text("typed.example.org");
+            dialog.offer_server(found, Ok(ServerAnswer::Trusted));
+            assert_eq!(dialog.server.text(), "typed.example.org");
+            dialog.window.destroy();
+            parent.close();
+        });
     }
 
     #[test]
