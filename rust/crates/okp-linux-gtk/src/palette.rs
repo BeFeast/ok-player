@@ -5,12 +5,13 @@
 //! `@define-color` entries for the stylesheet, plus Cairo colours for the few
 //! surfaces drawn by hand. The shell keeps no hex copies of these values.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{LazyLock, RwLock};
 
-use okp_core::desktop_theme::{DesktopTheme, mix, readable};
+use okp_core::desktop_theme::{DesktopTheme, ink_on, mix, readable};
 use okp_core::settings::{ResolvedAppearance, ResolvedPalette};
 use serde::Deserialize;
 
@@ -216,29 +217,27 @@ pub(crate) fn palette_color(palette: ResolvedPalette, role: &str) -> Rgb {
     }
 }
 
-static DESKTOP_THEME: RwLock<Option<DesktopTheme>> = RwLock::new(None);
+thread_local! {
+    /// Styles and drawings belong to the GTK thread, so the theme does too.
+    static DESKTOP_THEME: RefCell<Option<DesktopTheme>> = const { RefCell::new(None) };
+}
 
 pub(crate) fn set_desktop_theme(theme: Option<DesktopTheme>) {
-    *DESKTOP_THEME
-        .write()
-        .unwrap_or_else(|poison| poison.into_inner()) = theme;
+    DESKTOP_THEME.set(theme);
 }
 
 pub(crate) fn desktop_theme() -> Option<DesktopTheme> {
-    DESKTOP_THEME
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone()
+    DESKTOP_THEME.with_borrow(Clone::clone)
 }
 
 fn desktop_color(scheme: Scheme, role: &str) -> Rgb {
-    let guard = DESKTOP_THEME
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let Some(theme) = guard.as_ref() else {
-        return color(scheme, role);
-    };
-    Rgb::from(match role {
+    DESKTOP_THEME
+        .with_borrow(|theme| theme.as_ref().and_then(|theme| theme_role(theme, role)))
+        .map_or_else(|| color(scheme, role), Rgb::from)
+}
+
+fn theme_role(theme: &DesktopTheme, role: &str) -> Option<[u8; 3]> {
+    Some(match role {
         "canvas" => theme.canvas,
         "surface" => theme.surface,
         "surfaceRaised" => theme.surface_raised,
@@ -254,7 +253,7 @@ fn desktop_color(scheme: Scheme, role: &str) -> Rgb {
         "warning" => theme.warning,
         "danger" => theme.danger,
         "info" => theme.info,
-        _ => return color(scheme, role),
+        _ => return None,
     })
 }
 
@@ -349,6 +348,40 @@ pub(crate) fn stage_accent_fg(active: ResolvedPalette) -> Rgb {
 /// The cinema glass, opaque: `cinema_drawer_bg` without its alpha.
 const STAGE_GLASS: [u8; 3] = [0x11, 0x12, 0x19];
 
+/// Fills on the stage glass: the played part of the timeline, the Play button. A light
+/// desktop theme may bring an accent as dark as the glass; the other palettes do not.
+pub(crate) fn stage_accent(active: ResolvedPalette) -> Rgb {
+    let accent = palette_color(active, "accent");
+    match active {
+        ResolvedPalette::DesktopLight | ResolvedPalette::DesktopDark => {
+            readable(accent.into(), &[STAGE_GLASS], 3.0).into()
+        }
+        _ => accent,
+    }
+}
+
+fn stage_on_accent(active: ResolvedPalette) -> Rgb {
+    match active {
+        ResolvedPalette::DesktopLight | ResolvedPalette::DesktopDark => ink_on(
+            stage_accent(active).into(),
+            palette_color(active, "canvas").into(),
+        )
+        .into(),
+        _ => palette_color(active, "onAccent"),
+    }
+}
+
+/// Small text in the accent on a dark window. Only a desktop theme needs a colour of its
+/// own here: its accent is adjusted for fills and marks, not for text.
+fn dark_accent_text(dark: ResolvedPalette) -> Rgb {
+    let role = if dark == ResolvedPalette::DesktopDark {
+        "link"
+    } else {
+        "accent"
+    };
+    palette_color(dark, role)
+}
+
 /// Ink on the stage glass: the active palette's own text where it is a dark palette, the
 /// neutral dark scheme's otherwise (a light palette's text is navy).
 pub(crate) fn stage_ink(active: ResolvedPalette, role: &str) -> Rgb {
@@ -363,7 +396,8 @@ pub(crate) fn stage_ink(active: ResolvedPalette, role: &str) -> Rgb {
 pub(crate) fn active_stage_color(role: &str) -> Rgb {
     let active = active_palette();
     match role {
-        "accent" | "onAccent" => palette_color(active, role),
+        "accent" => stage_accent(active),
+        "onAccent" => stage_on_accent(active),
         "accentFg" => stage_accent_fg(active),
         _ => stage_ink(active, role),
     }
@@ -396,8 +430,8 @@ fn stage_css_for(active: ResolvedPalette) -> String {
     let _ = writeln!(css, "        @define-color okp_stage_surface {surface};");
     let _ = writeln!(css, "        @define-color okp_stage_border {border};");
     for (name, rgb) in [
-        ("okp_stage_accent", palette_color(active, "accent")),
-        ("okp_stage_on_accent", palette_color(active, "onAccent")),
+        ("okp_stage_accent", stage_accent(active)),
+        ("okp_stage_on_accent", stage_on_accent(active)),
         ("okp_stage_accent_fg", stage_accent_fg(active)),
     ] {
         let _ = writeln!(css, "        @define-color {name} {};", rgb.hex());
@@ -426,6 +460,11 @@ pub(crate) fn css_definitions_for(
             );
         }
     }
+    let _ = writeln!(
+        css,
+        "        @define-color okp_dark_accent_fg {};",
+        dark_accent_text(dark_palette).hex()
+    );
     css.push_str(&shell_surface_css_for(light_palette, dark_palette));
     css.push_str(&stage_css_for(active));
     css
@@ -742,7 +781,6 @@ mod tests {
             .trim_end_matches(';')
     }
 
-    /// One test, because the desktop theme is shared by the whole process.
     #[test]
     fn a_desktop_theme_colours_the_window_and_only_when_chosen() {
         let load = |background: &str, foreground: &str, accent: &str| {
@@ -785,6 +823,34 @@ mod tests {
         );
         assert!(glass >= 4.5, "accent on the video glass {glass:.2}");
 
+        // A light theme with a nearly black accent: the timeline and Play stay visible.
+        for accent in ["#000000", "#061559"] {
+            load("#fafafa", "#101010", accent);
+            let active = ResolvedPalette::DesktopLight;
+            let fill = contrast(stage_accent(active), STAGE_GLASS.into());
+            assert!(fill >= 3.0, "{accent} on the video glass {fill:.2}");
+            let label = contrast(stage_on_accent(active), stage_accent(active));
+            assert!(label >= 4.5, "{accent} label on Play {label:.2}");
+            let css = css_definitions_for(active, ResolvedPalette::Scope, active);
+            assert_eq!(
+                defined(&css, "okp_stage_accent"),
+                stage_accent(active).hex()
+            );
+        }
+
+        // Small accent text on a dark window uses the readable colour, fills keep theirs.
+        load("#222222", "#c2c2b0", "#6a7242");
+        let muddy = css_definitions_for(
+            ResolvedPalette::AzureLight,
+            ResolvedPalette::DesktopDark,
+            ResolvedPalette::DesktopDark,
+        );
+        let canvas = palette_color(ResolvedPalette::DesktopDark, "canvas");
+        let text = Rgb::parse(defined(&muddy, "okp_dark_accent_fg")).unwrap();
+        assert!(contrast(text, canvas) >= 4.5);
+        let fill = Rgb::parse(defined(&muddy, "okp_dark_accent")).unwrap();
+        assert!(contrast(fill, canvas) < 4.5);
+
         // The other palettes ignore the desktop theme.
         let azure = css_definitions_for(
             ResolvedPalette::AzureLight,
@@ -792,6 +858,7 @@ mod tests {
             ResolvedPalette::AzureLight,
         );
         assert_eq!(defined(&azure, "okp_light_sidebar_top"), "#EAF3FD");
-        set_desktop_theme(None);
+        assert_eq!(defined(&azure, "okp_dark_accent_fg"), "#FFD2B2");
+        assert_eq!(defined(&azure, "okp_stage_accent"), "#006AC9");
     }
 }

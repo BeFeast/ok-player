@@ -411,15 +411,12 @@ pub(crate) fn open_settings_window_at_page(
     );
 }
 
-pub(crate) fn apply_settings_window_theme(window: &gtk::Window, theme: AppearanceTheme) {
-    let dark = match settings_theme_override().unwrap_or(theme) {
-        AppearanceTheme::Light => false,
-        AppearanceTheme::Dark => true,
-        AppearanceTheme::Auto => gtk::Settings::default()
-            .map(|settings| settings.is_gtk_application_prefer_dark_theme())
-            .unwrap_or(false),
-    };
-    apply_dark_and_contrast_classes(window, dark);
+/// Light or dark as the player itself is: the palette decides, not the system alone.
+pub(crate) fn apply_settings_window_theme(
+    window: &gtk::Window,
+    settings: &settings::SettingsStore,
+) {
+    apply_dark_and_contrast_classes(window, resolve_live_appearance(settings).is_dark());
 }
 
 pub(crate) fn resolve_live_appearance(

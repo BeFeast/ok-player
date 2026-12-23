@@ -12,8 +12,26 @@ pub type Rgb8 = [u8; 3];
 
 const WHITE: Rgb8 = [255, 255, 255];
 const BLACK: Rgb8 = [0, 0, 0];
-const LIGHT_DANGER: Rgb8 = [0xB5, 0x2D, 0x48];
-const DARK_DANGER: Rgb8 = [0xFB, 0x71, 0x85];
+/// The brand's status colours, for a theme that names none.
+struct Status {
+    success: Rgb8,
+    warning: Rgb8,
+    danger: Rgb8,
+    info: Rgb8,
+}
+
+const LIGHT_STATUS: Status = Status {
+    success: [0x19, 0x74, 0x46],
+    warning: [0x85, 0x57, 0x00],
+    danger: [0xB5, 0x2D, 0x48],
+    info: [0x08, 0x6C, 0x97],
+};
+const DARK_STATUS: Status = Status {
+    success: [0x4A, 0xDE, 0x80],
+    warning: [0xFB, 0xBF, 0x24],
+    danger: [0xFB, 0x71, 0x85],
+    info: [0x38, 0xBD, 0xF8],
+};
 
 /// Contrast wanted from body text, secondary text and marks such as a progress line.
 const TEXT: f64 = 7.0;
@@ -64,7 +82,20 @@ impl DesktopTheme {
     /// `None` unless the text names a background, a foreground and an accent.
     pub fn from_omarchy_colors(text: &str) -> Option<Self> {
         let values = flat_strings(text);
-        let color = |key: &str| values.get(key).and_then(|value| parse_hex(value));
+        let named = |key: &str| values.get(key).and_then(|value| parse_hex(value));
+        // Older releases number the terminal colours instead of naming them.
+        let color = |key: &str| {
+            named(key).or_else(|| {
+                named(match key {
+                    "selection" => "selection_background",
+                    "red" => "color1",
+                    "green" => "color2",
+                    "yellow" => "color3",
+                    "cyan" => "color6",
+                    _ => return None,
+                })
+            })
+        };
 
         let canvas = color("background")?;
         let foreground = color("foreground")?;
@@ -98,17 +129,18 @@ impl DesktopTheme {
             &[canvas],
             if dark { MARK } else { SMALL_TEXT },
         );
-        let on_accent = [WHITE, canvas, BLACK]
-            .into_iter()
-            .find(|&ink| contrast(ink, accent) >= SMALL_TEXT)
-            .unwrap_or(BLACK);
-        let status = |key: &str| readable(color(key).unwrap_or(text), &surfaces, SMALL_TEXT);
+        let brand = if dark { DARK_STATUS } else { LIGHT_STATUS };
+        let status = |key: &str, fallback: Rgb8| {
+            readable(color(key).unwrap_or(fallback), &surfaces, SMALL_TEXT)
+        };
+        // A dark window writes `link` on buttons and rows tinted with the accent.
+        let tinted = mix(canvas, accent, if dark { 0.2 } else { 0.0 });
         // Some themes paint every slot in one hue; delete and error must still look red.
         let danger = color("red")
             .filter(|&[red, green, blue]| {
                 i16::from(red) > i16::from(green) + 40 && i16::from(red) > i16::from(blue) + 20
             })
-            .unwrap_or(if dark { DARK_DANGER } else { LIGHT_DANGER });
+            .unwrap_or(brand.danger);
 
         Some(Self {
             name: None,
@@ -122,13 +154,17 @@ impl DesktopTheme {
             border: readable(mix(canvas, text, 0.5), &[canvas], MARK),
             border_subtle: mix(canvas, text, 0.18),
             accent,
-            on_accent,
+            on_accent: ink_on(accent, canvas),
             selected,
-            link: readable(accent, &surfaces, SMALL_TEXT),
-            success: status("green"),
-            warning: status("yellow"),
+            link: readable(
+                accent,
+                &[canvas, surface, surface_raised, selected, tinted],
+                SMALL_TEXT,
+            ),
+            success: status("green", brand.success),
+            warning: status("yellow", brand.warning),
             danger: readable(danger, &surfaces, SMALL_TEXT),
-            info: status("cyan"),
+            info: status("cyan", brand.info),
         })
     }
 }
@@ -153,6 +189,14 @@ pub fn mix(from: Rgb8, to: Rgb8, amount: f64) -> Rgb8 {
 pub fn contrast(a: Rgb8, b: Rgb8) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The label colour for a control filled with `fill` in a window of colour `canvas`.
+pub fn ink_on(fill: Rgb8, canvas: Rgb8) -> Rgb8 {
+    [WHITE, canvas, BLACK]
+        .into_iter()
+        .find(|&ink| contrast(ink, fill) >= SMALL_TEXT)
+        .unwrap_or(BLACK)
 }
 
 /// `color`, moved towards black or white only as far as `ratio` on every surface needs.
@@ -311,6 +355,45 @@ cyan = "#222222"
                 }
             }
         }
+    }
+
+    /// A dark window writes `link`, not the accent, on its accent-tinted buttons and rows.
+    #[test]
+    fn small_accent_text_reads_on_an_accent_tint_in_a_dark_window() {
+        for (name, colors) in [("tokyo", TOKYO), ("harsh", HARSH)] {
+            let theme = theme(colors);
+            let ratio = contrast(theme.link, mix(theme.canvas, theme.accent, 0.2));
+            assert!(ratio >= 4.5, "{name} {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn a_theme_without_status_colours_still_tells_states_apart() {
+        for (background, foreground) in [("#101010", "#eeeeee"), ("#fafafa", "#202020")] {
+            let theme = theme(&format!(
+                "background = \"{background}\"\nforeground = \"{foreground}\"\naccent = \"#808080\""
+            ));
+            let [red, green, blue] = theme.success;
+            assert!(green > red && green > blue, "success {:?}", theme.success);
+            let [red, green, blue] = theme.warning;
+            assert!(red > blue && green > blue, "warning {:?}", theme.warning);
+            let [red, green, blue] = theme.info;
+            assert!(blue > red && blue > green, "info {:?}", theme.info);
+            let [red, green, blue] = theme.danger;
+            assert!(red > green && red > blue, "danger {:?}", theme.danger);
+        }
+    }
+
+    #[test]
+    fn an_older_theme_with_numbered_colours_gives_the_same_result() {
+        let numbered = TOKYO
+            .replace("selection =", "selection_background =")
+            .replace("red =", "color1 =")
+            .replace("green =", "color2 =")
+            .replace("yellow =", "color3 =")
+            .replace("cyan =", "color6 =");
+        assert_ne!(numbered, TOKYO);
+        assert_eq!(theme(&numbered), theme(TOKYO));
     }
 
     #[test]

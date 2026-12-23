@@ -2728,19 +2728,30 @@ pub(crate) fn settings_appearance_section(
                 current_palette == option
             }
         };
-    let swatch_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    // Wraps, so five palettes do not force a narrow tile wider.
+    let swatch_row = gtk::FlowBox::new();
+    swatch_row.add_css_class("okp-palette-swatches");
+    swatch_row.set_selection_mode(gtk::SelectionMode::None);
     swatch_row.set_halign(gtk::Align::Center);
+    swatch_row.set_column_spacing(8);
+    swatch_row.set_row_spacing(8);
+    swatch_row.set_min_children_per_line(3);
+    swatch_row.set_max_children_per_line(5);
 
-    let mut palette_options = vec![
+    let palette_options = [
         (AppearancePalette::Riviera, "Riviera"),
         (AppearancePalette::AzureLight, "Azure Light"),
         (AppearancePalette::Scope, "Scope"),
         (AppearancePalette::BeFeast, "BeFeast"),
+        (AppearancePalette::Desktop, "Desktop"),
     ];
-    // Offered only where the desktop has a theme to follow.
-    if current_palette == AppearancePalette::Desktop || crate::desktop_theme::current().is_some() {
-        palette_options.push((AppearancePalette::Desktop, "Desktop"));
-    }
+    // Offered only where the desktop has a theme to follow, which may change while the
+    // page is open.
+    let offered = |option: AppearancePalette, chosen: AppearancePalette| {
+        option != AppearancePalette::Desktop
+            || chosen == option
+            || crate::desktop_theme::current().is_some()
+    };
     let mut palette_buttons = Vec::with_capacity(palette_options.len());
     for (option, label) in palette_options {
         let button = appearance_palette_swatch(
@@ -2748,7 +2759,12 @@ pub(crate) fn settings_appearance_section(
             label,
             palette_selected(option, initial_resolved.active),
         );
-        swatch_row.append(&button);
+        // The button takes the focus, not the cell around it.
+        let cell = gtk::FlowBoxChild::new();
+        cell.set_focusable(false);
+        cell.set_child(Some(&button));
+        cell.set_visible(offered(option, current_palette));
+        swatch_row.append(&cell);
         palette_buttons.push((option, button));
     }
     preview_card.append(&swatch_row);
@@ -2832,6 +2848,7 @@ pub(crate) fn settings_appearance_section(
         let state = Rc::clone(&state);
         let redraw = [preview.clone(), accent_dot.clone()];
         let detail = palette_detail.clone();
+        let accent = accent_value.clone();
         let buttons = Rc::clone(&all_palette_pairs);
         crate::desktop_theme::on_change(move || {
             if weak_section.upgrade().is_none() {
@@ -2841,7 +2858,13 @@ pub(crate) fn settings_appearance_section(
             for area in &redraw {
                 area.queue_draw();
             }
-            for (_, button) in buttons.iter() {
+            let resolved = resolve_live_appearance(&state.borrow().settings);
+            accent.set_text(resolved.active.accent_label());
+            let chosen = state.borrow().settings.appearance_palette();
+            for (option, button) in buttons.iter() {
+                if let Some(cell) = button.parent() {
+                    cell.set_visible(offered(*option, chosen));
+                }
                 queue_draw_tree(button.upcast_ref());
             }
             glib::ControlFlow::Continue

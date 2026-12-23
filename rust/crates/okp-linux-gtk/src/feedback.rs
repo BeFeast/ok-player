@@ -47,7 +47,6 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         width: parent.width().max(0) as u32,
         height: parent.height().max(0) as u32,
     };
-    let appearance = source.settings.appearance_theme();
     drop(source);
 
     let window = gtk::Window::builder()
@@ -59,7 +58,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         .build();
     window_frame::native_title(&window);
     state.borrow().feedback_window.set(Some(&window));
-    apply_settings_window_theme(&window, appearance);
+    apply_settings_window_theme(&window, &state.borrow().settings);
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     body.set_margin_top(16);
