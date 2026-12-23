@@ -97,11 +97,14 @@ jobs:
           MAC_CI_GITHUB_TOKEN: ${{ secrets.MAC_CI_GITHUB_TOKEN }}
           # The same condition as runs-on: the polling runner or the standard one.
           MAX_WAIT_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '140' || '82' }}
+          # Time the jobs may run, without the queue: the sum of their own limits, or what
+          # fits under the ceiling of the standard runner.
+          ACTIVE_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '90' || '75' }}
         run: |
           ref="mac-ci/$BRANCH"
           if [ "$EVENT_NAME" = pull_request ]; then ref="mac-ci/pr-$PR_NUMBER"; fi
           python3 scripts/mac-ci-bridge.py run --sha "$HEAD_SHA" --ref "$ref" \
-            --max-timeout-minutes "$MAX_WAIT_MINUTES" \
+            --timeout-minutes "$ACTIVE_MINUTES" --max-timeout-minutes "$MAX_WAIT_MINUTES" \
             --download-dir mac-ci-artifact --without-token skip
 
       - name: Publish the signed macOS Beta update
