@@ -231,6 +231,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (_viewUnloaded) return;
         _viewUnloaded = true;
+        CancelYouTubeOpen();
         Log.Step("player shutdown: stopping timers and saving progress");
         _openGeneration++;
         _previewToken++;
@@ -1458,7 +1459,10 @@ public sealed partial class PlayerView : UserControl
     private void CloseFile()
     {
         if (!Vm.HasMedia)
+        {
+            AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
             return;
+        }
         SaveProgress();          // persist the outgoing file's position before we unload it
         if (_panelOpen)
             TogglePanel();       // collapse the side panel — its chapters/bookmarks/up-next are now empty
@@ -1718,6 +1722,8 @@ public sealed partial class PlayerView : UserControl
                     break;
                 var rec = _history.Get(entry.Path);
                 string poster = System.IO.Path.Combine(dir, PosterHash(entry.Path) + ".png");
+                if (IsYouTube(entry.Path))
+                    continue; // a watch page is not a stream the poster engine can decode
                 if (OkPlayer.Core.MediaFormats.IsAudio(entry.Path))
                 {
                     // Before the no-art gate: a sidecar cover can be dropped in after the track was first seen,
@@ -1904,11 +1910,18 @@ public sealed partial class PlayerView : UserControl
         _mediaInfoBuilding = true;
         string? path = _currentPath; // pin the file we're reading so a mid-read switch can't show stale info
         MediaInfoViewModel model;
+        var details = OkPlayer.Core.VideoDetails.For(path, _youTubeVideo);
         try { model = await System.Threading.Tasks.Task.Run(() => BuildMediaInfo(engine, path)); }
         catch { return; } // engine torn down mid-read — just don't show the card
         finally { _mediaInfoBuilding = false; }
         if (!Vm.HasMedia || _mediaInfoWindow is not null || _currentPath != path || _viewUnloaded)
             return; // the file changed, a window opened, or the view tore down while we were reading
+        if (details is not null)
+        {
+            model.VideoDetails = details;
+            model.FileName = details.Title;        // a watch URL has no file name or folder
+            model.DirectoryPath = details.WatchUrl;
+        }
         _mediaInfoModel = model;
         var win = new MediaInfoWindow(model);
         win.CopyRequested += (_, _) => OnMediaInfoCopy();
@@ -2072,6 +2085,8 @@ public sealed partial class PlayerView : UserControl
             var sb = new System.Text.StringBuilder();
             sb.AppendLine($"Media information — {m.FileName}");
             if (!string.IsNullOrEmpty(m.DirectoryPath)) sb.AppendLine(m.DirectoryPath);
+            if (m.VideoDetails is { } details)
+                sb.AppendLine().Append(details.ClipboardText());
             void Section(InfoSection sec)
             {
                 sb.AppendLine();
@@ -2446,7 +2461,7 @@ public sealed partial class PlayerView : UserControl
             // If the engine didn't come up (transient open failure / timeout), re-arm it once so a stuck
             // not-ready state can't blank this file's previews for the whole session. Bounded: a warm only
             // starts on a trigger (open / panel open / chapter change), so this re-arms at most once per pass.
-            if (!_thumbs.IsReady && _currentPath is { } filePath)
+            if (!_thumbs.IsReady && _currentPath is { } filePath && !IsYouTube(filePath))
             {
                 var rearm = _thumbs.OpenAsync(filePath);
                 _thumbReady = rearm;
@@ -2727,6 +2742,15 @@ public sealed partial class PlayerView : UserControl
     public void OpenMedia(string pathOrUrl, bool fromStart = false)
     {
         if (_viewUnloaded) return;
+        var linkKind = OkPlayer.Core.YouTubeLink.Classify(pathOrUrl, out var youTube);
+        if (linkKind == OkPlayer.Core.YouTubeLinkKind.Refused)
+        {
+            ShowToast("This YouTube link is not a single video");
+            return;
+        }
+        if (youTube is not null)
+            pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
+        CancelYouTubeOpen();
         if (!pathOrUrl.Contains("://") &&
             (pathOrUrl.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) ||
              pathOrUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)))
@@ -2737,7 +2761,11 @@ public sealed partial class PlayerView : UserControl
         try
         {
             SaveProgress();        // persist the outgoing file's position before we replace it
-            Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
+            if (youTube is null)
+                Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
+            else
+                StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
+            _youTubeVideo = null;
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
@@ -2773,10 +2801,14 @@ public sealed partial class PlayerView : UserControl
             LoadBookmarks();       // refresh the panel's bookmarks for the new file (panel may be open)
             LoadUserChapters();    // feed the file's user-added chapters in (merge with the file's own)
             RevealChrome();        // show the controls when a file opens (drag-drop / picker)
-            _thumbReady = _thumbs.OpenAsync(pathOrUrl); // arm the seek-preview engine; the warm awaits this task
+            // Arm the seek-preview engine; the warm awaits this task. A YouTube video has no previews: decoding
+            // them would open a second connection to its rate-limited stream.
+            _thumbReady = youTube is null ? _thumbs.OpenAsync(pathOrUrl) : _thumbs.CloseAsync();
             WarmChapterThumbnails();           // preemptively fill the chapter-thumbnail cache in the background
             UpdatePlaylist(pathOrUrl);        // (re)build the folder-as-playlist around this file
             _ = LoadNfoTitleAsync(pathOrUrl); // prefer a curated title from a local .nfo sidecar (Kodi/Jellyfin)
+            if (youTube is not null)
+                _ = PlayYouTubeAsync(youTube, _openGeneration);
         }
         catch (Exception)
         {
@@ -3013,7 +3045,9 @@ public sealed partial class PlayerView : UserControl
                 var entries = OkPlayer.Core.M3u.Parse(System.IO.File.ReadAllText(m3uPath), System.IO.Path.GetDirectoryName(m3uPath));
                 var v = new System.Collections.Generic.List<string>();
                 foreach (var entry in entries)
-                    if (entry.Contains("://") || System.IO.File.Exists(entry))
+                    if (OkPlayer.Core.YouTubeLink.Classify(entry, out var video) == OkPlayer.Core.YouTubeLinkKind.Video)
+                        v.Add(video!.WatchUrl); // the address OpenMedia plays, so the playlist cursor matches it
+                    else if (entry.Contains("://") ? !IsYouTube(entry) : System.IO.File.Exists(entry))
                         v.Add(entry);
                 return v;
             }); // resumes on the UI thread (DispatcherQueue sync-context) to touch the playlist + XAML
