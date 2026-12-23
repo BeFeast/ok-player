@@ -33,6 +33,11 @@ class HeadPassed(unittest.TestCase):
     def test_skipped_job_is_not_evidence(self):
         self.assertFalse(module.head_passed([st("pending"), st("skipped")], CTX))
 
+    def test_result_behind_a_run_that_was_skipped_still_decides(self):
+        # A title or body edit skips the smokes on a head whose smokes already finished.
+        self.assertTrue(module.head_passed([st("skipped"), st("pending"), st("success")], CTX))
+        self.assertFalse(module.head_passed([st("skipped"), st("failure"), st("success")], CTX))
+
     def test_other_checks_do_not_count(self):
         other = "macOS PR check / Apple Silicon app (GitHub-hosted) (pull_request)"
         self.assertFalse(module.head_passed([st("pending"), st("success", other)], CTX))

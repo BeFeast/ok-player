@@ -27,9 +27,10 @@ use okp_core::media_download::{
 use okp_core::playlist::PlaylistItem;
 use okp_core::replay_cache::{
     AcquiredReplay, MAX_REPLAY_CACHE_CAPACITY_BYTES, MIN_REPLAY_CACHE_CAPACITY_BYTES,
-    PinnedReplayCandidate, QuarantineVersion, ReplayCache, ReplayCacheLimitOption,
-    ReplayCacheStaging, ReplayCacheStats, ReplayIntegrityVerdict, VerifiedReplay, format_byte_size,
-    replay_cache_limit_options, replay_source_key, verify_pinned_candidate,
+    PinnedReplayCandidate, QuarantineVersion, ReplayCache, ReplayCacheClear,
+    ReplayCacheLimitOption, ReplayCacheStaging, ReplayCacheStats, ReplayIntegrityVerdict,
+    VerifiedReplay, format_byte_size, replay_cache_limit_options, replay_source_key,
+    verify_pinned_candidate,
 };
 use okp_core::replay_handoff::{
     CachedMediaMetadata, PlaybackDemand, ReplayDownloadScheduler, ScheduleAction,
@@ -1104,6 +1105,19 @@ impl SessionReplayCache {
     /// Remove all unpinned owned replay files and abandoned partials without
     /// touching pinned active files, a download in progress, or non-owned files.
     pub fn clear(&mut self) -> Result<String, String> {
+        self.clear_with(ReplayCache::clear_unpinned)
+    }
+
+    /// [`Self::clear`] when no film plays from the cache or is about to: background work
+    /// that still holds a file does not keep it in the cache.
+    pub(crate) fn clear_all(&mut self) -> Result<String, String> {
+        self.clear_with(ReplayCache::clear_all)
+    }
+
+    fn clear_with(
+        &mut self,
+        clear: impl Fn(&ReplayCache) -> std::io::Result<ReplayCacheClear>,
+    ) -> Result<String, String> {
         let had_resumable = self.resumable.take().is_some();
         self.ready_for_handoff = None;
         self.temporarily_rejected_versions.clear();
@@ -1119,7 +1133,7 @@ impl SessionReplayCache {
         let recovered = cache
             .recover_abandoned(cache_owner_alive)
             .map_err(|error| error.to_string())?;
-        let cleared = cache.clear_unpinned().map_err(|error| error.to_string())?;
+        let cleared = clear(cache).map_err(|error| error.to_string())?;
         let removed = cleared.removed + recovered + usize::from(had_resumable);
         let pinned = cleared.retained_pinned;
         let notice = match (removed, pinned) {

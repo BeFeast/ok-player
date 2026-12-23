@@ -1182,7 +1182,16 @@ impl Session {
                         if state.replay_engine_path.is_none() {
                             state.cancel_handoff_prep();
                         }
-                        match state.replay_cache.clear() {
+                        let cached_file_in_use = state.replay_engine_path.is_some()
+                            || state.pending_open_replay_verify.is_some()
+                            || state.pending_local_handoff.is_some()
+                            || state.pending_commit_handoff.is_some();
+                        let cleared = if cached_file_in_use {
+                            state.replay_cache.clear()
+                        } else {
+                            state.replay_cache.clear_all()
+                        };
+                        match cleared {
                             Ok(notice) => {
                                 state.public_chapter_replay = None;
                                 state.queue.push(Event::Notice { text: notice });
@@ -14339,6 +14348,45 @@ exit 2
             );
             assert!(runs.iter().any(|run| run == &format!("resolve {first}")));
             assert!(runs.iter().any(|run| run == &format!("resolve {second}")));
+        }
+
+        /// The check that prepares a fresh copy for playback runs on a thread of its own and
+        /// holds the file a little longer than the film stays open (#1538).
+        #[cfg(unix)]
+        #[test]
+        fn clear_right_after_close_does_not_keep_a_copy_whose_check_winds_down() {
+            let root = TestDir::new();
+            let (yt_dlp, _) = fake_yt_dlp(root.path());
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(SettingsStore::open_at(root.path().join("settings.json"))),
+                Some(root.path().join("cache")),
+            );
+            use_yt_dlp(&session, Some(&yt_dlp));
+            let url = "http://127.0.0.1:9/clip-a.mp4";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            play_loaded(&handle, 1);
+            assert!(wait_for(|| replay_query(&session).entry_count == 1));
+            let check = lock(&session.shared.state)
+                .replay_cache
+                .pin_candidate_for_handoff(url, None)
+                .expect("the copy is there to check");
+            let clear = Command::ReplayCache {
+                action: ReplayCacheAction::Clear {},
+            };
+
+            let _ = session.dispatch(&Command::Close {});
+            assert_eq!(session.dispatch(&clear), DispatchResult::Applied {});
+
+            assert_eq!(replay_query(&session).entry_count, 0, "Clear kept the copy");
+            let copy = check.path.clone();
+            drop(check);
+            assert!(!copy.exists(), "the file outlived the last reader");
         }
 
         #[cfg(unix)]
