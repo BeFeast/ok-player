@@ -217,17 +217,40 @@ public sealed class ScribeClientTests : IDisposable
             => throw new HttpRequestException("no route");
     }
 
+    private sealed class CancelBeforeBody(CancellationTokenSource cancel) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            cancel.Cancel();
+            await Task.Delay(Timeout.Infinite, ct);
+            return FakeScribe.Json("{}");
+        }
+    }
+
     [Fact]
-    public async Task Cancel_IsACancelAndNotANetworkError()
+    public async Task Cancel_BeforeUploadFinishes_RemainsCanceled()
     {
         using var cancel = new CancellationTokenSource();
+        using ScribeClient client = Client(new CancelBeforeBody(cancel));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.UploadAsync(_audio, null, cancel.Token));
+    }
+
+    [Fact]
+    public async Task Cancel_AfterAudioUploaded_ReturnsUncertainOutcome()
+    {
+        using var cancel = new CancellationTokenSource();
+        // FakeScribe reads the entire multipart body before calling the delegate, so content.Sent is true.
         using ScribeClient client = Client(new FakeScribe(async (_, ct) =>
         {
             cancel.Cancel();
             await Task.Delay(Timeout.Infinite, ct);
             return FakeScribe.Json("{}");
         }));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.UploadAsync(_audio, null, cancel.Token));
+        string message = await Refusal(() => client.UploadAsync(_audio, null, cancel.Token));
+        Assert.Equal(ScribeClient.CanceledAfterSendMessage, message);
+        Assert.True(ScribeClient.IsUncertainOutcome(message));
+        Assert.True(ScribeClient.IsUncertainOutcome(ScribeClient.UncertainMessage));
+        Assert.False(ScribeClient.IsUncertainOutcome(ScribeClient.UnreachableMessage));
     }
 
     [Theory]

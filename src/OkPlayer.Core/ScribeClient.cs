@@ -31,6 +31,8 @@ public sealed class ScribeClient : IDisposable
     public const string UnreachableMessage = "Could not reach Scribe. Check the server and connection.";
     public const string UncertainMessage =
         "The connection was lost after the audio was sent. Check the Scribe library before sending it again.";
+    public const string CanceledAfterSendMessage =
+        "Sending was canceled after the audio was already uploaded. Check the Scribe library before sending it again.";
     public const string BadReplyMessage = "Unexpected Scribe response. Check your server address.";
     public const string UntrustedMessage =
         "Scribe did not confirm trusted network access. Check your network or use a token.";
@@ -76,6 +78,11 @@ public sealed class ScribeClient : IDisposable
 
     /// <summary>The server, as <c>https://host[:port]</c>.</summary>
     public string Origin { get; }
+
+    /// <summary>True when the audio was already handed to the server before failure or cancel, so Scribe may have
+    /// accepted the job and the user should check the library before sending again.</summary>
+    public static bool IsUncertainOutcome(string message)
+        => message is UncertainMessage or CanceledAfterSendMessage;
 
     /// <summary>The page of a transcript in the Scribe library.</summary>
     public string TranscriptUrl(long id) => FormattableString.Invariant($"{Origin}/#/transcript/{id}");
@@ -142,6 +149,10 @@ public sealed class ScribeClient : IDisposable
         try
         {
             reply = await SendAsync(request, UploadTimeout, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (content.Sent)
+        {
+            throw new ScribeException(CanceledAfterSendMessage);
         }
         catch (ScribeException ex) when (ex.Message == UnreachableMessage && content.Sent)
         {

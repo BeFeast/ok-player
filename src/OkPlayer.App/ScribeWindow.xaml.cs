@@ -155,8 +155,15 @@ public sealed partial class ScribeWindow : Window
         }
         catch (ScribeException ex)
         {
-            Finish(InfoBarSeverity.Error,
-                _accepted ? "Scribe did not finish this file" : "This file was not sent", ex.Message);
+            bool uncertain = ScribeClient.IsUncertainOutcome(ex.Message);
+            Finish(
+                uncertain ? InfoBarSeverity.Warning : InfoBarSeverity.Error,
+                uncertain
+                    ? "Check Scribe before sending again"
+                    : _accepted
+                        ? "Scribe did not finish this file"
+                        : "This file was not sent",
+                ex.Message);
         }
         catch (Exception ex)
         {
