@@ -106,7 +106,7 @@ public static class Desk
         if (SendInput(1, new[] { input }, Marshal.SizeOf<Input>()) != 1) throw new InvalidOperationException("The click was not taken.");
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct HighContrast { public int Size, Flags; public string Scheme; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct HighContrast { public int Size, Flags; public IntPtr Scheme; }
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool SystemParametersInfo(uint action, uint parameter, ref HighContrast value, uint how);
     [DllImport("user32.dll")] public static extern uint GetSysColor(int index);
@@ -114,7 +114,7 @@ public static class Desk
     /// <summary>Switches the high contrast of Windows, and says whether it is on now.</summary>
     public static bool SetHighContrast(bool on)
     {
-        var value = new HighContrast { Size = Marshal.SizeOf<HighContrast>(), Flags = on ? 1 : 0, Scheme = on ? "High Contrast Black" : null };
+        var value = new HighContrast { Size = Marshal.SizeOf<HighContrast>(), Flags = on ? 1 : 0, Scheme = Marshal.StringToHGlobalUni("High Contrast Black") }; // never freed: the script ends soon
         SystemParametersInfo(0x43, (uint)value.Size, ref value, 3);
         var now = new HighContrast { Size = Marshal.SizeOf<HighContrast>() };
         SystemParametersInfo(0x42, (uint)now.Size, ref now, 0);
