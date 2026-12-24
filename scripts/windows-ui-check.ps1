@@ -17,7 +17,9 @@ param(
   [Parameter(Mandatory)] [string]$Out,
   # Only the scenarios with these names (wildcards allowed).
   [string[]]$Only = @('*'),
-  [switch]$ThrowAwayProfile
+  [switch]$ThrowAwayProfile,
+  # Also open the sign-in page of Google. Nothing is typed into it.
+  [switch]$GoogleSignIn
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -2464,7 +2466,9 @@ function Show-Element($Element) {
 
 function Get-ProfileCount { @(Get-ChildItem $Accounts -Directory -ErrorAction Ignore).Count }
 
+$NoGoogle = 'It opens the sign-in page of Google. Pass -GoogleSignIn for it.'
 Scenario 'youtube-sign-in' {
+  if (-not $GoogleSignIn) { Skip 'the sign-in window of YouTube' $NoGoogle; return }
   New-Profile
   Start-Player
   $settings = Open-YouTubeSettings
@@ -2550,6 +2554,7 @@ Scenario 'youtube-sign-in' {
 }
 
 Scenario 'youtube-sign-in-look' {
+  if (-not $GoogleSignIn) { Skip 'the look of the sign-in window' $NoGoogle; return }
   $access = 'HKCU:\Software\Microsoft\Accessibility'
   if (-not (Test-Path $access)) { New-Item $access | Out-Null }
   foreach ($case in @('Dark', 100), @('Light', 200)) {
@@ -3638,6 +3643,15 @@ Scenario 'youtube-subscriptions' {
           $box = (Find-Id $id $window).Current.BoundingRectangle
           Assert ($box.Right -le $frame.Right - 8) "$id goes over the edge."
         }
+        $title = (Find-Id 'PageTitle' $window).Current.BoundingRectangle
+        Assert ($title.Width -ge 125 * $look.Size / 100) "The title of the page has $($title.Width) to be read in."
+        # The end of a name that goes on: nothing, or the points on the line, and not the upper half of a letter.
+        $link = Get-Inside (Find-Video 'Barometers, part two' $window) $Channels[1] 'Hyperlink'
+        $box = $link.Current.BoundingRectangle
+        $wide = 5 * $look.Size / 100
+        $end = Get-Look ([System.Windows.Rect]::new($box.Right - $wide, $box.Top + $box.Height * 0.2, $wide, $box.Height * 0.35))
+        Write-Line "  the end of the long name: contrast $($end.Contrast)"
+        if ($box.Width -lt 400 * $look.Size / 100) { Assert ($end.Contrast -lt 40) 'The name of the channel breaks off in a letter.' }
         $title = Get-Inside (Find-Video 'Fog over the harbour' $window) 'Fog over the harbour' 'Text'
         Assert ($title.Current.BoundingRectangle.Width -ge 60) "A title has $($title.Current.BoundingRectangle.Width) to be read in."
       }
@@ -3713,7 +3727,7 @@ Scenario 'youtube-subscriptions' {
 }
 
 # A yt-dlp that asks nobody: every video is the first film. Its folder goes with the profile.
-function Save-YtDlp([int]$Port, [int]$Wait) {
+function Save-YtDlp([int]$Port, [int]$Wait, [switch]$Refuse) {
   $tools = New-Item -ItemType Directory -Force (Join-Path $LocalData 'tools')
   $built = Join-Path $env:TEMP 'ui-check-yt-dlp.exe'
   if (-not (Test-Path $built)) {
@@ -3732,6 +3746,7 @@ static class Program
         if (Array.IndexOf(args, "--dump-single-json") >= 0)
         {
             Thread.Sleep(wait);
+            if (told[3] == "refuse") { Console.Error.WriteLine("ERROR: [youtube] " + id + ": Video unavailable. This video has been removed by the uploader"); Environment.Exit(1); }
             output.Write("{\"id\":\"" + id + "\",\"title\":\"The page of " + id + "\",\"channel\":\"Harbour Radio\",\"duration\":600,\"availability\":\"public\","
                 + "\"is_live\":false,\"live_status\":\"not_live\",\"ext\":\"mkv\",\"vcodec\":\"h264\",\"acodec\":\"aac\",\"height\":720,\"fps\":5,\"url\":\"" + address + "\"}");
             return;
@@ -3755,8 +3770,8 @@ static class Program
     & powershell.exe -NoProfile -Command "Add-Type -TypeDefinition (Get-Content -Raw '$source') -OutputAssembly '$built' -OutputType ConsoleApplication"
     if (-not (Test-Path $built)) { throw 'The stand-in for yt-dlp was not built.' }
   }
-  Copy-Item $built (Join-Path $tools 'yt-dlp.exe')
-  @((Get-FilmPath $Films[0]), "http://127.0.0.1:$Port/film.mkv", $Wait) | Set-Content (Join-Path $tools 'stand-in.txt')
+  Copy-Item $built (Join-Path $tools 'yt-dlp.exe') -Force
+  @((Get-FilmPath $Films[0]), "http://127.0.0.1:$Port/film.mkv", $Wait, ($Refuse ? 'refuse' : 'play')) | Set-Content (Join-Path $tools 'stand-in.txt')
 }
 
 function Get-UpNext { # the titles, from the top
@@ -3821,6 +3836,10 @@ Scenario 'youtube-up-next' {
         Start-Sleep -Seconds 1
         & $add 'Marram' '*was added to Up Next.'
         & $add 'Soup for eleven' '*was added to Up Next.'
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        $loading = (Find-Id 'LoadingName' $MainWindow).Current.Name
+        Assert ($loading -eq 'Fog over the harbour') "The video that loads is called '$loading'."
+        Assert-Caption "$where, while it loads" $MainWindow
         $open = Open-UpNext
         if (-not $open) {
           Save-Picture "$where, the video is looked up" $MainWindow
@@ -3832,9 +3851,9 @@ Scenario 'youtube-up-next' {
         Write-Line "  $($rows -join ' / ')"
         Assert ($rows.Count -eq 3 -and $rows[1] -eq 'Marram' -and $rows[2] -eq 'Soup for eleven') 'Up Next is not as it was put together.'
       }
-      Step "${where}: the video gets its title in Up Next" {
+      Step "${where}: the video has its title in Up Next" {
         Wait-For 'Up Next' { Open-UpNext } 25 | Out-Null
-        $rows = Wait-For 'the title' { $rows = Get-UpNext; if ($rows.Count -and $rows[0] -eq 'The page of uicheck0001') { , $rows } } 25
+        $rows = Wait-For 'the title' { $rows = Get-UpNext; if ($rows.Count -and $rows[0] -eq 'Fog over the harbour') { , $rows } } 25
         Save-Picture "$where, Up Next while the video plays" $MainWindow
         Write-Line "  $($rows -join ' / ')"
         Assert (-not ($rows -match 'youtube|watch\?')) 'An address is in the list.'
@@ -3859,6 +3878,41 @@ Scenario 'youtube-up-next' {
       Stop-Player
     }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null; Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore }
+}
+
+# The words above the sign-in page. The build for this does not go to Google.
+Scenario 'youtube-sign-in-text' {
+  if (-not $StandIn) { Skip 'the text of the sign-in window' $NoStandIn; return }
+  try {
+    foreach ($case in @(1920, 1080, 100, 'Light'), @(1920, 1080, 200, 'Dark'), @(1366, 768, 100, 'Dark'), @(1366, 768, 200, 'Light')) {
+      $width, $height, $size, $theme = $case
+      $where = "$theme, text $size %, a screen of ${width}x$height"
+      Set-TextSize $size
+      Write-Line "  $([Desk]::Resolution($width, $height))"
+      New-Profile -Theme $theme
+      Start-Player
+      Step "${where}: the text of the sign-in window" {
+        $screen = [System.Windows.Forms.Screen]::PrimaryScreen
+        Assert ($screen.Bounds.Width -eq $width) "The screen is $($screen.Bounds)."
+        $settings = Open-YouTubeSettings
+        Press (Find-Id 'YouTubeSignInButton' $settings)
+        $window = Wait-Window 'Sign in to YouTube'
+        $about = Find-Id 'About' $window
+        $text = $about.Current.BoundingRectangle; $all = [Desk]::FrameOf($window)
+        $page = $all.Bottom - $text.Bottom - 10
+        $pattern = $null
+        $moves = $about.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pattern) -and $pattern.Current.VerticallyScrollable
+        Save-Picture "$where, the sign-in" $window
+        Write-Line "  the window $($all.Left),$($all.Top) to $($all.Right),$($all.Bottom), the text $($text.Height), the page $page, it scrolls: $moves"
+        Assert ($all.Bottom -le $screen.WorkingArea.Bottom -and $all.Right -le $screen.WorkingArea.Right) 'The window goes over the screen.'
+        Assert ($page * 2 -gt $all.Bottom - $all.Top) 'The page has less than half of the window.'
+        Assert ($moves -eq ($size -eq 200)) "It scrolls: $moves."
+        Close-Window $window
+        Start-Sleep -Seconds 3 # its browser lets go of the profile
+      }
+      Stop-Player
+    }
+  } finally { [Desk]::Resolution(1920, 1080) | Out-Null; Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore }
 }
 
 Scenario 'save-video-chapters' {
