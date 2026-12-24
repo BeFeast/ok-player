@@ -120,6 +120,7 @@ mod media_info;
 mod mimeapps;
 mod mpris;
 mod mpv_bridge;
+mod mpv_conf_edit;
 mod music_lane;
 mod music_scene;
 mod music_view;
@@ -176,6 +177,7 @@ pub(crate) use lyrics::*;
 pub(crate) use media_info::*;
 pub(crate) use mpris::*;
 pub(crate) use mpv_bridge::*;
+pub(crate) use mpv_conf_edit::*;
 pub(crate) use native_video::*;
 pub(crate) use nfo_title::*;
 pub(crate) use panels::*;
@@ -401,6 +403,8 @@ struct PlayerState {
     playlist: SessionPlaylist,
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
+    /// Up Next as it was when a private session began over a queue that waits for its account.
+    waiting_before_private: Option<Vec<PlaylistItem>>,
     /// Page URLs an `ok-player:` link queued: each arms the replay cache when Up Next reaches
     /// it, as it would have had the link opened it. Direct media URLs never enter (#849).
     replay_on_reach: HashSet<String>,
@@ -444,6 +448,8 @@ struct PlayerState {
     progress_reporter: progress_report::ProgressReporter,
     scribe_subtitles: scribe_subtitles::ScribeSubtitleState,
     history: history::HistoryStore,
+    /// Files on their way to the Trash whose volume has not answered yet.
+    trashing: HashSet<PathBuf>,
     karaoke: karaoke::ShellKaraoke,
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
@@ -494,6 +500,9 @@ struct PlayerState {
     /// loading, buffering, and error surfaces read from. Pure core (see
     /// [`okp_core::network_media`]); the shell only transitions and renders it.
     media_load_state: network_media::MediaLoadState,
+    network_wait: okp_core::network_wait::NetworkWait,
+    /// What the canvas says while playback waits for the network.
+    buffering_line: Option<String>,
     /// Successful URL load for this source generation, retained across error/stop.
     url_history_load_confirmed: bool,
     /// Portable mute/restore memory shared by the OSC button and keyboard path.
@@ -516,6 +525,7 @@ struct PlayerState {
     /// through the in-canvas card's Copy details action instead of raw logs.
     last_load_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
     settings_page_switcher: Option<Rc<dyn Fn(SettingsPage)>>,
+    mpv_conf_edit: Option<Rc<MpvConfEdit>>,
     appearance_refresh: Option<Rc<dyn Fn(okp_core::settings::ResolvedAppearance)>>,
     /// Intended fullscreen state for the double-click contract. The window's own
     /// `is_fullscreen` lags the Wayland compositor, so every toggle path decides
@@ -1566,11 +1576,12 @@ impl EmptySurface {
 }
 
 /// Canonical in-canvas playback state surface. The shared core owns the load
-/// state; this widget only projects paused, loading, and failed presentations.
+/// state; this widget only projects paused, loading, buffering, and failed presentations.
 #[derive(Clone)]
 struct MediaStateOverlay {
     revealer: gtk::Revealer,
     stack: gtk::Stack,
+    loading: gtk::Box,
     spinner: gtk::Spinner,
     loading_label: gtk::Label,
     retry_button: gtk::Button,
@@ -1659,7 +1670,9 @@ impl MediaStateOverlay {
             let source = retry_state.borrow().retry_load_source.clone();
             match source {
                 Some(network_media::LoadFailureSource::Url(url)) => {
-                    load_media_url(&retry_state, url)
+                    if !queue_resume::retry(&retry_state, &url) {
+                        load_media_url(&retry_state, url)
+                    }
                 }
                 Some(network_media::LoadFailureSource::Local(path)) => {
                     load_media_path(&retry_state, path)
@@ -1680,7 +1693,7 @@ impl MediaStateOverlay {
                 .as_ref()
                 .is_some_and(network_media::LoadFailureSource::is_url)
             {
-                open_url_dialog(&open_parent, Rc::clone(&open_state), Rc::clone(&open_toast));
+                open_url_dialog(&open_parent, Rc::clone(&open_state));
             } else {
                 open_media_dialog(&open_parent, Rc::clone(&open_state), Rc::clone(&open_toast));
             }
@@ -1778,6 +1791,7 @@ impl MediaStateOverlay {
         Self {
             revealer,
             stack,
+            loading,
             spinner,
             loading_label,
             retry_button,
@@ -1804,11 +1818,11 @@ impl MediaStateOverlay {
     ) {
         let state = layers.cue.map(|cue| match cue {
             CanvasCue::Failed => "error",
-            CanvasCue::Loading => "loading",
+            CanvasCue::Loading | CanvasCue::Buffering => "loading",
             CanvasCue::Paused => "paused",
         });
 
-        if state != Some("loading")
+        if layers.cue != Some(CanvasCue::Loading)
             && let Some(pending) = self.loading_reveal.borrow_mut().take()
         {
             pending.remove();
@@ -1827,7 +1841,7 @@ impl MediaStateOverlay {
             self.revealer.set_valign(align);
             self.revealer.set_sensitive(is_error);
             self.revealer.set_can_target(is_error);
-            if state == "loading" && !self.revealer.reveals_child() {
+            if layers.cue == Some(CanvasCue::Loading) && !self.revealer.reveals_child() {
                 // Reveal after the delay unless the load is over by then.
                 if self.loading_reveal.borrow().is_none() {
                     let revealer = self.revealer.clone();
@@ -1860,6 +1874,15 @@ impl MediaStateOverlay {
                 self.error_body.set_text(&failure.message);
             }
             if state == "loading" {
+                // A wait in the middle of a film has a picture behind it: the ring of the load
+                // goes on in the capsule of the paused cue.
+                if layers.cue == Some(CanvasCue::Buffering) {
+                    self.loading.add_css_class("okp-paused-cue");
+                    self.loading_label.remove_css_class("okp-loading-label");
+                } else {
+                    self.loading.remove_css_class("okp-paused-cue");
+                    self.loading_label.add_css_class("okp-loading-label");
+                }
                 self.loading_label
                     .set_text(loading_text.unwrap_or("Loading"));
                 self.spinner.start();
@@ -2158,15 +2181,7 @@ impl ChromeVisibility {
     }
 
     fn pointer_button_held(widget: &impl IsA<gtk::Widget>) -> bool {
-        let pointer = widget
-            .display()
-            .default_seat()
-            .and_then(|seat| seat.pointer());
-        let surface = widget.native().and_then(|native| native.surface());
-        pointer
-            .zip(surface)
-            .and_then(|(pointer, surface)| surface.device_position(&pointer))
-            .is_some_and(|(_, _, state)| state.intersects(POINTER_BUTTONS))
+        pointer_over_window(widget).is_some_and(|(_, _, state)| state.intersects(POINTER_BUTTONS))
     }
 
     fn cancel_hide(&self) {
@@ -2176,11 +2191,20 @@ impl ChromeVisibility {
     }
 }
 
+/// Where the pointer is in the widget's window and what it holds, while it is over that window.
+fn pointer_over_window(widget: &impl IsA<gtk::Widget>) -> Option<(f64, f64, gdk::ModifierType)> {
+    let pointer = widget.display().default_seat()?.pointer()?;
+    let surface = widget.native()?.surface()?;
+    surface.device_position(&pointer)
+}
+
 /// How long a toast stays up. A confirmation only has to be noticed; a notice
 /// and an interactive toast have to be read or acted on.
 const TOAST_DWELL: Duration = Duration::from_millis(1700);
 const NOTICE_TOAST_DWELL: Duration = Duration::from_millis(5000);
 const INTERACTIVE_TOAST_DWELL: Duration = Duration::from_millis(5000);
+/// How often an interactive toast looks whether the viewer is at it.
+const TOAST_HOLD_CHECK: Duration = Duration::from_millis(100);
 
 struct StatusToast {
     revealer: gtk::Revealer,
@@ -2191,6 +2215,8 @@ struct StatusToast {
     reveal_path: Rc<RefCell<Option<PathBuf>>>,
     reveal_jobs: Rc<FileRevealJobs>,
     hide_source: Rc<RefCell<Option<glib::SourceId>>>,
+    /// The viewer moved the keyboard focus to the path.
+    reached_by_key: Rc<Cell<bool>>,
 }
 
 impl StatusToast {
@@ -2283,6 +2309,19 @@ impl StatusToast {
         });
         thumbnail.add_controller(thumbnail_click);
 
+        // GTK also moves the focus here by itself when the control that had it goes away, as
+        // the button that leaves the mini player does. Only the keyboard makes the focus
+        // visible, and GTK hides its ring again after a few seconds.
+        let reached_by_key = Rc::new(Cell::new(false));
+        let reached = Rc::clone(&reached_by_key);
+        path_button.connect_state_flags_changed(move |button, _| {
+            let state = button.state_flags();
+            reached.set(
+                state.contains(gtk::StateFlags::FOCUSED)
+                    && (reached.get() || state.contains(gtk::StateFlags::FOCUS_VISIBLE)),
+            );
+        });
+
         Self {
             revealer,
             thumbnail,
@@ -2292,6 +2331,7 @@ impl StatusToast {
             reveal_path,
             reveal_jobs,
             hide_source: Rc::new(RefCell::new(None)),
+            reached_by_key,
         }
     }
 
@@ -2390,13 +2430,26 @@ impl StatusToast {
         let reveal_path = Rc::clone(&self.reveal_path);
         let reveal_jobs = Rc::clone(&self.reveal_jobs);
         let hide_source = Rc::clone(&self.hide_source);
-        let source_id = glib::timeout_add_local(dwell, move || {
+        let reached_by_key = Rc::clone(&self.reached_by_key);
+        let pointer_at_show = Self::pointer_position(&self.revealer);
+        let mut leaves_at = Instant::now() + dwell;
+        let check = if interactive { TOAST_HOLD_CHECK } else { dwell };
+        let source_id = glib::timeout_add_local(check, move || {
             // The reveal the user started from this toast can take longer than the dwell (the
             // portal deadline alone is longer). Hiding now would make the click look like it did
             // nothing and then open a folder from nowhere, so the toast stays until the result
             // replaces it (#658). Every reveal is bounded by its own deadlines.
             if reveal_jobs.is_awaiting() {
                 return glib::ControlFlow::Continue;
+            }
+            if interactive {
+                let now = Instant::now();
+                if reached_by_key.get() || Self::is_under_pointer(&revealer, pointer_at_show) {
+                    leaves_at = leaves_at.max(now + TOAST_DWELL);
+                }
+                if now < leaves_at {
+                    return glib::ControlFlow::Continue;
+                }
             }
             revealer.set_reveal_child(false);
             revealer.set_can_target(false);
@@ -2407,6 +2460,17 @@ impl StatusToast {
             glib::ControlFlow::Break
         });
         self.hide_source.borrow_mut().replace(source_id);
+    }
+
+    /// Whether the pointer came to the toast. One that rests where the toast appeared must not
+    /// keep it over the film.
+    fn is_under_pointer(revealer: &gtk::Revealer, pointer_at_show: Option<(f64, f64)>) -> bool {
+        revealer.state_flags().contains(gtk::StateFlags::PRELIGHT)
+            && Self::pointer_position(revealer) != pointer_at_show
+    }
+
+    fn pointer_position(revealer: &gtk::Revealer) -> Option<(f64, f64)> {
+        pointer_over_window(revealer).map(|(x, y, _)| (x, y))
     }
 
     fn request_file_reveal(&self, path: PathBuf) {
@@ -3082,6 +3146,142 @@ fn test_playlist(
     shuffle: bool,
 ) -> SessionPlaylist {
     Playlist::from_items(items, current, shuffle).into()
+}
+
+#[cfg(test)]
+mod toast_hold_tests {
+    use super::*;
+    use crate::tests::{AppStylesheet, on_gtk_thread, settle_main_loop};
+
+    /// A saved screenshot over a window that has another place for the focus.
+    fn saved_screenshot() -> (gtk::Window, gtk::Button, StatusToast) {
+        let window = gtk::Window::builder()
+            .decorated(false)
+            .default_width(640)
+            .default_height(360)
+            .build();
+        let elsewhere = gtk::Button::with_label("Play");
+        elsewhere.set_valign(gtk::Align::End);
+        let toast = StatusToast::new();
+        let root = gtk::Overlay::new();
+        root.set_child(Some(&elsewhere));
+        root.add_overlay(toast.widget());
+        window.set_child(Some(&root));
+        window.present();
+        settle_main_loop(20);
+        toast.show_saved_screenshot(Path::new("/pictures/frame.png"));
+        settle_main_loop(20);
+        (window, elsewhere, toast)
+    }
+
+    fn wait(time: Duration) {
+        settle_main_loop(usize::try_from(time.as_millis() / 10).unwrap());
+    }
+
+    fn leaves_a_moment_later(toast: &StatusToast) {
+        wait(TOAST_DWELL / 4);
+        assert!(toast.revealer.reveals_child(), "it left at once");
+        wait(TOAST_DWELL);
+        assert!(!toast.revealer.reveals_child(), "it stayed for good");
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_saved_screenshot_toast_stays_while_it_has_the_keyboard_focus() {
+        on_gtk_thread(|| {
+            let (window, elsewhere, toast) = saved_screenshot();
+            assert!(toast.path_button.grab_focus());
+            // As GTK does once the key that moved the focus is let go.
+            window.set_focus_visible(true);
+            wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
+            assert!(
+                toast.revealer.reveals_child(),
+                "the toast left under the keyboard focus"
+            );
+            assert!(elsewhere.grab_focus());
+            leaves_a_moment_later(&toast);
+            window.destroy();
+        });
+    }
+
+    /// Leaving the mini player hides the button the viewer pressed, which had the focus.
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_focus_that_gtk_hands_to_the_toast_does_not_hold_it() {
+        on_gtk_thread(|| {
+            let (window, elsewhere, toast) = saved_screenshot();
+            assert!(elsewhere.grab_focus());
+            elsewhere.set_visible(false);
+            settle_main_loop(20);
+            assert!(
+                toast.path_button.has_focus(),
+                "nothing else takes the focus of a control that goes away"
+            );
+            wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
+            assert!(
+                !toast.revealer.reveals_child(),
+                "the toast stayed over the film for a focus nobody moved to it"
+            );
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs an X display and xdotool; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_saved_screenshot_toast_stays_while_the_pointer_is_on_it() {
+        fn xdotool(arguments: &[&str]) {
+            let moved = Command::new("xdotool").args(arguments).status();
+            assert!(moved.expect("xdotool runs").success());
+            settle_main_loop(20);
+        }
+
+        on_gtk_thread(|| {
+            let _css = AppStylesheet::install();
+            let (window, _elsewhere, toast) = saved_screenshot();
+            let bounds = toast.widget().compute_bounds(&window).expect("laid out");
+            let (left, top) = window.surface_transform();
+            let on_toast = (
+                left + f64::from(bounds.x() + bounds.width() / 2.0),
+                top + f64::from(bounds.y() + bounds.height() / 2.0),
+            );
+            let pointer = || StatusToast::pointer_position(&toast.revealer);
+            // Without a window manager the window is in a corner or in the middle.
+            for place in [["300", "200"], ["640", "500"]] {
+                xdotool(&["mousemove", place[0], place[1]]);
+                if pointer().is_some() {
+                    break;
+                }
+            }
+            let move_pointer_to = |(x, y): (f64, f64)| {
+                let (from_x, from_y) = pointer().expect("the pointer is over the window");
+                xdotool(&[
+                    "mousemove_relative",
+                    "--",
+                    &format!("{:.0}", x - from_x),
+                    &format!("{:.0}", y - from_y),
+                ]);
+            };
+            let beside_toast = (on_toast.0, on_toast.1 + 150.0);
+
+            move_pointer_to(on_toast);
+            wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
+            assert!(
+                toast.revealer.reveals_child(),
+                "the toast left under the pointer"
+            );
+            move_pointer_to(beside_toast);
+            leaves_a_moment_later(&toast);
+
+            move_pointer_to(on_toast);
+            toast.show_saved_screenshot(Path::new("/pictures/next.png"));
+            wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
+            assert!(
+                !toast.revealer.reveals_child(),
+                "a pointer at rest kept the toast over the film"
+            );
+            window.destroy();
+        });
+    }
 }
 
 #[cfg(test)]

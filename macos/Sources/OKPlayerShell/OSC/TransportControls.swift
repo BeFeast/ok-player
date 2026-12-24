@@ -163,6 +163,12 @@ final class ScrubberView: NSView {
         }
     }
 
+    /// VoiceOver reads the time, not the fraction. Nil while no time is known.
+    func showAccessibilityPosition(_ view: TransportView?) {
+        setAccessibilityValue(view.map { NSNumber(value: $0.progress) })
+        setAccessibilityValueDescription(view?.spokenPosition)
+    }
+
     override func accessibilityPerformIncrement() -> Bool { accessibilityStep(forward: true) }
     override func accessibilityPerformDecrement() -> Bool { accessibilityStep(forward: false) }
 

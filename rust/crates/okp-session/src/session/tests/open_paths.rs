@@ -102,3 +102,56 @@ fn the_open_formats_query_answers_the_core_types() {
     };
     assert_eq!(formats, crate::open_paths::OpenFormats::current());
 }
+
+/// The machine refuses a seek until the file has loaded, so the second link opens the file
+/// again at its time instead of losing it.
+#[test]
+fn a_second_link_for_a_file_that_is_still_opening_keeps_its_time() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let clip = dir.path().join("clip.mp4");
+    std::fs::write(&clip, b"mp4").expect("a file");
+    let (session, engine) = fake_session();
+    engine.report_loads.store(true, Ordering::SeqCst);
+    let follow_link = |seconds: u32| {
+        let link = Command::HandleLink {
+            uri: format!("ok-player://open?path={}&t={seconds}", clip.display()),
+            origin: crate::integration::LinkOrigin::LaunchServices,
+        };
+        assert_eq!(session.dispatch(&link), DispatchResult::Applied {});
+    };
+    let opened_at = || {
+        engine
+            .forwarded()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::Open { resume_from, .. } => Some(resume_from),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    follow_link(10);
+    assert!(wait_for(|| opened_at() == [Some(10.0)]));
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    follow_link(75);
+    assert!(
+        wait_for(|| opened_at() == [Some(10.0), Some(75.0)]),
+        "{:?}",
+        engine.forwarded()
+    );
+
+    // Once it has loaded, the same link seeks and leaves the file open.
+    let load = MpvEvent::FileLoaded {
+        video_dimensions: None,
+    };
+    engine.publish_for_loads(
+        |observation| observation.playback.duration = Some(120.0),
+        vec![(load, Some(2))],
+    );
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    follow_link(30);
+    assert!(wait_for(|| engine.forwarded().iter().any(
+        |command| matches!(command, Command::Seek { seconds, .. } if *seconds == 30.0)
+    )));
+    assert_eq!(opened_at().len(), 2);
+}

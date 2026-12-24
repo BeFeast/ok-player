@@ -2,6 +2,9 @@
 //!
 //! Only a successful native download can be promoted. Pins protect files used by
 //! playback or export; filenames and partial directories remain cache-owned.
+//!
+//! A download that is still running can already play from disk when the rule of
+//! [`ReplayCacheStaging::partial_copy`] allows it; it stays in staging until promoted.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -1775,6 +1778,391 @@ fn has_manifest_extension(url: &str) -> bool {
     )
 }
 
+/// How much of a partial copy has to sit on disk past the place playback starts.
+pub const PARTIAL_COPY_MIN_LEAD_SECONDS: f64 = 10.0;
+
+/// The same for an open that continues a partial copy at its boundary. Every such open
+/// is a visible reload, so it is worth making only for a long stretch.
+pub const PARTIAL_COPY_CONTINUE_LEAD_SECONDS: f64 = 60.0;
+
+/// The fragment index of a video lies in its first bytes; nothing past this is read.
+const PARTIAL_COPY_INDEX_HEAD_BYTES: u64 = 512 * 1024;
+
+/// What one open of a partial copy has to respect: what the platform allows while the
+/// downloader still owns the files, and what is known about the video.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartialCopyRules {
+    /// True where a file that somebody holds open cannot be renamed (Windows). The
+    /// downloader renames its growing file when it finishes, so a reader there would
+    /// break the download: such a platform never opens a partial copy.
+    pub reader_blocks_rename: bool,
+    /// Seconds that must be on disk past the start position.
+    pub min_lead_seconds: f64,
+    /// The lead is also at least as long as the last two fragments on disk.
+    pub lead_spans_two_fragments: bool,
+    /// The duration of the video as its page gave it, when the page did.
+    pub page_duration_seconds: Option<f64>,
+}
+
+impl PartialCopyRules {
+    /// The rules of the platform this build runs on.
+    #[must_use]
+    pub fn for_this_platform() -> Self {
+        Self {
+            reader_blocks_rename: cfg!(windows),
+            min_lead_seconds: PARTIAL_COPY_MIN_LEAD_SECONDS,
+            lead_spans_two_fragments: false,
+            page_duration_seconds: None,
+        }
+    }
+}
+
+/// A copy that is still downloading and can already play from disk: the growing video
+/// and its finished audio, with the time up to which the video is on disk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartialCopy {
+    pub video: PathBuf,
+    pub audio: PathBuf,
+    pub video_bytes: u64,
+    /// Playback from disk is correct up to here and not a frame further.
+    pub covered_seconds: f64,
+    pub duration_seconds: f64,
+    /// The downloader has finished the video and every fragment is on disk.
+    pub complete: bool,
+}
+
+/// Why a copy that is still downloading does not open from disk. The open then goes to
+/// the network exactly as it did before partial copies existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartialCopyRefusal {
+    /// A reader would stop the downloader from renaming its file.
+    ReaderBlocksRename,
+    /// The staging directory does not hold exactly one video and one audio track.
+    NotTwoTracks,
+    /// The audio is still downloading: the engine would play the picture in silence.
+    AudioIncomplete,
+    /// The video carries no fragment index at its start, so nothing says how far it plays.
+    NoFragmentIndex,
+    /// The index cannot be shown to describe the whole video: it is shorter than the
+    /// page says, or nothing says how long the video is while it still grows.
+    IndexShorterThanVideo,
+    /// The place playback starts is not on disk yet.
+    StartNotCovered,
+    /// The files could not be read.
+    Io,
+}
+
+impl fmt::Display for PartialCopyRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::ReaderBlocksRename => "a reader would block the downloader's rename",
+            Self::NotTwoTracks => "the download is not one video and one audio track",
+            Self::AudioIncomplete => "the audio is still downloading",
+            Self::NoFragmentIndex => "the video has no fragment index at its start",
+            Self::IndexShorterThanVideo => "the fragment index may not cover the whole video",
+            Self::StartNotCovered => "the start position is not downloaded yet",
+            Self::Io => "the partial copy could not be read",
+        })
+    }
+}
+
+/// How far a fragmented video plays with only its first bytes on disk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FragmentCoverage {
+    pub covered_seconds: f64,
+    pub total_seconds: f64,
+    /// Every fragment the index names is on disk.
+    pub complete: bool,
+    /// The duration of the last two fragments on disk.
+    pub last_two_seconds: f64,
+    /// Where the last fragment the index names ends in the file.
+    pub indexed_end: u64,
+}
+
+struct IsoBox<'a> {
+    kind: [u8; 4],
+    payload: &'a [u8],
+    /// Offset of the first byte after the box, from the start of the slice walked.
+    end: usize,
+}
+
+/// The first box of `data` when all of it lies inside `data`.
+fn first_iso_box(data: &[u8], offset: usize) -> Option<IsoBox<'_>> {
+    let header = data.get(offset..offset.checked_add(8)?)?;
+    let size32 = u32::from_be_bytes(header[..4].try_into().ok()?);
+    let kind: [u8; 4] = header[4..8].try_into().ok()?;
+    let (header_len, size) = match size32 {
+        // "To the end of the file" cannot be bounded from a head of the file.
+        0 => return None,
+        1 => {
+            let large = data.get(offset + 8..offset.checked_add(16)?)?;
+            (16_usize, u64::from_be_bytes(large.try_into().ok()?))
+        }
+        size => (8_usize, u64::from(size)),
+    };
+    let size = usize::try_from(size).ok()?;
+    if size < header_len {
+        return None;
+    }
+    let end = offset.checked_add(size)?;
+    Some(IsoBox {
+        kind,
+        payload: data.get(offset + header_len..end)?,
+        end,
+    })
+}
+
+fn child_boxes(data: &[u8]) -> impl Iterator<Item = IsoBox<'_>> {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let found = first_iso_box(data, offset)?;
+        offset = found.end;
+        Some(found)
+    })
+}
+
+fn movie_has_video_track(movie: &[u8]) -> bool {
+    child_boxes(movie)
+        .filter(|track| &track.kind == b"trak")
+        .flat_map(|track| child_boxes(track.payload))
+        .filter(|media| &media.kind == b"mdia")
+        .flat_map(|media| child_boxes(media.payload))
+        .any(|handler| {
+            &handler.kind == b"hdlr" && handler.payload.get(8..12) == Some(b"vide".as_slice())
+        })
+}
+
+fn be_u32(data: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        data.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+fn be_u64(data: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(
+        data.get(offset..offset.checked_add(8)?)?.try_into().ok()?,
+    ))
+}
+
+/// Read the fragment index (`sidx`) of a fragmented MP4 video from `head`, the first
+/// bytes of the file, and say how far the file plays when only `available_bytes` of it
+/// exist. `None` when `head` is not such a video or its index is not wholly inside
+/// `head`: no index, an index of indexes, a file that is audio only.
+#[must_use]
+pub fn fragment_coverage(head: &[u8], available_bytes: u64) -> Option<FragmentCoverage> {
+    let mut has_video = false;
+    for top in child_boxes(head) {
+        match &top.kind {
+            b"moov" => has_video = movie_has_video_track(top.payload),
+            b"sidx" => {
+                if !has_video {
+                    return None;
+                }
+                return index_coverage(top.payload, top.end as u64, available_bytes);
+            }
+            // Media before any index: this file has none where a partial copy needs it.
+            b"moof" | b"mdat" => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn index_coverage(index: &[u8], index_end: u64, available_bytes: u64) -> Option<FragmentCoverage> {
+    let version = *index.first()?;
+    let timescale = be_u32(index, 8)?;
+    if timescale == 0 {
+        return None;
+    }
+    let (first_offset, mut cursor) = match version {
+        0 => (u64::from(be_u32(index, 16)?), 20_usize),
+        1 => (be_u64(index, 20)?, 28_usize),
+        _ => return None,
+    };
+    let count = u16::from_be_bytes(index.get(cursor + 2..cursor + 4)?.try_into().ok()?);
+    cursor += 4;
+    if count == 0 {
+        return None;
+    }
+    let mut fragment_end = index_end.checked_add(first_offset)?;
+    let mut covered_ticks = 0_u64;
+    let mut total_ticks = 0_u64;
+    let mut gap = false;
+    let mut last_two = [0_u64; 2];
+    for _ in 0..count {
+        let reference = be_u32(index, cursor)?;
+        let ticks = u64::from(be_u32(index, cursor + 4)?);
+        cursor += 12;
+        // The top bit marks a reference to another index instead of media.
+        if reference & 0x8000_0000 != 0 {
+            return None;
+        }
+        fragment_end = fragment_end.checked_add(u64::from(reference))?;
+        total_ticks = total_ticks.checked_add(ticks)?;
+        if !gap && fragment_end <= available_bytes {
+            covered_ticks = total_ticks;
+            last_two = [last_two[1], ticks];
+        } else {
+            gap = true;
+        }
+    }
+    let seconds = |ticks: u64| ticks as f64 / f64::from(timescale);
+    Some(FragmentCoverage {
+        covered_seconds: seconds(covered_ticks),
+        total_seconds: seconds(total_ticks),
+        complete: !gap,
+        last_two_seconds: seconds(last_two[0] + last_two[1]),
+        indexed_end: fragment_end,
+    })
+}
+
+struct StagedTrack {
+    path: PathBuf,
+    growing: bool,
+}
+
+/// `<stem>.f<format>.<ext>` is a finished track of a split download and the same name
+/// with `.part` is one still growing. Everything else in staging is not a track.
+fn staged_track(directory: &Path, stem: &str, name: &str) -> Option<StagedTrack> {
+    let rest = name.strip_prefix(stem)?.strip_prefix(".f")?;
+    let (rest, growing) = match rest.strip_suffix(".part") {
+        Some(rest) => (rest, true),
+        None => (rest, false),
+    };
+    let (format, extension) = rest.split_once('.')?;
+    let plain = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    };
+    (plain(format) && plain(extension) && !matches!(extension, "part" | "ytdl" | "temp" | "tmp"))
+        .then(|| StagedTrack {
+            path: directory.join(name),
+            growing,
+        })
+}
+
+fn read_track_head(path: &Path) -> io::Result<(Vec<u8>, u64)> {
+    use std::io::Read;
+    let file = open_regular_nofollow(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(invalid("staged track is not a regular file"));
+    }
+    let mut head = Vec::new();
+    file.take(PARTIAL_COPY_INDEX_HEAD_BYTES)
+        .read_to_end(&mut head)?;
+    Ok((head, metadata.len()))
+}
+
+/// The kind of the box that starts at `offset`, or `None` when its header is not whole.
+fn box_kind_at(path: &Path, offset: u64) -> io::Result<Option<[u8; 4]>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = open_regular_nofollow(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut header = Vec::with_capacity(8);
+    file.take(8).read_to_end(&mut header)?;
+    Ok(header
+        .get(4..8)
+        .and_then(|kind| <[u8; 4]>::try_from(kind).ok()))
+}
+
+impl ReplayCacheStaging {
+    /// The copy this download has on disk so far, when it can already play from
+    /// `start_seconds`. Reads the first bytes of the two track files and nothing else:
+    /// it never writes, renames or locks what the downloader owns.
+    pub fn partial_copy(
+        &self,
+        start_seconds: f64,
+        rules: &PartialCopyRules,
+    ) -> Result<PartialCopy, PartialCopyRefusal> {
+        if rules.reader_blocks_rename {
+            return Err(PartialCopyRefusal::ReaderBlocksRename);
+        }
+        let stem = self.download_target().file_stem;
+        let mut tracks = Vec::new();
+        for entry in fs::read_dir(&self.directory).map_err(|_| PartialCopyRefusal::Io)? {
+            let entry = entry.map_err(|_| PartialCopyRefusal::Io)?;
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(track) = staged_track(&self.directory, &stem, name)
+            {
+                tracks.push(track);
+            }
+        }
+        if tracks.len() != 2 {
+            return Err(PartialCopyRefusal::NotTwoTracks);
+        }
+        let mut heads = Vec::with_capacity(2);
+        for track in &tracks {
+            let (head, bytes) = read_track_head(&track.path).map_err(|_| PartialCopyRefusal::Io)?;
+            heads.push((fragment_coverage(&head, bytes), bytes));
+        }
+        let video_index = match (heads[0].0, heads[1].0) {
+            (Some(_), None) => 0,
+            (None, Some(_)) => 1,
+            // Two videos is not a copy this cache makes; none means no index to trust.
+            (Some(_), Some(_)) => return Err(PartialCopyRefusal::NotTwoTracks),
+            (None, None) => return Err(PartialCopyRefusal::NoFragmentIndex),
+        };
+        let audio = &tracks[1 - video_index];
+        if audio.growing || heads[1 - video_index].1 == 0 {
+            return Err(PartialCopyRefusal::AudioIncomplete);
+        }
+        let video = &tracks[video_index];
+        let (coverage, video_bytes) = heads[video_index];
+        let coverage = coverage.ok_or(PartialCopyRefusal::NoFragmentIndex)?;
+        // An index at the head of every segment describes its own segment only. Such a
+        // file goes on with another segment where this index ends.
+        if video_bytes > coverage.indexed_end {
+            match box_kind_at(&video.path, coverage.indexed_end) {
+                Ok(Some(kind)) if matches!(&kind, b"moof" | b"sidx" | b"styp") => {
+                    return Err(PartialCopyRefusal::NoFragmentIndex);
+                }
+                Ok(None) if video.growing => return Err(PartialCopyRefusal::NoFragmentIndex),
+                Ok(_) => {}
+                Err(_) => return Err(PartialCopyRefusal::Io),
+            }
+        }
+        let page_duration = rules
+            .page_duration_seconds
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+        match page_duration {
+            Some(page) if !durations_compatible(page, coverage.total_seconds) => {
+                return Err(PartialCopyRefusal::IndexShorterThanVideo);
+            }
+            // Everything the index names is on disk and the file still grows: without a
+            // duration from the page this may be the first segment of many.
+            None if video.growing && coverage.complete => {
+                return Err(PartialCopyRefusal::IndexShorterThanVideo);
+            }
+            _ => {}
+        }
+        // A video the downloader has not finished is never the whole video.
+        let complete = coverage.complete && !video.growing;
+        let start = if start_seconds.is_finite() {
+            start_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let mut lead = rules.min_lead_seconds.max(0.0);
+        if rules.lead_spans_two_fragments {
+            lead = lead.max(coverage.last_two_seconds);
+        }
+        if !complete && coverage.covered_seconds < start + lead {
+            return Err(PartialCopyRefusal::StartNotCovered);
+        }
+        Ok(PartialCopy {
+            video: video.path.clone(),
+            audio: audio.path.clone(),
+            video_bytes,
+            covered_seconds: coverage.covered_seconds,
+            duration_seconds: coverage.total_seconds,
+            complete,
+        })
+    }
+}
+
 fn artifact_owner(name: &str) -> Option<u32> {
     let mut parts = name.splitn(4, '-');
     if parts.next()? != "job" {
@@ -3544,5 +3932,416 @@ mod tests {
             drop(cand2);
             assert!(cache.pin_for_verification(url, None).unwrap().is_none());
         }
+    }
+
+    fn iso_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// A version 0 fragment index of these `(bytes, milliseconds)` fragments.
+    fn fragment_index(fragments: &[(u32, u32)]) -> Vec<u8> {
+        let mut index = vec![0; 4];
+        index.extend_from_slice(&1_u32.to_be_bytes());
+        index.extend_from_slice(&1000_u32.to_be_bytes());
+        index.extend_from_slice(&[0; 8]);
+        index.extend_from_slice(&[0; 2]);
+        index.extend_from_slice(&(fragments.len() as u16).to_be_bytes());
+        for (bytes, milliseconds) in fragments {
+            index.extend_from_slice(&bytes.to_be_bytes());
+            index.extend_from_slice(&milliseconds.to_be_bytes());
+            index.extend_from_slice(&0x9000_0000_u32.to_be_bytes());
+        }
+        iso_box(b"sidx", &index)
+    }
+
+    /// A fragmented MP4 track the way a split download delivers it: the movie header,
+    /// one fragment index, then the fragments. Each fragment is `(bytes, milliseconds)`.
+    /// Returns the file and the offset of its first fragment.
+    fn fragmented_track(handler: &[u8; 4], fragments: &[(u32, u32)]) -> (Vec<u8>, usize) {
+        let mut handler_payload = vec![0; 8];
+        handler_payload.extend_from_slice(handler);
+        handler_payload.extend_from_slice(&[0; 13]);
+        let movie = iso_box(
+            b"moov",
+            &iso_box(
+                b"trak",
+                &iso_box(b"mdia", &iso_box(b"hdlr", &handler_payload)),
+            ),
+        );
+        let mut file = iso_box(b"ftyp", b"dash\0\0\0\0iso6");
+        file.extend_from_slice(&movie);
+        file.extend_from_slice(&fragment_index(fragments));
+        let first_fragment = file.len();
+        for (bytes, _) in fragments {
+            file.extend(std::iter::repeat_n(0xAB, *bytes as usize));
+        }
+        (file, first_fragment)
+    }
+
+    const FOUR_FRAGMENTS: [(u32, u32); 4] = [(1000, 5000); 4];
+
+    fn open_rules() -> PartialCopyRules {
+        PartialCopyRules {
+            reader_blocks_rename: false,
+            min_lead_seconds: 2.0,
+            ..PartialCopyRules::for_this_platform()
+        }
+    }
+
+    /// A download in progress with these files in its staging directory.
+    fn staged(files: &[(&str, &[u8])]) -> (tempfile::TempDir, ReplayCacheStaging) {
+        let root = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(root.path(), 1 << 20).unwrap();
+        let staging = cache
+            .begin_download("https://example.com/long", DownloadJobId(1))
+            .unwrap();
+        for (name, bytes) in files {
+            fs::write(staging.directory.join(name), bytes).unwrap();
+        }
+        (root, staging)
+    }
+
+    #[test]
+    fn an_index_of_the_first_segment_only_is_not_taken_for_the_whole_video() {
+        // One index at the head of every segment, as common packagers write it.
+        let (mut video, _) = fragmented_track(b"vide", &[(1000, 5000)]);
+        let one_segment = video.len();
+        video.extend_from_slice(&fragment_index(&[(1000, 5000)]));
+        video.extend(std::iter::repeat_n(0xAB, 1000));
+        let audio: (&str, &[u8]) = ("media.f2.m4a", b"finished audio");
+        let page = |seconds| PartialCopyRules {
+            page_duration_seconds: Some(seconds),
+            ..open_rules()
+        };
+
+        // The second segment is on disk: the file goes on where the index ends.
+        for name in ["media.f1.mp4.part", "media.f1.mp4"] {
+            let (_root, staging) = staged(&[(name, video.as_slice()), audio]);
+            for start in [0.0, 2400.0] {
+                assert_eq!(
+                    staging.partial_copy(start, &open_rules()),
+                    Err(PartialCopyRefusal::NoFragmentIndex),
+                    "{name} {start}"
+                );
+            }
+        }
+        // The next header is not whole yet.
+        let (_root, staging) = staged(&[("media.f1.mp4.part", &video[..one_segment + 5]), audio]);
+        assert_eq!(
+            staging.partial_copy(0.0, &page(5.0)),
+            Err(PartialCopyRefusal::NoFragmentIndex)
+        );
+
+        // Only the first segment is on disk. Nothing in the file says more will come.
+        let (_root, staging) = staged(&[("media.f1.mp4.part", &video[..one_segment]), audio]);
+        for rules in [open_rules(), page(2400.0)] {
+            for start in [0.0, 2400.0] {
+                assert_eq!(
+                    staging.partial_copy(start, &rules),
+                    Err(PartialCopyRefusal::IndexShorterThanVideo)
+                );
+            }
+        }
+        // The page says five seconds: that is the video. While it grows it has an end,
+        // and its start has to be on disk like any other.
+        let copy = staging.partial_copy(0.0, &page(5.0)).unwrap();
+        assert!(!copy.complete);
+        assert_eq!(copy.covered_seconds, 5.0);
+        assert_eq!(
+            staging.partial_copy(4.0, &page(5.0)),
+            Err(PartialCopyRefusal::StartNotCovered)
+        );
+        // A shorter index is refused for a finished video too.
+        let (_root, staging) = staged(&[("media.f1.mp4", &video[..one_segment]), audio]);
+        assert_eq!(
+            staging.partial_copy(0.0, &page(2400.0)),
+            Err(PartialCopyRefusal::IndexShorterThanVideo)
+        );
+        assert!(staging.partial_copy(0.0, &open_rules()).unwrap().complete);
+    }
+
+    #[test]
+    fn an_open_that_continues_a_copy_needs_the_last_two_fragments_as_its_lead() {
+        // Six fragments of forty seconds; five of them are on disk.
+        let (video, first_fragment) = fragmented_track(b"vide", &[(1000, 40_000); 6]);
+        let (_root, staging) = staged(&[
+            ("media.f1.mp4.part", &video[..first_fragment + 5000]),
+            ("media.f2.m4a", b"finished audio".as_slice()),
+        ]);
+        let lead = |seconds| PartialCopyRules {
+            min_lead_seconds: seconds,
+            ..open_rules()
+        };
+        let two_fragments = |seconds| PartialCopyRules {
+            lead_spans_two_fragments: true,
+            ..lead(seconds)
+        };
+        assert_eq!(
+            staging
+                .partial_copy(130.0, &lead(60.0))
+                .unwrap()
+                .covered_seconds,
+            200.0
+        );
+        assert_eq!(
+            staging.partial_copy(130.0, &two_fragments(60.0)),
+            Err(PartialCopyRefusal::StartNotCovered)
+        );
+        assert!(staging.partial_copy(120.0, &two_fragments(60.0)).is_ok());
+        // The longer of the two is the lead.
+        assert_eq!(
+            staging.partial_copy(100.0, &two_fragments(110.0)),
+            Err(PartialCopyRefusal::StartNotCovered)
+        );
+    }
+
+    #[test]
+    fn a_partial_copy_plays_exactly_the_fragments_that_are_on_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(root.path(), 1 << 20).unwrap();
+        let staging = cache
+            .begin_download("https://example.com/long", DownloadJobId(1))
+            .unwrap();
+        let directory = staging.download_target().staging_directory;
+        let (video, first_fragment) = fragmented_track(b"vide", &FOUR_FRAGMENTS);
+        let growing = directory.join("media.f401.mp4.part");
+        let audio = directory.join("media.f251.webm");
+        fs::write(&audio, b"finished audio").unwrap();
+
+        // Two fragments and half of the third: ten seconds play, not twelve and a half.
+        fs::write(&growing, &video[..first_fragment + 2500]).unwrap();
+        let copy = staging.partial_copy(0.0, &open_rules()).unwrap();
+        assert_eq!(copy.video, growing);
+        assert_eq!(copy.audio, audio);
+        assert_eq!(copy.covered_seconds, 10.0);
+        assert_eq!(copy.duration_seconds, 20.0);
+        assert!(!copy.complete);
+        assert_eq!(copy.video_bytes, (first_fragment + 2500) as u64);
+        assert_eq!(staging.partial_copy(8.0, &open_rules()), Ok(copy));
+        assert_eq!(
+            staging.partial_copy(8.5, &open_rules()),
+            Err(PartialCopyRefusal::StartNotCovered)
+        );
+
+        // The download goes on: the same question now reaches further.
+        fs::write(&growing, &video[..first_fragment + 3000]).unwrap();
+        let copy = staging.partial_copy(13.0, &open_rules()).unwrap();
+        assert_eq!(copy.covered_seconds, 15.0);
+        // Asking changed nothing the downloader owns.
+        assert_eq!(fs::read(&growing).unwrap(), &video[..first_fragment + 3000]);
+
+        // The video is finished and renamed while the tracks are being merged.
+        fs::remove_file(&growing).unwrap();
+        let finished = directory.join("media.f401.mp4");
+        fs::write(&finished, &video).unwrap();
+        fs::write(directory.join("media.temp.webm"), b"merging").unwrap();
+        let copy = staging.partial_copy(19.5, &open_rules()).unwrap();
+        assert_eq!(copy.video, finished);
+        assert!(copy.complete);
+        assert_eq!(copy.covered_seconds, 20.0);
+
+        // A partial copy is staged bytes of the cache and leaves with its download.
+        assert!(cache.stats().unwrap().staged_bytes >= video.len() as u64);
+        cache.abandon_download(staging).unwrap();
+        assert!(!finished.exists() && !audio.exists());
+        assert_eq!(cache.stats().unwrap().staged_bytes, 0);
+    }
+
+    #[test]
+    fn a_platform_whose_readers_block_a_rename_never_opens_a_partial_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(root.path(), 1 << 20).unwrap();
+        let staging = cache
+            .begin_download("https://example.com/long", DownloadJobId(1))
+            .unwrap();
+        let directory = staging.download_target().staging_directory;
+        let (video, first_fragment) = fragmented_track(b"vide", &FOUR_FRAGMENTS);
+        fs::write(
+            directory.join("media.f401.mp4.part"),
+            &video[..first_fragment + 3000],
+        )
+        .unwrap();
+        fs::write(directory.join("media.f251.webm"), b"finished audio").unwrap();
+        assert!(staging.partial_copy(0.0, &open_rules()).is_ok());
+
+        let rules = PartialCopyRules {
+            reader_blocks_rename: true,
+            ..open_rules()
+        };
+        assert_eq!(
+            staging.partial_copy(0.0, &rules),
+            Err(PartialCopyRefusal::ReaderBlocksRename)
+        );
+        assert_eq!(
+            PartialCopyRules::for_this_platform().reader_blocks_rename,
+            cfg!(windows)
+        );
+    }
+
+    #[test]
+    fn a_partial_copy_the_engine_would_play_wrong_is_refused() {
+        let (video, first_fragment) = fragmented_track(b"vide", &FOUR_FRAGMENTS);
+        let part = &video[..first_fragment + 3000];
+        let (sound, sound_start) = fragmented_track(b"soun", &FOUR_FRAGMENTS);
+        type Files<'a> = &'a [(&'a str, &'a [u8])];
+        let cases: [(Files, PartialCopyRefusal); 6] = [
+            // The audio is the growing file: the picture would play in silence.
+            (
+                &[
+                    ("media.f401.mp4.part", part),
+                    ("media.f251.webm.part", b"half".as_slice()),
+                ],
+                PartialCopyRefusal::AudioIncomplete,
+            ),
+            (
+                &[
+                    ("media.f401.mp4.part", part),
+                    ("media.f251.webm", b"".as_slice()),
+                ],
+                PartialCopyRefusal::AudioIncomplete,
+            ),
+            // A video without a fragment index at its start (VP9 in WebM).
+            (
+                &[
+                    (
+                        "media.f313.webm.part",
+                        b"\x1a\x45\xdf\xa3 no index".as_slice(),
+                    ),
+                    ("media.f251.webm", b"finished audio".as_slice()),
+                ],
+                PartialCopyRefusal::NoFragmentIndex,
+            ),
+            // The growing file is the audio of a video-first download.
+            (
+                &[
+                    ("media.f140.m4a.part", &sound[..sound_start + 3000]),
+                    (
+                        "media.f313.webm",
+                        b"\x1a\x45\xdf\xa3 finished video".as_slice(),
+                    ),
+                ],
+                PartialCopyRefusal::NoFragmentIndex,
+            ),
+            (
+                &[("media.f401.mp4.part", part)],
+                PartialCopyRefusal::NotTwoTracks,
+            ),
+            (
+                &[
+                    ("media.f401.mp4.part", part),
+                    ("media.f399.mp4", video.as_slice()),
+                ],
+                PartialCopyRefusal::NotTwoTracks,
+            ),
+        ];
+        for (index, (files, refusal)) in cases.into_iter().enumerate() {
+            let root = tempfile::tempdir().unwrap();
+            let cache = ReplayCache::open(root.path(), 1 << 20).unwrap();
+            let staging = cache
+                .begin_download("https://example.com/long", DownloadJobId(1))
+                .unwrap();
+            let directory = staging.download_target().staging_directory;
+            // What a download leaves beside its tracks is not a track.
+            fs::write(directory.join("media.webm"), b"merged").unwrap();
+            fs::write(directory.join("media.f401.mp4.ytdl"), b"{}").unwrap();
+            for (name, bytes) in files {
+                fs::write(directory.join(name), bytes).unwrap();
+            }
+            assert_eq!(
+                staging.partial_copy(0.0, &open_rules()),
+                Err(refusal),
+                "case {index}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_copy_never_follows_a_link_out_of_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(root.path().join("cache"), 1 << 20).unwrap();
+        let staging = cache
+            .begin_download("https://example.com/long", DownloadJobId(1))
+            .unwrap();
+        let directory = staging.download_target().staging_directory;
+        let (video, _) = fragmented_track(b"vide", &FOUR_FRAGMENTS);
+        let outside = root.path().join("outside.mp4");
+        fs::write(&outside, &video).unwrap();
+        std::os::unix::fs::symlink(&outside, directory.join("media.f401.mp4")).unwrap();
+        fs::write(directory.join("media.f251.webm"), b"finished audio").unwrap();
+        assert_eq!(
+            staging.partial_copy(0.0, &open_rules()),
+            Err(PartialCopyRefusal::Io)
+        );
+    }
+
+    #[test]
+    fn fragment_coverage_reads_both_index_versions_and_refuses_what_it_cannot_bound() {
+        let (video, first_fragment) = fragmented_track(b"vide", &FOUR_FRAGMENTS);
+        let head = &video[..first_fragment];
+        let at = |bytes: usize| fragment_coverage(head, (first_fragment + bytes) as u64).unwrap();
+        assert_eq!(at(0).covered_seconds, 0.0);
+        assert_eq!(at(999).covered_seconds, 0.0);
+        assert_eq!(at(1000).covered_seconds, 5.0);
+        assert_eq!(at(3999).covered_seconds, 15.0);
+        assert!(!at(3999).complete);
+        assert!(at(4000).complete);
+        assert_eq!(at(4000).total_seconds, 20.0);
+
+        // Version 1 keeps 64-bit times and offsets; the first fragment starts 16 bytes on.
+        let movie_end = head.len() - (8 + 24 + 4 * 12);
+        let mut wide = head[..movie_end].to_vec();
+        let mut index = vec![1, 0, 0, 0];
+        index.extend_from_slice(&1_u32.to_be_bytes());
+        index.extend_from_slice(&1000_u32.to_be_bytes());
+        index.extend_from_slice(&0_u64.to_be_bytes());
+        index.extend_from_slice(&16_u64.to_be_bytes());
+        index.extend_from_slice(&[0, 0, 0, 1]);
+        index.extend_from_slice(&500_u32.to_be_bytes());
+        index.extend_from_slice(&7000_u32.to_be_bytes());
+        index.extend_from_slice(&0_u32.to_be_bytes());
+        wide.extend_from_slice(&iso_box(b"sidx", &index));
+        let end = wide.len() as u64 + 16 + 500;
+        assert_eq!(
+            fragment_coverage(&wide, end - 1).unwrap().covered_seconds,
+            0.0
+        );
+        assert_eq!(fragment_coverage(&wide, end).unwrap().covered_seconds, 7.0);
+
+        // An index cut off by the end of the head, an audio-only file, an index of indexes.
+        assert_eq!(fragment_coverage(&head[..head.len() - 1], u64::MAX), None);
+        let (sound, sound_start) = fragmented_track(b"soun", &FOUR_FRAGMENTS);
+        assert_eq!(fragment_coverage(&sound[..sound_start], u64::MAX), None);
+        let mut nested = head.to_vec();
+        let reference = nested.len() - 4 * 12;
+        nested[reference] |= 0x80;
+        assert_eq!(fragment_coverage(&nested, u64::MAX), None);
+    }
+
+    #[test]
+    fn fragment_coverage_reads_a_video_written_by_ffmpeg() {
+        // Twelve one-second fragments of a 64x36 test pattern with the index up front,
+        // the layout a split download delivers. The last fragment ends at byte 10583.
+        let video = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fragmented-video.mp4"),
+        )
+        .unwrap();
+        let at = |bytes: u64| fragment_coverage(&video, bytes).unwrap();
+        assert_eq!(at(3000).covered_seconds, 1.0);
+        assert_eq!(at(5429).covered_seconds, 5.0);
+        assert_eq!(at(5429).total_seconds, 12.0);
+        assert_eq!(at(10582).covered_seconds, 11.0);
+        assert!(!at(10582).complete);
+        assert!(at(10583).complete);
+        assert_eq!(at(10583).covered_seconds, 12.0);
+        // The index ends at byte 925: that much of the file answers, a byte less does not.
+        assert_eq!(
+            fragment_coverage(&video[..925], 5429).map(|coverage| coverage.covered_seconds),
+            Some(5.0)
+        );
+        assert_eq!(fragment_coverage(&video[..924], 5429), None);
     }
 }

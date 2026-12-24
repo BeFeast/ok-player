@@ -147,6 +147,8 @@ public sealed partial class PlayerView : UserControl
         _upNextSearch = new OkPlayer.Core.QueueSearch(
             (text, path) => _folderDrop.Matches(text, path, TitleOf(path)));
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin);
+        _queueReturn = new OkPlayer.Core.Jellyfin.JellyfinQueueReturn(
+            () => Jellyfin, _queueResume, _jellyfinQueue, EngineOpensJellyfin, () => _history.Private, this);
         UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, TitleOf,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         _posters = NewPosters();
@@ -187,6 +189,7 @@ public sealed partial class PlayerView : UserControl
         Video.ScreenshotForClipboard += (_, ok) => DispatcherQueue.TryEnqueue(() => OnClipboardFrameReady(ok));
         Video.SubtitleAdded += (_, ok) => DispatcherQueue.TryEnqueue(() => OnSubtitleAdded(ok));
         HistorySurface.OpenRequested += OnHistoryOpenRequested;
+        HistorySurface.PlayNextRequested += row => QueueNext(row.Path, row.Title);
         HistorySurface.CloseRequested += (_, _) => CloseHistory();
         HistorySurface.SettingsRequested += (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty);
         HistorySurface.ToastRequested += (_, msg) => ShowToast(msg);
@@ -653,6 +656,7 @@ public sealed partial class PlayerView : UserControl
             if (Vm.HasMedia) // else it is the playhead of the previous file
             {
                 _jellyfin?.Observe(Vm.Position, Vm.Duration, !Vm.IsPaused);
+                ObserveReturnedTitle();
                 if (_currentPath is { } path)
                     _posters.Observe(path, Vm.Position, Vm.Duration);
             }
@@ -1380,9 +1384,10 @@ public sealed partial class PlayerView : UserControl
             // Independently, parking the stored position at 0 once the playhead is in the final stretch keeps
             // resume/continue-watching clean. "Final stretch" = the last 30s, but never more than the final 5%.
             double completeAt = Math.Max(Vm.Duration * 0.95, Vm.Duration - 30);
-            double position = (_reachedEnd || Vm.Position >= completeAt) ? 0 : Vm.Position;
+            bool atEnd = _reachedEnd || Vm.Position >= completeAt;
+            double position = atEnd ? 0 : Vm.Position;
             // Also remember the user's current subtitle/audio track choice so reopening the file restores it.
-            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title);
+            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title, atEnd);
         }
     }
 
@@ -1391,14 +1396,17 @@ public sealed partial class PlayerView : UserControl
     /// media. Surfaced on the OSC overflow menu, the right-click menu, and the X key.</summary>
     private void CloseFile()
     {
-        _queueResume.Cancel();
+        bool waits = _queueReturn.Front is not null; // nothing is loaded, but its queue is there to be closed
+        _queueReturn.Leave(parks: false);
         Choose(); // also when nothing is open yet: a playlist may still be on its way
-        if (!Vm.HasMedia)
+        if (!Vm.HasMedia && !waits)
         {
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
             return;
         }
         Unload();
+        if (waits)
+            ApplyMediaPresence(); // nothing was loaded, so nothing else says that it is gone
     }
 
     /// <summary>The part of <see cref="CloseFile"/> after the viewer's choice. By itself it leaves a playlist that is
@@ -1525,10 +1533,8 @@ public sealed partial class PlayerView : UserControl
         RefreshRecordingLabel();
         // Two welcome layouts: recents-forward Home when there is any history,
         // else the centred first-run hero.
-        bool hasRecents = Recents.Count > 0;
         RecentsHeader.Visibility = Recents.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-        WelcomeVariationA.Visibility = hasRecents ? Visibility.Visible : Visibility.Collapsed;
-        WelcomeFirstRun.Visibility = hasRecents ? Visibility.Collapsed : Visibility.Visible;
+        ShowJellyfinShelf(); // which decides between the two
         FirstRunHistoryLink.Visibility = _history.All().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         RebuildVisibleRecents(); // pick the leading cards that fit + the "+N more" hint
         _posters.Want(OkPlayer.Core.PosterPage.Home, Recents.Select(entry => entry.Path).ToList(), again: true);
@@ -1545,8 +1551,7 @@ public sealed partial class PlayerView : UserControl
         // window shrinks it down to a single card it can never grow back (it would only ever measure one card
         // wide). The viewport width is the true space the shelf may use, capped at the StackPanel's MaxWidth
         // and inset by its horizontal padding. 0 before first layout → VisibleCount falls back to its default.
-        double viewport = VariationAScroll?.ViewportWidth ?? 0;
-        double avail = viewport <= 0 ? 0 : Math.Min(RecentsShelfMaxWidth, viewport) - 2 * RecentsShelfPadding;
+        double avail = HomeRowWidth;
         int first = Math.Min(1, Recents.Count);
         int want = OkPlayer.Core.RecentsShelf.VisibleCount(
             avail, Recents.Count - first, RecentCardWidth, RecentCardSpacing);
@@ -1557,6 +1562,16 @@ public sealed partial class PlayerView : UserControl
         int more = Recents.Count - first - want;
         MoreRecentsText.Text = more > 0 ? $"+{more} more" : string.Empty;
         MoreRecentsLink.Visibility = more > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>What a row of cards on Home may take, or 0 before the first layout.</summary>
+    private double HomeRowWidth
+    {
+        get
+        {
+            double viewport = VariationAScroll?.ViewportWidth ?? 0;
+            return viewport <= 0 ? 0 : Math.Min(RecentsShelfMaxWidth, viewport) - 2 * RecentsShelfPadding;
+        }
     }
 
     /// <summary>Make <paramref name="target"/> equal Recents[start..end), touching it only if it differs.</summary>
@@ -1573,7 +1588,11 @@ public sealed partial class PlayerView : UserControl
             target.Add(Recents[i]);
     }
 
-    private void OnRecentsViewportSizeChanged(object sender, SizeChangedEventArgs e) => RebuildVisibleRecents();
+    private void OnRecentsViewportSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        RebuildVisibleRecents();
+        RenderJellyfinShelf();
+    }
 
     private void OnRecentClick(object sender, RoutedEventArgs e)
     {
@@ -1608,18 +1627,23 @@ public sealed partial class PlayerView : UserControl
     private bool _openedBeforeHistory; // what is open was opened while History could not be read, so its place was not known
 
     /// <summary>History was in use at the start and is read now, or the viewer found the moved file that is open: go to
-    /// the place it has for that, unless the viewer is well into it already. Otherwise the next save would write the
-    /// present place over it.</summary>
+    /// the place it has for that, or have History keep it. Otherwise the next save would write the present place over
+    /// it.</summary>
     private void ResumeFromLateHistory()
     {
         bool found = _history.TakeFoundPlace();
         if ((!_openedBeforeHistory && !found) || _history.Unread)
             return;
         _openedBeforeHistory = false;
-        if (_currentPath is not { } path || _history.Get(path) is not { } record
-            || !OkPlayer.Core.ResumePlace.GoesToLate(record.Position, Vm.HasMedia ? Vm.Position : 0, found))
+        if (_currentPath is not { } path || _history.Get(path) is not { } record)
             return;
-        if (App.Settings.Current.ResumePlayback)
+        double position = Vm.HasMedia ? Vm.Position : 0;
+        bool resume = App.Settings.Current.ResumePlayback;
+        if (OkPlayer.Core.ResumePlace.StaysInHistory(record.Position, position, found, resume))
+            _history.KeepPlace();
+        if (!OkPlayer.Core.ResumePlace.GoesToLate(record.Position, position, found))
+            return;
+        if (resume)
             _resume.Remembered = record.Position;
         (_resumeSubId, _resumeAudioId) = (record.SubtitleId, record.AudioId);
         ApplyRememberedTracks();
@@ -1652,14 +1676,16 @@ public sealed partial class PlayerView : UserControl
     {
         _history.Private = PrivateModeToggle.IsChecked;
         _posters.PrivateChanged();
-        _queueResume.PrivateChanged(_history.Private);
+        _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
-        _lanes.Withhold();
+        if (!_queueReturn.Unplayed(_lanes.Parked)) // nothing of that one was played
+            _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
         if (_history.Private)
             _scribeWindow?.CancelSending();
+        _jellyfinShelf?.PrivateChanged();
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
         _youTubeWindow?.PrivateChanged(_history.Private);
@@ -2631,7 +2657,7 @@ public sealed partial class PlayerView : UserControl
         (int? Subtitle, int? Audio) tracks = default)
     {
         if (_viewUnloaded) return;
-        _queueResume.Cancel(); // whatever is opened wins over a queue that is still coming back
+        _queueReturn.Choosing(); // whatever is opened wins over a queue that is still coming back
         var linkKind = OkPlayer.Core.YouTubeLink.Classify(pathOrUrl, out var youTube);
         if (linkKind == OkPlayer.Core.YouTubeLinkKind.Refused)
         {
@@ -2664,11 +2690,15 @@ public sealed partial class PlayerView : UserControl
                 Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
+            _queueReturn.Leave(parks: _returning is not null || (lane is { } chosen && chosen != _lanes.Active));
             EnterLane(pathOrUrl, lane); // likewise
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
-            _jellyfinQueue.Cancel(keep: _keepPage ? _lanes.Parked?.Source : null);
+            if (_keepPage)
+                _jellyfinQueue.MovesOn(_lanes.Parked?.Source);
+            else
+                _jellyfinQueue.Cancel();
             if (_awaitingPlay)
             {
                 _awaitingPlay = false;
@@ -2676,7 +2706,8 @@ public sealed partial class PlayerView : UserControl
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
-            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn); // after the outgoing file, maybe this very one, was saved
+            // After the outgoing file, maybe this very one, was saved.
+            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn, again: _returning is not null);
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
@@ -2869,6 +2900,7 @@ public sealed partial class PlayerView : UserControl
             ShowToast("Already in queue");
             return;
         }
+        NameInQueue(current);
         RebuildUpNext();
         ShowToast(mode == OkPlayer.Core.QueueInsertMode.PlayNext
             ? $"Will play next: {count} item{(count == 1 ? "" : "s")}"
@@ -3063,7 +3095,7 @@ public sealed partial class PlayerView : UserControl
     private void OnUpNextRowClick(object sender, RoutedEventArgs e)
     {
         if (TryQueueIndex(sender, out int index) && _playlist?.Items.ElementAtOrDefault(index) is string path &&
-            !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath))
+            (_queueReturn.Front?.Row == path || !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath)))
         {
             PlayFromPlaylist(path, keepPage: false);
         }
@@ -3259,7 +3291,7 @@ public sealed partial class PlayerView : UserControl
             _reachedEnd = true;
             SaveProgress(); // latch Finished now — before any auto-advance swaps the current file out
         }
-        if (atRealEof && _autoAdvance && _playlist?.AutoAdvanceTarget is string next)
+        if (atRealEof && _autoAdvance && _playlist?.AutoAdvanceOver(_queueReturn.Unplayed) is string next)
         {
             if (OkPlayer.Core.HomeLead.IsSameMedia(next, _currentPath))
             {

@@ -1634,26 +1634,47 @@ pub(crate) fn settings_shortcut_editor_section(
     let reset_state = state;
     let reset_toast = status_toast;
     let reset_status = status;
-    reset.connect_clicked(move |_| {
-        shortcut_editor_clear_capture(&reset_rows.borrow());
-        shortcut_editor_clear_conflicts(&reset_rows.borrow());
-        for row in reset_rows.borrow().iter() {
-            *row.primary_chord.borrow_mut() = row.default_chord.clone();
-            *row.secondary_chord.borrow_mut() = None;
-            shortcut_editor_refresh_row(row);
-        }
-        save_shortcut_editor_rows(
-            &reset_rows,
-            &reset_state,
-            &reset_status,
-            &reset_toast,
-            "All shortcuts reset",
+    reset.connect_clicked(move |button| {
+        let rows = Rc::clone(&reset_rows);
+        let state = Rc::clone(&reset_state);
+        let status_toast = Rc::clone(&reset_toast);
+        let status = reset_status.clone();
+        open_question_dialog(
+            button.root().and_downcast::<gtk::Window>().as_ref(),
+            "Reset all shortcuts?",
+            Some("Every shortcut goes back to its default."),
+            &[
+                ("Cancel", gtk::ResponseType::Cancel),
+                ("Reset All", gtk::ResponseType::Accept),
+            ],
+            gtk::ResponseType::Cancel,
+            move |answer| {
+                if answer == gtk::ResponseType::Accept {
+                    reset_all_shortcuts(&rows, &state, &status, &status_toast);
+                }
+            },
         );
     });
     actions.append(&reset);
 
     section.append(&actions);
     section
+}
+
+fn reset_all_shortcuts(
+    rows: &Rc<RefCell<Vec<Rc<ShortcutEditorRow>>>>,
+    state: &Rc<RefCell<PlayerState>>,
+    status: &gtk::Label,
+    status_toast: &StatusToast,
+) {
+    shortcut_editor_clear_capture(&rows.borrow());
+    shortcut_editor_clear_conflicts(&rows.borrow());
+    for row in rows.borrow().iter() {
+        *row.primary_chord.borrow_mut() = row.default_chord.clone();
+        *row.secondary_chord.borrow_mut() = None;
+        shortcut_editor_refresh_row(row);
+    }
+    save_shortcut_editor_rows(rows, state, status, status_toast, "All shortcuts reset");
 }
 
 pub(crate) fn shortcut_editor_row(
@@ -3006,6 +3027,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn reset_all_shortcuts_asks_before_it_drops_the_viewers_own() {
+        const QUESTION: &str = "Reset all shortcuts?";
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.json");
+            let mut store = settings::SettingsStore::open_at(path.clone());
+            store.set_raw_keybindings_config("play-pause=K\n");
+            store.save().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: store,
+                ..PlayerState::default()
+            }));
+            let saved = || {
+                settings::SettingsStore::open_at(path.clone())
+                    .raw_keybindings_config()
+                    .to_owned()
+            };
+            let window = gtk::Window::new();
+            window.set_child(Some(&settings_shortcut_editor_section(
+                Rc::clone(&state),
+                Rc::new(StatusToast::new()),
+            )));
+            window.present();
+
+            press_button(&window, "Reset All");
+            assert_eq!(saved(), "play-pause=K\n", "reset without a question");
+            let question = open_question(QUESTION).expect("the question");
+            assert_eq!(question.transient_for().as_ref(), Some(&window));
+            press_button(&question, "Cancel");
+            assert!(open_question(QUESTION).is_none());
+            assert_eq!(saved(), "play-pause=K\n", "Cancel keeps the shortcuts");
+
+            press_button(&window, "Reset All");
+            press_button(&open_question(QUESTION).unwrap(), "Reset All");
+            assert!(open_question(QUESTION).is_none());
+            assert_eq!(saved(), "", "every shortcut is at its default");
+            window.destroy();
+        });
     }
 
     #[test]

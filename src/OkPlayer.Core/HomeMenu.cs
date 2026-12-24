@@ -10,6 +10,8 @@ public enum HomeMenuAction
     /// <summary>What a click on the card does: play it, resume it, or go back to it when it is open already.</summary>
     Open,
     PlayFromStart,
+    /// <summary>See <see cref="NextInsertion"/>.</summary>
+    PlayNext,
     SaveVideo,
     ShowInHistory,
     Remove,
@@ -36,6 +38,7 @@ public static class HomeMenu
         {
             new(HomeMenuAction.Open, open),
             new(HomeMenuAction.PlayFromStart, "Play from start"),
+            new(HomeMenuAction.PlayNext, "Play Next"),
         };
         bool online = VideoSave.IsWebAddress(path);
         if (online)

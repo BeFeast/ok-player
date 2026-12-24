@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json.Serialization;
 
 namespace OkPlayer.Core.Ffi;
@@ -5,12 +6,25 @@ namespace OkPlayer.Core.Ffi;
 /// <summary>The queue an earlier start left. Open its current entry paused at <see cref="Position"/>.</summary>
 /// <param name="Position">Seconds into the current entry.</param>
 /// <param name="AutoAdvance">Whether the next entry plays by itself.</param>
+/// <param name="Waits">Its current entry is a Jellyfin title that opens nothing until its account is there; see
+/// <see cref="Jellyfin.JellyfinQueueReturn"/>.</param>
 public sealed record ResumedQueue(
-    Playlist Playlist, double Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video);
+    Playlist Playlist, double Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video, bool Waits = false);
+
+/// <summary>An entry of the queue has another location.</summary>
+public sealed record QueueRowChange(string Row, string Stream)
+{
+    public override string ToString() => nameof(QueueRowChange);
+}
+
+/// <summary>What the locations a Jellyfin account gave change in the queue.</summary>
+/// <param name="Start">Load the current entry now, paused at this second. Null when nothing is to load.</param>
+public sealed record QueueRowsAnswer(IReadOnlyList<QueueRowChange> Rows, double? Start);
 
 /// <summary>What the player holds when it closes.</summary>
 /// <param name="Playlist">Null while the folder of the file is still being listed.</param>
-/// <param name="Source">What the engine opens or plays, or null.</param>
+/// <param name="Source">What the engine opens or plays, or null. A queue without it is kept only while its current entry
+/// is a Jellyfin title that waits or did not load.</param>
 /// <param name="Position">Seconds into it, or null while that is not known.</param>
 public sealed record FrontQueue(
     Playlist? Playlist, string? Source, double? Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video);
@@ -25,9 +39,17 @@ public sealed record FrontQueue(
 /// <param name="log">Told once why the core cannot be used.</param>
 public sealed class QueueResume(string configDirectory, Action<string> log) : IDisposable
 {
+    private readonly Func<string, string>? _core;
     private QueueResumeHandle? _handle;
     private bool _unusable;
+    private bool _private;
     private bool _withheld; // the queue in front stays away from the next start
+    private string[]? _waited; // in a private session, what it held when that began, if it only waited for its account
+
+    /// <summary>For tests without the library.</summary>
+    /// <param name="core">Answers a request in place of the core.</param>
+    internal QueueResume(string configDirectory, Action<string> log, Func<string, string> core) : this(configDirectory, log) =>
+        _core = core;
 
     /// <summary>The next start must not bring back the queue in front. It takes this along when it is
     /// parked.</summary>
@@ -41,8 +63,11 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
 
     /// <summary>The process started.</summary>
     /// <param name="named">Its command line named something to open, usable or not.</param>
-    public void Launch(bool named, bool privateSession, bool resume) =>
+    public void Launch(bool named, bool privateSession, bool resume)
+    {
+        _private = privateSession;
         Ask(new LaunchQueueResume(configDirectory, named, privateSession, resume));
+    }
 
     /// <summary>The player can take media now.</summary>
     public void PlayerReady() => Ask(new QueueResumeReady());
@@ -55,41 +80,111 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         _withheld = false;
         return new ResumedQueue(
             Playlist.Restore(queue.Items, queue.Index, queue.Order, queue.Repeat), reply.Position, queue.AutoAdvance,
-            queue.Lane);
+            queue.Lane, reply.Waits);
     }
 
-    /// <summary>Something else is opened or closed: the saved queue does not come back.</summary>
-    public void Cancel()
+    /// <summary>Something else is opened or closed: the saved queue does not come back, and a title that waits does not
+    /// start.</summary>
+    public void Cancel() => Ask(new CancelQueueResume());
+
+    /// <summary>Something was chosen that may open nothing. A queue still being read does not come back now. One that
+    /// waits for its Jellyfin account stays on disk until something opens.</summary>
+    public void LeaveUnread() => Ask(new LeaveUnreadQueue());
+
+    /// <summary>This Jellyfin film was opened from the library. The next start can bring it back also when its address was
+    /// withdrawn while it played on.</summary>
+    public void OpenedFilm(string stream) => Ask(new FilmOpened(stream));
+
+    /// <summary>The queue in front only waits for its Jellyfin account and is parked, before <see cref="Cancel"/>: it stays
+    /// on disk until <see cref="Restoring"/> shows it again.</summary>
+    public void SetAside() => Ask(new SetQueueAside());
+
+    /// <summary>The queue that waits for its Jellyfin account must not come back.</summary>
+    public void DiscardKept() => Ask(new DiscardKeptQueue());
+
+    /// <summary>What to ask the Jellyfin account for. Empty when no entry of the queue waits for this one.</summary>
+    /// <param name="profile">See <see cref="Jellyfin.JellyfinService.PlaylistProfile"/>.</param>
+    /// <param name="earlier">The profiles the same sign-in had before: a new content policy changes them.</param>
+    /// <param name="only">Ask for this entry alone.</param>
+    public IReadOnlyList<PlaylistSource> JellyfinRows(
+        Playlist queue, string? profile, IReadOnlyCollection<string> earlier, string? only = null)
     {
-        if (Reading)
-            Ask(new CancelQueueResume());
+        try
+        {
+            return Ask(new AskQueueRows(Document(queue), profile, [.. earlier], only))?.Sources ?? [];
+        }
+        catch (ArgumentException)
+        {
+            return []; // a file name that is not valid Unicode was added
+        }
     }
+
+    /// <summary>The account gave these locations for the last <see cref="JellyfinRows"/>.</summary>
+    /// <param name="queue">The queue in front as it is now.</param>
+    /// <returns>Null when that changes nothing.</returns>
+    public QueueRowsAnswer? Answered(IReadOnlyList<string> streams, Playlist queue)
+    {
+        try
+        {
+            return Ask(new AnswerQueueRows(Document(queue), streams)) is { Rows: { } rows } reply
+                ? new QueueRowsAnswer(rows, reply.Start) : null;
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>This Jellyfin entry loads, or is in front and waits. Until it has loaded, the next start gets this
+    /// place.</summary>
+    public void Restoring(string row, double position) => Ask(new RestoreQueueRow(row, position));
 
     /// <summary>A new queue replaced the one in front.</summary>
     public void QueueOpened(bool privateSession) => _withheld = privateSession;
 
     /// <summary>A parked queue is in front again.</summary>
     /// <param name="withheld">What <see cref="Withheld"/> is for it.</param>
-    public void QueueReturned(bool withheld) => _withheld = withheld;
+    /// <param name="waiting">The queue when it only waits for its Jellyfin account; see <see cref="PrivateChanged"/>.</param>
+    public void QueueReturned(bool withheld, Playlist? waiting = null)
+    {
+        _withheld = withheld;
+        _waited = null;
+        if (_private && !withheld && waiting is not null)
+            Await(waiting);
+    }
+
+    /// <summary>Whether a queue in front that only waits for its Jellyfin account stays away from the next start. A private
+    /// session alone does not keep it away: nothing of it was played.</summary>
+    public bool Withholds(Playlist? waiting) => _withheld && !IsAsBefore(waiting);
+
+    private void Await(Playlist waiting) => (_withheld, _waited) = (true, [.. waiting.Items]);
+
+    /// <summary>The viewer has not changed the queue in the private session.</summary>
+    private bool IsAsBefore(Playlist? waiting) =>
+        _waited is { } items && waiting is not null && waiting.Items.SequenceEqual(items);
 
     /// <summary>The queue in front was chosen when <see cref="PrivateSwitches"/> was <paramref name="switches"/> and
     /// had to be read first. When the private session was switched meanwhile, the queue stays private.</summary>
     public void OpenedSince(int switches) => _withheld |= switches != PrivateSwitches;
 
     /// <summary>The private session was switched. What is in front was played in it, or is seen in it now.</summary>
-    public void PrivateChanged(bool privateSession)
+    /// <param name="waiting">The queue in front when it only waits for its Jellyfin account. Nothing of it was played, so
+    /// it may come back, unless the viewer changed it in the private session.</param>
+    public void PrivateChanged(bool privateSession, Playlist? waiting = null)
     {
         PrivateSwitches++;
-        _withheld = true;
-        if (privateSession)
-            Cancel();
+        bool keeps = privateSession ? !_withheld : !Withholds(waiting);
+        _private = privateSession;
+        QueueReturned(waiting is null || !keeps, waiting);
+        Ask(new SetQueuePrivate(privateSession)); // a title that waits for its account stays on disk
     }
 
     /// <summary>The viewer cleared History.</summary>
     public void HistoryCleared()
     {
         _withheld = true;
-        DiscardUnread();
+        _waited = null;
+        DiscardKept();
     }
 
     /// <summary>The viewer removed files from History. A queue that holds one of them, or may hold it, is not
@@ -97,18 +192,15 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <param name="queue">The queue in front, or null when it is not known yet.</param>
     public void HistoryRemoved(IReadOnlyCollection<string> paths, Playlist? queue)
     {
-        _withheld |= MayHold(queue, paths);
-        DiscardUnread();
+        bool held = MayHold(queue, paths);
+        _withheld |= held;
+        if (held)
+            _waited = null;
+        Ask(held ? new DiscardKeptQueue() : new DiscardUnreadQueue());
     }
 
     internal static bool MayHold(Playlist? queue, IReadOnlyCollection<string> paths) =>
         queue is null || queue.Items.Any(item => paths.Contains(item, StringComparer.OrdinalIgnoreCase));
-
-    private void DiscardUnread()
-    {
-        if (Reading)
-            Ask(new DiscardUnreadQueue());
-    }
 
     /// <summary>The player closes: have the queue written for the next start, or see that nothing comes back. Nothing
     /// is written once <paramref name="limit"/> has passed.</summary>
@@ -116,7 +208,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         double? position = front.Position is { } seconds && double.IsFinite(seconds) ? seconds : null;
         QuitWithQueue Request(QueueDocument? queue) => new(
-            queue, queue is not null, position, privateSession, resume, (uint)limit.TotalMilliseconds);
+            queue, queue is not null && front.Source is not null, position, privateSession, resume, (uint)limit.TotalMilliseconds);
         try
         {
             Ask(Request(_withheld ? null : Document(front)));
@@ -138,37 +230,35 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         Reading = false;
     }
 
-    /// <summary>The queue around what plays. Null when nothing does, or when it is not the current entry.</summary>
+    private static QueueDocument Document(Playlist list, bool autoAdvance = false, MediaLane lane = MediaLane.Video) =>
+        new(list.Items, list.CurrentIndex, list.Repeat, autoAdvance, list.ShuffledOrder, lane);
+
+    /// <summary>The queue around what plays. Null when that is not the current entry. When nothing plays, the core knows
+    /// whether the current one waits.</summary>
     private static QueueDocument? Document(FrontQueue front)
     {
         if (front.Source is not { } source)
-            return null;
+            return front.Playlist is { Current: not null } still ? Document(still, front.AutoAdvance, front.Lane) : null;
         if (!source.Contains("://", StringComparison.Ordinal))
             source = Path.GetFullPath(source); // as the entries of a playlist
         if (front.Playlist is not { } list)
             return new QueueDocument([source], 0, RepeatMode.Off, front.AutoAdvance, [], front.Lane);
         return string.Equals(list.Current, source, StringComparison.OrdinalIgnoreCase)
-            ? new QueueDocument(
-                list.Items, list.CurrentIndex, list.Repeat, front.AutoAdvance, list.ShuffledOrder, front.Lane)
+            ? Document(list, front.AutoAdvance, front.Lane)
             : null;
     }
 
-    private unsafe QueueResumeReply? Ask(QueueResumeRequest request)
+    private QueueResumeReply? Ask(QueueResumeRequest request)
     {
         if (_unusable)
             return null;
         var json = CoreJson.Encode(request, QueueResumeJson.Default.QueueResumeRequest, nameof(request));
         try
         {
-            OkpCore.EnsureLoaded();
-            _handle ??= NativeMethods.okp_queue_resume_new();
-            fixed (byte* text = json)
-            {
-                using var answer = NativeMethods.okp_queue_resume_request(_handle, text);
-                var reply = CoreJson.Decode(answer.Read(), QueueResumeJson.Default.QueueResumeReply);
-                Reading = reply.Reading;
-                return reply;
-            }
+            string answer = _core?.Invoke(Encoding.UTF8.GetString(json, 0, json.Length - 1)) ?? Request(json);
+            var reply = CoreJson.Decode(answer, QueueResumeJson.Default.QueueResumeReply);
+            Reading = reply.Reading;
+            return reply;
         }
         catch (Exception e) when (e is OkpCoreException or DllNotFoundException or EntryPointNotFoundException)
         {
@@ -177,6 +267,17 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
             Reading = false;
             log($"queue resume: not available ({e.Message})");
             return null;
+        }
+    }
+
+    private unsafe string Request(byte[] json)
+    {
+        OkpCore.EnsureLoaded();
+        _handle ??= NativeMethods.okp_queue_resume_new();
+        fixed (byte* text = json)
+        {
+            using var answer = NativeMethods.okp_queue_resume_request(_handle, text);
+            return answer.Read();
         }
     }
 }
@@ -191,6 +292,14 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(TakeResumedQueue), "take")]
 [JsonDerivedType(typeof(CancelQueueResume), "cancel")]
 [JsonDerivedType(typeof(DiscardUnreadQueue), "discardUnread")]
+[JsonDerivedType(typeof(LeaveUnreadQueue), "leaveUnread")]
+[JsonDerivedType(typeof(FilmOpened), "openedFilm")]
+[JsonDerivedType(typeof(DiscardKeptQueue), "discardKept")]
+[JsonDerivedType(typeof(SetQueueAside), "setAside")]
+[JsonDerivedType(typeof(SetQueuePrivate), "setPrivate")]
+[JsonDerivedType(typeof(RestoreQueueRow), "restoring")]
+[JsonDerivedType(typeof(AskQueueRows), "rows")]
+[JsonDerivedType(typeof(AnswerQueueRows), "answered")]
 [JsonDerivedType(typeof(QuitWithQueue), "quit")]
 [JsonDerivedType(typeof(FinishQueueResume), "finish")]
 internal abstract record QueueResumeRequest;
@@ -205,18 +314,42 @@ internal sealed record CancelQueueResume : QueueResumeRequest;
 
 internal sealed record DiscardUnreadQueue : QueueResumeRequest;
 
+internal sealed record LeaveUnreadQueue : QueueResumeRequest;
+
+internal sealed record FilmOpened(string Stream) : QueueResumeRequest;
+
+internal sealed record DiscardKeptQueue : QueueResumeRequest;
+
+internal sealed record SetQueueAside : QueueResumeRequest;
+
+internal sealed record SetQueuePrivate(bool Private) : QueueResumeRequest;
+
+internal sealed record RestoreQueueRow(string Row, double Position) : QueueResumeRequest;
+
+internal sealed record AskQueueRows(
+    QueueDocument Queue, string? Profile, IReadOnlyList<string> Earlier, string? Only) : QueueResumeRequest;
+
+internal sealed record AnswerQueueRows(QueueDocument Queue, IReadOnlyList<string> Streams) : QueueResumeRequest;
+
 internal sealed record QuitWithQueue(
     QueueDocument? Queue, bool Playing, double? Position, bool Private, bool Resume, uint GraceMs) : QueueResumeRequest;
 
 internal sealed record FinishQueueResume : QueueResumeRequest;
 
-internal sealed record QueueResumeReply(QueueDocument? Queue, double Position, bool Reading);
+/// <param name="Waits">The current entry of the queue opens nothing yet.</param>
+/// <param name="Sources">What to ask the account for.</param>
+/// <param name="Rows">What its answer changes.</param>
+/// <param name="Start">Load the current entry at this second.</param>
+internal sealed record QueueResumeReply(
+    QueueDocument? Queue, double Position, bool Reading, bool Waits = false,
+    IReadOnlyList<PlaylistSource>? Sources = null, IReadOnlyList<QueueRowChange>? Rows = null, double? Start = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     GenerationMode = JsonSourceGenerationMode.Metadata,
     RespectNullableAnnotations = true,
     RespectRequiredConstructorParameters = true,
+    AllowOutOfOrderMetadataProperties = true, // the core sorts the fields of a source, so "kind" is not the first
     Converters =
     [
         typeof(StrictStringConverter),

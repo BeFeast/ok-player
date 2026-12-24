@@ -20,6 +20,10 @@ final class PlayerNavigation {
 
     func browse(_ destination: PlayerSection) { section = destination }
 
+    /// A file opened from Finder takes the window, and with it the app, along when it
+    /// ends. The window stays while Settings holds an edit the viewer has not saved.
+    func closesWindowAtEnd(unsavedEdit: Bool) -> Bool { externalLaunch && !inCorner && !unsavedEdit }
+
     func opening() {
         openCount &+= 1
         if let section { origin = section }

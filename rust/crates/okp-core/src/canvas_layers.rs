@@ -1,5 +1,5 @@
 //! What may be drawn over the playback canvas: the lyrics sheet of a song, and the paused,
-//! loading and failure cues.
+//! loading, buffering and failure cues.
 //!
 //! These layers belong to the canvas, not to the window. A browse page can cover the canvas
 //! while the media behind it keeps its state, so each layer needs to know who owns the window
@@ -26,6 +26,8 @@ pub enum CanvasOwner {
 pub enum CanvasCue {
     Paused,
     Loading,
+    /// Open media waits for the network ([`crate::network_wait`]).
+    Buffering,
     Failed,
 }
 
@@ -38,6 +40,8 @@ pub struct CanvasInputs {
     pub song: bool,
     pub load_state: MediaLoadState,
     pub paused: bool,
+    /// Playback has waited for the network long enough to say so.
+    pub buffering: bool,
 }
 
 /// The layers to draw.
@@ -65,6 +69,9 @@ pub fn project(inputs: CanvasInputs) -> CanvasLayers {
                 && inputs.owner == CanvasOwner::Player =>
         {
             Some(CanvasCue::Paused)
+        }
+        MediaLoadState::Playing if inputs.has_media && inputs.buffering && !inputs.paused => {
+            Some(CanvasCue::Buffering)
         }
         _ => None,
     }
@@ -94,6 +101,7 @@ mod tests {
             song,
             load_state,
             paused: true,
+            buffering: false,
         })
     }
 
@@ -140,6 +148,7 @@ mod tests {
             song: false,
             load_state: MediaLoadState::Failed,
             paused: false,
+            buffering: false,
         });
         assert_eq!(layers.cue, Some(CanvasCue::Failed));
     }
@@ -182,7 +191,44 @@ mod tests {
             song: false,
             load_state: MediaLoadState::Loading,
             paused: false,
+            buffering: false,
         });
         assert_eq!(idle.cue, None);
+    }
+
+    #[test]
+    fn a_wait_for_the_network_shows_over_the_media_that_plays() {
+        let cue = |owner, load_state, paused| {
+            project(CanvasInputs {
+                owner,
+                has_media: true,
+                song: false,
+                load_state,
+                paused,
+                buffering: true,
+            })
+        };
+        for (owner, expected) in [
+            (CanvasOwner::Player, Some(CanvasCue::Buffering)),
+            (CanvasOwner::MiniPlayer, Some(CanvasCue::Buffering)),
+            (CanvasOwner::MusicPage, Some(CanvasCue::Buffering)),
+            (CanvasOwner::BrowsePage, None),
+        ] {
+            let layers = cue(owner, MediaLoadState::Playing, false);
+            assert_eq!(layers.cue, expected, "{owner:?}");
+            assert!(!layers.cue_blocks_canvas, "a press still pauses the film");
+        }
+        for (load_state, paused, expected) in [
+            (MediaLoadState::Playing, true, Some(CanvasCue::Paused)),
+            (MediaLoadState::Loading, false, Some(CanvasCue::Loading)),
+            (MediaLoadState::Failed, false, Some(CanvasCue::Failed)),
+            (MediaLoadState::Idle, false, None),
+        ] {
+            assert_eq!(
+                cue(CanvasOwner::Player, load_state, paused).cue,
+                expected,
+                "{load_state:?} paused={paused}"
+            );
+        }
     }
 }

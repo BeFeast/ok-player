@@ -23,6 +23,8 @@ final class AdvancedSettingsPane: NSView {
     private(set) var resetAlert: NSAlert?
     private(set) var settings: AdvancedSettingsView?
     var onApply: ((String) -> Void)?
+    /// The editor holds text that is not in the saved configuration.
+    var hasUnsavedEdit: Bool { settings?.editable == true && editor.string != settings?.text }
 
     init(settings: AdvancedSettingsView?, problem: String?, useLegacyPresentationForVerification: Bool = false) {
         self.useLegacyPresentationForVerification = useLegacyPresentationForVerification
@@ -150,6 +152,15 @@ final class AdvancedSettingsPane: NSView {
     @objc private func applyClicked() {
         onApply?(editor.string)
     }
+
+    /// Apply the edit. False when the configuration was refused; the editor then keeps it.
+    func save() -> Bool {
+        applyClicked()
+        return !hasUnsavedEdit
+    }
+
+    /// Back to the saved configuration.
+    func discardEdit() { show(settings, problem: nil) }
 
     @objc private func confirmReset() {
         guard let window, resetAlert == nil else { return }

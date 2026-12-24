@@ -34,6 +34,7 @@ public sealed partial class JellyfinRow : ObservableObject
         Progress = entry.Video?.Progress ?? 0,
         Glyph = entry switch
         {
+            { Kind: "MusicAlbum" } => "\uE93C",
             { Folder: true } => "\uE8B7",
             { Video: not null } => "\uE714",
             { Kind: "Photo" } => "\uE91B",

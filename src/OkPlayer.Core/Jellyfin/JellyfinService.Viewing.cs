@@ -19,13 +19,17 @@ public sealed partial class JellyfinService
 
     /// <param name="PlaylistStreams">The locations of the saved playlist that plays. The core withdraws them with the
     /// policy they were given under.</param>
+    /// <param name="SongStreams">The locations of songs, withdrawn in the same way.</param>
+    /// <param name="Private">The policy is that of a private session.</param>
     private sealed record Viewing(
-        bool Available, bool Writable, bool Sync, bool RevokePending, string? PlaylistProfile, HashSet<string> PlaylistStreams);
+        bool Available, bool Writable, bool Sync, bool RevokePending, string? PlaylistProfile, HashSet<string> PlaylistStreams,
+        HashSet<string> SongStreams, bool Private);
 
     private sealed record Sample(string Stream, double Position, double Duration, bool Playing);
 
     private Viewing? _viewing;      // what the core said with the policy it applies now
     private string? _watching;      // the stream the player has open
+    private bool _onlyShown;        // it came back paused, or is about to play, and has not played yet
     private Sample? _last;
     private bool _checking;         // a checkpoint is on its way
     private long _checkedAt;
@@ -107,20 +111,23 @@ public sealed partial class JellyfinService
         ? (await AskAsync(JellyfinRequests.History, JellyfinContract.Default.JellyfinHistoryReply)).Home
         : null;
 
-    /// <summary>The player opened this stream. Nothing is kept of it in a private session.</summary>
+    /// <summary>The player opened this stream. Nothing is kept of it in a private session, nor of a title of a queue that
+    /// is only shown paused.</summary>
     public void Watch(JellyfinPlayback playback)
     {
         StopWatching();
-        if (!playback.FromPlaylist && _viewing is { Writable: true } && !isPrivate())
-            (_watching, _checking, _checkedAt, _unsaved) = (playback.Stream, false, long.MinValue / 2, false);
+        if (!playback.Audio && _viewing is { Writable: true } && !isPrivate())
+            (_watching, _checking, _checkedAt, _unsaved, _onlyShown) =
+                (playback.Stream, false, long.MinValue / 2, false, playback.FromPlaylist);
     }
 
     /// <summary>The playhead moved. Cheap enough to call for every frame.</summary>
     public void Observe(double position, double duration, bool playing)
     {
         if (_watching is not { } stream || !double.IsFinite(position) || !double.IsFinite(duration)
-            || position < 0 || duration <= 0)
+            || position < 0 || duration <= 0 || (_onlyShown && !playing))
             return;
+        _onlyShown = false;
         bool turned = _last?.Playing != playing;
         _last = new Sample(stream, Math.Min(position, duration), duration, playing);
         if (turned || Environment.TickCount64 - _checkedAt >= CheckpointMilliseconds)

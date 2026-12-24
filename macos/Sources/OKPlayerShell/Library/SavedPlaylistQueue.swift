@@ -8,6 +8,7 @@ struct SavedPlaylistQueue: Equatable {
         case scanning = "Wait for Up Next to finish loading."
         case unsupported = "This queue includes a temporary stream. Save local media, YouTube videos or Jellyfin editions."
         case jellyfin = "Check your Jellyfin profile and the available editions, then try again."
+        case otherProfile = "A title in the queue is from another Jellyfin account or other library settings. Switch back or remove it, then save again."
         case changed = "The queue changed. Try saving it again."
         case playback = "This playlist could not be opened. Check its sources and try again."
         case privacy = "Playlists are unavailable in Private Session."

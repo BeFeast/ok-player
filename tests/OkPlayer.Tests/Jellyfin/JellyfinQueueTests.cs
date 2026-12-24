@@ -209,16 +209,67 @@ public sealed class JellyfinQueueTests : IDisposable
         };
 
         var back = ReopenAsync(film);
-        _titles.Cancel(keep: film);
+        _titles.MovesOn(parked: film);
         Assert.Equal(film, _titles.Opening);
         release.Set();
         Assert.NotNull((await back).Playback);
 
         release.Reset();
         back = ReopenAsync(_queue!.Items[0]);
-        _titles.Cancel(keep: film); // another title is on its way
+        _titles.MovesOn(parked: film); // another title is on its way
         release.Set();
         Assert.Equal(new JellyfinReopened(null, null), await back);
+    }
+
+    [Fact]
+    public async Task The_next_song_from_jellyfin_does_not_cancel_a_parked_film_either()
+    {
+        string film = await PlayedAsync();
+        var song = new JellyfinPlayback(FakeJellyfin.SongStream("s1"), "Air", 0);
+        _titles.Remember(song);
+        using var release = new ManualResetEventSlim();
+        Core["play"] = _ =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return Stream(resumeAt: 0);
+        };
+        var back = ReopenAsync(film);
+        await ReopenAsync(song.Stream); // what the player does for the next entry, and then opens it
+        Assert.Equal(film, _titles.Opening);
+        _titles.MovesOn(parked: film);
+        release.Set();
+        Assert.NotNull((await back).Playback);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_film_the_viewer_chose_opens_although_the_queue_moved_on(bool editions)
+    {
+        await _app.SignInAsync();
+        using var release = new ManualResetEventSlim();
+        Core["play"] = request =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return editions && !request.TryGetProperty("version", out _)
+                ? """{"versions":[{"id":"v1","label":"MKV"},{"id":"v2","label":"MP4"}]}""" : Stream(resumeAt: 0);
+        };
+        Task<JellyfinReopened> ChooseAsync() => _titles.OpenAsync(new JellyfinVideo("a1", "Night", "Movie"), versions =>
+        {
+            _titles.MovesOn(parked: null); // while the viewer reads the list
+            return Task.FromResult<JellyfinVersion?>(versions[1]);
+        });
+
+        var film = ChooseAsync();
+        _titles.MovesOn(parked: null);
+        release.Set();
+        Assert.Equal(editions ? "v2" : null, (await film).Playback!.Version);
+
+        release.Reset();
+        film = ChooseAsync();
+        _titles.Cancel(); // a later choice still wins
+        release.Set();
+        Assert.Equal(new JellyfinReopened(null, null), await film);
     }
 
     [Fact]

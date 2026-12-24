@@ -39,7 +39,7 @@ public sealed partial class PlayerView
     {
         if (_library is not { } library)
             return;
-        _queueResume.Cancel();
+        _queueReturn.Choosing();
         int chosen = Choose(), switches = _queueResume.PrivateSwitches; // the latest choice wins
         VideoToOpen found = await library.FindAsync(video);
         if (_viewUnloaded || chosen != _opens.Choice)

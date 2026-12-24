@@ -72,4 +72,17 @@ final class CompactPresentationTests: XCTestCase {
         XCTAssertEqual(controls.subtitleClearance, 0)
         XCTAssertTrue(controls.visiblePlates.isEmpty)
     }
+
+    @MainActor
+    func testTheSeekSlidersOfTheSmallPlayersTellVoiceOverTheTime() throws {
+        _ = NSApplication.shared
+        let decoded = try GoldenFixtures.decode(QueryReply.self, "transport/query-reply-transport.json")
+        guard case .transport(let view) = decoded.result else { return XCTFail("not a transport reply") }
+        let mini = MiniPlayerControls()
+        mini.update(view, title: "Film", playing: true)
+        XCTAssertEqual(mini.seek.accessibilityValueDescription(), "16:40 of 01:06:40")
+        let music = MusicView()
+        music.showTransport(view, playing: true, canStep: false)
+        XCTAssertEqual(music.seek.accessibilityValueDescription(), "16:40 of 01:06:40")
+    }
 }

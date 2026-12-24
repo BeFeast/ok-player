@@ -39,6 +39,9 @@ public sealed class JellyfinSessionFile : IJellyfinSessionStore
     internal JellyfinSessionFile(string directory, IDataProtector protector) =>
         (_path, _protector) = (Path.Combine(directory, FileName), protector);
 
+    /// <summary>There is a file. Whether it can be read shows <see cref="Load"/>.</summary>
+    public bool Exists => File.Exists(_path);
+
     public JellyfinSavedSession? Load()
     {
         byte[]? plain = null;

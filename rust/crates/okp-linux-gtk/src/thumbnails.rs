@@ -768,12 +768,30 @@ fn forget_local_poster_with(
         .name("okp-forget-poster".to_owned())
         .spawn(move || {
             if let Ok(metadata) = look(&media_path) {
-                remove_posters_of(&cache_dir, &media_path, &metadata);
+                remove_posters_named(&cache_dir, &poster_keys_of(&media_path, &metadata));
             }
         });
 }
 
-fn remove_posters_of(cache_dir: &Path, media_path: &Path, metadata: &fs::Metadata) {
+/// What the posters of a local file are named by: its size and time, so a file on its way to
+/// the Trash is asked before it goes. Its volume may not answer: never on the window's thread.
+pub(crate) fn local_poster_keys(media_path: &Path) -> Vec<String> {
+    fs::metadata(media_path)
+        .map(|metadata| poster_keys_of(media_path, &metadata))
+        .unwrap_or_default()
+}
+
+/// Delete the posters [`local_poster_keys`] named.
+pub(crate) fn forget_posters(cache_dir: &Path, keys: &[String]) {
+    suspend_poster_generation(); // as above
+    remove_posters_named(cache_dir, keys);
+}
+
+fn remove_posters_named(cache_dir: &Path, keys: &[String]) {
+    remove_local_posters(cache_dir, |key| keys.iter().any(|gone| gone == key));
+}
+
+fn poster_keys_of(media_path: &Path, metadata: &fs::Metadata) -> Vec<String> {
     let (seconds, nanos) = modified_parts(metadata);
     let history_path = PlaylistItem::Local(media_path.to_owned()).history_key();
     let video = poster_cache_key(&history_path, metadata.len(), seconds, nanos);
@@ -781,9 +799,7 @@ fn remove_posters_of(cache_dir: &Path, media_path: &Path, metadata: &fs::Metadat
         .to_str()
         .and_then(okp_core::local_artwork::LocalPoster::discover)
         .map(|poster| poster.key());
-    remove_local_posters(cache_dir, |key| {
-        key == video || Some(key) == audio.as_deref()
-    });
+    std::iter::once(video).chain(audio).collect()
 }
 
 /// Delete the posters of all local files: History was cleared.

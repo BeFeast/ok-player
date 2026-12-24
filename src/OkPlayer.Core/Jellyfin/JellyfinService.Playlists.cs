@@ -23,11 +23,12 @@ public sealed partial class JellyfinService
     /// session.</summary>
     public string? PlaylistProfile => _ready && !isPrivate() ? _viewing?.PlaylistProfile : null;
 
-    /// <summary>Whether the queue of the player still has a title of a saved playlist. Listing the libraries again would
-    /// withdraw it.</summary>
+    /// <summary>Whether a queue of the player still has a location that <see cref="OpensAgain"/>. Listing the libraries
+    /// again would withdraw it.</summary>
     public Func<bool>? PlaylistInUse { get; set; }
 
-    private bool PlaylistPlays => _viewing is { PlaylistStreams.Count: > 0 } && PlaylistInUse?.Invoke() == true;
+    private bool PlaylistPlays => _viewing is { } viewing
+        && viewing.PlaylistStreams.Count + viewing.SongStreams.Count > 0 && PlaylistInUse?.Invoke() == true;
 
     /// <summary>What to save for streams the player was given, in the same order.</summary>
     public async Task<IReadOnlyList<PlaylistEntry>> CapturePlaylistAsync(IReadOnlyCollection<string> streams)
@@ -56,6 +57,7 @@ public sealed partial class JellyfinService
         await SendAsync(Current(), JellyfinRequests.ActivatePlaylist(playlist.Batch));
     }
 
-    /// <summary>This location of a saved playlist still opens.</summary>
-    public bool OpensAgain(string stream) => _ready && _viewing?.PlaylistStreams.Contains(stream) == true;
+    /// <summary>This location of a saved playlist, or of a song, still opens.</summary>
+    public bool OpensAgain(string stream) =>
+        HasSong(stream) || (_ready && _viewing?.PlaylistStreams.Contains(stream) == true);
 }

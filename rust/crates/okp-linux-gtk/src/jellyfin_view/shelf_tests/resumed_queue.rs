@@ -1,0 +1,629 @@
+//! A film of the library that played when the window closed comes back in the next start (#1476).
+
+use super::*;
+use crate::queue_resume::{begin_queue_resume, poll_queue_resume, save_queue_for_next_start};
+
+const DOCUMENT: &str = "queue-resume-jellyfin.json";
+
+impl Player {
+    /// A start of the player that nobody signed in yet, with its engine.
+    fn plain_start(folder: &Path) -> Self {
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(folder.join("settings.json")),
+            history: history::HistoryStore::open_test(folder.join("history.json")),
+            ..PlayerState::default()
+        }));
+        begin_queue_resume(&state, false);
+        let library = LibrarySurface::new(Rc::clone(&state));
+        let silent = [("ao".to_owned(), "null".to_owned())];
+        let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+        mpv.start_event_pump();
+        state.borrow_mut().mpv = Some(mpv);
+        state.borrow_mut().queue_resume.player_ready();
+        Self::signed_out(folder, state, library)
+    }
+
+    /// The film of the last start is on screen and waits.
+    fn shows_the_film(&self) -> String {
+        self.until("the queue is shown", || {
+            poll_queue_resume(&self.state);
+            self.state.borrow().current_url.is_some()
+        });
+        self.stream()
+    }
+
+    fn card(&self) -> String {
+        let state = self.state.borrow();
+        assert_eq!(
+            state.media_load_state,
+            network_media::MediaLoadState::Failed
+        );
+        state.last_load_diagnostic.as_ref().unwrap().message.clone()
+    }
+
+    fn playback(&self) -> PlaybackState {
+        let state = self.state.borrow();
+        state.mpv.as_ref().unwrap().observed_playback_state()
+    }
+
+    fn paused_at(&self, place: f64) -> bool {
+        let playback = self.playback();
+        playback.paused
+            && playback
+                .time_pos
+                .is_some_and(|time| (time - place).abs() < 1.0)
+            && !okp_core::jellyfin::is_unavailable_playlist_stream(&self.stream())
+    }
+
+    fn document(&self) -> PathBuf {
+        self.folder.join(DOCUMENT)
+    }
+
+    fn close(self) {
+        if let Some(writer) = save_queue_for_next_start(&self.state, WAIT) {
+            writer.join().unwrap();
+        }
+        self.state.borrow_mut().mpv.take();
+    }
+
+    /// Watch the film up to 60 seconds and close the window. A file is next.
+    fn watched(server: &Server, folder: &Path) -> f64 {
+        let player = Self::plain_start(folder);
+        player.sign_in(server);
+        player.open(FILM);
+        player.until("the film plays at its place", || {
+            player.playback().time_pos.is_some_and(|time| time > 60.2)
+        });
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        let next = folder.join("next.wav");
+        fs::write(&next, wav(5)).unwrap();
+        assert!(matches!(
+            crate::playlist_ops::queue_playlist_items(
+                &player.state,
+                vec![PlaylistItem::Local(next)],
+                okp_core::playlist::QueueInsertMode::PlayNext
+            ),
+            QueueOutcome::Queued(1)
+        ));
+        let state = player.state.borrow();
+        state.mpv.as_ref().unwrap().set_paused(true).unwrap();
+        drop(state);
+        player.until("the film is paused", || player.playback().paused);
+        let left = player.playback().time_pos.unwrap();
+        let document = player.document();
+        player.close();
+        assert!(document.exists());
+        left
+    }
+}
+
+fn server() -> Server {
+    Server::start(vec![reported(film(FILM, "A Night at Sea"), 60.0)])
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_film_waits_for_the_sign_in_and_then_is_back_paused_where_it_was() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+
+        let player = Player::plain_start(folder.path());
+        let waiting = player.shows_the_film();
+        assert!(player.card().starts_with("Sign in to Jellyfin"));
+        {
+            let state = player.state.borrow();
+            let view = state.playlist.queue_view(None);
+            assert_eq!(view.rows.len(), 2);
+            assert!(view.rows[0].unavailable_reason.is_some());
+            assert!(state.playlist.has_entry_titles());
+        }
+        // Retry and a click on the row say the same and load nothing.
+        crate::playlist_ops::load_media_url(&player.state, waiting.clone());
+        assert!(!crate::playlist_ops::jump_playlist_index(&player.state, 0));
+        player.settle();
+        // The second time the toast has the same text, which is no change of the label.
+        assert_eq!(player.told("Sign in to Jellyfin"), 1);
+        assert_eq!(player.stream(), waiting);
+        assert!(player.document().exists());
+
+        player.sign_in(&server);
+        player.until("the film is back at its place", || player.paused_at(left));
+        assert_eq!(
+            player.library.playing_item(&player.stream()).as_deref(),
+            Some(FILM)
+        );
+        assert!(player.state.borrow().history.awaiting_play());
+        assert!(!player.document().exists(), "one quit, one start");
+        {
+            let state = player.state.borrow();
+            let list = state.playlist.list();
+            assert_eq!((list.len(), list.current_index()), (2, Some(0)));
+        }
+
+        // A song parks it. Its address opens again, also when the library lists the film no more.
+        let address = player.stream();
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.poll();
+        player.play_song("song.wav");
+        player.until("the song plays", || {
+            player.playback().time_pos.is_some_and(|time| time < 30.0) && !player.playback().paused
+        });
+        player.poll();
+        player.return_to_film();
+        player.settle();
+        player.until("the film is back again", || player.paused_at(left));
+        assert_eq!(player.stream(), address);
+        server.never_heard_of_playback();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn another_account_neither_opens_nor_loses_the_film() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+
+        let player = Player::plain_start(folder.path());
+        let waiting = player.shows_the_film();
+        server.host.account.store(2, Ordering::SeqCst);
+        player.sign_in(&server);
+        assert!(player.card().contains("another Jellyfin account"));
+        assert_eq!(player.stream(), waiting);
+        // It signs out; the film is not one of its rows.
+        player.library.sign_out();
+        player.settle();
+        assert_eq!(player.stream(), waiting);
+        assert!(player.card().starts_with("Sign in to Jellyfin"));
+        player.close();
+
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        server.host.account.store(1, Ordering::SeqCst);
+        player.sign_in(&server);
+        player.until("the film is back at its place", || player.paused_at(left));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_opened_while_the_server_is_asked_stays() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        Player::watched(&server, folder.path());
+
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.shows_the_film();
+        assert!(!player.library.queue.is_idle(), "it asks at once");
+        let other = player.open_local("other.mkv");
+        player.settle();
+        assert!(player.plays(&other));
+        let items = player.state.borrow().playlist.list().items().to_vec();
+        assert_eq!(items, [PlaylistItem::Local(other)]);
+        assert!(!player.document().exists());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_server_that_is_away_keeps_the_film_for_retry_and_for_the_next_start() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        server.host.away.store(true, Ordering::SeqCst);
+        let waiting = player.shows_the_film();
+        player.settle();
+        assert!(player.card().contains("Your place is kept"));
+        // A song comes and goes meanwhile.
+        player.play_song("song.wav");
+        player.poll();
+        player.return_to_film();
+        player.settle();
+        assert_eq!(player.stream(), waiting);
+        player.close();
+
+        let player = Player::plain_start(folder.path());
+        player.sign_in(server_back(&server));
+        server.host.away.store(true, Ordering::SeqCst);
+        let waiting = player.shows_the_film();
+        player.settle();
+        server.host.away.store(false, Ordering::SeqCst);
+        crate::playlist_ops::load_media_url(&player.state, waiting);
+        player.settle();
+        player.until("Retry brings the film back", || player.paused_at(left));
+    });
+}
+
+fn server_back(server: &Server) -> &Server {
+    server.host.away.store(false, Ordering::SeqCst);
+    server
+}
+
+impl Player {
+    /// The film came back in a new start.
+    fn returned(server: &Server, folder: &Path) -> (Self, f64) {
+        let left = Self::watched(server, folder);
+        let player = Self::plain_start(folder);
+        player.shows_the_film();
+        player.sign_in(server);
+        player.until("the film is back at its place", || player.paused_at(left));
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        (player, left)
+    }
+
+    fn set_private(&self, private: bool) {
+        crate::playback::set_private_session(&mut self.state.borrow_mut(), private);
+        if !private {
+            self.library.resume_queue(None);
+        }
+        self.settle();
+    }
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_new_content_policy_brings_the_film_back_and_a_sign_out_leaves_it_waiting() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        let first = player.stream();
+        player.library.set_show_adult(true);
+        player.settle();
+        assert_ne!(player.stream(), first, "the core withdrew that address");
+        player.until("the film is back", || player.paused_at(left));
+
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        poll_queue_resume(&player.state);
+        player.library.sign_out();
+        player.settle();
+        assert!(player.card().starts_with("Sign in to Jellyfin"));
+        assert_eq!(player.state.borrow().playlist.list().len(), 2);
+        player.close();
+        let next = Player::plain_start(folder.path());
+        next.shows_the_film();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_session_over_the_waiting_film_costs_nothing() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        let waiting = player.shows_the_film();
+        player.set_private(true);
+        // The sign-in happens in it, so the core names no profile.
+        player.sign_in(&server);
+        assert_eq!(player.stream(), waiting);
+        player.set_private(false);
+        player.until("the film is back at its place", || player.paused_at(left));
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        let document = player.document();
+        assert!(!document.exists());
+        player.close();
+        assert!(
+            document.exists(),
+            "it was not played in the private session"
+        );
+
+        // What is queued in it stays private.
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.set_private(true);
+        let song = folder.path().join("private.wav");
+        fs::write(&song, wav(5)).unwrap();
+        crate::playlist_ops::queue_playlist_items(
+            &player.state,
+            vec![PlaylistItem::Local(song)],
+            okp_core::playlist::QueueInsertMode::Append,
+        );
+        player.set_private(false);
+        player.close();
+        let saved = fs::read_to_string(document).unwrap();
+        assert!(!saved.contains("private.wav"));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_song_played_over_the_waiting_film_does_not_cost_it() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.play_song("song.wav");
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.poll();
+        player.close();
+
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.sign_in(&server);
+        player.until("the film is back at its place", || player.paused_at(left));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn another_waiting_title_that_the_viewer_chose_plays_instead() {
+    on_gtk_thread(|| {
+        let films = vec![film(FILM, "A Night at Sea"), film(OTHER, "Another Night")];
+        let server = Server::start(films);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let profile = player.library.playlist_profile.borrow().clone().unwrap();
+        let row = |id: &str| {
+            let reference = okp_core::queue_resume::JellyfinRef {
+                profile: profile.clone(),
+                item: id.parse().unwrap(),
+                edition: "edit1".to_owned(),
+            };
+            PlaylistItem::Url(reference.unavailable_row())
+        };
+        let rows = vec![row(FILM), row(OTHER)];
+        let list = okp_core::playlist::Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+        player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+        server.host.away.store(true, Ordering::SeqCst);
+        crate::queue_resume::wait_for_account(&player.state, rows[0].clone(), 50.0);
+        player.settle();
+        server.host.away.store(false, Ordering::SeqCst);
+        crate::playlist_ops::jump_playlist_index(&player.state, 1);
+        player.settle();
+        assert_eq!(
+            player.library.playing_item(&player.stream()).as_deref(),
+            Some(OTHER)
+        );
+        assert_eq!(
+            player.state.borrow().playlist.list().current_index(),
+            Some(1)
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
+    on_gtk_thread(|| {
+        let films = vec![film(FILM, "A Night at Sea"), film(OTHER, "Another Night")];
+        let server = Server::start(films);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let profile = player.library.playlist_profile.borrow().clone().unwrap();
+        let row = |id: &str| {
+            let reference = okp_core::queue_resume::JellyfinRef {
+                profile: profile.clone(),
+                item: id.parse().unwrap(),
+                edition: "edit1".to_owned(),
+            };
+            PlaylistItem::Url(reference.unavailable_row())
+        };
+        let rows = vec![row(FILM), row(OTHER)];
+        let list = okp_core::playlist::Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+        player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+        let video = MediaLane::Video;
+        player.state.borrow_mut().lanes.started(video, None);
+        crate::queue_resume::wait_for_account(&player.state, rows[0].clone(), 50.0);
+        player.settle();
+        player.until("the first one is back", || player.paused_at(50.0));
+
+        // On to the second one, up to 40 seconds.
+        assert!(crate::playlist_ops::navigate_playlist(&player.state, 1));
+        player.until("the second one loads", || {
+            player.playback().time_pos.is_some_and(|time| time < 10.0)
+        });
+        crate::playback::seek_absolute(&player.state, 40.0);
+        player.until("it is at 40 seconds", || player.paused_at(40.0));
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        poll_queue_resume(&player.state);
+
+        // It has not been in front of a restored queue before.
+        player.library.sign_out();
+        player.settle();
+        player.sign_in(&server);
+        player.until("the second one is back", || player.paused_at(40.0));
+
+        // A song over it, then the viewer signs out and goes back.
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.play_song("song.wav");
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.library.sign_out();
+        player.settle();
+        player.return_to_film();
+        player.settle();
+        assert!(player.card().starts_with("Sign in to Jellyfin"));
+        assert_eq!(player.state.borrow().playlist.list().len(), 2);
+        player.sign_in(&server);
+        player.until("it is back again", || player.paused_at(40.0));
+        assert_eq!(
+            player.library.playing_item(&player.stream()).as_deref(),
+            Some(OTHER)
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_is_watched_of_a_restored_film_is_its_place_in_the_library() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        // Shown paused: nothing was watched.
+        let stream = player.stream();
+        let paused = Playhead::new(Some(left), Some(LENGTH), false);
+        player.library.follow_playback(Some(&stream), paused, false);
+        assert_eq!(player.library.viewing.followed(), None);
+
+        player.poll_at(left);
+        player.poll_at(100.0);
+        assert_eq!(player.library.viewing.followed(), Some(stream.clone()));
+        player.open_local("other.mkv");
+        player.poll();
+        player.continues(&[(FILM, 100)]);
+
+        // To its end: nothing to continue.
+        player.open(FILM);
+        {
+            let state = player.state.borrow();
+            state.mpv.as_ref().unwrap().set_paused(true).unwrap();
+        }
+        player.until("the film is at 100 seconds", || player.paused_at(100.0));
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.close();
+        let next = Player::plain_start(folder.path());
+        next.shows_the_film();
+        next.sign_in(&server);
+        next.until("the film is back", || next.paused_at(100.0));
+        next.poll_at(110.0);
+        next.poll_at(LENGTH - 0.5);
+        let stream = next.stream();
+        next.library.reached_end(&stream);
+        next.settle();
+        next.poll_at(LENGTH);
+        assert_eq!(next.library.viewing.followed(), None);
+        next.continues(&[]);
+        server.never_heard_of_playback();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_library_film_comes_back_also_after_the_content_policy_changed_over_it() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.open(FILM);
+        player.until("the film plays at its place", || {
+            player.playback().time_pos.is_some_and(|time| time > 60.2)
+        });
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.library.set_show_adult(true);
+        player.settle();
+        player.close();
+        let next = Player::plain_start(folder.path());
+        next.shows_the_film();
+        next.sign_in(&server);
+        next.until("the film is back", || {
+            next.playback().time_pos.is_some_and(|time| time > 60.0)
+        });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_parked_film_tells_the_next_account_nothing() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, _) = Player::returned(&server, folder.path());
+        player.play_song("song.wav");
+        let title = || {
+            let state = player.state.borrow();
+            crate::music_lane::parked_summary(&state).map(|(_, title, _)| title)
+        };
+        assert_eq!(title().as_deref(), Some("A Night at Sea"));
+        player.library.sign_out();
+        player.settle();
+        assert_eq!(title().as_deref(), Some("Jellyfin title"));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_leaves_history_takes_a_waiting_queue_under_a_song_along() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.play_song("song.wav");
+        assert!(player.document().exists(), "it is only parked");
+        let removed = PlaylistItem::Local(folder.path().join("next.wav"));
+        crate::queue_resume::forget_source(&mut player.state.borrow_mut(), &removed);
+        assert!(!player.document().exists());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_sign_in_during_a_private_session_keeps_the_films_after_it() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.set_private(true);
+        player.sign_in(&server);
+        assert!(player.library.playlist_profile.borrow().is_none());
+        player.set_private(false);
+        assert!(player.library.playlist_profile.borrow().is_some());
+        player.open(FILM);
+        assert!(player.library.viewing.followed().is_some());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_the_server_does_not_offer_now_is_kept_under_a_song_with_its_place() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let film = server.host.items.lock().unwrap().remove(0);
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.shows_the_film();
+        player.settle();
+        assert!(player.card().contains("does not offer this title now"));
+        player.play_song("song.wav");
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.poll();
+        player.close();
+
+        server.host.items.lock().unwrap().push(film);
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.sign_in(&server);
+        player.until("the film is back at its place", || player.paused_at(left));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_the_server_refuses_to_describe_is_asked_for_once() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        // Its edition was replaced meanwhile.
+        server.change(FILM, |film| film["Unplayable"] = true.into());
+        let asked = || {
+            let lines = server.host.lines.lock().unwrap();
+            let asks = lines.iter().filter(|line| line.contains("PlaybackInfo"));
+            asks.count()
+        };
+        let before = asked();
+        for step in 0..5 {
+            player.poll_at(left + f64::from(step));
+        }
+        assert_eq!(asked(), before + 1);
+    });
+}
