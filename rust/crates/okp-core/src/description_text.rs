@@ -226,7 +226,8 @@ fn time_at(text: &str, start: usize, length: Option<f64>) -> (usize, Option<Foun
     let time = length
         .and_then(|length| seconds(code).filter(|seconds| f64::from(*seconds) < length))
         .filter(|_| {
-            stands_alone(&text[..start], &text[run_end..]) && !is_clock(code, &text[code_end..])
+            stands_alone(&text[..code_start], &text[code_end..])
+                && !is_clock(code, &text[code_end..])
         });
     (
         run_end,
@@ -265,11 +266,9 @@ fn stands_alone(before: &str, after: &str) -> bool {
     let mut left = before.chars().rev();
     let mut right = after.chars();
     let (near_left, near_right) = (left.next(), right.next());
-    let offset = matches!(near_left, Some('-' | '\u{2212}'))
-        && ["UTC", "GMT"].iter().any(|zone| {
-            before[..before.len() - 1].ends_with(zone)
-                || before.ends_with(&format!("{zone}\u{2212}"))
-        });
+    let offset = before
+        .strip_suffix(['-', '\u{2212}'])
+        .is_some_and(|zone| zone.ends_with("UTC") || zone.ends_with("GMT"));
     !near_left.is_some_and(|c| word(c) || c == '+')
         && !near_right.is_some_and(word)
         && !(near_left.is_some_and(joins) && digit(left.next()))
