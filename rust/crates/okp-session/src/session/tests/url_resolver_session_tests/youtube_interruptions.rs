@@ -266,29 +266,54 @@ fn a_refused_track_is_not_loaded_twice_or_retried_on_user_pause() {
     assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 2);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Private {
+    Never,
+    BeforeTheOpen,
+    WhileItOpens,
+}
+
 #[test]
 fn the_viewers_youtube_cookies_stay_out_of_a_private_session() {
-    for private in [false, true] {
+    for private in [
+        Private::Never,
+        Private::BeforeTheOpen,
+        Private::WhileItOpens,
+    ] {
         let dir = TestDir::new();
-        // YouTube refuses everybody who is not signed in.
+        // YouTube refuses everybody who is not signed in, once the test lets it answer.
         let fake = write_fake_yt_dlp(
             dir.path(),
             r#"case "$*" in
-  *--cookies*) printf '{"title":"Fixture","duration":60,"url":"http://127.0.0.1:9/source.mp4"}' ;;
-  *) echo "ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot." >&2; exit 1 ;;
-esac"#,
+  *--cookies*) printf '{"title":"Fixture","duration":60,"url":"http://127.0.0.1:9/source.mp4"}'; exit 0 ;;
+esac
+n=0
+while [ ! -e "$0.answer" ] && [ $n -lt 1000 ]; do sleep 0.02; n=$((n + 1)); done
+echo "ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot." >&2
+exit 1"#,
         );
+        let answer = format!("{fake}.answer");
         let (session, engine) = fake_session();
         configure_fake(&session, fake);
         let firefox = okp_core::youtube_access::ExternalCookies::Browser("firefox".to_owned());
         lock(&session.shared.state)
             .url_resolver
             .set_external_cookies(Some(firefox));
-        session.dispatch(&Command::History {
-            action: HistoryAction::SetPrivate { enabled: private },
-        });
+        let go_private = || {
+            session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled: true },
+            });
+        };
 
+        if private == Private::BeforeTheOpen {
+            go_private();
+        }
         session.dispatch(&open_url_cmd("https://youtu.be/fixture0001"));
+        assert!(wait_for(|| dir.path().join(FAKE_INVOCATIONS).exists()));
+        if private == Private::WhileItOpens {
+            go_private();
+        }
+        fs::write(&answer, "").unwrap();
         let mut refused = false;
         assert!(wait_for(|| {
             refused |= session
@@ -299,7 +324,8 @@ esac"#,
         }));
 
         let calls = fake_invocations(dir.path());
-        assert_eq!(calls.contains("--cookies"), !private, "{calls}");
-        assert_eq!(refused, private, "{calls}");
+        let public = private == Private::Never;
+        assert_eq!(calls.contains("--cookies"), public, "{calls}");
+        assert_eq!(refused, !public, "{calls}");
     }
 }
