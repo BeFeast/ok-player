@@ -2,7 +2,7 @@
 """Run Clippy and the workspace tests of this commit as two parallel build queue tasks.
 
 Exit code:
-  3   no machine: a task was without one for NO_MACHINE_SECONDS or was refused, and nothing
+  3   no machine: a task was without one for NO_MACHINE_SECONDS or never began, and nothing
       has failed. The tasks are withdrawn, and the job runs the checks in its container
   0   both tasks passed: exit 0, a receipt that agrees, their own "finished" line and, for
       the tests, `test result:` lines
@@ -51,6 +51,8 @@ DISPOSABLE = "BUILD_SLOT_DISPOSABLE"
 SECRET = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|_KEY$", re.IGNORECASE)
 # The last of these lines says whether a task has a machine now.
 PLACE = re.compile(r"^build-slot: (PLACED|SLOT=|QUEUED|REQUEUE|QUEUE_TIMEOUT|INFRA|STOP:)", re.MULTILINE)
+# The first words of ci-rust-queue-task.sh on the machine.
+BEGUN = "okp-queue-task: "
 FAILED_TEST = re.compile(r"^test (.+) \.\.\. FAILED$", re.MULTILINE)
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 REASONS = {
@@ -170,14 +172,16 @@ def read_receipt(path):
 
 
 def without_machine(clients, directory, since, now):
-    """The tasks that were refused, or had no machine for too long. Keeps `since` up to date."""
+    """The tasks that ended before they began, whatever the client's exit code, or had no
+    machine for too long. Keeps `since` up to date."""
     lost = []
     for task, client in clients.items():
-        code = client.poll()
-        places = PLACE.findall(read_log(directory, task))
+        ended = client.poll() is not None
+        log = read_log(directory, task)
+        places = PLACE.findall(log)
         if places and places[-1] in ("PLACED", "SLOT="):
             since[task] = now
-        elif code in (75, 255) or code is None and now - since[task] > NO_MACHINE_SECONDS:
+        elif BEGUN not in log if ended else now - since[task] > NO_MACHINE_SECONDS:
             lost.append(task)
     return lost
 
