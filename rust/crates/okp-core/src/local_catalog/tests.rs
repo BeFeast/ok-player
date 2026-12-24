@@ -459,6 +459,8 @@ fn a_subfolder_of_another_user_is_counted_without_a_warning() {
 fn a_shell_that_reads_folders_itself_gets_the_choice_without_a_scan() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("Films");
+    // Windows answers with a prefix that the list does not keep.
+    let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
     fs::create_dir_all(root.join("2024")).unwrap();
     fs::write(root.join("a.mkv"), []).unwrap();
     let config = temp.path().join("config");
