@@ -1716,8 +1716,15 @@ Scenario 'questions' {
       (Find-All '' 'Edit' $MainWindow | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('https://example.invalid/film')
       & $look 'Open URL' 'PrimaryButton' $MainWindow
     }
-    Step "$theme on ${windows}: Move to Trash" {
+    Step "$theme on ${windows}: the link of History can be read" {
       Press (Find 'History' 'Button' $MainWindow)
+      Start-Sleep -Milliseconds 700
+      $link = Get-Contrast (Find 'kept forever' 'Hyperlink' $MainWindow) 1
+      Save-Picture "$theme on $windows, History"
+      Write-Line ('  {0} on {1}, the link: {2:n1} ({3} on {4})' -f $theme, $windows, $link.Ratio, $link.Text.Name, $link.Ground.Name)
+      Assert ($link.Ratio -ge 4.5) ('Its contrast is {0:n1}: {1} on {2}.' -f $link.Ratio, $link.Text.Name, $link.Ground.Name)
+    }
+    Step "$theme on ${windows}: Move to Trash" {
       $more = Find "More, $($Films[1])" 'Button'; $more.SetFocus(); Press $more
       Press (Find 'Move to Trash…' 'MenuItem')
       Wait-Focus 'Cancel'
