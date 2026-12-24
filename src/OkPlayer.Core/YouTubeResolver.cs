@@ -37,7 +37,7 @@ public sealed class YouTubeResolver
 
     /// <param name="updated">The copies the player keeps up to date. They come before the bundled ones.</param>
     public YouTubeResolver(YouTubeTools updated) : this(
-        () => Toolsets(updated.Paths(), Find("yt-dlp.exe"), Find("deno.exe")), BoundedProcess.RunAsync, DefaultTimeout,
+        () => Installed(updated), BoundedProcess.RunAsync, DefaultTimeout,
         () => updated.Check(refused: true)) { }
 
     internal YouTubeResolver(Func<string?> findTool, Func<string?> findRuntime, ToolRunner run, TimeSpan timeout)
@@ -52,6 +52,10 @@ public sealed class YouTubeResolver
         _timeout = timeout;
         _refused = refused;
     }
+
+    /// <summary>The programs on this computer, the best first. Looking for them touches the disk.</summary>
+    internal static IReadOnlyList<YouTubeToolset> Installed(YouTubeTools updated) =>
+        Toolsets(updated.Paths(), Find("yt-dlp.exe"), Find("deno.exe"));
 
     /// <summary>What to run, the best first: the updated copies, then what is installed. A Deno of one kind is used
     /// with a yt-dlp of the other when its own is missing.</summary>

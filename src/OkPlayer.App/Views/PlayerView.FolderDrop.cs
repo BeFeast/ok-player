@@ -23,15 +23,14 @@ public sealed partial class PlayerView
     private async Task OpenDroppedAsPlaylist(IReadOnlyList<string> paths)
     {
         // Whatever the viewer chooses while the scan runs wins over it, and this wins over what was chosen before and is
-        // still on its way: some of that watches the generation, some _chosenOpens. (All on the UI thread.)
+        // still on its way. (All on the UI thread.)
         _queueResume.Cancel();
-        _opens.NextGeneration();
-        int chosen = ++_chosenOpens, switches = _queueResume.PrivateSwitches;
+        int chosen = Choose(), switches = _queueResume.PrivateSwitches;
         var cancel = new CancellationTokenSource();
         Task<FolderScanResult?> scan = _folderDrop.ScanAsync(paths, cancel.Token);
         for (int waits = 1; await Task.WhenAny(scan, Task.Delay(250)) != scan; waits++)
         {
-            if (_viewUnloaded || chosen != _chosenOpens)
+            if (_viewUnloaded || chosen != _opens.Choice)
             {
                 cancel.Cancel();
                 return;
@@ -39,7 +38,7 @@ public sealed partial class PlayerView
             if (waits == 4)
                 ShowToast("Reading folders…");
         }
-        if (await scan is not { } result || _viewUnloaded || chosen != _chosenOpens)
+        if (await scan is not { } result || _viewUnloaded || chosen != _opens.Choice)
             return;
 
         string? left = FolderDrop.Describe(result);
@@ -64,7 +63,7 @@ public sealed partial class PlayerView
             _queueResume.QueueOpened(_history.Private);
             RebuildUpNext();
         }
-        _queueResume.OpenedSince(switches);
+        OpenedSince(switches);
         Vm.Play();
         if (left is not null)
             ShowToast(left);

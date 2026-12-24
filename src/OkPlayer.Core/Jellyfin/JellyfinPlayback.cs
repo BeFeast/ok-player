@@ -16,6 +16,10 @@ public sealed record JellyfinPlayback(string Stream, string Title, double Start)
     /// <summary>The edition that was chosen, or null for a title with a single one.</summary>
     public string? Version { get; init; }
 
+    /// <summary>It comes from a saved playlist: its location opens again and again, and no place is kept in
+    /// it.</summary>
+    public bool FromPlaylist { get; init; }
+
     public static bool IsStream(string? location) =>
         location is not null && location.StartsWith(Scheme, StringComparison.Ordinal);
 

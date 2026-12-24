@@ -63,12 +63,30 @@ public sealed class PlaylistLibraryException : Exception
     public PlaylistLibraryError Error { get; }
 }
 
+/// <summary>What the saved playlists offer. Every call may touch the disk, so stay off the UI thread.</summary>
+public interface IPlaylistLibrary
+{
+    IReadOnlyList<SavedPlaylist> Load();
+
+    Guid SaveOriginal(string label, string url);
+
+    Guid SaveSnapshot(string label, IReadOnlyList<PlaylistEntry> entries);
+
+    void ReplaceSnapshot(Guid id, IReadOnlyList<PlaylistEntry> entries);
+
+    void Rename(Guid id, string label);
+
+    void Remove(Guid id);
+
+    IReadOnlyList<int> RefusedEntries(IReadOnlyList<PlaylistEntry> entries);
+}
+
 /// <summary>
 /// The saved playlists of one profile (<c>okp_core::playlist_library</c>). Every call reads or writes the
 /// disk, so stay off the UI thread. Edits from several windows do not overwrite each other: a busy library
 /// fails with <see cref="PlaylistLibraryError.Unavailable"/>.
 /// </summary>
-public sealed class PlaylistLibrary
+public sealed class PlaylistLibrary : IPlaylistLibrary
 {
     private readonly byte[] _directory;
 
@@ -110,6 +128,26 @@ public sealed class PlaylistLibrary
     {
         ArgumentNullException.ThrowIfNull(entries);
         Confirm(Request(new ReplacePlaylistSnapshot(id, entries), nameof(entries)));
+    }
+
+    /// <summary>Give a saved playlist another name. Its ID, its place and its content stay.</summary>
+    /// <exception cref="PlaylistLibraryException">The core refused or could not do it.</exception>
+    /// <exception cref="OkpCoreException">The shared core cannot be used.</exception>
+    public void Rename(Guid id, string label)
+    {
+        ArgumentNullException.ThrowIfNull(label);
+        Confirm(Request(new RenamePlaylist(id, label), nameof(label)));
+    }
+
+    /// <summary>The positions of the entries that would make the core refuse a whole save. Reads and writes no
+    /// file.</summary>
+    /// <exception cref="PlaylistLibraryException">The core could not do it.</exception>
+    /// <exception cref="OkpCoreException">The shared core cannot be used.</exception>
+    public IReadOnlyList<int> RefusedEntries(IReadOnlyList<PlaylistEntry> entries)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        return CoreJson.Decode(
+            Request(new CheckPlaylistEntries(entries), nameof(entries)), PlaylistJson.Default.IReadOnlyListInt32);
     }
 
     /// <summary>Forget a saved playlist. Its media stay.</summary>
@@ -204,6 +242,8 @@ public static class PlaylistPreview
 [JsonDerivedType(typeof(SaveOriginalPlaylist), "saveOriginal")]
 [JsonDerivedType(typeof(SavePlaylistSnapshot), "saveSnapshot")]
 [JsonDerivedType(typeof(ReplacePlaylistSnapshot), "replaceSnapshot")]
+[JsonDerivedType(typeof(RenamePlaylist), "rename")]
+[JsonDerivedType(typeof(CheckPlaylistEntries), "refusedEntries")]
 [JsonDerivedType(typeof(RemovePlaylist), "remove")]
 internal abstract record PlaylistRequest;
 
@@ -215,7 +255,20 @@ internal sealed record SavePlaylistSnapshot(string Label, IReadOnlyList<Playlist
 
 internal sealed record ReplacePlaylistSnapshot(Guid Id, IReadOnlyList<PlaylistEntry> Entries) : PlaylistRequest;
 
+internal sealed record RenamePlaylist(Guid Id, string Label) : PlaylistRequest;
+
+internal sealed record CheckPlaylistEntries(IReadOnlyList<PlaylistEntry> Entries) : PlaylistRequest;
+
 internal sealed record RemovePlaylist(Guid Id) : PlaylistRequest;
+
+/// <summary>The entries for streams that were open (<c>captureplaylist</c>).</summary>
+internal sealed record JellyfinCapturedReply(IReadOnlyList<PlaylistEntry> PlaylistEntries);
+
+/// <summary>Streams for saved entries (<c>prepareplaylist</c>).</summary>
+internal sealed record JellyfinPreparedReply(Guid PlaylistBatch, IReadOnlyList<string> PlaylistStreams)
+{
+    public override string ToString() => nameof(JellyfinPreparedReply);
+}
 
 internal sealed record PlaylistFailure<T>(T Error) where T : struct, Enum;
 
@@ -228,6 +281,7 @@ internal sealed class PlaylistErrorConverter<T>()
     GenerationMode = JsonSourceGenerationMode.Metadata,
     RespectNullableAnnotations = true,
     RespectRequiredConstructorParameters = true,
+    AllowOutOfOrderMetadataProperties = true, // the Jellyfin replies sort their fields, so "kind" is not the first
     Converters = [
         typeof(StrictStringConverter),
         typeof(PlaylistErrorConverter<PlaylistLibraryError>),
@@ -236,8 +290,12 @@ internal sealed class PlaylistErrorConverter<T>()
 [JsonSerializable(typeof(PlaylistRequest))]
 [JsonSerializable(typeof(JsonElement))]
 [JsonSerializable(typeof(Guid))]
+[JsonSerializable(typeof(IReadOnlyList<int>))]
+[JsonSerializable(typeof(IReadOnlyList<PlaylistSource>))]
 [JsonSerializable(typeof(IReadOnlyList<SavedPlaylist>))]
 [JsonSerializable(typeof(IReadOnlyList<PlaylistEntry>))]
+[JsonSerializable(typeof(JellyfinCapturedReply))]
+[JsonSerializable(typeof(JellyfinPreparedReply))]
 [JsonSerializable(typeof(PlaylistFailure<PlaylistLibraryError>))]
 [JsonSerializable(typeof(PlaylistFailure<PlaylistPreviewError>))]
 internal sealed partial class PlaylistJson : JsonSerializerContext;

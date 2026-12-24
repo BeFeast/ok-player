@@ -238,6 +238,9 @@
                 <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8D6;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Playlists&#x2026;" Click="OnPlaylistsClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE90B;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem x:Name="SendToScribeItem" Text="Send to Scribe&#x2026;" Click="OnSendToScribeClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F2;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -1029,6 +1032,7 @@
                                 <MenuFlyoutItem Text="Copy frame to clipboard" Click="OnCopyFrameClick" />
                                 <MenuFlyoutSeparator />
                                 <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M" />
+                                <MenuFlyoutItem Text="Playlists&#x2026;" Click="OnPlaylistsClick" />
                                 <MenuFlyoutItem Text="Playlist / Queue" IsEnabled="False" />
                                 <MenuFlyoutItem Text="In Focus" Click="OnInFocusClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}"
                                                 KeyboardAcceleratorTextOverride="Ctrl+Shift+J" />
@@ -1333,6 +1337,20 @@
         <!-- Save Video: the progress and the outcome. It stays while the viewer watches on. -->
         <views:SaveVideoCard x:Name="SaveVideoHost" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Top"
                              MaxWidth="340" Margin="14,56,14,0" />
+
+        <!-- A YouTube playlist is being read, below the toast. What plays goes on. -->
+        <Border x:Name="PlaylistBar" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Top"
+                Margin="14,112,14,0" Padding="14,6,6,6" CornerRadius="12" RequestedTheme="Dark"
+                Background="{StaticResource OkOverVideoToastBrush}"
+                BorderThickness="0,1,0,0" BorderBrush="{StaticResource OkOverVideoHairlineBrush}">
+            <StackPanel Orientation="Horizontal" Spacing="12">
+                <ProgressRing x:Name="PlaylistRing" IsActive="False" Width="18" Height="18" />
+                <TextBlock x:Name="PlaylistBarText" Text="Reading the YouTube playlist&#x2026;" VerticalAlignment="Center"
+                           Foreground="#F2FFFFFF" FontSize="13" FontWeight="Medium" AutomationProperties.LiveSetting="Polite" />
+                <Button Content="Cancel" Click="OnPlaylistCancelClick" AllowFocusOnInteraction="False"
+                        AutomationProperties.Name="Cancel reading the playlist" />
+            </StackPanel>
+        </Border>
 
         <!-- ===== OSD toast (top-center, shared scrim style) ===== -->
         <Border x:Name="ToastHost" VerticalAlignment="Top" HorizontalAlignment="Center"

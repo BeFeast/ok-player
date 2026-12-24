@@ -22,8 +22,8 @@ public sealed partial class PlayerView
             return null;
         ParkedLane? closed = FrontLane(evenAtTheEnd: true);
         CloseFile();
-        int chosen = _chosenOpens;
-        return () => closed is not null && !_viewUnloaded && !MediaActive && chosen == _chosenOpens && Reopen(closed);
+        int chosen = _opens.Choice;
+        return () => closed is not null && !_viewUnloaded && !MediaActive && chosen == _opens.Choice && Reopen(closed);
     }
 
     /// <summary>Neither the queue in front nor what waits may lead to a file that is gone. What plays goes on.</summary>
