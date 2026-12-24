@@ -9,14 +9,24 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 SMOKE="$ROOT/scripts/smoke-linux-window-geometry.sh"
 TEST_ROOT="$(mktemp -d)"
-writer_pid=""
-cleanup() {
-  [[ -n "$writer_pid" ]] && kill "$writer_pid" 2>/dev/null || true
-  rm -rf "$TEST_ROOT"
-}
-trap cleanup EXIT
+trap 'rm -rf "$TEST_ROOT"' EXIT
 
-export COMPACT_POLL_INTERVAL=0.05
+# The verdict sleeps between two polls. This `sleep` returns at once and first publishes
+# what the case planned for that poll. Nothing runs beside the verdict: a writer that kept
+# time by the clock lost the race on a busy runner.
+export OKP_TEST_PLAN="$TEST_ROOT/plan"
+mkdir -p "$TEST_ROOT/bin"
+cat >"$TEST_ROOT/bin/sleep" <<'SLEEP'
+#!/usr/bin/env bash
+poll=$(($(<"$OKP_TEST_PLAN/polls") + 1))
+printf '%s\n' "$poll" >"$OKP_TEST_PLAN/polls"
+if [[ -f "$OKP_TEST_PLAN/$poll" ]]; then
+  cat "$OKP_TEST_PLAN/$poll" >>"$OKP_TEST_PLAN/log"
+fi
+SLEEP
+chmod +x "$TEST_ROOT/bin/sleep"
+export PATH="$TEST_ROOT/bin:$PATH"
+
 export COMPACT_SETTLE_POLLS=6
 export COMPACT_DEADLINE_POLLS=60
 
@@ -45,18 +55,27 @@ snapshot() {
   fi
 }
 
+# Starts a case: no polls yet and nothing planned.
+begin() {
+  rm -rf "$OKP_TEST_PLAN"
+  mkdir "$OKP_TEST_PLAN"
+  echo 0 >"$OKP_TEST_PLAN/polls"
+  log="$OKP_TEST_PLAN/log"
+}
+
+# Publishes a snapshot right after the given poll.
+at_poll() {
+  local poll="$1"
+  shift
+  snapshot "$@" >"$OKP_TEST_PLAN/$poll"
+}
+
 # Runs the verdict and records its exit code and stderr.
 verdict() {
-  local log="$1"
   set +e
   "$SMOKE" --compact-verdict "$log" >"$TEST_ROOT/out" 2>"$TEST_ROOT/err"
   status=$?
   set -e
-  if [[ -n "$writer_pid" ]]; then
-    kill "$writer_pid" 2>/dev/null || true
-    wait "$writer_pid" 2>/dev/null || true
-    writer_pid=""
-  fi
 }
 
 expect_pass() {
@@ -73,61 +92,56 @@ expect_fail() {
 }
 
 # 1. A settled clear record passes.
-log="$TEST_ROOT/clear.log"
+begin
 snapshot 1 clear >"$log"
-verdict "$log"
+verdict
 expect_pass 'settled clear compact record'
 grep -qx 'compact_seq=1' "$TEST_ROOT/out" || fail 'settled clear: verdict did not report seq 1'
 
 # 2. Negative control: a settled record whose drag target covers the play control fails.
-log="$TEST_ROOT/overlap.log"
+begin
 snapshot 1 overlap >"$log"
-verdict "$log"
+verdict
 expect_fail 'settled overlapping compact record' 'the compact drag target overlaps the compact play control'
 
 # 3. The flake from #858: an overlapping record published mid-transition, replaced by a
 #    clear one shortly after. The first-record verdict failed here; the settled one must
 #    read the later snapshot and pass.
-log="$TEST_ROOT/transition.log"
+begin
 snapshot 1 overlap >"$log"
-( sleep 0.15; snapshot 2 clear >>"$log" ) &
-writer_pid=$!
-verdict "$log"
+at_poll 3 2 clear
+verdict
 expect_pass 'transient overlap replaced by a settled clear record'
 grep -qx 'compact_seq=2' "$TEST_ROOT/out" || fail 'transition: verdict did not read the settled seq 2'
 
 # 4. The reverse must still fail: a clear record that is replaced by an overlapping one
 #    before it settled is not evidence, so waiting cannot hide a real overlap.
-log="$TEST_ROOT/late-overlap.log"
+begin
 snapshot 1 clear >"$log"
-( sleep 0.15; snapshot 2 overlap >>"$log" ) &
-writer_pid=$!
-verdict "$log"
+at_poll 3 2 overlap
+verdict
 expect_fail 'clear record replaced by a settled overlap' 'the compact drag target overlaps the compact play control'
 
-# 5. A record that keeps changing never yields a verdict, it fails as unsettled.
-log="$TEST_ROOT/churn.log"
+# 5. A record that keeps changing never yields a verdict, it fails as unsettled, although
+#    each one holds for almost as many polls as a settled one needs.
+begin
 snapshot 1 overlap >"$log"
-(
-  for next in $(seq 2 200); do
-    sleep 0.1
-    snapshot "$next" clear >>"$log"
-  done
-) &
-writer_pid=$!
-verdict "$log"
+for poll in $(seq 6 6 "$COMPACT_DEADLINE_POLLS"); do
+  at_poll "$poll" "$poll" clear
+done
+verdict
 expect_fail 'compact record that never settles' 'the compact geometry record never settled'
 
 # 6. No compact play plane at all is reported as missing, not as a pass.
-log="$TEST_ROOT/missing.log"
+begin
 printf 'interaction: geometry part=window reason=map seq=1 w=480.0 h=270.0\n' >"$log"
-verdict "$log"
+verdict
 expect_fail 'no compact record' 'no compact geometry record was published'
 
 # 7. A settled record with no drag target at all is clear (nothing can cover a control).
-log="$TEST_ROOT/no-drag.log"
+begin
 snapshot 1 none >"$log"
-verdict "$log"
+verdict
 expect_pass 'settled compact record without a drag target'
 
 echo 'window-geometry compact settle tests passed'
