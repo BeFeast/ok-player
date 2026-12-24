@@ -33,6 +33,7 @@ mod subtitles;
 pub(crate) mod tests;
 mod transport;
 mod trickplay;
+mod tv_format;
 mod tv_proxy;
 mod viewing;
 mod visibility;
@@ -125,9 +126,18 @@ enum Action {
         parent: Uuid,
         ids: Vec<Uuid>,
     },
+    /// `hdr`: the screen shows HDR. `safe`: copying this video has failed.
     TvPlay {
         id: String,
+        #[serde(default)]
+        start: f64,
+        #[serde(default)]
+        hdr: bool,
+        #[serde(default)]
+        safe: bool,
     },
+    /// How long the server took for each part of the open TV stream.
+    TvTimes,
     TvStop,
     PlayMusic {
         root: Uuid,
@@ -555,14 +565,22 @@ impl Jellyfin {
                         let tracks = self.catalogue.music_tracks(root, parent)?;
                         return self.music.queue(server, parent, tracks, ids);
                     }
-                    Action::TvPlay { id } => {
+                    Action::TvPlay {
+                        id,
+                        start,
+                        hdr,
+                        safe,
+                    } => {
                         self.catalogue.title(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
                         self.tv_stream = None;
-                        let stream = server.tv_stream(item)?;
-                        let reply = json!({"stream":stream.url()});
+                        let (stream, copied) = server.tv_stream(item, start, hdr, safe)?;
+                        let reply = json!({"stream":stream.url(),"copied":copied});
                         self.tv_stream = Some(stream);
                         return Ok(reply);
+                    }
+                    Action::TvTimes => {
+                        return Ok(json!({"times":self.tv_stream.as_ref().map(|s| s.times())}));
                     }
                     Action::TvStop => {
                         self.tv_stream = None;

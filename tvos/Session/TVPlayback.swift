@@ -13,6 +13,8 @@ struct TVPresentation: Identifiable {
     let item: TVItem
     /// Seconds from the start.
     var start = 0.0
+    /// When the viewer or a phone asked for it.
+    var asked = ContinuousClock.now
 }
 
 /// The native player only receives the core's ephemeral loopback manifest.
@@ -42,6 +44,27 @@ struct TVPlayback: Encodable, Equatable {
     var errorCode: Int?
     var underlyingCode: Int?
     var streamCode: Int?
+    var opening: TVOpening?
+}
+
+/// Milliseconds from the choice to each stage of opening the video, and what the server
+/// needed for its parts. Numbers only.
+struct TVOpening: Encodable, Equatable {
+    /// The picture was requested as it is on the server, without encoding.
+    var copied = false
+    /// A copy failed first, and this is the encoded stream.
+    var retried = false
+    var url: Int?
+    var ready: Int?
+    var picture: Int?
+    var server: TVServerTimes?
+}
+
+struct TVServerTimes: Codable, Equatable {
+    var master: Int?
+    var playlist: Int?
+    var `init`: Int?
+    var segment: Int?
 }
 
 struct TVVideoProgress {

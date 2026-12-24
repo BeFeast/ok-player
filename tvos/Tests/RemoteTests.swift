@@ -27,6 +27,7 @@ private final class MemoryVault: TVRemoteStore {
 @MainActor
 final class RemoteTests: XCTestCase {
     private var actions: [String] = []
+    private var plays: [[String: Any]] = []
     private var rows: [String: TVRow] = [
         "film": TVRow(id: "film", title: "Last Local", kind: "Movie", year: 2025),
         "episode": TVRow(id: "episode", title: "Arrival", kind: "Episode", series: "Space", season: 1, episode: 3),
@@ -43,7 +44,10 @@ final class RemoteTests: XCTestCase {
             case "row":
                 guard let row = rows[request["id"] as? String ?? ""] else { return TVReply(error: "Unknown") }
                 return TVReply(items: [row])
-            case "tvplay": return TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8")
+            case "tvplay":
+                plays.append(request)
+                return TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", copied: request["safe"] as? Bool == false)
+            case "tvtimes": return TVReply(times: TVServerTimes(master: 12, playlist: 30, init: 5, segment: 700))
             default: return TVReply()
             }
         }
@@ -80,6 +84,51 @@ final class RemoteTests: XCTestCase {
                                                               position: 1500, duration: 5400, canSeek: true))
         session.report(shown, phase: .loading, seconds: 2, hasVideo: true)
         XCTAssertEqual(session.remoteState().status, .playing, "loading more is not opening")
+    }
+
+    func testTheStreamIsAskedForAtTheResumePointAndForTheScreenItGoesTo() async throws {
+        let session = await makeSession()
+        session.showsHDR = { true }
+        _ = await choose(session, "film", from: 1500)
+        let shown = try XCTUnwrap(session.presentation)
+        _ = await session.stream(shown)
+        XCTAssertEqual(plays[0]["start"] as? Double, 1500)
+        XCTAssertEqual(plays[0]["hdr"] as? Bool, true)
+        XCTAssertEqual(plays[0]["safe"] as? Bool, false)
+        XCTAssertTrue(session.opening.copied)
+        // A copy the player refuses is opened once more, encoded. The screen may have changed.
+        session.reached(.ready, shown)
+        session.releaseStream(shown)
+        session.showsHDR = { false }
+        _ = await session.stream(shown, safe: true)
+        XCTAssertEqual(plays[1]["safe"] as? Bool, true)
+        XCTAssertEqual(plays[1]["hdr"] as? Bool, false)
+        XCTAssertNil(session.opening.ready, "that was the copy's")
+        XCTAssertFalse(session.opening.copied)
+        XCTAssertTrue(session.opening.retried)
+    }
+
+    func testTheReceiptGetsTheTimeOfEachStageAndNothingElse() async throws {
+        let session = await makeSession()
+        _ = await choose(session, "film")
+        let shown = try XCTUnwrap(session.presentation)
+        _ = await session.stream(shown)
+        session.reached(.ready, shown)
+        session.reached(.picture, shown)
+        let first = session.opening.picture
+        session.reached(.picture, shown)
+        XCTAssertEqual(session.opening.picture, first, "the first picture counts")
+        for _ in 0..<50 where session.playback.opening?.server == nil { await Task.yield() }
+        session.report(shown, phase: .playing, seconds: 1, hasVideo: true)
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(session.playback)) as? [String: Any]
+        let opening = try XCTUnwrap(json?["opening"] as? [String: Any])
+        XCTAssertEqual(Set(opening.keys), ["copied", "retried", "url", "ready", "picture", "server"])
+        XCTAssertEqual(opening["server"] as? [String: Int], ["master": 12, "playlist": 30, "init": 5, "segment": 700])
+        let url = try XCTUnwrap(session.opening.url), ready = try XCTUnwrap(session.opening.ready)
+        XCTAssertLessThanOrEqual(url, ready)
+        XCTAssertLessThanOrEqual(ready, try XCTUnwrap(first))
+        _ = await choose(session, "episode")
+        XCTAssertNil(session.opening.picture, "the next video starts its own clock")
     }
 
     func testAnotherChoiceReplacesWhatPlaysAndTheOldScreenCannotCloseIt() async throws {

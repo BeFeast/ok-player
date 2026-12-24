@@ -30,15 +30,19 @@ private final class PlayerTransport: TVTransport {
         player.currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
     var paused: Bool { player.timeControlStatus == .paused }
-    func setPaused(_ paused: Bool) { paused ? player.pause() : player.play() }
+    private(set) var pausedByViewer = false
+    func setPaused(_ paused: Bool) {
+        pausedByViewer = paused
+        paused ? player.pause() : player.play()
+    }
     func seek(to seconds: Double) {
         // Now, not when the task runs: the phone's reply already shows it.
         let mine = aim(at: seconds)
         Task { await move(to: seconds, mine) }
     }
 
-    /// Before the first picture.
-    func start(at seconds: Double) async { await move(to: seconds, aim(at: seconds)) }
+    /// The stream itself opens at the resume point. Until then that is the position.
+    func opened() { if seeks == 0 { target = nil } }
 
     private func aim(at seconds: Double) -> Int {
         target = seconds
@@ -65,6 +69,8 @@ struct TVVideoScreen: View {
     @State private var loading = true
     @State private var attempt = 0
     @State private var audioActive = false
+    /// Copying this video has failed. The server encodes it instead.
+    @State private var safe = false
 
     var body: some View {
         ZStack {
@@ -77,6 +83,7 @@ struct TVVideoScreen: View {
                     HStack(spacing: 35) {
                         Button("Try Again") {
                             self.failure = nil
+                            safe = false
                             loading = true
                             attempt += 1
                         }
@@ -116,7 +123,7 @@ struct TVVideoScreen: View {
     }
 
     private func run() async {
-        let url = await session.stream(request)
+        let url = await session.stream(request, safe: safe)
         guard !Task.isCancelled, session.presentation?.id == request.id else { return }
         guard let url else {
             failure = TVPlayback.FailureStage.openStream.message
@@ -136,8 +143,11 @@ struct TVVideoScreen: View {
         let transport = PlayerTransport(player, from: request.start)
         controller.player = player
         session.attach(transport, for: request)
-        var begun = request.start <= 0
-        if begun { player.play() }
+        // Show the first picture as soon as there is one. The loopback proxy reads ahead of
+        // a server in the same house, so waiting for a large buffer only costs time.
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.play()
+        var shown = false
         var progress = TVVideoProgress()
         var waitingSince = ContinuousClock.now
         while !Task.isCancelled, controller.player === player, let item = player.currentItem {
@@ -145,19 +155,25 @@ struct TVVideoScreen: View {
                 failed(.player, item.error ?? player.error)
                 return
             }
-            if !begun, item.status == .readyToPlay {
-                await transport.start(at: min(request.start, transport.duration ?? request.start))
-                guard !Task.isCancelled, controller.player === player else { return }
-                player.play()
-                begun = true
+            if item.status == .readyToPlay {
+                transport.opened()
+                session.reached(.ready, request)
             }
-            let visible = controller.isReadyForDisplay && begun
+            let visible = controller.isReadyForDisplay
+            if visible, !shown {
+                shown = true
+                session.reached(.picture, request)
+                player.automaticallyWaitsToMinimizeStalling = true
+                if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
+            }
             let playing = player.timeControlStatus == .playing
             let paused = player.timeControlStatus == .paused && visible
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)
             let waiting = !visible || (!playing && !paused)
             if !waiting { waitingSince = .now }
-            if waitingSince.duration(to: .now) > .seconds(45) {
+            // An encoder can take long. A copied stream that shows nothing will not.
+            let patience: Duration = session.opening.copied && !shown ? .seconds(20) : .seconds(45)
+            if waitingSince.duration(to: .now) > patience {
                 failed(.timeout, nil)
                 return
             }
@@ -169,7 +185,8 @@ struct TVVideoScreen: View {
                 || progress.seconds - session.playback.playedSeconds >= interval {
                 session.report(request, phase: phase, seconds: progress.seconds, hasVideo: visible)
             }
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            // Closely until the picture is there, so that the measured times are right.
+            do { try await Task.sleep(for: .milliseconds(shown ? 250 : 50)) } catch { return }
         }
     }
 
@@ -186,6 +203,14 @@ struct TVVideoScreen: View {
     }
 
     private func failed(_ stage: TVPlayback.FailureStage, _ error: Error?) {
+        if session.opening.copied, session.opening.picture == nil, !safe, stage != .audioSession {
+            releasePlayer()
+            session.releaseStream(request)
+            safe = true
+            loading = true
+            attempt += 1
+            return
+        }
         let code = controller.player?.currentItem?.errorLog()?.events.last?.errorStatusCode
         session.reportFailure(request, at: stage, error: error, streamCode: code)
         releasePlayer()

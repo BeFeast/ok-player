@@ -14,13 +14,31 @@ fails, choose **Try Again** or **Back to Library**. Opening a folder never
 starts playback.
 
 AVKit receives a temporary loopback HLS URL for the selected video. The core
-keeps the Jellyfin token and server URLs out of the player, and requests an
-H.264/AAC stream up to 1080p with stereo audio. The server needs to allow
-remuxing or transcoding for the account and be able to process the source.
+keeps the Jellyfin token and server URLs out of the player. The server needs to
+allow remuxing or transcoding for the account and be able to process the source.
 Closing the video retires the URL and requests cleanup for that play session.
 The player skips optional Jellyfin Trickplay thumbnail playlists when opening
 the video. This alpha does not report playback to Jellyfin History, save a resume point,
 download media for offline use or play audio-only albums.
+
+### Copied and encoded video
+
+Starting with 0.1.0 (6), the server copies what an Apple TV 4K decodes into
+fragmented MP4 instead of encoding it, which is what makes a film open quickly.
+`okp-core/src/jellyfin/tv_format.rs` chooses from the `MediaStreams` of `PlaybackInfo`.
+
+| Source | Request |
+| --- | --- |
+| 8-bit H.264 up to level 5.2, HEVC Main and Main 10 up to level 5.1, 4K | Copied |
+| HDR10, HDR10+, HLG and the base layer of Dolby Vision 7 and 8 | Copied if the TV and its screen show HDR |
+| AAC, AC-3 and E-AC-3 audio of a copied video | Copied |
+| Other audio of a copied video | Stereo AAC |
+| AV1, VC-1, MPEG-4, 10-bit H.264, interlaced or anamorphic video, Dolby Vision 5, HDR on an SDR screen | H.264 up to 1080p and stereo AAC, tone-mapped by the server |
+
+If a copied stream fails before its first picture, or shows none within 20 seconds, the
+app asks once for the encoded one. The stream opens at the resume point
+(`EXT-X-START`), and the loopback proxy asks for the segment there before the MP4 header,
+so the server starts ffmpeg once.
 
 ## Phone Remote
 
@@ -44,7 +62,8 @@ the one that the host tests need.
 
 `tvos/build.sh simulator` builds for a tvOS Simulator, where the server stays on
 loopback and is not announced. `tvos/verify-remote.py` then acts as Jellyfin and as the
-phone, and `UITests` turns the switch on with the Siri Remote's buttons.
+phone. It makes an HEVC Main 10 or H.264 film and copies or encodes it with ffmpeg on
+demand, like the server. `UITests` turns the switch on with the Siri Remote's buttons.
 
 ## Build
 
@@ -131,5 +150,8 @@ The separate `playback` record contains the phase, approximate played seconds,
 video readiness and, on failure, the playback stage and available numeric
 error codes. The session records these changes during full-screen playback. A successful start should
 show `hasVideo` and increasing `playedSeconds`. Seeking does not count as time
-watched. This diagnostic contains no server addresses, user or media names,
+watched. `opening` tells how the video opened: `copied`, `retried` after a copy failed,
+milliseconds from the choice to the stream address (`url`), to a ready player (`ready`)
+and to the first picture (`picture`), and in `server` what the first `master`,
+`playlist`, `init` and `segment` answers took. This diagnostic contains no server addresses, user or media names,
 content identifiers, credentials or error messages.
