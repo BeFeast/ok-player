@@ -95,6 +95,10 @@ public sealed class HistoryService
     /// that is kept elsewhere.</summary>
     public event Action? Cleared;
 
+    /// <summary>The viewer removed the entries of these files, given by every path they are known under. For what
+    /// else remembers them.</summary>
+    public event Action<IReadOnlyCollection<string>>? Removed;
+
     /// <summary>Raised on a background thread when a look at the disk changed an
     /// <see cref="Availability"/> answer.</summary>
     public event Action? AvailabilityChanged
@@ -405,8 +409,10 @@ public sealed class HistoryService
         if (await _files.ConfirmAsync(paths) is not { } missing)
             return HistoryEditResult.NoAnswer;
         var removed = new Dictionary<string, FileRecord>();
+        List<string> names;
         lock (_lock)
         {
+            names = missing.SelectMany(name => Names(name)).ToList();
             foreach (string path in missing)
                 if (_records.Remove(path, out var record))
                     removed[path] = record;
@@ -420,6 +426,7 @@ public sealed class HistoryService
                     _records.TryAdd(path, record);
             return HistoryEditResult.NotSaved;
         }
+        Removed?.Invoke(names);
         Changed?.Invoke();
         return HistoryEditResult.Done;
     }
@@ -544,18 +551,26 @@ public sealed class HistoryService
         if (string.IsNullOrEmpty(path))
             return false;
         bool removed;
+        List<string> names;
         lock (_lock)
         {
+            names = Names(path);
             _alsoKnownAs.Remove(path);
             removed = _records.Remove(path);
         }
         if (removed)
         {
             Save();
+            Removed?.Invoke(names);
             Changed?.Invoke();
         }
         return removed;
     }
+
+    /// <summary>The path of an entry, and the real paths of files that were reached through it.</summary>
+    private List<string> Names(string path) =>
+        _alsoKnownAs.Where(other => string.Equals(other.Value, path, StringComparison.OrdinalIgnoreCase))
+            .Select(other => other.Key).Prepend(path).ToList();
 
     /// <summary>Retention: drop records last opened more than <paramref name="days"/> days ago.
     /// <paramref name="days"/> &lt;= 0 keeps everything (the default). Records with no/unparseable

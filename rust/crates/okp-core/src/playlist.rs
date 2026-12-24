@@ -323,12 +323,13 @@ impl Playlist {
     }
 
     /// The actual permutation, distinct from the rows displayed in Up Next.
-    pub(crate) fn shuffled_order(&self) -> Option<&[usize]> {
+    pub fn shuffled_order(&self) -> Option<&[usize]> {
         self.shuffle.then_some(&self.order)
     }
 
-    /// Adopt an already validated permutation without drawing a new one.
-    pub(crate) fn restore_shuffle(&mut self, order: Vec<usize>) {
+    /// Adopt an existing play order without drawing a new one. It must be a permutation
+    /// of the item indices, or empty for the natural order.
+    pub fn restore_shuffle(&mut self, order: Vec<usize>) {
         self.shuffle = !order.is_empty();
         self.order = if self.shuffle {
             order

@@ -47,6 +47,29 @@ public class PlaylistTests
     }
 
     [Fact]
+    public void Restore_KeepsTheOccurrenceAndTheShuffledOrder()
+    {
+        var p = Playlist.Restore(["a", "b", "a", "c"], 2, [1, 2, 3, 0], RepeatMode.All);
+
+        Assert.Equal(2, p.CurrentIndex);
+        Assert.True(p.Shuffle);
+        Assert.Equal([1, 2, 3, 0], p.ShuffledOrder);
+        Assert.Equal(RepeatMode.All, p.Repeat);
+        Assert.Equal(("b", "c"), (p.PeekPrev, p.PeekNext));
+    }
+
+    [Fact]
+    public void Restore_WithoutAnOrderPlaysAsListed()
+    {
+        var p = Playlist.Restore(["c", "a", "b"], 1, [], RepeatMode.Off);
+
+        Assert.False(p.Shuffle);
+        Assert.Empty(p.ShuffledOrder);
+        Assert.Equal(["c", "a", "b"], p.Items);
+        Assert.Equal(("c", "b"), (p.PeekPrev, p.PeekNext));
+    }
+
+    [Fact]
     public void NextPrev_WalkTheList()
     {
         var p = new Playlist(Folder, @"C:\v\ep1.mkv");

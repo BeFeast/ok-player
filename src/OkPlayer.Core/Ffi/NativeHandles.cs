@@ -39,6 +39,18 @@ internal sealed class PlaylistPreviewHandle : SafeHandleZeroOrMinusOneIsInvalid
     }
 }
 
+/// <summary>Owns an <c>OkpQueueResume*</c>.</summary>
+internal sealed class QueueResumeHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public QueueResumeHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_queue_resume_free(handle);
+        return true;
+    }
+}
+
 /// <summary>Text the core allocated. Each kind goes back through its own function. Invalid when the core
 /// returned null.</summary>
 internal abstract class CoreTextHandle() : SafeHandleZeroOrMinusOneIsInvalid(ownsHandle: true)
