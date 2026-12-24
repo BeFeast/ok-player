@@ -2012,9 +2012,20 @@ class UnitTestScriptTests(unittest.TestCase):
     TOOL = """#!/bin/sh
 echo "$(basename "$0") $*" >> "$CALLS"
 case "$(basename "$0") $*" in
-  "cargo build"*okp-updater*) mkdir -p "$CARGO_TARGET_DIR/$T"; : > "$CARGO_TARGET_DIR/$T/okp-updater" ;;
-  "cargo build"*okp-ffi*) mkdir -p "$CARGO_TARGET_DIR/$T/build/okp-ffi-1/out"
-     : > "$CARGO_TARGET_DIR/$T/build/okp-ffi-1/out/okp_core.h"; : > "$CARGO_TARGET_DIR/$T/libokp_ffi.dylib" ;;
+  "cargo build"*okp-updater*) mkdir -p "$CARGO_TARGET_DIR/$T"; : > "$CARGO_TARGET_DIR/$T/okp-updater"
+     printf '#!/bin/sh\\n: > "$1"\\n' > "$CARGO_TARGET_DIR/$T/okp-macos-document-types"
+     chmod +x "$CARGO_TARGET_DIR/$T/okp-macos-document-types" ;;
+  "cargo build"*okp-ffi*) out="$CARGO_TARGET_DIR/$T/build/okp-ffi-1/out"; mkdir -p "$out"; : > "$out/okp_core.h"
+     [ "$LIBRARY" != "no header" ] || exit 101
+     echo '{"reason":"compiler-artifact","package_id":"path+file:///r/okp-core#0.1.0"}'
+     echo '{"reason":"build-script-executed","package_id":"path+file:///r/okp-ffi#0.1.0","out_dir":"'"$out"'"}'
+     # The library takes longer than its header: it ends once the shell is being compiled.
+     for _ in $(seq 100); do ! grep -q "^swift build.*--target" "$CALLS" || break; sleep 0.1; done
+     grep -q "^swift build.*--target" "$CALLS" || exit 99
+     [ "$LIBRARY" != fails ] || { echo "error: broken library" >&2; exit 101; }
+     [ "$LIBRARY" != killed ] || { kill -9 $(cat "$OKP_MACOS_WORK/library.pid"); exit 0; }
+     : > "$CARGO_TARGET_DIR/$T/libokp_ffi.dylib" ;;
+  "swift build"*--target*) [ -z "$SHELL_FAILS" ] || { echo "error: broken shell"; exit 1; } ;;
   "swift build"*--show-bin-path*) echo "$BIN_PATH" ;;
   xcrun*) echo /sdk ;;
 esac
@@ -2044,19 +2055,22 @@ esac
         (self.root / "swift-out/ok-player").touch()
         (self.root / "receipt/okp_core.h").touch()
 
-    def calls(self, script, *arguments):
-        """(exit code, what the tools were asked for); the work folder's name is left out."""
+    def calls(self, script, *arguments, stages=(), **environment):
+        """(result, what Cargo and Swift were asked for) of the script, or of one process per stage."""
         calls = self.root / "calls"
         calls.write_text("")
         work = Path(tempfile.mkdtemp(dir=self.root))
-        (work / "unpacked/OK Player.app/Contents/Frameworks").mkdir(parents=True)
-        result = subprocess.run(["bash", str(self.repo / "scripts" / script), *arguments], text=True,
-                                capture_output=True, env={
+        env = {
             "PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.root), "CALLS": str(calls),
             "T": "aarch64-apple-darwin/release", "BIN_PATH": str(self.root / "swift-out"),
             "OKP_MPV_PREFIX": str(self.root / "prefix"), "OKP_MACOS_OUTPUT": tempfile.mkdtemp(dir=self.root),
             "CARGO_TARGET_DIR": tempfile.mkdtemp(dir=self.root), "OKP_MACOS_MAIN_REF": "HEAD",
-            "OKP_MACOS_WORK": str(work), "OKP_MACOS_RECEIPT": str(self.root / "receipt")})
+            "OKP_MACOS_WORK": str(work), "OKP_MACOS_RECEIPT": str(self.root / "receipt"), **environment}
+        for step in [arguments] if not stages else [(stage,) for stage in stages]:
+            result = subprocess.run(["bash", str(self.repo / "scripts" / script), *step], text=True,
+                                    capture_output=True, env=env, timeout=60)
+            if result.returncode:
+                break
         lines = [line.replace(str(work), "WORK").strip() for line in calls.read_text().splitlines()]
         return result, [line for line in lines if line.startswith(("cargo", "swift"))]
 
@@ -2081,8 +2095,40 @@ esac
         _, whole = self.calls("build-macos-preview.sh")
         _, app = self.calls("build-macos-preview.sh", "app")
         self.assertEqual(self.of_tests(app), [])
-        self.assertEqual(app, [call for call in whole if call not in self.of_tests(whole)])
-        self.assertEqual(sum("--release" in call or "-c release" in call for call in app), 4, app)
+        self.assertEqual(sorted(app), sorted(call for call in whole if call not in self.of_tests(whole)))
+        self.assertEqual(sum("--release" in call or "-c release" in call for call in app), 5, app)
+
+    STAGES = ("library", "shell", "updater", "package")
+
+    def test_the_steps_of_the_workflow_build_what_one_call_builds(self):
+        import yaml
+        steps = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())["jobs"]["build"]["steps"]
+        used = re.findall(r"build-macos-preview\.sh (\w+)", " ".join(step.get("run", "") for step in steps))
+        self.assertEqual(tuple(used), self.STAGES)
+        _, app = self.calls("build-macos-preview.sh", "app")
+        result, staged = self.calls("build-macos-preview.sh", stages=self.STAGES)
+        # Past the build itself this tree has nothing to package.
+        self.assertIn("generate-macos-info-plist.py", result.stderr)
+        self.assertEqual(sorted(staged), sorted(app))
+
+    def test_a_failure_beside_the_other_stages_is_red_with_its_log(self):
+        for environment, stage, words in (
+                ({"LIBRARY": "no header"}, "library", "library ended with 101"),
+                ({"LIBRARY": "fails"}, "shell", "error: broken library"),
+                ({"LIBRARY": "killed"}, "shell", "library ended with killed"),
+                ({"SHELL_FAILS": "1"}, "package", "error: broken shell")):
+            with self.subTest(**environment):
+                before = self.STAGES[:self.STAGES.index(stage)]
+                if before:
+                    self.assertEqual(self.calls("build-macos-preview.sh", stages=before, **environment)[0].returncode, 0)
+                for run in (dict(stages=(*before, stage)), dict()):
+                    result, calls = self.calls("build-macos-preview.sh", *([] if run else ["app"]), **run, **environment)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(words, result.stdout + result.stderr)
+                    self.assertFalse(any("--product" in call for call in calls), "nothing is linked")
+
+    def test_a_single_stage_needs_the_folder_the_stages_share(self):
+        self.assertNotEqual(self.calls("build-macos-preview.sh", "shell", OKP_MACOS_WORK="")[0].returncode, 0)
 
     def test_an_unknown_stage_or_mode_is_refused(self):
         self.assertEqual(self.calls("macos-unit-tests.sh", "sessions")[0].returncode, 64)

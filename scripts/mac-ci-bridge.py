@@ -105,9 +105,8 @@ WAIT_STEPS = ("Is the app built already?", "Wait until the build has stored the 
 # but the hard wall-clock ceiling (82 min) keeps the run inside the 90 minutes a standard
 # Forgejo runner allows, with headroom for checkout and artifact collection. The dedicated
 # polling runner allows more; the Forgejo workflow passes its ceiling.
-# A run with zero job/step state changes for 55 min is cancelled as stalled. The whole
-# build is one step, and so is each part of the verification, so this has to be longer
-# than the limit of either.
+# A run with zero job/step state changes for 55 min is cancelled as stalled. Each part of
+# the verification is one step, so this has to be longer than the limit of one.
 DEFAULT_ACTIVE_TIMEOUT_MINUTES = 75
 DEFAULT_MAX_TIMEOUT_MINUTES = 82
 DEFAULT_STALL_TIMEOUT_MINUTES = 55

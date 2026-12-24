@@ -188,19 +188,37 @@ jobs:
           set -Eeuo pipefail
           bash scripts/macos-signing-identity.sh import "$RUNNER_TEMP/signing" | tee -a "$GITHUB_ENV"
 
-      - name: Build app
-        timeout-minutes: 50
+      # Four steps, two of which leave a compiler running beside the next ones: the shell needs
+      # only the header of the player library, not the library itself.
+      - name: Start the player library and generate its header
+        timeout-minutes: 20
         shell: bash
-        env:
-          OKP_MACOS_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -Eeuo pipefail
           # The bridge names the commit of Forgejo's main this one stands on in its branch;
           # the mirror's own main can be days behind.
           if [[ "$GITHUB_REF_NAME" =~ ^mac-ci/.*-from-([0-9a-f]{40})$ ]]; then
             export OKP_MACOS_MAIN_REF="${BASH_REMATCH[1]}"
+            echo "OKP_MACOS_MAIN_REF=$OKP_MACOS_MAIN_REF" >> "$GITHUB_ENV"
           fi
-          bash scripts/build-macos-preview.sh app
+          bash scripts/build-macos-preview.sh library
+
+      - name: Compile the shell beside the player library
+        timeout-minutes: 20
+        shell: bash
+        run: bash scripts/build-macos-preview.sh shell
+
+      - name: Build the updater and the document types
+        timeout-minutes: 20
+        shell: bash
+        run: bash scripts/build-macos-preview.sh updater
+
+      - name: Link, sign and pack the app
+        timeout-minutes: 20
+        shell: bash
+        env:
+          OKP_MACOS_BUILD_NUMBER: ${{ github.run_number }}
+        run: bash scripts/build-macos-preview.sh package
 
       - name: Check bundled libraries, rpaths and signature
         shell: bash

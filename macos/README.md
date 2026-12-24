@@ -113,8 +113,12 @@ prefix (`OKP_MPV_PREFIX`), into an empty `OKP_MACOS_OUTPUT`, with an isolated
 6. It signs every dylib, the executable and the bundle with one identity, records the
    designated requirement in `signing.txt`, and zips the app with its SHA-256.
 
-`scripts/build-macos-preview.sh app` leaves out the tests of steps 1 and 4. Only the hosted
-workflow uses it: there the same tests are stages of `scripts/macos-unit-tests.sh`.
+The shell compiles beside the end of the player library, because it needs only the header
+that the library's build generates first; it is linked when both are done.
+
+`scripts/build-macos-preview.sh app` leaves out the tests of steps 1 and 4. The hosted
+workflow does the same in four steps (`library`, `shell`, `updater`, `package`), and runs the
+tests as stages of `scripts/macos-unit-tests.sh`.
 
 The Swift package (`Package.swift`, no Xcode project) has three targets:
 
@@ -364,7 +368,7 @@ public sources, each pinned by SHA-256:
 - Rust is the version the Rust workspace job pins, installed with rustup; Swift and the
   SDK are the image's default Xcode.
 
-After `scripts/build-macos-preview.sh app`, the job fails if a bundled binary is not arm64,
+After the build, the job fails if a bundled binary is not arm64,
 loads a library from outside the app or keeps a build rpath, or if the signature does
 not verify. The bounded smoke runs as in the Forgejo workflow, but the step also fails
 unless the app wrote both window snapshots. The artifact carries the same files plus
