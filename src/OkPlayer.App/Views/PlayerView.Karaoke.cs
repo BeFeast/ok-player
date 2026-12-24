@@ -37,7 +37,7 @@ public sealed partial class PlayerView
             try { engine.CommandAsync(command.ToArray()); }
             catch (MpvException) { Log.Warn("karaoke: the engine refused a command"); } // the message names the file
         });
-        engine.LogMessageReceived += (_, prefix, text) =>
+        engine.LogMessageReceived += (level, prefix, text) =>
             DispatcherQueue.TryEnqueue(() => _ = App.Karaoke.EngineLogAsync(prefix, text.Trim()));
     }
 
