@@ -2202,6 +2202,36 @@ fn retain_only_paths(directory: &Path, keep: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
+/// What needs no shell script in place of yt-dlp, so that it runs on Windows too.
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_in_another_encoding_does_not_fail_a_finished_download() {
+        let notify: Notify = Arc::new(|| {});
+        let (output, meta) = (Mutex::new(None), Mutex::new(None));
+        // What yt-dlp says about "Фильм.mp4" in the Russian code page of Windows.
+        let mut said = b"OKP-META\t\xd4\xe8\xeb\xfc\xec\t24.0\t1080\tavc1\tmp4a\t29.97\r\n".to_vec();
+        said.extend_from_slice(b"OKP-OUTPUT\t\"/stage/media.mkv\"\r\n");
+        read_download_output(
+            said.as_slice(),
+            DownloadJobId(7),
+            &Arc::new(Mutex::new(VecDeque::new())),
+            &notify,
+            &output,
+            &meta,
+            &Mutex::new(None),
+        )
+        .expect("the download is finished");
+        assert_eq!(
+            output.into_inner().unwrap().as_deref(),
+            Some(Path::new("/stage/media.mkv"))
+        );
+        assert_eq!(meta.into_inner().unwrap().unwrap().video_height, Some(1080));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -3377,30 +3407,6 @@ printf '%s\n' '{meta_line}'
                 "ReplayCache download case `{case}` must be rejected fail-closed"
             );
         }
-    }
-
-    #[test]
-    fn a_line_in_another_encoding_does_not_fail_a_finished_download() {
-        let notify: Notify = Arc::new(|| {});
-        let (output, meta) = (Mutex::new(None), Mutex::new(None));
-        // What yt-dlp says about "Фильм.mp4" in the Russian code page of Windows.
-        let mut said = b"OKP-META\t\xd4\xe8\xeb\xfc\xec\t24.0\t1080\tavc1\tmp4a\t29.97\r\n".to_vec();
-        said.extend_from_slice(b"OKP-OUTPUT\t\"/stage/media.mkv\"\r\n");
-        read_download_output(
-            said.as_slice(),
-            DownloadJobId(7),
-            &Arc::new(Mutex::new(VecDeque::new())),
-            &notify,
-            &output,
-            &meta,
-            &Mutex::new(None),
-        )
-        .expect("the download is finished");
-        assert_eq!(
-            output.into_inner().unwrap().as_deref(),
-            Some(Path::new("/stage/media.mkv"))
-        );
-        assert_eq!(meta.into_inner().unwrap().unwrap().video_height, Some(1080));
     }
 
     #[test]

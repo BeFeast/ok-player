@@ -1212,7 +1212,11 @@ fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    claim.close()?;
+    // Only one launch can remove the document, and the queue is that one's.
+    match claim.close() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        removed => removed?,
+    }
     if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
         return Ok(None);
     }
