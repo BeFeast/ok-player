@@ -28,7 +28,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::sha256sums::Sha256Sums;
 use crate::update_selection::compare_versions;
 use std::cmp::Ordering;
 
@@ -64,9 +63,8 @@ pub enum AcceptanceStatus {
 
 /// A single candidate package on the rolling surface: enough to download, verify,
 /// and identify a build. `sha256` is the artifact's own digest, carried in the
-/// feed so an enrolled install can reject a feed/package mismatch (see
-/// [`CandidatePackage::matches_sums`]) before it ever hands the file to a
-/// privileged installer.
+/// feed so an enrolled install can reject a feed/package mismatch before it ever
+/// hands the file to a privileged installer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CandidatePackage {
     /// File name of the `.deb`, e.g. `ok-player_0.11.0-beta.0.108_amd64.deb`.
@@ -105,63 +103,6 @@ pub struct CandidateHistoryEntry {
     pub appimage: CandidateAppImage,
     pub sha256sums_url: String,
 }
-
-impl CandidatePackage {
-    /// Rejects a feed/package SHA mismatch: the digest this feed *declares* for
-    /// the package must equal the digest `SHA256SUMS` *publishes* for the same
-    /// file name. A mismatch means the feed and the checksum manifest disagree
-    /// about what the package is — a partial or tampered promotion — and the
-    /// install must fail closed rather than trust either side.
-    pub fn matches_sums(&self, sums: &Sha256Sums) -> Result<(), CandidateIdentityError> {
-        let expected =
-            sums.expected_hex(&self.name)
-                .ok_or_else(|| CandidateIdentityError::FileNotListed {
-                    file_name: self.name.clone(),
-                })?;
-        if expected.eq_ignore_ascii_case(&self.sha256) {
-            Ok(())
-        } else {
-            Err(CandidateIdentityError::Sha256Mismatch {
-                file_name: self.name.clone(),
-                feed: self.sha256.clone(),
-                sums: expected.to_owned(),
-            })
-        }
-    }
-}
-
-/// Why a candidate package failed identity verification against `SHA256SUMS`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CandidateIdentityError {
-    /// `SHA256SUMS` has no entry for the feed's package.
-    FileNotListed { file_name: String },
-    /// The feed's declared digest differs from the one in `SHA256SUMS`.
-    Sha256Mismatch {
-        file_name: String,
-        feed: String,
-        sums: String,
-    },
-}
-
-impl std::fmt::Display for CandidateIdentityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::FileNotListed { file_name } => {
-                write!(f, "SHA256SUMS has no entry for candidate {file_name}")
-            }
-            Self::Sha256Mismatch {
-                file_name,
-                feed,
-                sums,
-            } => write!(
-                f,
-                "candidate {file_name} SHA mismatch: feed declares {feed}, SHA256SUMS lists {sums}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for CandidateIdentityError {}
 
 /// The rolling candidate feed (`candidate.linux.json`). Unlike the public
 /// `deb.linux.json`, exactly one of these is served at a time from a mutable
@@ -379,17 +320,6 @@ pub enum CandidateInstallLane {
     Debian,
     AppImage,
     SystemPackage,
-}
-
-impl CandidateInstallLane {
-    pub fn from_package_kind(package_kind: &str) -> Option<Self> {
-        match package_kind {
-            "appimage" => Some(Self::AppImage),
-            "deb" | "development" => Some(Self::Debian),
-            "rpm" => Some(Self::SystemPackage),
-            _ => None,
-        }
-    }
 }
 
 /// Velopack's result after the accepted candidate manifest has already proved
@@ -777,27 +707,6 @@ mod tests {
     }
 
     #[test]
-    fn package_kind_selects_the_matching_install_lane() {
-        assert_eq!(
-            CandidateInstallLane::from_package_kind("deb"),
-            Some(CandidateInstallLane::Debian)
-        );
-        assert_eq!(
-            CandidateInstallLane::from_package_kind("development"),
-            Some(CandidateInstallLane::Debian)
-        );
-        assert_eq!(
-            CandidateInstallLane::from_package_kind("appimage"),
-            Some(CandidateInstallLane::AppImage)
-        );
-        assert_eq!(
-            CandidateInstallLane::from_package_kind("rpm"),
-            Some(CandidateInstallLane::SystemPackage)
-        );
-        assert_eq!(CandidateInstallLane::from_package_kind("unknown"), None);
-    }
-
-    #[test]
     fn newer_candidate_keeps_velopack_empty_outcomes_distinct() {
         let candidate = select_candidate_update_from_feed(
             feed("0.11.0-beta.0.11", 11, AcceptanceStatus::Accepted),
@@ -910,32 +819,6 @@ mod tests {
             !thin.has_sufficient_recovery(),
             "one retained package is not enough to guarantee rollback"
         );
-    }
-
-    #[test]
-    fn feed_package_rejects_sha_mismatch_against_sums() {
-        let digest = "d".repeat(64);
-        let pkg = package("0.11.0-beta.0.108", &digest);
-        let good = Sha256Sums::parse(&format!("{digest}  {}\n", pkg.name)).expect("valid manifest");
-        assert!(pkg.matches_sums(&good).is_ok());
-
-        let other = "e".repeat(64);
-        let bad = Sha256Sums::parse(&format!("{other}  {}\n", pkg.name)).expect("valid manifest");
-        assert_eq!(
-            pkg.matches_sums(&bad),
-            Err(CandidateIdentityError::Sha256Mismatch {
-                file_name: pkg.name.clone(),
-                feed: digest.clone(),
-                sums: other,
-            })
-        );
-
-        let unrelated =
-            Sha256Sums::parse(&format!("{digest}  something-else.deb\n")).expect("valid manifest");
-        assert!(matches!(
-            pkg.matches_sums(&unrelated),
-            Err(CandidateIdentityError::FileNotListed { .. })
-        ));
     }
 
     #[test]
