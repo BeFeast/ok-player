@@ -155,9 +155,9 @@ public sealed partial class PlayerView : UserControl
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
-            (text, path) => _folderDrop.Matches(text, path, _jellyfinQueue!.TitleOf(path)));
+            (text, path) => _folderDrop.Matches(text, path, TitleInQueue(path)));
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin);
-        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, _jellyfinQueue.TitleOf,
+        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, TitleInQueue,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         InitializeComponent();
 
@@ -281,6 +281,7 @@ public sealed partial class PlayerView : UserControl
         _mediaInfoWindow?.Close();
         _scribeWindow?.Shutdown();
         CloseMusicLibrary();
+        ClosePlaylists();
         _lyricsCts?.Cancel();
         _lyricsCts?.Dispose();
         _lyricsCts = null;
@@ -1976,6 +1977,7 @@ public sealed partial class PlayerView : UserControl
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
         _youTubeWindow?.PrivateChanged(_history.Private);
+        PlaylistsPrivateChanged();
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 
@@ -3051,7 +3053,7 @@ public sealed partial class PlayerView : UserControl
     /// or just the file name for a local path.</summary>
     private string DisplayNameFor(string pathOrUrl)
     {
-        if (_jellyfinQueue.TitleOf(pathOrUrl) is { } title)
+        if (TitleInQueue(pathOrUrl) is { } title)
             return title;
         if (pathOrUrl.Contains("://", StringComparison.Ordinal))
             return pathOrUrl;
@@ -3103,7 +3105,7 @@ public sealed partial class PlayerView : UserControl
         // so the file would never actually start (the loading spinner would hang forever). Scan off the UI
         // thread instead; the playlist fills in a moment later. Until then, treat playback as single-file.
         _playlist = null;
-        _ = BuildFolderPlaylistAsync(key, _openGeneration);
+        _folderListing = BuildFolderPlaylistAsync(key, _openGeneration);
     }
 
     /// <summary>Enumerate the file's folder off the UI thread and build the folder-as-playlist around it, then

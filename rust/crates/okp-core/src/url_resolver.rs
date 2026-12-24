@@ -561,6 +561,7 @@ pub fn discover_yt_dlp_in(
             .filter(|path| is_executable_file(path))
             .cloned(),
         UrlResolverMode::System => {
+            let name = format!("{YOUTUBE_RESOLVER}{}", std::env::consts::EXE_SUFFIX);
             if let Some(managed) = config
                 .managed_executable
                 .as_ref()
@@ -570,14 +571,14 @@ pub fn discover_yt_dlp_in(
             }
             if let Some(path_var) = path_env {
                 for dir in std::env::split_paths(path_var) {
-                    let candidate = dir.join(YOUTUBE_RESOLVER);
+                    let candidate = dir.join(&name);
                     if is_executable_file(&candidate) {
                         return Some(candidate);
                     }
                 }
             }
             for dir in extra_dirs {
-                let candidate = dir.join(YOUTUBE_RESOLVER);
+                let candidate = dir.join(&name);
                 if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
@@ -602,7 +603,16 @@ fn standard_user_tool_dirs() -> Vec<PathBuf> {
         }
         dirs
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // The installer puts a copy next to the player.
+        std::env::current_exe()
+            .ok()
+            .and_then(|player| Some(player.parent()?.to_path_buf()))
+            .into_iter()
+            .collect()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         Vec::new()
     }
@@ -939,6 +949,13 @@ fn run_yt_dlp_with_env(
         .stderr(Stdio::piped());
     for (key, value) in extra_env {
         command.env(key, value);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: the player has no console to show it in.
+        command.creation_flags(0x0800_0000);
     }
 
     #[cfg(unix)]

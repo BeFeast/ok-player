@@ -179,17 +179,41 @@ impl PlaylistSource {
     }
 }
 
+impl PlaylistEntry {
+    fn valid(&self) -> bool {
+        valid_label(&self.label) && self.source.valid()
+    }
+
+    /// The entry as a snapshot keeps it: a video by its own page.
+    fn canonical(&self) -> Option<Self> {
+        let mut entry = self.clone();
+        if let PlaylistSource::YouTube { url } = &mut entry.source {
+            *url = video_page(url)?;
+        }
+        Some(entry)
+    }
+}
+
+/// The positions of the entries a snapshot cannot hold. One of them rejects
+/// the whole save, so a shell names them to the viewer first. No I/O.
+pub fn refused_entries(entries: &[PlaylistEntry]) -> Vec<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.canonical().is_some_and(|entry| entry.valid()))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 impl PlaylistContent {
     fn snapshot(entries: &[PlaylistEntry]) -> io::Result<Self> {
         if !(1..=MAX_ENTRIES).contains(&entries.len()) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let mut entries = entries.to_vec();
-        for entry in &mut entries {
-            if let PlaylistSource::YouTube { url } = &mut entry.source {
-                *url = video_page(url).ok_or(ErrorKind::InvalidInput)?;
-            }
-        }
+        let entries = entries
+            .iter()
+            .map(|entry| entry.canonical().ok_or(ErrorKind::InvalidInput))
+            .collect::<Result<_, _>>()?;
         Ok(Self::Snapshot { entries })
     }
 
@@ -203,9 +227,7 @@ impl PlaylistContent {
             }
             Self::Snapshot { entries } => {
                 (1..=MAX_ENTRIES).contains(&entries.len())
-                    && entries
-                        .iter()
-                        .all(|entry| valid_label(&entry.label) && entry.source.valid())
+                    && entries.iter().all(PlaylistEntry::valid)
             }
         }
     }
@@ -310,6 +332,19 @@ impl PlaylistLibrary {
                 return Err(ErrorKind::InvalidInput.into());
             }
             playlist.content = content;
+            Ok(())
+        })
+    }
+
+    /// Change only the display label. The ID, the position in the library and
+    /// the content stay, for a link to an original too.
+    pub fn rename(&self, id: Uuid, label: &str) -> io::Result<()> {
+        self.edit(|playlists| {
+            let playlist = playlists
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or(ErrorKind::NotFound)?;
+            label.clone_into(&mut playlist.label);
             Ok(())
         })
     }

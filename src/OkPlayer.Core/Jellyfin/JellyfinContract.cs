@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Core.Jellyfin;
 
@@ -56,6 +57,21 @@ internal static class JellyfinRequests
     /// <summary>Whether the core may tell the server about viewing. The core keeps the answer for each account.</summary>
     public static string Consent(bool enabled) =>
         new JsonObject { ["action"] = "consent", ["enabled"] = enabled }.ToJsonString();
+
+    /// <summary>What the core has to find again to play these open streams another day.</summary>
+    public static string CapturePlaylist(IEnumerable<string> streams) => new JsonObject
+    {
+        ["action"] = "captureplaylist", ["streams"] = new JsonArray([.. streams.Select(stream => (JsonNode)stream)]),
+    }.ToJsonString();
+
+    public static string PreparePlaylist(IReadOnlyList<PlaylistSource> sources) => new JsonObject
+    {
+        ["action"] = "prepareplaylist",
+        ["sources"] = JsonSerializer.SerializeToNode(sources, PlaylistJson.Default.IReadOnlyListPlaylistSource),
+    }.ToJsonString();
+
+    public static string ActivatePlaylist(Guid batch) =>
+        new JsonObject { ["action"] = "activateplaylist", ["batch"] = batch }.ToJsonString();
 
     public static string RetainViewing(int days) =>
         new JsonObject { ["action"] = "retainviewing", ["days"] = days }.ToJsonString();
@@ -115,9 +131,10 @@ internal sealed record JellyfinUserReply(string User);
 /// <param name="Writable">It can be saved.</param>
 /// <param name="Sync">The viewer agreed to tell the server.</param>
 /// <param name="RevokePending">The viewer took that back, but it could not be saved.</param>
+/// <param name="PlaylistProfile">Whose titles a saved playlist may hold now, or null for nobody's.</param>
 internal sealed record JellyfinLibrariesReply(
     IReadOnlyList<JellyfinEntry> Libraries, bool Viewing = false, bool Writable = false, bool Sync = false,
-    bool RevokePending = false);
+    bool RevokePending = false, string? PlaylistProfile = null);
 
 internal sealed record JellyfinItemsReply(IReadOnlyList<JellyfinVideo> Items);
 
