@@ -1,4 +1,6 @@
-//! Six digits on the player's screen, one phone at a time.
+//! Six letters on the player's screen, one phone at a time. How often and how
+//! long a phone may try is decided here, what it has to prove in `okp-pairing`.
+use okp_pairing::{KE2_LEN, PairingError, PlayerPairing, SigningKey};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -9,13 +11,25 @@ const MAX_UNCONFIRMED: u32 = 3;
 const LOCKOUT: Duration = Duration::from_secs(60);
 const MAX_LOCKOUT: Duration = Duration::from_secs(60 * 60);
 
-pub(super) struct Active {
+/// A pairing the player is ready to begin.
+pub(super) struct Offer {
     pub(super) id: String,
     pub(super) client_id: String,
     pub(super) client_name: String,
-    pub(super) code: String,
+    pub(super) player: PlayerPairing,
+}
+
+struct Active {
+    offer: Offer,
     attempts_left: u32,
     expires: Duration,
+}
+
+/// The phone that proved that it knows the code.
+pub(super) struct Paired {
+    pub(super) client_id: String,
+    pub(super) client_name: String,
+    pub(super) key: SigningKey,
 }
 
 /// All times come from the caller's clock, measured from any fixed start.
@@ -38,8 +52,12 @@ pub(super) enum StartError {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ConfirmError {
-    /// `gone` when this was the last attempt.
+pub(super) enum StepError {
+    /// Not a message of the protocol. The pairing is gone when no attempt is left.
+    Malformed {
+        attempts_left: u32,
+    },
+    /// The same for a message that does not fit the code or the last reply.
     WrongCode {
         attempts_left: u32,
     },
@@ -47,66 +65,111 @@ pub(super) enum ConfirmError {
 }
 
 impl Pairing {
+    /// Whether this phone may begin a pairing now.
+    pub(super) fn free(&mut self, client_id: &str, now: Duration) -> Result<(), StartError> {
+        self.expire(now);
+        self.unlocked(now)?;
+        match &self.active {
+            Some(active) if active.offer.client_id != client_id => Err(StartError::Busy),
+            _ => Ok(()),
+        }
+    }
+
     /// Returns the id of a prompt this one replaces.
     pub(super) fn start(
         &mut self,
-        client_id: &str,
-        client_name: &str,
+        offer: Offer,
         now: Duration,
-    ) -> Result<(&Active, Option<String>), StartError> {
-        self.expire(now);
-        self.unlocked(now)?;
+    ) -> Result<Option<String>, StartError> {
+        self.free(&offer.client_id, now)?;
         self.locked_until = None;
         let mut replaced = None;
         if let Some(active) = &self.active {
-            if active.client_id != client_id {
-                return Err(StartError::Busy);
-            }
             // The same phone asks again: a new code, but it still counts, or
             // asking again would give any number of guesses.
-            replaced = Some(active.id.clone());
+            replaced = Some(active.offer.id.clone());
             self.unconfirmed(now);
             self.unlocked(now)?;
         }
-        let active = self.active.insert(Active {
-            id: uuid::Uuid::new_v4().to_string(),
-            client_id: client_id.to_owned(),
-            client_name: client_name.to_owned(),
-            code: random_code(),
+        self.active = Some(Active {
+            offer,
             attempts_left: ATTEMPTS,
             expires: now + LIFETIME,
         });
-        Ok((active, replaced))
+        Ok(replaced)
     }
 
-    pub(super) fn confirm(
+    /// KE2 for this KE1, and how many attempts are left.
+    pub(super) fn login(
         &mut self,
         id: &str,
-        code: &str,
+        ke1: &[u8],
         now: Duration,
-    ) -> Result<Active, ConfirmError> {
-        self.expire(now);
-        let active = self
-            .active
-            .as_mut()
-            .filter(|active| active.id == id)
-            .ok_or(ConfirmError::Expired)?;
-        if same_secret(active.code.as_bytes(), code.trim().as_bytes()) {
-            self.unconfirmed = 0;
-            self.locks = 0;
-            return self.active.take().ok_or(ConfirmError::Expired);
-        }
-        active.attempts_left -= 1;
-        let attempts_left = active.attempts_left;
-        if attempts_left == 0 {
+    ) -> Result<([u8; KE2_LEN], u32), StepError> {
+        let active = self.active(id, now)?;
+        // Before the reply, which already tells the phone whether its code is
+        // right: one that then says nothing has made its guess all the same.
+        let Some(attempts_left) = active.attempts_left.checked_sub(1) else {
+            self.unconfirmed(now);
+            return Err(StepError::Expired);
+        };
+        active.attempts_left = attempts_left;
+        let reply = active.offer.player.respond(ke1);
+        if reply.is_err() && attempts_left == 0 {
             self.unconfirmed(now);
         }
-        Err(ConfirmError::WrongCode { attempts_left })
+        reply
+            .map(|ke2| (ke2, attempts_left))
+            .map_err(|_| StepError::Malformed { attempts_left })
+    }
+
+    /// Takes the KE3 that answers the last KE2.
+    pub(super) fn finish(
+        &mut self,
+        id: &str,
+        ke3: &[u8],
+        now: Duration,
+    ) -> Result<Paired, StepError> {
+        let active = self.active(id, now)?;
+        let attempts_left = active.attempts_left;
+        match active.offer.player.finish(ke3) {
+            Ok(key) => {
+                self.unconfirmed = 0;
+                self.locks = 0;
+                let offer = self.active.take().ok_or(StepError::Expired)?.offer;
+                Ok(Paired {
+                    client_id: offer.client_id,
+                    client_name: offer.client_name,
+                    key,
+                })
+            }
+            Err(error) => {
+                // The last KE2 is spent, and there will be no other.
+                if attempts_left == 0 {
+                    self.unconfirmed(now);
+                }
+                Err(match error {
+                    PairingError::BadInput => StepError::Malformed { attempts_left },
+                    _ => StepError::WrongCode { attempts_left },
+                })
+            }
+        }
+    }
+
+    fn active(&mut self, id: &str, now: Duration) -> Result<&mut Active, StepError> {
+        self.expire(now);
+        self.active
+            .as_mut()
+            .filter(|active| active.offer.id == id)
+            .ok_or(StepError::Expired)
     }
 
     /// The user closed the prompt on the player, or gave up on the phone.
     pub(super) fn cancel(&mut self, id: &str, now: Duration) -> bool {
-        let matches = self.active.as_ref().is_some_and(|active| active.id == id);
+        let matches = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.offer.id == id);
         if matches {
             self.unconfirmed(now);
         }
@@ -114,7 +177,7 @@ impl Pairing {
     }
 
     pub(super) fn clear(&mut self) -> Option<String> {
-        self.active.take().map(|active| active.id)
+        self.active.take().map(|active| active.offer.id)
     }
 
     fn unlocked(&self, now: Duration) -> Result<(), StartError> {
@@ -163,61 +226,119 @@ pub(super) fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
-fn random_code() -> String {
-    const CODES: u32 = 1_000_000;
-    loop {
-        let value = u32::from_le_bytes(random_bytes());
-        // Drop the uneven tail, so that every code is equally likely.
-        if value < u32::MAX - u32::MAX % CODES {
-            return format!("{:06}", value % CODES);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use okp_pairing::{Exchange, Fingerprint, PairingCode, PhoneLogin};
 
     const fn at(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
+    }
+
+    fn exchange(client: &str) -> Exchange<'_> {
+        Exchange {
+            client_id: client,
+            player_id: "player",
+            certificate: Fingerprint::of_certificate(b"certificate"),
+            request: b"request",
+            response: b"response",
+        }
     }
 
     fn start(
         pairing: &mut Pairing,
         client: &str,
         now: u64,
-    ) -> Result<(String, String), StartError> {
-        pairing
-            .start(client, "Phone", at(now))
-            .map(|(active, _)| (active.id.clone(), active.code.clone()))
+    ) -> Result<(String, PairingCode), StartError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let code = PairingCode::generate();
+        let offer = Offer {
+            id: id.clone(),
+            client_id: client.to_owned(),
+            client_name: "Phone".to_owned(),
+            player: PlayerPairing::start(&code, &id, &exchange(client)).unwrap(),
+        };
+        pairing.start(offer, at(now)).map(|_| (id, code))
     }
 
-    #[test]
-    fn codes_have_six_digits_and_differ() {
-        let codes: std::collections::HashSet<_> = (0..64).map(|_| random_code()).collect();
-        assert!(codes.len() > 32);
-        assert!(
-            codes
-                .iter()
-                .all(|code| code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()))
-        );
+    /// Both steps of a phone whose user typed this code.
+    fn pair(
+        pairing: &mut Pairing,
+        client: &str,
+        (id, code): &(String, PairingCode),
+        now: u64,
+    ) -> Result<Paired, StepError> {
+        let (login, ke1) = PhoneLogin::start(code, &exchange(client)).unwrap();
+        let (ke2, _) = pairing.login(id, &ke1, at(now))?;
+        let phone = login.finish(&ke2).unwrap();
+        let paired = pairing.finish(id, &phone.ke3, at(now))?;
+        assert_eq!(paired.key.as_bytes(), phone.key.as_bytes());
+        Ok(paired)
     }
 
     #[test]
     fn a_code_works_once_and_only_until_it_expires() {
         let mut pairing = Pairing::default();
+        let first = start(&mut pairing, "a", 0).unwrap();
+        assert_eq!(start(&mut pairing, "b", 59).err(), Some(StartError::Busy));
+        assert_eq!(pair(&mut pairing, "a", &first, 59).unwrap().client_id, "a");
+        let again = pair(&mut pairing, "a", &first, 59);
+        assert_eq!(again.err(), Some(StepError::Expired));
+        let second = start(&mut pairing, "a", 100).unwrap();
+        let late = pair(&mut pairing, "a", &second, 160);
+        assert_eq!(late.err(), Some(StepError::Expired));
+    }
+
+    #[test]
+    fn five_logins_use_the_code_up_without_a_single_last_message() {
+        let mut pairing = Pairing::default();
         let (id, code) = start(&mut pairing, "a", 0).unwrap();
-        assert_eq!(start(&mut pairing, "b", 59), Err(StartError::Busy));
-        assert_eq!(pairing.confirm(&id, &code, at(59)).unwrap().client_id, "a");
-        assert!(matches!(
-            pairing.confirm(&id, &code, at(59)),
-            Err(ConfirmError::Expired)
-        ));
-        let (id, code) = start(&mut pairing, "a", 100).unwrap();
-        assert!(matches!(
-            pairing.confirm(&id, &code, at(160)),
-            Err(ConfirmError::Expired)
-        ));
+        for left in (0..5).rev() {
+            let (_, ke1) = PhoneLogin::start(&code, &exchange("a")).unwrap();
+            assert_eq!(pairing.login(&id, &ke1, at(1)).unwrap().1, left);
+            // Nobody else begins while the last reply can still be answered.
+            assert_eq!(start(&mut pairing, "b", 1).err(), Some(StartError::Busy));
+        }
+        let sixth = pair(&mut pairing, "a", &(id, code), 1);
+        assert_eq!(sixth.err(), Some(StepError::Expired));
+        // It is over, and it counts.
+        start(&mut pairing, "b", 1).unwrap();
+        assert_eq!(pairing.unconfirmed, 1);
+    }
+
+    #[test]
+    fn the_fifth_login_can_still_be_finished_but_only_once() {
+        for right in [true, false] {
+            let mut pairing = Pairing::default();
+            let (id, code) = start(&mut pairing, "a", 0).unwrap();
+            for _ in 0..4 {
+                let left = pairing.attempts_left();
+                assert_eq!(
+                    pairing.login(&id, b"no KE1", at(1)).err(),
+                    Some(StepError::Malformed {
+                        attempts_left: left - 1
+                    })
+                );
+            }
+            if right {
+                assert!(pair(&mut pairing, "a", &(id, code), 1).is_ok());
+            } else {
+                let (_, ke1) = PhoneLogin::start(&code, &exchange("a")).unwrap();
+                assert_eq!(pairing.login(&id, &ke1, at(1)).unwrap().1, 0);
+                assert_eq!(
+                    pairing.finish(&id, &[1; 64], at(1)).err(),
+                    Some(StepError::WrongCode { attempts_left: 0 })
+                );
+            }
+            assert!(pairing.active.is_none());
+        }
+        // Five that are not even messages end it as well.
+        let mut pairing = Pairing::default();
+        let (id, _) = start(&mut pairing, "a", 0).unwrap();
+        for _ in 0..5 {
+            assert!(pairing.login(&id, b"", at(1)).is_err());
+        }
+        assert!(pairing.active.is_none());
     }
 
     #[test]
@@ -229,12 +350,12 @@ mod tests {
         assert!(pairing.cancel(&id, at(61)));
         start(&mut pairing, "a", 62).unwrap();
         assert_eq!(
-            start(&mut pairing, "a", 70),
-            Err(StartError::Locked { retry_after: 60 })
+            start(&mut pairing, "a", 70).err(),
+            Some(StartError::Locked { retry_after: 60 })
         );
         assert_eq!(
-            start(&mut pairing, "b", 129),
-            Err(StartError::Locked { retry_after: 1 })
+            start(&mut pairing, "b", 129).err(),
+            Some(StartError::Locked { retry_after: 1 })
         );
         start(&mut pairing, "b", 130).unwrap();
     }
@@ -258,8 +379,8 @@ mod tests {
             assert_eq!(lock(&mut pairing).0, expected);
         }
         let (_, open) = lock(&mut pairing);
-        let (id, code) = start(&mut pairing, "a", open).unwrap();
-        pairing.confirm(&id, &code, at(open)).unwrap();
+        let code = start(&mut pairing, "a", open).unwrap();
+        pair(&mut pairing, "a", &code, open).unwrap();
         assert_eq!(lock(&mut pairing).0, 60);
     }
 
@@ -268,10 +389,18 @@ mod tests {
         let mut pairing = Pairing::default();
         start(&mut pairing, "a", 0).unwrap();
         start(&mut pairing, "a", 60).unwrap();
-        let (id, code) = start(&mut pairing, "a", 120).unwrap();
-        pairing.confirm(&id, &code, at(121)).unwrap();
+        let code = start(&mut pairing, "a", 120).unwrap();
+        pair(&mut pairing, "a", &code, 121).unwrap();
         start(&mut pairing, "a", 122).unwrap();
         start(&mut pairing, "a", 182).unwrap();
         assert!(start(&mut pairing, "a", 242).is_ok());
+    }
+
+    impl Pairing {
+        fn attempts_left(&self) -> u32 {
+            self.active
+                .as_ref()
+                .map_or(0, |active| active.attempts_left)
+        }
     }
 }

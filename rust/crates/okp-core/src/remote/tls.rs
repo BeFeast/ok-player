@@ -4,6 +4,7 @@
 //! itself, and its names and dates mean nothing.
 use super::profile::save;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use okp_pairing::Fingerprint;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::server::NoServerSessionStorage;
@@ -26,8 +27,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Made once per profile. Whoever has the key is this player to every phone.
 pub(super) struct Identity {
-    /// SHA-256 of the certificate in DER, in lowercase hex.
-    pub(super) fingerprint: String,
+    /// Of the certificate that every TLS connection shows.
+    pub(super) fingerprint: Fingerprint,
     config: Arc<ServerConfig>,
 }
 
@@ -66,7 +67,7 @@ impl Identity {
     fn load(stored: &Stored) -> Option<Self> {
         let cert = URL_SAFE_NO_PAD.decode(&stored.cert).ok()?;
         let key = URL_SAFE_NO_PAD.decode(&stored.key).ok()?;
-        let fingerprint = crate::sha256sums::sha256_hex(&cert);
+        let fingerprint = Fingerprint::of_certificate(&cert);
         let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .ok()?

@@ -52,6 +52,8 @@ impl ApiError {
 
 pub(super) enum Reply {
     Json(u16, Value),
+    /// The same, already written: its exact bytes count for something.
+    Written(u16, Vec<u8>),
     Jpeg(Vec<u8>),
 }
 
@@ -254,18 +256,18 @@ pub(super) fn write_and_leave(stream: &mut TcpStream, error: &ApiError) {
 pub(super) fn render(reply: &Result<Reply, ApiError>) -> Vec<u8> {
     match reply {
         Ok(Reply::Json(status, value)) => json_message(*status, value),
+        Ok(Reply::Written(status, json)) => json_bytes(*status, json),
         Ok(Reply::Jpeg(bytes)) => message(200, "image/jpeg", "private, max-age=3600", bytes),
         Err(error) => error.render(),
     }
 }
 
 fn json_message(status: u16, value: &Value) -> Vec<u8> {
-    message(
-        status,
-        "application/json; charset=utf-8",
-        "no-store",
-        value.to_string().as_bytes(),
-    )
+    json_bytes(status, value.to_string().as_bytes())
+}
+
+fn json_bytes(status: u16, json: &[u8]) -> Vec<u8> {
+    message(status, "application/json; charset=utf-8", "no-store", json)
 }
 
 fn message(status: u16, kind: &str, cache: &str, body: &[u8]) -> Vec<u8> {

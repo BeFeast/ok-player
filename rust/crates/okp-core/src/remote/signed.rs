@@ -11,6 +11,7 @@ use super::http::{ApiError, Request};
 use super::pairing::same_secret;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
+use okp_pairing::{Fingerprint, SignedRequest, SigningKey};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -57,51 +58,56 @@ impl<'a> Signature<'a> {
         })
     }
 
-    /// `certificate` is the fingerprint of the player's own one. Only a request
-    /// that came over TLS has to name it.
+    /// `certificate` is the player's own one. Only a request that came over TLS
+    /// has to name it.
     pub(super) fn matches(
         &self,
-        key: &[u8],
+        key: &[u8; 32],
         player: &str,
-        certificate: &str,
+        certificate: Fingerprint,
         request: &Request,
     ) -> bool {
-        let expected = if request.secure {
-            self.version_2(key, player, certificate, request)
+        if request.secure {
+            self.version_2(player, certificate, request)
+                .verify(&SigningKey::from_bytes(key), self.mac)
         } else {
-            self.version_1(key, player, request)
-        };
-        let expected = URL_SAFE_NO_PAD.encode(expected);
-        same_secret(expected.as_bytes(), self.mac.as_bytes())
+            let expected = URL_SAFE_NO_PAD.encode(self.version_1(key, player, request));
+            same_secret(expected.as_bytes(), self.mac.as_bytes())
+        }
     }
 
-    fn version_1(&self, key: &[u8], player: &str, request: &Request) -> [u8; 32] {
-        let rest = self.rest(request);
-        hmac(key, format!("okplayer-1\n{player}\n{rest}").as_bytes())
-    }
-
-    fn version_2(
-        &self,
-        key: &[u8],
-        player: &str,
-        certificate: &str,
-        request: &Request,
-    ) -> [u8; 32] {
-        let rest = self.rest(request);
-        let text = format!("okplayer-2\n{player}\n{certificate}\n{rest}");
-        hmac(key, text.as_bytes())
-    }
-
-    fn rest(&self, request: &Request) -> String {
-        format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
+    fn version_1(&self, key: &[u8; 32], player: &str, request: &Request) -> [u8; 32] {
+        let text = format!(
+            "okplayer-1\n{player}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.session,
             self.at,
             self.nonce,
             request.method,
             request.target,
             crate::sha256sums::sha256_hex(&request.body),
-        )
+        );
+        hmac(key, text.as_bytes())
+    }
+
+    fn version_2<'b>(
+        &self,
+        player: &'b str,
+        certificate: Fingerprint,
+        request: &'b Request,
+    ) -> SignedRequest<'b>
+    where
+        'a: 'b,
+    {
+        SignedRequest {
+            player_id: player,
+            certificate,
+            session: self.session,
+            at: self.at,
+            nonce: self.nonce,
+            method: &request.method,
+            target: &request.target,
+            body: &request.body,
+        }
     }
 }
 

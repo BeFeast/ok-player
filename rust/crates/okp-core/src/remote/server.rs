@@ -120,7 +120,7 @@ impl Shared {
 
 /// Running from `start` until `close` or drop.
 pub struct RemoteServer {
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     listener: Option<JoinHandle<()>>,
 }
 
