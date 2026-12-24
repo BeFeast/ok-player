@@ -445,9 +445,9 @@ function Get-Luminance([System.Drawing.Color]$Color) {
 
 # The contrast of a label with what is behind it, as WCAG counts it: the most frequent colour in the button is the ground,
 # and the one farthest from it is the text, whose edges are blended.
-function Get-Contrast($Element) {
+function Get-Contrast($Element, [int]$Inset = 5) {
   $box = $Element.Current.BoundingRectangle
-  $area = [System.Drawing.Rectangle]::new([int]$box.X + 5, [int]$box.Y + 5, [int]$box.Width - 10, [int]$box.Height - 10)
+  $area = [System.Drawing.Rectangle]::new([int]$box.X + $Inset, [int]$box.Y + $Inset, [int]$box.Width - 2 * $Inset, [int]$box.Height - 2 * $Inset)
   $image = [System.Drawing.Bitmap]::new($area.Width, $area.Height)
   $graphics = [System.Drawing.Graphics]::FromImage($image)
   try {
@@ -949,6 +949,8 @@ Scenario 'history-trash' {
     Find 'Moved to Trash and removed from history' 'Text' | Out-Null
     Save-Picture 'after Move to Trash'
     Wait-Gone "More, $name" 'Button'
+    $focus = Get-Focus
+    Write-Line "  the focus is on '$($focus ? $focus.Current.Name : 'nothing')' afterwards"
     Assert (-not (Test-Path $film)) 'The film is still in its folder.'
     Assert (Test-Path $beside) 'The subtitles beside it are gone.'
     Wait-For 'the entry to leave history.json' { -not (Read-History).ContainsKey($film) } 5 | Out-Null
@@ -1293,6 +1295,18 @@ function Test-Segments([string]$Where, [IntPtr]$Window) {
       }
       Assert (-not $weak) "Below 4.5: $($weak -join '; ')."
     }
+  }
+  Step "${Where}: the actions and keys of Shortcuts can be read" {
+    Select-Page 'Shortcuts' $Window
+    Start-Sleep -Milliseconds 400
+    Save-Picture "$Where, Shortcuts" $Window
+    $weak = foreach ($name in 'Play / Pause', 'Space', 'Seek Back', 'Left') {
+      $look = Get-Contrast (Find $name 'Text' $Window) 0
+      $text = '{0} {1:n1} ({2} on {3})' -f $name, $look.Ratio, $look.Text.Name.Substring(2), $look.Ground.Name.Substring(2)
+      Write-Line "  $Where, Shortcuts: $text"
+      if ($look.Ratio -lt 4.5) { $text }
+    }
+    Assert (-not $weak) "Below 4.5: $($weak -join '; ')."
   }
 }
 
