@@ -145,19 +145,23 @@ public class PlaylistTests
     [Fact]
     public void Shuffle_VisitsEveryFileOnce_StartingFromCurrent()
     {
-        var p = new Playlist(Folder, @"C:\v\ep2.mkv") { Repeat = RepeatMode.All, Shuffle = true };
+        var p = new Playlist(["1", "2", "3", "4", "5", "6"], "4", new System.Random(3)) { Shuffle = true };
         var seen = new List<string> { p.Current! };
-        for (int i = 0; i < Folder.Length - 1; i++) { p.Next(); seen.Add(p.Current!); }
-        Assert.Equal(@"C:\v\ep2.mkv", seen[0]);                       // the playing file stays first
-        Assert.Equal(Folder.Length, new HashSet<string>(seen).Count); // a full permutation, no repeats
+        while (p.Next() is { } next) seen.Add(next); // Repeat.Off: only what comes after the playing file
+        Assert.Equal("4", seen[0]);                      // the playing file stays first
+        Assert.Equal(p.Items, seen.Order());             // a full permutation, no repeats
+        Assert.NotEqual(["4", "1", "2", "3", "5", "6"], seen); // and not the order of the list
     }
 
     [Fact]
     public void ShuffleOff_RestoresNaturalOrder()
     {
-        var p = new Playlist(Folder, @"C:\v\ep1.mkv") { Shuffle = true };
+        var p = new Playlist(["1", "2", "3", "4", "5", "6"], "1", new System.Random(3)) { Shuffle = true };
+        Assert.NotEqual("2", p.PeekNext);
         p.Shuffle = false;
-        Assert.Equal(@"C:\v\ep2.mkv", p.PeekNext); // back to natural ep1 → ep2 → ep10
+        var after = new List<string>();
+        while (p.Next() is { } next) after.Add(next);
+        Assert.Equal(["2", "3", "4", "5", "6"], after);
     }
 
     [Fact]
