@@ -1405,6 +1405,15 @@ Scenario 'shortcuts' {
       $on = @(Find-All '' 'Button' $settings | Where-Object { $_.Current.IsEnabled -and $_.Current.Name -match '^(O|M|Space|Add|Reset|Reset all)$' })
       Assert (-not $on) "These buttons can be pressed: $(($on | ForEach-Object { $_.Current.Name }) -join ', ')."
     }
+    Step 'every page says that changes are not saved yet' {
+      foreach ($page in 'Appearance', 'Playback', 'Subtitles', 'Video', 'Audio', 'Integration', 'Advanced', 'About') {
+        Select-Page $page $settings
+        Find "Your settings can't be read right now and are kept as they are. Changes*" 'Text' $settings -Seconds 3 | Out-Null
+        Find 'Try again' 'Button' $settings -Seconds 3 | Out-Null
+        if ($page -in 'Playback', 'About') { Save-Picture "$page while the settings are in use" $settings }
+      }
+      Select-Page 'Shortcuts' $settings
+    }
     Step 'Try again changes nothing while the file is still in use' {
       Press (Find 'Try again' 'Button' $settings)
       Start-Sleep -Seconds 1
@@ -1420,6 +1429,36 @@ Scenario 'shortcuts' {
     foreach ($key in 'F7', 'F8') { Find $key '' $settings | Out-Null }
     $kept = (Get-Content $file -Raw | ConvertFrom-Json).advanced.keybindings
     Assert ($kept -match 'open-file=F7' -and $kept -match 'mute=F8') "The file has '$kept'."
+  }
+
+  # The same on a page with switches: what the viewer changed meanwhile stays, the others show what is in the file.
+  $toggle = [System.Windows.Automation.TogglePattern]::Pattern
+  New-Profile
+  $saved = Get-Content $file -Raw | ConvertFrom-Json -AsHashtable
+  $saved.playback = @{ hide_controls_when_paused = $false; resume = $true }
+  $saved | ConvertTo-Json -Depth 5 | Set-Content $file
+  $held = [IO.File]::Open($file, 'Open', 'Read', 'None')
+  try {
+    Start-Player
+    Press (Find 'Settings' 'Button')
+    $settings = Wait-Window 'Settings*'
+    Select-Page 'Playback' $settings
+    Step 'Playback has the defaults while the settings are in use' {
+      Assert ((Find-Id 'HidePausedToggle' $settings).GetCurrentPattern($toggle).Current.ToggleState -eq 'On') 'It knows what is in the file.'
+      (Find-Id 'ResumeToggle' $settings).GetCurrentPattern($toggle).Toggle()
+      Start-Sleep -Seconds 1
+      Find 'Try again' 'Button' $settings | Out-Null
+    }
+  } finally { $held.Dispose() }
+  Step 'Try again on Playback shows the settings of the viewer' {
+    Press (Find 'Try again' 'Button' $settings)
+    Wait-For 'the line to go' { -not (Test-Shown 'Your settings can*' 'Text' $settings) } 5 | Out-Null
+    Save-Picture 'Playback after Try again' $settings
+    Assert (-not (Test-Shown 'Try again' 'Button' $settings)) 'The button is still there.'
+    Assert ((Find-Id 'HidePausedToggle' $settings).GetCurrentPattern($toggle).Current.ToggleState -eq 'Off') 'The page still has the default.'
+    Assert ((Find-Id 'ResumeToggle' $settings).GetCurrentPattern($toggle).Current.ToggleState -eq 'Off') 'The change is lost.'
+    $now = (Get-Content $file -Raw | ConvertFrom-Json).playback
+    Assert (-not $now.hide_controls_when_paused -and -not $now.resume) 'The file does not have both.'
   }
 }
 
@@ -3407,6 +3446,18 @@ Scenario 'newer-settings' {
         $said = @(Find-All '*settings*' 'Text' $Settings | ForEach-Object { $_.Current.Name })
         Write-Line "  '$($said -join ' / ')'"
         Assert (-not ($said -like '*file is in use*')) 'It says that the file is in use, and offers to try again.'
+        Find "Your settings are from a newer OK Player, so your shortcuts can't be shown or changed here. They are kept." 'Text' $Settings -Seconds 3 | Out-Null
+        Assert (-not (Test-Shown 'Try again' 'Button' $Settings)) 'It offers to try again.'
+      }
+      Step "${where}: every other page says that changes are not saved" {
+        foreach ($page in 'Appearance', 'Playback', 'Subtitles', 'Video', 'Audio', 'Integration', 'Advanced', 'About') {
+          Select-Page $page $Settings
+          $line = 'Your settings are from a newer OK Player and are kept as they are. Changes to them last until the player closes and are not saved.'
+          $box = Get-Box $line 'Text' $Settings; $frame = [Desk]::FrameOf($Settings)
+          Save-Picture "$where, $page" $Settings
+          Assert ($box.Top -ge $frame.Top + 42 -and $box.Bottom -le $frame.Bottom -and $box.Right -le $frame.Right - 16) "On $page it is cut off."
+          Assert (-not (Test-Shown 'Try again' 'Button' $Settings)) "$page offers to try again."
+        }
       }
       Stop-Player
       Step "${where}: the file is the same after the player has closed" { Assert ((Get-FileHash $file).Hash -eq $before.Hash) 'The file has changed.' }
