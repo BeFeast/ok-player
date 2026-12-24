@@ -57,7 +57,6 @@ class Film(tv.Server):
         folder.mkdir()
         self.mislabelled = mislabelled
         self.broken = False
-        self.asked = []  # True for each copy the TV asked for.
         super().__init__(ffmpeg, folder, "hevc", 0)
 
     def make(self):
@@ -76,7 +75,6 @@ class Film(tv.Server):
         ]
 
     def master(self, query, raw):
-        self.asked.append(self.copies(query))
         text = super().master(query, raw).replace("hvc1.2.4.L120.B0", "hvc1.1.6.L63.B0").replace("1920x1080", "640x360")
         if self.mislabelled:
             return text.replace("mp4a.40.2", "ac-3") if self.copies(query) else text
@@ -347,7 +345,7 @@ def with_a_copy_that_fails(phone, emulator, server, film):
     plays(phone, "a copy whose sound this TV cannot play is replaced at the same place", film, "resume", 29)
     phone.command("pause")
     # Media3 may already give up on the playlist, before the server has copied anything.
-    check((server.film.asked, server.film.encodes) == ([True, False], 1),
+    check((server.film.asked, server.film.encodes) == (["h264,hevc", "h264"], 1),
           f"by one encoded film ({server.film.asked}, {server.film.encodes})")
     check(phone.ask("/v1/state")[1]["position"] < 60, "and not from another place")
     emulator.step("seeTheVideo", name="5-encoded-instead").done()
