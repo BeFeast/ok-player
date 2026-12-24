@@ -41,6 +41,7 @@ fn half_downloaded(root: &Path, video_bytes: usize) -> (ReplayCacheStaging, Part
     let rules = PartialCopyRules {
         reader_blocks_rename: false,
         min_lead_seconds: 1.0,
+        ..PartialCopyRules::for_this_platform()
     };
     let copy = staging
         .partial_copy(3.5, &rules)

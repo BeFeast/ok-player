@@ -203,6 +203,25 @@ pub(crate) struct CachedReplayProbe {
     pub(crate) access: Vec<String>,
 }
 
+impl CachedReplayProbe {
+    /// The duration the page gave for its video, in seconds.
+    pub(crate) fn duration(&self) -> Option<f64> {
+        self.probe.duration
+    }
+
+    /// The probe of a page that says its video is this long.
+    #[cfg(test)]
+    pub(crate) fn of_duration(duration: Option<f64>) -> Self {
+        Self {
+            probe: ProbeResult {
+                duration,
+                ..ProbeResult::default()
+            },
+            access: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct DownloadPrintMeta {
     video_id: Option<String>,
@@ -3880,11 +3899,20 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","wav"]\t["avc1","none"]\t["none","pcm_
         let root = TempDir::new().expect("temp root");
         let mut download = request(root.path(), DownloadContainer::Preserve, 1024);
         assert_eq!(download_format(&download), "bestvideo+bestaudio/best");
-        download.format_selector = Some("137+140/best".into());
-        assert_eq!(download_format(&download), "137+140/best");
+        download.format_selector = Some("bestvideo[height<=1080]+bestaudio/best".into());
+        assert_eq!(
+            download_format(&download),
+            "bestvideo[height<=1080]+bestaudio/best"
+        );
 
         download.purpose = DownloadPurpose::ReplayCache;
-        assert_eq!(download_format(&download), "140+137/best");
+        assert_eq!(
+            download_format(&download),
+            "bestaudio+bestvideo[height<=1080]/best"
+        );
+        // Format ids say nothing of what they hold: their order is kept.
+        download.format_selector = Some("137+140/best".into());
+        assert_eq!(download_format(&download), "137+140/best");
         download.format_selector = None;
         assert_eq!(download_format(&download), "bestaudio+bestvideo/best");
     }

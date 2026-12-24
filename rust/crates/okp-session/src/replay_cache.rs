@@ -26,11 +26,11 @@ use okp_core::media_download::{
 };
 use okp_core::playlist::PlaylistItem;
 use okp_core::replay_cache::{
-    AcquiredReplay, MAX_REPLAY_CACHE_CAPACITY_BYTES, MIN_REPLAY_CACHE_CAPACITY_BYTES, PartialCopy,
-    PartialCopyRules, PinnedReplayCandidate, QuarantineVersion, ReplayCache, ReplayCacheClear,
-    ReplayCacheLimitOption, ReplayCacheStaging, ReplayCacheStats, ReplayIntegrityVerdict,
-    VerifiedReplay, format_byte_size, replay_cache_limit_options, replay_source_key,
-    verify_pinned_candidate,
+    AcquiredReplay, MAX_REPLAY_CACHE_CAPACITY_BYTES, MIN_REPLAY_CACHE_CAPACITY_BYTES,
+    PARTIAL_COPY_CONTINUE_LEAD_SECONDS, PartialCopy, PartialCopyRules, PinnedReplayCandidate,
+    QuarantineVersion, ReplayCache, ReplayCacheClear, ReplayCacheLimitOption, ReplayCacheStaging,
+    ReplayCacheStats, ReplayIntegrityVerdict, VerifiedReplay, format_byte_size,
+    replay_cache_limit_options, replay_source_key, verify_pinned_candidate,
 };
 use okp_core::replay_handoff::{
     CachedMediaMetadata, PlaybackDemand, ReplayDownloadScheduler, ScheduleAction,
@@ -2110,23 +2110,30 @@ pub struct PartialReplay {
 ///
 /// `yt-dlp` downloads the tracks of a pair in the order they are named. The audio is a
 /// hundredth of the download; named first it is whole on disk within seconds, and a
-/// partial copy needs it whole. A selection this cannot read safely is returned as it is.
+/// partial copy needs it whole. Every other selection is returned as it is.
 #[must_use]
 pub fn audio_first_format(selector: &str) -> String {
     if selector.contains(['(', ')']) {
         return selector.to_owned();
     }
-    let audio = |part: &str| {
-        ["bestaudio", "worstaudio", "ba", "wa"].iter().any(|name| {
+    // Only a pair that is plainly one video-only and one audio-only selection. A name
+    // with `*` may carry sound, `best` does, and a format id says nothing: with the
+    // audio first `yt-dlp` would drop such a format and keep the sound alone.
+    let one_of = |part: &str, names: &[&str]| {
+        names.iter().any(|name| {
             part.strip_prefix(*name)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['[', '.', '*']))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['[', '.']))
         })
     };
+    let video = |part: &str| one_of(part, &["bestvideo", "worstvideo", "bv", "wv"]);
+    let audio = |part: &str| one_of(part, &["bestaudio", "worstaudio", "ba", "wa"]);
     split_outside_filters(selector, '/')
         .into_iter()
         .map(
             |alternative| match split_outside_filters(alternative, '+').as_slice() {
-                [first, second] if !audio(first.trim()) => format!("{second}+{first}"),
+                [first, second] if video(first.trim()) && audio(second.trim()) => {
+                    format!("{second}+{first}")
+                }
                 _ => alternative.to_owned(),
             },
         )
@@ -2178,7 +2185,30 @@ impl SessionReplayCache {
         )
     }
 
-    /// [`Self::open_partial_replay`] under the rules of another platform.
+    /// [`Self::open_partial_replay`] for the open that continues a partial copy at its
+    /// boundary. That open is a reload the viewer sees, so it takes the disk only for a
+    /// long stretch, or for the whole video; anything less continues from the network.
+    #[must_use]
+    pub fn continue_partial_replay(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+        start_seconds: f64,
+    ) -> Option<PartialReplay> {
+        self.open_partial_replay_with(
+            source_url,
+            format_selector,
+            start_seconds,
+            &PartialCopyRules {
+                min_lead_seconds: PARTIAL_COPY_CONTINUE_LEAD_SECONDS,
+                lead_spans_two_fragments: true,
+                ..PartialCopyRules::for_this_platform()
+            },
+        )
+    }
+
+    /// [`Self::open_partial_replay`] under other rules. The duration the page gave for
+    /// the video is added to them when the download knows it.
     #[must_use]
     pub fn open_partial_replay_with(
         &self,
@@ -2190,8 +2220,12 @@ impl SessionReplayCache {
         if self.private_session || !self.enabled || self.is_rejected(source_url, format_selector) {
             return None;
         }
-        let staging = self.downloading_staging(source_url, format_selector)?;
-        let copy = staging.partial_copy(start_seconds, rules).ok()?;
+        let (staging, page_duration) = self.downloading_staging(source_url, format_selector)?;
+        let rules = PartialCopyRules {
+            page_duration_seconds: rules.page_duration_seconds.or(page_duration),
+            ..*rules
+        };
+        let copy = staging.partial_copy(start_seconds, &rules).ok()?;
         Some(PartialReplay {
             source_url: source_url.to_owned(),
             format_selector: format_selector.map(str::to_owned),
@@ -2201,13 +2235,21 @@ impl SessionReplayCache {
         })
     }
 
+    /// Whether the running download was told to make way for playback.
+    #[cfg(test)]
+    pub(crate) fn test_download_yielded(&self) -> Option<bool> {
+        self.active
+            .as_ref()
+            .map(|active| active.yielded || active.control.is_cancelled())
+    }
+
     /// The staging directory of the download of this page and selection, running or
-    /// set aside for playback.
+    /// set aside for playback, and the duration its probe of the page gave.
     fn downloading_staging(
         &self,
         source_url: &str,
         format_selector: Option<&str>,
-    ) -> Option<&ReplayCacheStaging> {
+    ) -> Option<(&ReplayCacheStaging, Option<f64>)> {
         let source_key = replay_source_key(source_url);
         if let Some(active) = self.active.as_ref()
             && !active.disarmed
@@ -2215,7 +2257,13 @@ impl SessionReplayCache {
             && active.source_key == source_key
             && active.format_selector.as_deref() == format_selector
         {
-            return Some(&active.staging);
+            let duration = active
+                .probe_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .and_then(CachedReplayProbe::duration);
+            return Some((&active.staging, duration));
         }
         self.resumable
             .as_ref()
@@ -2223,7 +2271,13 @@ impl SessionReplayCache {
                 resumable.source_key == source_key
                     && resumable.format_selector.as_deref() == format_selector
             })
-            .map(|resumable| &resumable.staging)
+            .map(|resumable| {
+                let duration = resumable
+                    .cached_probe
+                    .as_ref()
+                    .and_then(CachedReplayProbe::duration);
+                (&resumable.staging, duration)
+            })
     }
 }
 
@@ -2294,6 +2348,11 @@ pub(crate) mod partial_fixtures {
     /// A fragmented video of four fragments, 1000 bytes and five seconds each, and the
     /// offset of its first fragment.
     pub(crate) fn fragmented_video() -> (Vec<u8>, usize) {
+        fragmented_video_of(4)
+    }
+
+    /// The same with this many fragments.
+    pub(crate) fn fragmented_video_of(fragments: u16) -> (Vec<u8>, usize) {
         let mut handler = vec![0; 8];
         handler.extend_from_slice(b"vide");
         handler.extend_from_slice(&[0; 13]);
@@ -2305,8 +2364,8 @@ pub(crate) mod partial_fixtures {
         index.extend_from_slice(&1_u32.to_be_bytes());
         index.extend_from_slice(&1000_u32.to_be_bytes());
         index.extend_from_slice(&[0; 10]);
-        index.extend_from_slice(&4_u16.to_be_bytes());
-        for _ in 0..4 {
+        index.extend_from_slice(&fragments.to_be_bytes());
+        for _ in 0..fragments {
             index.extend_from_slice(&1000_u32.to_be_bytes());
             index.extend_from_slice(&5000_u32.to_be_bytes());
             index.extend_from_slice(&0x9000_0000_u32.to_be_bytes());
@@ -2315,16 +2374,22 @@ pub(crate) mod partial_fixtures {
         file.extend_from_slice(&movie);
         file.extend_from_slice(&iso_box(b"sidx", &index));
         let first_fragment = file.len();
-        file.extend(std::iter::repeat_n(0xAB, 4000));
+        file.extend(std::iter::repeat_n(0xAB, 1000 * usize::from(fragments)));
         (file, first_fragment)
     }
 }
 
 #[cfg(test)]
 impl SessionReplayCache {
-    /// A download of `url` in progress, as the cache holds it. The stand-in downloader
-    /// is the test, which writes into the returned staging directory.
-    pub(crate) fn begin_test_download(&mut self, url: &str, selector: Option<&str>) -> PathBuf {
+    /// A download of `url` in progress, as the cache holds it, of a page that gave
+    /// `duration` for its video. The stand-in downloader is the test, which writes
+    /// into the returned staging directory.
+    pub(crate) fn begin_test_download(
+        &mut self,
+        url: &str,
+        selector: Option<&str>,
+        duration: Option<f64>,
+    ) -> PathBuf {
         let staging = self
             .open_cache()
             .expect("cache opens")
@@ -2339,7 +2404,7 @@ impl SessionReplayCache {
             format_selector: selector.map(str::to_owned),
             staging,
             control: Arc::new(DownloadControl::default()),
-            probe_slot: Arc::new(Mutex::new(None)),
+            probe_slot: Arc::new(Mutex::new(Some(CachedReplayProbe::of_duration(duration)))),
             worker: None,
             yielded: false,
             disarmed: false,
@@ -3284,13 +3349,14 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
     use super::partial_fixtures::fragmented_video;
 
     fn downloading(cache: &mut SessionReplayCache, url: &str, selector: Option<&str>) -> PathBuf {
-        cache.begin_test_download(url, selector)
+        cache.begin_test_download(url, selector, Some(20.0))
     }
 
     fn unix_rules() -> PartialCopyRules {
         PartialCopyRules {
             reader_blocks_rename: false,
             min_lead_seconds: 2.0,
+            ..PartialCopyRules::for_this_platform()
         }
     }
 
@@ -3366,7 +3432,7 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
             source_generation: active.source_generation,
             format_selector: active.format_selector,
             staging: active.staging,
-            cached_probe: None,
+            cached_probe: Some(CachedReplayProbe::of_duration(Some(20.0))),
         });
         assert_eq!(
             cache.open_partial_replay_with(reopened, selector, 0.0, &unix_rules()),
@@ -3473,7 +3539,15 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
                 "bestvideo[height<=2160][vcodec^=av01]+bestaudio[acodec=opus]/best[height<=2160]",
                 "bestaudio[acodec=opus]+bestvideo[height<=2160][vcodec^=av01]/best[height<=2160]",
             ),
-            ("401+251", "251+401"),
+            // A pair whose first part may carry sound, or says nothing of what it is:
+            // with the audio first the download would keep the sound alone.
+            ("bestvideo*+bestaudio/best", "bestvideo*+bestaudio/best"),
+            ("bv*+ba/b", "bv*+ba/b"),
+            ("best+bestaudio", "best+bestaudio"),
+            ("401+251", "401+251"),
+            ("bestvideo+251", "bestvideo+251"),
+            ("bestvideo+bestaudio*", "bestvideo+bestaudio*"),
+            ("wv.2+wa[abr<64]", "wa[abr<64]+wv.2"),
             // A filter may hold the separators.
             (
                 "bv[format_note!*=a/b+c]+ba/b",
