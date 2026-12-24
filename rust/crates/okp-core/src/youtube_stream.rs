@@ -4545,6 +4545,16 @@ mod tests {
         Ok(pos)
     }
 
+    /// The stream gives nothing. That is known at once or, when the server answers later than
+    /// `open` waits, at the first read.
+    fn is_refused(uri: &str) -> bool {
+        YoutubeStream::open(uri).is_none_or(|mut stream| {
+            stream
+                .read_into(&mut [0; 16])
+                .is_err_and(|error| error.to_string() == "HTTP 403")
+        })
+    }
+
     #[test]
     fn unbounded_server_and_socket_drop_recover_cleanly_while_403_fails_fast() {
         let payload = Arc::new(make_payload(512 * 1024));
@@ -4570,7 +4580,7 @@ mod tests {
 
         status.store(403, Ordering::Release);
         let uri_403 = register_handoff(test_spec(url, true, true));
-        assert!(YoutubeStream::open(&uri_403).is_none());
+        assert!(is_refused(&uri_403));
         stop.store(true, Ordering::Release);
     }
 
@@ -4617,11 +4627,16 @@ mod tests {
 
         let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let redir_addr = redir_listener.local_addr().unwrap();
+        let answer_after = Arc::new(AtomicUsize::new(0));
+        let answer_after_srv = Arc::clone(&answer_after);
         thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..8 {
                 let Ok((mut conn, _)) = redir_listener.accept() else {
                     break;
                 };
+                thread::sleep(Duration::from_millis(
+                    answer_after_srv.load(Ordering::Acquire) as u64,
+                ));
                 let mut r = BufReader::new(conn.try_clone().unwrap());
                 let mut line = String::new();
                 while r.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
@@ -4634,9 +4649,12 @@ mod tests {
                 );
             }
         });
-        let uri_bad =
-            register_handoff(test_spec(format!("http://{redir_addr}/v.mp4"), false, true));
-        assert!(YoutubeStream::open(&uri_bad).is_none());
+        for delay in [Duration::ZERO, OPEN_PREWARM_WAIT * 2] {
+            answer_after.store(delay.as_millis() as usize, Ordering::Release);
+            let uri_bad =
+                register_handoff(test_spec(format!("http://{redir_addr}/v.mp4"), false, true));
+            assert!(is_refused(&uri_bad), "answered after {delay:?}");
+        }
         let _ = target_addr;
         assert!(!hit_disallowed.load(Ordering::Acquire));
     }
