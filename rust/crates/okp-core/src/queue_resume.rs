@@ -1,5 +1,10 @@
 //! One normal quit, one subsequent launch. The caller owns private mode,
 //! resume preferences, explicit launch arguments and starting paused.
+//!
+//! A profile has one document for each [`Slot`], and a quit leaves one of them: it writes its
+//! own and then drops the others. An earlier version does not know every slot, and a crash can
+//! come between the two steps, so a launch may find more than one. The one that was written
+//! last is the queue ([`latest`]), and the launch drops the rest.
 use crate::jellyfin;
 use crate::media_lanes::MediaLane;
 use crate::parent_steps;
@@ -19,6 +24,7 @@ use uuid::Uuid;
 
 const STATE: &str = "queue-resume.json";
 const JELLYFIN_STATE: &str = "queue-resume-jellyfin.json";
+const YOUTUBE_STATE: &str = "queue-resume-youtube.json";
 const LOCAL_VERSION: u32 = 1;
 const MIXED_VERSION: u32 = 2;
 const NETWORK_VERSION: u32 = 3;
@@ -38,6 +44,15 @@ pub enum Slot {
     /// its own. Such a shell from before #1476 would take it from the shared
     /// document and then drop it, so it never sees this one.
     Jellyfin,
+    /// A queue that stops at a YouTube page (#1313). The page opens only when the viewer
+    /// presses Play, and until then the document stays. An earlier version would take it
+    /// from the shared document and drop it.
+    YouTube,
+}
+
+impl Slot {
+    /// In the order that wins when two documents have the same time.
+    const ALL: [Self; 3] = [Self::Shared, Self::Jellyfin, Self::YouTube];
 }
 
 /// The working order, including duplicates and Play Next insertions.
@@ -399,9 +414,10 @@ pub struct Video {
 
 impl Video {
     fn capture(url: &str) -> Option<Self> {
-        if url.len() > MAX_PATH_BYTES || !share_parameters_only(url) {
+        if url.len() > MAX_PATH_BYTES {
             return None;
         }
+        // Only the ID is kept, so nothing else of the address can reach the document.
         let page = YoutubeVideo::from_page(url, None, None)?;
         Some(Self {
             youtube_id: page.page_url.strip_prefix(WATCH)?.to_owned(),
@@ -411,40 +427,6 @@ impl Video {
     fn page(&self) -> String {
         format!("{WATCH}{}", self.youtube_id)
     }
-}
-
-// Discard ordinary share parameters. Unknown fields can change the
-// meaning of a request or carry a signature, so reject the whole row.
-fn share_parameters_only(url: &str) -> bool {
-    let (address, fragment) = url.split_once('#').unwrap_or((url, ""));
-    if !fragment.is_empty() {
-        let Some(time) = fragment.strip_prefix("t=") else {
-            return false;
-        };
-        if time.contains(',') || crate::url_start::parse_start_time(time).is_none() {
-            return false;
-        }
-    }
-    address.split_once('?').is_none_or(|(_, query)| {
-        query.split('&').all(|pair| {
-            let Some((key, value)) = pair.split_once('=') else {
-                return false;
-            };
-            if value.is_empty() {
-                return false;
-            }
-            match key {
-                "t" | "start" => {
-                    !value.contains(',') && crate::url_start::parse_start_time(value).is_some()
-                }
-                "index" => value.bytes().all(|b| b.is_ascii_digit()),
-                "v" | "list" | "si" | "feature" => value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-                _ => false,
-            }
-        })
-    })
 }
 
 /// The restored rows that still wait for authorization, with the reference
@@ -756,6 +738,29 @@ impl ResumeQueue {
         matches!(self.entries.get(self.index), Some(Entry::Jellyfin(_)))
     }
 
+    /// True when the current occurrence is a YouTube page. It opens when the viewer presses
+    /// Play: a launch asks YouTube for nothing.
+    pub fn current_is_youtube(&self) -> bool {
+        matches!(self.entries.get(self.index), Some(Entry::YouTube(_)))
+    }
+
+    /// True when the current occurrence is not to be opened at the launch. The shell shows the
+    /// queue and says what it waits for.
+    pub fn current_waits(&self) -> bool {
+        self.current_is_jellyfin() || self.current_is_youtube()
+    }
+
+    /// The document a shell with an engine of its own keeps this queue in.
+    pub fn slot(&self) -> Slot {
+        if self.current_is_jellyfin() {
+            Slot::Jellyfin
+        } else if self.current_is_youtube() {
+            Slot::YouTube
+        } else {
+            Slot::Shared
+        }
+    }
+
     /// True when any row requires profile-bound Jellyfin re-authorization.
     pub fn has_jellyfin(&self) -> bool {
         self.entries
@@ -818,10 +823,10 @@ impl ResumeQueue {
         Self::capture_rows(list, position)
     }
 
-    /// The queue around a Jellyfin title that did not open: it still waits for
-    /// its account or its server. `position` is where it starts then.
+    /// The queue around a title that did not open: a Jellyfin one still waits for its account
+    /// or its server, a YouTube page for Play. `position` is where it starts then.
     pub fn capture_waiting(list: &Playlist, position: f64) -> Option<Self> {
-        Self::capture_rows(list, position).filter(Self::current_is_jellyfin)
+        Self::capture_rows(list, position).filter(Self::current_waits)
     }
 
     fn capture_rows(list: &Playlist, position: f64) -> Option<Self> {
@@ -834,10 +839,7 @@ impl ResumeQueue {
             .iter()
             .map(Entry::capture)
             .collect::<Option<_>>()?;
-        // A YouTube page cannot be opened paused without resolving a URL.
-        if matches!(entries.get(index), None | Some(Entry::YouTube(_))) {
-            return None;
-        }
+        entries.get(index)?;
         Some(Self {
             index,
             position,
@@ -981,12 +983,13 @@ impl ResumeQueue {
 
     // Check the entire list before probing just the current occurrence (when
     // local). Earlier and future entries may live on disconnected volumes.
-    fn fingerprint(&self) -> io::Result<Option<Fingerprint>> {
+    fn fingerprint(&self, slot: Slot) -> io::Result<Option<Fingerprint>> {
         let current = self
             .entries
             .get(self.index)
             .ok_or(ErrorKind::InvalidInput)?;
-        if matches!(current, Entry::YouTube(_))
+        // Whoever reads another document would open the page, or drop it with the queue.
+        if (slot == Slot::YouTube) != self.current_is_youtube()
             || self.entries.len() > MAX_ENTRIES
             || (self.playback.is_none() && self.version() != LOCAL_VERSION)
             || self
@@ -1060,15 +1063,19 @@ fn state_path(config_dir: &Path, slot: Slot) -> io::Result<PathBuf> {
     Ok(config_dir.join(match slot {
         Slot::Shared => STATE,
         Slot::Jellyfin => JELLYFIN_STATE,
+        Slot::YouTube => YOUTUBE_STATE,
     }))
 }
 
 /// A startup hint only. The worker still claims and validates the actual
 /// handoff. On an I/O error prefer to skip speculative network work.
 pub fn may_have_pending_queue(config_dir: &Path) -> bool {
-    state_path(config_dir, Slot::Shared)
-        .and_then(|path| path.try_exists())
-        .unwrap_or(true)
+    // A page that waits for Play is nothing to look up either.
+    [Slot::Shared, Slot::YouTube].into_iter().any(|slot| {
+        state_path(config_dir, slot)
+            .and_then(|path| path.try_exists())
+            .unwrap_or(true)
+    })
 }
 
 /// Atomically replace a profile's pending queue. A rejected save leaves the
@@ -1132,7 +1139,7 @@ pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSav
     prepare_in(config_dir, Slot::Shared, queue)
 }
 
-/// [`prepare`] for one of the two documents.
+/// [`prepare`] for one of the documents.
 pub fn prepare_in(config_dir: &Path, slot: Slot, queue: &ResumeQueue) -> io::Result<PreparedSave> {
     let path = state_path(config_dir, slot)?;
     // Windows paths lose `..` before they reach a queue.
@@ -1146,7 +1153,7 @@ pub fn prepare_in(config_dir: &Path, slot: Slot, queue: &ResumeQueue) -> io::Res
         paths: Cow::Borrowed(&queue.entries),
         index: queue.index,
         position: queue.position,
-        current: queue.fingerprint()?,
+        current: queue.fingerprint(slot)?,
         playback: queue.playback.clone(),
     })?;
     if bytes.len() > MAX_BYTES {
@@ -1178,13 +1185,13 @@ pub fn take(config_dir: &Path) -> io::Result<Option<ResumeQueue>> {
 
 /// Claim a generation in the profile before handing any media I/O to a
 /// worker. A late worker must never consume a subsequent quit's document.
-pub struct PendingQueue(tempfile::TempPath);
+pub struct PendingQueue(tempfile::TempPath, Slot);
 
 pub fn claim(config_dir: &Path) -> io::Result<Option<PendingQueue>> {
     claim_in(config_dir, Slot::Shared)
 }
 
-/// [`claim`] for one of the two documents.
+/// [`claim`] for one of the documents.
 pub fn claim_in(config_dir: &Path, slot: Slot) -> io::Result<Option<PendingQueue>> {
     let path = state_path(config_dir, slot)?;
     let mut tries = 0;
@@ -1203,7 +1210,7 @@ pub fn claim_in(config_dir: &Path, slot: Slot) -> io::Result<Option<PendingQueue
     let claim = tempfile::NamedTempFile::new_in(config_dir)?.into_temp_path();
     loop {
         match fs::rename(&path, &claim) {
-            Ok(()) => return Ok(Some(PendingQueue(claim))),
+            Ok(()) => return Ok(Some(PendingQueue(claim, slot))),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             // On Windows also while another launch takes it: then it is gone the next time.
             Err(e) if refused_for_now(&e, &mut tries) => {}
@@ -1214,19 +1221,19 @@ pub fn claim_in(config_dir: &Path, slot: Slot) -> io::Result<Option<PendingQueue
 
 impl PendingQueue {
     pub fn read(self) -> io::Result<Option<ResumeQueue>> {
-        read_claim(self.0)
+        read_claim(self.0, self.1)
     }
 }
 
-/// The queue that waits for its account, open to be read. It stays on disk: it may wait
-/// longer than this process lives, and there is no moment without a copy.
-pub struct WaitingQueue(File, fs::Metadata);
+/// The queue that waits for its account or for Play, open to be read. It stays on disk: it may
+/// wait longer than this process lives, and there is no moment without a copy.
+pub struct WaitingQueue(File, fs::Metadata, Slot);
 
-pub fn waiting(config_dir: &Path) -> io::Result<Option<WaitingQueue>> {
-    let (path, mut tries) = (state_path(config_dir, Slot::Jellyfin)?, 0);
+pub fn waiting(config_dir: &Path, slot: Slot) -> io::Result<Option<WaitingQueue>> {
+    let (path, mut tries) = (state_path(config_dir, slot)?, 0);
     loop {
         match open_regular(&path) {
-            Ok(opened) => return Ok(opened.map(|(file, meta)| WaitingQueue(file, meta))),
+            Ok(opened) => return Ok(opened.map(|(file, meta)| WaitingQueue(file, meta, slot))),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) if refused_for_now(&e, &mut tries) => {}
             Err(e) => return Err(e),
@@ -1236,11 +1243,11 @@ pub fn waiting(config_dir: &Path) -> io::Result<Option<WaitingQueue>> {
 
 impl WaitingQueue {
     pub fn read(self) -> io::Result<Option<ResumeQueue>> {
-        Ok(read_bytes(self.0, &self.1)?.and_then(|bytes| parse(&bytes)))
+        Ok(read_bytes(self.0, &self.1)?.and_then(|bytes| parse(&bytes, self.2)))
     }
 }
 
-fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
+fn read_claim(claim: tempfile::TempPath, slot: Slot) -> io::Result<Option<ResumeQueue>> {
     let (file, meta) = match open_regular(&claim) {
         Ok(Some(opened)) => opened,
         Ok(None) => return Ok(None),
@@ -1257,7 +1264,7 @@ fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         removed => removed?,
     }
-    Ok(parse(&bytes))
+    Ok(parse(&bytes, slot))
 }
 
 fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Option<Vec<u8>>> {
@@ -1269,7 +1276,7 @@ fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn parse(bytes: &[u8]) -> Option<ResumeQueue> {
+fn parse(bytes: &[u8], slot: Slot) -> Option<ResumeQueue> {
     if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
         return None;
     }
@@ -1281,8 +1288,30 @@ fn parse(bytes: &[u8]) -> Option<ResumeQueue> {
         playback: doc.playback,
     };
     let current =
-        doc.version == queue.version() && queue.fingerprint().is_ok_and(|fp| fp == doc.current);
+        doc.version == queue.version() && queue.fingerprint(slot).is_ok_and(|fp| fp == doc.current);
     current.then_some(queue)
+}
+
+/// Which document was written last. What cannot be looked at is not there.
+pub fn latest(config_dir: &Path) -> Option<Slot> {
+    let written = |slot: &Slot| {
+        let meta = state_path(config_dir, *slot).ok()?.symlink_metadata();
+        meta.ok()?.modified().ok()
+    };
+    // `max_by_key` takes the last of equals.
+    let slots = Slot::ALL.iter().rev().copied();
+    slots
+        .filter_map(|slot| Some((slot, written(&slot)?)))
+        .max_by_key(|(_, time)| *time)
+        .map(|(slot, _)| slot)
+}
+
+/// Discard every document but the one in `keep`.
+pub fn clear_others(config_dir: &Path, keep: Slot) -> io::Result<()> {
+    let others = Slot::ALL.into_iter().filter(|slot| *slot != keep);
+    others
+        .map(|slot| clear_in(config_dir, slot))
+        .fold(Ok(()), Result::and)
 }
 
 /// Discard the pending queue, if any, without opening it.
@@ -1290,7 +1319,7 @@ pub fn clear(config_dir: &Path) -> io::Result<()> {
     clear_in(config_dir, Slot::Shared)
 }
 
-/// [`clear`] for one of the two documents.
+/// [`clear`] for one of the documents.
 pub fn clear_in(config_dir: &Path, slot: Slot) -> io::Result<()> {
     let (path, mut tries) = (state_path(config_dir, slot)?, 0);
     loop {
@@ -1472,14 +1501,19 @@ mod tests {
     }
 
     #[test]
-    fn mixed_capture_rejects_an_unsafe_row_or_a_video_cursor_instead_of_substituting() {
+    fn mixed_capture_rejects_an_unsafe_row_instead_of_substituting() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let good = "https://www.youtube.com/watch?v=SameVideo01";
         let mut list = mixed(root, good);
         assert!(ResumeQueue::capture(&list, 77.0).is_some());
+        // At a page only that slot takes it: a version that reads the shared one would drop it.
         list.set_current_index(3);
-        assert!(ResumeQueue::capture(&list, 77.0).is_none());
+        let page = ResumeQueue::capture(&list, 77.0).unwrap();
+        assert_eq!(page.slot(), Slot::YouTube);
+        for slot in [Slot::Shared, Slot::Jellyfin] {
+            assert!(prepare_in(root, slot, &page).is_err());
+        }
 
         for address in [
             "https://user:pass@www.youtube.com/watch?v=SameVideo01",
@@ -1492,12 +1526,6 @@ mod tests {
             "https://youtu.be/SameVideo01/extra",
             "https://youtu.be/SameVideo01?v=OtherVid_-2",
             "https://www.youtube.com/watch?v=invalid",
-            "https://www.youtube.com/watch?v=SameVideo01&signature=secret",
-            "https://www.youtube.com/watch?v=SameVideo01&cookie=secret",
-            "https://www.youtube.com/watch?v=SameVideo01&unknown=value",
-            "https://www.youtube.com/watch?v=SameVideo01&t=token",
-            "https://www.youtube.com/watch?v=SameVideo01#t=30,secret",
-            "https://www.youtube.com/watch?v=SameVideo01#token=secret",
             "https://r1.googlevideo.com/videoplayback?sig=secret",
             "https://example.org/file.mp4?X-Amz-Signature=secret",
             "https://user:pass@example.org/video.mp4",
@@ -1511,6 +1539,81 @@ mod tests {
             let list = mixed(root, address);
             assert!(ResumeQueue::capture(&list, 77.0).is_none(), "{address}");
         }
+    }
+
+    #[test]
+    fn a_queue_at_a_youtube_page_keeps_only_ids_whatever_the_address_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for address in [
+            "https://www.youtube.com/watch?v=SameVideo01&pp=ygUEc2VhcmNo&ab_channel=Some%20One",
+            "https://www.youtube.com/watch?list=PL123&index=4&v=SameVideo01&signature=secret",
+            "https://youtu.be/SameVideo01?si=secret&t=30",
+            "https://www.youtube.com/watch?v=SameVideo01&unknown#token=secret",
+            "https://www.youtube.com/shorts/SameVideo01?feature=share",
+            "https://www.youtube.com/live/SameVideo01",
+        ] {
+            let mut list = mixed(root, address);
+            list.set_current_index(1);
+            let queue = ResumeQueue::capture(&list, 77.25).unwrap();
+            assert!(queue.current_waits() && !queue.current_is_jellyfin());
+            prepare_in(root, queue.slot(), &queue)
+                .unwrap()
+                .commit()
+                .unwrap();
+            let text = fs::read_to_string(root.join(YOUTUBE_STATE)).unwrap();
+            assert!(
+                !text.contains("secret") && !text.contains("PL123"),
+                "{text}"
+            );
+            assert!(!root.join(STATE).exists());
+
+            // Reading does not take it away.
+            for _ in 0..2 {
+                let stored = waiting(root, Slot::YouTube).unwrap().unwrap();
+                let queue = stored.read().unwrap().unwrap();
+                assert_eq!((queue.position, queue.index), (77.25, 1));
+                assert!(
+                    queue.current_source(&[]).is_none(),
+                    "nothing opens by itself"
+                );
+                let mut restored = Playlist::default();
+                assert!(queue.restore_rows(&mut restored, Vec::new()));
+                let page = "https://www.youtube.com/watch?v=SameVideo01";
+                assert_eq!(restored.current(), Some(&PlaylistItem::Url(page.into())));
+                assert_eq!(restored.len(), list.len());
+            }
+        }
+    }
+
+    #[test]
+    fn of_several_documents_the_last_one_written_is_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(latest(root), None);
+        let write = |slot: Slot, age: u64| {
+            let path = state_path(root, slot).unwrap();
+            fs::write(&path, b"{}").unwrap();
+            let time = SystemTime::now() - Duration::from_secs(age);
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        for last in Slot::ALL {
+            for slot in Slot::ALL {
+                write(slot, if slot == last { 10 } else { 20 });
+            }
+            assert_eq!(latest(root), Some(last));
+        }
+        clear_others(root, Slot::Jellyfin).unwrap();
+        let left: Vec<_> = Slot::ALL
+            .into_iter()
+            .filter(|slot| state_path(root, *slot).unwrap().exists())
+            .collect();
+        assert_eq!(left, [Slot::Jellyfin]);
     }
 
     #[test]

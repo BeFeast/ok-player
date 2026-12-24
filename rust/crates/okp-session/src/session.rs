@@ -1403,7 +1403,9 @@ impl Session {
         }
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
+        let page = state.page_to_play(command);
         let result = match command.route() {
+            _ if page.is_some() => state.play_page(engine, page.unwrap_or_default()),
             Route::Playlist(action) => {
                 let opens = matches!(
                     action,

@@ -249,6 +249,12 @@ impl PlannedOpen {
         self.automatic && self.resume_from == Some(0.0)
     }
 
+    /// The same open, `seconds` in.
+    pub(crate) fn starting_at(mut self, seconds: f64) -> Self {
+        self.resume_from = Some(seconds);
+        self
+    }
+
     /// Whether this replaces Up Next: the user opened something new instead of stepping
     /// through what was queued.
     pub fn opens_new_queue(&self) -> bool {

@@ -108,10 +108,14 @@ pub struct ShellQueueResume {
     /// For a quit before the restored item has loaded: a Jellyfin title that waits for
     /// its account, or an item that is loading.
     place: Option<Place>,
-    /// The Jellyfin document of the last start is on disk.
+    /// The document of the last start is on disk: its title waits for its account or for Play.
     kept: bool,
     /// It is, and the queue in it is parked: what opens now does not replace it.
     aside: bool,
+    /// The YouTube page that came back and has not played yet.
+    page: Option<PlaylistItem>,
+    /// The shell opens it now, which cancels nothing: it may fail.
+    page_opens: bool,
     /// The title that did not open before its queue was parked.
     parked: Option<PlaylistItem>,
     /// This process started in a private session, so what is on disk was never shown.
@@ -151,20 +155,24 @@ impl ShellQueueResume {
             return;
         };
         // Claimed or opened here, so that a slow reader never takes a later quit's queue.
-        // Without a saved queue these are two failed lookups and no thread.
+        // Without a saved queue these are a few failed lookups and no thread.
         type Read = Box<dyn FnOnce() -> std::io::Result<Option<ResumeQueue>> + Send>;
-        let (read, waits): (Read, bool) = match queue_resume::claim(&profile) {
-            Ok(Some(claim)) => {
-                // This version leaves one document. With both, a version that does not
-                // know the other one closed later.
-                drop_jellyfin(&profile);
-                (Box::new(move || claim.read()), false)
-            }
-            _ => match queue_resume::waiting(&profile) {
-                Ok(Some(stored)) => (Box::new(move || stored.read()), true),
-                _ => return,
-            },
+        let Some(slot) = queue_resume::latest(&profile) else {
+            return;
         };
+        drop_all(queue_resume::clear_others(&profile, slot));
+        let read: Read = if slot == Slot::Shared {
+            let Ok(Some(claim)) = queue_resume::claim(&profile) else {
+                return;
+            };
+            Box::new(move || claim.read())
+        } else {
+            let Ok(Some(stored)) = queue_resume::waiting(&profile, slot) else {
+                return;
+            };
+            Box::new(move || stored.read())
+        };
+        let waits = slot != Slot::Shared;
         let (send, receive) = mpsc::channel();
         let reader = thread::Builder::new()
             .name("queue-resume".into())
@@ -194,7 +202,13 @@ impl ShellQueueResume {
     /// Something else was opened, closed or asked for: nothing comes back.
     pub fn cancel(&mut self) {
         self.pending = None;
+        if self.page_opens {
+            return;
+        }
         self.place = None;
+        if !self.aside {
+            self.page = None;
+        }
         if !self.private_session {
             self.unseen = false;
             self.drop_kept();
@@ -227,7 +241,7 @@ impl ShellQueueResume {
 
     /// The saved queue, once, when it was read and the player is ready. The
     /// caller loads its current item paused, drops the queue, or, when
-    /// [`ResumeQueue::current_is_jellyfin`], shows it and calls [`Self::wait`].
+    /// [`ResumeQueue::current_waits`], shows it and calls [`Self::wait`].
     pub fn take(&mut self) -> Option<ResumeQueue> {
         if !self.ready {
             return None;
@@ -252,6 +266,7 @@ impl ShellQueueResume {
         // A title that did not open is in front again, so what opens next replaces it.
         if self.is_parked(&row)
             || matches!(&row, PlaylistItem::Url(url) if jellyfin::is_resume_placeholder(url))
+            || self.page.as_ref() == Some(&row)
         {
             self.kept |= std::mem::take(&mut self.aside);
             self.parked = None;
@@ -260,9 +275,32 @@ impl ShellQueueResume {
     }
 
     /// The taken queue is on screen, and `row`, its current one, opens nothing until
-    /// its account is there. Then it starts `position` seconds in.
+    /// its account is there or, a YouTube page, until Play. Then it starts `position`
+    /// seconds in.
     pub fn wait(&mut self, row: PlaylistItem, position: f64) {
+        self.page = Some(&row).filter(|row| is_youtube(row)).cloned();
         self.restoring(row, position);
+    }
+
+    /// Whether `row` came back from the last start and has not played since: a YouTube page
+    /// that waits for Play, or that failed to open. Its failure starts nothing else.
+    #[must_use]
+    pub fn waits_for_play(&self, row: &PlaylistItem) -> bool {
+        self.page.as_ref() == Some(row)
+    }
+
+    /// The shell opens the page that waits, from `true` until it has handed it to the engine.
+    /// The page may still fail, so [`Self::cancel`] meanwhile drops neither it nor its document.
+    pub fn page_opens(&mut self, opens: bool) {
+        self.page_opens = opens && self.page.is_some();
+    }
+
+    /// The page plays now. Up Next goes on from here like any other queue, and what is on
+    /// disk is an old copy.
+    pub fn page_plays(&mut self) {
+        if self.page.take().is_some() && !self.private_session {
+            self.drop_kept();
+        }
     }
 
     /// The shell parks the queue that waits, to play something over it. It stays on disk
@@ -389,7 +427,7 @@ impl ShellQueueResume {
         if std::mem::take(&mut self.kept)
             && let Some(profile) = &self.profile
         {
-            drop_jellyfin(profile);
+            drop_waiting(profile);
         }
     }
 
@@ -399,10 +437,8 @@ impl ShellQueueResume {
         let Some(profile) = &self.profile else {
             return;
         };
-        if let Err(error) = queue_resume::clear(profile) {
-            eprintln!("Could not drop the saved queue: {}", error.kind());
-        }
-        drop_jellyfin(profile);
+        drop_all(queue_resume::clear(profile));
+        drop_waiting(profile);
     }
 
     /// The shell closes: keep `front` for the next start, or make sure nothing
@@ -478,6 +514,10 @@ impl ShellQueueResume {
         }
         let queue = match front.source {
             Some(source) if source != current => None,
+            // A live broadcast has no place, and a page that is still opening has none yet.
+            Some(source) if is_youtube(source) => {
+                ResumeQueue::capture(&list, front.position.or(place).unwrap_or(0.0))
+            }
             Some(_) if !gone => ResumeQueue::capture(&list, front.position.or(place)?),
             Some(_) => ResumeQueue::capture_waiting(&list, front.position.or(place)?),
             None => ResumeQueue::capture_waiting(&list, place?),
@@ -486,27 +526,220 @@ impl ShellQueueResume {
     }
 }
 
-fn drop_jellyfin(profile: &Path) {
-    if let Err(error) = queue_resume::clear_in(profile, Slot::Jellyfin) {
+fn is_youtube(row: &PlaylistItem) -> bool {
+    matches!(row, PlaylistItem::Url(url) if crate::youtube_open::is_youtube_url(url))
+}
+
+fn drop_all(result: std::io::Result<()>) {
+    if let Err(error) = result {
         eprintln!("Could not drop the saved queue: {}", error.kind());
+    }
+}
+
+/// The documents that stay on disk while their title waits.
+fn drop_waiting(profile: &Path) {
+    for slot in [Slot::Jellyfin, Slot::YouTube] {
+        drop_all(queue_resume::clear_in(profile, slot));
     }
 }
 
 /// One quit leaves one document.
 fn save(profile: &Path, queue: &ResumeQueue, deadline: Instant) -> std::io::Result<()> {
-    let slot = if queue.current_is_jellyfin() {
-        Slot::Jellyfin
-    } else {
-        Slot::Shared
-    };
+    let slot = queue.slot();
     let prepared = queue_resume::prepare_in(profile, slot, queue)?;
     if Instant::now() >= deadline {
         return Err(std::io::ErrorKind::TimedOut.into());
     }
     prepared.commit()?;
-    match slot {
-        Slot::Shared => drop_jellyfin(profile),
-        Slot::Jellyfin => queue_resume::clear(profile)?,
+    queue_resume::clear_others(profile, slot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = "https://www.youtube.com/watch?v=SameVideo01";
+    const NEXT: &str = "https://www.youtube.com/watch?v=OtherVid_-2";
+    const WAIT: Duration = Duration::from_secs(20);
+
+    fn url(address: &str) -> PlaylistItem {
+        PlaylistItem::Url(address.to_owned())
     }
-    Ok(())
+
+    /// Two pages, the first one in front.
+    fn pages() -> Playlist {
+        Playlist::from_items(vec![url(PAGE), url(NEXT)], Some(&url(PAGE)), false)
+    }
+
+    fn front<'a>(list: &'a Playlist, source: Option<&'a PlaylistItem>) -> FrontQueue<'a> {
+        FrontQueue {
+            playlist: Some(list),
+            lane: MediaLane::Video,
+            source,
+            position: None,
+            private_session: false,
+            resume_enabled: true,
+        }
+    }
+
+    fn quit(side: &mut ShellQueueResume, front: &FrontQueue<'_>) {
+        if let Some(writer) = side.quit(front, WAIT) {
+            writer.join().unwrap();
+        }
+    }
+
+    /// The next start, with the queue that is shown.
+    fn start(profile: &Path) -> (ShellQueueResume, Option<(Playlist, f64)>) {
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(profile), false, false, true);
+        side.player_ready();
+        let deadline = Instant::now() + WAIT;
+        let queue = loop {
+            if let Some(queue) = side.take() {
+                break queue;
+            }
+            if !side.is_reading() {
+                return (side, None);
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(queue.current_is_youtube());
+        let position = queue.position;
+        let mut list = Playlist::default();
+        assert!(queue.restore_rows(&mut list, Vec::new()));
+        side.wait(list.current().unwrap().clone(), position);
+        (side, Some((list, position)))
+    }
+
+    /// Closed 77.5 seconds into the first page.
+    fn closed_in_a_page() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut side, none) = start(dir.path());
+        assert!(none.is_none());
+        let list = pages();
+        let playing = FrontQueue {
+            position: Some(77.5),
+            ..front(&list, list.current())
+        };
+        quit(&mut side, &playing);
+        dir
+    }
+
+    #[test]
+    fn a_page_waits_for_play_through_starts_and_failures_and_keeps_its_place() {
+        let dir = closed_in_a_page();
+        // Nobody pressed Play.
+        let (mut side, shown) = start(dir.path());
+        let (list, position) = shown.unwrap();
+        assert_eq!((position, list.len()), (77.5, 2));
+        quit(&mut side, &front(&list, None));
+
+        // Play, and YouTube does not give it.
+        let (mut side, shown) = start(dir.path());
+        let (list, _) = shown.unwrap();
+        let row = list.current().unwrap();
+        side.page_opens(true);
+        side.cancel(); // every open does that
+        side.page_opens(false);
+        assert!(side.waits_for_play(row));
+        assert_eq!(side.place_of(row), Some(77.5));
+        assert_eq!(
+            queue_resume::latest(dir.path()),
+            Some(Slot::YouTube),
+            "a crash"
+        );
+        quit(&mut side, &front(&list, Some(row)));
+
+        // Then it plays, on to the next page.
+        let (mut side, shown) = start(dir.path());
+        let (mut list, position) = shown.unwrap();
+        assert_eq!(position, 77.5);
+        side.page_plays();
+        assert!(!side.waits_for_play(&url(PAGE)));
+        assert_eq!(queue_resume::latest(dir.path()), None);
+        list.set_current_index(1);
+        let playing = FrontQueue {
+            position: Some(5.0),
+            ..front(&list, list.current())
+        };
+        quit(&mut side, &playing);
+        let (list, position) = start(dir.path()).1.unwrap();
+        assert_eq!((position, list.current_index()), (5.0, Some(1)));
+    }
+
+    #[test]
+    fn something_else_a_private_session_and_a_cleared_history_leave_no_page() {
+        let dir = closed_in_a_page();
+        let (mut side, _) = start(dir.path());
+        side.cancel(); // something else was opened
+        assert_eq!(queue_resume::latest(dir.path()), None);
+
+        let dir = closed_in_a_page();
+        let (mut side, _) = start(dir.path());
+        side.discard_kept();
+        assert_eq!(queue_resume::latest(dir.path()), None);
+
+        let dir = closed_in_a_page();
+        let list = pages();
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(dir.path()), false, true, true);
+        let private = FrontQueue {
+            private_session: true,
+            position: Some(9.0),
+            ..front(&list, list.current())
+        };
+        quit(&mut side, &private);
+        assert_eq!(
+            start(dir.path()).1.unwrap().1,
+            77.5,
+            "neither read nor replaced"
+        );
+    }
+
+    #[test]
+    fn a_page_under_a_song_stays_and_a_live_one_has_no_place() {
+        let dir = closed_in_a_page();
+        let (mut side, _) = start(dir.path());
+        side.set_aside();
+        side.cancel(); // the song opens
+        assert!(side.waits_for_play(&url(PAGE)));
+        assert_eq!(queue_resume::latest(dir.path()), Some(Slot::YouTube));
+        side.restoring(url(PAGE), 77.5);
+        side.cancel(); // now something replaces it
+        assert_eq!(queue_resume::latest(dir.path()), None);
+
+        let list = pages();
+        quit(&mut side, &front(&list, list.current()));
+        assert_eq!(start(dir.path()).1.unwrap().1, 0.0);
+    }
+
+    #[test]
+    fn of_two_queues_only_the_last_one_comes_back() {
+        let dir = closed_in_a_page();
+        // A version that knows only the shared document closed after it.
+        let file = dir.path().join("a.mkv");
+        std::fs::write(&file, b"media").unwrap();
+        let files = Playlist::from_items(vec![PlaylistItem::Local(file)], None, false);
+        let mut files = files;
+        files.set_current_index(0);
+        let page = dir.path().join("queue-resume-youtube.json");
+        let earlier = std::time::SystemTime::now() - Duration::from_secs(60);
+        let old = std::fs::File::options().write(true).open(&page).unwrap();
+        old.set_modified(earlier).unwrap();
+        queue_resume::save(dir.path(), &ResumeQueue::capture(&files, 3.0).unwrap()).unwrap();
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(dir.path()), false, false, true);
+        side.player_ready();
+        let deadline = Instant::now() + WAIT;
+        let queue = loop {
+            if let Some(queue) = side.take() {
+                break queue;
+            }
+            assert!(side.is_reading() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(queue.position, 3.0);
+        assert!(!page.exists());
+    }
 }
