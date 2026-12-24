@@ -920,7 +920,7 @@ fn a_private_session_and_the_content_policy_keep_places_off_the_shelves() {
         server.change(FILM, |item| item["Tags"] = json!([]));
         let player = Player::start(&server, folder.path());
         player.continues(&[(FILM, 50), (OTHER, 30)]);
-        player.library.clear_viewing();
+        assert!(player.library.clear_viewing(&[]));
         player.settle();
         player.continues(&[(OTHER, 30)]);
         server.never_heard_of_playback();

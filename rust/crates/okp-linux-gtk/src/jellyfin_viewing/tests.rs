@@ -5,6 +5,7 @@ use super::*;
 use crate::jellyfin_view::{overview_request, visibility_request};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const ID: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
@@ -393,20 +394,20 @@ fn a_pause_while_the_server_is_away_does_not_end_a_film_of_a_restored_queue() {
 }
 
 #[test]
-fn any_other_error_ends_the_tracking_of_that_stream() {
+fn a_stream_the_core_does_not_know_is_let_go_without_a_word() {
     let server = Server::start();
     let folder = tempfile::tempdir().unwrap();
     let player = Player::start(&server, folder.path(), false);
-    // A stream the core never handed out: it refuses every sample of it.
+    // A stream the core never handed out, or does not any more.
     let stream = "okpjellyfin://00000000000000000000000000000000/Jellyfin.mkv";
     player
         .viewing
         .watch(Arc::clone(&player.client), stream, false, true);
     player.poll(Some(stream), 400.0, true, false);
     assert_eq!(player.viewing.followed(), None);
-    assert_eq!(player.notices.borrow().len(), 1);
+    assert!(player.viewing.has_refused(stream));
     player.poll(Some(stream), 405.0, false, false);
-    assert_eq!(player.notices.borrow().len(), 1, "said once");
+    assert!(player.notices.borrow().is_empty(), "{:?}", player.notices);
 }
 
 #[test]
@@ -434,7 +435,8 @@ fn clearing_the_history_clears_the_places() {
         player.poll(None, 400.0, false, false);
     }
     std::fs::write(folder.path().join("history.json"), b"{}").unwrap();
-    delete_viewing_files(folder.path());
+    let folder_path = Some(folder.path().to_owned());
+    assert!(okp_core::jellyfin::places_cleared(folder_path, &[], false));
     let left: Vec<_> = std::fs::read_dir(folder.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())

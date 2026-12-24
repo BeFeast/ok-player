@@ -1014,11 +1014,11 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         crate::queue_resume::private_session_switched(state, true);
     }
     state.playlist.private_session_changed(enabled);
-    if !enabled {
-        crate::queue_resume::private_session_switched(state, false);
-    }
     if let Some(parked) = state.lanes.parked_mut() {
         parked.queue.private_session_changed(enabled);
+    }
+    if !enabled {
+        crate::queue_resume::private_session_switched(state, false);
     }
     state.queue_resume.set_private(enabled);
     state.karaoke.set_private(enabled);
@@ -1083,15 +1083,19 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
         thumbnails::clear_local_posters(cache_dir);
     }
     crate::queue_resume::forget_queues(state, |_| true);
+    crate::queue_resume::forget_places(state);
     // The places in Jellyfin films are part of the history (#1584).
-    if let Some(library) = state.library.upgrade() {
-        library.clear_viewing();
-    }
+    let films = crate::queue_resume::open_films(state);
+    let library = state.library.upgrade();
+    let films_cleared = library.is_none_or(|library| library.clear_viewing(&films));
     // The side panel and History/Continue Watching surfaces read directly from
     // this store on their next UI poll. Clearing the pending restore state keeps
     // the currently open file from re-applying data that no longer exists.
     state.pending_resume = None;
     state.pending_preferences = None;
+    if !films_cleared {
+        return Err(std::io::Error::other("a place in a Jellyfin film stays"));
+    }
     Ok(removed)
 }
 

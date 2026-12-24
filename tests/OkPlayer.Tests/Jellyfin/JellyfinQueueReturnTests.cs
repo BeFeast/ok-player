@@ -654,6 +654,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
 
         _app.Private = true;
         _return.PrivateChanged(true);
+        Assert.False(_player.Active); // whatever the server is doing
+        _player.Place = 900;
         await _app.Service.PrivateChangedAsync();
         await SettledAsync();
         Assert.Equal((_film, 500.0, JellyfinQueueReturn.PrivateSession),
@@ -668,7 +670,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         var load = _player.Loads[^1];
         Assert.NotEqual(before, load.Stream);
         Assert.Equal((500.0, true), (load.Start, load.Paused));
-        Assert.True(Resume.Withheld); // this one was seen in the private session
+        Assert.False(Resume.Withheld); // nothing of it was seen in the private session
     });
 
     [Fact]
@@ -730,6 +732,54 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _return.Plays(7199.5, 7200); // to its end
         _player.Active = false;
         Assert.Null(_return.Front);
+    });
+
+    // ---- History is cleared ----
+
+    [Fact]
+    public Task Up_Next_forgets_the_places_and_what_is_loaded_stays_where_it_is() => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        string film = _player.Shown!, next = _player.Queue!.Items[2];
+        _return.Plays(500, 7200);
+        _player.Choice++;
+        _return.Open(next);
+        _return.Plays(300, 7200);
+        Assert.Equal([next], _return.HistoryCleared(null));
+
+        _player.Active = false; // it breaks off
+        Assert.Equal(300, _return.Front!.Position);
+        _player.Choice++;
+        _return.Open(film);
+        Assert.Equal((film, 0.0), (_player.Loads[^1].Stream, _player.Loads[^1].Start));
+    });
+
+    [Fact]
+    public Task A_title_that_waits_starts_over_after_the_history_was_cleared() => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        Resume.HistoryCleared();
+        Assert.Empty(_return.HistoryCleared(null)); // nothing of it was seen
+        Assert.Equal((_film, 0.0), (_return.Front!.Row, _return.Front.Position));
+        await _app.SignInAsync();
+        await SettledAsync();
+        Assert.Equal((0.0, true), (_player.Loads.Single().Start, _player.Loads.Single().Paused));
+    });
+
+    [Fact]
+    public Task A_parked_title_starts_over_only_when_it_waited() => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        var parked = Park();
+        Assert.Empty(_return.HistoryCleared(parked));
+        Assert.Equal(0, _return.PlaceOf(parked));
+
+        const string film = "okpjellyfin://seen/Jellyfin.mkv";
+        var seen = new ParkedLane(MediaLane.Video, film, null) { Position = 500 };
+        Assert.Equal([film], _return.HistoryCleared(seen));
+        Assert.Equal(500, _return.PlaceOf(seen));
     });
 
     // ---- its card in "Continue on Jellyfin" ----
@@ -876,6 +926,31 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Empty(_player.Loads);
         Assert.Equal(chosen ? [] : new[] { last }, _player.WentOn); // the viewer is told instead
         Assert.Equal(last, _player.Queue.AutoAdvanceOver(_return.CannotOpen));
+    });
+
+    [Fact]
+    public Task A_server_that_was_away_at_the_start_is_asked_again_when_the_file_ends() => Ui.RunAsync(async () =>
+    {
+        const string last = "/films/last.mkv";
+        SaveSignIn();
+        Server["restore"] = _ => FakeJellyfin.Error("Could not reach Jellyfin.");
+        var queue = _core.Take([File, _film, _later, last], 0, 0);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, File, true);
+        _return.CameBack(queue);
+        await SettledAsync();
+        Assert.Equal(_film, _player.Queue!.AutoAdvanceOver(_return.CannotOpen));
+
+        _player.Choice++;
+        _return.Open(_film, keepPage: true, automatic: true); // it is still away
+        await SettledAsync();
+        Assert.Equal([last], _player.WentOn);
+
+        Server["restore"] = _ => """{"user":"Ada"}""";
+        Assert.Equal(_film, _player.Queue.AutoAdvanceOver(_return.CannotOpen));
+        _player.Choice++;
+        _return.Open(_film, keepPage: true, automatic: true);
+        await SettledAsync();
+        Assert.Single(_player.Loads);
     });
 
     [Fact]

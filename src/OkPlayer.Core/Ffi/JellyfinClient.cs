@@ -57,6 +57,25 @@ public sealed class JellyfinClient : IDisposable
         }
     }
 
+    /// <summary>What happens to a film whose place may have to stay out of the history. It belongs to the process and
+    /// not to one client, and waits for no request, so it is safe on the UI thread.</summary>
+    /// <param name="filmEvent">A JSON object with an <c>event</c>, as <c>okp_core::jellyfin::film_event</c> defines
+    /// it. Never log it.</param>
+    /// <returns>What the core answers. False when it cannot be used: then no client keeps places either.</returns>
+    public static unsafe bool FilmEvent(string filmEvent)
+    {
+        try
+        {
+            OkpCore.EnsureLoaded();
+        }
+        catch (OkpCoreException)
+        {
+            return false;
+        }
+        fixed (byte* json = Utf8Text.Encode(filmEvent, nameof(filmEvent)))
+            return NativeMethods.okp_jellyfin_film_event(json);
+    }
+
     /// <summary>Stop progress reports for what is playing now. Does not wait for a running request, so it is
     /// safe on the UI thread, and does not change the saved consent.</summary>
     public void CancelReports() => NativeMethods.okp_jellyfin_cancel_reports(_handle);

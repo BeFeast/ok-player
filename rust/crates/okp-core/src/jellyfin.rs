@@ -8,6 +8,7 @@ mod discover;
 mod excerpt;
 #[cfg(feature = "faces")]
 mod faces;
+mod films;
 mod focus;
 mod identity;
 pub(crate) mod lan;
@@ -55,6 +56,9 @@ pub use direct::{
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
+pub use films::{
+    film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
+};
 pub use focus::{focus, focus_portrait};
 use server::{Failure, Server};
 pub use subtitle_audio::subtitle_audio;
@@ -511,6 +515,7 @@ impl Jellyfin {
                 {
                     return Err(Failure::InvalidRequest);
                 }
+                self.viewing.forget_cleared();
                 let visibility = &server.visibility()?;
                 let (shelf, browse, mut page, identities) = match action {
                     Action::Visibility {
@@ -694,7 +699,8 @@ impl Jellyfin {
                             .viewing
                             .playlist_profile(visibility)
                             .ok_or(Failure::InvalidRequest)?;
-                        return self.saved.prepare(server, &profile, sources);
+                        let account = self.viewing.account().unwrap_or_default().to_owned();
+                        return self.saved.prepare(server, &account, &profile, sources);
                     }
                     Action::ActivatePlaylist { batch } => {
                         return self.saved.activate(batch);
@@ -732,12 +738,13 @@ impl Jellyfin {
                             return Ok(json!({}));
                         }
                         let follows = self.viewing.may_follow(&sample);
-                        if self.viewing.was_cleared(sample.stream())
+                        self.viewing.sample_arrives();
+                        if !films::keeps_place(sample.stream())
                             || (follows && !direct::saved::can_follow(server, sample.stream()))
                         {
-                            // The viewer cleared its place, or it is not this client's any more,
-                            // as after a new content policy. Not a failure of the history, and
-                            // no later sample will do better.
+                            // Its place is not kept, or it is not this client's any more, as after
+                            // a new content policy. Not a failure of the history, and no later
+                            // sample will do better.
                             return Ok(json!({"error":Failure::InvalidRequest.message(),
                                 "expired":false, "unknown":true}));
                         }

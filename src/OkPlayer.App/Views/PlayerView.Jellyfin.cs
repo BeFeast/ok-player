@@ -176,7 +176,8 @@ public sealed partial class PlayerView
     {
         _queueResume.HistoryCleared();
         _lanes.Withhold();
-        _ = Jellyfin.ClearViewingAsync().ContinueWith(
+        string[] films = _queueReturn.HistoryCleared(_lanes.Parked);
+        _ = Jellyfin.ClearViewingAsync(films).ContinueWith(
             task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
             TaskContinuationOptions.OnlyOnFaulted);
         _jellyfinShelf?.Clear();

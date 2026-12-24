@@ -262,6 +262,41 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.Equal(0, (await OpenAsync(await StartAsync())).Start);
     }
 
+    [Fact]
+    public async Task What_was_cleared_or_private_is_not_kept_until_the_film_begins_anew()
+    {
+        var player = await StartAsync();
+        var film = await OpenAsync(player);
+        player.Observe(1800, Length, playing: true);
+        player.StopWatching(); // a song parks it
+        await player.ClearViewingAsync(film.Stream);
+        var back = (await player.PlayAsync((await player.RecentAsync()).Single())).Playback!;
+        player.Watch(back, begins: false);
+        player.Observe(1801, Length, playing: true);
+        await player.RecentAsync();
+        player.StopWatching();
+        Assert.Equal(0, (await OpenAsync(player)).Start);
+
+        player.Observe(100, Length, playing: true); // opened anew
+        player.StopWatching();
+        film = await OpenAsync(player);
+        Assert.Equal(100, film.Start);
+
+        _private = true;
+        await player.PrivateChangedAsync();
+        player.Observe(3000, Length, playing: false); // sought while it is paused
+        player.Observe(4000, Length, playing: false);
+        player.StopWatching();
+        _private = false;
+        await player.PrivateChangedAsync();
+        back = (await player.PlayAsync((await player.RecentAsync()).Single())).Playback!;
+        player.Watch(back, begins: false);
+        player.Observe(4001, Length, playing: true);
+        await player.RecentAsync();
+        player.StopWatching();
+        Assert.Equal(100, (await OpenAsync(player)).Start);
+    }
+
     private sealed class NoStore : IJellyfinSessionStore
     {
         public JellyfinSavedSession? Load() => null;

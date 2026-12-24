@@ -156,39 +156,10 @@ impl LibrarySurface {
         }
     }
 
-    /// The film or episode behind `stream`, whichever address it has now.
-    pub(super) fn film_of(&self, stream: &str) -> Option<String> {
-        // In a private session the client does not say what its addresses are.
-        self.playing_item(stream)
-            .map(|id| film_key(&id))
-            .or_else(|| {
-                okp_core::jellyfin::resume_pin(stream).map(|(_, item, _)| item.simple().to_string())
-            })
-    }
-
-    /// Whether the place in `stream` may be kept: not that of a private session, and not one
-    /// the viewer has cleared.
-    pub(super) fn may_follow(&self, stream: &str) -> bool {
-        self.film_of(stream).is_none_or(|film| {
-            !self.private_films.borrow().contains(&film)
-                && !self.cleared_films.borrow().contains(&film)
-        })
-    }
-
-    /// What plays in a private session is not followed after it either.
-    pub(super) fn note_private(&self, open: Option<&str>, playhead: Option<Playhead>) {
-        if playhead.is_some_and(|playhead| playhead.playing)
-            && let Some(film) = open.and_then(|stream| self.film_of(stream))
-        {
-            self.private_films.borrow_mut().insert(film);
-        }
-    }
-
-    /// This row of Up Next begins anew, at its place from before the private session.
+    /// This row of Up Next begins anew, at its place in the history.
     pub(crate) fn item_begins(&self, stream: &str) {
-        if let Some(film) = self.film_of(stream) {
-            self.private_films.borrow_mut().remove(&film);
-        }
+        okp_core::jellyfin::film_begins(stream);
+        self.viewing.ask_again(stream);
     }
 
     /// A film of a restored queue plays: its place is kept like that of any other film, from
@@ -202,7 +173,7 @@ impl LibrarySurface {
             && okp_core::jellyfin::is_saved_playlist_stream(stream)
             && !self.viewing.follows(stream)
             && !self.viewing.has_refused(stream)
-            && self.may_follow(stream)
+            && okp_core::jellyfin::keeps_place(stream)
         {
             self.viewing
                 .watch(self.client(), stream, false, self.viewing_writable.get());
@@ -249,9 +220,4 @@ impl LibrarySurface {
 fn refused(reply: &Value) -> Waits {
     let reason = reply["error"].as_str();
     Waits::Refused(reason.unwrap_or("Jellyfin did not answer.").to_owned())
-}
-
-/// An item of the server as this module compares it.
-pub(super) fn film_key(id: &str) -> String {
-    id.replace('-', "").to_ascii_lowercase()
 }

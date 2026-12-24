@@ -1,6 +1,7 @@
 use super::*;
 
 mod cancellation;
+mod films;
 mod missed;
 mod posters;
 

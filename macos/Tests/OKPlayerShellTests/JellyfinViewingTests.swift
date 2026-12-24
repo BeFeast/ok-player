@@ -807,6 +807,36 @@ extension JellyfinViewingTests {
         XCTAssertEqual(samples, [60])
     }
 
+    func testClearingTellsTheCoreOfTheOpenFilmAtOnceAndOnlyAPlayingOneBegins() {
+        let library = session { request, reply in
+            if ["history", "observe", "clearviewing"].contains(request["action"] as? String) { reply(JellyfinReply()) }
+        }
+        var told: [[String: Any]] = []
+        library.filmEvent = { told.append($0); return true }
+        func show(_ status: Status, _ stream: String) {
+            library.observePlayback(SessionSnapshot(status: status, source: MediaSource(kind: .url, location: stream),
+                                                    timePos: 60, duration: 7200), privateSession: false)
+        }
+        // The last launch's film is back, paused. The viewer clears the history and presses Play.
+        show(.opening, "okpjellyfin://back/Jellyfin.mkv")
+        show(.paused, "okpjellyfin://back/Jellyfin.mkv")
+        library.clearViewingHistory()
+        XCTAssertEqual(told.count, 1)
+        XCTAssertEqual(told.first?["event"] as? String, "cleared")
+        XCTAssertEqual(told.first?["directory"] as? String, profile.path)
+        XCTAssertEqual(told.first?["streams"] as? [String], ["okpjellyfin://back/Jellyfin.mkv"])
+        XCTAssertEqual(told.first?["signed_in"] as? Bool, true)
+        show(.playing, "okpjellyfin://back/Jellyfin.mkv")
+        XCTAssertEqual(told.count, 1)
+        // The next one of the queue, and the first one again.
+        for stream in ["okpjellyfin://next/Jellyfin.mkv", "okpjellyfin://back/Jellyfin.mkv"] {
+            show(.opening, stream)
+            show(.playing, stream)
+            XCTAssertEqual(told.last?["event"] as? String, "begins")
+            XCTAssertEqual(told.last?["stream"] as? String, stream)
+        }
+    }
+
     func testAFilmTheCoreNoLongerKnowsIsNoProblemOfTheHistory() {
         var samples = 0
         var answer = JellyfinReply(error: "Not available.", expired: false, unknown: true)
