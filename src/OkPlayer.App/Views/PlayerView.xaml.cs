@@ -146,7 +146,7 @@ public sealed partial class PlayerView : UserControl
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
             (text, path) => _folderDrop.Matches(text, path, TitleOf(path)));
-        _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin);
+        _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice);
         _queueReturn = new OkPlayer.Core.Jellyfin.JellyfinQueueReturn(
             () => Jellyfin, _queueResume, _jellyfinQueue, EngineOpensJellyfin, () => _history.Private, this);
         UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, TitleOf,
@@ -562,7 +562,11 @@ public sealed partial class PlayerView : UserControl
     /// one.</summary>
     private string NotOpenedNotice => Video.EngineInitFailure is null
         ? "It could not be opened."
-        : "Nothing can play on this machine. The main window of OK Player says why.";
+        : OkPlayer.Core.Jellyfin.JellyfinBrowser.NothingPlays;
+
+    /// <summary>Why nothing of Jellyfin can be opened, while <see cref="EngineOpensJellyfin"/> says so.</summary>
+    private string JellyfinNotOpenedNotice() =>
+        OkPlayer.Core.Jellyfin.JellyfinBrowser.WhyNot(engineFailed: Video.EngineInitFailure is not null);
 
     /// <summary>The notice takes a row of its own above Home. The short messages appear at the same height, so they move
     /// below it.</summary>
@@ -577,7 +581,7 @@ public sealed partial class PlayerView : UserControl
     private void PlaceToast()
     {
         bool notice = EngineNotice.Visibility == Visibility.Visible;
-        ToastHost.Margin = new Thickness(0, notice ? EngineNotice.Margin.Top + EngineNotice.ActualHeight + 12 : 64, 0, 0);
+        ToastHost.Margin = new Thickness(16, notice ? EngineNotice.Margin.Top + EngineNotice.ActualHeight + 12 : 64, 16, 0);
     }
 
     private static string FirstLine(string s)
@@ -2519,10 +2523,18 @@ public sealed partial class PlayerView : UserControl
         if (_noticeShown)
             return;
         ToastText.Text = message;
+        ToastHost.Visibility = Visibility.Visible;
         ToastShowSb.Begin();
         _toastTimer.Stop();
         _toastTimer.Interval = time;
         _toastTimer.Start();
+    }
+
+    /// <summary>It has faded. A screen reader must not find it any more. Another one may have come meanwhile.</summary>
+    private void OnToastHidden(object? sender, object e)
+    {
+        if (!_toastTimer.IsRunning)
+            ToastHost.Visibility = Visibility.Collapsed;
     }
 
     // ---- open media ----
@@ -2860,6 +2872,9 @@ public sealed partial class PlayerView : UserControl
         _privateQueues.Listed(_playlist);
         RebuildUpNext();
     }
+
+    public static Visibility NowPlayingCard(bool hasMedia, string title) =>
+        VisIf(OkPlayer.Core.QueueHeader.HasNowPlaying(hasMedia, title));
 
     /// <summary>Project the folder playlist into the Up-Next rows and refresh the panel's folder header /
     /// empty state. Called whenever the playlist or its cursor changes.</summary>

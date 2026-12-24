@@ -133,7 +133,7 @@
                 <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
             </DoubleAnimation>
         </Storyboard>
-        <Storyboard x:Name="ToastHideSb">
+        <Storyboard x:Name="ToastHideSb" Completed="OnToastHidden">
             <DoubleAnimation Storyboard.TargetName="ToastHost" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.25" />
         </Storyboard>
         <Storyboard x:Name="UpdateBannerShowSb">
@@ -789,7 +789,8 @@
         <views:HistoryView x:Name="HistorySurface" Visibility="Collapsed" />
 
         <!-- ===== media that plays on while Home or History is shown, and the way back ===== -->
-        <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="24,0,24,50" Spacing="8">
+        <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="24,0,24,50" Spacing="8"
+                    SizeChanged="OnReturnBarsSizeChanged">
         <!-- the film a song parked, or the album a film did -->
         <Border x:Name="ParkedBar" Visibility="Collapsed" HorizontalAlignment="Center"
                 MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
@@ -815,8 +816,8 @@
                 <FontIcon Grid.Column="0" Glyph="&#xE714;" FontSize="15" Margin="9,0" VerticalAlignment="Center"
                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                    <TextBlock Text="You stopped in a Jellyfin title" FontSize="13" FontWeight="Medium" MaxLines="1"
-                               TextTrimming="CharacterEllipsis" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                    <TextBlock Text="You stopped in a Jellyfin title" FontSize="13" FontWeight="Medium" TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                     <TextBlock x:Name="WaitingReason" FontSize="12" TextWrapping="Wrap"
                                AutomationProperties.LiveSetting="Polite"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
@@ -1259,7 +1260,8 @@
             <Grid x:Name="UpNextView" Grid.Row="1" Grid.RowSpan="3" Visibility="Collapsed"
                   RowDefinitions="Auto,Auto,*,Auto" Padding="14,6,14,12">
                 <!-- now-playing card -->
-                <Border Grid.Row="0" CornerRadius="8" Padding="8" Background="{ThemeResource OkAccentSelectionFillBrush}" Margin="0,0,0,10">
+                <Border Grid.Row="0" CornerRadius="8" Padding="8" Background="{ThemeResource OkAccentSelectionFillBrush}" Margin="0,0,0,10"
+                        Visibility="{x:Bind NowPlayingCard(Vm.HasMedia, Vm.MediaTitle), Mode=OneWay}">
                     <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
                         <Border Grid.Column="0" Width="54" Height="34" CornerRadius="5">
                             <Border.Background>
@@ -1436,11 +1438,11 @@
 
         <!-- ===== OSD toast (top-center, shared scrim style) ===== -->
         <Border x:Name="ToastHost" VerticalAlignment="Top" HorizontalAlignment="Center"
-                Margin="0,64,0,0" Padding="14,8" CornerRadius="12" Opacity="0" IsHitTestVisible="False"
+                Margin="16,64,16,0" MaxWidth="720" Padding="14,8" CornerRadius="12" Opacity="0" Visibility="Collapsed" IsHitTestVisible="False"
                 Background="{StaticResource OkOverVideoToastBrush}"
                 BorderThickness="0,1,0,0" BorderBrush="{StaticResource OkOverVideoHairlineBrush}">
             <Border.RenderTransform><TranslateTransform x:Name="ToastTransform" Y="-8" /></Border.RenderTransform>
-            <TextBlock x:Name="ToastText" Foreground="#F2FFFFFF" FontSize="13" FontWeight="Medium" />
+            <TextBlock x:Name="ToastText" Foreground="#F2FFFFFF" FontSize="13" FontWeight="Medium" TextWrapping="Wrap" />
         </Border>
 
         <!-- ===== update-ready banner (actionable: restart in place, no trip to Settings) =====

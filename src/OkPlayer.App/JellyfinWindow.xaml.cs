@@ -43,10 +43,10 @@ public sealed partial class JellyfinWindow : Window
     /// <summary>See <see cref="JellyfinBrowser.Choosing"/>.</summary>
     public event Action? Choosing;
 
-    public JellyfinWindow(JellyfinService service, Func<bool> canPlay)
+    public JellyfinWindow(JellyfinService service, Func<bool> canPlay, Func<string> whyNot)
     {
         _service = service;
-        _browser = new JellyfinBrowser(service, canPlay);
+        _browser = new JellyfinBrowser(service, canPlay, whyNot);
         _posters = new JellyfinPosters(service);
         InitializeComponent();
         Title = "Jellyfin";
@@ -54,7 +54,7 @@ public sealed partial class JellyfinWindow : Window
         SetTitleBar(DragRegion);
         ResizeForDpi();
         Rows.ItemsSource = _rows;
-        PlaybackNote.Text = JellyfinBrowser.PlaybackUnavailable;
+        PlaybackNote.Text = whyNot();
         PlaybackNote.Visibility = Show(!canPlay());
         ApplyTheme();
         App.Settings.Changed += ApplyTheme;

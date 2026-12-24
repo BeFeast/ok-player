@@ -3021,9 +3021,11 @@ Scenario 'waiting-title' {
         $button = Find-Id 'WaitingUpNextButton' $MainWindow
         $open = { Test-Shown 'Search Up Next' 'Edit' $MainWindow }
         $before = & $open
+        Assert (-not $before) 'Up Next has opened by itself.'
         $button.SetFocus(); Send-Key 'Enter'; Start-Sleep -Milliseconds 700
         Save-Picture "$where, Up Next pressed" $MainWindow
-        Assert ((& $open) -ne $before) "Up Next was $before and is still so."
+        Assert (& $open) 'Up Next has not opened.'
+        Assert (-not (Test-Shown 'NOW PLAYING' 'Text' $MainWindow)) 'It says that something plays.'
         if (& $open) { (Find-Id 'WaitingUpNextButton' $MainWindow).SetFocus(); Send-Key 'Enter'; Start-Sleep -Milliseconds 700 }
         $watch = [Diagnostics.Stopwatch]::StartNew()
         (Find 'Retry' 'Button' $MainWindow).SetFocus(); Send-Key 'Enter'
@@ -3042,6 +3044,9 @@ Scenario 'waiting-title' {
         Move-HomeToEnd
         Save-Picture "$where, the end of Home" $MainWindow
         $bar = Get-WaitingBar
+        $music = Find-All 'Return to Now Playing*' 'Button' $MainWindow | Select-Object -First 1
+        if ($music) { $bar = [System.Windows.Rect]::Union($bar, $music.Current.BoundingRectangle) }
+        Write-Line "  the bars: $bar"
         foreach ($name in 'Open file', 'Open URL') { Assert-Apart $name (Get-Box $name 'Button' $MainWindow) $bar }
       }
       Step "${where}: Play Next goes into the queue that waits" {
@@ -3060,6 +3065,9 @@ Scenario 'waiting-title' {
         $last = Find 'More, Moved Away' 'Button' $MainWindow
         Save-Picture "$where, the end of History" $MainWindow
         $row = $last.Current.BoundingRectangle; $bar = Get-WaitingBar
+        Assert (-not $row.IsEmpty) 'The last row is out of sight.'
+        $music = Find-All 'Return to Now Playing*' 'Button' $MainWindow | Select-Object -First 1
+        if ($music) { $bar = [System.Windows.Rect]::Union($bar, $music.Current.BoundingRectangle) }
         Assert ($row.Bottom -le $bar.Top) "The last row ends at $($row.Bottom), below the top of the bar at $($bar.Top)."
       }
       Stop-Player
@@ -3168,9 +3176,10 @@ Scenario 'jellyfin-server' {
         $row.SetFocus(); Send-Key 'Enter'
         Start-Sleep -Seconds 1
         Save-Picture "$where, a song without an engine" $window
-        $said = @(Find-All '*' 'Text' $window | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match 'cannot play|Nothing can play' })
+        $said = @(Find-All '*' 'Text' $window | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match 'cannot play|Nothing can play|einstall' })
         Write-Line "  '$($said -join ' / ')'"
         Assert $said 'Nothing is said.'
+        Assert (-not ($said -match 'einstall')) 'It says to install the player again.'
       }
       Step "${where}: back, and a library with nothing in it" {
         foreach ($press in 1..2) { Press (Find 'Back' 'Button' $window); Start-Sleep -Milliseconds 400 }
@@ -3201,7 +3210,10 @@ Scenario 'jellyfin-server' {
         Start-Sleep -Seconds 1
         Save-Picture "$where, a film without an engine" $MainWindow
         Assert (-not $Player.HasExited) 'The player is gone.'
-        if ((Get-Engine) -ne 'ready') { Find "Couldn't open *Northern Harbour*" 'Text' $MainWindow | Out-Null }
+        if ((Get-Engine) -ne 'ready') {
+          Find "Couldn't open *Northern Harbour*" 'Text' $MainWindow | Out-Null
+          Find 'Nothing can play on this machine. The main window of OK Player says why.' 'Text' $MainWindow | Out-Null
+        }
         Send-Key 'Esc'
         Wait-Gone "Couldn't open *Northern Harbour*" 'Text'
         Wait-Focus 'Northern Harbour*'
@@ -3243,7 +3255,11 @@ Scenario 'play-next' {
           Save-Picture "$where, $($case[0])" $MainWindow
           $box = Get-Box $none 'Text' $MainWindow; $frame = [Desk]::FrameOf($MainWindow)
           Write-Line "  the message is $($box.Width) wide in a window of $($frame.Right - $frame.Left)"
-          try { Assert ($box.Width -lt $frame.Right - $frame.Left - 36) 'The message is cut off.' } finally { Start-Sleep -Seconds 4 } # until it has faded
+          $lines = [Math]::Round($box.Height / (17.5 * $look.Size / 100))
+          Write-Line "  in $lines line(s), $($box.Height) high"
+          Assert ($box.X -ge $frame.Left + 16 -and $box.Right -le $frame.Right - 16) 'The message goes over the edge.'
+          Assert ($box.Width * $lines -ge ($look.Size -eq 200 ? 755 : 410)) 'The message is cut off.' # on one line it is 778 or 421 wide
+          Wait-Gone $none 'Text' 5
         }
       }
       Step "${where}: Play Next of a row of History" {
@@ -3261,7 +3277,7 @@ Scenario 'play-next' {
         $film = Get-FilmPath $Films[1]
         Rename-Item $film "$film.away"
         try {
-          Start-Sleep -Seconds 4
+          Wait-Gone $none 'Text' 5
           Press (Find "More, $($Films[1])" 'Button' $MainWindow)
           Press (Find 'Play Next' 'MenuItem')
           Find "*$($Films[1])*cannot be opened. Its folder may be away, or the file was moved." 'Text' $MainWindow | Out-Null
@@ -3318,7 +3334,7 @@ Scenario 'karaoke' {
         Assert (-not ($names -like '*good-token*')) 'It can be read.'
       }
       Step "${where}: something else at that address" { & $try "http://127.0.0.1:$($web.Port)" '' 'TestButton' 'This address did not answer like a karaoke service*' 'another server' }
-      Step "${where}: nothing at that address" { & $try "http://127.0.0.1:$closed" '' 'TestButton' 'Karaoke service is unreachable*' 'unreachable' }
+      Step "${where}: nothing at that address" { & $try "http://127.0.0.1:$closed" '' 'TestButton' 'Karaoke service is unreachable. Nothing answers at this address' 'unreachable' }
       Step "${where}: the token goes, and the cache is empty" {
         Press (Find-Id 'RemoveTokenButton' $window)
         Wait-For 'the token to be gone' { -not (Find-Id 'RemoveTokenButton' $window).Current.IsEnabled } | Out-Null

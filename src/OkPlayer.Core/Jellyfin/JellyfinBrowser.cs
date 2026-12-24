@@ -68,13 +68,15 @@ public sealed class JellyfinBrowser : IDisposable
 
     private readonly JellyfinService _service;
     private readonly Func<bool> _canPlay;
+    private readonly Func<string>? _whyNot;
     private readonly List<JellyfinPage> _pages = [NewHome()];
     private int _playRequest;
 
     /// <param name="canPlay">Whether the player can open an <c>okpjellyfin://</c> location.</param>
-    public JellyfinBrowser(JellyfinService service, Func<bool> canPlay)
+    /// <param name="whyNot">What to say while it cannot; <see cref="PlaybackUnavailable"/> without it.</param>
+    public JellyfinBrowser(JellyfinService service, Func<bool> canPlay, Func<string>? whyNot = null)
     {
-        (_service, _canPlay) = (service, canPlay);
+        (_service, _canPlay, _whyNot) = (service, canPlay, whyNot);
         _service.Changed += Restart;
         _service.ViewingSaved += RefreshShelves;
         if (_service.User is not null)
@@ -191,7 +193,7 @@ public sealed class JellyfinBrowser : IDisposable
         int request = ++_playRequest;
         if (!CanPlay)
         {
-            Notice = PlaybackUnavailable;
+            Notice = _whyNot?.Invoke() ?? PlaybackUnavailable;
             Changed?.Invoke();
             return null;
         }
@@ -214,9 +216,15 @@ public sealed class JellyfinBrowser : IDisposable
         }
     }
 
-    /// <summary>Shown as long as <see cref="CanPlay"/> is false.</summary>
+    /// <summary>The engine runs, but the part that reads from Jellyfin is missing or too old.</summary>
     public const string PlaybackUnavailable =
         "OK Player can browse Jellyfin here but cannot play from it. Reinstalling OK Player may help.";
+
+    /// <summary>The engine did not start, often for its graphics driver. Installing the player again changes nothing.</summary>
+    public const string NothingPlays = "Nothing can play on this machine. The main window of OK Player says why.";
+
+    /// <summary>Why nothing can be played from Jellyfin, as long as <see cref="CanPlay"/> is false.</summary>
+    public static string WhyNot(bool engineFailed) => engineFailed ? NothingPlays : PlaybackUnavailable;
 
     public void Dispose()
     {

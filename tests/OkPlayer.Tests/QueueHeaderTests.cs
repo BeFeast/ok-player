@@ -5,6 +5,15 @@ namespace OkPlayer.Tests;
 /// <summary>The line over the rows of Up Next.</summary>
 public sealed class QueueHeaderTests
 {
+    [Theory]
+    [InlineData(true, "Night", true)]
+    [InlineData(true, "", true)]       // it has no name
+    [InlineData(false, "Night", true)] // the next entry is loading
+    [InlineData(false, "", false)]     // a queue that waits, or nothing at all
+    [InlineData(false, null, false)]
+    public void Only_what_plays_has_a_card_above_the_queue(bool hasMedia, string? title, bool shown) =>
+        Assert.Equal(shown, QueueHeader.HasNowPlaying(hasMedia, title));
+
     private static string At(string folder, string file) => Path.Combine(Path.GetTempPath(), folder, file);
 
     private static readonly string A = At("one", "a.flac"), B = At("one", "b.flac"), Other = At("two", "c.flac");
