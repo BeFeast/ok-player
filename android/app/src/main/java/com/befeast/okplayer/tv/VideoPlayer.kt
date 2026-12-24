@@ -11,6 +11,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.CoroutineScope
@@ -39,7 +40,7 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
     }
 
     @OptIn(UnstableApi::class)
-    private suspend fun open(request: Presentation) {
+    private suspend fun open(request: Presentation, play: Boolean = true) {
         val url = session.stream(request) ?: return
         val player = ExoPlayer.Builder(context)
             .setAudioAttributes(
@@ -55,31 +56,47 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
         player.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() = session.showing(request)
             override fun onEvents(player: Player, events: Player.Events) = session.onPlaybackChange()
-            override fun onPlayerError(error: PlaybackException) = stop(request, Failure.STREAM)
+            override fun onPlayerError(error: PlaybackException) = failed(request, player, Failure.STREAM)
+            // Media3 leaves out a track it cannot play and goes on without a picture or a sound.
+            override fun onTracksChanged(tracks: Tracks) {
+                if (tracks.leftOut(C.TRACK_TYPE_VIDEO) || tracks.leftOut(C.TRACK_TYPE_AUDIO)) {
+                    failed(request, player, Failure.STREAM)
+                }
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) session.closeVideo(request)
             }
         })
+        // This place wins over the one in the manifest, so the stream is opened there once.
         player.setMediaItem(
             MediaItem.Builder().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).build(),
             (request.start * 1000).toLong(),
         )
-        player.playWhenReady = true
+        player.playWhenReady = play
         player.prepare()
         session.attach(transport, request)
         var waited = 0
-        while (waited < TIMEOUT_SECONDS) {
+        // An encoder can take long. A copied film that shows nothing will not.
+        while (waited < if (request.copied && session.phase == Phase.LOADING) COPY_SECONDS else TIMEOUT_SECONDS) {
             delay(1_000)
             val waiting = session.phase == Phase.LOADING || player.playbackState == Player.STATE_BUFFERING
             waited = if (waiting) waited + 1 else 0
         }
-        stop(request, Failure.TIMEOUT)
+        failed(request, player, Failure.TIMEOUT)
     }
 
-    private fun stop(request: Presentation, why: Failure) {
-        if (session.presentation !== request) return
-        session.fail(request, why)
+    @OptIn(UnstableApi::class)
+    private fun Tracks.leftOut(type: Int) = containsType(type) && !isTypeSelected(type)
+
+    private fun failed(request: Presentation, player: ExoPlayer, why: Failure) {
+        if (this.player !== player || session.presentation !== request) return
+        // Where it was, or where it was going.
+        val position = player.currentPosition.coerceAtLeast(0) / 1000.0
+        val play = player.playWhenReady
+        val again = session.encodeInstead(request, position)
+        if (!again) session.fail(request, why)
         release()
+        if (again) opening = scope.launch { open(request, play) }
     }
 
     private class PlayerTransport(private val player: ExoPlayer) : Transport {
@@ -95,5 +112,6 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
 
     private companion object {
         const val TIMEOUT_SECONDS = 45
+        const val COPY_SECONDS = 20
     }
 }

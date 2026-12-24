@@ -42,6 +42,8 @@ data class Reply(
     val server: String? = null,
     val credential: String? = null,
     val stream: String? = null,
+    /** The server is asked for the film's own picture, not for an encoded one. */
+    val copied: Boolean = false,
     /** Library rows of the `row` action. */
     val rows: List<Item>? = null,
 ) {
@@ -62,6 +64,7 @@ data class Reply(
                 server = json.text("server"),
                 credential = json.text("credential"),
                 stream = json.text("stream"),
+                copied = json.optBoolean("copied"),
                 rows = json.optJSONArray("items")?.objects()?.map(::row),
             )
         } catch (_: JSONException) {

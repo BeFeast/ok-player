@@ -41,6 +41,39 @@ class Jellyfin(tv.Jellyfin):
             super().do_GET()
 
 
+class Film(tv.Server):
+    """A small film, which the emulator's processor decodes. The TV gets its HEVC picture as it is.
+    With `mislabelled` the server's library calls the sound AAC, and it is AC-3, which no
+    emulator plays: Media3 then shows the picture without a sound and without an error."""
+
+    def __init__(self, ffmpeg, folder, mislabelled=False):
+        folder.mkdir()
+        self.mislabelled = mislabelled
+        super().__init__(ffmpeg, folder, "hevc", 0)
+
+    def make(self):
+        self.rate = 2_000_000
+        tv.run(self.ffmpeg, "-f", "lavfi", "-i", f"testsrc2=s=640x360:r=24:d={tv.SECONDS}",
+               "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={tv.SECONDS}",
+               "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+               "-x265-params", "log-level=error:keyint=48:min-keyint=48:scenecut=0:open-gop=0:repeat-headers=1",
+               "-c:a", "ac3", "-ac", "2", self.source)
+
+    def streams(self):
+        return [
+            {"Type": "Video", "Index": 0, "Codec": "hevc", "Profile": "Main", "PixelFormat": "yuv420p", "BitDepth": 8,
+             "Level": 63, "Width": 640, "Height": 360, "BitRate": self.rate, "RealFrameRate": 24, "VideoRangeType": "SDR"},
+            {"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
+        ]
+
+    def master(self, query, raw):
+        text = super().master(query, raw).replace("hvc1.2.4.L120.B0", "hvc1.1.6.L63.B0").replace("1920x1080", "640x360")
+        return text.replace("mp4a.40.2", "ac-3") if self.mislabelled and self.copies(query) else text
+
+    def start(self, number, copy, ext, query):
+        super().start(number, copy, ext, {**query, "AudioCodec": "ac3"} if copy and self.mislabelled else query)
+
+
 class Emulator:
     def __init__(self, adb, serial, server_port):
         self.adb, self.server_port, self.port = [adb, "-s", serial], server_port, None
@@ -130,7 +163,7 @@ def wait_until(what, done, seconds=30):
 
 
 def ask_for_code(phone):
-    status, asked = phone.ask("/v1/pair", {"client_id": str(uuid.uuid4()), "client_name": "Test iPhone"})
+    status, asked = phone.ask("/v1/pair", {"client_id": phone.client, "client_name": "Test iPhone"})
     check(status == 202, "the TV is asked for a code")
     return asked["pairing_id"]
 
@@ -142,6 +175,9 @@ def pair(phone, emulator):
     check(status == 200, "the code from the screen pairs the phone")
     phone.token = reply["token"]
     step.done()
+    check(phone.ask("/v1/state")[0] == 200, "a signed request is accepted")
+    status, reply = phone.ask("/v1/state", bearer=True)
+    check((status, reply["error"]["code"]) == (401, "unpaired"), "the token alone is not")
 
 
 def plays(phone, what, film, start="beginning", reached=0.5):
@@ -195,6 +231,8 @@ def with_permission(phone, emulator, server, film):
     emulator.run("shell", "appops", "set", APP, "SYSTEM_ALERT_WINDOW", "allow")
     state = plays(phone, "a choice opens the closed app and plays from its resume point", film, "resume", 29)
     check(state["item"]["title"] == "Last Local" and abs(state["duration"] - tv.SECONDS) < 2, "Now Playing names it")
+    check((server.film.starts, server.film.encodes) == (1, 0),
+          f"the server copied it and began once, at the resume point ({server.film.starts}, {server.film.encodes})")
     now = phone.ask("/v1/state")[1]["position"]
     phone.wait("the picture moves", lambda s: s["position"] > now + 2)
     check(phone.command("pause")["status"] == "paused", "pause")
@@ -224,6 +262,19 @@ def with_permission(phone, emulator, server, film):
     emulator.step("closeTheApp").done()
 
 
+def with_a_copy_that_fails(phone, emulator, server, film):
+    good, server.film = server.film, server.mislabelled
+    plays(phone, "a copy whose sound this TV cannot play is replaced at the same place", film, "resume", 29)
+    phone.command("pause")
+    check((server.film.starts, server.film.encodes) == (2, 1),
+          f"by one encoded film ({server.film.starts}, {server.film.encodes})")
+    check(phone.ask("/v1/state")[1]["position"] < 60, "and not from another place")
+    emulator.step("seeTheVideo", name="5-encoded-instead").done()
+    phone.command("stop")
+    server.film = good
+    emulator.step("closeTheApp").done()
+
+
 def after_reboot(phone, emulator, film):
     emulator.reboot()
     check("allow" in emulator.run("shell", "appops", "get", APP, "SYSTEM_ALERT_WINDOW"), "the permission is still there")
@@ -247,15 +298,13 @@ def main():
     parser.add_argument("--shipped", action="store_true",
                         help="a release package on an image that runs ARM code: it keeps no sign-in at a server on "
                              "loopback, so the reboot is left out")
-    parser.add_argument("--stream", type=Path, help="a folder that make_stream filled earlier, instead of ffmpeg")
     parser.add_argument("--pictures", type=Path, help="save the screenshots here")
     args = parser.parse_args()
     if not args.serial.startswith("emulator-"):
         parser.error("only an emulator: this replaces the app and reboots")
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
-        server.hls = args.stream or Path(folder)
-        if not args.stream:
-            tv.make_stream(args.ffmpeg, server.hls)
+        server.film = Film(args.ffmpeg, Path(folder) / "film")
+        server.mislabelled = Film(args.ffmpeg, Path(folder) / "mislabelled", mislabelled=True)
         server.fixture = (tv.fake.movie(tv.SECONDS), {}, b"", b"")
         server.stopped, server.sheets, server.subtitle_requests, server.devices = 0, 0, [], set()
         Thread(target=server.serve_forever, daemon=True).start()
@@ -275,6 +324,7 @@ def main():
             first_use(phone, emulator, server)
             film = without_permission(phone, emulator)
             with_permission(phone, emulator, server, film)
+            with_a_copy_that_fails(phone, emulator, server, film)
             if not args.shipped:
                 after_reboot(phone, emulator, film)
             emulator.step("turnOff").done()
@@ -295,6 +345,7 @@ def main():
                 subprocess.run([*emulator.adb, "pull", f"/sdcard/Android/data/{TEST}/files/.", str(args.pictures)],
                                capture_output=True)
                 (args.pictures / "logcat.txt").write_text(emulator.logs + emulator.run("logcat", "-d"))
+        server.film.stop()
         server.shutdown()
 
 

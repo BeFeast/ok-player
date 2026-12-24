@@ -19,7 +19,7 @@ class TvApp : Application() {
         // Rust's default is a folder that apps cannot write.
         Os.setenv("TMPDIR", cacheDir.path, true)
         val client = JellyfinClient()
-        session = Session(KeystoreGrants(File(noBackupFilesDir, "jellyfin")), scope, client::send)
+        session = Session(KeystoreGrants(File(noBackupFilesDir, "jellyfin")), scope, TvFormats(this)::read, client::send)
         video = VideoPlayer(this, session, scope)
         val server = NativeRemoteServer(File(noBackupFilesDir, "remote"), playerName(this), client)
         remote = PhoneRemote(

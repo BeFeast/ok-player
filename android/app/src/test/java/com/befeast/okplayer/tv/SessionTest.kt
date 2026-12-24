@@ -103,6 +103,46 @@ class SessionTest {
     }
 
     @Test
+    fun aCopyThatFailsIsEncodedOnceFromTheSamePlace() = runTest {
+        val core = FakeCore(this)
+        core.session.pair()
+        core.session.present(FakeCore.FILM, 30.0)
+        val shown = core.session.presentation!!
+        val opens = core.session.opens
+        assertNotNull(core.session.stream(shown))
+        core.session.attach(FakeTransport(), shown)
+        core.session.showing(shown)
+        assertTrue(core.session.encodeInstead(shown, 42.5))
+        // For the phone it is the same video, opening again.
+        assertSame(shown, core.session.presentation)
+        assertEquals(opens, core.session.opens)
+        assertEquals(HostState.Status.OPENING, core.session.hostState().status)
+        core.replies["tvplay"] = { Reply(stream = "http://127.0.0.1:4811/test/master.m3u8") }
+        assertNotNull(core.session.stream(shown))
+        assertEquals(listOf("tvplay", "tvstop", "tvplay"), core.actions.takeLast(3))
+        val asked = core.requests.filter { it.getString("action") == "tvplay" }
+        assertEquals(listOf(30.0, 42.5), asked.map { it.getDouble("start") })
+        assertEquals(listOf(false, true), asked.map { it.getBoolean("safe") })
+        assertTrue(asked.all { it.getJSONObject("tv").getInt("aac") == 8 })
+        assertFalse(core.session.encodeInstead(shown, 43.0))
+        // Another opening of the film may be copied again.
+        core.session.present(FakeCore.FILM)
+        assertFalse(core.session.presentation!!.safe)
+        assertFalse(core.session.encodeInstead(shown, 1.0))
+    }
+
+    @Test
+    fun anEncodedFilmThatFailsIsNotAskedForAgain() = runTest {
+        val core = FakeCore(this)
+        core.session.pair()
+        core.replies["tvplay"] = { Reply(stream = "http://127.0.0.1:4810/test/master.m3u8") }
+        core.session.play(FakeCore.FILM)
+        val shown = core.session.presentation!!
+        assertNotNull(core.session.stream(shown))
+        assertFalse(core.session.encodeInstead(shown, 0.0))
+    }
+
+    @Test
     fun onlyTheLoopbackManifestReachesThePlayer() = runTest {
         for (url in listOf(
             "https://example.org/master.m3u8", "http://127.0.0.1.example.org:1/master.m3u8",
@@ -122,6 +162,8 @@ class SessionTest {
             """{"entries":[{"id":"1","title":"Arrival","kind":"Episode","folder":false,"collection":null,
             "video":{"id":"1","series":"Space","season":1,"episode":3,"year":null}}],"nextOffset":null,"error":null}""",
         )
+        assertTrue(Reply.parse("""{"stream":"x","copied":true}""").copied)
+        assertFalse(reply.copied)
         assertNull(reply.error)
         assertNull(reply.nextOffset)
         val item = reply.entries!!.single()

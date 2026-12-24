@@ -47,10 +47,30 @@ normal shutdown, and a TV that loses its power before then forgets the permissio
 ## Playback
 
 The core's loopback HLS stream for Apple TV serves here too, so Media3 never sees the server's
-address or token. The server sends H.264 up to 1080p with stereo AAC and remuxes or converts
-when the file is something else. Direct Play would need a new reader for ranges and a list of
-what each box decodes. Leaving the app closes the video. Playback is not reported to Jellyfin,
+address or token. Direct Play would need a new reader for ranges.
+
+Starting with 0.1.1 the server copies the film's own picture and sound where this TV plays
+them, which opens a film sooner. For each video `TvFormats.kt` asks Android and Media3, and
+`okp-core/src/jellyfin/tv_format.rs` chooses:
+
+| What | Copied when |
+| --- | --- |
+| H.264 High, HEVC Main and Main 10 | a hardware decoder names the profile, level, size, picture rate and bitrate; a decoder in software counts up to 1280×720 at 30 pictures a second |
+| HDR10, HDR10+, HLG, the base layer of Dolby Vision 7 and 8 | the screen shows HDR10, or HLG for HLG |
+| AAC, AC-3, E-AC-3 | the TV decodes that many channels, or what is behind HDMI takes them |
+
+Other sound of a copied film becomes stereo AAC. Any other film becomes H.264 up to 1080p with
+stereo AAC. If a copied film fails, shows nothing for 20 seconds, or has a picture or sound that
+Media3 leaves out without an error, the app asks once for the encoded one at the same place.
+
+The stream opens at the resume point, and the server starts ffmpeg once for it. Leaving the app closes the video. Playback is not reported to Jellyfin,
 and there are no subtitles yet.
+
+## Changes
+
+- **0.1.1** (2): films are copied where the TV plays them, and open at the resume point. The
+  player accepts only signed requests from a phone, so the iPhone app must be one that signs.
+- **0.1.0** (1): the first version.
 
 ## Build
 
@@ -72,13 +92,15 @@ keystore and a file with its password. An update must have the same key.
 ## Check
 
 `verify-remote.py` runs the whole way on a TV emulator: sign-in with the arrows, pairing, play
-from a closed app with and without the permission, transport, a reboot, and the switch. The
+from a closed app with and without the permission, transport, a copied film, one whose sound
+the TV cannot play, a reboot, and the switch. Every request of its phone is signed. The
 steps on the TV are in `tvtest/`. The emulator's core is built with the feature
 `loopback-fixtures`, which keeps a sign-in at the synthetic server; a release has it not.
 With `--shipped` and a signed release it leaves the reboot out; that needs an image that runs
 ARM code, such as Android TV 14 for x86.
 
 ```sh
+# needs ffmpeg with libx264 and libx265
 android/verify-remote.py --serial emulator-5554 --pictures "$pictures" \
     --app android/app/build/outputs/apk/debug/app-debug.apk \
     --test android/tvtest/build/outputs/apk/debug/tvtest-debug.apk

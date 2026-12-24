@@ -35,9 +35,10 @@ class FakeCore(scope: CoroutineScope, val store: MemoryGrants = MemoryGrants()) 
             listOf(FILM, EPISODE).find { it.id == request.getString("id") }
                 ?.let { Reply(rows = listOf(it)) } ?: Reply(error = "Unknown")
         },
-        "tvplay" to { Reply(stream = "http://127.0.0.1:4810/test/master.m3u8") },
+        "tvplay" to { Reply(stream = "http://127.0.0.1:4810/test/master.m3u8", copied = true) },
     )
-    val session = Session(store, scope) { request ->
+    var tv = JSONObject().put("aac", 8)
+    val session = Session(store, scope, { tv }) { request ->
         requests += request
         replies[request.getString("action")]?.invoke(request) ?: Reply()
     }

@@ -16,11 +16,15 @@ A Simulator's player refuses HDR, so `hdr10` checks there that the TV asks for H
 computer.
 """
 import argparse
+import base64
+import hashlib
+import hmac
 import importlib.util
 import json
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -51,6 +55,10 @@ class Server:
         self.lock = threading.Lock()
         self.job, self.first, self.key, self.out = None, 0, None, None
         self.starts, self.encodes = 0, 0
+        self.make()
+
+    def make(self):
+        ffmpeg, folder, film = self.ffmpeg, self.folder, self.film
         x265 = "log-level=error:keyint=48:min-keyint=48:scenecut=0:open-gop=0:repeat-headers=1"
         if film == "hdr10":
             x265 += (":hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:max-cll=1000,400:"
@@ -225,13 +233,35 @@ class Jellyfin(fake.Fixture):
 
 class Phone:
     def __init__(self, port):
-        self.base, self.token, self.log = f"http://127.0.0.1:{port}", "", []
+        self.base, self.token, self.client = f"http://127.0.0.1:{port}", "", str(uuid.uuid4())
+        self.player, self.ahead = None, 0
 
-    def ask(self, path, body=None):
-        headers = {"Host": "okplayer.local", "Authorization": f"Bearer {self.token}"}
-        data = None
-        if body is not None:
-            data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+    def ask(self, path, body=None, bearer=False):
+        """Signed once the phone is paired, as docs/remote-protocol.md says. `bearer` sends the token itself."""
+        data = None if body is None else json.dumps(body).encode()
+        if not self.token or bearer:
+            return self.send(path, data, f"Bearer {self.token}")
+        for _ in range(2):
+            if not self.player:
+                self.player = self.send("/v1/info", None, "")[1]
+                self.ahead = self.player["session"]["now"] - time.time()
+            status, reply = self.send(path, data, self.signature(path, data))
+            if status != 401 or reply["error"]["code"] != "stale":
+                break
+            self.player = None  # It has started again since.
+        return status, reply
+
+    def signature(self, path, data):
+        session, at, nonce = self.player["session"]["id"], str(int(time.time() + self.ahead)), secrets.token_urlsafe(24)
+        text = "\n".join(["okplayer-1", self.player["id"], session, at, nonce, "GET" if data is None else "POST", path,
+                          hashlib.sha256(data or b"").hexdigest()])
+        mac = hmac.digest(hashlib.sha256(self.token.encode()).digest(), text.encode(), "sha256")
+        return f"OKPlayer {self.client}.{session}.{at}.{nonce}.{base64.urlsafe_b64encode(mac).decode().rstrip('=')}"
+
+    def send(self, path, data, authorization):
+        headers = {"Host": "okplayer.local", "Authorization": authorization}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.base + path, data, headers)
         try:
             with urllib.request.urlopen(request, timeout=20) as reply:
@@ -280,10 +310,9 @@ def wait_for_app(phone):
 
 
 def pair(phone, code_file):
-    client = str(uuid.uuid4())
     for _ in range(3):
         code_file.unlink(missing_ok=True)
-        status, asked = phone.ask("/v1/pair", {"client_id": client, "client_name": "Test iPhone"})
+        status, asked = phone.ask("/v1/pair", {"client_id": phone.client, "client_name": "Test iPhone"})
         check(status == 202, "the TV shows a code")
         print("write the six digits into the code file", flush=True)
         end = time.monotonic() + 58

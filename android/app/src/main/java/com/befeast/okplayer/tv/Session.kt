@@ -21,7 +21,14 @@ interface Transport {
 }
 
 /** One opened video. Two openings of the same film are two presentations. */
-class Presentation(val item: Item, val start: Double)
+class Presentation(val item: Item, start: Double) {
+    /** Where its stream opens. */
+    var start = start; internal set
+    /** The film's own picture, which this TV may still fail to play. */
+    var copied = false; internal set
+    /** A copy has failed. The server encodes it instead. */
+    var safe = false; internal set
+}
 
 enum class Phase { LOADING, SHOWING, FAILED }
 
@@ -37,6 +44,8 @@ enum class Failure(val message: String) {
 class Session(
     private val store: GrantStore,
     private val scope: CoroutineScope,
+    /** What this TV plays, for the core's choice of a stream. */
+    private val formats: suspend () -> JSONObject,
     private val send: suspend (JSONObject) -> Reply,
 ) {
     private var epoch = 0
@@ -273,8 +282,13 @@ class Session(
         val video = request.item.video
         if (presentation !== request || streamOwner != null || video == null) return null
         streamOwner = request
-        val reply = send(action("tvplay", "id" to video.id))
+        val tv = formats()
         if (presentation !== request) return null
+        val reply = send(
+            action("tvplay", "id" to video.id, "start" to request.start, "safe" to request.safe, "tv" to tv),
+        )
+        if (presentation !== request) return null
+        request.copied = reply.copied
         if (reply.expired || reply.accessDenied) {
             closeVideo(request)
             accept(reply, epoch)
@@ -296,6 +310,18 @@ class Session(
         if (presentation !== request || phase != Phase.LOADING) return
         phase = Phase.SHOWING
         onPlaybackChange()
+    }
+
+    /** Once for each video: a copy failed at this place, so the encoded film opens there. */
+    fun encodeInstead(request: Presentation, position: Double): Boolean {
+        if (presentation !== request || !request.copied || request.safe) return false
+        request.safe = true
+        request.start = position
+        phase = Phase.LOADING
+        transport = null
+        releaseStream(request)
+        onPlaybackChange()
+        return true
     }
 
     fun fail(request: Presentation, why: Failure) {
