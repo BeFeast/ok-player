@@ -2802,3 +2802,184 @@ pub(crate) fn open_seek_preview(controls: &Controls) {
         );
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{
+        AppStylesheet, descendants_with_class, find_descendant, on_gtk_thread, settle_main_loop,
+        test_application,
+    };
+
+    /// The production controls over a picture, in a mapped window that listens for clicks.
+    fn player_with_controls() -> (
+        gtk::ApplicationWindow,
+        gtk::Overlay,
+        Controls,
+        Rc<ChromeVisibility>,
+    ) {
+        let window = gtk::ApplicationWindow::builder()
+            .application(&test_application())
+            .default_width(1100)
+            .default_height(600)
+            .build();
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let toast = Rc::new(StatusToast::new());
+        let chrome = Rc::new(ChromeVisibility::new());
+        let bounds = Rc::new(RefCell::new(None));
+        let controls = build_controls(
+            &window,
+            Rc::clone(&bounds),
+            Rc::clone(&state),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+            Rc::clone(&toast),
+            Rc::clone(&chrome),
+        );
+        let player = gtk::Overlay::new();
+        player.set_child(Some(&gtk::DrawingArea::new()));
+        player.add_overlay(&controls_bar(&controls));
+        let reach = PlayerCommandReach {
+            play: controls.play_button.clone(),
+            screenshot: controls.screenshot_button.clone(),
+            fullscreen: controls.fullscreen_button.clone(),
+            chapters: controls.chapters_button.clone(),
+            window_bounds: bounds,
+        };
+        connect_player_context_menu(&player, &window, state, toast, Rc::clone(&chrome), reach);
+        window.set_child(Some(&player));
+        window.present();
+        settle_main_loop(40);
+        (window, player, controls, chrome)
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn volume_and_audio_tracks_do_not_look_or_read_alike() {
+        on_gtk_thread(|| {
+            let _css = AppStylesheet::install();
+            let (window, _, controls, _) = player_with_controls();
+            let volume = find_descendant::<gtk::Image>(controls.volume.widget().upcast_ref())
+                .and_then(|icon| icon.icon_name())
+                .expect("the volume control shows a named icon");
+            assert!(volume.starts_with("okp-audio-volume-"), "{volume}");
+
+            let tracks = controls.audio_button.upcast_ref::<gtk::Widget>();
+            assert_eq!(
+                tracks.tooltip_text().as_deref(),
+                Some("Audio tracks / output")
+            );
+            assert!(
+                find_descendant::<gtk::DrawingArea>(tracks).is_some()
+                    && find_descendant::<gtk::Image>(tracks).is_none(),
+                "the audio tracks button draws its own note, not a second speaker"
+            );
+            for (name, control) in [
+                ("volume", controls.volume.scale.upcast_ref::<gtk::Widget>()),
+                ("audio tracks", tracks),
+            ] {
+                assert!(
+                    gtk::test_accessible_has_property(control, gtk::AccessibleProperty::Label),
+                    "a screen reader has no name for {name}"
+                );
+            }
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_three_dots_open_the_command_menu() {
+        on_gtk_thread(|| {
+            let _css = AppStylesheet::install();
+            let (window, _, controls, _) = player_with_controls();
+            controls.more_button.popup();
+            settle_main_loop(10);
+            let menu = controls.more_button.popover().expect("the menu");
+            assert!(!descendants_with_class(menu.upcast_ref(), "okp-command-row").is_empty());
+            controls.more_button.popdown();
+            settle_main_loop(20);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_right_click_opens_the_player_menu_over_the_picture_but_not_over_the_controls() {
+        on_gtk_thread(|| {
+            let _css = AppStylesheet::install();
+            let (window, player, controls, chrome) = player_with_controls();
+
+            let controllers = player.observe_controllers();
+            let right_click = (0..controllers.n_items())
+                .filter_map(|index| controllers.item(index).and_downcast::<gtk::GestureClick>())
+                .find(|click| click.button() == gdk::BUTTON_SECONDARY)
+                .expect("the player listens for a right click");
+            let opens_menu = |x: f64, y: f64| {
+                right_click.emit_by_name::<()>("pressed", &[&1_i32, &x, &y]);
+                let menus: Vec<_> = descendants_with_class(
+                    player.upcast_ref(),
+                    PlayerPopoverKind::AdvancedCommands.css_class(),
+                )
+                .into_iter()
+                .filter_map(|menu| menu.downcast::<gtk::Popover>().ok())
+                .filter(|menu| menu.parent().as_ref() == Some(player.upcast_ref()))
+                .collect();
+                assert_eq!(
+                    chrome.pin_count.get(),
+                    menus.len() as u32,
+                    "the controls stay for as long as the menu is open"
+                );
+                for menu in &menus {
+                    menu.popdown();
+                }
+                settle_main_loop(30);
+                !menus.is_empty()
+            };
+
+            assert!(opens_menu(550.0, 150.0), "over the picture");
+            for (name, control) in [
+                ("play", controls.play_button.upcast_ref::<gtk::Widget>()),
+                ("elapsed time", controls.elapsed_label.upcast_ref()),
+                ("total time", controls.duration_label.upcast_ref()),
+                ("timeline", controls.timeline.upcast_ref()),
+                ("volume", controls.volume.widget().upcast_ref()),
+            ] {
+                let area = control.compute_bounds(&player).expect("a laid out control");
+                assert!(area.width() > 0.0 && area.height() > 0.0, "{name} is shown");
+                assert!(
+                    !opens_menu(
+                        f64::from(area.x() + area.width() / 2.0),
+                        f64::from(area.y() + area.height() / 2.0),
+                    ),
+                    "a right click on {name} opened the player menu"
+                );
+            }
+            assert!(opens_menu(550.0, 150.0), "and over the picture again");
+
+            let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            panel.add_css_class("okp-up-next-panel");
+            let edge = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            edge.add_css_class("okp-resize-handle");
+            let others: [gtk::Widget; 9] = [
+                panel.upcast(),
+                edge.upcast(),
+                gtk::Entry::new().upcast(),
+                gtk::TextView::new().upcast(),
+                gtk::SpinButton::with_range(0.0, 1.0, 1.0).upcast(),
+                gtk::DropDown::from_strings(&["one"]).upcast(),
+                gtk::Switch::new().upcast(),
+                gtk::ListBoxRow::new().upcast(),
+                gtk::Scrollbar::new(gtk::Orientation::Vertical, gtk::Adjustment::NONE).upcast(),
+            ];
+            for widget in others {
+                player.add_overlay(&widget);
+                assert!(
+                    player_context_menu_target_is_interactive(&player, &widget),
+                    "{widget:?} keeps its own clicks"
+                );
+            }
+            window.destroy();
+        });
+    }
+}

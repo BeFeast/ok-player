@@ -2570,3 +2570,209 @@ pub(crate) fn drain_mpv_events(
 
     auto_fit_dimensions
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{
+        AppStylesheet, descendants_with_class, find_descendant, on_gtk_thread, settle_main_loop,
+        test_application,
+    };
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_command_menu_walks_its_pages_and_runs_the_first_match_of_a_search() {
+        on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder()
+                .application(&test_application())
+                .default_width(900)
+                .default_height(700)
+                .build();
+            let anchor = gtk::MenuButton::new();
+            let popover = gtk::Popover::new();
+            anchor.set_popover(Some(&popover));
+            window.set_child(Some(&anchor));
+            window.present();
+            settle_main_loop(20);
+
+            let root = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+                current_file: Some(root.path().join("film.mkv")),
+                ..PlayerState::default()
+            }));
+            let reach = PlayerCommandReach {
+                play: gtk::Button::new(),
+                screenshot: gtk::Button::new(),
+                fullscreen: gtk::Button::new(),
+                chapters: gtk::Button::new(),
+                window_bounds: Rc::new(RefCell::new(None)),
+            };
+            let screenshots = Rc::new(Cell::new(0));
+            let taken = Rc::clone(&screenshots);
+            reach
+                .screenshot
+                .connect_clicked(move |_| taken.set(taken.get() + 1));
+
+            let rows = || descendants_with_class(popover.upcast_ref(), "okp-command-row");
+            let labels = || -> Vec<String> {
+                descendants_with_class(popover.upcast_ref(), "okp-command-row-label")
+                    .into_iter()
+                    .filter_map(|label| label.downcast::<gtk::Label>().ok())
+                    .map(|label| label.text().into())
+                    .collect()
+            };
+            let press = |label: &str| {
+                let index = labels()
+                    .iter()
+                    .position(|shown| shown == label)
+                    .unwrap_or_else(|| panic!("no row {label}"));
+                rows()[index]
+                    .downcast_ref::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+            };
+            let home = [
+                "Play / Pause",
+                "Subtitles",
+                "Audio",
+                "Chapters",
+                "Screenshot",
+                "Fullscreen",
+                "Video",
+                "Playback",
+                "Window",
+                "Tools / Advanced",
+                "Close Media",
+                "Settings...",
+                "Send Feedback…",
+            ];
+
+            // The three dots and a right click show the same menu.
+            for (opened, surface) in [
+                PlayerCommandSurface::More,
+                PlayerCommandSurface::ContextMenu,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                popover.popup();
+                populate_command_popover(
+                    &popover,
+                    &window,
+                    Rc::clone(&state),
+                    Rc::new(StatusToast::new()),
+                    &reach,
+                    surface,
+                );
+                settle_main_loop(5);
+                assert_eq!(labels(), home, "{surface:?}");
+
+                press("Playback");
+                assert_eq!(labels()[0], "Playback", "the way back stands first");
+                assert_eq!(
+                    labels().len(),
+                    PlayerCommandMenuPage::Playback.commands().len() + 1
+                );
+                press("Playback");
+                assert_eq!(labels(), home, "back from the page");
+
+                let search = find_descendant::<gtk::Entry>(popover.upcast_ref()).unwrap();
+                assert_eq!(
+                    search.icon_name(gtk::EntryIconPosition::Primary).as_deref(),
+                    Some("okp-system-search-symbolic")
+                );
+                search.set_text("no such command");
+                assert!(labels().is_empty());
+                assert_eq!(
+                    descendants_with_class(popover.upcast_ref(), "okp-command-no-results").len(),
+                    1,
+                    "a search without a match says so"
+                );
+                search.set_text("screenshot");
+                assert_eq!(labels()[0], "Screenshot");
+                search.emit_activate();
+                assert_eq!(
+                    screenshots.get(),
+                    opened + 1,
+                    "Enter takes the screenshot, once"
+                );
+                settle_main_loop(20);
+                assert!(!popover.is_visible(), "and closes the menu");
+            }
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_high_contrast_theme_reaches_the_search_of_the_command_menu() {
+        on_gtk_thread(|| {
+            let _css = AppStylesheet::install();
+            let window = gtk::ApplicationWindow::builder()
+                .application(&test_application())
+                .build();
+            let anchor = gtk::MenuButton::new();
+            let popover = gtk::Popover::new();
+            popover.add_css_class("okp-command-popover");
+            anchor.set_popover(Some(&popover));
+            window.set_child(Some(&anchor));
+            let reach = PlayerCommandReach {
+                play: gtk::Button::new(),
+                screenshot: gtk::Button::new(),
+                fullscreen: gtk::Button::new(),
+                chapters: gtk::Button::new(),
+                window_bounds: Rc::new(RefCell::new(None)),
+            };
+            let desktop = gtk::Settings::default().expect("the settings of the display");
+            let theme = desktop.gtk_theme_name();
+            desktop.set_gtk_theme_name(Some("HighContrast"));
+            populate_command_popover(
+                &popover,
+                &window,
+                Rc::new(RefCell::new(PlayerState::default())),
+                Rc::new(StatusToast::new()),
+                &reach,
+                PlayerCommandSurface::More,
+            );
+            let search = find_descendant::<gtk::Entry>(popover.upcast_ref()).unwrap();
+            let ink = search.color();
+            let dark = popover.has_css_class("is-dark");
+            desktop.set_gtk_theme_name(theme.as_deref());
+            window.destroy();
+            let full = if dark {
+                gdk::RGBA::WHITE
+            } else {
+                gdk::RGBA::BLACK
+            };
+            assert_eq!(ink, full, "text without transparency");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn online_subtitle_search_is_announced_but_cannot_be_pressed() {
+        on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder()
+                .application(&test_application())
+                .build();
+            let popover = gtk::Popover::new();
+            populate_subtitle_popover(
+                &popover,
+                &window,
+                Rc::new(RefCell::new(PlayerState::default())),
+                Rc::new(StatusToast::new()),
+            );
+            let rows = descendants_with_class(popover.upcast_ref(), "okp-online-subtitle-row");
+            assert_eq!(rows.len(), 1);
+            let label = descendants_with_class(&rows[0], "okp-track-row-label")[0]
+                .clone()
+                .downcast::<gtk::Label>()
+                .unwrap();
+            assert_eq!(label.text(), "Find subtitles online…");
+            assert!(!rows[0].is_sensitive(), "there is no provider to ask");
+            assert!(rows[0].tooltip_text().is_some(), "and the row says why");
+            window.destroy();
+        });
+    }
+}
