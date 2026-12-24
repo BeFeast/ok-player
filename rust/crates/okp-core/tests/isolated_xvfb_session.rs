@@ -896,6 +896,10 @@ impl SmokeRun {
         let egl = "egl=/usr/share/glvnd/egl_vendor.d/50_mesa.json";
         assert_eq!(self.calls("xvfb"), [format!("{egl} -screen 0 {screens}")]);
         assert_eq!(self.calls("dbus"), ["display=:7.0"]);
+        let managers: Vec<_> = managers
+            .iter()
+            .map(|display| format!("{display} --sm-client-disable"))
+            .collect();
         assert_eq!(self.calls("xfwm4"), managers);
         assert!(self.calls("unisolated").is_empty());
     }
@@ -924,12 +928,12 @@ case "$name" in
     : >"$1"
     log "dbus-names cache=$XDG_CACHE_HOME runtime=$XDG_RUNTIME_DIR ${*:2}"
     [[ "$FAULT" != names-held ]] ;;
-  xfwm4) log "xfwm4 $DISPLAY"; exec /bin/sleep 30 ;;
+  xfwm4) log "xfwm4 $DISPLAY $*"; exec /bin/sleep 30 ;;
   xprop)
     for _ in {1..500}; do grep -q '^xfwm4 ' "$WORLD/calls" && break; /bin/sleep 0.01; done
     [[ "$FAULT" != wm-never && "$FAULT$DISPLAY" != wm-primary-only:7.1 &&
       "$*" == '-root _NET_SUPPORTING_WM_CHECK' ]] && echo 'WM_CHECK: window id # 0x2000' ;;
-  pkg-config) echo -lX11 ;;
+  pkg-config) [[ "$*" != *--libs* ]] || echo -lX11 ;;
   cc) log "cc $*" ;;
   import|ffmpeg) log "$name $*"; : >"${!#}" ;;
   magick) [[ "$*" == *playing* ]] && echo 0 || echo 1 ;;
