@@ -617,7 +617,7 @@
                            TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                            Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                 <TextBlock Grid.Column="2" Text="{x:Bind Vm.CurrentTimeText, Mode=OneWay}" FontSize="12" VerticalAlignment="Center"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                           Typography.NumeralAlignment="Tabular" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 <Button Grid.Column="3" Click="OnReturnToVideoClick" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
                         CornerRadius="7" Padding="14,7" BorderThickness="0">
                     <TextBlock x:Name="ReturnButtonText" Text="Return to video" FontSize="12.5" FontWeight="SemiBold" />
@@ -701,7 +701,7 @@
                         <FontIcon Glyph="&#xE893;" FontSize="17" Foreground="White" />
                     </Button>
                     <TextBlock Grid.Column="3" Text="{x:Bind Vm.CurrentTimeText, Mode=OneWay}" VerticalAlignment="Center"
-                               MinWidth="54" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium" Tapped="OnTrailingTimeTapped" />
+                               Typography.NumeralAlignment="Tabular" MinWidth="54" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium" Tapped="OnTrailingTimeTapped" />
 
                     <ctl:SeekBar x:Name="Seek" Grid.Column="4" VerticalAlignment="Center"
                                  Fraction="{x:Bind Vm.PositionFraction, Mode=OneWay}"
@@ -712,7 +712,7 @@
                                  AbLoopB="{x:Bind Vm.AbLoopBFraction, Mode=OneWay}" />
 
                     <TextBlock Grid.Column="5" Text="{x:Bind Vm.TrailingTimeText, Mode=OneWay}" VerticalAlignment="Center"
-                               MinWidth="62" TextAlignment="Right" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium"
+                               Typography.NumeralAlignment="Tabular" MinWidth="62" TextAlignment="Right" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium"
                                Tapped="OnTrailingTimeTapped" />
 
                     <!-- volume: mute icon + inline bar + readout (scroll to adjust, click % to type; boost reads amber) -->
@@ -910,7 +910,8 @@
                         <Image x:Name="PreviewImage" Stretch="UniformToFill" />
                     </Border>
                     <StackPanel Padding="9,6">
-                        <TextBlock x:Name="PreviewTime" Text="0:00" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                        <TextBlock x:Name="PreviewTime" Text="0:00" FontSize="12" FontWeight="SemiBold" Foreground="White"
+                                   Typography.NumeralAlignment="Tabular" />
                         <TextBlock x:Name="PreviewChapter" FontSize="10" Foreground="#A6FFFFFF" Margin="0,1,0,0"
                                    TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
                     </StackPanel>

@@ -29,15 +29,18 @@ public sealed class Playlist
     private readonly List<string> _items;  // files, natural-sorted (stable identity order)
     private List<int> _order;              // playback order: indices into _items (identity unless shuffled)
     private readonly Random _rng;
+    private readonly IEqualityComparer<string> _paths = MediaPathComparer.Instance;
     private bool _shuffle;
 
     /// <summary>Build a playlist from a set of paths, cursor on <paramref name="current"/>. <paramref name="sort"/>
     /// natural-sorts the items (the folder case); pass false to keep the given order (an .m3u's order matters).</summary>
     public Playlist(IEnumerable<string> items, string current, bool sort = true) : this(items, current, new Random(), sort) { }
 
-    // Seam for deterministic shuffle tests.
-    internal Playlist(IEnumerable<string> items, string current, Random rng, bool sort = true)
+    // Seam for deterministic shuffle tests, and for counting how often paths are compared.
+    internal Playlist(IEnumerable<string> items, string current, Random rng, bool sort = true,
+        IEqualityComparer<string>? paths = null)
     {
+        _paths = paths ?? _paths;
         _items = new List<string>(items);
         if (sort)
             _items.Sort(NaturalComparer.Instance);
@@ -103,14 +106,12 @@ public sealed class Playlist
     /// entries selected for Play Next move to that slot; Append skips entries that are already queued.</summary>
     public int? QueueInsert(string current, IEnumerable<string> additions, QueueInsertMode mode)
     {
+        // Both lists can hold thousands of files, so they are compared through sets.
         var selected = new List<string>();
+        var known = new HashSet<string>(_paths);
         foreach (string addition in additions)
-        {
-            if (string.IsNullOrWhiteSpace(addition) || SamePath(addition, current) ||
-                selected.Exists(path => SamePath(path, addition)))
-                continue;
-            selected.Add(addition);
-        }
+            if (!string.IsNullOrWhiteSpace(addition) && !SamePath(addition, current) && known.Add(addition))
+                selected.Add(addition);
         if (selected.Count == 0)
             return null;
 
@@ -119,14 +120,14 @@ public sealed class Playlist
 
         if (mode == QueueInsertMode.Append)
         {
-            selected.RemoveAll(addition => _items.Exists(path => SamePath(path, addition)));
+            selected.RemoveAll(new HashSet<string>(_items, _paths).Contains);
             if (selected.Count == 0)
                 return null;
             _items.AddRange(selected);
         }
         else
         {
-            _items.RemoveAll(path => selected.Exists(addition => SamePath(path, addition)));
+            _items.RemoveAll(known.Contains);
             int currentIndex = IndexOf(current);
             _items.InsertRange(Math.Max(0, currentIndex) + 1, selected);
         }
@@ -279,6 +280,5 @@ public sealed class Playlist
 
     private int IndexOf(string path) => _items.FindIndex(p => SamePath(p, path));
 
-    private static bool SamePath(string left, string right) =>
-        HomeLead.IsSameMedia(left, right);
+    private bool SamePath(string left, string right) => _paths.Equals(left, right);
 }

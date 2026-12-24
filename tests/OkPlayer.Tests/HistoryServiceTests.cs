@@ -505,6 +505,23 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
+    public void AnEntryNamedWithParentSteps_IsFoundUnderThePlainName_AndIsOneRow()
+    {
+        var before = New();
+        before.Record(@"C:\media\lists\..\movie.mkv", 1800, 5000, subtitleId: 2);
+        before.AddBookmark(@"C:\media\lists\..\movie.mkv", 30);
+        before.Record(Movie, 90, 5000);
+        before.AddBookmark(Movie, 60);
+        before.Record(@"\\nas\films\lists\..\other.mkv", 700, 5000);
+
+        var h = New();
+        Assert.Equal((1800, 2), (h.Get(Movie)!.Position, h.Get(Movie)!.SubtitleId));
+        Assert.Equal(new[] { 30.0, 60.0 }, h.GetBookmarks(Movie));
+        Assert.Equal(700, h.Get(@"\\nas\films\other.mkv")!.Position);
+        Assert.Equal(2, h.All().Count);
+    }
+
+    [Fact]
     public void ThePlaceSavedLast_Wins_AndMarksOfBothStay()
     {
         var h = New();

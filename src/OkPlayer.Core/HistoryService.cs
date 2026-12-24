@@ -74,7 +74,7 @@ public sealed class HistoryService
     private readonly string? _posters;  // the folder of the pictures the player makes, or null when there is none
     private readonly object _disk = new(); // held around every use of _file, and always taken before _lock
     private readonly object _lock = new();
-    private Dictionary<string, FileRecord> _records = new(KeyComparer.Instance);
+    private Dictionary<string, FileRecord> _records = new(MediaPathComparer.Instance);
     private readonly MissingFiles _files; // which remembered files are gone, found out in the background
 
     // Other paths of files, through links, under which something may be saved. Not persisted.
@@ -82,7 +82,7 @@ public sealed class HistoryService
 
     private string? _playing; // the key of what is open in the player, or null
     // Removed by the viewer while it played: nothing is written down for these until the viewer opens them again.
-    private readonly HashSet<string> _removedWhilePlaying = new(KeyComparer.Instance);
+    private readonly HashSet<string> _removedWhilePlaying = new(MediaPathComparer.Instance);
     private int _keepDays;    // the retention asked for last; a file that is read late still has to be pruned
     private bool _busyNotice, _damagedNotice; // the viewer has yet to be told
 
@@ -284,14 +284,6 @@ public sealed class HistoryService
 
     private const string UntitledVideo = "YouTube video";
 
-    /// <summary>Addresses differ by case, as the ids of YouTube videos do. Windows paths don't.</summary>
-    private sealed class KeyComparer : IEqualityComparer<string>
-    {
-        public static readonly KeyComparer Instance = new();
-        public bool Equals(string? x, string? y) => x is null || y is null ? x == y : HomeLead.IsSameMedia(x, y);
-        public int GetHashCode(string key) => StringComparer.OrdinalIgnoreCase.GetHashCode(key);
-    }
-
     /// <summary>What an entry is kept under: the plain watch page of a YouTube video, otherwise the path itself.</summary>
     private static string Key(string path) => VideoAt(path)?.WatchUrl ?? path;
 
@@ -318,7 +310,7 @@ public sealed class HistoryService
 
     private static Dictionary<string, FileRecord> FromStored(Dictionary<string, FileRecord> stored)
     {
-        var records = new Dictionary<string, FileRecord>(KeyComparer.Instance);
+        var records = new Dictionary<string, FileRecord>(MediaPathComparer.Instance);
         foreach (var (key, record) in stored)
         {
             if (record is null)
@@ -327,7 +319,7 @@ public sealed class HistoryService
             record.UserChapters ??= new();
             records.TryAdd(Key(key), record);
         }
-        return records;
+        return HistoryNames.OnePerFile(records, Merge);
     }
 
     /// <summary>Say that files were reached through links before (or from Explorer still are). What was saved under
@@ -589,7 +581,7 @@ public sealed class HistoryService
             return HistoryEditResult.Unchanged;
         if (await _files.ConfirmAsync(paths) is not { } missing)
             return HistoryEditResult.NoAnswer;
-        var gone = new HashSet<string>(missing, KeyComparer.Instance);
+        var gone = new HashSet<string>(missing, MediaPathComparer.Instance);
         return RemoveWhere((path, _) => gone.Contains(path), byViewer: true, out int _);
     }
 
@@ -624,7 +616,7 @@ public sealed class HistoryService
         {
             foreach (var (path, _) in removed)
                 _alsoKnownAs.Remove(path);
-            if (byViewer && _playing is not null && names.Contains(_playing, KeyComparer.Instance))
+            if (byViewer && _playing is not null && names.Contains(_playing, MediaPathComparer.Instance))
                 _removedWhilePlaying.UnionWith(names);
         }
         DeleteUnusedPosters();
@@ -748,7 +740,7 @@ public sealed class HistoryService
         if (string.IsNullOrEmpty(path))
             return HistoryEditResult.Unchanged;
         path = Key(path);
-        return RemoveWhere((key, _) => KeyComparer.Instance.Equals(key, path), byViewer: true, out int _);
+        return RemoveWhere((key, _) => MediaPathComparer.Instance.Equals(key, path), byViewer: true, out int _);
     }
 
     /// <summary>The path of an entry, and the real paths of files that were reached through it.</summary>
@@ -775,7 +767,7 @@ public sealed class HistoryService
 
     private HashSet<string> Stale(int days)
     {
-        var stale = new HashSet<string>(KeyComparer.Instance);
+        var stale = new HashSet<string>(MediaPathComparer.Instance);
         if (days <= 0)
             return stale;
         DateTime cutoff = DateTime.UtcNow.AddDays(-days);

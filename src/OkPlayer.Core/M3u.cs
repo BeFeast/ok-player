@@ -21,7 +21,8 @@ public static class M3u
     }
 
     /// <summary>Parse `.m3u` text into ordered entry paths. Relative entries resolve against
-    /// <paramref name="baseDir"/> (the playlist file's folder); absolute paths and URLs pass through.</summary>
+    /// <paramref name="baseDir"/> (the playlist file's folder); absolute paths lose their <c>..</c> steps too, so a file has the
+    /// same path as when it is opened by itself. URLs pass through.</summary>
     public static List<string> Parse(string text, string? baseDir)
     {
         var result = new List<string>();
@@ -31,7 +32,7 @@ public static class M3u
             if (line.Length == 0 || line[0] == '#')
                 continue; // blank line or #EXTM3U / #EXTINF directive / comment
             bool absolute = Path.IsPathRooted(line) || line.Contains("://");
-            result.Add(absolute || baseDir is null ? line : Path.GetFullPath(Path.Combine(baseDir, line)));
+            result.Add(absolute || baseDir is null ? ParentSteps.Drop(line) : Path.GetFullPath(Path.Combine(baseDir, line)));
         }
         return result;
     }

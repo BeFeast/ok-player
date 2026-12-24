@@ -92,6 +92,30 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public void AnOldNameWithParentSteps_InAFileThatIsReadLate_IsStillTheSameFilm()
+    {
+        const string small = "https://www.youtube.com/watch?v=abcdefghijk", large = "https://www.youtube.com/watch?v=ABCDEFGHIJK";
+        var before = New();
+        before.Record(@"C:\media\lists\..\film.mkv", 3000, 6000, subtitleId: 2);
+        before.Record(small, 100, 3600);
+        before.Record(large, 200, 3600); // the two videos stay two while names are put in order
+        HistoryService h;
+        using (Lock())
+        {
+            h = New();
+            h.Record(Film, 20, 6000);
+        }
+        h.Record(Other, 1, 6000);
+
+        foreach (var service in new[] { h, New() })
+        {
+            Assert.Equal(new[] { Film, Other, small, large }.Order(), service.All().Select(x => x.Path).Order());
+            Assert.Equal((3000, 2), (service.Get(Film)!.Position, service.Get(Film)!.SubtitleId));
+            Assert.Equal((100, 200), (service.Get(small)!.Position, service.Get(large)!.Position));
+        }
+    }
+
+    [Fact]
     public void AFinishedFilmStartedAgainMeanwhile_IsNoLongerFinished()
     {
         New().Record(Film, 0, 6000, finished: true);
