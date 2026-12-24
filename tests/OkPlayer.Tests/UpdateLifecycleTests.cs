@@ -295,18 +295,53 @@ public class UpdateLifecycleTests
         Assert.Equal(UpdateStateKind.Available, again.State.Kind);
     }
 
-    [Fact]
-    public void ARefusedTransitionNeverChangesTheState()
-    {
-        var velopack = new UpdateLifecycle(InstallKind.WindowsVelopack, Complete("0.11.0"));
-        Assert.False(velopack.DownloadFinished());
-        Assert.False(velopack.ApplyNeedsRestart());
-        Assert.False(velopack.RestartedInto(Complete("0.12.0")));
-        Assert.Equal(UpdateStateKind.Idle, velopack.State.Kind);
+    private const string Target = "0.11.0-beta.0.15";
 
-        // A check in flight is not a settled state: nothing may start over it.
-        Assert.True(velopack.StartCheck());
-        Assert.False(velopack.StartCheck());
-        Assert.Equal(UpdateStateKind.Checking, velopack.State.Kind);
+    private static readonly Dictionary<string, Func<UpdateLifecycle, bool>> Steps = new()
+    {
+        ["check"] = life => life.StartCheck(),
+        ["found"] = life => life.CheckFound(Target),
+        ["found none"] = life => life.CheckFoundNone(),
+        ["check failed"] = life => life.CheckFailed("offline"),
+        ["download"] = life => life.StartDownload(),
+        ["downloaded"] = life => life.DownloadFinished(),
+        ["download failed"] = life => life.DownloadFailed("offline"),
+        ["apply"] = life => life.StartApply(),
+        ["applied"] = life => life.ApplyNeedsRestart(),
+        ["apply failed"] = life => life.ApplyFailed("busy"),
+        ["restarted"] = life => life.RestartedInto(Complete(Target)),
+        ["retry"] = life => life.RetryFailedUpdate(),
+    };
+
+    /// <summary>After the steps on the left only those on the right are taken. So nothing is installed that was not
+    /// downloaded, and a late answer to a check does not undo what came after it.</summary>
+    [Theory]
+    [InlineData("", "check")]
+    [InlineData("check", "found, found none, check failed")]
+    [InlineData("check, found none", "check")]
+    [InlineData("check, check failed", "check")]
+    [InlineData("check, found", "check, download")]
+    [InlineData("check, found, download", "downloaded, download failed")]
+    [InlineData("check, found, download, download failed", "check, retry")]
+    [InlineData("check, found, download, downloaded", "apply")]
+    [InlineData("check, found, download, downloaded, apply", "applied, apply failed")]
+    [InlineData("check, found, download, downloaded, apply, apply failed", "check, retry")]
+    [InlineData("check, found, download, downloaded, apply, applied", "restarted")]
+    [InlineData("check, found, download, downloaded, apply, applied, restarted", "check")]
+    public void ARefusedTransitionNeverChangesTheState(string way, string allowed)
+    {
+        foreach (var (name, step) in Steps)
+        {
+            var velopack = new UpdateLifecycle(InstallKind.WindowsVelopack, Complete("0.11.0-beta.0.14"));
+            foreach (string taken in way.Split(", ", StringSplitOptions.RemoveEmptyEntries))
+                Assert.True(Steps[taken](velopack), taken);
+            var (state, shown) = (velopack.State, velopack.Describe());
+
+            bool accepted = step(velopack);
+
+            Assert.Equal((name, allowed.Split(", ").Contains(name)), (name, accepted));
+            if (!accepted)
+                Assert.Equal((state, shown), (velopack.State, velopack.Describe()));
+        }
     }
 }

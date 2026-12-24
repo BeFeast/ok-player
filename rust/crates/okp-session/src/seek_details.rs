@@ -614,10 +614,6 @@ impl<F: Send + 'static> SessionPreviewWorker<F> {
         self.stop();
         self.thread.take();
     }
-
-    pub fn shutdown(&self) {
-        self.stop();
-    }
 }
 
 impl<F> SessionPreviewWorker<F> {

@@ -14,13 +14,11 @@ fn main() {
         );
         println!("cargo:rustc-link-lib=dylib=mpv");
         println!("cargo:rustc-link-lib=framework=OpenGL");
-        println!("cargo:rustc-env=OKP_LINKED_MPV_VERSION=2.1.0");
         return;
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // src/ffi.rs declares the libmpv-2.dll imports, so there is nothing to probe
-        // or link. Every libmpv-2.dll has client API major version 2.
-        println!("cargo:rustc-env=OKP_LINKED_MPV_VERSION=2");
+        // or link.
         return;
     }
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
@@ -43,7 +41,6 @@ fn main() {
             );
         }
     }
-    println!("cargo:rustc-env=OKP_LINKED_MPV_VERSION={}", library.version);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-lib=framework=OpenGL");
     } else {

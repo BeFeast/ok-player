@@ -49,6 +49,12 @@ if "${turkic_env[@]}" HOME="$lease_home" "$LEASE" \
   acquire SINDRI suite-s 45 103 >/dev/null 2>&1; then
   fail 'a Turkic caller locale and uppercase sindri bypassed lease authorization'
 fi
+# Directly, because a Turkic locale can also reject the capital I as an invalid role.
+for script in "$LEASE" "$CONTROLLER"; do
+  lower="$("${turkic_env[@]}" bash -c \
+    "$(sed -n '/^ascii_lower() {/,/^}/p' "$script")"$'\nascii_lower TITLE')"
+  [[ "$lower" == title ]] || fail "$script lowercases TITLE to $lower in a Turkic locale"
+done
 if HOME="$lease_home" OKP_QA_ALLOW_SINDRI=1 "$LEASE" acquire sindri suite-s 45 103 >/dev/null 2>&1; then
   fail 'one sindri override was sufficient'
 fi
@@ -207,7 +213,8 @@ mapfile -t configured_hosts < <(
 if [[ "${configured_hosts[*]}" != 'mimir baldr' ]]; then
   fail "unexpected normalized multiline host order: ${configured_hosts[*]}"
 fi
-if OKP_QA_HOSTS='' OKP_QA_UTC_HOUR=1 "$CONTROLLER" >/dev/null 2>&1; then
+if FAKE_FLEET_ROOT="$fake_root" FAKE_SSH_LOG="$fake_log" OKP_QA_SSH_COMMAND="$fake_ssh" \
+  OKP_QA_HOSTS='' OKP_QA_UTC_HOUR=1 "$CONTROLLER" >/dev/null 2>&1; then
   fail 'controller replaced an explicitly empty host list with defaults'
 fi
 if OKP_QA_HOSTS='mimir sindri' OKP_QA_UTC_HOUR=1 "$CONTROLLER" >/dev/null 2>&1; then

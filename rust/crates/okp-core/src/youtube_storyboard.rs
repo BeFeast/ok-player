@@ -39,31 +39,6 @@ fn frame_index(start: f64, end: Option<f64>, fps: f64) -> Option<u32> {
     Some(frame as u32)
 }
 
-/// Pair each original chapter start with a sample point in the completed replay.
-/// The opening is often a fade. Stay inside short first chapters and never
-/// change the seek target or the time used to identify the corresponding row.
-pub fn replay_samples(starts: &[f64], duration: Option<f64>) -> Vec<(f64, f64)> {
-    starts
-        .iter()
-        .copied()
-        .filter(|time| time.is_finite() && *time >= 0.0)
-        .take(MAX_FRAMES)
-        .map(|time| {
-            let sample = if time == 0.0 {
-                let end = starts
-                    .iter()
-                    .copied()
-                    .find(|t| t.is_finite() && *t > 0.0)
-                    .or(duration.filter(|t| t.is_finite() && *t > 0.0));
-                end.map_or(0.0, |t| (t * 0.5).min(1.5))
-            } else {
-                time
-            };
-            (time, sample)
-        })
-        .collect()
-}
-
 #[derive(Clone, PartialEq)]
 pub struct Storyboard {
     width: u32,
@@ -569,19 +544,6 @@ mod tests {
         entry["is_live"] = false.into();
         entry["live_status"] = "is_live".into();
         assert!(from_hook(&entry).is_none());
-    }
-
-    #[test]
-    fn replay_sampling_skips_the_fade_and_keeps_original_row_times() {
-        assert_eq!(
-            replay_samples(&[0.0, 2.0], Some(4.0)),
-            [(0.0, 1.0), (2.0, 2.0)]
-        );
-        assert_eq!(replay_samples(&[0.0], Some(0.5)), [(0.0, 0.25)]);
-        assert_eq!(replay_samples(&[0.0, 30.0], None)[0], (0.0, 1.5));
-        assert_eq!(replay_samples(&[0.0], None), [(0.0, 0.0)]);
-        assert!(replay_samples(&[-1.0, f64::NAN], None).is_empty());
-        assert_eq!(replay_samples(&[1.0; 200], None).len(), MAX_FRAMES);
     }
 
     #[test]

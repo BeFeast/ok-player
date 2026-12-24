@@ -30,7 +30,7 @@ use okp_core::lrclib::{
     LyricsMetadata, LyricsOrigin, OnlineLookupPermission, ResolvedLyrics, ResolvedLyricsStatus,
     UreqLrcLibTransport, normalize_base_url, resolve_local, resolve_online, validate_timeout_ms,
 };
-use okp_core::lyrics::{LYRICS_HEADER, LocalLyrics, LocalLyricsStatus, load_sidecar};
+use okp_core::lyrics::{LYRICS_HEADER, LocalLyrics, LocalLyricsStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{AudioMetadata, DispatchResult, MediaSource, RejectReason};
@@ -1135,12 +1135,6 @@ fn project_lookup(
         can_lookup_online,
         private_session,
     }
-}
-
-/// Helper kept so existing tests can also exercise pure sidecar loading directly.
-#[allow(dead_code)]
-fn _keep_load_sidecar_import(path: &Path) -> LocalLyrics {
-    load_sidecar(path)
 }
 
 #[cfg(test)]

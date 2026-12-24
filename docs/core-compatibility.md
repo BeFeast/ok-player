@@ -5,7 +5,7 @@ Records every intentional behavior divergence found while porting C# Core module
 spec; each Rust module carries golden tests mirroring every C# case. Anything not listed here
 behaves identically on both sides.
 
-## SrtDocument → `okp_core::srt` / Lrc + LyricSync → `okp_core::lrc`
+## Lrc + LyricSync → `okp_core::lrc`
 
 - **Time representation.** C# stores times as `TimeSpan` (100 ns ticks; `TimeSpan.FromSeconds`
   truncates at tick precision). The Rust port keeps `f64` seconds end to end. Differences are
@@ -84,27 +84,6 @@ behaves identically on both sides.
   being re-found by equality, and the index-returning peeks (`peek_wrapping_index`,
   `auto_advance_target_index`) let a shell load an item first and commit the cursor by position
   only after the player accepts it.
-
-## SubtitleSyncAligner → `okp_core::subtitle_sync`
-
-- **Null/absent sentinels.** C# `Align` returns `null` (and accepts `null` inputs) for the
-  no-result cases; `okp_core::subtitle_sync::align` returns `Option<SubtitleSyncResult>` and takes
-  slices, which cannot be null — the empty-slice guard covers the same cases. `Votes` is C# `int`;
-  the Rust `votes` is `usize`. Purely representational.
-- **Optional parameters.** The C# tuning knobs are optional parameters with defaults
-  (`minCueWords = 2`, `minMatch = 0.6`, `binSeconds = 0.25`, `maxOffsetSeconds = 120`); Rust has
-  no default arguments, so they live in an `AlignOptions` struct whose `Default` carries the same
-  values.
-- **Tokenizer Unicode classification.** C# classifies UTF-16 code units with
-  `char.IsLetterOrDigit` (letter categories + `Nd`); Rust classifies scalar values with
-  `char::is_alphanumeric` (Alphabetic + `Nd`/`Nl`/`No`). They differ only on exotica: astral-plane
-  letters (e.g. mathematical alphanumerics) are surrogate pairs in C# and split tokens there but
-  are kept in Rust, and number-letter/other-number characters (Roman numerals, `½`) are separators
-  in C# but token characters in Rust. Likewise C# lowercases with the simple per-`char`
-  `ToLowerInvariant` while Rust applies full Unicode lowercasing (multi-char expansions like
-  `İ` → `i̇`). Both sides run the one tokenizer over both the ASR words and the cue text, so
-  matching stays self-consistent; only cross-implementation offsets on such scripts could differ,
-  and no supported ASR source emits them.
 
 ## HistoryFormat → `okp_core::history_format`
 
@@ -443,15 +422,8 @@ directly unit-tested, and renders it in the GTK shell; cache and network are def
   discovery — which release, which assets — now lives in the feed generator
   (`scripts/build-linux-feed.sh` re-derives the manifest from the newest `linux-v*` release), so
   the module just compares the feed's single version to the running one. Network fetch, checksum
-  download/verification (fail-closed via the `SHA256SUMS_ASSET` URL the selection carries),
+  download/verification (fail-closed via the `SHA256SUMS` URL the selection carries),
   staging, and installation stay in the shell.
-- **Update decisions are now shared state.** `UpdateOfferState` owns the portable
-  available → skipped/installing → failed-or-installed transitions, exact-version
-  prompt suppression, Install-anyway projection, and retry eligibility. GTK
-  retains only the non-portable verified package/update-manager payload and
-  renders the state in native surfaces. Windows has no equivalent Skip-version
-  behavior today, so there is no C# test suite to port; a future Windows consumer
-  can project the same state without moving decision logic into its shell.
 - **Empty vs failed stays honest.** A failed feed fetch surfaces in the shell as an error
   (`LinuxUpdateStatus::Failed`, "couldn't check"); a feed that is not newer than the running build
   returns `None` (`UpToDate`). `select_deb_update_from_feed` never sees a fetch failure, so the two
@@ -700,9 +672,7 @@ pure core so the Windows shell renders the same model once its port lands.
   `Playing` / `Failed`) is the single source of truth the loading, buffering, and error
   surfaces read from. The shell only *transitions* it — on `load_url`/`load_file`
   (`Loading`), the engine's `FileLoaded` lifecycle event (`Playing`), and a reported failure
-  (`EndFile::Error` or a load command returning `Err` → `Failed`). `classify_load_state`
-  encodes the priority (a failure wins over a stale `FileLoaded` flag); the shell never owns
-  that state machine.
+  (`EndFile::Error` or a load command returning `Err` → `Failed`).
 - **Live / unknown-duration sentinel.** `network_media::format_duration_total(is_url,
   duration)` renders the padded clock when the duration is known and the `--:--` sentinel
   only for a URL whose duration has not resolved — the Live/URL unknown-duration readout,
@@ -710,8 +680,7 @@ pure core so the Windows shell renders the same model once its port lands.
   live classification: only a URL whose duration has not resolved reads as live, since a
   local file with no observed duration is just *loading* and renders `00:00`. The shell's
   seek range still clamps to 0 so the bar stays progress-only / disabled rather than running
-  broken timeline math. (`time_code::format_duration` remains the ungated core helper that
-  always uses the sentinel for an unknown duration.)
+  broken timeline math.
 - **Failure presentation (`okp_core::network_media`).** `LoadFailureAction`
   (`Retry` / `OpenAnother` / `CopyDetails`, in that order via `LOAD_FAILURE_ACTIONS`) is the
   contract the shell's failure dialog renders. `failure_detail(url, reason)` builds the

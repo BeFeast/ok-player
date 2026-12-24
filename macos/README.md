@@ -94,10 +94,11 @@ done
 prefix (`OKP_MPV_PREFIX`), into an empty `OKP_MACOS_OUTPUT`, with an isolated
 `CARGO_TARGET_DIR`:
 
-1. It runs the okp-ffi tests and builds its opt-in `live-mpv` dylib.
+1. It runs the Rust tests (`scripts/macos-unit-tests.sh`: okp-ffi, okp-session and the
+   library tests of okp-core) and builds the opt-in `live-mpv` dylib of okp-ffi.
 2. It copies that dylib and the whole runtime dylib closure into a staging directory
    and rewrites install names and absolute references to `@rpath`.
-3. It runs okp-core's library tests and writes the document types okp-core generates
+3. It writes the document types okp-core generates
    from `media_formats` (`okp-macos-document-types`), then the Swift package's two
    generated inputs, both ignored by git:
    `Sources/COKPCore/okp_core.h` (the FFI header) and
@@ -111,6 +112,13 @@ prefix (`OKP_MPV_PREFIX`), into an empty `OKP_MACOS_OUTPUT`, with an isolated
    removed.
 6. It signs every dylib, the executable and the bundle with one identity, records the
    designated requirement in `signing.txt`, and zips the app with its SHA-256.
+
+The shell compiles beside the end of the player library, because it needs only the header
+that the library's build generates first; it is linked when both are done.
+
+`scripts/build-macos-preview.sh app` leaves out the tests of steps 1 and 4. The hosted
+workflow does the same in four steps (`library`, `shell`, `updater`, `package`), and runs the
+tests as stages of `scripts/macos-unit-tests.sh`.
 
 The Swift package (`Package.swift`, no Xcode project) has three targets:
 
@@ -235,7 +243,7 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
 - `scope` diffs the pull request against its merge base. When nothing the Mac build
   reads changed (the bridge's `MACOS_PATHS`: `macos/`, the macOS scripts, `brand/`,
   the Cargo manifest and lock file, okp-ffi, okp-session, okp-mpv, okp-core, both
-  workflow files and the action that verifies a part), the check passes at once.
+  workflow files and the actions that share out the work), the check passes at once.
 - Otherwise `run` pushes the head commit to `mac-ci/pr-<number>-from-<base>` on the GitHub
   mirror. The base is the commit of Forgejo's `main` it stands on; the build tells a commit
   of `main` from a test build by it.
@@ -261,7 +269,8 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   beside it, on the polling runner, that outlives the kill and cancels the GitHub run.
 - The downloaded artifact is published again as `macos-player-<commit SHA>` on the
   Forgejo run. For a run that passed it is the build: the app, its checksum and signing
-  notes, the window snapshots and the logs of the build. The evidence of every
+  notes, the window snapshots and the logs of the build and of the unit tests
+  (`unit-tests/<stage>.log`). The evidence of every
   verification scenario stays on the GitHub run for 30 days. For a run that failed the
   whole evidence is published here.
 
@@ -359,24 +368,30 @@ public sources, each pinned by SHA-256:
 - Rust is the version the Rust workspace job pins, installed with rustup; Swift and the
   SDK are the image's default Xcode.
 
-After `scripts/build-macos-preview.sh`, the job fails if a bundled binary is not arm64,
+After the build, the job fails if a bundled binary is not arm64,
 loads a library from outside the app or keeps a build rpath, or if the signature does
 not verify. The bounded smoke runs as in the Forgejo workflow, but the step also fails
 unless the app wrote both window snapshots. The artifact carries the same files plus
 the generated fixture's SHA-256.
 
-The Mac that built the app then verifies it. The scenarios and negative controls are cut
-into six parts, and every Mac of the run claims one part after another until none is left
-(`.github/actions/verify-macos-part`). Up to two more Macs join when GitHub has them; one
+The rest of the work is shared by every Mac of the run: the one that built the app and up to
+three more, which are asked for once the build has its Mac and join when GitHub has them. When GitHub
+refuses one, the next of the list asks again while the run goes on. There are
+three parts of unit tests (Rust session and FFI, Rust core, Swift), and the scenarios and
+negative controls are cut into twenty parts of about four minutes. Every Mac claims one part after another until none
+is left (`.github/actions/claim-macos-part`). The Rust tests need no app, so a helper starts
+with them; for the Swift tests it takes the player library out of the packaged app. A failed
+unit test ends the run: no Mac starts another part. A Mac
 that comes late finds nothing to do and ends. A claim is an artifact whose name can exist
 only once in an attempt of the run. Only a claim that GitHub does not show for four minutes
 is given up for lost, and the part is offered again; if both Macs then run it and one fails,
-the run fails. The build Mac deletes the built
-app, the runtime and the build tree first, and verifies the packaged ZIP as the helpers do.
+the run fails. Before the scenarios every Mac deletes the built
+app, the runtime and the build tree, and verifies the packaged ZIP.
 The aggregate job starts when the build Mac is done, waits only for parts a helper is still
-running, and fails if any scenario has no result or a wrong one, or if the ZIP is not the one
+running, and fails if any stage of the unit tests or any scenario has no result or a wrong one, or if the ZIP is not the one
 this attempt built. It does not wait when the build job has failed. Rerunning the failed
-jobs repeats the parts that have no passed result for the same archive.
+jobs repeats the parts that have no passed result for the same archive or, for unit tests,
+the same commit.
 
 ## Hosted scenario verification
 

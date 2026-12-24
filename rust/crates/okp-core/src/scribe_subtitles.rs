@@ -75,16 +75,6 @@ impl ScribeSubtitleRequest {
             sidecar_path,
         })
     }
-
-    #[must_use]
-    pub fn media_path(&self) -> &Path {
-        &self.media_path
-    }
-
-    #[must_use]
-    pub fn sidecar_path(&self) -> &Path {
-        &self.sidecar_path
-    }
 }
 
 /// A completed SRT payload ready to be persisted next to the media.
@@ -246,17 +236,6 @@ impl ScribeSubtitleState {
             return false;
         };
         self.job = Some(ScribeSubtitleJob::Canceled { request });
-        true
-    }
-
-    pub fn fail(&mut self, message: impl Into<String>) -> bool {
-        let Some(request) = self.active_request().cloned() else {
-            return false;
-        };
-        self.job = Some(ScribeSubtitleJob::Failed {
-            request,
-            message: message.into(),
-        });
         true
     }
 

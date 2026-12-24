@@ -32,6 +32,7 @@ public sealed class VideoSaveTests : IDisposable
     private readonly ConcurrentQueue<VideoSaveState?> _states = new();
     private readonly ConcurrentQueue<string> _notices = new();
     private readonly ConcurrentQueue<string> _log = new();
+    private volatile bool _private;
 
     private string Target => Path.Combine(_videos, "film.mkv");
 
@@ -63,12 +64,20 @@ public sealed class VideoSaveTests : IDisposable
         Assert.True(File.Exists(Path.Combine(_data, "saved-videos.json")));
     }
 
-    [UnixFact]
-    public async Task A_private_session_saves_the_video_and_does_not_remember_it()
+    [UnixTheory]
+    [InlineData(true, true)]
+    [InlineData(true, false)] // it ended while the viewer chose the file
+    [InlineData(false, true)] // or began then
+    public async Task A_private_session_saves_the_video_and_does_not_remember_it(bool before, bool after)
     {
-        using var save = Open(Film, isPrivate: true);
+        using var save = Open(Film);
+        _private = before;
 
-        await save.RunAsync(new VideoToSave(Page, "Film", Live: false), (_, _, _) => Target);
+        await save.RunAsync(new VideoToSave(Page, "Film", Live: false), (_, _, _) =>
+        {
+            _private = after;
+            return Target;
+        });
 
         Assert.Equal("film", File.ReadAllText(Target));
         Assert.Empty(Directory.GetFileSystemEntries(_data).Where(file => Path.GetFileName(file) != "yt-dlp"));
@@ -207,11 +216,11 @@ public sealed class VideoSaveTests : IDisposable
     private static string? NeverAsked(string name, string extension, string? problem) =>
         throw new InvalidOperationException("No file was to be asked for.");
 
-    private VideoSave Open(string? script, SaveTools? tools = null, bool isPrivate = false)
+    private VideoSave Open(string? script, SaveTools? tools = null)
     {
         if (script is not null)
             tools = new SaveTools(WriteTool(script), null, "/player/ffmpeg");
-        var save = new VideoSave(_data, () => tools!, () => isPrivate, _log.Enqueue);
+        var save = new VideoSave(_data, () => tools!, () => _private, _log.Enqueue);
         save.Changed += _states.Enqueue;
         save.Notice += _notices.Enqueue;
         return save;

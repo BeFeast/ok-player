@@ -249,6 +249,8 @@ class BridgeOutcomeTests(unittest.TestCase):
                     for name, url, hour in (("macos-player", "evidence", "09"),
                                             ("macos-build", "build", "07"),
                                             ("macos-build", "failed-build", "06"),
+                                            ("macos-unit-tests-2-failed-a1", "red-units", "08"),
+                                            ("macos-unit-tests-2-passed-a2", "units", "08"),
                                             ("macos-verify-shard-1", "shard", "08"))]
 
         def download(self, url):
@@ -262,8 +264,8 @@ class BridgeOutcomeTests(unittest.TestCase):
             self.assertTrue(Path(scratch, "ok-player-macos-arm64.zip").exists(), report)
         return passed, github.downloaded
 
-    def test_a_run_that_passed_costs_only_the_download_of_its_newest_build(self):
-        self.assertEqual(self.collected(), (True, ["build"]))
+    def test_a_run_that_passed_costs_only_its_newest_build_and_the_logs_of_the_unit_tests(self):
+        self.assertEqual(self.collected(), (True, ["build", "units"]))
 
     def test_a_run_that_failed_brings_the_whole_evidence(self):
         self.assertEqual(self.collected("failure"), (False, ["evidence"]))
@@ -279,7 +281,7 @@ class BridgeOutcomeTests(unittest.TestCase):
 
         github = Damaged()
         self.assertFalse(run_bridge(github)[0])
-        self.assertEqual(github.downloaded, ["build"])
+        self.assertEqual(github.downloaded, ["build", "units"])
 
     def test_failed_verify_shard_makes_multi_job_run_red_and_prints_shard_log(self):
         class ShardedFailureGitHub(FakeGitHub):
@@ -481,8 +483,6 @@ def settled_jobs(aggregate="success", build="success", helper="queued", attempt=
     return [
         {"id": 1, "name": bridge.BUILD_JOB, "status": "completed", "conclusion": build, "runner_id": 1,
          "run_attempt": attempt, "steps": [{"name": "Verify a part (1)", "conclusion": build}]},
-        {"id": 2, "name": bridge.GATE_JOB, "status": "completed", "conclusion": "success", "runner_id": 2,
-         "run_attempt": attempt, "steps": [{"name": "Wait", "conclusion": "success"}]},
         {"id": 3, "name": f"{bridge.HELPER_JOB} (1)", "status": "completed" if done else helper,
          "conclusion": helper if done else None, "runner_id": runner, "run_attempt": attempt,
          "steps": [{"name": "Verify a part (1)", "conclusion": helper}] if runner else []},
@@ -508,6 +508,18 @@ class SettledGitHub(FakeGitHub):
 
     def job_log(self, job_id):
         return f"log of job {job_id}\n"
+
+
+class ArtifactListTests(unittest.TestCase):
+    def test_the_list_goes_beyond_the_first_page(self):
+        # Every part leaves a claim and a result, and each attempt adds its own.
+        class Paged(bridge.GitHub):
+            def _json(self, method, path, body=None):
+                page, = (int(number) for number in re.findall(r"&page=(\d+)", path))
+                names = [{"name": f"macos-claim-{number}"} for number in range(130)]
+                return {"artifacts": names[(page - 1) * 100:page * 100]}
+
+        self.assertEqual(len(Paged("o/r", "t").artifacts(7)), 130)
 
 
 class SpareHelperTests(unittest.TestCase):
@@ -602,6 +614,18 @@ class SpareHelperTests(unittest.TestCase):
         self.assertEqual(diagnosis.kind, "artifact_upload", diagnosis.lines)
         self.assertFalse(any(bridge.HELPER_JOB in line for line in diagnosis.lines))
 
+    def test_helpers_that_still_ask_for_a_mac_do_not_hold_back_the_result(self):
+        # Some were refused, one is asking, and the rest of the list has not had its turn.
+        jobs = settled_jobs("success", helper="cancelled")
+        for number, status in enumerate(("queued", "queued", "waiting", "pending"), start=2):
+            jobs.append({"id": 10 + number, "name": f"{bridge.HELPER_JOB} ({number})", "status": status,
+                         "conclusion": None, "runner_id": 0, "run_attempt": 1, "steps": []})
+        github = SettledGitHub(jobs)
+        passed, report, _, seconds = self.timed(github)
+        self.assertTrue(passed, report)
+        self.assertLessEqual(seconds, 60)
+        self.assertEqual(github.cancelled, [100], "nobody asks for a Mac any more")
+
     def test_a_red_build_job_is_never_green_whatever_the_aggregate_says(self):
         github = SettledGitHub(settled_jobs("success", build="failure"), "completed", "failure")
         self.assertFalse(self.timed(github)[0])
@@ -611,18 +635,34 @@ class SpareHelperTests(unittest.TestCase):
         self.assertTrue(bridge.verified({"run_attempt": 1}, jobs))
         self.assertFalse(bridge.verified({"run_attempt": 2}, jobs))
 
-    def test_waiting_for_the_build_to_get_a_mac_costs_none_of_the_time_to_run(self):
-        gate = {"id": 2, "name": bridge.GATE_JOB, "status": "in_progress", "conclusion": None}
+    def test_a_queued_run_costs_none_of_the_time_to_run(self):
         build = {"id": 1, "name": bridge.BUILD_JOB, "status": "queued", "conclusion": None}
-        self.assertFalse(bridge.has_active_job({"status": "in_progress"}, [gate, build]))
-        self.assertTrue(bridge.has_active_job({"status": "in_progress"}, [gate, dict(build, status="in_progress")]))
+        helper = {"id": 2, "name": f"{bridge.HELPER_JOB} (1)", "status": "queued", "conclusion": None}
+        self.assertFalse(bridge.has_active_job({"status": "in_progress"}, [build, helper]))
+        self.assertTrue(bridge.has_active_job({"status": "in_progress"}, [build, dict(helper, status="in_progress")]))
+        # The job that waits for the build's Mac is no work: the time in the queue is not counted.
+        gate = {"id": 3, "name": bridge.GATE_JOB, "status": "in_progress", "conclusion": None}
+        self.assertFalse(bridge.has_active_job({"status": "in_progress"}, [build, gate]))
+        self.assertTrue(bridge.spare_helper(dict(gate, status="completed", conclusion="failure",
+                                                 steps=[{"name": bridge.GATE_JOB, "conclusion": "failure"}])))
 
-    def test_a_refused_build_is_still_run_again_although_the_gate_failed_with_it(self):
+    def test_a_refused_build_is_still_run_again_whatever_became_of_the_helpers(self):
         recorded = RECORDED["allocation_with_capacity_annotation"]
-        gate = {"id": 9, "name": bridge.GATE_JOB, "status": "completed", "conclusion": "failure", "runner_id": 5,
-                "steps": [{"name": "Wait until the build has stored the app", "conclusion": "failure"}]}
         annotations = {int(job_id): notes for job_id, notes in recorded["annotations"].items()}
-        self.assertEqual(bridge.diagnose([*recorded["jobs"], gate], annotations, SHA).kind, "runner_allocation")
+
+        def kind(conclusion, *steps):
+            helper = {"id": 9, "name": f"{bridge.HELPER_JOB} (1)", "status": "completed", "conclusion": conclusion,
+                      "runner_id": 5, "steps": [{"name": name, "conclusion": result} for name, result in steps]}
+            return bridge.diagnose([*recorded["jobs"], helper], annotations, SHA).kind
+
+        for name in bridge.WAIT_STEPS:
+            self.assertEqual(kind("failure", ("Rust core tests", "success"), (name, "failure")), "runner_allocation")
+        # The bridge cancels the run once the aggregate has failed, in the middle of a test.
+        self.assertEqual(kind("cancelled", ("Rust session tests", "cancelled")), "runner_allocation")
+        # What a helper found is still a cause.
+        self.assertEqual(kind("failure", ("A Rust unit test failed", "failure")), "application")
+        self.assertEqual(kind("failure", (bridge.WAIT_STEPS[1], "failure"), ("Verify a part (1)", "failure")),
+                         "application")
 
 
 class AllocationRerunTests(unittest.TestCase):
@@ -1011,7 +1051,8 @@ class ScopeTests(unittest.TestCase):
             "rust/Cargo.lock", "rust/crates/okp-session/src/lib.rs", "rust/crates/okp-ffi/src/live.rs",
             "rust/crates/okp-mpv/src/player.rs", "rust/crates/okp-core/src/branding.rs",
             ".github/workflows/macos-player-preview.yml", ".forgejo/workflows/macos-pr-check.yml",
-            ".github/actions/verify-macos-part/action.yml",
+            ".github/actions/verify-macos-part/action.yml", ".github/actions/claim-macos-part/action.yml",
+            ".github/actions/store-macos-evidence/action.yml", "scripts/macos-unit-tests.sh",
         ]
         skips = [
             "docs/qa-records/x.md", "scripts/generate-chrome-icons.py", "rust/crates/okp-linux-gtk/src/main.rs",

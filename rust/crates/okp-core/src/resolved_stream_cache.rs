@@ -169,11 +169,6 @@ impl ResolvedStreamCache {
         self.entries.remove(&(page_key(url), format.to_owned()));
     }
 
-    /// Forget every entry.
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()

@@ -1,6 +1,4 @@
-//! Subtitle↔audio auto-sync alignment — port of `src/OkPlayer.Core/SubtitleSyncAligner.cs`; the
-//! C# suite in `tests/OkPlayer.Tests/SubtitleSyncTests.cs` is the executable spec (divergences
-//! are recorded in `docs/core-compatibility.md`). Computes the subtitle delay that best aligns a
+//! Subtitle↔audio auto-sync alignment. Computes the subtitle delay that best aligns a
 //! loaded subtitle track to the actual audio, from a short ASR sample taken at the current
 //! position. For each subtitle cue we find where its words best match within the ASR sample (a
 //! *broad* search across the whole track, since the track may be off by a large unknown amount);
@@ -31,7 +29,7 @@ pub struct SubtitleSyncResult {
     pub votes: usize,
 }
 
-/// Tuning knobs for [`align`], mirroring the C# default parameters.
+/// Tuning knobs for [`align`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlignOptions {
     /// Skip cues shorter than this — too few words to match distinctively.

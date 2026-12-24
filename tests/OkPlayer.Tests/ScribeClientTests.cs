@@ -286,7 +286,9 @@ public sealed class ScribeClientTests : IDisposable
     [Fact]
     public async Task Job_RefusesAnEndlessReply()
     {
-        using ScribeClient client = Client(new FakeScribe(_ => FakeScribe.Json(new string(' ', 9 * 1024 * 1024))));
+        // A good answer with 9 MB of spaces behind it: only its size is wrong.
+        using ScribeClient client = Client(new FakeScribe(_ => FakeScribe.Json(
+            """{"job_id":4,"status":"queued"}""" + new string(' ', 9 * 1024 * 1024))));
         Assert.Equal(ScribeClient.BadReplyMessage, await Refusal(() => client.JobAsync(4, default)));
     }
 

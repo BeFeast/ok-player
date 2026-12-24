@@ -70,7 +70,7 @@ public class NfoMetadataTests
     [Fact]
     public void TitleTrimmed_AndNamespaceAgnostic()
     {
-        var nfo = NfoMetadata.Parse("<movie><title>  Arrival  </title></movie>");
+        var nfo = NfoMetadata.Parse("""<movie xmlns="urn:kodi"><title>  Arrival  </title></movie>""");
         Assert.Equal("Arrival", nfo!.Title);
         Assert.Null(nfo.Year);
         Assert.Null(nfo.Plot);

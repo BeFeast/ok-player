@@ -1171,16 +1171,10 @@ impl EvidenceManifest {
 
         let states = rows_by_state(&self.rows);
         for state in REQUIRED_MODEL_CHECKS {
-            require_pass(&states, state, EvidenceLevel::ModelUnit, false, &mut errors);
+            require_pass(&states, state, EvidenceLevel::ModelUnit, &mut errors);
         }
         for state in REQUIRED_XVFB_STATES {
-            require_pass(
-                &states,
-                state,
-                EvidenceLevel::XvfbRender,
-                false,
-                &mut errors,
-            );
+            require_pass(&states, state, EvidenceLevel::XvfbRender, &mut errors);
             require_viewport_and_theme(
                 &states,
                 state,
@@ -1190,13 +1184,7 @@ impl EvidenceManifest {
             );
         }
         for state in REQUIRED_INSTALLED_CHECKS {
-            require_pass(
-                &states,
-                state,
-                EvidenceLevel::InstalledPackage,
-                false,
-                &mut errors,
-            );
+            require_pass(&states, state, EvidenceLevel::InstalledPackage, &mut errors);
         }
         for state in REQUIRED_LIVE_CHECKS {
             require_live_pass(&states, state, &mut errors);
@@ -1448,7 +1436,6 @@ fn require_pass(
     states: &BTreeMap<&str, Vec<&EvidenceRow>>,
     state: &str,
     expected_level: EvidenceLevel,
-    operator_required: bool,
     errors: &mut Vec<String>,
 ) {
     let Some(rows) = states.get(state) else {
@@ -1468,11 +1455,7 @@ fn require_pass(
             row.level
         ));
     }
-    if operator_required {
-        if row.operator_status != EvidenceStatus::Pass {
-            errors.push(format!("{state}: live operator status is not PASS"));
-        }
-    } else if row.measurement_result != EvidenceStatus::Pass {
+    if row.measurement_result != EvidenceStatus::Pass {
         errors.push(format!("{state}: measurement result is not PASS"));
     }
 }

@@ -1,16 +1,7 @@
-//! Pure chapter logic — the merge, current-by-time, prev/next and seek-bar-fraction math
+//! Pure chapter logic — current-by-time, prev/next and seek-bar-fraction math
 //! behind the player's chapter list. Port of `src/OkPlayer.Core/ChapterMath.cs`; the C# suite
 //! in `tests/OkPlayer.Tests/ChapterMathTests.cs` is the executable spec. No UI or engine
 //! dependency.
-
-/// A chapter after merging the file's own with the user's: time-sorted and re-indexed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MergedChapter {
-    pub index: usize,
-    pub time: f64,
-    pub title: String,
-    pub is_user_defined: bool,
-}
 
 /// The C# default for [`current_index`]'s `epsilon`.
 pub const DEFAULT_EPSILON: f64 = 0.25;
@@ -32,36 +23,6 @@ pub fn transport_step(chapters: usize, queued_items: usize) -> Option<TransportS
     } else {
         None
     }
-}
-
-/// Merge the file's chapters (read-only) with the user's into one time-sorted, re-indexed
-/// list. A stable sort keeps a file and user chapter at the same timestamp in file-then-user
-/// order.
-pub fn merge<F: AsRef<str>, U: AsRef<str>>(
-    file_chapters: &[(f64, F)],
-    user_chapters: &[(f64, U)],
-) -> Vec<MergedChapter> {
-    let mut tagged: Vec<(f64, &str, bool)> =
-        Vec::with_capacity(file_chapters.len() + user_chapters.len());
-    for (time, title) in file_chapters {
-        tagged.push((*time, title.as_ref(), false));
-    }
-    for (time, title) in user_chapters {
-        tagged.push((*time, title.as_ref(), true));
-    }
-    // Stable sort: ties keep insertion (file-then-user) order.
-    tagged.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    tagged
-        .into_iter()
-        .enumerate()
-        .map(|(index, (time, title, is_user_defined))| MergedChapter {
-            index,
-            time,
-            title: title.to_string(),
-            is_user_defined,
-        })
-        .collect()
 }
 
 /// Index of the chapter containing `position` (the last start <= position, within `epsilon`),
@@ -127,12 +88,6 @@ impl ChapterSource {
             ChapterSource::Generated => "Scene",
             ChapterSource::Bookmark => "Bookmark",
         }
-    }
-
-    /// Whether the player produced the marker rather than reading it from metadata or a
-    /// user-authored bookmark.
-    pub fn is_synthesized(self) -> bool {
-        matches!(self, ChapterSource::Interval | ChapterSource::Generated)
     }
 }
 
@@ -256,39 +211,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_file_and_user_are_time_sorted_reindexed_and_tagged() {
-        let file = [(0.0, "Intro"), (30.0, "End")];
-        let user = [(15.0, "Mid")];
-
-        let merged = merge(&file, &user);
-
-        assert_eq!(merged.len(), 3);
-        let indices: Vec<usize> = merged.iter().map(|m| m.index).collect();
-        assert_eq!(indices, [0, 1, 2]);
-        let titles: Vec<&str> = merged.iter().map(|m| m.title.as_str()).collect();
-        assert_eq!(titles, ["Intro", "Mid", "End"]);
-        let user_flags: Vec<bool> = merged.iter().map(|m| m.is_user_defined).collect();
-        assert_eq!(user_flags, [false, true, false]);
-    }
-
-    #[test]
-    fn merge_on_equal_time_keeps_file_before_user() {
-        let file = [(10.0, "FileAt10")];
-        let user = [(10.0, "UserAt10")];
-
-        let merged = merge(&file, &user);
-
-        assert_eq!(merged[0].title, "FileAt10");
-        assert!(!merged[0].is_user_defined);
-        assert!(merged[1].is_user_defined);
-    }
-
-    #[test]
-    fn merge_empty_returns_empty() {
-        assert!(merge::<&str, &str>(&[], &[]).is_empty());
-    }
-
-    #[test]
     fn current_index_picks_last_started_chapter() {
         let times = [0.0, 15.0, 30.0];
         let cases = [
@@ -368,11 +290,6 @@ mod tests {
         assert_eq!(ChapterSource::Interval.label(), "Marker");
         assert_eq!(ChapterSource::Generated.label(), "Scene");
         assert_eq!(ChapterSource::Bookmark.label(), "Bookmark");
-
-        assert!(!ChapterSource::Embedded.is_synthesized());
-        assert!(ChapterSource::Interval.is_synthesized());
-        assert!(ChapterSource::Generated.is_synthesized());
-        assert!(!ChapterSource::Bookmark.is_synthesized());
     }
 
     #[test]

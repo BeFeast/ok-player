@@ -309,17 +309,17 @@ public sealed class SavedPlaylists : IDisposable
 
     /// <summary>Put other entries into a saved copy.</summary>
     public Task<bool> ReplaceAsync(SavedPlaylist playlist, IReadOnlyList<PlaylistEntry> entries) =>
-        ChangeAsync(playlist, () => _library.ReplaceSnapshot(playlist.Id, entries), $"Replaced \u201C{playlist.Label}\u201D");
+        ChangeAsync(() => _library.ReplaceSnapshot(playlist.Id, entries), $"Replaced \u201C{playlist.Label}\u201D");
 
     public Task<bool> RenameAsync(SavedPlaylist playlist, string name) => name.Trim() == playlist.Label
         ? Task.FromResult(true)
-        : ChangeAsync(playlist, () => _library.Rename(playlist.Id, name.Trim()), "Renamed");
+        : ChangeAsync(() => _library.Rename(playlist.Id, name.Trim()), "Renamed");
 
     /// <summary>Forget a playlist. Its files stay.</summary>
     public Task<bool> RemoveAsync(SavedPlaylist playlist) =>
-        ChangeAsync(playlist, () => _library.Remove(playlist.Id), $"Removed \u201C{playlist.Label}\u201D");
+        ChangeAsync(() => _library.Remove(playlist.Id), $"Removed \u201C{playlist.Label}\u201D");
 
-    private Task<bool> ChangeAsync(SavedPlaylist playlist, Action change, string done) => EditAsync(async cancel =>
+    private Task<bool> ChangeAsync(Action change, string done) => EditAsync(async cancel =>
     {
         try
         {

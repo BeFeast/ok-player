@@ -171,7 +171,7 @@ fn engine_title_update(source: &PlaylistItem, title: &str) -> HistoryTitleUpdate
 
 impl SessionHistory {
     /// The history kept in `data_dir`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn open(data_dir: &Path) -> Self {
         Self::open_with_retention(data_dir, HistoryRetention::default())
     }
