@@ -26,7 +26,7 @@ native/
 
 - **libmpv** — `mpv-dev-x86_64-*.7z` from <https://github.com/zhongfly/mpv-winbuild> (or shinchiro).
   GPL build (full features), matching OK Player's GPL-3.0-or-later license.
-- **ffmpeg** — `ffmpeg-n*-win64-gpl-*.zip` (static) from <https://github.com/BtbN/FFmpeg-Builds>. GPL build,
+- **ffmpeg** — `ffmpeg-n*-win64-gpl-*.zip` (static) from <https://github.com/FFmpeg-Builds/FFmpeg-Builds>. GPL build,
   matching OK Player's license. The build and the SHA-256 of the zip and of `ffmpeg.exe` are pinned in
   `scripts/fetch-ffmpeg.ps1`, which refuses any other file. Bundled by `OkPlayer.App` next to the exe; used for
   Save Video, Export Clip and subtitle sync. Only `ffmpeg.exe` is taken (not ffprobe/ffplay) — media inspection

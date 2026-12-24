@@ -9,7 +9,7 @@
 #   pwsh ./scripts/fetch-natives.ps1
 #
 # Sources: GPL `mpv-dev-x86_64` from https://github.com/zhongfly/mpv-winbuild and the GPL `win64-gpl` build from
-# https://github.com/BtbN/FFmpeg-Builds. See native/README.md and THIRD-PARTY-NOTICES.md.
+# https://github.com/FFmpeg-Builds/FFmpeg-Builds. See native/README.md and THIRD-PARTY-NOTICES.md.
 param(
     # -Dest is the libmpv output folder (kept for backward compatibility with existing callers). ffmpeg,
     # yt-dlp and Deno are fetched into sibling `ffmpeg/`, `yt-dlp/` and `deno/` folders under the same `native/` root.
