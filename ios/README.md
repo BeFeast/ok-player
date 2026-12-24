@@ -35,7 +35,7 @@ It knows only version 1, which this app no longer pairs with. It listens on loop
 ## Good to know
 
 - Requests go over `NWConnection`, because App Transport Security blocks cleartext `URLSession` requests to the overlay range 100.64.0.0/10. Only public `https` pictures use `URLSession`.
-- Pairing is version 2 only: six letters, OPAQUE from `rust/crates/okp-pairing` (`Secrets.swift`), inside TLS 1.3. The code and the key never leave the phone, and nothing the player says is shown before it has proven that it knows the code (`Pairing.swift`).
+- Pairing is version 2 only: six letters, OPAQUE from `rust/crates/okp-pairing` (`PairingKeys.swift`), inside TLS 1.3. The code and the key never leave the phone, and nothing the player says is shown before it has proven that it knows the code (`Pairing.swift`).
 - The phone remembers the SHA-256 of the player's own certificate and checks it on every connection (`Transport.swift`). A request is signed after the handshake, for the certificate of that connection. With such a key there is never a signed request over plain HTTP; one unsigned `GET /v1/info` only chooses the words when the player is not found (`Finding.swift`).
 - The key is stored before the last step of a pairing. If the reply is lost, the next connection asks the player whether it took the key.
 - A token from an app of version 1 keeps working over plain HTTP. It is never sent, only signs, and one new pairing replaces it. A player that sends no `session` needs an update.
