@@ -91,7 +91,7 @@ new cache-busting request behavior retroactively. A timeout leaves the uploaded 
 immutable assets available for an exact-bundle retry, but does not claim that the generation is
 promoted.
 
-For `.deb` installs, the updater first checks that the candidate manifest's SHA matches the build-versioned `SHA256SUMS`, then verifies the downloaded bytes against that manifest. For AppImage installs, the exact manifest-bound Velopack asset is the update source; Velopack verifies its size and digest while downloading. Candidate checks log the fetched version/build/SHA, core selection, stamped install lane, Velopack result when applicable, and final route so installed-package evidence can account for every decision stage without exposing local machine paths.
+For `.deb` installs, the updater only reports the candidate's version. It downloads and verifies nothing: the package comes through the system's package manager. For AppImage installs, the exact manifest-bound Velopack asset is the update source; Velopack verifies its size and digest while downloading. Candidate checks log the fetched version/build/SHA, core selection, stamped install lane, Velopack result when applicable, and final route so installed-package evidence can account for every decision stage without exposing local machine paths.
 
 ## Atomic promotion
 
