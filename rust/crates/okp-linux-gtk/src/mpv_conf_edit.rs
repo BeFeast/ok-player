@@ -91,11 +91,22 @@ pub(crate) fn asks_about_mpv_conf_edits(
             }
         },
     );
-    // Whoever asks last goes on: closing Settings and then the player leaves one question.
+    // One question, and whoever asks last goes on: the player closes after Settings was to.
     if let Some(earlier) = edit.question.replace(Some(question)) {
         earlier.destroy();
     }
     true
+}
+
+/// Whether the question is open already. Closing Settings then leaves it alone: a desktop that
+/// quits the player closes all its windows, and the answer must still close the player.
+pub(crate) fn presents_open_mpv_conf_question(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let edit = state.borrow().mpv_conf_edit.clone();
+    let question = edit.and_then(|edit| edit.question.borrow().clone());
+    if let Some(question) = &question {
+        question.present();
+    }
+    question.is_some()
 }
 
 /// Settings with unsaved edits of mpv.conf, over a player window, for tests that close things.

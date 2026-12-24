@@ -179,6 +179,9 @@ pub(crate) fn build_companion_window(
     window.connect_close_request(move |window| {
         let shutting_down = close_state.borrow().companion_windows.shutting_down;
         if kind == CompanionWindowKind::Settings && !shutting_down {
+            if presents_open_mpv_conf_question(&close_state) {
+                return glib::Propagation::Stop;
+            }
             let settings = window.downgrade();
             if asks_about_mpv_conf_edits(&close_state, move || {
                 if let Some(settings) = settings.upgrade() {

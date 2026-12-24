@@ -817,9 +817,10 @@ mod tests {
                 (EDITED, SAVED)
             );
 
-            // The question that closing Settings asks gives way to the one of the player.
+            // A desktop that quits the player closes both windows, in any order.
             player.settings.close();
             player.window.close();
+            player.settings.close();
             player.answer("Save");
             assert!(!player.window.is_visible());
             assert_eq!(player.on_disk(), EDITED);
