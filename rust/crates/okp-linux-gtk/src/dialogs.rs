@@ -377,6 +377,77 @@ pub(crate) fn open_clear_history_dialog(
     dialog.present();
 }
 
+/// A question before something that cannot be taken back. `answered` gets the response of the
+/// button, or another one when the dialog is closed without one; the dialog is gone by then.
+#[allow(deprecated)]
+pub(crate) fn open_question_dialog(
+    parent: Option<&gtk::Window>,
+    title: &str,
+    message: Option<&str>,
+    buttons: &[(&str, gtk::ResponseType)],
+    default: gtk::ResponseType,
+    answered: impl Fn(gtk::ResponseType) + 'static,
+) -> gtk::Window {
+    let dialog = gtk::Dialog::builder().title(title).modal(true).build();
+    dialog.set_transient_for(parent);
+    window_frame::command(&dialog);
+    for (label, response) in buttons {
+        dialog.add_button(label, *response);
+    }
+    dialog.set_default_response(default);
+
+    let content = dialog.content_area();
+    content.set_spacing(8);
+    content.set_margin_top(14);
+    content.set_margin_end(14);
+    content.set_margin_bottom(14);
+    content.set_margin_start(14);
+    content.append(&command_dialog_title(title));
+    if let Some(message) = message {
+        let message = gtk::Label::new(Some(message));
+        message.set_xalign(0.0);
+        message.set_wrap(true);
+        content.append(&message);
+    }
+
+    dialog.connect_response(move |dialog, response| {
+        dialog.destroy();
+        answered(response);
+    });
+
+    dialog.present();
+    dialog.upcast()
+}
+
+/// The open dialog with this title, for tests that answer it.
+#[cfg(test)]
+pub(crate) fn open_question(title: &str) -> Option<gtk::Window> {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|window| window.downcast::<gtk::Window>().ok())
+        .find(|window| window.is_visible() && window.title().as_deref() == Some(title))
+}
+
+/// Press the button with this label, as the viewer does.
+#[cfg(test)]
+pub(crate) fn press_button(root: &impl IsA<gtk::Widget>, label: &str) {
+    let mut widgets = vec![root.as_ref().clone()];
+    while let Some(widget) = widgets.pop() {
+        if let Some(button) = widget.downcast_ref::<gtk::Button>()
+            && button.label().as_deref() == Some(label)
+        {
+            button.emit_clicked();
+            return;
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            child = next.next_sibling();
+            widgets.push(next);
+        }
+    }
+    panic!("no button {label:?}");
+}
+
 pub(crate) fn command_dialog_title(title: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(title));
     label.add_css_class("okp-command-dialog-title");
