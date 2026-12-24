@@ -589,7 +589,7 @@ mod tests {
         let mut titled = entry(120.0, 600.0, false, 40);
         titled.title = Some("The Interview".to_owned());
         let history = history([
-            ("/shows/Season 02/interview.mkv", titled),
+            ("/shows/Season 02/part 3.mkv", titled),
             ("/music/Live/song.flac", entry(20.0, 300.0, false, 30)),
             ("/films/Arrival.mkv", entry(0.0, 600.0, true, 20)),
             ("/clips/demo.mp4", entry(10.0, 60.0, false, 10)),

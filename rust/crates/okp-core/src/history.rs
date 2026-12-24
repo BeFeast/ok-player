@@ -1026,6 +1026,17 @@ mod resume_journeys {
         let mut history = History::default();
         sample(&mut history, 12.83, 19.07);
         history.add_bookmark(KEY, 5.0, 1_700_000_050, HistoryWriteMode::Record);
+        let preferences = Preferences {
+            audio_enabled: Some(true),
+            audio_track_id: Some(2),
+            ..Preferences::default()
+        };
+        history.record_preferences(
+            KEY,
+            preferences.clone(),
+            1_700_000_060,
+            HistoryWriteMode::Record,
+        );
 
         history.mark_finished(KEY, 1_700_000_100, HistoryWriteMode::Record);
 
@@ -1033,6 +1044,7 @@ mod resume_journeys {
         assert!(listed.iter().any(|item| item.path == KEY));
         assert_eq!(history.files[KEY].bookmarks, vec![5.0]);
         assert_eq!(history.files[KEY].duration, 19.07);
+        assert_eq!(history.files[KEY].preferences, preferences);
     }
 
     #[test]
@@ -1238,21 +1250,55 @@ mod tests {
 
     #[test]
     fn a_canonical_document_round_trips() {
-        let mut history = History::default();
-        history.files.insert(
-            "/media/clip.mkv".to_owned(),
-            FileEntry {
-                position: 42.0,
-                duration: 600.0,
-                finished: false,
-                updated_at_unix: 1_700_000_000,
-                bookmarks: vec![7.0, 100.0],
-                chapters: vec![ChapterMark {
-                    time: 12.0,
-                    title: "Intro".to_owned(),
-                }],
-                ..FileEntry::default()
+        // Every field is named and none is at its default: a new field has to be added
+        // here, and one that is not saved is found.
+        let entry = FileEntry {
+            position: 42.0,
+            duration: 600.0,
+            finished: true,
+            updated_at_unix: 1_700_000_000,
+            preview_from: Some(30.0),
+            view: ViewOptions {
+                category: Some(crate::watch_activity::HistoryCategory::Concert),
+                hidden_from_continue: true,
+                hidden_from_history: true,
+                device: Some("Mac".to_owned()),
             },
+            title: Some("Clip".to_owned()),
+            poster_path: Some("/posters/clip.jpg".to_owned()),
+            bookmarks: vec![7.0, 100.0],
+            bookmark_labels: vec![crate::bookmarks::BookmarkLabel {
+                time: 7.0,
+                title: "Solo".to_owned(),
+            }],
+            chapters: vec![ChapterMark {
+                time: 12.0,
+                title: "Intro".to_owned(),
+            }],
+            preferences: Preferences {
+                audio_enabled: Some(true),
+                audio_track_id: Some(2),
+                subtitle_enabled: Some(true),
+                subtitle_track_id: Some(3),
+                secondary_subtitle_enabled: Some(true),
+                secondary_subtitle_track_id: Some(4),
+                subtitle_delay: Some(0.25),
+                subtitle_scale: Some(1.2),
+                audio_delay: Some(-0.12),
+                speed: Some(1.5),
+                volume: Some(80.0),
+                video_geometry: Some(VideoGeometry {
+                    zoom: 1.5,
+                    ..VideoGeometry::default()
+                }),
+            },
+        };
+        let mut history = History::default();
+        history.files.insert("/media/clip.mkv".to_owned(), entry);
+        assert!(
+            history
+                .remote_dismissals
+                .set_hidden(&"a".repeat(64), 1_700_000_000, true, true)
         );
 
         let json = serde_json::to_string(&history).expect("serialize");
@@ -1390,9 +1436,12 @@ mod tests {
         let mut base = Preferences {
             audio_enabled: Some(true),
             audio_track_id: Some(1),
+            subtitle_enabled: Some(true),
+            subtitle_track_id: Some(3),
             speed: Some(0.75),
             ..Preferences::default()
         };
+        // Subtitles were turned off: the old track must not come back with them.
         base.merge(Preferences {
             subtitle_enabled: Some(false),
             subtitle_scale: Some(1.2),
@@ -1402,8 +1451,29 @@ mod tests {
         assert_eq!(base.audio_enabled, Some(true));
         assert_eq!(base.audio_track_id, Some(1));
         assert_eq!(base.subtitle_enabled, Some(false));
+        assert_eq!(base.subtitle_track_id, None);
         assert_eq!(base.subtitle_scale, Some(1.2));
         assert_eq!(base.speed, Some(0.75));
+
+        base.merge(Preferences {
+            audio_enabled: Some(false),
+            secondary_subtitle_enabled: Some(true),
+            secondary_subtitle_track_id: Some(4),
+            ..Preferences::default()
+        });
+        assert_eq!(
+            (base.audio_enabled, base.audio_track_id),
+            (Some(false), None)
+        );
+        assert_eq!(base.secondary_subtitle_enabled, Some(true));
+        assert_eq!(base.secondary_subtitle_track_id, Some(4));
+
+        base.merge(Preferences {
+            secondary_subtitle_enabled: Some(false),
+            ..Preferences::default()
+        });
+        assert_eq!(base.secondary_subtitle_enabled, Some(false));
+        assert_eq!(base.secondary_subtitle_track_id, None);
     }
 
     #[test]

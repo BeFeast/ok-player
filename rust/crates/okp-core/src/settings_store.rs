@@ -2020,6 +2020,20 @@ mod tests {
         }
     }
 
+    type Edit = fn(&mut SettingsStore);
+
+    /// Each edit alone has to be noticed by the next save, and the same value again not.
+    fn marks_dirty_once<const N: usize>(edits: [(&str, Edit); N]) {
+        for (name, edit) in edits {
+            let mut settings = store();
+            edit(&mut settings);
+            assert!(settings.dirty, "{name} would not be saved");
+            settings.dirty = false;
+            edit(&mut settings);
+            assert!(!settings.dirty, "{name} did not change");
+        }
+    }
+
     /// A virus scanner opens a file that was just written, and Windows then does not replace it.
     #[cfg(windows)]
     #[test]
@@ -2063,11 +2077,12 @@ mod tests {
         store.set_remote_control_enabled(true);
         store.set_remote_control_name("  Living\u{7} room ");
         store.save().unwrap();
-        let mut store = SettingsStore::open_at(path);
+        let mut store = SettingsStore::open_at(path.clone());
         assert!(store.remote_control_enabled());
         assert_eq!(store.remote_control_name(), Some("Living room"));
         store.set_remote_control_name(" ");
-        assert_eq!(store.remote_control_name(), None);
+        store.save().unwrap();
+        assert_eq!(SettingsStore::open_at(path).remote_control_name(), None);
     }
 
     #[test]
@@ -2576,15 +2591,13 @@ mod tests {
         assert!(!settings.auto_advance_enabled());
         assert!(settings.shuffle_enabled());
         assert_eq!(settings.repeat_mode(), "all");
-        assert!(settings.dirty);
 
-        settings.dirty = false;
-        settings.set_resume_enabled(false);
-        settings.set_auto_advance_enabled(false);
-        settings.set_shuffle_enabled(true);
-        settings.set_repeat_mode("all");
-
-        assert!(!settings.dirty);
+        marks_dirty_once([
+            ("resume", |s| s.set_resume_enabled(false)),
+            ("auto-advance", |s| s.set_auto_advance_enabled(false)),
+            ("shuffle", |s| s.set_shuffle_enabled(true)),
+            ("repeat", |s| s.set_repeat_mode("all")),
+        ]);
     }
 
     #[test]
@@ -2728,7 +2741,13 @@ mod tests {
         assert_eq!(settings.contrast(), -100.0);
         assert_eq!(settings.saturation(), 25.0);
         assert_eq!(settings.gamma(), -10.0);
-        assert!(settings.dirty);
+
+        marks_dirty_once([
+            ("brightness", |s| s.set_brightness(150.0)),
+            ("contrast", |s| s.set_contrast(-125.0)),
+            ("saturation", |s| s.set_saturation(25.0)),
+            ("gamma", |s| s.set_gamma(-10.0)),
+        ]);
     }
 
     #[test]
@@ -2779,13 +2798,12 @@ mod tests {
         assert_eq!(settings.subtitle_position(), 0);
         assert_eq!(settings.subtitle_style().key, "Contrast");
         assert_eq!(settings.data.subtitles.style.as_deref(), Some("Contrast"));
-        assert!(settings.dirty);
 
-        settings.dirty = false;
-        settings.set_subtitle_scale(4.0);
-        settings.set_subtitle_position(0);
-        settings.set_subtitle_style("Contrast");
-        assert!(!settings.dirty);
+        marks_dirty_once([
+            ("scale", |s| s.set_subtitle_scale(9.0)),
+            ("position", |s| s.set_subtitle_position(-10)),
+            ("style", |s| s.set_subtitle_style("contrast")),
+        ]);
     }
 
     #[test]
@@ -2911,12 +2929,15 @@ mod tests {
             settings.screenshot_directory().as_deref(),
             Some(Path::new("/captures"))
         );
-        assert!(settings.dirty);
 
-        settings.dirty = false;
-        settings.set_screenshot_format(ScreenshotFormat::Jpeg);
-        assert!(settings.set_screenshot_directory(Some(Path::new("/captures"))));
-        assert!(!settings.dirty);
+        marks_dirty_once([
+            ("format", |s| {
+                s.set_screenshot_format(ScreenshotFormat::Jpeg)
+            }),
+            ("folder", |s| {
+                assert!(s.set_screenshot_directory(Some(Path::new("/captures"))));
+            }),
+        ]);
     }
 
     #[test]

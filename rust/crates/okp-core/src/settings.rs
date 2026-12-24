@@ -1055,13 +1055,90 @@ mod tests {
 
     #[test]
     fn a_canonical_document_round_trips() {
-        let mut settings = Settings::default();
-        settings.playback.volume = Some(55.0);
-        settings.playback.gapless = Some(true);
-        settings.appearance.theme = Some("Dark".to_owned());
-        settings.screenshots.format = Some(ScreenshotFormat::Webp);
-        settings.screenshots.directory = Some("/captures".to_owned());
-        settings.privacy.history_retention_days = Some(30);
+        // Every field is named and none is at its default: a new field has to be added
+        // here, and one that is not saved is found.
+        let text = |value: &str| Some(value.to_owned());
+        let settings = Settings {
+            version: SETTINGS_VERSION,
+            playback: PlaybackSettings {
+                volume: Some(55.0),
+                resume: Some(false),
+                auto_advance: Some(false),
+                repeat: text("all"),
+                shuffle: Some(true),
+                gapless: Some(true),
+                default_speed: Some(1.25),
+                skip_step_seconds: Some(15),
+                hide_controls_when_paused: Some(false),
+            },
+            audio: AudioSettings {
+                normalization: Some(true),
+                downmix_surround_to_stereo: Some(true),
+                device: text("pulse/device"),
+                preferred_language: text("eng"),
+            },
+            video: VideoSettings {
+                hwdec: text("no"),
+                brightness: Some(1.0),
+                contrast: Some(2.0),
+                saturation: Some(3.0),
+                gamma: Some(4.0),
+            },
+            subtitles: SubtitleSettings {
+                scale: Some(1.4),
+                position: Some(90),
+                style: text("Contrast"),
+                default_language: text("ru"),
+                auto_load_external: Some(false),
+            },
+            appearance: AppearanceSettings {
+                theme: text("Dark"),
+                accent_source: text("System"),
+                palette: text("Auto"),
+                light_palette: text("Riviera"),
+                dark_palette: text("Scope"),
+            },
+            updates: UpdateSettings {
+                auto_check: false,
+                channel: UpdateChannel::Candidate,
+                skipped_versions: SkippedUpdateVersions {
+                    public: text("0.11.0"),
+                    candidate: text("0.11.0-beta.2.41"),
+                },
+            },
+            advanced: AdvancedSettings {
+                mpv_conf: text("profile=gpu-hq"),
+                keybindings: text("play-pause=P"),
+            },
+            screenshots: ScreenshotSettings {
+                format: Some(ScreenshotFormat::Webp),
+                directory: text("/captures"),
+            },
+            privacy: PrivacySettings {
+                history_retention_days: Some(30),
+            },
+            online_video: OnlineVideoSettings {
+                replay_cache_enabled: false,
+                replay_cache_max_bytes: Some(2 << 30),
+                youtube_cookies_source: Some(YoutubeCookiesSource::File),
+                youtube_cookies_browser: text("firefox"),
+                youtube_cookies_file: text("/cookies.txt"),
+            },
+            integration: IntegrationSettings {
+                restore_uri_scheme_default: Some(true),
+                handle_uri_scheme: Some(false),
+            },
+            lyrics: LyricsSettings {
+                lrclib_base_url: text("https://lyrics.example"),
+                karaoke_service_url: text("https://karaoke.example"),
+                karaoke_service_token: text("token"),
+                karaoke_vocal_level: Some(40),
+            },
+            remote_control: RemoteControlSettings {
+                enabled: true,
+                name: text("Living room"),
+            },
+        };
 
         let json = serde_json::to_string(&settings).expect("serialize");
         let restored = Settings::load(&json).expect("canonical document should load");
