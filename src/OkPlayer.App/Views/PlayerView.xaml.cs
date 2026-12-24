@@ -187,6 +187,7 @@ public sealed partial class PlayerView : UserControl
         Video.ScreenshotForClipboard += (_, ok) => DispatcherQueue.TryEnqueue(() => OnClipboardFrameReady(ok));
         Video.SubtitleAdded += (_, ok) => DispatcherQueue.TryEnqueue(() => OnSubtitleAdded(ok));
         HistorySurface.OpenRequested += OnHistoryOpenRequested;
+        HistorySurface.PlayNextRequested += row => QueueNext(row.Path, row.Title);
         HistorySurface.CloseRequested += (_, _) => CloseHistory();
         HistorySurface.SettingsRequested += (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty);
         HistorySurface.ToastRequested += (_, msg) => ShowToast(msg);
@@ -1525,10 +1526,8 @@ public sealed partial class PlayerView : UserControl
         RefreshRecordingLabel();
         // Two welcome layouts: recents-forward Home when there is any history,
         // else the centred first-run hero.
-        bool hasRecents = Recents.Count > 0;
         RecentsHeader.Visibility = Recents.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-        WelcomeVariationA.Visibility = hasRecents ? Visibility.Visible : Visibility.Collapsed;
-        WelcomeFirstRun.Visibility = hasRecents ? Visibility.Collapsed : Visibility.Visible;
+        ShowJellyfinShelf(); // which decides between the two
         FirstRunHistoryLink.Visibility = _history.All().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         RebuildVisibleRecents(); // pick the leading cards that fit + the "+N more" hint
         _posters.Want(OkPlayer.Core.PosterPage.Home, Recents.Select(entry => entry.Path).ToList(), again: true);
@@ -1545,8 +1544,7 @@ public sealed partial class PlayerView : UserControl
         // window shrinks it down to a single card it can never grow back (it would only ever measure one card
         // wide). The viewport width is the true space the shelf may use, capped at the StackPanel's MaxWidth
         // and inset by its horizontal padding. 0 before first layout → VisibleCount falls back to its default.
-        double viewport = VariationAScroll?.ViewportWidth ?? 0;
-        double avail = viewport <= 0 ? 0 : Math.Min(RecentsShelfMaxWidth, viewport) - 2 * RecentsShelfPadding;
+        double avail = HomeRowWidth;
         int first = Math.Min(1, Recents.Count);
         int want = OkPlayer.Core.RecentsShelf.VisibleCount(
             avail, Recents.Count - first, RecentCardWidth, RecentCardSpacing);
@@ -1557,6 +1555,16 @@ public sealed partial class PlayerView : UserControl
         int more = Recents.Count - first - want;
         MoreRecentsText.Text = more > 0 ? $"+{more} more" : string.Empty;
         MoreRecentsLink.Visibility = more > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>What a row of cards on Home may take, or 0 before the first layout.</summary>
+    private double HomeRowWidth
+    {
+        get
+        {
+            double viewport = VariationAScroll?.ViewportWidth ?? 0;
+            return viewport <= 0 ? 0 : Math.Min(RecentsShelfMaxWidth, viewport) - 2 * RecentsShelfPadding;
+        }
     }
 
     /// <summary>Make <paramref name="target"/> equal Recents[start..end), touching it only if it differs.</summary>
@@ -1573,7 +1581,11 @@ public sealed partial class PlayerView : UserControl
             target.Add(Recents[i]);
     }
 
-    private void OnRecentsViewportSizeChanged(object sender, SizeChangedEventArgs e) => RebuildVisibleRecents();
+    private void OnRecentsViewportSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        RebuildVisibleRecents();
+        RenderJellyfinShelf();
+    }
 
     private void OnRecentClick(object sender, RoutedEventArgs e)
     {
@@ -1660,6 +1672,7 @@ public sealed partial class PlayerView : UserControl
         HistorySurface.PrivateChanged();
         if (_history.Private)
             _scribeWindow?.CancelSending();
+        _jellyfinShelf?.PrivateChanged();
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
         _youTubeWindow?.PrivateChanged(_history.Private);

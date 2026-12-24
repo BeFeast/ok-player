@@ -29,13 +29,26 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
     public void Remember(PlaylistToPlay playlist)
     {
         foreach (var item in playlist.Items.Where(item => JellyfinPlayback.IsStream(item.Path)))
-            Remember(new JellyfinPlayback(item.Path, item.Title, 0) { FromPlaylist = true });
+            Remember(new JellyfinPlayback(item.Path, item.Title, 0) { FromPlaylist = true, SavedItem = item.Jellyfin });
+    }
+
+    /// <summary>These songs are about to be in the music queue.</summary>
+    public void Remember(JellyfinMusic music)
+    {
+        foreach (var song in music.Songs)
+            Remember(song);
     }
 
     /// <summary>The title behind a location. Null for everything that is not from Jellyfin.</summary>
     public string? TitleOf(string? location) =>
         !JellyfinPlayback.IsStream(location) ? null
         : _titles.TryGetValue(location!, out var playback) ? playback.Title : "Jellyfin title";
+
+    /// <summary>Whether this location is that film, whatever its edition.</summary>
+    public bool Is(string? location, JellyfinVideo film) =>
+        location is not null && _titles.TryGetValue(location, out var playback)
+        && (playback.Video?.Id == film.Id
+            || (playback.SavedItem is { } item && Guid.TryParse(film.Id, out var id) && id == item));
 
     /// <summary>The film page of a location the player opened. Nothing is asked about any other location.</summary>
     public Task<FilmPage?> ReadAsync(string location, CancellationToken cancel) =>
@@ -71,12 +84,13 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
         if (Opening == location)
             return new JellyfinReopened(null, null); // the first request will do
         int request = ++_request;
-        if (_titles.TryGetValue(location, out var saved) && saved.FromPlaylist)
+        if (_titles.TryGetValue(location, out var saved) && saved.OpensAgain)
         {
             Opening = null;
             return service()?.OpensAgain(location) == true
                 ? new JellyfinReopened(saved, null)
-                : new JellyfinReopened(null, "Open its playlist again. The Jellyfin account or the private session has changed.");
+                : new JellyfinReopened(null, (saved.Song ? "Choose it in the Jellyfin window again." : "Open its playlist again.")
+                    + " The Jellyfin account or the private session has changed.");
         }
         Opening = location;
         if (!_titles.TryGetValue(location, out var before) || before.Video is not { } video)

@@ -45,7 +45,10 @@ public sealed partial class PlayerView
 
         BottomChrome.Visibility = VisIf(page == PlayerPage.Video); // unseen elsewhere, but Tab would still go through it
         if (page != PlayerPage.Home)
+        {
             MoreRecentsLink.Flyout.Hide(); // one of its rows led away
+            LeaveJellyfinShelf();
+        }
 
         ActiveVideoBar.Visibility = VisIf(canReturn);
         ReturnButtonText.Text = HomeLead.ReturnLabel(_currentPath);

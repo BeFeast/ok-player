@@ -11,8 +11,8 @@ public sealed class JellyfinPage
     private readonly List<JellyfinEntry> _entries = [];
     private readonly HashSet<string> _seen = [];
 
-    internal JellyfinPage(JellyfinPageKind kind, string title, string? root = null, string? parent = null)
-        => (Kind, Title, Root, Parent) = (kind, title, root, parent);
+    internal JellyfinPage(JellyfinPageKind kind, string title, string? root = null, string? parent = null, bool music = false)
+        => (Kind, Title, Root, Parent, Music) = (kind, title, root, parent, music);
 
     public JellyfinPageKind Kind { get; }
 
@@ -36,6 +36,14 @@ public sealed class JellyfinPage
 
     internal string? Root { get; }
     internal string? Parent { get; }
+
+    /// <summary>In a Music library.</summary>
+    internal bool Music { get; }
+
+    /// <summary>The loading that goes on, or the last one.</summary>
+    internal Task Work { get; set; } = Task.CompletedTask;
+
+    internal IReadOnlyList<JellyfinEntry> Entries => _entries;
     internal long? NextOffset { get; set; }
 
     /// <summary>Add rows, each only once. Returns how many were new.</summary>
@@ -85,6 +93,10 @@ public sealed class JellyfinBrowser : IDisposable
     /// <summary>A message about something other than the current page.</summary>
     public string? Notice { get; private set; }
 
+    /// <summary>The viewer chose something to play, and the server is about to be asked. Whatever they open elsewhere
+    /// before the answer is a later choice.</summary>
+    public event Action? Choosing;
+
     /// <summary>Loading that nobody asked for directly, such as home after a sign-in.</summary>
     internal Task Background { get; private set; } = Task.CompletedTask;
 
@@ -100,7 +112,8 @@ public sealed class JellyfinBrowser : IDisposable
         if (!folder.Folder)
             return;
         string root = Current.Root ?? folder.Id; // home lists the libraries themselves
-        var page = new JellyfinPage(JellyfinPageKind.Folder, folder.Title, root, folder.Id) { NextOffset = 0 };
+        bool music = Current.Root is null ? folder.IsMusicLibrary : Current.Music;
+        var page = new JellyfinPage(JellyfinPageKind.Folder, folder.Title, root, folder.Id, music) { NextOffset = 0 };
         Push(page);
         await LoadMoreAsync(page);
     }
@@ -148,7 +161,31 @@ public sealed class JellyfinBrowser : IDisposable
 
     /// <summary>Ask for a stream to play. Null when it failed, or when the viewer has moved on.</summary>
     /// <param name="version">One of the editions an earlier answer offered.</param>
-    public async Task<JellyfinPlayResult?> PlayAsync(JellyfinVideo video, string? version = null)
+    public Task<JellyfinPlayResult?> PlayAsync(JellyfinVideo video, string? version = null) =>
+        ChooseAsync<JellyfinPlayResult>(async _ => await _service.PlayAsync(video, version));
+
+    /// <summary>Ask for the songs of the current page as a queue, from <paramref name="song"/> on. The rest of a long
+    /// album is listed first. Null when that failed, or when the viewer has moved on.</summary>
+    public Task<JellyfinMusic?> PlaySongAsync(JellyfinEntry song)
+    {
+        var page = Current;
+        return ChooseAsync<JellyfinMusic>(async wanted =>
+        {
+            if (page.Root is null)
+                return null;
+            await LoadAllAsync(page, wanted);
+            if (!wanted())
+                return null;
+            if (page.Error is { } problem) // under the last row, which may be far from the song
+                throw new JellyfinException(JellyfinFailureKind.Failed, problem);
+            var songs = page.Entries.Where(entry => entry.IsSong).ToList();
+            int start = songs.FindIndex(entry => entry.Id == song.Id);
+            return start < 0 ? null : new JellyfinMusic(
+                page.Title, await _service.QueueMusicAsync(page.Root, page.Parent!, songs), start);
+        });
+    }
+
+    private async Task<T?> ChooseAsync<T>(Func<Func<bool>, Task<T?>> ask) where T : class
     {
         Notice = null;
         int request = ++_playRequest;
@@ -158,9 +195,10 @@ public sealed class JellyfinBrowser : IDisposable
             Changed?.Invoke();
             return null;
         }
+        Choosing?.Invoke();
         try
         {
-            var result = await _service.PlayAsync(video, version);
+            var result = await ask(() => request == _playRequest);
             return request == _playRequest ? result : null;
         }
         catch (OperationCanceledException)
@@ -256,21 +294,34 @@ public sealed class JellyfinBrowser : IDisposable
     private Task FillSearchAsync(JellyfinPage page) => LoadAsync(page, async () =>
         page.Append((await _service.SearchAsync(page.Title)).Select(JellyfinEntry.Of)));
 
+    /// <summary>List all rows of the page. When that fails, the page says why.</summary>
+    private async Task LoadAllAsync(JellyfinPage page, Func<bool> wanted)
+    {
+        await page.Work; // what is on its way already
+        while (page.HasMore && wanted())
+        {
+            await LoadMoreAsync(page);
+            if (page.Error is not null)
+                return;
+        }
+    }
+
     private Task LoadMoreAsync(JellyfinPage page) => !page.HasMore ? Task.CompletedTask : LoadAsync(page, async () =>
     {
         for (int i = 0; i < MaxEmptyPages && page.NextOffset is { } offset; i++)
         {
-            var (entries, next) = await _service.ChildrenAsync(page.Root!, page.Parent!, offset);
+            var (entries, next) = await _service.ChildrenAsync(page.Root!, page.Parent!, offset, page.Music);
             page.NextOffset = next;
             if (page.Append(entries) > 0)
                 break;
         }
     });
 
-    private async Task LoadAsync(JellyfinPage page, Func<Task> load)
+    private Task LoadAsync(JellyfinPage page, Func<Task> load) =>
+        page.Loading ? page.Work : (page.Work = RunAsync(page, load));
+
+    private async Task RunAsync(JellyfinPage page, Func<Task> load)
     {
-        if (page.Loading)
-            return;
         (page.Loading, page.Error) = (true, null);
         Changed?.Invoke();
         try

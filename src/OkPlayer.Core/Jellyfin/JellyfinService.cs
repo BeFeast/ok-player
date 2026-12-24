@@ -85,8 +85,14 @@ public sealed partial class JellyfinService(
             await RememberAsync(session, remember);
     }
 
-    /// <summary>Use the saved sign-in. False when there is none, or in a private session.</summary>
-    public async Task<bool> RestoreAsync()
+    private Task<bool>? _restoring;
+
+    /// <summary>Use the saved sign-in. False when there is none, or in a private session. Home and the Jellyfin window
+    /// may both ask, and get the same answer.</summary>
+    public Task<bool> RestoreAsync() =>
+        _restoring is { IsCompleted: false } running ? running : (_restoring = RestoreSavedAsync());
+
+    private async Task<bool> RestoreSavedAsync()
     {
         if (isPrivate() || _session is not null)
             return false;
@@ -144,12 +150,14 @@ public sealed partial class JellyfinService(
 
     /// <summary>One page of a folder. An offset other than 0 has to be the one the page before gave.</summary>
     /// <param name="root">The library the folder was reached through.</param>
-    public async Task<(IReadOnlyList<JellyfinEntry> Entries, long? Next)> ChildrenAsync(string root, string parent, long offset)
+    /// <param name="music">The albums of a Music library, or the songs of one of them.</param>
+    public async Task<(IReadOnlyList<JellyfinEntry> Entries, long? Next)> ChildrenAsync(
+        string root, string parent, long offset, bool music = false)
     {
         try
         {
             var page = await AskAsync(
-                JellyfinRequests.Children(root, parent, offset), JellyfinContract.Default.JellyfinChildrenReply);
+                JellyfinRequests.Children(root, parent, offset, music), JellyfinContract.Default.JellyfinChildrenReply);
             return (page.Entries, page.NextOffset);
         }
         catch (JellyfinException e) when (e.Kind == JellyfinFailureKind.AccessDenied)
@@ -160,6 +168,8 @@ public sealed partial class JellyfinService(
                 await ApplyPolicyAsync(Current());
             else
                 _policyDue = true;
+            _viewing?.PlaylistStreams.Clear(); // these are withdrawn as well
+            _viewing?.SongStreams.Clear();
             throw;
         }
     }
@@ -258,7 +268,7 @@ public sealed partial class JellyfinService(
             while (session.Private != isPrivate()); // switched while the server was answering
             Libraries = reply.Libraries;
             _viewing = new Viewing(reply.Viewing, reply.Viewing && reply.Writable, reply.Sync, reply.RevokePending,
-                reply.PlaylistProfile, []);
+                reply.PlaylistProfile, [], [], session.Private);
             _ready = true;
         }
         catch (JellyfinException e) when (_session == session && _ready)

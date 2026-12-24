@@ -49,8 +49,9 @@ public static class MediaFormats
     public static bool IsMedia(string path) => Set.Contains(Path.GetExtension(path));
 
     /// <summary>True if the path's extension is an audio-only container (case-insensitive) — the player has no
-    /// video plane to show for it. Subset of <see cref="IsMedia"/>.</summary>
-    public static bool IsAudio(string path) => AudioSet.Contains(Path.GetExtension(path));
+    /// video plane to show for it. A song from Jellyfin counts too: its location has no extension of a file.</summary>
+    public static bool IsAudio(string path) => AudioSet.Contains(Path.GetExtension(path))
+        || Jellyfin.JellyfinPlayback.IsSong(path);
 
     /// <summary>True for the audiobook container, <c>.m4b</c> (case-insensitive).</summary>
     public static bool IsAudiobook(string path) => ".m4b".Equals(Path.GetExtension(path), StringComparison.OrdinalIgnoreCase);

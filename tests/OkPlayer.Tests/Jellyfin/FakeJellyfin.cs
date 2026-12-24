@@ -37,6 +37,10 @@ internal sealed class FakeJellyfin
             images = request.GetProperty("ids").EnumerateArray().ToDictionary(id => id.GetString()!, _ => "AQID"),
         }),
         ["play"] = _ => $$"""{"stream":"{{Stream}}","canResume":true}""",
+        ["queuemusic"] = request => JsonSerializer.Serialize(new
+        {
+            streams = request.GetProperty("ids").EnumerateArray().Select(id => SongStream(id.GetString()!)),
+        }),
         ["logout"] = _ => "{}",
         ["observe"] = _ => """{"saved":true}""",
         ["consent"] = request => $$"""{"sync":{{(request.GetProperty("enabled").GetBoolean() ? "true" : "false")}}}""",
@@ -89,6 +93,15 @@ internal sealed class FakeJellyfin
 
     public static string Entry(string id, string title) =>
         $$"""{"id":"{{id}}","title":"{{title}}","kind":"Movie","folder":false,"collection":null,"video":{{Video(id, title)}}}""";
+
+    /// <summary>The core names a song the same way for as long as the policy holds.</summary>
+    public static string SongStream(string id) => $"okpjellyfin://ticket-SECRET-3-{id}/Music.audio";
+
+    public static string Album(string id, string title, string artist, int year) =>
+        $$"""{"id":"{{id}}","title":"{{title}}","kind":"MusicAlbum","folder":true,"collection":null,"artists":["{{artist}}"],"year":{{year}},"disc":null,"number":null,"duration":2400.0,"artwork":true}""";
+
+    public static string Song(string id, string title, string kind = "Audio") =>
+        $$"""{"id":"{{id}}","title":"{{title}}","kind":"{{kind}}","folder":false,"collection":null,"artists":["Ada","Bo"],"year":null,"disc":1,"number":2,"duration":225.4}""";
 
     public static string Children(long? next, params string[] entries) =>
         $$"""{"entries":[{{string.Join(',', entries)}}],"nextOffset":{{next?.ToString() ?? "null"}},"sortable":true}""";

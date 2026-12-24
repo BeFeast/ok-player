@@ -34,6 +34,7 @@ public sealed partial class HistoryView : UserControl
     public event EventHandler? SettingsRequested;
     public event EventHandler<string>? ToastRequested;
     public event Action<HistoryRow>? SaveVideoRequested;
+    public event Action<HistoryRow>? PlayNextRequested;
 
     /// <summary>Something to read for longer than usual.</summary>
     internal event Action<string, TimeSpan>? LongToastRequested;
@@ -517,6 +518,7 @@ public sealed partial class HistoryView : UserControl
         if (resumable)
             menu.Items.Add(MenuItem("Resume", (_, _) => Open(row, fromStart: false), row.IsAvailable));
         menu.Items.Add(MenuItem("Play from start", (_, _) => Open(row, fromStart: true), row.IsAvailable));
+        menu.Items.Add(MenuItem("Play Next", (_, _) => PlayNextRequested?.Invoke(row), row.IsAvailable));
 
         menu.Items.Add(new MenuFlyoutSeparator());
         if (row.IsOnline)

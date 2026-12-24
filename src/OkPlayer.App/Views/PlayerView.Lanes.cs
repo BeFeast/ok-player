@@ -83,7 +83,8 @@ public sealed partial class PlayerView
         JellyfinPlayback? playback = null;
         if (JellyfinPlayback.IsStream(source))
         {
-            ShowToast($"Opening \u201C{parked.Title}\u201D\u2026");
+            if (_jellyfin?.OpensAgain(source) != true) // else there is nothing to wait for
+                ShowToast($"Opening \u201C{parked.Title}\u201D\u2026");
             (playback, string? problem) = await _jellyfinQueue.ReopenAsync(
                 source, () => _lanes.Parked == parked ? parked.Queue : null); // the address opened once already
             if (Superseded())
