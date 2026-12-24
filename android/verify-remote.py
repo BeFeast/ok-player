@@ -340,7 +340,7 @@ def after_a_failure(phone, emulator, server, film):
     server.film.broken = True
     phone.command("seek", 100)
     phone.wait("a film that the server lost ends with a message", lambda s: s["status"] == "error" and s["message"], 90)
-    check(not emulator.stays_on(), "the TV may sleep then too")
+    wait_until("the TV may sleep then too", lambda: not emulator.stays_on(), 5, emulator.why_awake)
     server.film.broken = False
     emulator.step("tryAgain").done()
     state = phone.wait("Try again plays", lambda s: s["status"] == "playing" and s["position"] > 0, 60)
