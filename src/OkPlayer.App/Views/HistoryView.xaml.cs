@@ -96,6 +96,7 @@ public sealed partial class HistoryView : UserControl
     {
         foreach (var (row, _) in _allRows)
             row.Availability = _history.Availability(row.Path);
+        LookForPosters(again: true); // a drive may be back
         if (_selection.Filter == HistoryFilter.Missing)
             Rebuild();
         else
@@ -180,7 +181,7 @@ public sealed partial class HistoryView : UserControl
             {
                 // Decode to ~thumbnail size, not the poster's native frame size — a long history would
                 // otherwise hold hundreds of full-res bitmaps for 64px rows.
-                try { row.Poster = PosterImage.Load(rec.PosterPath!, decodePixelWidth: _layout == HistoryLayout.Grid ? 400 : 128); }
+                try { row.Poster = PosterImage.Load(rec.PosterPath!, decodePixelWidth: PosterWidth); }
                 catch { /* unreadable poster -> gradient */ }
             }
             _allRows.Add((row, HistoryFormat.BucketFor(opened, now)));
@@ -188,6 +189,7 @@ public sealed partial class HistoryView : UserControl
 
         if (_allRows.Count > 0)
             _sawItems = true;
+        LookForPosters(again: true);
         Rebuild();
         _history.CheckFiles();
     }
@@ -244,6 +246,7 @@ public sealed partial class HistoryView : UserControl
         CardGroupsList.ItemsSource = grid ? groups : null;
         GroupsList.Visibility = grid ? Visibility.Collapsed : Visibility.Visible;
         CardGroupsList.Visibility = grid ? Visibility.Visible : Visibility.Collapsed;
+        LookForPosters();
     }
 
     private void RefreshLayoutSwitch()

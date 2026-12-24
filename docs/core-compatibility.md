@@ -189,6 +189,8 @@ behaves identically on both sides.
   the same `litEnough = 48` early-stop and `minUsableLuma = 22` usable floor, and the same
   "keep the brightest, one fixed 30s grab when the duration is unknown" behaviour. The shell
   decodes candidate frames and feeds their [`image_luma`] scores in; the pick/verdict is shared.
+  Windows now takes the offsets and the thresholds back from here (`okp_poster_sample_offsets`,
+  `okp_poster_light`), so there is one set of numbers; its `PosterQueue` fills Home and History.
 - **Cache identity is stronger than the Windows poster filename.** Windows names the poster PNG
   by `SHA1(path)` alone and re-validates its luma on every pass; the port's `poster_cache_key`
   hashes path **plus byte length plus mtime** (matching the Windows *thumbnail* file key and the
@@ -204,12 +206,13 @@ behaves identically on both sides.
 - **Online sources are sampled while they play.** `PlaybackPosterSampler` applies the same score
   to at most seven frames of one playback, without a seek or a second open; a failed capture uses
   up an attempt. `okp-session` (`url_poster`) drives it for macOS and Linux. The page thumbnail
-  goes first, and a stored black poster counts as missing. Windows does not use it.
+  goes first, and a stored black poster counts as missing. Windows drives it from its own
+  `PosterQueue`, through `okp_playback_poster_*` of the C ABI.
 - **A poster goes with its History entry.** On macOS and Linux, Remove deletes the poster of a
   local file or an address (unless another entry is the same online video), and Clear deletes
   all of them. Retention pruning leaves them until the next Clear.
 - **Audio cover art is out of scope here.** Windows' poster pass also fills audio recents from
-  sidecar/embedded cover art (`EnsureAudioPosterAsync`); the Linux poster path classifies audio
+  sidecar/embedded cover art (`PosterQueue`); the Linux poster path classifies audio
   (and URL/network) sources as a non-video fallback and generates no frame for them. This
   regression is specifically the local-video representative-frame path.
 
