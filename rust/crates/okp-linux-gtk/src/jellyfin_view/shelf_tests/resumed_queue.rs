@@ -802,6 +802,10 @@ fn a_film_the_server_does_not_offer_now_outlives_a_private_session() {
 impl Player {
     /// A song over the film, which then comes back.
     fn song_and_back(&self, meanwhile: impl FnOnce()) {
+        // One that is still at 0:00 would begin anew when it comes back.
+        self.until("the film is under way", || {
+            self.playback().time_pos.is_some_and(|time| time > 0.0)
+        });
         self.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
         self.poll();
         self.play_song("song.wav");
