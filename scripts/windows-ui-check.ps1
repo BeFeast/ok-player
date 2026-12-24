@@ -3055,8 +3055,9 @@ Scenario 'waiting-title' {
         Press (Find 'History' 'Button' $MainWindow)
         Press (Find 'Show as list' 'Button' $MainWindow)
         Start-Sleep -Milliseconds 700
-        $last = Wait-For 'the last row' { Find-All "More, $($Films[-1])" 'Button' $MainWindow | Select-Object -First 1 }
-        Show-Element $last
+        $scroll = (Find-Id 'Scroll' $MainWindow).GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+        foreach ($turn in 1..2) { $scroll.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 100); Start-Sleep -Milliseconds 500 } # the last rows may be made only now
+        $last = Find 'More, Moved Away' 'Button' $MainWindow
         Save-Picture "$where, the end of History" $MainWindow
         $row = $last.Current.BoundingRectangle; $bar = Get-WaitingBar
         Assert ($row.Bottom -le $bar.Top) "The last row ends at $($row.Bottom), below the top of the bar at $($bar.Top)."
