@@ -490,9 +490,15 @@ fn a_continued_page_that_is_opened_once_more_still_keeps_up_next() {
     for copy_failed in [false, true] {
         let root = TestDir::new();
         let (session, handle, _) = session_in(&root);
-        let copy = play_copy(&session, &handle, DIRECT);
+        let _copy = play_copy(&session, &handle, DIRECT);
         queue_a_file(&session, &root);
-        run_out(&session, &handle, &copy);
+        // So near the end that History alone would start the video from the beginning.
+        session.dispatch(&Command::Seek {
+            seconds: 19.2,
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+        });
+        assert!(wait_for(|| session.snapshot().status == Status::Opening));
         // The engine's report of the plain speed is taken in while the page opens.
         assert!(wait_for(|| {
             let _ = session.snapshot();
@@ -502,13 +508,13 @@ fn a_continued_page_that_is_opened_once_more_still_keeps_up_next() {
             let engine = &*session.shared.engine;
             let mut state = lock(&session.shared.state);
             if copy_failed {
-                state.fallback_cached_replay_to_stream(engine, DIRECT.to_owned(), Some(10.0));
+                state.fallback_cached_replay_to_stream(engine, DIRECT.to_owned(), Some(19.2));
             } else {
                 state.reopen_with_fresh_stream(engine, DIRECT.to_owned());
             }
         }
         assert_eq!(session.snapshot().status, Status::Opening);
-        assert_saved_at(quit(&session, &root), 10.0);
+        assert_saved_at(quit(&session, &root), 19.2);
     }
 }
 
