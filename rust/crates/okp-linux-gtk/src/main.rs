@@ -2172,15 +2172,7 @@ impl ChromeVisibility {
     }
 
     fn pointer_button_held(widget: &impl IsA<gtk::Widget>) -> bool {
-        let pointer = widget
-            .display()
-            .default_seat()
-            .and_then(|seat| seat.pointer());
-        let surface = widget.native().and_then(|native| native.surface());
-        pointer
-            .zip(surface)
-            .and_then(|(pointer, surface)| surface.device_position(&pointer))
-            .is_some_and(|(_, _, state)| state.intersects(POINTER_BUTTONS))
+        pointer_over_window(widget).is_some_and(|(_, _, state)| state.intersects(POINTER_BUTTONS))
     }
 
     fn cancel_hide(&self) {
@@ -2190,11 +2182,20 @@ impl ChromeVisibility {
     }
 }
 
+/// Where the pointer is in the widget's window and what it holds, while it is over that window.
+fn pointer_over_window(widget: &impl IsA<gtk::Widget>) -> Option<(f64, f64, gdk::ModifierType)> {
+    let pointer = widget.display().default_seat()?.pointer()?;
+    let surface = widget.native()?.surface()?;
+    surface.device_position(&pointer)
+}
+
 /// How long a toast stays up. A confirmation only has to be noticed; a notice
 /// and an interactive toast have to be read or acted on.
 const TOAST_DWELL: Duration = Duration::from_millis(1700);
 const NOTICE_TOAST_DWELL: Duration = Duration::from_millis(5000);
 const INTERACTIVE_TOAST_DWELL: Duration = Duration::from_millis(5000);
+/// How often an interactive toast looks whether the viewer is at it.
+const TOAST_HOLD_CHECK: Duration = Duration::from_millis(100);
 
 struct StatusToast {
     revealer: gtk::Revealer,
@@ -2404,13 +2405,25 @@ impl StatusToast {
         let reveal_path = Rc::clone(&self.reveal_path);
         let reveal_jobs = Rc::clone(&self.reveal_jobs);
         let hide_source = Rc::clone(&self.hide_source);
-        let source_id = glib::timeout_add_local(dwell, move || {
+        let pointer_at_show = Self::pointer_position(&self.revealer);
+        let mut leaves_at = Instant::now() + dwell;
+        let check = if interactive { TOAST_HOLD_CHECK } else { dwell };
+        let source_id = glib::timeout_add_local(check, move || {
             // The reveal the user started from this toast can take longer than the dwell (the
             // portal deadline alone is longer). Hiding now would make the click look like it did
             // nothing and then open a folder from nowhere, so the toast stays until the result
             // replaces it (#658). Every reveal is bounded by its own deadlines.
             if reveal_jobs.is_awaiting() {
                 return glib::ControlFlow::Continue;
+            }
+            if interactive {
+                let now = Instant::now();
+                if Self::is_held(&revealer, pointer_at_show) {
+                    leaves_at = leaves_at.max(now + TOAST_DWELL);
+                }
+                if now < leaves_at {
+                    return glib::ControlFlow::Continue;
+                }
             }
             revealer.set_reveal_child(false);
             revealer.set_can_target(false);
@@ -2421,6 +2434,19 @@ impl StatusToast {
             glib::ControlFlow::Break
         });
         self.hide_source.borrow_mut().replace(source_id);
+    }
+
+    /// Whether the viewer is at the toast: the keyboard focus is in it, or the pointer came to
+    /// it. A pointer that rests where the toast appeared must not keep it over the film.
+    fn is_held(revealer: &gtk::Revealer, pointer_at_show: Option<(f64, f64)>) -> bool {
+        let state = revealer.state_flags();
+        state.contains(gtk::StateFlags::FOCUS_WITHIN)
+            || (state.contains(gtk::StateFlags::PRELIGHT)
+                && Self::pointer_position(revealer) != pointer_at_show)
+    }
+
+    fn pointer_position(revealer: &gtk::Revealer) -> Option<(f64, f64)> {
+        pointer_over_window(revealer).map(|(x, y, _)| (x, y))
     }
 
     fn request_file_reveal(&self, path: PathBuf) {
@@ -3096,6 +3122,118 @@ fn test_playlist(
     shuffle: bool,
 ) -> SessionPlaylist {
     Playlist::from_items(items, current, shuffle).into()
+}
+
+#[cfg(test)]
+mod toast_hold_tests {
+    use super::*;
+    use crate::tests::{AppStylesheet, on_gtk_thread, settle_main_loop};
+
+    /// A saved screenshot over a window that has another place for the focus.
+    fn saved_screenshot() -> (gtk::Window, gtk::Button, StatusToast) {
+        let window = gtk::Window::builder()
+            .decorated(false)
+            .default_width(640)
+            .default_height(360)
+            .build();
+        let elsewhere = gtk::Button::with_label("Play");
+        elsewhere.set_valign(gtk::Align::End);
+        let toast = StatusToast::new();
+        let root = gtk::Overlay::new();
+        root.set_child(Some(&elsewhere));
+        root.add_overlay(toast.widget());
+        window.set_child(Some(&root));
+        window.present();
+        settle_main_loop(20);
+        toast.show_saved_screenshot(Path::new("/pictures/frame.png"));
+        settle_main_loop(20);
+        (window, elsewhere, toast)
+    }
+
+    fn wait(time: Duration) {
+        settle_main_loop(usize::try_from(time.as_millis() / 10).unwrap());
+    }
+
+    fn leaves_a_moment_later(toast: &StatusToast) {
+        wait(TOAST_DWELL / 4);
+        assert!(toast.revealer.reveals_child(), "it left at once");
+        wait(TOAST_DWELL);
+        assert!(!toast.revealer.reveals_child(), "it stayed for good");
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_saved_screenshot_toast_stays_while_it_has_the_keyboard_focus() {
+        on_gtk_thread(|| {
+            let (window, elsewhere, toast) = saved_screenshot();
+            assert!(toast.path_button.grab_focus());
+            wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
+            assert!(
+                toast.revealer.reveals_child(),
+                "the toast left under the keyboard focus"
+            );
+            assert!(elsewhere.grab_focus());
+            leaves_a_moment_later(&toast);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs an X display and xdotool; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_saved_screenshot_toast_stays_while_the_pointer_is_on_it() {
+        fn xdotool(arguments: &[&str]) {
+            let moved = Command::new("xdotool").args(arguments).status();
+            assert!(moved.expect("xdotool runs").success());
+            settle_main_loop(20);
+        }
+
+        on_gtk_thread(|| {
+            let _css = AppStylesheet::install();
+            let (window, _elsewhere, toast) = saved_screenshot();
+            let bounds = toast.widget().compute_bounds(&window).expect("laid out");
+            let (left, top) = window.surface_transform();
+            let on_toast = (
+                left + f64::from(bounds.x() + bounds.width() / 2.0),
+                top + f64::from(bounds.y() + bounds.height() / 2.0),
+            );
+            let pointer = || StatusToast::pointer_position(&toast.revealer);
+            // Without a window manager the window is in a corner or in the middle.
+            for place in [["300", "200"], ["640", "500"]] {
+                xdotool(&["mousemove", place[0], place[1]]);
+                if pointer().is_some() {
+                    break;
+                }
+            }
+            let move_pointer_to = |(x, y): (f64, f64)| {
+                let (from_x, from_y) = pointer().expect("the pointer is over the window");
+                xdotool(&[
+                    "mousemove_relative",
+                    "--",
+                    &format!("{:.0}", x - from_x),
+                    &format!("{:.0}", y - from_y),
+                ]);
+            };
+            let beside_toast = (on_toast.0, on_toast.1 + 150.0);
+
+            move_pointer_to(on_toast);
+            wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
+            assert!(
+                toast.revealer.reveals_child(),
+                "the toast left under the pointer"
+            );
+            move_pointer_to(beside_toast);
+            leaves_a_moment_later(&toast);
+
+            move_pointer_to(on_toast);
+            toast.show_saved_screenshot(Path::new("/pictures/next.png"));
+            wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
+            assert!(
+                !toast.revealer.reveals_child(),
+                "a pointer at rest kept the toast over the film"
+            );
+            window.destroy();
+        });
+    }
 }
 
 #[cfg(test)]
