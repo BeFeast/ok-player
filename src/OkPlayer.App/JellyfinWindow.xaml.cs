@@ -271,32 +271,17 @@ public sealed partial class JellyfinWindow : Window
             ShowRows(page, moved);
             (_shown, _shownSections) = (page, page.Sections);
         }
-        PageBusy.IsActive = page.Loading;
-        PageMessage.Text = page.Error ?? (page.IsEmpty
+        bool empty = _rows.Count == 0;
+        EmptyPage.Visibility = Show(empty);
+        PageState.Visibility = Show(!empty);
+        PageBusy.IsActive = page.Loading && !empty;
+        EmptyBusy.IsActive = page.Loading && empty;
+        PageMessage.Text = EmptyMessage.Text = page.Error ?? (page.IsEmpty
             ? page.Kind == JellyfinPageKind.Search ? "Nothing found." : "There is nothing here."
             : "");
-        PageMessage.Visibility = Show(PageMessage.Text.Length > 0);
-        MoreButton.Content = page.Error is null ? "Show more" : "Try again";
-        MoreButton.Visibility = Show(!page.Loading && (page.Error is not null || page.HasMore));
-        PlacePageState();
-    }
-
-    /// <summary>What the page says of itself is below its rows, or in the middle when it has none.</summary>
-    private void PlacePageState()
-    {
-        bool empty = _rows.Count == 0;
-        if (empty == (EmptyPage.Child is not null))
-            return;
-        if (empty)
-        {
-            Rows.Footer = null; // an element has one parent
-            EmptyPage.Child = PageState;
-        }
-        else
-        {
-            EmptyPage.Child = null;
-            Rows.Footer = PageState;
-        }
+        PageMessage.Visibility = EmptyMessage.Visibility = Show(PageMessage.Text.Length > 0);
+        MoreButton.Content = EmptyMoreButton.Content = page.Error is null ? "Show more" : "Try again";
+        MoreButton.Visibility = EmptyMoreButton.Visibility = Show(!page.Loading && (page.Error is not null || page.HasMore));
     }
 
     /// <summary>The words in the empty box have to fit when Windows shows text larger.</summary>

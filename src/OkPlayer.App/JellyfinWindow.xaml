@@ -117,8 +117,15 @@
                     </StackPanel>
                 </ListView.Footer>
             </ListView>
-            <!-- PageState is here while there are no rows: a list puts its footer at the edge of the window then -->
-            <Border x:Name="EmptyPage" Grid.Row="3" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24,0,24,48" />
+            <!-- in place of the footer while there are no rows: the list would put that at the edge of the window. Not the
+                 same elements moved here: a screen reader does not find them after that -->
+            <StackPanel x:Name="EmptyPage" Grid.Row="3" Spacing="10" HorizontalAlignment="Center" VerticalAlignment="Center"
+                        Margin="24,0,24,48" Visibility="Collapsed">
+                <ProgressRing x:Name="EmptyBusy" Width="24" Height="24" HorizontalAlignment="Center" IsActive="False" />
+                <TextBlock x:Name="EmptyMessage" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="420"
+                           Foreground="{ThemeResource OkTextSecondaryBrush}" Visibility="Collapsed" />
+                <Button x:Name="EmptyMoreButton" Click="OnMore" HorizontalAlignment="Center" CornerRadius="7" Visibility="Collapsed" />
+            </StackPanel>
         </Grid>
     </Grid>
 </Window>
