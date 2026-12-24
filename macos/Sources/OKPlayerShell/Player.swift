@@ -914,7 +914,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             startPhoneChoice()
             remote.sessionChanged(batch)
         }
-        if client.store.snapshot.source != nil || client.store.privateSession { queueRestorePending = false }
+        // The queue is back also when its YouTube video waits for Play. The session drops it when something else
+        // opens, and keeps it when the viewer opens that very video.
+        if client.store.snapshot.source != nil || client.store.privateSession || client.store.playlist.currentIndex != nil {
+            queueRestorePending = false
+        }
         jellyfinLibrary.musicSession.primaryChanged(client.store.snapshot)
         if jellyfinLibrary.musicTrack != nil, client.store.snapshot.status == .playing,
            batch.events.contains(where: { event in

@@ -152,6 +152,9 @@ final class SystemIntegrationTests: XCTestCase {
         XCTAssertEqual(DockMenuModel.entries(Snapshots.media(.paused), canNext: false, canPrevious: false).first,
                        DockMenuEntry(title: "Play", action: .togglePause, enabled: true))
         XCTAssertEqual(DockMenuModel.entries(Snapshots.idle, canNext: false, canPrevious: false).first?.enabled, false)
+        // The YouTube video of the last launch waits for Play.
+        XCTAssertEqual(DockMenuModel.entries(Snapshots.idle, canNext: true, canPrevious: true, waits: true).first,
+                       DockMenuEntry(title: "Play", action: .togglePause, enabled: true))
         XCTAssertEqual(DockMenuModel.entries(Snapshots.media(.opening), canNext: false, canPrevious: false).first?.enabled, false,
                        "the session refuses a pause toggle while a file opens")
     }

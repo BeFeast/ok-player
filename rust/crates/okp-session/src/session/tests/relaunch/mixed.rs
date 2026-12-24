@@ -360,6 +360,7 @@ fn a_saved_video_waits_for_play_and_stays_for_the_next_launch() {
         assert_eq!(playlist(&session).current_index, Some(1));
         assert_eq!(session.snapshot().status, Status::Idle);
         assert!(!opened(&engine), "a launch asks YouTube for nothing");
+        assert!(lock(&session.shared.state).command_context().page_waits);
         assert!(video_document(root).exists());
         session.dispatch(&Command::CloseForQuit {});
         drop(session);
